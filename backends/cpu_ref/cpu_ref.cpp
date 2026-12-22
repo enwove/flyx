@@ -289,8 +289,10 @@ struct RefSeq {
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
   std::deque<flyx_round_result> ring;
-  // A launch_batch member's failure after a member before it ran: read from it once its rounds before are read.
+  // A launch_batch member's failure after a member before it ran: read from it where its round's result would be,
+  // after the results queued when it failed (failed_launch_after: the last one's seq_no) and before any queued since.
   std::string failed_launch;
+  uint64_t failed_launch_after = 0;
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
   std::vector<int> counts;   // how often each token was chosen in this reply (set_reply; for the penalties)
@@ -3515,11 +3517,20 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
 
 int read_result(flyx_seq* bs, flyx_round_result* out) {
   RefSeq* s = as_s(bs);
-  if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
+  if (!s->failed_launch.empty() && (s->ring.empty() || s->ring.front().seq_no > s->failed_launch_after))
+    return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
   s->ring.pop_front();
   return 0;
+}
+
+// Whether the state after any token is all by position here (K and V, the hidden ring): no gated delta net, ShortConv,
+// PLE or index state a later row replaces.
+bool positional(const RefSeq* s) {
+  return std::all_of(s->m->states.begin(), s->m->states.end(), [](const flyx_state& st) {
+    return st.kind == FLYX_STATE_KV || st.kind == FLYX_STATE_RING;
+  });
 }
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
@@ -3549,6 +3560,15 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
     s->prev_pos3d_at = -1;
     if (pos < s->head_pos) s->head_pos = -1;
     s->round = r + 1;
+    s->position = pos;
+    s->anchor = anchor;
+    s->stopped = false;
+    return 1;
+  }
+  if (positional(s) && s->rope_delta == 0) {  // before the last rounds
+    for (auto& sl : s->slot) sl.replay_valid = false;
+    s->prev_pos3d_at = -1;
+    if (pos < s->head_pos) s->head_pos = -1;
     s->position = pos;
     s->anchor = anchor;
     s->stopped = false;
@@ -3913,11 +3933,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   }
   if (n < 1 || rows > FLYX_MAX_ROWS) return fail("launch_batch: 1 to FLYX_MAX_ROWS rows");
   // A refused batch is launched again member by member (core/exec/scheduler.cpp): it fails only before any member
-  // ran.  A member that fails after one ran fails alone, its error read from it.
+  // ran.  A member that fails after one ran fails alone, its error read from it in its round's place.
   for (int32_t i = 0; i < n; ++i)
     if (launch(plans[i], seqs[i], gens[i]) != 0) {
       if (i == 0) return -1;
-      as_s(seqs[i])->failed_launch = g_error;
+      RefSeq* s = as_s(seqs[i]);
+      s->failed_launch = g_error;
+      s->failed_launch_after = s->seq_no;
     }
   return 0;
 }
@@ -4095,6 +4117,8 @@ const flyx_backend_api kApi = {
     nullptr,  // kv_pool_usage: no paged K/V pool
     seq_stops_on_device,
     nullptr,  // prefetch_inputs: cpu_ref keeps every table and weight in host memory it reads in place
+    nullptr,  // seq_commit: a sequence's memory is its own from seq_new on
+    nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
 };
 
 }  // namespace

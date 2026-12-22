@@ -36,6 +36,7 @@
 
 ## News
 
+- **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B on CUDA, 4-bit `--kv nvfp4` K/V cache (default on Muse Glimmer 1.5, opt-in on standard & QSA attention), calibrated best-first DFlash2 draft trees, shared-preamble sessions, Muse Q4_K on 8–16 GB GPUs, major Blackwell TMA / NVFP4 / flash-prefill / norm speedups, and updated RTX 5070 Ti / 5090 tuning tables.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (vision, DFlash2 & 2-bit StrataFlux), Gemma 4 assistant & batched Gemma 4 / gpt-oss / MoE decode on CUDA, default FP8 K/V, CPU Q4_K panel hybrid for dense & MoE offload, major Qwen4 / Muse / Strata kernel speedups, and verified tuning tables across RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, unified paged offload & planner, major Qwen4/Blackwell kernel speedups, System telemetry strip, and updated RTX 5060 / 5060 Ti / 5090 tuning tables.
 - **`v0.3.1`** — Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, plus causal DFlash2 at 205–210 tok/s.
@@ -92,7 +93,7 @@ Decode speed in tokens/s (`v0.4.1`, greedy, FP8 K/V), verified across five GPUs 
 
 Grab the latest release from [GitHub Releases](https://github.com/enwove/flyx/releases) — requires only an NVIDIA driver (≥ 580):
 
-- **Windows:** Double-click `flyx-0.4.1-windows-x86_64-cuda13.exe` (or run `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
+- **Windows:** Double-click `flyx-0.4.2-windows-x86_64-cuda13.exe` (or run `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
 - **Linux / WSL2:** Extract the tarball and run:
 
 ```sh
@@ -177,7 +178,7 @@ The image is the release build of this checkout — 218 MB for two GPU architect
 
 | Dimension | Supported | Notes |
 |---|---|---|
-| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, text and vision), Muse Glimmer 1.5 (`muse-glimmer`, 30B dense, text and vision, DFlash2 & 2-bit StrataFlux), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, sparse MoE), gpt-oss-20b / 120b (`gpt-oss`, sparse MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (sparse MoE), E2B / E4B (`gemma4`, GGUF and `.flyx`; its assistant as its MTP drafter), Nemotron-H with experts (`nemotron_h_moe`, GGUF: Nemotron-3-Nano-30B-A3B, Cascade-3; Mamba-2, attention and sparse MoE), Llama (MiniCPM5-1B) | Llama from `.flyx` only; Gemma 4 on CUDA: 12B, 31B, 26B-A4B, and their assistants; E2B / E4B on the CPU reference for now ([details](docs/models.md#gemma-4-on-cuda)) |
+| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, text and vision), Muse Glimmer 1.5 (`muse-glimmer`, 30B dense, text and vision, DFlash2 & 2-bit StrataFlux), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, sparse MoE), gpt-oss-20b / 120b (`gpt-oss`, sparse MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (sparse MoE), E2B / E4B (`gemma4`, GGUF and `.flyx`; its assistant as its MTP drafter), Nemotron-H with experts (`nemotron_h_moe`, GGUF: Nemotron-3-Nano-30B-A3B, Cascade-3; Mamba-2, attention and sparse MoE), Llama (MiniCPM5-1B) | Llama from `.flyx` only; Gemma 4 on CUDA: every size and its assistant ([details](docs/models.md#gemma-4-on-cuda)) |
 | Speculative drafters | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, prompt lookup | MTP and DSpark attach automatically; DFlash2, DFlash, DSpine and EAGLE-4 are companion files (`--drafter-file`, or **Draft with it** in the dashboard) |
 | Vision | Image input with an `mmproj` projector, fetched automatically from the model's Hub repo | Qwen3.5, Qwen3.8, Qwen4Exp, Muse Glimmer 1.5 and Inkling-2-Mini |
 | Documents | PDF, Word, PowerPoint, Excel and text files in the OpenAI and Anthropic APIs, read in process ([document input](docs/server.md#document-input)) | Scanned PDF pages go as images to a model with vision |

@@ -115,6 +115,8 @@ struct RenderedChat {
   std::vector<size_t> boundaries;
   // Explicit client cache breakpoints, as byte offsets in the actual rendering.
   std::vector<size_t> cache_prefixes;
+  // The end of what the template opens every conversation of these instructions and tools with, before its first
+  // user message (a preamble of its own counts without instructions too).
   size_t system_end = 0;
   bool in_reasoning = false;  // the generation prompt leaves a thinking block open
   // Byte offset where the conversation ends and the generation prompt begins

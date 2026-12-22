@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Prefill passes of many rows on Q8_0 and Q5_0 weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit for bit, on
+// Prefill passes of many rows on Q8_0, Q5_0 and IQ4_NL weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit for bit, on
 // tiles that keep the tensor cores busier.  Every output takes, for each block of 32 values of K in order, the exact
 // integer sum of its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from zero again at
 // each run of K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0, + run 1,
@@ -38,11 +38,19 @@ namespace {
 
 constexpr int kQ8Window = 256;  // k_gemm_blocks_q8's window: runs start at multiples of it
 
-// B's 16-byte chunks of a column and a span: Q8_0's codes, or Q5_0's packed blocks (20 bytes each, whole spans only:
-// K % 128 == 0), decoded by the lane that multiplies them.  Q5_0's 80-byte rows are 20 banks apart: 8 columns' words
-// of one block and quarter never share a bank.
+// B's 16-byte chunks of a column and a span: Q8_0's codes, or Q5_0's / IQ4_NL's packed blocks (20 / 16 bytes each,
+// whole spans only: K % 128 == 0), decoded by the lane that multiplies them.  Q5_0's 80-byte rows are 20 banks apart:
+// 8 columns' words of one block and quarter never share a bank; IQ4_NL's 64-byte rows swizzle chunk c to
+// c ^ (r & 3) ^ ((r >> 2) & 1), spreading all 8 columns x 4 word lanes across all 32 banks with zero conflicts.
 template <class F, int SU>
 constexpr int kPassChunks = std::is_same_v<F, FQ8_0> ? SU * 2 : SU * F::kStride / 16;
+
+template <class F>
+__device__ __forceinline__ int b_chunk_swizzle(int r, int c) {
+  if constexpr (std::is_same_v<F, FQ5_0>) return c;
+  else if constexpr (std::is_same_v<F, FIQ4_NL>) return c ^ (r & 3) ^ ((r >> 2) & 1);
+  else return c ^ (r & 7);
+}
 
 template <class F, int BM, int BN, int NS, int SU>
 struct Q8PassSmem {
@@ -125,7 +133,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
   static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
   static constexpr bool PACKED = !std::is_same_v<F, FQ8_0>;
   constexpr int CHB = kPassChunks<F, SU>, ROWB = 16 * CHB;
-  static_assert(!PACKED || (std::is_same_v<F, FQ5_0> && SU * F::kStride % 16 == 0), "the weights' chunks");
+  static_assert(!PACKED || ((std::is_same_v<F, FQ5_0> || std::is_same_v<F, FIQ4_NL>) && SU * F::kStride % 16 == 0),
+                "the weights' chunks");
   static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
   static_assert(SU >= 3 && kQ8Window / 32 % SU == 0, "three parts of staging; runs end with a span");
   using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
@@ -163,7 +172,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
     const int x = tid + i * NTH, r = x / CHB, c = x % CHB;
     const bool in = x < BN * CHB && n0 + r < N;
     b_c[i] = x < BN * CHB ? (in ? c : CHB) : 2 * CHB;
-    b_dst[i] = r * ROWB + 16 * (PACKED ? c : c ^ (r & 7));
+    b_dst[i] = r * ROWB + 16 * b_chunk_swizzle<F>(r, c);
     b_src[i] = W + size_t(in ? n0 + r : 0) * (size_t(units) * F::kStride) + 16 * c;
   }
   uint16_t fw_next[PB];  // the weight scales of the span being staged
@@ -319,8 +328,14 @@ __global__ void __launch_bounds__(32 * WM * WN)
       if constexpr (PACKED) {
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
-          const int8_t* blk = &S.b[wn * 8 * NI + ni * 8 + g][s * F::kStride];
-          fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t, 0x10101010u, bf[ni]);
+          const int r = wn * 8 * NI + ni * 8 + g;
+          if constexpr (std::is_same_v<F, FQ5_0>) {
+            const int8_t* blk = &S.b[r][s * F::kStride];
+            fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t, 0x10101010u, bf[ni]);
+          } else {
+            const int8_t* blk = &S.b[r][16 * b_chunk_swizzle<FIQ4_NL>(r, s)];
+            fragment_of_iq4_nl(reinterpret_cast<const uint8_t*>(blk), t, bf[ni]);
+          }
         }
       } else {
 #pragma unroll
@@ -414,6 +429,7 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows) {
   if (!W.q8 || W.rows < 1024) return false;
   if (W.dtype == FLYX_DT_GGML_Q5_0) return K % 128 == 0 && q5_0_pass(tuning, W.rows, K, rows);
+  if (W.dtype == FLYX_DT_GGML_IQ4_NL) return K % 128 == 0 && iq4_nl_pass(tuning, W.rows, K, rows);
   return W.dtype == FLYX_DT_GGML_Q8_0 && rows >= gemm_tuning_q8_0_pass_rows(tuning) && K % 64 == 0;
 }
 
@@ -421,14 +437,18 @@ void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool 
                     int runs, const float* bias) {
   const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
   if (mb && !sm90_or_newer()) throw std::runtime_error("gemm_q8_0_pass: stages handed over by mbarriers need sm_90");
-  if (W.dtype != FLYX_DT_GGML_Q8_0 && (W.dtype != FLYX_DT_GGML_Q5_0 || K % 128 != 0))
-    throw std::runtime_error("gemm_q8_0_pass: Q8_0 weights, or Q5_0 with K a multiple of 128");
+  if (W.dtype != FLYX_DT_GGML_Q8_0 &&
+      ((W.dtype != FLYX_DT_GGML_Q5_0 && W.dtype != FLYX_DT_GGML_IQ4_NL) || K % 128 != 0))
+    throw std::runtime_error("gemm_q8_0_pass: Q8_0 weights, or Q5_0/IQ4_NL with K a multiple of 128");
   const int n_runs = runs > 0 ? std::min(runs, (K + kQ8Window - 1) / kQ8Window)
                               : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   auto go = [&](auto mbar_tag, auto bias_tag) {
     if (W.dtype == FLYX_DT_GGML_Q5_0)
       launch_cfg<FQ5_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
                                                                               bias, L);
+    else if (W.dtype == FLYX_DT_GGML_IQ4_NL)
+      launch_cfg<FIQ4_NL, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
+                                                                                bias, L);
     else
       launch_cfg<FQ8_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
                                                                               bias, L);

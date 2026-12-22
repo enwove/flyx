@@ -60,24 +60,36 @@ void checkpoint_floor() {
 void replay() {
   DraftRing r;
   r.init(128, 8);
+  // As a launch does: the window goes to host memory before rows are written that may take its slots.
+  auto launch = [&r](int from, int to) {
+    const int due = r.copy_due(from, to);
+    if (due >= 0) r.copied();
+    r.wrote(from, to);
+    return due;
+  };
   r.keep(0, 132, true);
-  r.wrote(132, 300);
+  check(launch(132, 252) == -1 && r.kept(0) && !r.has_replay(0), "no copy while the ring holds the window");
+  check(launch(252, 300) == 132 && launch(300, 460) == -1, "one copy, ahead of the rows that take its first slot");
   check(!r.kept(0) && r.has_replay(0), "a long continuation overwrote only the device window");
   r.keep(1, 300);
   check(r.has_replay(0) && !r.has_replay(1), "an ordinary checkpoint does not consume the protected copy");
   r.reset();
-  r.wrote(130, 145);
+  check(launch(130, 145) == -1, "no copy for a history that changes");
   check(!r.has_replay(0), "a different prefix invalidates even a wrapped replay");
   r.reset();
   r.keep(0, 100, true);
   r.keep(2, 112, true);
-  check(!r.has_replay(0) && r.has_replay(2), "only the last head owns the host window");
-  r.keep(2, 128);
+  check(launch(112, 240) == 112 && !r.has_replay(0) && r.has_replay(2), "only the last head owns the host window");
+  r.keep(2, 240);
   check(!r.has_replay(2), "reusing the checkpoint slot drops its old head");
-  r.keep(1, 137, true);
-  r.forget_replay();
-  check(!r.has_replay(1), "an interrupted save leaves no replay");
-  r.keep(1, 137, true);
+  r.keep(1, 250, true);
+  r.drop(1);
+  check(launch(250, 400) == -1 && !r.has_replay(1), "a checkpoint given up is not copied");
+  r.keep(1, 400, true);
+  r.wrote(400, 600);
+  check(r.copy_due(600, 610) == -1 && !r.has_replay(1), "a window lost before its copy leaves no replay");
+  r.keep(1, 600, true);
+  check(launch(600, 800) == 600 && r.has_replay(1), "the next head's window is copied");
   r.replacing();
   check(!r.has_replay(1), "loading other history forgets the replay");
 }

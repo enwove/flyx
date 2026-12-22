@@ -203,11 +203,15 @@ extern "C" {
  * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
  * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
 /* ABI 136: flyx_open_options::kv_format replaces kv_fp8 (0 binary16, 1 FP8, 2 NVFP4). */
-/* ABI 137: Mamba-2 mixers and gateless experts (Nemotron-H).  flyx_gdn_rule: flyx_gdn_block::rule with conv_b and D
+/* ABI 137: prefill_snapshot at prefill_align() 1 (a state kept at any position inside a pass, which checkpoint() gives
+ * before the pass end's) and of a position already behind whose state is still there, seq_limits' max_snap_lag 0
+ * where the session keeps none inside a pass, rewind to any position whose state is still there,
+ * flyx_res_pass_plan::stream_arena_offset (the arena in any range of the pool), seq_commit and checkpoint_drop. */
+/* ABI 138: Mamba-2 mixers and gateless experts (Nemotron-H).  flyx_gdn_rule: flyx_gdn_block::rule with conv_b and D
  * (appended), flyx_state::gdn_rule (in place of pad0), since a commit folds the state by the same rule.
  * FLYX_MOE_RELU2: an MoE block, and its shared expert, with no gate (gate_up the experts' up alone, shared_gate -1),
  * and a shared expert added as it is (shared_router -1). */
-#define FLYX_BACKEND_ABI_VERSION 137u
+#define FLYX_BACKEND_ABI_VERSION 138u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -468,7 +472,7 @@ typedef struct {
   int32_t head_order;                  /* GDN: flyx_gdn_head_order */
   int32_t window;                      /* KV (ABI 45): sliding window size (> 0: fixed ring); 0 = full context */
   int32_t channels;                    /* SHORTCONV (ABI 45): channel count per logical layer */
-  int32_t gdn_rule;                    /* GDN (ABI 137): flyx_gdn_rule, its block's: how a commit folds its rows */
+  int32_t gdn_rule;                    /* GDN (ABI 138): flyx_gdn_rule, its block's: how a commit folds its rows */
 } flyx_state;
 
 /* Layouts a model file may store the same weights in.  A description names
@@ -498,7 +502,7 @@ typedef enum {
   FLYX_GDN_DECAY_NEG_EXP = 1        /* -exp(A_log) (GGUF's ssm_a) */
 } flyx_gdn_decay;
 
-/* The recurrence of a FLYX_BLOCK_GDN block (ABI 137): a state row s [dk] per value channel either way, decayed by e^g
+/* The recurrence of a FLYX_BLOCK_GDN block (ABI 138): a state row s [dk] per value channel either way, decayed by e^g
  * and moved along k, read by q. */
 typedef enum {
   FLYX_GDN_RULE_DELTA = 0,          /* gated delta net: s += k beta (v - s . k) */
@@ -680,7 +684,7 @@ typedef struct {
   flyx_lora lora[FLYX_GDN_LINS];
   int32_t lora_head_order;             /* flyx_gdn_head_order */
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
-  /* ABI 137.  rule FLYX_GDN_RULE_SSM: Mamba-2's mixer (ops/gdn/ref.h ssm_row) on the same shapes, nk its groups, nv its
+  /* ABI 138.  rule FLYX_GDN_RULE_SSM: Mamba-2's mixer (ops/gdn/ref.h ssm_row) on the same shapes, nk its groups, nv its
    * heads of dv channels, dk its state size.  qkv's rows are x [nv dv] | B [nk dk] | C [nk dk] (v | k | q), through the
    * causal conv with conv_b [2 nk dk + nv dv] (-1: none) and SiLU, not normalised; b is dt's projection, a is -1:
    *   dt = softplus(b(h) + dt_bias),  g = -exp(A_log) dt,  s = e^g s + dt B x,  o = s . C + D x   (D [nv])
@@ -1058,7 +1062,7 @@ typedef struct {
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
  * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
  * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
- * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 137, Nemotron-H): relu(up)^2, an expert with no
+ * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 138, Nemotron-H): relu(up)^2, an expert with no
  * gate: gate_up is its one matrix before down, [E, I, H] (gate and up -1; no separate_gate_up, biases or adapters),
  * and its shared expert has no gate either (shared_gate -1).  ops/activation/ref.h. */
 typedef enum {
@@ -1089,7 +1093,7 @@ typedef struct {
   /* gate_up -1: gate and up apart as two [E, I, H] weights; separate_gate_up runs them as two GEMMs, each in its
    * own dtype, else they are stacked at load into one [E, 2*I, H]. */
   int32_t body_only, separate_gate_up, gate, up;
-  /* A shared expert's output times sigmoid(shared_router . h), or as it is (shared_router -1, ABI 137). */
+  /* A shared expert's output times sigmoid(shared_router . h), or as it is (shared_router -1, ABI 138). */
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
   /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
    * (0-65535, lossless integer routing counts from a model-provided reference corpus;
@@ -1628,7 +1632,8 @@ typedef struct {
  * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
  * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
  * prefill_snapshot asked it to keep (a window ring holds the window there behind that many); prefill fails where the
- * snapshot asked for lies further back.  INT32_MAX where nothing limits it. */
+ * snapshot asked for lies further back.  INT32_MAX where nothing limits it; 0 where the session keeps no state inside
+ * a pass (CUDA at prefill_align() 1: a model with recurrent state). */
 typedef struct {
   int32_t max_rows;
   int32_t max_snap_lag;
@@ -2138,8 +2143,10 @@ typedef struct {
   uint32_t n_cold_splits;
   const flyx_cold_split* cold_splits;
   uint64_t stream_arena_bytes;
+  uint64_t stream_arena_offset;       /* where the arena begins in the pool; the pieces' and steps' arena offsets count
+                                       * from the pool's base, so they include it */
   uint64_t stream_arena_align;
-  uint64_t carried_prefill_bytes;     /* [0, carried_prefill_bytes) arena prefix for carried prefill buffers */
+  uint64_t carried_prefill_bytes;     /* the arena's first bytes, for the carried prefill buffers */
   uint64_t max_workspace_bytes;
   uint64_t held_peak_bytes;           /* core's walk device held peak */
   uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
@@ -2213,11 +2220,15 @@ typedef struct flyx_backend_api {
   int (*read)(flyx_seq* s, flyx_round_result* out);
   /* Move the state back to `pos` tokens with `anchor` as the next input.
    * Returns 1 when done, 0 when `pos` is outside the rollback window (the
-   * state is then reset to empty), negative on error.  Waits for the device. */
+   * state is then reset to empty), negative on error.  The window: the last
+   * rounds, and where the state is K/V by position alone, every position whose
+   * K/V is still there.  Waits for the device. */
   int (*rewind)(flyx_seq* s, int32_t pos, int32_t anchor);
   /* Save the state at the latest position a fresh prefill reproduces bit for
    * bit: the current one, or the multiple of prefill_align() the last prefill
    * pass crossed and kept (the last one it crossed, or prefill_snapshot's).
+   * With prefill_align() 1 both are: prefill_snapshot's at the first call after
+   * the pass, the current one at the next.
    * Returns that position, negative on error. */
   int (*checkpoint)(flyx_seq* s, int32_t slot);
   /* Restore a checkpoint; returns its position, or negative if the slot is empty or what it needs is gone (the CUDA
@@ -2277,7 +2288,8 @@ typedef struct flyx_backend_api {
    * Returns without waiting.  It fails only before any sequence's round
    * went out (the caller launches a refused batch's rounds again one by
    * one): a sequence whose round fails after another's went out reports
-   * that failure at its read, after its rounds before. */
+   * that failure at its read, in that round's place: after its rounds
+   * before and before any launched after it. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):
@@ -2302,7 +2314,10 @@ typedef struct flyx_backend_api {
   int (*graph_stats)(flyx_seq* s, flyx_graph_stats* out);
   /* Where the next prefill pass keeps the state checkpoint() saves (ABI 38): `pos`, a multiple of prefill_align()
    * the pass crosses, in place of the last one it crosses (a message boundary inside a pass then needs no pass of
-   * its own); -1: the last one.  For the next prefill call only.  NULL: always the last one. */
+   * its own); -1: the last one (with prefill_align() 1 the pass's end: none inside it).  For the next prefill call
+   * only.  A position before the current one, with nothing in flight, is the next checkpoint()'s instead (one after
+   * another, for several inside one pass): 0 where rewind() would return to it, 1 where its state is gone (nothing
+   * changed).  NULL: always the last one. */
   int (*prefill_snapshot)(flyx_seq* s, int32_t pos);
   /* Stateless vision encoder execution (ABI 44): runs a FLYX_PHASE_VISION plan on `in` and writes
    * [n_out_rows, out_hidden] float32 embeddings into `out_embeds` (capacity `out_cap_rows` rows).
@@ -2446,6 +2461,17 @@ typedef struct flyx_backend_api {
    * state, allocates no device memory and never pins or locks host memory; what it read is used only where the later
    * work asks for exactly those rows (a different prompt reads its own). */
   void (*prefetch_inputs)(const flyx_bmodel* m, const flyx_prefetch_req* req);
+  /* ABI 137: optional (NULL: a sequence takes all of this as it uses it).  One step of getting ahead of a sequence's
+   * first prompt what it otherwise gets in it: the device pages of its K/V's first `positions` positions (0: none), the
+   * host memory of `checkpoints` checkpoint slots for states at up to `positions`, then what its decode rounds record
+   * at their first launch.  A step is shorter than a round, so that another sequence's rounds go on beside the steps.
+   * The caller has made sure that the pages leave the live layout its room.  Returns 1 while there is more to get, 0
+   * when all of it is there, negative on error (what was got stays, and the sequence works as without the call). */
+  int (*seq_commit)(flyx_seq* s, int32_t positions, int32_t checkpoints);
+  /* ABI 137: optional (NULL: a slot is given up by the next checkpoint() into it).  The core restores and saves the
+   * checkpoint in `slot` no more, so a backend that leaves part of its state where the sequence holds it need not copy it
+   * before the sequence writes over it. */
+  void (*checkpoint_drop)(flyx_seq* s, int32_t slot);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

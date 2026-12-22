@@ -706,8 +706,8 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
   std::vector<PoolSlot> out;
   if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
   const size_t mapped = table_.stream_arena_mapped_bytes();
-  // Collect currently bound phase-0 pool-resident slots so we include every decode weight above
-  // prefill_arena_end_bytes_ that does not collide with any *other* active pool-resident object.
+  // Collect currently bound phase-0 pool-resident slots so we include every decode weight clear of the prefill arena
+  // that does not collide with any *other* active pool-resident object.
   std::vector<KeyedSpanOverlapExcept::Item> active_other;
   for (size_t i = 0; i < table_.size(); ++i) {
     const auto& rec = table_.get(int(i));
@@ -717,10 +717,10 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
     }
   }
   const KeyedSpanOverlapExcept active_index(std::move(active_other));
-  const size_t arena_floor = prefill_arena_end_bytes_;
   for (const auto& [tid, slot] : decode_pool_layout_) {
     if (!is_weight_object_class(table_.get(tid).kind)) continue;
-    if (slot.offset < arena_floor || slot.offset + slot.bytes > mapped) continue;
+    if (slot.offset + slot.bytes > mapped) continue;
+    if (slot.offset < prefill_arena_end_ && prefill_arena_begin_ < slot.offset + slot.bytes) continue;
     // Any active pool resident of another object on this slot (the object's own residency never collides).
     const bool collides = active_index.any_other(int64_t(tid), slot.offset, slot.offset + slot.bytes,
                                                  [](const KeyedSpanOverlapExcept::Item&) { return true; });

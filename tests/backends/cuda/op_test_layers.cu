@@ -205,6 +205,17 @@ void test_rmsnorm() {
     g_fail += !refused;
     for (float* p : {dx, dw, y_all, y_at, y_most}) CK(cudaFree(p));
   }
+  {  // in place (EAGLE-4's taps): 16 rows of 128 tiles, which a spread launch would norm as 2,048 blocks, each
+     // reading its whole row while others of the row store; the bits of the rows normed apart
+    seed("rmsnorm in place");
+    const int in_rows = 16, in_n = 128 * 512;
+    const Vec xi = randv(size_t(in_rows) * in_n), wi = randv(in_n, 0.3);
+    float *dw = up(wi), *dx = up(xi), *din = up(xi), *dy = dev<float>(xi.size());
+    rmsnorm(dx, in_n, dw, 1.f, 1e-6f, dy, in_n, in_rows, in_n, 0);
+    rmsnorm(din, in_n, dw, 1.f, 1e-6f, din, in_n, in_rows, in_n, 0);
+    expect("in place (16 rows): the rows' bits", down(din, xi.size()), down(dy, xi.size()), 0);
+    for (float* p : {dw, dx, din, dy}) CK(cudaFree(p));
+  }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
 
   // Vectorized (128-thread float4) vs scalar (512-thread) and spread (R <= 16) vs block (R > 16) bit-identity across
@@ -228,6 +239,9 @@ void test_rmsnorm() {
     expect("rmsnorm vs float64" + tag, g1, want1, 1e-5);
     expect("rmsnorm R=16 row0 == R=1" + tag, Vec(g16.begin(), g16.begin() + H), g1, 0);
     expect("rmsnorm R=37 == R=16 (block == spread)" + tag, Vec(g37.begin(), g37.begin() + size_t(R_round) * H), g16, 0);
+    float* din = up(vx);  // every form of k_rmsnorm (float4 with either cache, scalar) on rows normed in place
+    rmsnorm(din, H, dw, 1.f, 1e-6f, din, H, R_round, H, 0);
+    expect("rmsnorm in place == apart" + tag, down(din, size_t(R_round) * H), g16, 0);
     // bf16 rows match float32 rows on the same values (covers load_norm_vec4<bf16> and scalar fallback).
     Vec vxb(vx.begin(), vx.begin() + size_t(R_wide) * H);
     round_bf16(vxb);
@@ -261,8 +275,8 @@ void test_rmsnorm() {
       CK(cudaFree(sm));
     }
     for (void* p : {static_cast<void*>(dx), static_cast<void*>(dw), static_cast<void*>(y1), static_cast<void*>(y16),
-                    static_cast<void*>(y37), static_cast<void*>(dxf), static_cast<void*>(yb_ref),
-                    static_cast<void*>(yb_got), static_cast<void*>(dxb)})
+                    static_cast<void*>(y37), static_cast<void*>(din), static_cast<void*>(dxf),
+                    static_cast<void*>(yb_ref), static_cast<void*>(yb_got), static_cast<void*>(dxb)})
       CK(cudaFree(p));
   }
 

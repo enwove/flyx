@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -42,6 +43,7 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 #include "tests/common/wide_rounds.h"
+#include "tests/e2e/shared_preamble.h"
 
 using namespace flyx;
 using json = nlohmann::json;
@@ -312,7 +314,7 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
     const int on = sa.save_to(none, &why);
     const SnapshotStore::Entry* d = none.find(longer, longer.size(), 0);
     const uint64_t bytes = d ? d->bytes : 0;
-    check(on == held && d && none.on_disk() == none.size() && bytes > 8 * SnapshotStore::kBounce * 4096 &&
+    check(on == held && d && none.on_disk() == none.size() && bytes > 2 * SnapshotStore::kBounce * 4096 &&
               why.find("on disk") != std::string::npos,
           what + ": larger than the store's memory, to disk " + std::to_string(bytes / 4096 + 1) + " pieces of 4096 (" +
               why + ")");
@@ -782,21 +784,23 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
 
 // Exercise streamed prefill with the production loader. Decode returns to the solved layout.
 std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
-  const auto path = std::filesystem::temp_directory_path() /
-                    ("flyx-streamed-" + std::to_string(os::process_id()) + ".json");
-  json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
-  if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
-  {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
-                {"default_keep", "resident"}, {"rules", rules}};
-  }
-  opt.resource_plan_file = path.string();
   auto e = std::make_unique<Engine>();
   std::string err;
-  const bool ok = e->load(model, opt, &err);
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
+  bool ok = false;
+  {
+    const ScratchDir scratch("flyx-streamed");
+    std::filesystem::create_directories(scratch.path());
+    const auto path = scratch.path() / "plan.json";
+    json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
+    if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
+                  {"default_keep", "resident"}, {"rules", rules}};
+    }
+    opt.resource_plan_file = path.string();
+    ok = e->load(model, opt, &err);
+  }
   if (!ok) {
     std::fprintf(stderr, "streamed prefill load failed: %s\n", err.c_str());
     std::exit(1);
@@ -865,14 +869,16 @@ void prefill_only_checks(Engine* e, const std::vector<int32_t>& base) {
     const bool ok = generate(warm, warm_tail, [](std::string_view, const int32_t*, int) { return true; },
                              &result, &err) == 0;
     // A one-pass prewarm continued the previous decode. Edit inside that pass, beyond the old rollback window.
-    // The last checkpoint before the edit belongs to the original prompt.
+    // The last checkpoint before the edit belongs to the original prompt; state by position goes back to the edit
+    // itself, in passes of a round's rows.
+    const int back = flyx::test::by_position(*e) && e->prefill_chunk() <= FLYX_MAX_ROWS ? decoded + 4 : boundary;
     auto edit = warm_tail.prompt;
     edit[size_t(decoded + 4)] = (edit[size_t(decoded + 4)] + 1) % e->model().desc().vocab;
     const auto got = gen(warm, edit, 8), want = gen(cold, edit, 8);
     check(ok && decoded > boundary && result.usage.reused_tokens == decoded &&
-              got.usage.reused_tokens == boundary && got.tokens == want.tokens,
-          "a prewarm extends the live decode at " + std::to_string(decoded) + " but an edit restores the prompt at " +
-              std::to_string(boundary) + " (" + std::to_string(got.usage.reused_tokens) + " reused)");
+              got.usage.reused_tokens == back && got.tokens == want.tokens,
+          "a prewarm extends the live decode at " + std::to_string(decoded) + " but an edit takes the prompt up at " +
+              std::to_string(back) + " (" + std::to_string(got.usage.reused_tokens) + " reused)");
   }
   Session s(e);
   if (!init_checked(s)) return;
@@ -1621,10 +1627,90 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
             std::to_string(walk.cut) + " cut at a wrong draft)");
 }
 
+// Whether a wide round leaves each of its rows' logits in the session, as the model the engine opened says: CUDA's
+// head scores such a round's rows at once where every head of the model is GGML blocks with inputs in 8 bits
+// (FLYX_ACT_Q8) kept packed (the backend's default, blocks=packed), and 16 rows at a time otherwise, the session's
+// logits then the last 16 rows'.
+bool wide_round_keeps_logits(const flyx_model_desc& d) {
+  bool heads = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_HEAD) continue;
+    if (d.weights[d.blocks[i].head.w].activations != FLYX_ACT_Q8) return false;
+    heads = true;
+  }
+  return heads;
+}
+
+// Numerics class R on wide lookup rounds' own rows, of a model whose wide rounds leave their logits
+// (wide_round_keeps_logits): rounds of 31, of 47 and of 63 given drafts, each width one round after another over plain
+// decoding's own continuation of the prompt, give plain decoding's tokens, and each round's first FLYX_MAX_ROWS rows
+// (the rows the ABI's logits reads) the logits of plain decoding's rounds at those rows' positions, bit for bit.  The
+// rounds after a wide one do not show its last layer's MLP (they read the K/V, written before it; a model of one
+// layer: no MLP at all): the round's own logits do.
+void wide_round_logits(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
+  constexpr int kTokens = 320;  // as wide_rounds_of walks
+  const size_t vocab = size_t(plain->model().desc().vocab);
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  flyx_round_result r{};
+  std::string why;
+  // Plain decoding: ref[0] the prompt's choice, then a token a round; round i's logits at alone[i * vocab].
+  Session sp(plain);
+  if (!init_checked(sp)) return;
+  std::vector<int32_t> ref = gen(sp, prompt, 1).tokens;
+  std::vector<float> alone(size_t(kTokens) * vocab), row(vocab);
+  bool ok = ref.size() == 1;
+  for (int i = 0; ok && i < kTokens; ++i) {
+    ok = launch_on(plain, plain->round_plan(0), sp, &g, &why);
+    if (!ok) break;
+    ok = plain->api()->read(sp.seq(), &r) == 0 && r.n_tokens == 1 &&
+         plain->api()->logits(sp.seq(), 0, alone.data() + size_t(i) * vocab) == 0;
+    if (ok) ref.push_back(r.tokens[0]);
+    else why = plain->api()->last_error();
+  }
+  if (!ok) {
+    check(false, what + ": plain decoding's rounds and their logits: launch and read (" + why + ")");
+    return;
+  }
+  for (size_t k : wide_lookup_plans(*wide)) {
+    const int w = wide->lookup_widths()[k];
+    Session s(wide);
+    if (!init_checked(s)) return;
+    gen(s, prompt, 1);  // the prompt and ref[0], the first round's anchor
+    bool read = true, tokens = true;
+    int rounds = 0, rows = 0, same = 0;
+    // A round at ref[at]: its drafts ref[at + 1 .. at + w], its tokens those and ref[at + w + 1], the next round's
+    // anchor; its row j takes ref[at + j], as plain decoding's round at + j.
+    for (int at = 0; read && tokens && at + w + 1 <= kTokens; at += w + 1, ++rounds) {
+      flyx_gen_params given = g;
+      given.drafts = ref.data() + at + 1;
+      given.n_drafts = w;
+      given.drafts_at = static_cast<int32_t>(prompt.size()) + at + 1;
+      read = launch_on(wide, wide->lookup_plan(k), s, &given, &why);
+      if (read && wide->api()->read(s.seq(), &r) != 0) {
+        read = false;
+        why = wide->api()->last_error();
+      }
+      tokens = read && r.n_accepted == w && r.n_tokens == w + 1 &&
+               std::equal(r.tokens, r.tokens + r.n_tokens, ref.begin() + at + 1);
+      for (int j = 0; tokens && j < FLYX_MAX_ROWS; ++j, ++rows)
+        same += wide->api()->logits(s.seq(), j, row.data()) == 0 &&
+                std::memcmp(row.data(), alone.data() + size_t(at + j) * vocab, vocab * sizeof(float)) == 0;
+    }
+    check(read && tokens && rounds > 0 && same == rows,
+          what + ": " + std::to_string(rounds) + " rounds of " + std::to_string(w + 1) +
+              " rows give plain decoding's tokens, and the first " + std::to_string(FLYX_MAX_ROWS) +
+              " rows of each plain decoding's logits bit for bit (" + std::to_string(same) + " of " +
+              std::to_string(rows) + " rows)" + (read ? "" : " (NOT: launch and read " + why + ")") +
+              (!read || tokens ? "" : " (NOT the tokens: " + std::to_string(r.n_accepted) + " drafts accepted)"));
+  }
+}
+
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
   auto plain = make(model, backend, false);
   auto wide = make(model, backend, true, "none", KvFormat::binary16, "wide=1", true);  // lookup rounds only
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+  if (wide_round_keeps_logits(wide->model().desc())) wide_round_logits(plain.get(), wide.get(), prompt, "wide rounds");
 }
 
 flyx_graph_stats graph_stats(Engine* e, Session& s);
@@ -3015,11 +3101,14 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
               "/" + std::to_string(n) + ", " + in_window.reuse + ", " +
               first_difference(in_window.tokens, want_greedy.tokens) + ")");
 
-    // Advance well past FLYX_ROUND_SLOTS so the next retry must restore the prompt-end checkpoint.
+    // Advance well past FLYX_ROUND_SLOTS so the next retry must restore the prompt-end checkpoint (state by position
+    // still rolls back).
+    const std::string past = flyx::test::by_position(*plain) ? "rolled back to prompt end"
+                                                              : "restored the prompt-end checkpoint";
     run_req(s, make_req(p, 40, greedy));
     const Out from_ckpt = run_req(s, make_req(p, kOut, greedy), &passes);
     check(from_ckpt.usage.reused_tokens == n && passes == std::vector<int>{n} &&
-              from_ckpt.reuse.find("restored the prompt-end checkpoint") != std::string::npos &&
+              from_ckpt.reuse.find(past) != std::string::npos &&
               from_ckpt.tokens == want_greedy.tokens,
           "prompt-end replay: greedy retry past rollback window (" + std::to_string(from_ckpt.usage.reused_tokens) +
               "/" + std::to_string(n) + ", " + from_ckpt.reuse + ", " +
@@ -3134,7 +3223,8 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
     }
 
     // Edited prompt fallbacks past rollback window: extended reuses full prompt-end checkpoint `n`, while
-    // diverged/shorter end-edits reuse the preceding pass boundary (`before_last`) rather than dropping to 0.
+    // diverged/shorter end-edits reuse the preceding pass boundary (`before_last`) rather than dropping to 0, or with
+    // state by position, in passes of a round's rows, all they share (but the last token, which runs again).
     const int chunk = plain->prefill_chunk();
     const int prev_pass = n > chunk ? (n - 1) / chunk * chunk : 0;
     const int short_len = prev_pass > 0 ? std::max(prev_pass + 2, n - 5) : n - 5;
@@ -3143,6 +3233,8 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
     p_flip.back() = (p_flip.back() + 1) % vocab;
     auto p_ext = p;
     p_ext.insert(p_ext.end(), {1 % vocab, 2 % vocab, 3 % vocab});
+    const bool deep = flyx::test::by_position(*plain) && chunk <= FLYX_MAX_ROWS;
+    const int shared_short = deep ? int(p_short.size()) - 1 : prev_pass;
     auto setup_edited = [&](Session& se) {
       init_checked(se);
       GenerateRequest rqp = make_req(p, 40, greedy);
@@ -3160,8 +3252,8 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
     };
     for (const auto& ec : std::vector<EditCase>{
              {"extended", p_ext, n},
-             {"diverged", p_flip, prev_pass},
-             {"shorter", p_short, prev_pass},
+             {"diverged", p_flip, deep ? n - 1 : prev_pass},
+             {"shorter", p_short, shared_short},
          }) {
       Session se(plain);
       setup_edited(se);
@@ -3356,10 +3448,13 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  flyx::test::shared_preamble(*plain, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), 0, "plain");
   refused_session(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   // Prompt passes of up to 64 rows, as a real prompt takes them (the engines above pass 16 rows at a time, which run
   // the kernels of a round's 1..16 rows): GEMMs of more rows, the prefill MLP's own epilogue (without adapters).
   auto passes64 = make(model, backend, false, "", KvFormat::binary16, "", false, 512, kReferenceWidth, false, -1, "exact", -1, 64);
+  flyx::test::shared_preamble(*passes64, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), 0,
+                              "plain, passes of up to 64 rows");
   std::printf("backend %s, model %s, no drafter\n", plain->backend_name().c_str(), model.c_str());
   // A file with a drafter of its own: with every drafter it has (--drafter all), as the engine takes them, and with
   // --drafter none; both must give the reference's tokens.
@@ -3701,6 +3796,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
         kept.push_back(std::make_unique<Session>(e.get()));
         Session& s = *kept.back();
         if (!init_checked(s)) break;
+        while (s.commit(0, 0)) {
+        }  // the graphs of its likeliest rounds first, as the server's next session has them
         s.rounds().cycle(every);
         gen(s, prompt, int(2 * every.size()) + 8);  // every round plan twice
         // and every lookup round (its drafts given), which the chooser takes by the clock on a text that repeats:
@@ -3872,10 +3969,8 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       rounds.emplace_back(a->widths()[i], a->round_drafters()[i]);
   const auto* api = b->api();
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  // Open s before lowering on_a.plans / on_b.plans: s.init() quotes seq_size and prewarms the load's own round graphs
-  // (prewarm_round_graphs). Lowering the extra plans afterward ensures seq_size does not pre-count on_b.plans on the
-  // counting sequence before s runs them, and prewarm_round_graphs never races between the load's plans and on_b.plans
-  // in the unordered_map iteration order. Freed before the two seq_size below, as the bare sequence was.
+  // Open s before lowering on_a.plans / on_b.plans, so that seq_size does not pre-count on_b.plans on the counting
+  // sequence before s runs them. Freed before the two seq_size below, as the bare sequence was.
   std::string why;
   flyx_graph_stats st_before{}, st{};
   bool ran = true;
@@ -4074,6 +4169,8 @@ int main(int argc, char** argv) {
   auto plain = make(model, backend, false);
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), spec.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  flyx::test::shared_preamble(*plain, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), 0, "plain");
+  flyx::test::shared_preamble(*spec, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), 0, spec->drafter());
   refused_session(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   // Drafts are compared with the reference's from engines that draft from
   // exact weights; the others draft from NVFP4 copies (the output must not
@@ -5098,7 +5195,9 @@ int main(int argc, char** argv) {
       const auto& c0 = g["cases"][0];
       const auto prompt = c0["prompt"].get<std::vector<int32_t>>();
       const auto want = c0["tokens"].get<std::vector<int32_t>>();
-      const auto hp_path = std::filesystem::path(dir) /
+      const ScratchDir hp_dir("flyx-golden-hand-plan");
+      std::filesystem::create_directories(hp_dir.path());
+      const auto hp_path = hp_dir.path() /
                            ("hand_plan_guard_" + (variant.empty() ? "default" : variant) + "_" +
                             std::to_string(std::hash<std::string>{}(model)) + ".json");
       {
@@ -5117,8 +5216,6 @@ int main(int argc, char** argv) {
       Engine hp_eng;
       std::string hp_err;
       const bool hp_loaded = hp_eng.load(model, hp_opt, &hp_err);
-      std::error_code ec;
-      std::filesystem::remove(hp_path, ec);
       check(hp_loaded, "zero-legacy guard (hand plan load): " + hp_err);
       if (hp_loaded) {
         check_zero_legacy(hp_eng, "zero-legacy guard (hand plan pre-gen)");

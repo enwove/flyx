@@ -233,6 +233,8 @@ flyx_add_unit_test(snapshot_store_test core/session/store_test.cpp)
 flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(divergence_checkpoint_test core/session/divergence_checkpoint_test.cpp flyx-test-host-kv)
 add_dependencies(divergence_checkpoint_test flyx-cpu_ref)
+flyx_add_unit_test(positional_rewind_test core/session/positional_rewind_test.cpp flyx-test-host-kv)
+add_dependencies(positional_rewind_test flyx-cpu_ref)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
@@ -698,6 +700,8 @@ add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME divergence_checkpoint COMMAND divergence_checkpoint_test ${ASSETS}/tiny.flyx)
 set_tests_properties(divergence_checkpoint PROPERTIES FIXTURES_REQUIRED assets)
+add_test(NAME positional_rewind COMMAND positional_rewind_test ${ASSETS}/tiny_qwen3.flyx)
+set_tests_properties(positional_rewind PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
 add_test(NAME request_log COMMAND request_log_test)
 add_test(NAME agent_launch COMMAND agent_launch_test)
@@ -1224,10 +1228,14 @@ if(TARGET flyx-cuda)
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
   # A tiny Qwen3 of GGML block weights (tiny_qwen3_gguf.gguf is float32, read as bf16), held to its own plain
   # decoding (golden_quant.json): tree rounds of more than 16 rows on packed weights, a round's GEMMs with 8-bit
-  # inputs a part of the rows a launch and its packed head's rows at once; Q8_0, and Q4_K for the K types' round
-  # kernels.
+  # inputs a part of the rows a launch and its packed head's rows at once, the first 16 rows of each wide lookup
+  # round held to plain decoding's logits bit for bit; Q8_0, and Q4_K for the K types' round kernels and the exact
+  # activation a file of Q4_K MLPs takes (moe_situ).
   flyx_add_golden_test(golden_cuda_quant_q8_0 ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_quant_q4_k ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf FIXTURES gguf_assets)
+  # The Q8_0 file with the exact activation named: every MLP row of its wide rounds on it, as its rounds of 16.
+  flyx_add_golden_test(golden_cuda_quant_q8_0_situ_exact ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf
+                       ENV FLYX_BACKEND_OPTIONS=moe_situ=exact FIXTURES gguf_assets)
   # The tiny gpt-oss at gpt-oss's head dimension, 64 (tiny_gpt_oss_hd64.gguf), held to its own plain decoding
   # (golden_gpt_oss_plain.json): tree rounds of up to 63 drafts on wide rows, whose rows attn_prep takes to their
   # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
@@ -1281,6 +1289,8 @@ if(TARGET flyx-cuda)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  add_test(NAME scheduler_made_ahead_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda made-ahead)
+  set_tests_properties(scheduler_made_ahead_cuda PROPERTIES FIXTURES_REQUIRED assets)
 
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
   # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,

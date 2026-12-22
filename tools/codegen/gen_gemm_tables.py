@@ -1005,6 +1005,7 @@ PREFILL_SHAPE_SECTIONS = {
     "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
     "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
     "q5_0_pass": (("n", "k"), (), MIN_PASS_ROWS),
+    "iq4_nl_pass": (("n", "k"), (), MIN_PASS_ROWS),
 }
 TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
 # the keys naming a dtype: their values, in the order of the 0 / 1 the tables emit (prefill_shapes.h's bool)
@@ -1053,8 +1054,8 @@ def prefill_shape_rules(path, table, sid, section):
             raise SystemExit(f"{path}: prefill_tc takes n, k % 32 == 0 and cfg below {TC_CONFIGS}")
         if section == "q8_0_tiles" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
             raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
-        if section == "q5_0_pass" and (rule["n"] < 1024 or rule["k"] < 128 or rule["k"] % 128):
-            raise SystemExit(f"{path}: q5_0_pass takes n >= 1024 and k % 128 == 0 (gemm_q8_0_pass_takes)")
+        if section in ("q5_0_pass", "iq4_nl_pass") and (rule["n"] < 1024 or rule["k"] < 128 or rule["k"] % 128):
+            raise SystemExit(f"{path}: {section} takes n >= 1024 and k % 128 == 0 (gemm_q8_0_pass_takes)")
         lo, hi = rows
         head = (sid, *shape)
         if not banded:
@@ -1429,7 +1430,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
             ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi"),
-            ("q5_0_pass", "Q5_0Pass", "sku, n, k, lo, hi")):
+            ("q5_0_pass", "Q5_0Pass", "sku, n, k, lo, hi"),
+            ("iq4_nl_pass", "Iq4NlPass", "sku, n, k, lo, hi")):
         emit_table(f"{name}Rule", f"int {members}", f"k{name}", (prefill_shapes or {}).get(section, []),
                    empty=", ".join(["-1"] + ["0"] * members.count(",")), count=f"k{name}Count")
     emit_table("StrataPlacement", "int sku, copies, host, bits, nkv, hd, min_capacity, edge_host", "kStrataPlacement",

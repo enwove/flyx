@@ -89,19 +89,21 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   return {dp, ds, dtype, rows};
 }
 
-// Q5_0 weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]]): the float64 reference, and k_gemm_blocks_q8's
-// bits from every configuration at the shape's runs of K and at three, written and onto y, with either hand-over of
-// the stages, a bias in the epilogue or after it; a last tile of columns and of rows part full, an odd count of
-// columns into rows of an odd ldy from a y off 8 bytes, K of one span.  K past whole spans is refused.
+// Q5_0 and IQ4_NL weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]] / [[iq4_nl_pass]]): the float64
+// reference, and k_gemm_blocks_q8's bits from every configuration at the shape's runs of K and at three, written and
+// onto y, with either hand-over of the stages, a bias in the epilogue or after it; a last tile of columns and of rows
+// part full, an odd count of columns into rows of an odd ldy from a y off 8 bytes, K of one span.  K past whole spans
+// is refused.
 void q5_0_pass_cases() {
   seed("q5_0_pass");
-  const BlockType& bt = block_type(FLYX_DT_GGML_Q5_0);
   std::vector<int> handovers{0};
   if (sm90_or_newer()) handovers.push_back(1);
   struct Case {
     int n, k, ldy, off, rows;
   };
-  for (const Case& c : {Case{1320, 2688, 1320, 0, 600}, Case{1031, 128, 1033, 1, 300}}) {
+  for (const int dtype : {int(FLYX_DT_GGML_Q5_0), int(FLYX_DT_GGML_IQ4_NL)}) {
+    const BlockType& bt = block_type(dtype);
+    for (const Case& c : {Case{1320, 2688, 1320, 0, 600}, Case{1031, 128, 1033, 1, 300}}) {
     const auto file = random_blocks(bt, size_t(c.n) * c.k / 32);
     flyx_tensor_view view{};
     view.dtype = bt.dtype;
@@ -126,8 +128,8 @@ void q5_0_pass_cases() {
       CK(cudaGetLastError());
       return down(buf, span);
     };
-    const std::string tag = "Q5_0 pass tiles, " + std::to_string(c.rows) + " rows " + std::to_string(c.n) + "x" +
-                            std::to_string(c.k);
+    const std::string tag = std::string(bt.name) + " pass tiles, " + std::to_string(c.rows) + " rows " +
+                            std::to_string(c.n) + "x" + std::to_string(c.k);
     bool bits = true, biased = true;
     for (const int runs : {0, 3})
       for (const bool acc : {false, true}) {
@@ -168,6 +170,7 @@ void q5_0_pass_cases() {
                     static_cast<void*>(const_cast<uint8_t*>(W.data)),
                     static_cast<void*>(const_cast<uint16_t*>(W.scales))})
       CK(cudaFree(p));
+    }
   }
 }
 

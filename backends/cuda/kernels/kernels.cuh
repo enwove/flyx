@@ -128,10 +128,11 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 //                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
 //                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
 inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
-// The experts' activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and
-// __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a CPU reproduces (the CPU path's
-// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
-// (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
+// The experts' and a dense SwiGLU MLP's activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option
+// moe_situ): kSituFast tanhf and __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a
+// CPU reproduces (the CPU path's GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A
+// load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on an NVFP4 expert file under the q8
+// rounds and on a dense Q4_K SwiGLU file, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
 // The most block rows of a group of drafting sequences whose kernels run together (DSpark in a round of several
 // sequences, regions/batch_rel.cpp): the rows a launch of the drafter's projections takes with a row's own bits (the
@@ -243,8 +244,9 @@ struct KernelOptions {
                               // (gemm_tuning_loop_gate)
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
-  int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
-                              // (moe_situ_exact): tanhf and __expf, or the CPU-reproducible sequence (kSituExact)
+  int moe_situ = kSituFast;   // the experts' and a dense SwiGLU MLP's activation in the 8-bit rounds and passes of
+                              // 16 rows or fewer (moe_situ_exact, mlp_body_impl): tanhf and __expf, or the
+                              // CPU-reproducible sequence (kSituExact)
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
                               // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
                               // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
@@ -1117,7 +1119,8 @@ void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q
 // Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
 void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st);
 
-// y = x * rsqrt(mean(x^2) + eps) * (offset + w) per row.
+// y = x * rsqrt(mean(x^2) + eps) * (offset + w) per row.  y may be x (ldy == ldx: the rows normed in place); x and y
+// do not overlap otherwise.
 void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st);
 // The same of bf16 rows (a prefill pass's bf16 residual): the values of the float32 rows they convert to.
@@ -1456,7 +1459,7 @@ bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an NVFP4 cache of this shape.
 bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
-// YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
+// YaRN rotary frequency scaling (ABI 77): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {
   double factor = 0.0;
   int orig_ctx = 0;

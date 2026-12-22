@@ -31,10 +31,10 @@
 //   decoding at once, and a session's continuation and edited prompt; a
 //   prompt's last row the same logits, bit for bit, whichever passes of more
 //   than 16 rows prefill it; replay_head's pre-head vector after a pass that
-//   samples nothing (none where it skipped E2B's shared-K/V layers).  On CUDA, whose load takes the model's tree,
-//   the dense and MoE models and the assistant beside them: E2B's and E4B's layers refused there, saying why.
+//   samples nothing (none where it skipped E2B's shared-K/V layers).
 // * Gemma 4's layers placed by a prompt pass's plan (CUDA): experts read from host memory beside the dense MLP, the
-//   dense weights streamed, full residency's tokens.
+//   dense weights streamed, E2B's and E4B's K/V read from host memory (the layers reading another's use its planes
+//   there), full residency's tokens.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -65,9 +65,11 @@
 #include "tests/common/unified_pass.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
+#include "tests/e2e/shared_preamble.h"
 
 using namespace flyx;
 using flyx::test::same_tokens;
+using flyx::test::shared_preamble;
 using json = nlohmann::json;
 
 namespace {
@@ -1340,13 +1342,16 @@ void gemma4_head_dim_512_assistant(const std::string& dir, const std::string& ba
 // Gemma 4's layers placed by a prompt pass's plan (--resource-plan-file) through its tree: the experts beside the
 // dense MLP (26B-A4B's layers, tiny_gemma4_moe.gguf) in groups of two, a quarter of each layer's read in place from
 // host memory, the dense weights (the attention whose v is k's projection, the MLP beside the experts and the norms
-// around both) streamed, and both; the dense model's (tiny_gemma4.gguf) dense weights streamed.  Every placement
-// gives full residency's tokens, also under prompt lookup's rounds.
+// around both) streamed, and both; the dense model's (tiny_gemma4.gguf) dense weights streamed; E2B's and E4B's layers
+// (tiny_gemma4_e.gguf) with their dense weights streamed, their K/V read in place from host memory (a layer that
+// reads another's K/V uses that layer's planes there), and both.  Every placement gives full residency's tokens, also
+// under prompt lookup's rounds.
 void gemma4_placed(const std::string& dir) {
   const auto prompts = make_repeated_prompts(32, 200);
   auto tokens = [&](Engine& e) { return tokens_for_prompts(e, prompts); };
   const json host_experts = {{"kind", "expert_group"}, {"parts", {1}}, {"keep", "host_read"}};
   const json streamed = {{"kind", "dense_weights"}, {"keep", "streamed"}};
+  const json host_kv = {{"kind", "kv_exact"}, {"keep", "host_read"}};
   struct Case {
     const char* stem;
     json rules;
@@ -1357,6 +1362,9 @@ void gemma4_placed(const std::string& dir) {
       {"gemma4_moe", json::array({streamed}), "its dense weights streamed"},
       {"gemma4_moe", json::array({streamed, host_experts}), "its dense weights streamed, 2 of 8 experts on the host"},
       {"gemma4", json::array({streamed}), "its dense weights streamed"},
+      {"gemma4_e", json::array({streamed}), "its dense weights streamed"},
+      {"gemma4_e", json::array({host_kv}), "its K/V read from host memory"},
+      {"gemma4_e", json::array({streamed, host_kv}), "its dense weights streamed, its K/V read from host memory"},
   };
   // The load's prompt-pass layout (the allocator's layers, prepared at load from the plan): the plan applied, not only
   // its tokens kept.
@@ -1376,8 +1384,8 @@ void gemma4_placed(const std::string& dir) {
     auto resident = engine(path, "cuda", {.prefill_chunk = 64});
     const auto want = tokens(*resident);
     const std::string rules = c.rules.dump();
-    const bool host_rule = rules.find("host_read") != std::string::npos,
-               streamed_rule = rules.find("streamed") != std::string::npos;
+    const bool host_rule = rules.find("expert_group") != std::string::npos,
+               streamed_rule = rules.find("dense_weights") != std::string::npos;
     for (const bool lookup : {false, true}) {
       flyx::test::PlacementPlan plan(64, c.rules, /*group=*/2);
       Load how{.prefill_chunk = 64, .resource_plan_file = plan.path()};
@@ -1391,7 +1399,7 @@ void gemma4_placed(const std::string& dir) {
                 std::to_string(got.streamed_layers) + " streamed, " + std::to_string(got.host_expert_layers) +
                 " with experts on the host)");
       check(tokens(*placed) == want, what + (lookup ? ", prompt lookup's rounds" : "") + ": full residency's tokens");
-      if (!streamed_rule)
+      if (host_rule && !streamed_rule)
         two_sessions(*placed, *resident, prompts[0],
                      what + (lookup ? ", prompt lookup's rounds" : "") + " (batched mapped MoE)");
     }
@@ -1709,7 +1717,6 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
   std::vector<int32_t> prompt(100);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
   for (const auto& [stem, skips] : {std::pair{"gemma4", false}, std::pair{"gemma4_e", true}}) {
-    if (skips && backend == "cuda") continue;  // E2B's and E4B's layers: refused there (gemma4_cuda_refusals)
     std::string why;
     auto e = engine(dir + "/tiny_" + stem + ".gguf", backend, {.prefill_chunk = 1024, .max_ctx = 1024}, &why);
     if (!e || !e->api()->replay_head) {
@@ -1727,17 +1734,9 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
   }
 }
 
-// What the CUDA load takes of Gemma 4 through its tree: not yet E2B's and E4B's layers (per-layer inputs, layers on
-// another's K/V), refused at the load with the reason (a clear error, never a crash).  Its assistant is in the tree:
-// one --drafter auto chose (the companion `flyx pack` bundles or the Hub gives) stays beside the model, its rounds
-// plain decoding's tokens (gemma4_assistant checks it named).
-void gemma4_cuda_refusals(const std::string& dir) {
-  for (const std::string stem : {"gemma4_e"}) {
-    const auto why = refusal(dir + "/tiny_" + stem + ".gguf", "cuda", {});
-    check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos &&
-              why.find("E2B, E4B") != std::string::npos,
-          "tiny " + stem + ": refused on CUDA, saying why (" + why + ")");
-  }
+// Gemma 4's assistant on CUDA, through the model's tree: one --drafter auto chose (the companion `flyx pack` bundles
+// or the Hub gives) stays beside the model, its rounds plain decoding's tokens (gemma4_assistant checks it named).
+void gemma4_cuda_auto_assistant(const std::string& dir) {
   const std::string assistant = dir + "/tiny_gemma4_assistant";
   for (const std::string file : {assistant, assistant + ".gguf"}) {
     std::string failed;
@@ -1761,7 +1760,7 @@ void gemma4_cuda_refusals(const std::string& dir) {
 void gemma4_passes(const std::string& dir, const std::string& backend) {
   prefill_passes(dir + "/tiny_gemma4_moe.gguf", "tiny gemma4_moe", {""}, backend);
   prefill_passes(dir + "/tiny_gemma4_moe_f32.gguf", "tiny gemma4_moe_f32", {""}, backend);
-  if (backend != "cuda") prefill_passes(dir + "/tiny_gemma4_e.gguf", "tiny gemma4_e", {""}, backend);
+  prefill_passes(dir + "/tiny_gemma4_e.gguf", "tiny gemma4_e", {""}, backend);
   gemma4_replay_after_skip(dir, backend);
 }
 
@@ -2758,6 +2757,8 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto exact = engine(path, backend, {.activations = "exact"});
   auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  shared_preamble(*exact_long, golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>(), 160,
+                  "tiny muse_glimmer, passes of up to 64 rows");
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
@@ -2865,6 +2866,9 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
     check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
     two_sessions(*plain, *plain, p, "tiny muse_glimmer");
     one_session(*plain, *plain, p, "tiny muse_glimmer");
+    shared_preamble(*plain, p, 160, "tiny muse_glimmer");
+    shared_preamble(*lookup, p, 160, "tiny muse_glimmer, prompt lookup");
+    shared_preamble(*drafted, p, 160, "tiny muse_glimmer + DFlash2");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
       // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
@@ -2972,6 +2976,8 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
             "tiny muse_glimmer Strata (" + label + ") + DFlash2: greedy matches Strata plain");
       check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
             "tiny muse_glimmer Strata (" + label + ") + DFlash2: seeded sampling matches Strata plain");
+      shared_preamble(*s_plain, p0, 160, "tiny muse_glimmer Strata (" + label + ")");
+      shared_preamble(*s_draft, p0, 160, "tiny muse_glimmer Strata (" + label + ") + DFlash2");
     }
   }
 }
@@ -3091,8 +3097,6 @@ int main(int argc, char** argv) {
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
     if (backend == "cuda") gpt_oss_placed(dir);
-    // Gemma 4's dense and MoE layers and its assistant run on every backend; on CUDA, whose load takes the model's
-    // tree, E2B's and E4B's layers are refused until the tree describes them (gemma4_cuda_refusals).
     gemma4_dense(dir, backend);
     gemma4_moe(dir, backend);
     gemma4_moe_nvfp4(dir, backend);
@@ -3106,13 +3110,12 @@ int main(int argc, char** argv) {
     }
     muse_glimmer(dir, backend);
     muse_glimmer_vision(dir, backend);
+    gemma4_e(dir, backend);
     if (backend == "cuda") {
       gemma4_placed(dir);
-      gemma4_cuda_refusals(dir);
+      gemma4_cuda_auto_assistant(dir);
       gemma4_head_dim_512(dir, backend);
       gemma4_head_dim_512_assistant(dir, backend);
-    } else {
-      gemma4_e(dir, backend);
     }
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);

@@ -755,6 +755,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
+  round_model.dense_cpu = &cached_dense_cpu_fits_;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
@@ -1203,7 +1204,8 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 
 bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                  KvForecast* incoming, const plan::SessionPlan* requested,
-                                 plan::CtxLimit* limit_out, std::string* why_out, bool* fatal_out) {
+                                 plan::CtxLimit* limit_out, std::string* why_out, bool* fatal_out,
+                                 const SessionChange& change) {
   *incoming = {};
   if (limit_out) *limit_out = plan::CtxLimit::kNone;
   if (why_out) why_out->clear();
@@ -1260,6 +1262,16 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   plan::PrefillBudgets held{current.other_device, current.other_pinned,
                             current.other_pinned + current.other_pageable};
   auto add = [](uint64_t& total, uint64_t n) { total += std::min(UINT64_MAX - total, n); };
+  auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+  for (const uint64_t peer : change.leaving) {
+    flyx_kv_pool_usage others{};
+    if (api_->kv_pool_usage(bm_, peer, 0, &others) != 0) return fail_fatal("cannot query idle session KV pool usage");
+    const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
+    const uint64_t pageable = difference(all.other_pageable, others.other_pageable);
+    held.device_bytes = difference(held.device_bytes, difference(all.other_device, others.other_device));
+    held.pinned_bytes = difference(held.pinned_bytes, pinned);
+    held.ram_bytes = difference(held.ram_bytes, pinned + pageable);
+  }
   add(held.device_bytes, incoming->demand_device);
   // A peer's physical pages are already in held. Only add the still-unmapped part
   // of its forecast. Simulated peers at load have no session ID and no live pages.
@@ -1267,7 +1279,6 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     flyx_kv_pool_usage others = all;
     if (r.session_id && api_->kv_pool_usage(bm_, r.session_id, 0, &others) != 0)
       return fail_fatal("cannot query peer session KV pool usage");
-    auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
     const uint64_t device = difference(all.other_device, others.other_device);
     const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
     const uint64_t pageable = difference(all.other_pageable, others.other_pageable);
@@ -1278,7 +1289,8 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   }
   auto budget = *steady_decode_budgets_;
   debit_extra_arenas(budget, full_session_.size,
-                     std::max(running.size() + 1, size_t(ledger_.reservations("session"))),
+                     std::max(running.size() + 1, size_t(ledger_.reservations("session")) - change.leaving.size() +
+                                                      size_t(change.made)),
                      committed_sessions_.load(std::memory_order_acquire));
   auto debit = [](uint64_t& room, uint64_t bytes) {
     if (!room) return true;  // unbounded
@@ -1325,6 +1337,21 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     return fail_short(plan::CtxLimit::kHost, "decode RAM", ram_need, budget.ram_bytes);
   }
 
+  incoming->round_ms = candidate.exec_ms;
+  incoming->holds_layers = plan::holds_every_layer(candidate);
+  if (!incoming->holds_layers) {
+    // No CPU MLPs: a prompt pass streams the dense layers off the device, whose further rows cost the GPU's work alone.
+    plan::DecodeRoundModel rows;
+    rows.manifest = candidate.manifest.get();
+    rows.walk = &candidate.walk_plan;
+    rows.locations = &candidate.object_locations;
+    rows.estimate = loop.estimate_step_work;
+    rows.heat = &expert_heat_;
+    rows.speeds = &hardware_speeds_;
+    const int wide = std::max(2, prefill_base());
+    const auto one = plan::price_decode_round(rows, 1, end), pass = plan::price_decode_round(rows, wide, end);
+    if (one.ok && pass.ok) incoming->prompt_row_ms = std::max(0.0, pass.ms - one.ms) / (wide - 1);
+  }
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
   for (const auto& obj : candidate.manifest->objects) {
@@ -1344,8 +1371,9 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
 }
 
 bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
-                            KvForecast* incoming, const plan::SessionPlan* requested) {
-  return check_shared_kv_fit(end, reuse, running, incoming, requested);
+                            KvForecast* incoming, const plan::SessionPlan* requested,
+                            const SessionChange& change) {
+  return check_shared_kv_fit(end, reuse, running, incoming, requested, nullptr, nullptr, nullptr, change);
 }
 
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
@@ -1622,9 +1650,9 @@ void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::Host
 
 void Engine::observe_first_request(uint64_t snapshot_reserved) {
   if (host_keep_measured_.load(std::memory_order_acquire)) return;
-  const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (!host_keep_session_pending_ || host_keep_planned_host_ == 0) return;
+  const os::HostMemory after = os::host_memory();
   // Bound observation strictly to the first completed request so a long-lived single-session server never
   // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
   // SnapshotStore conversation modified host allocations during the first request.

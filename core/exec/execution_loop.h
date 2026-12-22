@@ -165,6 +165,10 @@ class UnifiedExecutionLoop {
   // solve, no publish, its graphs kept).  The held drift commits at the next wide pass's drain; a mid-decode rebalance
   // prices with the refined rates and replans only if it chooses to.  Returns the samples that moved a rate.
   size_t drain_feedback(bool decode_round);
+  // The reply is over: its samples go in as on a decode round, not with the next prompt's first prepare, which comes
+  // after what is decided for that prompt by the measured rates (whether another conversation's checkpoint is worth
+  // copying to its session: snapshot_worth.h).
+  void reply_ended();
 
   uint64_t steps_planned() const { return steps_planned_; }
   uint64_t steady_fast_path_hits() const { return steady_fast_path_hits_; }
@@ -210,7 +214,7 @@ class UnifiedExecutionLoop {
   int observed_swaps_ = 0;
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
-  bool decode_drain_due_ = false;    // a sampled round was pushed: the next decode prepare drains it (bounded)
+  bool decode_drain_due_ = false;    // a sampled round was pushed, or the reply is over: the next drain takes it
   uint64_t steps_planned_ = 0;
   uint64_t steady_fast_path_hits_ = 0;
   uint64_t borrowed_decode_launches_ = 0;

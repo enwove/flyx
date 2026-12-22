@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 137. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 138. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -50,12 +50,24 @@ the KV budget by the context length. Admission accounts for the prompt and the r
 release idle prefixes and can queue work behind running requests. Two sessions may each be within
 `--ctx` and still exceed the pool together.
 
+A conversation at rest keeps its state on the device in room the weights do not need. Where a layer or
+the head is off the device, admission solves the decode layout again without the conversations at rest
+(`Scheduler::make_way`). It parks the number of them, least recently used first, that saves the request
+the most time beyond what their states' way to host memory and back costs at the measured rates
+(`conversations_to_park`). A new conversation takes the slot of one that leaves over. What it saves is the
+time of its rounds on the weights that take the room (at most `DecodeLayoutAmortization::idle_state_rounds`,
+64) and of the prompt rows that slot's session already holds and no stored snapshot does.
+
 ## Output-head memory
 
 The unified CUDA loader keeps the output projection in its planned layout. It creates no extra W12
 or certified FP8 head copies. The legacy Speed Copies policy is retired. Capacity checks use the
 available memory without crediting `flyx_memory_info::speed` or `trimmable`. Production CUDA leaves
 the optional `trim` callback null. The shared KV pools still reclaim idle pages independently.
+
+The head and the dense layers compete for the device's room by the time a round saves for each byte held there. Off the
+device the head is read in place on every round. A dense layer whose MLP the CPU may run costs what that path costs, not
+its read over the link, so where layers' MLPs run on the CPU the head stays on the device ahead of them.
 
 ## Per-request plans
 

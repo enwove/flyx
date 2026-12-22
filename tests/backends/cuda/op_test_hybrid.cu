@@ -596,6 +596,12 @@ struct HybridBox {
   MoeScratch sc{};  // the staged inputs shared, the grouping its own (two streams at once)
 };
 
+// How long a case that holds a visit to the CPU's answer waits for it, on the GPU (hybrid_wait) or on the host.  On a
+// host whose cores other processes keep busy (ctest -j) a visit's kernels can start after the workers' watch has
+// ended, and a worker asleep looks at the doorbells again only within its 200 ms wait (HybridPool::work): a wait of
+// 200 ms gives up as that answer comes.  A visit still unanswered after kWakeStallMs is late.
+constexpr int kWakeStallMs = 2000;
+
 // A round's visit of R rows over E experts (top_k a row, K inputs, I SiTU columns): by default a small one; the
 // Inkling-2 shape (K = 2304, I = 1152, top-8) too, whose GEMMs take the variants that shape takes.
 struct HybridRoundShape {
@@ -715,7 +721,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     for (int i = 0; i < boxes; ++i) CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
   CK(cudaDeviceSynchronize());
   pool.wake();
-  const int wait_us = mode == HybridMode::late ? 300 : 200000;
+  const int wait_us = mode == HybridMode::late ? 300 : kWakeStallMs * 1000;
   for (int i = 0; i < boxes; ++i) {
     const HybridBox& b = hb[size_t(i)];
     Launch L = paired;
@@ -842,7 +848,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
 // scheduler can keep a spinning worker, or the thread timing it, off a core for over 100 ms, and a sleep_for of 15 ms
 // can run past the window, so there a visit's latency proves nothing about the policy.  A visit still unanswered
 // after kWakeStallMs fails (a worker asleep looks again within its 200 ms wait).
-constexpr int kWakeStallMs = 2000;
 
 int64_t steady_ns(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
@@ -2337,7 +2342,7 @@ void test_hybrid_gate_up() {
     hybrid_publish(pub, st);
     moe_bank_gate_up(x, K, w, pub_ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, out_d, I, &sc, L,
                      true, nullptr, BankRange{0, E});
-    hybrid_wait(box, visit, 200000, st);
+    hybrid_wait(box, visit, kWakeStallMs * 1000, st);
     hybrid_finish(fin, FLYX_DT_GGML_Q8_0, true, M, st);
     CK(cudaStreamEndCapture(st, &graph));
     CK(cudaGraphInstantiate(&exec_graph, graph, 0));

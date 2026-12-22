@@ -242,19 +242,34 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   return nullptr;
 }
 
-bool PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, const SnapshotStore::Entry* restore) {
-  if (!store_) return true;
-  const uint64_t room = e_->host_room();
-  const uint64_t available = room - std::min(room, e_->host_in_use());
-  const uint64_t left_total = available - std::min(available, pending_host);
+PrefixCache::Room PrefixCache::room() const {
+  const uint64_t host = e_->host_room(), pageable = e_->host_pageable_room();
+  return {e_->ledger().budget() ? e_->ledger().available() : UINT64_MAX - e_->ledger().used(),
+          host - std::min(host, e_->host_in_use()), pageable - std::min(pageable, e_->host_unmapped_in_use())};
+}
+
+bool PrefixCache::Room::holds(const flyx_seq_size& size) const {
+  return device >= size.device && host >= size.host && pageable >= unmapped_bytes(size.host, size.host_mapped);
+}
+
+uint64_t PrefixCache::cache_budget(uint64_t pending_host, uint64_t pending_mapped) const {
+  const Room free = room();
+  const uint64_t left_total = free.host - std::min(free.host, pending_host);
   // SnapshotStore allocates HostBuffer (cudaHostAlloc / new[]), never cuMemCreate(HOST), so cap it by pageable room too.
-  const uint64_t pg_room = e_->host_pageable_room();
-  const uint64_t pg_available = pg_room - std::min(pg_room, e_->host_unmapped_in_use());
-  const uint64_t pending_unmapped = unmapped_bytes(pending_host, pending_mapped);
-  const uint64_t left_pg = pg_available - std::min(pg_available, pending_unmapped);
+  const uint64_t left_pg = free.pageable - std::min(free.pageable, unmapped_bytes(pending_host, pending_mapped));
   const uint64_t left = std::min(left_total, left_pg);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
-  const uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  return std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+}
+
+bool PrefixCache::has_room(const plan::SessionPlan& plan) const {
+  return !reserved_ && !held_ && size() < max_ && room().holds(plan.size) &&
+         (!store_ || cache_budget(plan.size.host, plan.size.host_mapped) >= store_->reserved());
+}
+
+bool PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, const SnapshotStore::Entry* restore) {
+  if (!store_) return true;
+  const uint64_t budget = cache_budget(pending_host, pending_mapped);
   // Disk-only store with zero RAM budget/reservation needs no budget change; keep its bounce pool warm.
   if (budget == 0 && store_->budget() == 0 && store_->reserved() == 0) return true;
   // Try to keep or spill the incoming checkpoint. If it cannot coexist with the sequence, admit it cold.
@@ -274,16 +289,55 @@ void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* resto
 }
 
 bool PrefixCache::release_idle_prefix(const Session* keep) {
-  auto victim = slots_.end();
-  for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-    if (it->s.get() == keep || it->s->in_use() || it->id == reserved_) continue;
-    if (victim == slots_.end() || it->used < victim->used) victim = it;
-  }
-  if (victim == slots_.end()) return false;
+  const auto order = at_rest(keep);
+  if (order.empty()) return false;
+  const auto victim = std::find_if(slots_.begin(), slots_.end(),
+                                   [&](const Slot& slot) { return slot.s.get() == order.front(); });
   save_if_resident(*victim->s);
+  if (victim->id == reserved_) reserved_ = 0;
   slots_.erase(victim);
   cache_room(0);
   return true;
+}
+
+std::vector<Session*> PrefixCache::at_rest(const Session* keep) const {
+  std::vector<const Slot*> order;
+  for (const Slot& slot : slots_)
+    if (slot.s.get() != keep && !slot.s->in_use() && (keep || slot.id != reserved_)) order.push_back(&slot);
+  auto rank = [this](const Slot* s) { return std::make_pair(s->id != reserved_, s->used); };
+  std::sort(order.begin(), order.end(), [&](const Slot* a, const Slot* b) { return rank(a) < rank(b); });
+  std::vector<Session*> out;
+  for (const Slot* slot : order) out.push_back(slot->s.get());
+  return out;
+}
+
+std::vector<PrefixCache::Slot>::const_iterator PrefixCache::slot_of(const Session* s) const {
+  return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.s.get() == s; });
+}
+
+const Session* PrefixCache::taken_over(size_t n, const Session* keep, int capacity, const Choice& choice) const {
+  if (keep || reserved_) return nullptr;
+  auto leaving = at_rest(keep);
+  leaving.resize(std::min(n, leaving.size()));
+  const Session* place = nullptr;
+  for (const Session* s : leaving)
+    if (s->capacity() >= capacity && (!place || slot_of(s)->id == choice.sibling)) place = s;
+  return place;
+}
+
+void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* choice) {
+  auto leaving = at_rest(keep);
+  leaving.resize(std::min(n, leaving.size()));
+  const Session* const place = taken_over(n, keep, capacity, *choice);
+  if (place) choice->place = slot_of(place)->id;
+  for (Session* s : leaving) {
+    if (s == place) continue;
+    save_if_resident(*s);
+    const auto slot = slot_of(s);
+    if (slot->id == reserved_) reserved_ = 0;
+    slots_.erase(slot);
+  }
+  cache_room(0);
 }
 
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
@@ -327,7 +381,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto give = [&](Slot& slot) {
     if (slot.id == reserved_) {
       reserved_ = 0;
-      choice->reason = "session " + std::to_string(slot.id) + " (reserved at load)";
+      choice->reason = "session " + std::to_string(slot.id) + " (made ahead)";
     }
     if (!key.empty() && choice->keyed == Choice::Keyed::kNone)
       choice->keyed = slot.owner == key ? Choice::Keyed::kOwn : Choice::Keyed::kOther;
@@ -359,18 +413,31 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       ++it;
     }
   }
-  // A new conversation (no history of its own) takes the session reserved at load as a conversation takes its own.
+  auto take_over = [&](Slot& slot, const char* why) {
+    choice->reason = "session " + std::to_string(slot.id) + " reused (" + why + ")";
+    choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
+    return give(slot);
+  };
+  // The instructions a new conversation shares with another go to it through the store.
+  auto share_instructions = [&] {
+    if (auto share = by_id(choice->share); share != slots_.end()) share->s->share_system_checkpoint(restore());
+  };
+  if (auto place = by_id(choice->place); place != slots_.end()) {
+    if (place->id != choice->share) share_instructions();
+    return take_over(*place, "the weights take the room of a second one");
+  }
+  // A new conversation (no history of its own) takes the reserved session as a conversation takes its own.
   const int previous = choice->id ? choice->id : reserved_;
   auto preferred = by_id(previous);
-  if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
+  if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) {
+    if (!choice->id) share_instructions();
+    return give(*preferred);
+  }
 
-  const uint64_t need_unmapped = unmapped_bytes(plan.size.host, plan.size.host_mapped);
   for (;;) {
-    const uint64_t device = e_->ledger().budget() ? e_->ledger().available() : UINT64_MAX - e_->ledger().used();
-    const uint64_t host = e_->host_room() - std::min(e_->host_room(), e_->host_in_use());
-    const uint64_t host_pg =
-        e_->host_pageable_room() - std::min(e_->host_pageable_room(), e_->host_unmapped_in_use());
-    const bool fits = device >= plan.size.device && host >= plan.size.host && host_pg >= need_unmapped;
+    const Room free = room();
+    const uint64_t device = free.device, host = free.host, host_pg = free.pageable;
+    const bool fits = free.holds(plan.size);
     bool backend_oom = false;
     // The build's own bill where init refused an OFF reservation (kOffBudget): what room is measured against below,
     // in place of the requested (OWNER) bill the fits pre-check used.
@@ -386,8 +453,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       Session::InitFailure failure;
       if (session->init(plan, err, &failure, &refused)) {
         if (preferred != slots_.end()) release(preferred);
-        auto share = by_id(choice->share);
-        if (share != slots_.end()) share->s->share_system_checkpoint(restore());
+        share_instructions();
         session->set_store(store_);
         session->set_divergence_table(&divergence_);
         session->set_ckpt_value_stats(&ckpt_stats_);
@@ -425,13 +491,15 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       possible_host += std::min(bytes.host, UINT64_MAX - possible_host);
       possible_pg += std::min(unmapped, UINT64_MAX - possible_pg);
       if (reusable(*it) && (sibling == slots_.end() || it == sibling) &&
-          (reuse == slots_.end() || std::make_pair(own(*it), it->used) < std::make_pair(own(*reuse), reuse->used)))
+          (reuse == slots_.end() || std::make_tuple(it->id != reserved_, own(*it), it->used) <
+                                        std::make_tuple(reuse->id != reserved_, own(*reuse), reuse->used)))
         reuse = it;
-      // Release the growing conversation last. When its successor can coexist, init above commits first.  With a
-      // key: the sibling first (its own stale state, or a keyless one sharing its prefix), its own key's slots last.
+      // Release the growing conversation last, the reserved session, which holds none, first. When its successor can
+      // coexist, init above commits first.  With a key: the sibling first (its own stale state, or a keyless one
+      // sharing its prefix), its own key's slots last.
       auto order = [&](auto slot) {
-        return std::make_tuple(slot->id == previous, key.empty() || slot == sibling ? 0 : 1 + int(own(*slot)),
-                               slot->used);
+        return std::make_tuple(slot->id == previous && slot->id != reserved_, slot->id != reserved_,
+                               key.empty() || slot == sibling ? 0 : 1 + int(own(*slot)), slot->used);
       };
       if (victim == slots_.end() || order(it) < order(victim)) victim = it;
     }
@@ -442,11 +510,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         park(preferred);
         release(preferred);
       }
-      auto& slot = *by_id(id);
-      choice->reason = "session " + std::to_string(id) + " reused (" +
-                       (choice->sibling ? "shares a prefix)" : "least recently used)");
-      choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
-      return give(slot);
+      return take_over(*by_id(id), choice->sibling ? "shares a prefix" : "least recently used");
     }
     // Measure what the idle sessions could yield against the bill this build needs: the OFF bill where its
     // reservation was refused, else the requested one.  Below it, wait with every idle session intact; at or
@@ -465,8 +529,8 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   }
 }
 
-std::unique_ptr<Session> PrefixCache::make_initial(const plan::SessionPlan& plan, std::string* err) {
-  if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
+std::unique_ptr<Session> PrefixCache::make_ahead(const plan::SessionPlan& plan, std::string* err) {
+  if (reserved_ || held_ || size() >= max_) return *err = "a session is made ahead already, or no slot is free", nullptr;
   cache_room(plan.size.host, plan.size.host_mapped);
   auto session = std::make_unique<Session>(e_);
   if (!session->init(plan, err)) {
@@ -477,20 +541,26 @@ std::unique_ptr<Session> PrefixCache::make_initial(const plan::SessionPlan& plan
 }
 
 Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
-  held_ = make_initial(plan, err);
+  held_ = make_ahead(plan, err);
   return held_.get();
 }
 
 Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
-  auto session = make_initial(plan, err);
+  auto session = make_ahead(plan, err);
   if (!session) return nullptr;
   session->set_store(store_);
   session->set_divergence_table(&divergence_);
   session->set_ckpt_value_stats(&ckpt_stats_);
-  // Its use is a number no request's resume_assignment holds (history() matches those), the oldest of the slots.
+  // Its use is a number no request's resume_assignment holds (history() matches those).
   slots_.push_back({std::move(session), ++clock_, next_id_++, {}});
   reserved_ = slots_.back().id;
   return slots_.back().s.get();
+}
+
+Session* PrefixCache::reserved() const {
+  for (const Slot& slot : slots_)
+    if (slot.id == reserved_) return slot.s.get();
+  return nullptr;
 }
 
 void PrefixCache::clear() {

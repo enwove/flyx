@@ -207,7 +207,16 @@ void rewinds() {
       hi = std::max(hi, pos);
     };
     auto floor = [&] { return int(window_ring_floor(hi, n, L.sink, L.window)); };
-    for (int i = 0; i < 4; ++i) pass(c.rows_cap);
+    bool whole = true;
+    int in_place = 0;
+    for (int i = 0; i < 4; ++i) {
+      pass(c.rows_cap);
+      if (hi > n) continue;
+      ++in_place;
+      whole = whole && floor() == 0;
+      for (int p = 0; p <= pos; ++p) whole = whole && L.reads(r, p);
+    }
+    check(whole && in_place > 0, std::string(c.what) + ": until the ring has gone round, a rewind to any position");
     // Rounds of 16 rows, each accepting 1 to 16: as far back as a rewind reaches (FLYX_ROUND_SLOTS - 1 rounds) held.
     std::vector<int> starts;
     for (int i = 0; i < 40; ++i) {

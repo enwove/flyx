@@ -2127,10 +2127,10 @@ void launch_mmq_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
       ld_out, int(fuse), mact, gt_val, gt_up_val);
 }
 
-// Fast FQ8_0 and FQ5_0 prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async pipeline for both
-// A and B, XOR-swizzled ldmatrix_x4 operands, 2x4 warp layout (2 CTAs/SM, or 1 by moe_q8_l1). Strictly ascending
-// 32-value K accumulation matching k_moe_blocks_q8_mmq<F> bit-for-bit.  Q5_0's B is staged as the file's packed blocks
-// and decoded by the lane that multiplies it.
+// Fast FQ8_0, FQ5_0, FQ4_0, and FIQ4_NL prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async
+// pipeline for both A and B, XOR-swizzled ldmatrix_x4 operands, 2x4 warp layout (2 CTAs/SM, or 1 by moe_q8_l1).
+// Strictly ascending 32-value K accumulation matching k_moe_blocks_q8_mmq<F> bit-for-bit.  Packed types stage the
+// file's packed blocks and decode in registers on the lane that multiplies them.
 constexpr int kQ8FastBN = 128;
 constexpr int kQ8FastBK = 64;
 constexpr int kQ8FastStages = 3;
@@ -2138,11 +2138,12 @@ constexpr int kQ8FastWarps = 8;
 constexpr int kQ8FastThreads = 32 * kQ8FastWarps;
 
 template <class F>
-constexpr bool kMoeFastType = std::is_same_v<F, FQ8_0> || std::is_same_v<F, FQ5_0> || std::is_same_v<F, FQ4_0>;
+constexpr bool kMoeFastType =
+    std::is_same_v<F, FQ8_0> || std::is_same_v<F, FQ5_0> || std::is_same_v<F, FQ4_0> || std::is_same_v<F, FIQ4_NL>;
 
 // B's staging of a column and a stage: bytes of weights, the copy that fits their alignment (a Q5_0 row is whole pairs
-// of 20-byte blocks: 8; a Q4_0 row is whole pairs of 16-byte blocks: 16), and the row step.  48 bytes = 12 banks:
-// 8 columns' words of nibbles never share a bank.
+// of 20-byte blocks: 8; a Q4_0 or IQ4_NL row is whole pairs of 16-byte blocks: 16), and the row step.  48 bytes = 12
+// banks: 8 columns' words of nibbles never share a bank.
 template <class F>
 struct MoeFastB {
   static constexpr int kBytes = kQ8FastBK, kChunk = 16, kRow = kQ8FastBK;
@@ -2154,6 +2155,10 @@ struct MoeFastB<FQ5_0> {
 template <>
 struct MoeFastB<FQ4_0> {
   static constexpr int kBytes = kQ8FastBK / FQ4_0::kValues * FQ4_0::kStride, kChunk = 16, kRow = 48;
+};
+template <>
+struct MoeFastB<FIQ4_NL> {
+  static constexpr int kBytes = kQ8FastBK / FIQ4_NL::kValues * FIQ4_NL::kStride, kChunk = 16, kRow = 48;
 };
 
 template <class F>
@@ -2315,6 +2320,8 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
           const int8_t* blk = &sm.b[st][bt[ni >> 1] + 8 * (ni & 1) + g][ks * F::kStride];
           if constexpr (std::is_same_v<F, FQ5_0>)
             fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t4, 0x10101010u, bf[ni]);
+          else if constexpr (std::is_same_v<F, FIQ4_NL>)
+            fragment_of_iq4_nl(reinterpret_cast<const uint8_t*>(blk), t4, bf[ni]);
           else
             fragment_of_nibbles(reinterpret_cast<const uint8_t*>(blk), t4, 0x08080808u, bf[ni]);
         }

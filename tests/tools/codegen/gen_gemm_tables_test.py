@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import tomllib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))
 from check import check, finish  # noqa: E402
@@ -264,6 +265,11 @@ rows = [384, 1048576]
 n = 10304
 k = 2688
 rows = [128, 1048576]
+
+[[iq4_nl_pass]]
+n = 10304
+k = 2688
+rows = [96, 1048576]
 """
 text, err = generate({"a": OWN + PREFILL_SHAPES, "b": INHERITS})
 check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024, 1024, 17, 1048576}",
@@ -271,11 +277,12 @@ check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024,
       and entries(text, "kRoutePass") == ["{0, 128, 2304, 1, 561, 1120, 16}"]
       and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
       and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"]
-      and entries(text, "kQ5_0Pass") == ["{0, 10304, 2688, 128, 1048576}"],
+      and entries(text, "kQ5_0Pass") == ["{0, 10304, 2688, 128, 1048576}"]
+      and entries(text, "kIq4NlPass") == ["{0, 10304, 2688, 96, 1048576}"],
       "a table's prompt-pass shapes, its own alone (none for the table that inherits it)", err)
 text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
 check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles",
-                                                          "Q5_0Pass")),
+                                                          "Q5_0Pass", "Iq4NlPass")),
       "no table's prompt-pass shapes: no rule", err)
 for before, after, error in [
     ("window = 0", "window = 1024", "overlapping rel_flash_heads range"),
@@ -296,6 +303,7 @@ for before, after, error in [
     ("n = 6528", "n = 512", "n >= 1024"),
     ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),
     ("n = 10304", "n = 1000", "q5_0_pass takes n >= 1024"),
+    ("rows = [96, 1048576]", "rows = [16, 1048576]", "within 17.."),
     ("k = 2688", "k = 2752", "k % 128 == 0"),
     ("rows = [128, 1048576]", "rows = [16, 1048576]", "within 17.."),
     ("cfg = 6", "config = 6", "prefill_tc takes n, k, rows, cfg"),
@@ -1348,9 +1356,34 @@ with tempfile.TemporaryDirectory() as d:
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
     floats = split_floats(text)
-    check(len(floats) == len(committed) and not any(floats),
-          "no committed table names a split NVFP4 configuration: every round set holds no partial sums", floats)
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
+    raw_tables = {}
+    for p in committed:
+        with open(p, "rb") as f:
+            t = tomllib.load(f)
+        raw_tables[t["sku"]] = t
+    expected_floats = []
+    for match in skus:
+        assert match is not None
+        seen, most, cur = set(), 0, match.group(1)
+        while cur:
+            tbl = raw_tables[cur]
+            for g in tbl.get("gemm", ()):
+                if g.get("format") != "nvfp4":
+                    continue
+                shape = (g["n"], g["k"])
+                if shape in seen:
+                    continue
+                if shape[1] % 256 == 0:
+                    for r in g["rules"]:
+                        if r.get("split", 0):
+                            most = max(most, gen.nvfp4_split_floats(shape[0], r["rows"][1], gen.fp4_key(r)))
+                seen.add(shape)
+            cur = tbl.get("inherit")
+        expected_floats.append(most)
+    check(len(floats) == len(committed) and floats == expected_floats,
+          "kNvfp4SplitFloats matches each committed table's max split rule (chunks x ceil(N/bn) x bn x 8|16)",
+          (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",

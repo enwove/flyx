@@ -8,6 +8,8 @@
 //   * cold experts on the CPU (ObjectLocation::host_compute) cost what the CPU/GPU split adds past the hot GPU work:
 //     more than every expert resident, less than the hot work plus the cold experts read serially on the CPU;
 //     pinned host reads cost more than resident ones;
+//   * dense layers whose MLP the CPU runs cost what the CPU takes for the round's rows (flat while its memory rate
+//     bounds it, then a step up a row), streamed ones what their copies add past the round's other work;
 //   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
 //     a dense read grows); K/V read in place from host memory costs more;
 //   * nothing priced without a manifest, an estimate or valid speeds.
@@ -184,6 +186,66 @@ void cold_experts_where_they_live() {
                                                       ms(pinned.ms) + ")");
 }
 
+// Eight dense layers of 64 MiB, `off` of them off the device.
+void dense_layers_where_they_run() {
+  constexpr int kLayers = 8;
+  constexpr uint64_t kLayerBytes = 64 * kMiB, kMlpBytes = 48 * kMiB;
+  ResourceManifest m;
+  std::vector<int> ids;
+  std::vector<DenseCpuFit> fits;
+  for (int i = 0; i < kLayers; ++i) {
+    ids.push_back(add(&m, ObjectKind::dense_weights, OwnerKind::layer, i, kLayerBytes));
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.visit = st.physical_layer = i;
+    st.rows = 1;
+    st.uses = {StepUse{ids.back(), 0, kLayerBytes}};
+    m.steps.push_back(st);
+    DenseCpuFit f;
+    f.physical_layer = i;
+    f.mlp_bytes = kMlpBytes;
+    f.mlp_flops_per_row = 4.0 * double(kMlpBytes);
+    f.hidden = 2048;
+    f.executable = f.bit_exact = true;
+    fits.push_back(f);
+  }
+  m.visits = kLayers;
+  const EstimateWorkForStepFn work = [](const ResourceManifest&, int, int rows, int64_t) {
+    StepWorkEstimate w;
+    w.weight_read_bytes = double(kLayerBytes);
+    w.compute_flops = 4.0 * std::max(rows, 1) * double(kLayerBytes);
+    return w;
+  };
+  HardwareSpeeds sp = speeds();
+  sp.cpu_cold_flops_per_ms = 4.0 * sp.cpu_cold_bytes_per_ms * 6.0;  // the CPU's FLOPs bound it past 6 rows
+  WalkPlan wp;
+  wp.keep.assign(m.objects.size(), Keep::resident);
+  std::vector<ObjectLocation> locs(m.objects.size(), ObjectLocation::resident);
+  const auto price = [&](int rows) {
+    return price_decode_round({&m, &wp, &locs, work, nullptr, &sp, &fits}, rows, 64).ms;
+  };
+  const double res4 = price(4), res16 = price(16);
+  for (int i = 0; i < 4; ++i) {
+    wp.keep[size_t(ids[size_t(i)])] = Keep::host_read;
+    locs[size_t(ids[size_t(i)])] = ObjectLocation::host_compute;
+  }
+  const double cpu1 = price(1), cpu4 = price(4), cpu8 = price(8), cpu16 = price(16);
+  const double mlp = double(kMlpBytes) / sp.cpu_cold_bytes_per_ms;
+  check(cpu4 - res4 > 3.5 * mlp && cpu4 - res4 < 6.0 * mlp,
+        "four MLPs on the CPU: the round waits for each (" + ms(cpu4) + " against " + ms(res4) + ", " + ms(mlp) +
+            " an MLP)");
+  check(cpu4 - cpu1 < 0.1 * cpu1 && cpu16 - cpu8 > 4.0 * mlp && cpu16 - cpu8 > 4.0 * (cpu8 - cpu4) / 4.0,
+        "flat in the rows while the CPU's memory bounds it, then a step up a row (" + ms(cpu1) + ", " + ms(cpu4) +
+            ", " + ms(cpu8) + ", " + ms(cpu16) + " at 1, 4, 8, 16 rows)");
+  for (int i = 0; i < 4; ++i) {
+    wp.keep[size_t(ids[size_t(i)])] = Keep::streamed;
+    locs[size_t(ids[size_t(i)])] = ObjectLocation::streamed;
+  }
+  const double st4 = price(4), st16 = price(16);
+  check(st4 > res4 && std::fabs((st16 - st4) - (res16 - res4)) < 0.25 * st4,
+        "streamed layers: their copies, whatever the rows (" + ms(st4) + ", " + ms(st16) + " at 4, 16 rows)");
+}
+
 void kv_follows_the_step_work() {
   const HardwareSpeeds sp = speeds();
   const Model x = make();
@@ -222,6 +284,7 @@ int main() {
   flyx::test::print_passes = true;
   skewed_experts_read_less();
   cold_experts_where_they_live();
+  dense_layers_where_they_run();
   kv_follows_the_step_work();
   nothing_without_inputs();
   return flyx::test::finish("decode_round_cost_test");

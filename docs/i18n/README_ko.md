@@ -36,6 +36,7 @@
 
 ## 뉴스
 
+- **`v0.4.2`** — Nemotron-H MoE(`Nemotron-3-Nano-30B-A3B`, Cascade-3), CUDA에서 Gemma 4 E2B/E4B 지원, 4-bit `--kv nvfp4` K/V 캐시(Muse Glimmer 1.5 기본 적용, 표준 및 QSA 어텐션 옵션 지원), 보정된 최선 우선 DFlash2 드래프트 트리, 공유 프리앰블 세션, 8–16 GB GPU에서 Muse Q4_K 실행, Blackwell TMA / NVFP4 / 플래시 프리필 / 정규화 커널 대폭 가속, RTX 5070 Ti / 5090 튜닝 테이블 업데이트.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B(비전, DFlash2 및 2-bit StrataFlux), CUDA에서 Gemma 4 어시스턴트 및 Gemma 4 / gpt-oss / MoE 배치 디코딩 지원, 기본 FP8 K/V, 밀집 및 MoE 오프로드용 CPU Q4_K 패널 하이브리드, Qwen4 / Muse / Strata 커널 대폭 가속, RTX 5070 Ti / 5090 / 4090 / H100 / A100 검증 튜닝 테이블 추가.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, 통합 페이징 오프로드 및 플래너, Qwen4/Blackwell 커널 대폭 가속, 시스템 텔레메트리 바, RTX 5060 / 5060 Ti / 5090 튜닝 테이블 업데이트.
 - **`v0.3.1`** — 16 GB 환경의 Qwen4-35B-A3B: 더 빠른 프롬프트 처리, 로딩, MTP 및 205–210 tok/s 인과 DFlash2.
@@ -91,7 +92,7 @@ GPU별 튜닝 테이블을 적용해 5종의 GPU에서 검증한 디코딩 속�
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** `flyx-0.4.1-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
+- **Windows:** `flyx-0.4.2-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh

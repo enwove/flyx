@@ -88,6 +88,8 @@ cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priori
 cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // cudaMemGetInfo, or the loader test's fault injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
 cudaError_t mem_get_info(size_t* free, size_t* total);
+// cudaDeviceSynchronize, or the loader test's fault injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t device_synchronize();
 // Mapped page-locked host memory (cudaHostAlloc, cudaHostAllocMapped), pages of the process's own registered as such
 // (cudaHostRegister, cudaHostRegisterMapped), the device's address of either (cudaHostGetDevicePointer), and whether the
 // current device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 0 on
@@ -300,8 +302,8 @@ struct BackendOptions {
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one, at most 16; explicit values capped
-  // at 64); wait_us: how long a round waits for them before computing those experts itself.
+  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one; at most 64, and the dense CPU MLPs'
+  // too); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
   // hybrid (mapped with part of gate|up on the CPU), 3 cpu (refused with paged weights); the option's exact is 1 or 2
@@ -363,10 +365,12 @@ struct BackendOptions {
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads less the lead's, at most HybridPool::kMaxThreads), and a RowPool's
-// (RowPool::default_threads, within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kMaxThreads), a RowPool's (RowPool::default_threads, within the
+// ledger's under a quota), and the dense MLPs' ColdPool's (all of the ledger's: the round waits for the MLP, and the
+// pool's caller is one of its threads).  runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
 int effective_hybrid_threads(const BackendOptions& o);
+int dense_cpu_mlp_threads(const BackendOptions& o);
 size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
@@ -593,6 +597,13 @@ struct RowNeeds {
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
   // (wide=auto)
   bool fp4 = false;
+  // any linear layer (target or drafter) NVFP4: a round set's scratch reserves the split TMA GEMM's partial sums
+  // (Scratch::fp4_parts = gemm_tuning_nvfp4_split_floats(tuning)) so split = 1 rules dispatch on hybrid, MoE, and
+  // GGML targets with NVFP4 drafters as well as pure NVFP4 stacks
+  bool fp4_lin = false;
+  // an MoE block's shared expert uses NVFP4 weights: shared_gu/shared_down can run on the main stream while
+  // gather_side copies into own.gathered, so fp4_parts must not share the transient pool with own.gathered
+  bool moe_shared_fp4 = false;
   bool dspark = false;
   // Where q8's 8-bit staging comes from, for the prefill workspace floor (prefill_workspace_minimum): a target
   // block's linears or expert banks (q8_target: what the file's own activations, and so a model's generic sizing,
@@ -701,6 +712,7 @@ struct PlanGraph {
   bool counted = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
   int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
+  uint64_t rounds = 0;    // the rounds sessions ran of it, each alone (plan_ran)
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room (make_room: unless no
 // round launches it again): that round runs without a graph instead, and the session tries no other capture for
@@ -1479,8 +1491,16 @@ struct flyx_seq {
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several
   // sequences that failed with work of it out on the batch's stream (launch_batch, which leaves each of its sequences
-  // unread_dropped too): its read reports this after its rounds before; a rewind, restore or snapshot load clears it.
+  // unread_dropped too): its read reports this where the round's entry would be, after the entries pending when it
+  // failed (failed_launch_after: read_no once those are read) and before any launched since; a rewind, restore or
+  // snapshot load clears it.
   std::string failed_launch;
+  unsigned long long failed_launch_after = 0;
+  void keep_failed_launch(const std::string& why) {
+    failed_launch = why;
+    failed_launch_after = read_no + pending.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && read_no >= failed_launch_after; }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
@@ -1546,7 +1566,7 @@ struct flyx_seq {
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
   float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
-  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c])
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c][0])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
@@ -1662,6 +1682,15 @@ struct flyx_seq {
   // The first position a rewind can return to: from there on, every ring still holds the window the row at that
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
+  // Whether the state after any token is its K/V alone, a cell a position: no gated delta net, ShortConv window, QSA
+  // index, or hidden ring, whose state at a position a later row replaces.  A prefill pass then keeps a checkpoint at
+  // any position inside it (snap_lag), and a rewind returns to any position the caches still hold (holds_position).
+  bool positional() const { return gdn.empty() && sconv.empty() && index_bufs.empty() && qsa_layers.empty() && !ring; }
+  // The most rows a prefill pass may run past a position whose state it keeps (seq_limits' max_snap_lag); 0: none kept.
+  int snap_lag() const { return m->prefill_align > 1 || positional() ? ring_snap_cap : 0; }
+  // Whether the state after `pos` tokens, `pos` before the sequence's own position, is still all there.  Not with a
+  // hidden ring (the MTP and DSpark drafters' input, its last kHring rows).
+  bool holds_position(int pos) const;
   double round_wait_us = 0;            // moving average of the waits for round results
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
@@ -1684,10 +1713,11 @@ struct flyx_seq {
     uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
-  // Bumped where the session's history is replaced (reset_state, a whole snapshot_load) after it held one: its round
-  // graphs and its batch graphs captured before are captured again at their next launch.  A graph captured in a
-  // session's last conversation and replayed in its next, far past the position it was captured at, lost the GPU's
-  // context under heavy expert offload with several sessions (illegal address), though no epoch had moved (#431).
+  // Bumped where the session's history is replaced (reset_state, a rewind to before its last rounds, a whole
+  // snapshot_load) after it held one: its round graphs and its batch graphs captured before are captured again at their
+  // next launch.  A graph captured in a session's last conversation and replayed in its next, far past the position it
+  // was captured at, lost the GPU's context under heavy expert offload with several sessions (illegal address), though
+  // no epoch had moved (#431).
   uint64_t restart_gen = 0;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
   // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
@@ -1802,13 +1832,17 @@ struct flyx_seq {
   // Lazy per-slot pinned host slabs for recurrent checkpoints: accounted in dry_host_bytes
   // upfront for budgeting, allocated on first checkpoint(c) so sessions that never fill all slots avoid
   // pinning hundreds of MB of host RAM at session creation.
-  size_t ckp_slot_bytes = 0;
-  unsigned char* ckp_arena[FLYX_CHECKPOINTS]{};
-  // A checkpoint whose rings' sinks and windows are still to be copied to host memory (runtime/runner.cpp: late_*):
-  // checkpoint() copies the recurrent state at once and leaves the rings' part for the request's end, so that
-  // neither a reply's first token nor its rounds wait for it.  `pos`: the checkpoint's position.  The rings hold what
-  // it copies until a row at pos + ckp_room is written (window_ring_keeps: the rounds and passes from pos write the
-  // slots past the window), and no launch writes that far while it is still to copy (late_before).
+  size_t ckp_slot_bytes = 0;  // a slot's most (checkpoint_slot_bytes)
+  struct CkpArena {
+    unsigned char* at = nullptr;
+    int positions = -1;  // the furthest checkpoint it has room for; -1: not laid out yet
+  };
+  CkpArena ckp_arena[FLYX_CHECKPOINTS][2]{};  // CkpPart::now's, CkpPart::late's (ensure_checkpoint_slot)
+  // A checkpoint whose rings' sinks and windows are still the rings' alone (runtime/runner.cpp: late_*): checkpoint()
+  // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
+  // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +
+  // ckp_room is written (window_ring_keeps: the rounds and passes from pos write the slots past the window) or one
+  // before pos, and no launch writes there while it is still to copy (late_before).
   struct LateCopy {
     bool on = false;
     int pos = 0;
@@ -2476,6 +2510,7 @@ int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
 int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
                               uint64_t* carried_bytes_per_row);
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);
+void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
 void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
@@ -2565,6 +2600,7 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 // A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
 // gather_flips as the caller read them ahead of the capture.
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
+void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
 size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
@@ -2584,13 +2620,15 @@ void sleep_us(int64_t us);
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
-// Testing: the next round of several sequences that runs its rows together and comes to `point` fails there, once,
-// as a driver call refused there would.  kBatchFaultRows: the launch of its rows, their graph's or the first of
-// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case the round
-// is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences'
-// own launches): behind those launches after the rows, each sequence's accept and commit out and its ring entry not
-// copied.  kBatchFaultDone: behind the round's last launch, at its events.  kBatchFaultNone: none.
-enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
+// Testing: the next round of several sequences that comes to `point` fails there, once, as a driver call refused
+// there would.  Of a round that runs its rows together: kBatchFaultRows: the launch of its rows, their graph's or
+// the first of their kernels (a graph of the whole round refused: nothing of the round is out; in every other case
+// the round is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their
+// sequences' own launches): behind those launches after the rows, each sequence's accept and commit out and its ring
+// entry not copied.  kBatchFaultDone: behind the round's last launch, at its events.  Of a round that runs its
+// sequences one after the other (launch_serial_batch): kBatchFaultSerial: ahead of the submission of a sequence
+// after the first, nothing of that sequence's round out.  kBatchFaultNone: none.
+enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone, kBatchFaultSerial };
 void batch_fault_for_test(int point);
 // What a round of several sequences asks of a batch (regions/batch.cpp shares_round): a request under a relaxed
 // acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
@@ -2610,10 +2648,10 @@ int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
 // A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
 // plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
-// Pre-capture and instantiate the session's primary greedy round graphs (adaptive and widest lookup, or plain when
-// non-adaptive) once the session is opened under a ready decode layout, keeping them inside the session's budgeted
-// graph room so request 0's first decode rounds launch directly from graph without a cold-start capture stall.
-void prewarm_round_graphs(flyx_seq* s);
+// Captures and instantiates the next round graph the session is likely to run (greedy; the plans the model's sessions
+// ran most first) under a ready decode layout, inside the session's budgeted graph room, so that its first decode
+// rounds launch from a graph without a capture's stall.  False: it holds them all, or takes no more.
+bool prewarm_round_graph(flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);
 int read_logits(flyx_seq* s, int32_t row, float* out);
@@ -2622,6 +2660,8 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n);
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
+int seq_commit(flyx_seq* s, int32_t positions, int32_t checkpoints);
+void checkpoint_drop(flyx_seq* s, int32_t c);
 int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).

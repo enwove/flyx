@@ -4,11 +4,13 @@
 // (Generation::unified_prepare_prefill_pass, every later pass) share, and that pricing can walk pass by pass.
 //
 // The rules are the unified prefill's own: the plan's pass width, capped by --prefill-chunk and (only past the load's
-// base pass, prefill_base) by seq_limits' max_rows; a checkpoint cut ends a pass unless the backend keeps the state
-// there (an alignment above 1, the cut on the pass's last aligned row or a lone cut with prefill_snapshot, no further
-// back than seq_limits' max_snap_lag), then the pass crosses it; past a fresh prefill's last cut every pass is longer
-// than a round's rows (FreshPasses, Session::first_long_pass); a pass narrower than a layer-major sub-batch is
-// pass-major. Positions are absolute. A continuation begins at its state's position without rounding down.
+// base pass, prefill_base) by seq_limits' max_rows; past a fresh prefill's last restart every pass is longer than a
+// round's rows (FreshPasses, Session::first_long_pass); a checkpoint cut ends a pass unless the backend keeps the state
+// there (the cut on the pass's last aligned row short of its end, a lone cut with prefill_snapshot, or each of them
+// with keeps_any, no further back than seq_limits' max_snap_lag), then the pass crosses it; where passes are longer
+// than a round's rows, a cut that would end one shorter is passed over, no state kept there; a pass narrower than a
+// layer-major sub-batch is pass-major. Positions are absolute. A continuation begins at its state's position without
+// rounding down.
 //
 // Plain owned data in and out: no backend calls, clocks, spans or references, so a WorkBatch may carry the inputs and
 // be copied or cached.  seq_limits are read through a caller's reader only where a pass needs them.
@@ -18,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "core/plan/hand_plan.h"
@@ -35,15 +38,24 @@ struct PrefillPassLimits {
 // Called at most once a split, only where a pass needs seq_limits and the inputs carry none.
 using PrefillPassLimitsReader = std::function<PrefillPassLimits()>;
 
+// Checkpoint cuts, ascending.
+struct PrefillCuts {
+  static constexpr int kMax = 4;  // up to 2 explicit message cuts + 2 dynamic divergence cuts
+  int count = 0;
+  std::array<int64_t, kMax> at{};
+  std::span<const int64_t> all() const { return {at.data(), size_t(count)}; }
+};
+
 // Everything besides the solved shape that decides where the passes end.
 struct PrefillPassInputs {
-  static constexpr int kMaxCuts = 4;  // up to 2 explicit message cuts + 2 dynamic divergence cuts
+  static constexpr int kMaxCuts = PrefillCuts::kMax;
   int64_t begin = 0;                  // absolute position of the first remaining row (the state's position)
   int64_t end = 0;                    // absolute prompt end (exclusive)
   int align = 1;                      // prefill_align
   int explicit_chunk = 0;             // --prefill-chunk (0: none)
   int base_chunk = 0;                 // the load's pass, prefill_base (0: explicit_chunk stands for it)
   bool prefill_snapshot = false;      // the backend takes prefill_snapshot
+  bool keeps_any = false;             // it still holds the state at any cut the pass crossed once the pass has run
   int64_t fresh_cut = 0;              // FreshPasses::cut
   int64_t fresh_last = -1;            // FreshPasses::last (< 0: none)
   int cut_count = 0;
@@ -61,23 +73,27 @@ struct PrefillPass {
   int rows = 0;
   interfaces::ManifestOrder order = interfaces::ManifestOrder::pass_by_pass;
   int sub_rows = 0;      // layer-major sub-batch rows (< rows), 0 pass-major
-  int64_t crossed = -1;  // the cut inside (pos, end()) whose state the backend keeps (prefill_snapshot), else -1
+  PrefillCuts crossed;   // the cuts inside (pos, end()) whose state the backend keeps: at most one without keeps_any
   bool last = false;     // ends at the prompt's end
   bool narrowed = false;  // fewer rows than the plan's pass: bound with its own shape, never the plan's
   int64_t end() const { return pos + rows; }
-};
-
-// Where a split stands: the next pass starts at `pos`; `cut` skips the cuts at or before it.
-struct PrefillPassCursor {
-  int64_t pos = 0;
-  int cut = 0;
-  int index = 0;
 };
 
 enum class PrefillSplitStatus : uint8_t {
   ok,
   needs_limits,  // a pass needs seq_limits: none in the inputs and no reader
   invalid,       // inputs or the cover refused (*err says which)
+};
+
+// Where the pass from `pos` ends that would take the rows up to `end`, `width` the most any pass takes, and the cuts it
+// crosses.  needs_limits: seq_limits decide and `in` carries none (nothing written).
+PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, int width, int64_t* end,
+                                    PrefillCuts* crossed);
+
+// Where a split stands: the next pass starts at `pos`.
+struct PrefillPassCursor {
+  int64_t pos = 0;
+  int index = 0;
 };
 
 class PrefillPassSplit {
@@ -88,7 +104,7 @@ class PrefillPassSplit {
   static PrefillSplitStatus make(PrefillPassInputs in, const HandPlanShape& planned,
                                  const PrefillPassLimitsReader& read_limits, PrefillPassSplit* out, std::string* err);
 
-  PrefillPassCursor start() const { return {in_.begin, 0, 0}; }
+  PrefillPassCursor start() const { return {in_.begin, 0}; }
   // The pass at *cursor, advancing it; false at the end.  No allocation.
   bool next(PrefillPassCursor* cursor, PrefillPass* out) const;
   PrefillPass first() const;

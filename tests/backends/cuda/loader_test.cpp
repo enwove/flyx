@@ -88,6 +88,11 @@ int registered_at_host_forced = -1;
 // The device's memory query (cudaMemGetInfo, gpu_memory's first call) refused the next this many times, its error left
 // as the runtime's last, as a driver's refusal leaves it.
 int mem_info_refusals = 0;
+// The waits of the shared prefill buffers' resize (device_synchronize): the 1-indexed one that answers `sync_error`
+// once the device has waited (0 = none), as WDDM answers a wait while the machine's memory is short.
+int sync_calls = 0;
+int sync_fail_at = 0;
+cudaError_t sync_error = cudaSuccess;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -110,6 +115,9 @@ void reset_resource_faults() {
   device_pointer_moved = false;
   registered_at_host_forced = -1;
   mem_info_refusals = 0;
+  sync_calls = 0;
+  sync_fail_at = 0;
+  sync_error = cudaSuccess;
 }
 
 // Whether this device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 1 on
@@ -252,6 +260,73 @@ void oom_paths() {
   room_error = true;
   require(seq_size(&m, &layout, &size) == -1, "other arena errors retain their status");
   room_error = false;
+}
+
+// The shared prefill buffers when a resize of them fails after the driver made it: a narrower plan gives granules
+// back in place, the device's wait after that answers out of memory (as WDDM answers a wait while the machine's
+// memory is short) and the rows the buffers had are refused their room.  The model keeps the buffers of the rows it
+// records, so a plan of those rows, which lowers with no resize, runs passes whose tokens and residual rows lie
+// apart: the two writes of such a pass (prefill_ex's tokens, its kernels' rows) leave the tokens whole.
+void prefill_rows_after_failed_resize() {
+  if (!vmm_supported()) {
+    std::printf("  skip prefill_rows_after_failed_resize: the driver maps no memory\n");
+    return;
+  }
+  constexpr int kRows = 1024, kFewer = 32;
+  flyx_bmodel m;
+  m.hidden = 4096;  // 16 MiB of residual rows at 1,024 rows: granules that 32 rows give back
+  m.vocab = m.need.k_max = 64;
+  flyx_node node{FLYX_NODE_COMMIT, 0, 0};
+  flyx_program wide{FLYX_PHASE_PREFILL, 0, kRows, 1, &node};
+  flyx_program narrow = wide;
+  narrow.max_rows = kFewer;
+  flyx_plan* plan = nullptr;
+  require(lower(&m, &wide, &plan) == 0 && plan && m.prefill_rows == kRows, "shared prefill buffers of 1,024 rows");
+  plan_free(plan);
+  plan = nullptr;
+  const void* const base = m.prefill_vmm->data();
+  const size_t mapped = m.prefill_vmm->mapped_bytes();
+  require(prefill_carried_bytes(&m, kFewer, LayerMajor{}, nullptr) + vmm_granularity() <= mapped,
+          "32 rows take fewer granules than 1,024");
+
+  // Of the resize's two waits, the one after the buffers changed fails; the retry of 1,024 rows asks for room once.
+  reset_resource_faults();
+  sync_fail_at = 2;
+  sync_error = cudaErrorMemoryAllocation;
+  refuse_room = true;
+  const size_t rooms = room_calls;
+  const int rc = lower(&m, &narrow, &plan);
+  const int waits = sync_calls;
+  refuse_room = false;
+  reset_resource_faults();
+  require(rc == FLYX_ERR_OOM && !plan && !device_lost() && waits == 2 && room_calls == rooms + 1,
+          "a narrower plan refused at its resize's last wait, the rows the buffers had refused their room");
+  require(m.prefill_rows == kRows && m.prefill_vmm->data() == base && m.prefill_vmm->mapped_bytes() == mapped &&
+              m.prefill_vmm_ptr == base && m.prefill_bytes == mapped &&
+              m.prefill_vmm_bytes.load(std::memory_order_relaxed) == mapped,
+          "the buffers of 1,024 rows stay where they were mapped, and their record with them");
+
+  require(lower(&m, &wide, &plan) == 0 && plan && sync_calls == 0, "a plan of the rows recorded lowers with no resize");
+  const RowBufs& b = m.prefill_bufs;
+  const size_t token_bytes = size_t(kRows) * sizeof(int), row_bytes = size_t(kRows) * m.hidden * sizeof(float);
+  const auto at = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  require(b.tokens && b.choice && b.x && at(b.tokens) >= at(base) && at(b.x) + row_bytes <= at(base) + mapped,
+          "the buffers of the rows recorded lie in the mapping");
+  std::vector<int> tokens(kRows), got(kRows);
+  std::iota(tokens.begin(), tokens.end(), 1);
+  CK(cudaMemcpy(b.tokens, tokens.data(), token_bytes, cudaMemcpyHostToDevice));
+  CK(cudaMemset(b.x, 0xff, row_bytes));
+  CK(cudaMemcpy(got.data(), b.tokens, token_bytes, cudaMemcpyDeviceToHost));
+  size_t changed = 0;
+  for (int i = 0; i < kRows; ++i) {
+    if (got[size_t(i)] != tokens[size_t(i)]) ++changed;
+  }
+  const size_t token_room = at(b.choice) - at(b.tokens);
+  require(token_room >= token_bytes && changed == 0,
+          ("1,024 rows recorded after a resize refused late: " + std::to_string(token_room) +
+           " B carved for their tokens, " + std::to_string(changed) + " tokens changed by their rows")
+              .c_str());
+  plan_free(plan);
 }
 
 // NVML's figures as gpu_memory makes them the device's free and total memory on Windows: the total less what the
@@ -1017,6 +1092,178 @@ void round_planes_placement() {
                       "the arena as the dry run sized it");
               seq_free(seq);
             }
+}
+
+// Any model with an NVFP4 linear (target OR drafter) carves Scratch::fp4_parts inside seq_bytes when the GPU table
+// names a split rule, and dispatches gemm_fp4_tma(split = 1) with 0-ULP bit-identity against whole-tile TMA; a model
+// with no NVFP4 linears carves 0 bytes.
+void nvfp4_drafter_fp4_parts() {
+  CK(cudaSetDevice(0));
+  uint8_t dummy_q = 0;
+  bf16 dummy_w = 0;
+  const int sku = gemm_tuning_named("rtx5070ti");
+  require(sku >= 0, "rtx5070ti table present");
+  const size_t expected_floats = gemm_tuning_nvfp4_split_floats(sku);
+
+  auto make_model = [&](bool with_nvfp4_drafter, int use_sku = -1) {
+    BackendOptions options;
+    options.kernels.tuning = use_sku >= 0 ? use_sku : sku;
+    auto m = std::make_unique<flyx_bmodel>(options);
+    m->hidden = 512;
+    m->vocab = 4096;
+    m->wide_rows = FLYX_MAX_ROWS;
+    m->states.kv = {KvSpec{1, 2, 64}};
+    // Non-NVFP4 target: bf16 attention + MoE block (so RowNeeds::fp4 is false).
+    AttnBlock attn;
+    attn.hidden = 512;
+    attn.nh = 8;
+    attn.nkv = 2;
+    attn.hd = 64;
+    attn.w_in.w = &dummy_w;
+    attn.w_out.w = &dummy_w;
+    attn.kv = 0;
+    m->blocks.push_back(std::move(attn));
+    MoeBlock moe;
+    moe.hidden = 512;
+    moe.inter = 512;
+    moe.n_experts = 8;
+    moe.top_k = 2;
+    moe.router.w = &dummy_w;
+    m->blocks.push_back(std::move(moe));
+    if (with_nvfp4_drafter) {
+      DFlashLayer dl;
+      dl.w_qkv.q = &dummy_q;
+      dl.w_o.q = &dummy_q;
+      dl.w_gu.q = &dummy_q;
+      dl.w_down.q = &dummy_q;
+      m->blocks.push_back(std::move(dl));
+      DFlashBlock df;
+      df.hidden = 512;
+      df.nh = 8;
+      df.nkv = 2;
+      df.hd = 64;
+      df.inter = 512;
+      df.block = 8;
+      df.n_taps = 1;
+      df.target_hidden = 512;
+      df.first_layer = 2;
+      df.n_layers = 1;
+      df.fc.q = &dummy_q;
+      df.ctx.q = &dummy_q;
+      m->blocks.push_back(std::move(df));
+    }
+    m->need = row_needs(m.get());
+    return m;
+  };
+
+  // 1. Non-NVFP4 model without NVFP4 drafter: neither fp4 nor fp4_lin; 0 fp4_parts bytes.
+  {
+    auto m = make_model(false);
+    require(!m->need.fp4 && !m->need.fp4_lin, "non-NVFP4 model sets neither fp4 nor fp4_lin");
+    const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+    flyx_seq_size sz{};
+    require(seq_size(m.get(), &layout, &sz) == 0, "dry seq_size (no NVFP4)");
+    flyx_seq* seq = nullptr;
+    require(seq_new_in(m.get(), &layout, &seq) == 0 && seq, "live seq_new_in (no NVFP4)");
+    require(!seq->own.scratch.fp4_parts && seq->own.scratch.fp4_parts_cap == 0,
+            "no NVFP4 linears -> zero fp4_parts allocated");
+    require(seq->dev_arena_off == seq->dev_arena_cap, "no-NVFP4 arena matches dry size");
+    seq_free(seq);
+  }
+
+  // 2. Non-NVFP4 target + NVFP4 drafter: fp4 is false, fp4_lin is true; fp4_parts carved inside seq_bytes,
+  //    and gemm_fp4_tma(split = 1) dispatches using sc.fp4_parts with 0-ULP bit-identity against split = 0.
+  {
+    auto m = make_model(true);
+    require(!m->need.fp4 && m->need.fp4_lin, "non-NVFP4 target + NVFP4 drafter sets fp4=false, fp4_lin=true");
+    const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+    flyx_seq_size sz{};
+    require(seq_size(m.get(), &layout, &sz) == 0, "dry seq_size (NVFP4 drafter)");
+    flyx_seq* seq = nullptr;
+    require(seq_new_in(m.get(), &layout, &seq) == 0 && seq, "live seq_new_in (NVFP4 drafter)");
+    const Scratch& sc = seq->own.scratch;
+    require(sc.fp4_parts_cap == expected_floats && (expected_floats > 0) == (sc.fp4_parts != nullptr),
+            "NVFP4 drafter carves exact table fp4_parts capacity");
+    require(seq->dev_arena_off == seq->dev_arena_cap, "NVFP4 drafter arena matches dry seq_bytes");
+    if (expected_floats > 0) {
+      const uintptr_t lo = reinterpret_cast<uintptr_t>(seq->dev_arena);
+      const uintptr_t hi = lo + seq->dev_arena_cap;
+      const uintptr_t fp = reinterpret_cast<uintptr_t>(sc.fp4_parts);
+      const uintptr_t lg = reinterpret_cast<uintptr_t>(seq->logits);
+      require(fp >= lo && fp + expected_floats * sizeof(float) <= hi,
+              "fp4_parts lies inside seq_bytes device arena");
+      require(sc.fp4_parts == seq->cz && (fp >= lg + size_t(16) * m->vocab * sizeof(float) ||
+                                          fp + expected_floats * sizeof(float) <= lg),
+              "fp4_parts aliases cz+ci cleanly disjoint from logits");
+    }
+    // 3. Real-sized vocab (202048): cz+ci >= fp4_parts -> 0 extra bytes in seq_bytes vs a table with split_floats=0.
+    {
+      const int sku_nosplit = gemm_tuning_named("rtx5090");
+      require(sku_nosplit >= 0 && gemm_tuning_nvfp4_split_floats(sku_nosplit) == 0,
+              "rtx5090 table has zero split_floats");
+      auto m_split = make_model(true, sku);
+      auto m_nosplit = make_model(true, sku_nosplit);
+      m_split->vocab = m_nosplit->vocab = 202048;
+      const flyx_seq_layout l_big{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+      flyx_seq_size sz_split{}, sz_nosplit{};
+      require(seq_size(m_split.get(), &l_big, &sz_split) == 0 && seq_size(m_nosplit.get(), &l_big, &sz_nosplit) == 0,
+              "dry seq_size at vocab 202048");
+      require(sz_split.device == sz_nosplit.device,
+              "fp4_parts adds 0 extra device bytes on real-sized vocab (reuses cz+ci)");
+    }
+    if (expected_floats > 0 && gemm_fp4_tma_supported()) {
+      constexpr int N = 512, K = 512, rows = 12;
+      const Fp4Config cfg_whole{128, 8, 1, 8, 4, 128, 8, 3, 0, 0};
+      const Fp4Config cfg_split{128, 8, 1, 8, 4, 128, 8, 3, 1, 0};
+      const size_t parts = gemm_fp4_tma_split_floats(N, rows, cfg_split);
+      require(parts > 0 && parts <= sc.fp4_parts_cap, "test shape fits in carved fp4_parts");
+      std::vector<bf16> h_x(size_t(rows) * K);
+      std::vector<uint8_t> h_q(size_t(N) * K / 2);
+      std::vector<uint8_t> h_s(size_t(N) * K / 16);
+      std::vector<float> h_rs(N);
+      for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = float_to_bf16(0.25f * float((int(i * 17 % 29) - 14)) / 14.f);
+      for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = uint8_t((i * 73 + 19) & 0xff);
+      for (size_t i = 0; i < h_s.size(); ++i) h_s[i] = uint8_t(0x38 + (i % 7));
+      for (int i = 0; i < N; ++i) h_rs[i] = 0.5f + 0.01f * float(i % 13);
+      bf16* d_x = nullptr;
+      uint8_t *d_q = nullptr, *d_s = nullptr;
+      float *d_rs = nullptr, *d_yw = nullptr, *d_ys = nullptr;
+      CK(cudaMalloc(&d_x, h_x.size() * sizeof(bf16)));
+      CK(cudaMalloc(&d_q, h_q.size()));
+      CK(cudaMalloc(&d_s, h_s.size()));
+      CK(cudaMalloc(&d_rs, h_rs.size() * sizeof(float)));
+      CK(cudaMalloc(&d_yw, size_t(rows) * N * sizeof(float)));
+      CK(cudaMalloc(&d_ys, size_t(rows) * N * sizeof(float)));
+      CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_s, h_s.data(), h_s.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_rs, h_rs.data(), h_rs.size() * sizeof(float), cudaMemcpyHostToDevice));
+      Launch L{};
+      L.st = seq->st;
+      L.scratch = &seq->own.scratch;
+      L.opt = &m->opt.kernels;
+      require(gemm_fp4_tma(d_x, d_q, d_s, d_rs, N, K, d_yw, N, rows, false, cfg_whole, L),
+              "gemm_fp4_tma(split=0) launches");
+      CK(cudaMemsetAsync(sc.fp4_parts, 0xff, parts * sizeof(float), seq->st));
+      require(gemm_fp4_tma(d_x, d_q, d_s, d_rs, N, K, d_ys, N, rows, false, cfg_split, L),
+              "gemm_fp4_tma(split=1) launches");
+      std::vector<uint32_t> yw(size_t(rows) * N), ys(size_t(rows) * N), pbits(parts);
+      CK(cudaMemcpyAsync(yw.data(), d_yw, yw.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, seq->st));
+      CK(cudaMemcpyAsync(ys.data(), d_ys, ys.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, seq->st));
+      CK(cudaMemcpyAsync(pbits.data(), sc.fp4_parts, parts * sizeof(uint32_t), cudaMemcpyDeviceToHost, seq->st));
+      CK(cudaStreamSynchronize(seq->st));
+      require(yw == ys, "NVFP4 drafter split=1 TMA output is 0-ULP bit-identical to whole-tile TMA");
+      const bool wrote_parts = std::any_of(pbits.begin(), pbits.end(), [](uint32_t v) { return v != 0xffffffffu; });
+      require(wrote_parts, "NVFP4 drafter split=1 TMA wrote partial sums into Scratch::fp4_parts (no silent fallback)");
+      cudaFree(d_x);
+      cudaFree(d_q);
+      cudaFree(d_s);
+      cudaFree(d_rs);
+      cudaFree(d_yw);
+      cudaFree(d_ys);
+    }
+    seq_free(seq);
+  }
 }
 
 // A session's page-locked shortfall (flyx_seq_size::pinned_short, ABI 81) is against the live pinned budget only: an
@@ -5966,6 +6213,12 @@ cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total) {
   return cudaMemGetInfo(free, total);
 }
 
+cudaError_t test_cuda_device_synchronize() {
+  const cudaError_t e = cudaDeviceSynchronize();
+  ++sync_calls;
+  return sync_fail_at > 0 && sync_calls == sync_fail_at ? sync_error : e;
+}
+
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {
   if (registered_at_host_forced >= 0) return *yes = registered_at_host_forced, cudaSuccess;
   return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
@@ -6394,11 +6647,13 @@ int main(int argc, char** argv) {
     graph_host_copies();
     single_row_bank_and_gather();
     oom_paths();
+    prefill_rows_after_failed_resize();
     resource_oom_and_retry();
     memory_figures();
     pieces_and_alias();
     arena_packing();
     round_planes_placement();
+    nvfp4_drafter_fp4_parts();
     explicit_pinned_cap_sessions();
     pinned_commit_bound();
     quantized_bytes(DraftQuant::kQ8);

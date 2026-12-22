@@ -167,6 +167,11 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int
 bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_end, cudaStream_t stream,
                             bool lock_prefill = false);
 
+// Maps device pages for the first `positions` positions of the K/V planes of a sequence no plan was published for yet:
+// the first plan of its own finds them held, and a snapshot loaded before it goes there rather than to host memory.  At
+// most about `granules` a call; true while more are to be mapped.
+bool commit_paged_kv(const flyx_bmodel* m, const flyx_seq* s, int64_t positions, size_t granules);
+
 // After the caller has synchronized every GPU stream touching `s` (reset, rewind, restore, seq_free), unmap any
 // resident or host tail granules strictly past `max(active_pos, 1)` slots (preserving granule 0 on active objects).
 bool trim_paged_kv_tail(const flyx_bmodel* m, flyx_seq* s, int64_t active_pos);

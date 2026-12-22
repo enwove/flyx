@@ -184,7 +184,10 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
   const bool own = own_layout_of(s);
   for (size_t ki = 0; ki < s->kv.size(); ++ki) {
     KvBuf& kb = s->kv[ki];
-    if (kb.paged_visit != visit || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    if (kb.paged_visit != visit &&
+        std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) == kb.paged_read_visits.end())
+      continue;
     if (own) require_own_planes(table, kb);  // this step's kernels address them next
     if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     uint8_t* k_base = resolve_live(kb.paged_k_id);
@@ -457,6 +460,7 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
   }
   if (any_ptr_changed) {
     const_cast<flyx_bmodel*>(m)->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    s->n_tree_kv = -1;  // a tree round's table holds these pointers (runner.cpp tree_kv_table): built again
   }
 }
 
@@ -841,6 +845,32 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
     ensure_span(sc.paged_obj_id, 0, win_bytes, /*allow_pageable=*/false);
   }
   return changed;
+}
+
+bool commit_paged_kv(const flyx_bmodel* m, const flyx_seq* s, int64_t positions, size_t granules) {
+  if (!m || !m->paged || !s) return false;
+  PagedRuntime& rt = *m->paged;
+  std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu);
+  if (rt.executor().in_pass()) throw std::logic_error("commit_paged_kv: a pass is running");
+  const ObjectTable& table = rt.objects();
+  const size_t granule = rt.device_pool().granule();
+  size_t mapped = 0;
+  std::vector<std::pair<size_t, size_t>> spans;
+  for (const KvBuf& kb : s->kv) {
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    const int64_t slots = std::min<int64_t>(kb.ring > 0 ? kb.ring : std::max(kb.cap, 1), positions);
+    for (const auto& [tid, scale_off] : {std::pair{kb.paged_k_id, kb.paged_k_scale_off},
+                                         std::pair{kb.paged_v_id, kb.paged_v_scale_off}}) {
+      if (rt.is_host_read_object(tid)) continue;
+      append_kv_active_spans(kb, slots, scale_off, spans);
+      for (const auto& [off, len] : spans) {
+        if (table.device_range_resident_or_bound(tid, off, len)) continue;
+        if (mapped >= granules) return true;
+        if (rt.grow_resident_span(tid, off, len)) mapped += (len + granule - 1) / granule;
+      }
+    }
+  }
+  return false;
 }
 
 bool trim_paged_kv_tail(const flyx_bmodel* m, flyx_seq* s, int64_t active_pos) {

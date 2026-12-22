@@ -36,6 +36,7 @@
 
 ## Noticias
 
+- **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B en CUDA, caché K/V `--kv nvfp4` de 4 bits (predeterminada en Muse Glimmer 1.5, opcional en atención estándar y QSA), árboles de borrador DFlash2 best-first calibrados, sesiones con preámbulo compartido, Muse Q4_K en GPUs de 8–16 GB, grandes mejoras de kernels Blackwell TMA / NVFP4 / flash-prefill / norm y tablas de ajuste actualizadas para RTX 5070 Ti / 5090.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (visión, DFlash2 y StrataFlux de 2 bits), asistente de Gemma 4 y decodificación por lotes de Gemma 4 / gpt-oss / MoE en CUDA, FP8 K/V predeterminado, híbrido de panel CPU Q4_K para descarga densa y MoE, grandes mejoras de kernels Qwen4 / Muse / Strata y tablas de ajuste verificadas para RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, descarga paginada y planificador unificados, grandes mejoras de kernels Qwen4/Blackwell, barra de telemetría del sistema y tablas de ajuste actualizadas para RTX 5060 / 5060 Ti / 5090.
 - **`v0.3.1`** — Qwen4-35B-A3B en 16 GB: prompts, cargas y MTP más rápidos, además de DFlash2 causal a 205–210 tok/s.
@@ -91,7 +92,7 @@ Velocidad de decodificación en tokens/s (`v0.4.1`, greedy, FP8 K/V), verificada
 
 Descarga la última versión desde [GitHub Releases](https://github.com/enwove/flyx/releases) — solo necesitas un controlador NVIDIA (≥ 580):
 
-- **Windows:** Haz doble clic en `flyx-0.4.1-windows-x86_64-cuda13.exe` (o ejecuta `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` en PowerShell). El servidor arranca y abre el panel web automáticamente (eligiendo otro puerto libre si `8080` está ocupado).
+- **Windows:** Haz doble clic en `flyx-0.4.2-windows-x86_64-cuda13.exe` (o ejecuta `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` en PowerShell). El servidor arranca y abre el panel web automáticamente (eligiendo otro puerto libre si `8080` está ocupado).
 - **Linux / WSL2:** Extrae el archivo y ejecuta:
 
 ```sh
