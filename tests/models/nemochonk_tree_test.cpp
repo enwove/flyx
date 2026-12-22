@@ -10,7 +10,8 @@
 //   - the drafter's two parts: its context (attention with its indexer, the nextn tensors, Nano's ffn_pre_exp_norm)
 //     and its layer (the experts, their latent weights and the shared expert beside them).  The MTP's experts are the
 //     drafter's: no expert group holds them, so neither the planner's cold layers nor an expert path ever sees them;
-//   - so every weight of the description is in one object;
+//   - so every weight of the description is in one object, and opened without the MTP's sidecar none is past the
+//     layers, which are the arrays' blocks with it or without;
 //   - the manifests of a prompt's passes and of rounds with and without the MTP state those objects, K and V objects of
 //     the session's slots on the attention layers alone, and on those layers' steps their DSA selection (a native
 //     indexer of one-token blocks keeping the file's attention.indexer.top_k) and the target cache it reads.
@@ -244,6 +245,11 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
   const Named n = by_name(d, int(body->children.size()));
   check(n.unknown.empty(), what + "every weight's name is a layer's, the MTP's, the embedding's or the head's" +
                                (n.unknown.empty() ? "" : ": not " + *n.unknown.begin()));
+  // Without the MTP no weight is past the layers: a tree a layer short would leave the last one's there.
+  check(mtp || n.drafter_names.empty(),
+        what + "no weight past the tree's layers without an MTP" +
+            (n.drafter_names.empty() ? "" : ": blk." + std::to_string(n.layers.size()) + "." +
+                                                *n.drafter_names.begin()));
   std::string kinds, want;
   for (size_t i = 0; i < n.layers.size(); ++i) {
     kinds += layer_kind(body->children[i]) + " ";
@@ -306,6 +312,15 @@ struct Flavour {
 const Flavour kFlavours[] = {{"nano", "M- M *E ME M *E ME M- "}, {"flash", "M- M *E ME ME M *E ME M- "}};
 constexpr int kTopK = 8;
 
+// Each layer of the tree of `m`: its mixer, then its FFN where it has one (layer_kind), a space after each.
+std::string tree_kinds(const interfaces::Model& m) {
+  std::string kinds;
+  if (const ModuleNode* tree = m.model_tree())
+    if (const ModuleNode* body = child(*tree, ModuleKind::sequence))
+      for (const ModuleNode& layer : body->children) kinds += layer_kind(layer) + " ";
+  return kinds;
+}
+
 void test_flavour(const std::string& dir, const Flavour& f) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/golden_nemochonk_" + f.name + ".json"));
   int sets = 0;
@@ -318,10 +333,7 @@ void test_flavour(const std::string& dir, const Flavour& f) {
     check(o.model != nullptr, what + "opens: " + o.error);
     if (!o.model) continue;
     check_tree(what, *o.model, /*mtp=*/true);
-    std::string kinds;
-    if (const ModuleNode* tree = o.model->model_tree())
-      if (const ModuleNode* body = child(*tree, ModuleKind::sequence))
-        for (const ModuleNode& layer : body->children) kinds += layer_kind(layer) + " ";
+    const std::string kinds = tree_kinds(*o.model);
     check(kinds == f.kinds, what + "the arrays' blocks: " + kinds);
     const flyx_model_desc& d = o.model->desc();
     for (int i = 0; i < d.n_blocks; ++i)
@@ -330,7 +342,10 @@ void test_flavour(const std::string& dir, const Flavour& f) {
     if (sidecars.empty()) continue;
     const Opened alone = open(trunk, {});  // the trunk's objects without a drafter's
     check(alone.model != nullptr, what + "opens without its sidecar: " + alone.error);
-    if (alone.model) check_tree(what + "without its sidecar: ", *alone.model, /*mtp=*/false);
+    if (!alone.model) continue;
+    check_tree(what + "without its sidecar: ", *alone.model, /*mtp=*/false);
+    const std::string alone_kinds = tree_kinds(*alone.model);
+    check(alone_kinds == f.kinds, what + "without its sidecar, the arrays' blocks: " + alone_kinds);
   }
   check(sets == 3, std::string(f.name) + ": its three file sets");
 }
