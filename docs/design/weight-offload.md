@@ -212,7 +212,10 @@ The ring is reserved where a pass can gather (`paged_pass_gather_layer`): a laye
 of GGML blocks without biases or adapters, which the prompt MMQ kernel reads through the tables with float32 down
 pairs (whatever layout a sequence is built under, for a prompt's layout may move the decode's experts off the device:
 every such layer). Its halves hold the copies of what 32 MiB holds of the largest such layer's projections, at least
-one copy; a model with no such layer, or `pass_gather=0`, reserves none.
+one copy; a model with no such layer, or `pass_gather=0`, reserves none. A wave's GEMM waits for its copies, so
+smaller halves mean more waves, each a short copy beside a short GEMM, and less of the copying hidden behind the
+GEMMs; once the copies of the experts a short or mid-length prompt touches run beside its GEMMs, a larger ring only
+keeps more memory in every sequence (`kPassGatherHalfBytes`).
 
 The planner prices each layer's prompt passes as they run (ABI 142). `cold_layer_caps` marks the layers whose passes
 copy (`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the
