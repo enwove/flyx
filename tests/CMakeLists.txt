@@ -789,7 +789,7 @@ add_test(NAME decode_cadence COMMAND decode_cadence_test)
 # Observe actual backend publications and reject a failed transition without retry.
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
-# Retired trace refusal and fresh-session preview.
+# Fresh-session prefill preview.
 add_test(NAME prefill_preview COMMAND prefill_preview_test ${ASSETS}/tiny.flyx)
 set_tests_properties(prefill_preview PROPERTIES FIXTURES_REQUIRED assets)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its

@@ -114,7 +114,18 @@ int main(int argc, char** argv) {
             std::string("CUDA refuses a retired option as unknown: ") + options);
       if (m) host->close(m);
     }
-    for (const char* options : {"expert_path=cpu", "expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
+    {
+      flyx_open_options oo{};
+      oo.options = "expert_path=cpu";
+      flyx_bmodel* m = nullptr;
+      const int rc = host->open(&desc, &oo, &m);
+      const std::string why = host->last_error();
+      check(rc != 0 && !m && why.find("bad value") != std::string::npos &&
+                why.find("expert_path") != std::string::npos,
+            "CUDA rejects expert_path=cpu: " + why);
+      if (m) host->close(m);
+    }
+    for (const char* options : {"expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
       flyx_open_options oo{};
       oo.options = options;
       flyx_bmodel* m = nullptr;
