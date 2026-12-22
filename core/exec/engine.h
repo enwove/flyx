@@ -17,9 +17,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/exec/committed_sessions.h"
 #include "core/exec/execution_loop.h"
+#include "core/exec/host_keep_monitor.h"
 #include "core/exec/kv_read_config.h"
+#include "core/exec/placement_options.h"
 #include "core/exec/plan_allocator.h"
+#include "core/exec/round_prices.h"
 #include "core/exec/seq_geometry.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -222,10 +226,6 @@ bool apply_recommended(const nlohmann::json& header, EngineOptions* o);
 bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
                                 uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
                                 uint64_t available_bytes);
-// The backend options of the unified load's opens: `options`, plus expert_load_caches=0 for the CUDA backend on the
-// unified manifest load, whose first published resource plan migrates every mapped expert layer into the paged runtime
-// and so frees load-time host copies of the device-resident expert pages unread (backends/cuda: cache_movable_pages,
-// migrate_weights).  An expert_load_caches the options already give is kept; any other backend or load is unchanged.
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.
 bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, const flyx_backend_api** api,
@@ -233,67 +233,6 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
-
-namespace exec {
-
-// Fixed bytes outside the shared pool, per committed session. The unified path fills both
-// positions from one dry build. Separate first/additional prices remain for legacy layouts.
-struct CommittedSessionBills {
-  bool known = false;        // the backend sized both (else nothing is pending: no bill is read as 0 bytes taken)
-  bool from_live = false;    // OWNER or OFF refused: both from the layout as given (FLYX_PAGED_KV_LIVE, as before)
-  uint64_t first_device = 0, additional_device = 0;
-  uint64_t first_pinned = 0, additional_pinned = 0;        // page-locked host bytes (flyx_seq_size::pinned)
-  uint64_t first_host = 0, additional_host = 0;            // all host bytes (flyx_seq_size::host)
-  uint64_t first_unmapped = 0, additional_unmapped = 0;    // host less host_mapped: the pageable ledger's part
-};
-CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const flyx_seq_size& off);
-
-// The committed sessions and what holds them now.  `leased` is the device ledger's session leases (one per Session
-// from reserve_session until its leases go back: made, or between its lease and the end of its build); `in_flight` is
-// Engine::session_allocations_ (a Session counts one from its lease until its build made the sequence, or until the
-// lease went back where none was made).  Engine::reserve_session takes the lease and counts it in flight in one step
-// under Engine::session_counts_mu_, and session_counts() reads both under it, so every lease read is either made or
-// counted in flight.  What changes outside that lock only lowers what counts as made: a refused build gives its lease
-// back before its count drops, and a build that made its sequence drops its count after noting its owner.
-struct SessionCounts {
-  int committed = 1;     // N = max(1, the load's session limit)
-  int leased = 0;
-  int in_flight = 0;
-  int paged_owners = 0;  // made sequences holding the paged K/V slots (Engine::note_paged_owner)
-};
-// Sessions a live figure (the device's free memory, the process's pinned usage, the RAM available) already holds:
-// leased less in flight (never a session leased or in flight taken as made).  A live figure read after the counts holds
-// each of them.  The one moment it counts one made that is not: a Session frees its sequence before its leases go back.
-int sessions_in_live_free(const SessionCounts& c);
-
-// What the committed sessions still take on each tier: N = max(1, committed), `counted` of them already in the
-// figure the bytes are taken from (plan::pending_session_bytes per tier), all at Bn once an owner holds the slots.
-struct PendingSessions {
-  int sessions = 0;  // N - counted, at least 0
-  bool owner_taken = false;
-  uint64_t device = 0, pinned = 0, host = 0, unmapped = 0;
-};
-PendingSessions pending_sessions(const CommittedSessionBills& bills, int committed, int counted, bool owner_taken);
-
-// The device bytes kept free under the sessions: --vram-reserve, the live allocator floor and the device's floor as
-// one bound (their larger, never a sum), through plan::paged_prefill_device_reserve.
-uint64_t session_device_reserve(uint64_t total, bool gpu_paged, int64_t user_reserve, uint64_t live_floor,
-                                uint64_t device_floor, uint64_t granularity);
-
-// The end of a unified load: its committed sessions against one live report (`in`: total, free, reserve, leased; the
-// bills and sessions are filled here from `bills` and `counts`, the sessions already in `free` not taken again).
-struct CommittedRoom {
-  plan::SessionRoomInputs in;  // as passed to plan::session_room
-  plan::SessionRoom room;
-  PendingSessions pending;     // the live tiers' pending sessions (device, pinned)
-  uint64_t need = 0;           // pending.device: room.need where any session is pending, else 0
-  uint64_t shortfall = 0;      // need past room.room (0 where unknown)
-  bool fits() const { return shortfall == 0; }
-};
-CommittedRoom committed_session_room(plan::SessionRoomInputs in, const CommittedSessionBills& bills,
-                                     const SessionCounts& counts);
-
-}  // namespace exec
 
 // What admission changes in the sessions there are: those at rest forecast as gone (their ids), with the pages and
 // arenas they hold now, and whether the request gets a session made for it.
@@ -360,58 +299,35 @@ class Engine {
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
-  const std::vector<int>& round_trunks() const { return round_trunks_; }
+  const std::vector<int>& round_trunks() const { return prices_.trunks; }
   // Whether drafter d drafts tree rounds (round_trees: one of its rounds is a tree).
   bool drafts_trees(int d) const {
     for (size_t i = 0; i < plans_.drafters.size(); ++i)
       if (plans_.drafters[i] == d && plans_.drafter_trees[i]) return true;
     return false;
   }
-  const std::vector<double>& round_ms() const { return round_ms_; }
-  const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
-  int round_ms_at() const { return round_ms_at_; }
+  const std::vector<double>& round_ms() const { return prices_.ms; }
+  const std::vector<double>& round_ms_per_token() const { return prices_.ms_per_token; }
+  int round_ms_at() const { return prices_.at; }
   // What this engine's sessions' trees gave a round beyond their trunks, their drafters' acceptance by position and
   // their lookup rounds': the means a session's estimates of them start from (SharedTokens, SpecController).
-  SharedTokens* round_tokens() const { return &round_tokens_; }
+  SharedTokens* round_tokens() const { return &prices_.tokens; }
   // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
   // a tree round launches with it, flyx_gen_params::tree_calibration).
-  TreeCalibration* tree_calibration() const { return &tree_calibration_; }
+  TreeCalibration* tree_calibration() const { return &prices_.trees; }
   // What the rounds and the lookup rounds cost at a context, learned from the rounds this engine's sessions read
   // (RoundCosts: round_ms() and lookup_ms() their start); null where EngineOptions::learn_costs is off, or with one
   // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
-  RoundCosts* round_costs() const { return opt_.learn_costs && costs_chosen_ ? &round_costs_ : nullptr; }
-  RoundCosts* lookup_costs() const { return opt_.learn_costs && costs_chosen_ ? &lookup_costs_ : nullptr; }
+  RoundCosts* round_costs() const { return opt_.learn_costs && prices_.chosen ? &prices_.round_costs : nullptr; }
+  RoundCosts* lookup_costs() const { return opt_.learn_costs && prices_.chosen ? &prices_.lookup_costs : nullptr; }
   // Whether the chooser has a cost for every round it may pick: one round (nothing to choose), or every round plan
   // timed at load (time_load_rounds) with costs chosen.  A chooser over untimed rounds would compare stand-ins.
-  bool round_costs_timed() const {
-    if (plans_.widths.size() <= 1 && plans_.given.empty()) return true;
-    return costs_chosen_ && round_timed_.size() == plans_.widths.size() &&
-           std::all_of(round_timed_.begin(), round_timed_.end(), [](bool timed) { return timed; });
-  }
+  bool round_costs_timed() const { return prices_.complete(plans_); }
   // The generations under way on this engine's sessions (Generation's lifetime, any thread: sessions may generate at
   // once through the C API), and a count of their beginnings and ends: a round's cost is learned only where its
   // generation was the only one from its launch to its read.
-  void generation_began() const {
-    std::lock_guard lock(generations_mu_);
-    generations_.fetch_add(1);
-    generation_epoch_.fetch_add(1);
-    bump_decode_state_epoch();
-  }
-  void generation_ended() const {
-    std::lock_guard lock(generations_mu_);
-    generations_.fetch_sub(1);
-    generation_epoch_.fetch_add(1);
-    bump_decode_state_epoch();
-  }
-  // Runs f where the caller's generation is the engine's only one, and no other begins until f returns (one that
-  // begins on another thread waits for it). Skip f when another generation is active.
-  template <class F>
-  bool while_sole_generation(F&& f) const {
-    std::lock_guard lock(generations_mu_);
-    if (generations_.load() != 1) return false;
-    f();
-    return true;
-  }
+  void generation_began() const { note_generation(+1); }
+  void generation_ended() const { note_generation(-1); }
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
@@ -422,7 +338,7 @@ class Engine {
   flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
-  const std::vector<double>& lookup_ms() const { return lookup_ms_; }
+  const std::vector<double>& lookup_ms() const { return prices_.lookup_ms; }
   flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
@@ -473,7 +389,7 @@ class Engine {
   void set_drafter_for_test(std::string drafter, std::string opt_drafter = {}) {
     drafter_ = std::move(drafter);
     opt_.drafter = std::move(opt_drafter);
-    cached_decode_round_width_ = compute_unified_decode_round_width();
+    decode_shape_.round_width = compute_unified_decode_round_width();
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
@@ -640,10 +556,10 @@ class Engine {
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
   // Count live sessions with paged state from successful creation through completed teardown.
   void note_paged_owner(bool live);
-  int paged_owners() const { return paged_owners_.load(std::memory_order_acquire); }
+  int paged_owners() const { return sessions_.owners(); }
   // The committed sessions and what holds them now (exec::SessionCounts): never waits on session_mu_, so a solve under
   // resource_plan_mu_ (prefill_budgets) reads them while an admission holding session_mu_ waits for that lock.
-  exec::SessionCounts session_counts() const;
+  exec::SessionCounts session_counts() const { return sessions_.counts(ledger_); }
   // Fixed session prices cached per layout and sizing epoch.
   exec::CommittedSessionBills committed_session_bills() const;
   void release_mapped(uint64_t bytes) {
@@ -663,14 +579,9 @@ class Engine {
     return host_pageable_budget_;
   }
   uint64_t host_unmapped_in_use() const { return pageable_ledger_.used(); }
-  plan::HostKeepProfile host_keep_profile() const {
-    std::lock_guard<std::mutex> lock(host_keep_mu_);
-    return host_keep_profile_;
-  }
-  const std::string& host_keep_key() const { return host_keep_key_; }
-  std::optional<os::HostMemory> begin_host_keep_measure(const plan::SessionPlan& plan);
-  void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
-  void observe_first_request(uint64_t snapshot_reserved = 0);
+  // What this load's first session and request took of the host memory past their plan: the sessions report to it.
+  exec::HostKeepMonitor& host_keep() { return host_keep_; }
+  plan::HostKeepProfile host_keep_profile() const { return host_keep_.profile(); }
   std::string memory_report() const;
   // ---- a request's plan (core/exec/request_plans.cpp) -------------
   static constexpr const char* kPlannerName = "unified paged resource planner";
@@ -728,16 +639,18 @@ class Engine {
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
   bool load_backend(std::string* err);
-  // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
-  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
+  // The round prices of the lowered plans (prices_), timed on the device (spec::time_rounds).
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
-  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
-  // calibration passes); RoundCosts::observe() refines every round's exact latency online during real generation.
+  // The same from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
+  // RoundCosts::observe() refines every round's exact latency online during real generation.
   bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
   void rebuild_dense_cpu_fits();
+  // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
+  // sequence must leave the device.
+  void begin_round_prices(int context);
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
@@ -765,48 +678,32 @@ class Engine {
   int compute_unified_decode_round_width() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
-  void reset_cached_load_options() {
-    drafter_ = "none";
-    cached_allow_host_compute_ = true;
-    cached_force_host_compute_ = false;
-    cached_disable_dense_cpu_ = false;
-    cached_dense_cpu_fits_.clear();
-    cached_explicit_pinned_mb_ = -1;
-    cached_decode_round_width_ = 0;
-    cached_widest_round_rows_ = 0;
-    cached_decode_pool_fragment_room_ = 0;
+  void note_generation(int by) const {
+    generations_.fetch_add(by);
+    generation_epoch_.fetch_add(1);
+    bump_decode_state_epoch();
   }
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
-  bool cached_allow_host_compute_ = true;
-  bool cached_force_host_compute_ = false;
-  bool cached_disable_dense_cpu_ = false;
-  std::vector<plan::DenseCpuFit> cached_dense_cpu_fits_;
-  int64_t cached_explicit_pinned_mb_ = -1;
-  int cached_decode_round_width_ = 0;
-  int cached_widest_round_rows_ = 0;
-  uint64_t cached_decode_pool_fragment_room_ = 0;
+  exec::PlacementOptions placement_;        // the backend options the planner follows
+  std::vector<plan::DenseCpuFit> dense_cpu_fits_;
+  // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
+  struct DecodeShape {
+    int round_width = 0;
+    int widest_round_rows = 0;
+    uint64_t pool_fragment_room = 0;
+  } decode_shape_;
   mutable std::atomic<uint64_t> decode_state_epoch_{1};
-  std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
-  std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
-  std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
-  std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
-  mutable SharedTokens round_tokens_;
-  mutable TreeCalibration tree_calibration_;
-  mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
-  bool costs_chosen_ = false;                       // ... learned
-  mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
-  mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
+  exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
+  mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
-  int round_ms_at_ = 0;
   void clear_model_placement() {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
     backend_weight_bytes_by_key_.clear();
     load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
   }
-  std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
   std::unique_ptr<Grammar> grammar_;
@@ -837,45 +734,19 @@ class Engine {
   // Serializes session sizing and reservation with replanning and request admission. A move can
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
-  // A leaf: reserve_session's session lease and its in-flight count are taken together under it, and session_counts()
-  // reads them under it.  Nothing else is locked while it is held but the ledger's own mutex.
-  mutable std::mutex session_counts_mu_;
-  std::atomic<int> session_allocations_{0};
-  // The committed sessions' budget (exec::CommittedSessionBills): N from the load's session limit, the owners the
-  // Session side notes, and B1/Bn cached per sizing.  session_bills_mu_ is a leaf: taken after session_mu_ (tried) and
-  // never held while another engine lock is taken.
-  int session_limit_ = 1;  // raw limit passed to Engine::load (0 = server auto concurrency)
-  std::atomic<int> committed_sessions_{1};
-  std::atomic<int> paged_owners_{0};
-  struct SessionBillCache {
-    bool valid = false;
-    uint64_t epoch = 0;  // session_bill_epoch_ the bills were probed at
-    exec::CommittedSessionBills bills;
-  };
-  mutable std::mutex session_bills_mu_;
-  mutable SessionBillCache session_bills_;
+  // The load's session limit, the sessions made and being made, and their bills (taken after session_mu_, or without).
+  mutable exec::CommittedSessions sessions_;
   // Probe the common layout once. Capacity planning includes peak non-manifest demand once.
   bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err,
                            bool at_capacity = false) const;
   // What the committed sessions take of `live` and whether they fit, by the load's reserve and the pool's fragment room.
   exec::CommittedRoom committed_room_at(const flyx_memory_info& live, const exec::CommittedSessionBills& bills,
                                         const exec::SessionCounts& counts) const;
-  void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;
   void invalidate_session_bills() const;
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
-  mutable std::mutex host_keep_mu_;
-  plan::HostKeepProfile host_keep_profile_;
-  std::string host_keep_dir_, host_keep_key_;
-  bool host_keep_cache_on_ = false;
-  bool host_keep_cold_ = false;
-  bool host_keep_session_pending_ = false;
-  os::HostMemory host_keep_before_alloc_;
-  uint64_t host_keep_alloc_extra_ = 0, host_keep_alloc_ppm_ = 0;
-  uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
-  uint64_t host_keep_max_extra_ = 0;
-  std::atomic<bool> host_keep_measured_{false};
+  exec::HostKeepMonitor host_keep_{host_ledger_};
   // Backend-measured per-granule VMM costs and active ObjectClass bitmask reported by set_resource_plan (ABI 100/103),
   // plus last error (F-12).
   std::optional<plan::VmmCostModel> resource_vmm_cost_;

@@ -217,6 +217,10 @@ add_library(flyx_core STATIC
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
+  core/exec/committed_sessions.cpp
+  core/exec/host_keep_monitor.cpp
+  core/exec/placement_options.cpp
+  core/exec/round_prices.cpp
   core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp

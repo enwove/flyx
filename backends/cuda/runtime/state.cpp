@@ -3647,13 +3647,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (!s->dry && !s->capture_only) {
         qsa_init(c, groups, s->st);
         if (!s->qsa_side.st) create_side(&s->qsa_side);
-        if (!s->qsa_stage_side.st) {
-          create_side(&s->qsa_stage_side);
-          for (int i = 0; i < 2; ++i) {
-            CK(cudaEventCreateWithFlags(&s->qsa_stage_ready[i], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&s->qsa_stage_free[i], cudaEventDisableTiming));
-          }
-        }
+        if (!s->qsa_lane.stream()) s->qsa_lane.create(paged::QsaStageLayout::kSlots, /*high_priority=*/false);
       }
       s->qsa_layers.push_back(int(s->kv.size()));
     }
@@ -3711,7 +3705,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (copy_streamed > 0) copy_ring_geometry(m, s);  // the copy ring: chunks of the scan's splits
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();
-  s->create_stage_stream();  // the copies to those caches' stagings
+  s->create_stage_lane();  // the copies to those caches' stagings
   if (use_paged_draft && paged_nh_most > 0) {
     s->paged_strata_nh = paged_nh_most;
     s->paged_strata_nkv = paged_nkv_most;
@@ -4437,8 +4431,8 @@ void seq_free(flyx_seq* s) {
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
-        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->ahead_side.st,
-                                s->gather_side.st, s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
+        for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
+                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);

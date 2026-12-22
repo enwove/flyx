@@ -103,11 +103,11 @@ inputs takes, ``blocks_round_wide = true``: the split kernel's launch of 32 rows
 inherits (a GPU whose table says none, or that runs the table as its
 architecture's, takes 16 rows a launch).  And how many blocks of threads a wide
 round's relative attention gives a row and KV head (rel_round_ctas in
-kernels/inkling2.cu: as many as the kernel's waves of the blocks the GPU runs at
+kernels/rel_attention.cu: as many as the kernel's waves of the blocks the GPU runs at
 once hold), ``rel_round_wide_least = 4``, that many at least; a table's own as
 well (a GPU whose table names none, or that runs the table as its
 architecture's, takes the rule of a round of 16 rows or fewer).
-And the outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu:
+And the outputs a block of loop_control's gate kernel takes (kernels/loop_ctrl.cu:
 loop_gate_outs), by a launch's rows times its controllers: the products from
 which a block takes two outputs and four, ``loop_gate_two = 6`` and
 ``loop_gate_four = 18``, a table's own counts, which no table inherits and no
@@ -115,7 +115,7 @@ GPU that runs the table as its architecture's takes (a GPU without them keeps
 the kernel's rule).  None of them changes a bit.  And the far key tiles of
 relative-position attention on a layer without a sliding window (the tiles of
 32 keys that lie wholly beyond the bias extent of their rows; kernels/
-inkling2.cu): the tiles from which a round's row takes them on binary16
+rel_attention.cu): the tiles from which a round's row takes them on binary16
 tensor cores, ``attn_round_far = 128`` (k_rel_round_far; a row's own position
 decides, so its bits are the same in a round of any rows), and the rows times
 far keys from which a prompt pass takes them on a kernel of their own,

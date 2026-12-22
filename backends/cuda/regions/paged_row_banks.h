@@ -6,7 +6,7 @@
 // runtime (backends/cuda/runtime/paged/).
 #pragma once
 
-#include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 
 #include <cuda_runtime.h>

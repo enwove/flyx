@@ -15,6 +15,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -108,9 +109,8 @@ static_assert((Smem<2, 128>::kEpiH * 2) % 16 == 0 && (Smem<2, 64>::kEpiH * 2) % 
 static_assert((Smem<2, 128>::kEpiF * 4) % 16 == 0 && (Smem<2, 64>::kEpiF * 4) % 16 == 0);
 static_assert((Smem<2, 128>::kEpiB * 2) % 16 == 0 && (Smem<2, 64>::kEpiB * 2) % 16 == 0);
 
-__device__ __forceinline__ uint32_t saddr_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem, bool pred) {
-  const uint32_t s = saddr_u32(smem);
+  const uint32_t s = saddr(smem);
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 16 : 0));
 }
 // Streaming L2 policy helper (kept using verified L2::128B / standard cp.async on sm_120).
@@ -124,20 +124,6 @@ __device__ __forceinline__ void cp_async8_evict_first(void* smem, const void* gm
 __device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
   asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
-}
-__device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(saddr_u32(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
-  asm volatile(
-      "{\n.reg .pred done;\nwait_loop_%=:\n"
-      "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-      "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n" ::"r"(saddr_u32(b)),
-      "r"(phase), "r"(0x989680u)
-      : "memory");
-}
-__device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(saddr_u32(b)) : "memory");
 }
 // The block's index, the thread's and the grid's blocks, read where they are used (volatile: neither carried in a
 // register across a setmaxnreg, which spills it, nor hoisted with what derives from it out of the loops that use it).
@@ -174,9 +160,6 @@ __device__ __forceinline__ void queue_done(int* queue) {
     atomicExch(&queue[0], 0);
     atomicExch(&queue[1], 0);
   }
-}
-__device__ __forceinline__ void mbar_arrive_copies(uint64_t* b) {
-  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(saddr_u32(b)) : "memory");
 }
 
 template <int N, class F>
@@ -343,7 +326,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
       sm.total_tiles = total_tiles;
       sm.n_tiles = n_tiles;
-      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+      mbar_init_fence();
     }
   }
   __syncthreads();  // the only block-wide barrier
@@ -370,7 +353,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       Meta& mt = sm.meta[mb];
       // meta[mb]'s use it >> 1 waits for the consumers' reads of use (it >> 1) - 1 (parity 1 on a fresh barrier:
       // passes at once for it 0 and 1).
-      mbar_wait(&sm.meta_empty[mb], 1u ^ (uint32_t(it >> 1) & 1u));
+      mbar_wait_suspended(&sm.meta_empty[mb], 1u ^ (uint32_t(it >> 1) & 1u));
       // The tile: thread 0 takes it, the producer's barrier hands it to the rest (claim[mb] is written again at it + 2,
       // past it + 1's barrier, which every producer thread reaches after this one's reads).
       if (tid_x() == 0)
@@ -434,7 +417,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         // The stage's previous use read by every consumer warp (parity 1 on a fresh barrier: the first kStages
         // stages of the kernel pass at once).
         const int st = ring_stage<kStages>(it, ktiles, kt);
-        mbar_wait(&sm.empty[st], ring_phase<kStages>(it, ktiles, kt) ^ 1u);
+        mbar_wait_suspended(&sm.empty[st], ring_phase<kStages>(it, ktiles, kt) ^ 1u);
 
         const int tid = tid_x();
         const int r0 = tid >> 2, c = tid & 3;
@@ -521,7 +504,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   for (int it = 0;; ++it) {
     const int mb = it & 1;
     const Meta& mt = sm.meta[mb];
-    mbar_wait(&sm.meta_full[mb], uint32_t(it >> 1) & 1u);
+    mbar_wait_suspended(&sm.meta_full[mb], uint32_t(it >> 1) & 1u);
     if (!mt.live) break;
     const int slices = warp_slices(mt);
 
@@ -530,7 +513,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll 1
       for (int kt = 0; kt < ktiles; ++kt) {
         const int st = ring_stage<kStages>(it, ktiles, kt);
-        mbar_wait(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
+        mbar_wait_suspended(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[st]);
       }
@@ -546,7 +529,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll 1
         for (int kt = 0; kt < ktiles; ++kt) {
           const int st = ring_stage<kStages>(it, ktiles, kt);
-          mbar_wait(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
+          mbar_wait_suspended(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
 #pragma unroll
           for (int ks = 0; ks < kKB / 32; ++ks) {  // the stage's 64-value steps, in ascending K order
             uint32_t bf[kNT][2], sfb[kNT];

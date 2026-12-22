@@ -17,7 +17,8 @@ core/                 Plain C++20 engine, zero CUDA headers
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
   plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets
   session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
-  exec/               Engine load/unload, unified Request pipeline (request.h), Generation state machine,
+  exec/               Engine load/unload and its parts (committed_sessions, round_prices, host_keep_monitor,
+                      placement_options), unified Request pipeline (request.h), Generation state machine,
                       ReplyText (UTF-8 & stop strings), Scheduler (GPU thread & queue), Telemetry, C API
   resources/          ResourceLedger and VRAM/host memory leases
   speculation/        RoundChooser, SpecController (cost-weighted drafter/width selection), LookupDrafter

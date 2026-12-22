@@ -8,13 +8,12 @@
 // Shared here: which tier a home sits in (home_tier); the runs of device cells a span of positions takes (KvRef's ring:
 // for_each_cell_run), which every move between a home and its cells walks (SparseKvFetcher's move_home_rows: Strata's
 // flush and reload, a QSA prompt pass's copies and resync); the bytes each side holds, one function for the dry sizing
-// and the live allocation; and the order a staged prefetch issues in (the stage lane's calendar, copy_calendar.h).
+// and the live allocation.
 // Each indexer keeps its own: Strata's pair selection, hot cache and in-graph host gather; QSA's group selection, slot
 // cache and packed stores (q4_0 / k8v4 encode and decode), and the numerics of both.
 #pragma once
 
 #include "backends/cuda/runtime/checked_size.h"
-#include "backends/cuda/runtime/copy_calendar.h"
 #include "core/interfaces/kv_indexer.h"
 #include "flyx/kv_storage.h"
 
@@ -305,17 +304,6 @@ inline int cache_device_positions(const std::vector<int>& per_cache, int target_
   if (target_ord < 0) return cap;
   if (size_t(target_ord) < per_cache.size()) return per_cache[size_t(target_ord)];
   return scalar;
-}
-
-// ---- A staged prefetch's order ----------------------------------------------------------------------
-// The items of a stage order that each take staging slot i % slots (QSA's wide-pass staging: a layer an item, two
-// slots), as the stage lane's calendar encodes a staging (copy_calendar.h: space 1 + slot, [0, 1)), so calendar::waits
-// says what each item's copy waits for (the item that last held its slot) and calendar::startable which items may start
-// once earlier ones are given back: the rule Strata's stage lane runs.  `out` keeps its capacity across passes.
-inline void staged_slot_uses(size_t items, int slots, std::vector<calendar::Use>* out) {
-  out->clear();
-  const size_t n_slots = size_t(std::max(slots, 1));
-  for (size_t i = 0; i < items; ++i) out->push_back({1 + int(i % n_slots), 0, 1, 0});
 }
 
 }  // namespace flyx::cuda::paged

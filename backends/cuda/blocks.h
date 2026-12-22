@@ -572,13 +572,8 @@ struct MoeBlock {
   const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
   const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
   const uint8_t* paged_resident_dev = nullptr;            // device [n_experts] 0/1 resident flags (for gather)
-  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
-  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
-  size_t paged_gu_data_stride = 0, paged_gu_scales_stride = 0;
-  size_t paged_dn_data_stride = 0, paged_dn_scales_stride = 0;
-  // separate_gate_up: the up's planes in each group's object (paged_has_rs covers it as gate's and down's)
-  size_t paged_up_data_off = 0, paged_up_scales_off = 0, paged_up_rs_off = 0;
-  size_t paged_up_data_stride = 0, paged_up_scales_stride = 0;
+  // Each projection's planes in every group's object; paged_up separate_gate_up's (paged_has_rs covers all three).
+  PagedProjectionPlanes paged_gu, paged_up, paged_dn;
   int paged_group_experts = 0;
   bool paged_has_rs = false;
   bool paged_gather_r1 = false;

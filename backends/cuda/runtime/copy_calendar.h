@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The copy ring's calendar (option copy_calendar): where a pass's chunks of copies in host memory go in the copy
 // ring, what each item of the pass's stage order waits for, and which items the stage lane may start, in the order
-// the attentions read them.  Host only: runtime/tiers.cpp applies it, tests/backends/cuda/copy_calendar_test.cpp
-// checks it.
+// the attentions read them.  Host only: runtime/tiers.cpp and runtime/stage_lane.cpp apply it,
+// tests/backends/cuda/copy_calendar_test.cpp checks it.
 //
 // The ring is four sub-rings of the same positions (K's codes, V's codes, K's grids, V's grids), so a chunk of
 // positions [lo, hi) takes hi - lo of them in each, wherever it sits, and a view addressed by position (the home's
@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::calendar {
@@ -118,6 +120,9 @@ inline Use use_of(const Chunk& c, const Place& p) {
   return {0, p.at, p.at + span, p.at + std::min(span, p.from - c.lo)};
 }
 
+// An item that takes staging `index` whole.
+inline Use staging_use(int index) { return {1 + index, 0, 1, 0}; }
+
 // For each item in read order, the latest earlier item whose readers read what it writes (-1: none): the item's copy
 // waits until that item is given back.  Readers give items back in read order on one stream, so that release follows
 // every earlier reader of those positions.
@@ -137,14 +142,36 @@ inline std::vector<int> waits(const std::vector<Use>& uses) {
   return w;
 }
 
-// The end of the items the lane may start in read order from `from` once items [0, released) are given back: up to
-// the first whose wait is not yet given back (strictly in order: the lane never starts an item needed later before
-// one needed sooner).
-inline int startable(const std::vector<int>& waits, int from, int released) {
-  int j = std::max(0, from);
-  while (j < int(waits.size()) && waits[size_t(j)] < released) ++j;
-  return j;
-}
+// A pass's walk over a lane's items: which copies the lane starts, each once, and the item read next.  read_order: the
+// lane starts them strictly in read order, up to the first whose wait is not yet given back (never an item needed
+// later before one needed sooner); else each as soon as what it waits for is given back, whatever is read before it.
+// Either way an item's copy started before its reader comes to it: it waits for an earlier item.
+class Walk {
+ public:
+  Walk() = default;
+  Walk(std::vector<int> waits, bool read_order) : waits_(std::move(waits)), starts_(waits_.size()) {
+    std::iota(starts_.begin(), starts_.end(), 0);
+    if (!read_order)
+      std::stable_sort(starts_.begin(), starts_.end(),
+                       [&](int a, int b) { return waits_[size_t(a)] < waits_[size_t(b)]; });
+  }
+
+  // copy(item, the item whose release it waits for or -1) for every item that may start now.
+  template <class Copy>
+  void start(Copy&& copy) {
+    for (; started_ < starts_.size() && waits_[size_t(starts_[started_])] < int(next_); ++started_) {
+      const int item = starts_[started_];
+      copy(size_t(item), waits_[size_t(item)]);
+    }
+  }
+  bool reading() const { return next_ < waits_.size(); }  // an item is left to read: next()
+  size_t next() const { return next_; }
+  void give_back() { ++next_; }  // next() read
+
+ private:
+  std::vector<int> waits_, starts_;  // starts_: the items in the order the lane starts them
+  size_t started_ = 0, next_ = 0;
+};
 
 // A copy of a lane split in pieces of at most `cap` bytes (0: none), each but the last a multiple of kAlign: the
 // pieces' size (`bytes` itself where it is whole).

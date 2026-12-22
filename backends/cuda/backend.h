@@ -57,6 +57,7 @@
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/ple_prefetch.h"
+#include "backends/cuda/runtime/stage_lane.h"
 #include "backends/cuda/runtime/strata_phase.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -1733,13 +1734,13 @@ struct flyx_seq {
   void release_mapped();  // runtime/tiers.cpp
   ~flyx_seq() {
     if (st) cudaStreamSynchronize(st);
-    if (stage_side.st) cudaStreamSynchronize(stage_side.st);
+    if (stage_lane.stream()) cudaStreamSynchronize(stage_lane.stream());
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (ahead_side.st) cudaStreamSynchronize(ahead_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
-    if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
+    if (qsa_lane.stream()) cudaStreamSynchronize(qsa_lane.stream());
     if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1768,11 +1769,6 @@ struct flyx_seq {
     sparse_kv_fetcher.reset();
     demand_bufs.clear();
     release_mapped();
-    for (auto e : stage_ready)
-      if (e) cudaEventDestroy(e);
-    for (auto e : stage_free)
-      if (e) cudaEventDestroy(e);
-    flyx::cuda::destroy_side(stage_side);
     flyx::cuda::destroy_side(side);
     if (expert_read) cudaEventDestroy(expert_read);
     flyx::cuda::destroy_side(expert_side);
@@ -1780,11 +1776,6 @@ struct flyx_seq {
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
     flyx::cuda::destroy_side(qsa_side);
-    for (auto& e : qsa_stage_ready)
-      if (e) cudaEventDestroy(e);
-    for (auto& e : qsa_stage_free)
-      if (e) cudaEventDestroy(e);
-    flyx::cuda::destroy_side(qsa_stage_side);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -2065,26 +2056,20 @@ struct flyx_seq {
   flyx::cuda::SideStream qsa_side{};
   bool qsa_copying = false;
   void qsa_join() noexcept;
-  // Cross-layer prefill staging for QSA layers' host K/V: qsa_stage_begin prefetches the first 1..2 layers on
-  // qsa_stage_side, qsa_stage_wait synchronizes before attention, qsa_stage_after releases the slot and starts the
-  // next layer's copy while intervening layers run, qsa_stage_end joins the stream.
-  flyx::cuda::SideStream qsa_stage_side{};
-  cudaEvent_t qsa_stage_ready[2]{}, qsa_stage_free[2]{};
-  std::vector<int> qsa_stage_order;
-  // The order's schedule (qsa_stage_begin): each layer's staging slot as the stage lane's calendar encodes it, and the
-  // item each copy waits for (calendar::waits; the uses keep their capacity across passes).
-  std::vector<flyx::cuda::calendar::Use> qsa_stage_uses;
-  std::vector<int> qsa_stage_waits;
-  size_t qsa_stage_next = 0, qsa_stage_issued = 0;
-  bool qsa_stage_on = false, qsa_round_dirty = false;
+  // Cross-layer prefill staging for QSA layers' host K/V: qsa_stage_begin starts the first 1..2 layers' copies on
+  // qsa_lane, each to a staging slot (i % slots), qsa_stage_wait synchronizes before attention, qsa_stage_after gives
+  // the slot back and starts the next layer's copy while intervening layers run, qsa_stage_end joins the lane back.
+  flyx::cuda::StageLane qsa_lane;
+  std::vector<int> qsa_stage_order;  // the layers' kv[] indices
+  bool qsa_round_dirty = false;
   unsigned long long qsa_staged_passes = 0, qsa_staged_bytes = 0;
   void qsa_stage_begin(std::vector<int> order, cudaStream_t st);
-  void qsa_stage_copy(int kv_idx, int slot);
+  void qsa_stage_copy(size_t item);  // of the order, to its slot
   bool qsa_stage_matches(int kv_idx) const {
-    return qsa_stage_on && qsa_stage_next < qsa_stage_order.size() && qsa_stage_order[qsa_stage_next] == kv_idx;
+    return qsa_lane.reading() && qsa_stage_order[qsa_lane.next()] == kv_idx;
   }
-  int qsa_stage_slot() const { return int(qsa_stage_next % size_t(m->qsa_stage_slots)); }
-  void qsa_stage_wait(cudaStream_t st);
+  int qsa_stage_slot() const { return int(qsa_lane.next() % size_t(m->qsa_stage_slots)); }
+  void qsa_stage_wait(cudaStream_t st) { qsa_lane.wait(st); }
   void qsa_stage_after(cudaStream_t st);
   void qsa_stage_end(cudaStream_t st) noexcept;
   void* page_pinned_host = nullptr;                 // single mapped pinned allocation for gather bounce + round drain
@@ -2120,33 +2105,21 @@ struct flyx_seq {
     int to = 0, parity = -1;  // prefill window [from, to) at parity
     int chunk = -1, slot = -1;
     // copy_calendar: a copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
-    // (those before it the chunk before wrote, whose positions it continues in the ring); the item of the order whose
-    // release its copy waits for (calendar::waits; -1: none).
-    int at = -1, dma_lo = -1, wait = -1;
-    // A layer-major pass's sub-pass (LayerMajor): the position it starts at and its device parameters, which what
-    // was written before it is read up to (stage_ahead), copied ahead while an earlier sub-pass runs; -1 and null: the
-    // sequence's own (a pass of its own).
-    int pass_at = -1;
-    flyx::cuda::DevParams* pass_params = nullptr;
+    // (those before it the chunk before wrote, whose positions it continues in the ring).
+    int at = -1, dma_lo = -1;
   };
-  flyx::cuda::SideStream stage_side{};
-  std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
+  // Its events: a pair a staging (K/V's by k's index, then the copies'); copy_calendar: a pair an item of the order.
+  flyx::cuda::StageLane stage_lane;
   std::vector<StageItem> stage_order;
-  size_t stage_next = 0;
-  bool stage_on = false;
   // copy_calendar: the ring of positions in the copy ring's bytes (from copy_stage_off), the lane's copies' pieces
-  // (0: whole), the order's items started on the lane so far; stage_ready and stage_free an item of the order each.
+  // (0: whole).
   bool calendar = false;
   flyx::cuda::calendar::Layout ring_layout{};
   size_t lane_piece = 0;
-  size_t stage_started = 0;
-  std::vector<int> stage_waits;  // calendar::waits of the order: StageItem::wait
-  // A copy of the lane in lane_piece pieces; the order's items from stage_started on, in order, whose waits are
-  // among the first `released` items (calendar::startable), started on the lane.
+  // A copy of the lane in lane_piece pieces.
   void lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st) const;
-  void lane_start(size_t released);
   flyx::cuda::StrataChunks::View ring_view(const flyx::cuda::KvBuf& kb, int at, int first) const;
-  size_t stage_event(const StageItem& x) const {
+  size_t stage_index(const StageItem& x) const {  // the staging it takes
     const flyx::cuda::KvBuf& b = kv[size_t(x.kv)];
     return x.copy ? staging.size() + size_t(x.slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
   }
@@ -2170,12 +2143,12 @@ struct flyx_seq {
     return kb.vk && !kb.pageable && !round && rows <= FLYX_MAX_ROWS && (long long)position + rows > kb.staged_cap();
   }
   void stage_begin(std::vector<StageItem> order, cudaStream_t st);
-  void stage_ahead(const StageItem& x);
+  void stage_ahead(const StageItem& x);  // what the item's attention reads that was written before the pass
   void stage_wait(const flyx::cuda::KvBuf& kb, bool copy, cudaStream_t st);
   void stage_before(const flyx::cuda::KvBuf& kb, int pos_add, int span, cudaStream_t st);
   void stage_after(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void stage_end(cudaStream_t st);
-  void create_stage_stream();
+  void create_stage_lane();
   std::vector<void*> host_allocs;
   // The host arena where the driver's own allocation was refused (host_arena_alloc): pages of the process's own,
   // registered mapped; freed with host_allocs (release_host_pages).

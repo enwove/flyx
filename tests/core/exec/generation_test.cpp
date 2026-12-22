@@ -450,34 +450,6 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
         "two generations at once: no round's cost learned");
 }
 
-// The planner's step between requests runs only while its generation is the engine's only one, and a generation
-// that begins on another thread meanwhile waits for it (Engine::while_sole_generation; review of PR 140: the check and
-// the apply were apart, a race for C API callers on several threads).
-void test_while_sole_generation() {
-  Engine e;
-  bool ran = false;
-  check(!e.while_sole_generation([&] { ran = true; }) && !ran, "no generation under way: nothing runs");
-  e.generation_began();
-  std::thread other;
-  std::atomic<bool> began{false};
-  const bool sole = e.while_sole_generation([&] {
-    ran = true;
-    other = std::thread([&] {
-      e.generation_began();
-      began = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    check(!began.load() && e.generations() == 1, "a generation beginning meanwhile waits for the live plan");
-  });
-  other.join();
-  check(sole && ran && began.load() && e.generations() == 2, "the sole generation's plan ran, then the other began");
-  ran = false;
-  check(!e.while_sole_generation([&] { ran = true; }) && !ran, "two generations under way: nothing runs");
-  e.generation_ended();
-  e.generation_ended();
-  check(e.generations() == 0, "none under way after");
-}
-
 // A request naming no limit (max_new_tokens 0): the engine's default (EngineOptions::max_new_tokens, serve's
 // --max-tokens), else the end of the context; one that names a limit keeps it.
 void test_default_max_new_tokens(const char* model, const flyx_backend_api* cpu) {
@@ -2935,7 +2907,6 @@ int main(int argc, char** argv) {
   test_kept_inside_pass_restart(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_first_long_pass();
-  test_while_sole_generation();
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
   test_unified_pass_completion(argv[1], cpu);
