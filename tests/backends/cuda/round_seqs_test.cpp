@@ -32,6 +32,9 @@
 //     does not run.  Under the RTX 5070 Ti's table, which has them for every row count (named, tuning=rtx5070ti, so
 //     that the rule is held on every GPU that table's kernels run on), the round's attention is a launch a sequence;
 //     the one launch of FP8 caches is counted without a table (tuning=defaults: the default warps and blocks).
+//   - A launch a sequence where the launch of several sequences has no kernel of the layer's rule: a Mamba-2 mixer
+//     (gdn_round_seqs' kernels are the gated delta net's), one kernel a sequence on the fused region, beside one
+//     launch of the round's attention.
 // The models: the tiny Qwen3.5 (gated delta nets beside attention, bf16 linears) with its K/V binary16, FP8 and
 // NVFP4, its attention's rows on the float32 kernels and split with the tensor-core rows kernel
 // (rows_attention_from=16), its gated delta nets' round without clusters (gdn_round_cluster=0) and off the fused
@@ -41,7 +44,8 @@
 // tiny gpt-oss (sinks, biases and a sliding window, beside experts), the tiny Qwen3, the tiny Llama's NVFP4 copy,
 // the tiny Gemma 4 E (sliding layers of a window of 8, global heads of 512, an input of its own for every layer,
 // the last two layers reading another layer's K/V) and the tiny Gemma 4 MoE (a global layer's v its k's projection,
-// experts beside every MLP).
+// experts beside every MLP); and Mamba-2 mixers beside attention without a rotary and gateless experts (the tiny
+// Nemotron-H).
 //   round_seqs_test <the tiny models' directory>
 #include <algorithm>
 #include <cstddef>
@@ -100,6 +104,7 @@ struct RowsPass {
   int seqs = 0, kernels = 0;
   int gdn_apart = 0, attn_apart = 0;  // such layers
   int attn = 0, attn_other = 0;       // its attention layers, all of them; those reading another layer's K/V
+  int mixers = 0;                     // its Mamba-2 mixers, all of them
 };
 
 // The rows' pass of the round of these sequences, each by a lookup round of so many given drafts (0: plain
@@ -162,6 +167,7 @@ RowsPass rows_pass(Engine* e, const std::vector<Counted*>& who, const std::vecto
     const bool fused = !cuda::generic_impl(p->impl[k]);
     if (const auto* gdn = std::get_if<cuda::GdnBlock>(b)) {
       out.gdn_apart += !(fused && cuda::gdn_rounds_fit(bp, *gdn));
+      out.mixers += gdn->gd.ssm != 0;
     } else if (const auto* attn = std::get_if<cuda::AttnBlock>(b)) {
       ++out.attn;
       out.attn_apart += !fused;
@@ -194,9 +200,10 @@ std::vector<std::vector<RowsPass>> split_passes(Engine* e, std::vector<Counted>&
 
 // Whether the pass of more sequences launches, past the pass of fewer (as many rows in all, their gated delta nets
 // run the same way), only what each further sequence launches for itself: three kernels for a gated delta net off
-// the fused round (gdn_seq: its convolution, its gates and its recurrence), three or four for an attention of its
-// own (rotary and the K/V append, the attention's one or two, their sum; apart: every attention layer is each
-// sequence's own, else those on the generic region), and nothing for any other layer.
+// the fused round (gdn_seq: its convolution, its gates and its recurrence; a Mamba-2 mixer's are counted by
+// mamba_mixers), three or four for an attention of its own (rotary and the K/V append, the attention's one or two,
+// their sum; apart: every attention layer is each sequence's own, else those on the generic region), and nothing for
+// any other layer.
 bool further_only(const RowsPass& fewer, const RowsPass& more, bool apart) {
   const int n = more.seqs - fewer.seqs, layers = apart ? more.attn : more.attn_apart;
   const int rest = more.kernels - fewer.kernels - n * 3 * more.gdn_apart;
@@ -386,6 +393,30 @@ void table_rows(const std::string& dir) {
             "fused round (*) (" + listed(k) + ")");
 }
 
+// Mamba-2 mixers beside attention without a rotary and gateless experts (the tiny Nemotron-H).  A mixer's rows are each
+// sequence's own launch, gdn_round_seqs' kernels being the gated delta net's rule: one kernel a sequence on the fused
+// region, the fused recurrence's (ssm_round_recur: the fixture's heads of 16 are narrower than a mixer's fused round
+// takes, so its passes are listed with *), and the round's attention is one launch.
+void mamba_mixers(const std::string& dir) {
+  const ModelCase c{.what = "Mamba-2 mixers beside attention without a rotary and gateless experts (the tiny "
+                            "Nemotron-H)",
+                    .file = "tiny_nemotron_h.gguf"};
+  auto e = load(dir, c);
+  const Requests q;
+  batch_rounds(e.get(), q.fourteen(), Rounds{},
+               c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
+  std::vector<Counted> all = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what);
+  const std::vector<std::vector<RowsPass>> k = split_passes(e.get(), all, c.what);
+  const int mixers = k[0][0].mixers;
+  bool own = mixers > 0 && k[0][0].attn > 0;
+  for (const std::vector<RowsPass>& group : k)
+    for (size_t i = 1; i < group.size(); ++i)
+      own = own && group[i].kernels - group[i - 1].kernels == (group[i].seqs - group[i - 1].seqs) * mixers;
+  check(own, c.what + ": each further sequence of a round launches one kernel for each of the " +
+                 std::to_string(mixers) + " Mamba-2 mixers and none for any of the " +
+                 std::to_string(k[0][0].attn) + " attention layers (" + listed(k) + ")");
+}
+
 // More than FLYX_MAX_ROWS rows in all (the backend option wide=1): the rows' nodes on the generic regions.
 void wide_round(const std::string& dir) {
   const ModelCase c{.what = "more than FLYX_MAX_ROWS rows in all (wide=1, the tiny Qwen3.5)",
@@ -464,6 +495,7 @@ int main(int argc, char** argv) {
       {"a low-bit copy beside the K/V", copy_kept},
       {"K/V in host memory beside K/V on the device", host_beside},
       {"FP8 K/V under a table with warps and blocks for the rows kernel", table_rows},
+      {"Mamba-2 mixers beside attention without a rotary and gateless experts", mamba_mixers},
       {"more than FLYX_MAX_ROWS rows in all", wide_round},
   };
   for (const auto& [what, run] : others) {
