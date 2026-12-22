@@ -34,8 +34,11 @@ ops/<op>/ref.h        Float64 reference per op; ops/sampling/sampling.h (host/de
 models/               Architecture descriptions (blocks, weights, state) and Programs: qwen35/, qwen4exp/, llama/
                       (Qwen3 and Llama), inkling2/ (Inkling-2's looped core and its inkling2v projector), gemma4/
                       (Gemma 4 from GGUF or .flyx; its assistant from Google's directory or llama.cpp's GGUF,
-                      assistant.cpp; a layer of either, layer.h), vision/ (VisionAdapter preprocessing, smart-resize,
-                      3D MRoPE positions; qwen3vl.cpp, the ViT and merger Qwen3.5 and Qwen4Exp share), gguf.h
+                      assistant.cpp; a layer of either, layer.h), nemochonk/ (NemoChonk, Mistral 5's Nano and Flash,
+                      and its MTP layer from llama.cpp's GGUF layout), vision/ (VisionAdapter preprocessing,
+                      smart-resize, 3D MRoPE positions; qwen3vl.cpp, the ViT and merger Qwen3.5 and Qwen4Exp share;
+                      pixtral.cpp, Mistral 3's Pixtral tower NemoChonk reads from its mmproj; mistral_image.cpp,
+                      Mistral's image preprocessing), gguf.h
   drafters/           Drafters the architectures share: DFlash2's block (dflash2.cpp: DFlash2 from a .flyx file, its
                       authors' directory or a dflash GGUF; DFlash and DSpark, its block without convolutions, from a
                       .flyx file or their authors' directory), DSpark from a Markov-context dflash GGUF (dspark.cpp),
@@ -43,7 +46,7 @@ models/               Architecture descriptions (blocks, weights, state) and Pro
                       shared Qwen3 layers and context K/V (qwen3_layer.h), claimed, attached and given their program
                       nodes by registry.cpp
   formats/            Bidirectional chat formats: detection, reply parsing (tags/calls), XGrammar structural tags,
-                      and byte-identical native renderers (qwen35.cpp)
+                      and byte-identical native renderers (qwen35.cpp; mistral.cpp, NemoChonk's)
 backends/cpu_ref/     Independent float64 reference backend (shared library)
 backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, drafter_family.h (the
                       drafters by paradigm: step MTP / KV-shared MTP / EAGLE-4, block DFlash2 / DSpark /
@@ -67,7 +70,7 @@ tests/                Mirrors source tree + tests/e2e/ (golden, GGUF, real-model
 third_party/          Vendored libs (nlohmann/json, utf8proc, cpp-httplib, jinja, xgrammar, ggml, preact, htm, stb)
 bench/                cuda_bench, tree_bench, ab/, external/, prompts/, quality/, replay/, trace/
 tools/                codegen/ (gen_gemm_tables.py), windows/ (vsenv.ps1), ci/, check_layering.py, check_numerics.py,
-                      check_docs.py
+                      check_docs.py, compare_bits.py (two `cuda_op_test --bits` runs' copies compared)
 packaging/            Linux tarball + manylinux wheel (package.sh), Windows ZIP + win_amd64 wheel
                       (package_windows.ps1), smoke checks
 ```
