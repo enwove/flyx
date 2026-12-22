@@ -1358,13 +1358,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         const size_t gran = p ? p->granule() : vmm_granularity();
         const size_t need = (bytes + gran - 1) / gran * gran;
         const size_t pooled = p ? p->free_bytes() : 0;
-        const size_t pool_add = need > pooled ? (need - pooled) : 0;
-        const bool pool_fits =
-            p && (p->cap_bytes() == std::numeric_limits<size_t>::max() ||
-                  p->created_bytes() + pool_add <= p->cap_bytes());
-        const size_t from_driver = pool_fits ? pool_add : need;
+        const size_t from_driver = need > pooled ? (need - pooled) : 0;
         if (from_driver > 0) device_room(from_driver, pieces_floor());
-        pool = pool_fits ? p : nullptr;
+        pool = p;
         prev_free = pool ? pool->free_bytes() : 0;
         void* base = buf.reserve(-1, need, nullptr, "vision_scratch", pool);
         try {

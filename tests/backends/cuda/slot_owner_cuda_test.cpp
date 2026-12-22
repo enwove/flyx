@@ -334,7 +334,8 @@ void expect_device_bytes(const uint8_t* dev, const std::vector<uint8_t>& want, s
 // backing the runtime allocated.  Reading host_ptr back is an assertion only; nothing here writes it.
 void expect_host_migrated(PagedRuntime& rt, int tid, const std::vector<uint8_t>& want, const char* what) {
   const std::string base = what;
-  expect(!rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid) && rt.resident_device_ptr(tid) == nullptr,
+  expect(!rt.is_resident_object(tid) && !rt.objects().get(tid).is_pool_resident() &&
+             rt.resident_device_ptr(tid) == nullptr,
          base + ": evicted by the publish (not resident, so only host backing can carry it)");
   const ObjectRecord& rec = rt.objects().get(tid);
   expect(rec.has_host_backing() && rec.host_range_valid(0, want.size()),
