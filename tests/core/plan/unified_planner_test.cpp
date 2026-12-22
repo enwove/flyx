@@ -1174,6 +1174,109 @@ void test_shared_pool_repack_beats_stay_home() {
   }
 }
 
+// Multi-row stay-home prefill (FLYX_MAX_ROWS < rows < min_shape_rows): eval_stay_home prices upgrading cold pinned
+// expert_group weights to Keep::streamed alongside Keep::host_read under PrefillPricing, picking streamed when async
+// H2D overlap beats serial in-place reads and keeping host_read on narrow rounds (rows <= FLYX_MAX_ROWS) or when
+// mapped reads beat streaming under the cost model.
+void test_stay_home_streams_cold_experts_for_multi_row() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;  // 3 GiB experts + dense + head
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
+  rig.hw.host_read_bytes_per_ms = 35.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 35.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 120.0e9;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "stay-home stream experts: decode layout ok: " + dec.error);
+  check(!dec.host_read_keys.empty(), "stay-home stream experts: decode has cold host_read experts");
+
+  auto count_expert_keeps = [](const UnifiedPlan& p, int* res, int* hr, int* st) {
+    *res = *hr = *st = 0;
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      switch (p.walk_plan.keep[size_t(o.id)]) {
+        case Keep::resident: ++(*res); break;
+        case Keep::host_read: ++(*hr); break;
+        case Keep::streamed: ++(*st); break;
+        case Keep::lent: break;
+      }
+    }
+  };
+
+  // 1. Multi-row prompt (rows = 154, > FLYX_MAX_ROWS and < min_shape_rows = 512): streams cold experts.
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: 154-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(st > 0 && hr == 0,
+          "stay-home stream experts: 154-row prompt streams cold experts (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+
+  // 2. Narrow prompt (rows = 8 <= FLYX_MAX_ROWS): keeps cold experts in Keep::host_read (no narrow regression).
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 8;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: 8-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(hr > 0 && st == 0,
+          "stay-home stream experts: 8-row prompt keeps cold experts host_read (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+
+  // 3. Multi-row prompt where mapped reads strongly outrun H2D copies: cost model keeps Keep::host_read.
+  {
+    HardwareSpeeds fast_map = rig.hw;
+    fast_map.pcie_h2d_bytes_per_ms = 5.0e6;
+    fast_map.pcie_d2h_bytes_per_ms = 5.0e6;
+    fast_map.host_read_bytes_per_ms = 200.0e6;
+    fast_map.pcie_mapped_bytes_per_ms = 200.0e6;
+    UnifiedPlanner fast_map_planner;
+    PlanRequest pr = dr;
+    pr.speeds = &fast_map;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = fast_map_planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: fast-mapped 154-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(hr > 0 && st == 0,
+          "stay-home stream experts: keeps host_read when mapped beats H2D (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1195,6 +1298,7 @@ int main(int argc, char** argv) {
   test_dflash2_host_codebooks_placement();
   test_default_trees_need_every_weight_on_device();
   test_shared_pool_repack_beats_stay_home();
+  test_stay_home_streams_cold_experts_for_multi_row();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   if (dump) std::fclose(dump);
