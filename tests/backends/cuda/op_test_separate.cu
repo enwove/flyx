@@ -6,7 +6,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/kernels/expert_groups.h"
-#include "backends/cuda/regions/paged_separate_gather.h"
+#include "backends/cuda/regions/paged_gather.h"
 
 namespace flyx::optest {
 namespace {
@@ -368,7 +368,7 @@ void separate_nvfp4_exact_case(int R, int I) {
   }
 }
 
-// A paged layer of separately stored experts (paged_separate_gather.h): groups of 3 experts (the last one of 2), each
+// A paged layer of separately stored experts (paged_gather.h): groups of 3 experts (the last one of 2), each
 // group's object holding its experts' gate, up and down planes; group 0 in VRAM, groups 1 and 2 in mapped pinned host
 // memory, read in place through the group table by the direct round and copied into the gather scratch by the
 // gathered one.  Every round's gate|up rows and output: the gathered round's == the direct round's == the stacked
@@ -461,7 +461,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
   CK(cudaMemcpy(hosts_d, hosts_h.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
   CK(cudaMemcpy(resident_d, resident_h.data(), E, cudaMemcpyHostToDevice));
 
-  PagedSeparateLayer l;
+  PagedGatherLayer l;
   l.gate = gate;
   l.up = upm;
   l.down = down;
@@ -497,11 +497,11 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
   float* gu = dev<float>(size_t(Mmax) * 2 * I);
   float* act = dev<float>(size_t(Mmax) * I);
   float* out = dev<float>(size_t(Rmax) * H);
-  const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax, /*fuse=*/true);
+  const size_t scratch_bytes = paged_layer_gather_bytes(l, Mmax, /*fuse=*/true);
   // A round's launches (Launch::round_rows), as moe_layer's: the 1..16-row kernels and sums.
   Launch RL = TL;
   RL.round_rows = true;
-  PagedSeparateRound r;
+  PagedGatherRound r;
   r.x = x;
   r.ids = ids;
   r.weights = w;
@@ -542,7 +542,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     const int R = int(route.size()) / top_k;
     r.rows = R;
     CK(cudaMemcpy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
-    const char* why = paged_separate_gather_refusal(l, R, &sc, r.L);
+    const char* why = paged_gather_refusal(l, R, &sc, r.L);
     std::printf("  %-4s %s %s admitted%s%s\n", why ? "FAIL" : "ok", label.c_str(), what, why ? ": " : "",
                 why ? why : "");
     if (why) {
@@ -559,18 +559,18 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     moe_bank_down(act, I, down, ids, w, R, top_k, H, I, out, H, false, &sc, RL, nullptr, 0, {BankRange{}, false});
     const auto plain = snapshot(R);
     poison();
-    run_paged_separate_direct(l, r);
+    run_paged_direct(l, r);
     const auto direct = snapshot(R);
     poison();
-    run_paged_separate_direct(l, r, /*fuse=*/true);
+    run_paged_direct(l, r, /*fuse=*/true);
     const auto direct_fused = snapshot(R);
     poison();
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));  // nothing of an earlier round's copies may be read
-    run_paged_separate_gather(l, r);
+    run_paged_gather(l, r);
     const auto gathered = snapshot(R);
     poison();
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
-    run_paged_separate_gather(l, r, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);
+    run_paged_gather(l, r, paged_gather_detail::NoopDownWait{}, /*fuse=*/true);
     const auto gathered_fused = snapshot(R);
     const size_t out_at = size_t(R) * top_k * 2 * I;
     const bool same_direct = std::memcmp(plain.data(), direct.data(), plain.size() * sizeof(float)) == 0;
@@ -600,8 +600,8 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
       r.rows = int(route.size()) / top_k;
       CK(cudaMemcpy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
       poison();
-      if (pass == 0) run_paged_separate_direct(l, r);
-      else run_paged_separate_gather(l, r);
+      if (pass == 0) run_paged_direct(l, r);
+      else run_paged_gather(l, r);
       const auto v = snapshot(r.rows);
       if (pass == 0) first.push_back(v);
       else repeat_same &= std::memcmp(first[i].data(), v.data(), v.size() * sizeof(float)) == 0;
@@ -637,11 +637,11 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     moe_bank_down(act, I, down, ids, w, Rmax, top_k, H, I, out, H, true, &sc, RL, nullptr, 0, {BankRange{}, false});
     const auto plain_acc = snapshot(Rmax);
     reset_acc();
-    run_paged_separate_direct(l, r);
+    run_paged_direct(l, r);
     const auto direct_acc = snapshot(Rmax);
     reset_acc();
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
-    run_paged_separate_gather(l, r);
+    run_paged_gather(l, r);
     const auto gathered_acc = snapshot(Rmax);
     // The plain round overwriting instead of accumulating: an accumulating out must differ from this somewhere.
     reset_acc();
@@ -711,20 +711,20 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     const auto plain_graph = snapshot(Rmax);
     cudaStream_t graph_st = nullptr;
     CK(cudaStreamCreateWithFlags(&graph_st, cudaStreamNonBlocking));
-    PagedSeparateRound gr = r;
+    PagedGatherRound gr = r;
     gr.L = RL;
     gr.L.st = graph_st;
     gr.rows = Rmax;
     gr.accumulate = false;
     poison();
     CK(cudaDeviceSynchronize());  // the default-stream poison lands before the round on graph_st reads gu/out
-    run_paged_separate_gather(l, gr);  // warm-up, outside the capture
+    run_paged_gather(l, gr);  // warm-up, outside the capture
     CK(cudaStreamSynchronize(graph_st));
     CK(cudaDeviceSynchronize());
     cudaGraph_t captured = nullptr;
     cudaGraphExec_t captured_exec = nullptr;
     CK(cudaStreamBeginCapture(graph_st, cudaStreamCaptureModeThreadLocal));
-    run_paged_separate_gather(l, gr);  // the launch only: its side fork/join is captured with it
+    run_paged_gather(l, gr);  // the launch only: its side fork/join is captured with it
     CK(cudaStreamEndCapture(graph_st, &captured));
     CK(cudaGraphInstantiate(&captured_exec, captured, 0));
     CK(cudaGraphDestroy(captured));
@@ -767,11 +767,11 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     moe_bank_down(act, I, down, ids, w, Rmax, top_k, H, I, out, H, false, &sc, RL, nullptr, 0, {BankRange{}, false});
     const auto plain_flip = snapshot(Rmax);
     poison();
-    run_paged_separate_direct(l, r);
+    run_paged_direct(l, r);
     const auto direct_flip = snapshot(Rmax);
     poison();
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
-    run_paged_separate_gather(l, r);
+    run_paged_gather(l, r);
     const auto gathered_flip = snapshot(Rmax);
     const bool same_flip =
         std::memcmp(plain_flip.data(), direct_flip.data(), plain_flip.size() * sizeof(float)) == 0 &&
@@ -783,23 +783,23 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
   }
 
   // The refusals: each keeps the direct round (the layer's sep_gather false), never a gather of the wrong shape.
-  bool refusals = paged_separate_gather_refusal(l, 5, &sc, RL) != nullptr;  // 10 pairs, 8 experts
-  PagedSeparateLayer nv = l;
+  bool refusals = paged_gather_refusal(l, 5, &sc, RL) != nullptr;  // 10 pairs, 8 experts
+  PagedGatherLayer nv = l;
   nv.gate = ExpertMat{};
   nv.gate.n_experts = E;
   nv.gate.N = I;
   nv.gate.q = reinterpret_cast<const uint8_t*>(gate.blk.data);
   nv.gate.s = reinterpret_cast<const uint8_t*>(gate.blk.scales);
-  refusals &= paged_separate_gather_shape_refusal(nv) != nullptr;
+  refusals &= paged_gather_shape_refusal(nv) != nullptr;
   MoeScratch no_tasks = sc;
   no_tasks.tasks = nullptr;
-  refusals &= paged_separate_gather_refusal(l, 1, &no_tasks, RL) != nullptr;
+  refusals &= paged_gather_refusal(l, 1, &no_tasks, RL) != nullptr;
   bool threw = false;
   try {
-    PagedSeparateRound small = r;
+    PagedGatherRound small = r;
     small.rows = 1;
-    small.gathered_bytes = paged_separate_gather_bytes(l, top_k) - 1;
-    run_paged_separate_gather(l, small);
+    small.gathered_bytes = paged_layer_gather_bytes(l, top_k) - 1;
+    run_paged_gather(l, small);
   } catch (const std::logic_error&) {
     threw = true;
   }
@@ -818,7 +818,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
       MoeScratch c = sc;
       c.stage_elems = stage_elems;
       c.prompt_q8_elems = prompt_elems;
-      return paged_separate_gather_refusal(l, Rmax, &c, RL) != nullptr;
+      return paged_gather_refusal(l, Rmax, &c, RL) != nullptr;
     };
     bool cap_ok = !refuses_cap(need_dn, 0);        // pairs*I exactly admits
     cap_ok &= refuses_cap(need_dn - 1, 0);         // down short by one refuses (a projection's 1024 passes)
@@ -833,14 +833,14 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     MoeScratch short_dn = sc;
     short_dn.stage_elems = need_dn - 1;
     short_dn.prompt_q8_elems = 0;
-    PagedSeparateRound small = r;
+    PagedGatherRound small = r;
     small.rows = Rmax;
     small.sc = &short_dn;
     poison();
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
     bool threw = false;
     try {
-      run_paged_separate_gather(l, small);
+      run_paged_gather(l, small);
     } catch (const std::logic_error&) {
       threw = true;
     }

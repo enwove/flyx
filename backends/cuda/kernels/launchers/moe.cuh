@@ -520,6 +520,16 @@ struct ExpertGroupTable {
   int group_experts = 0;
   int has_rs = 0;
 };
+// One projection's planes inside each group's object (PagedGroupLayout's offsets and strides), and the table of `w`'s
+// groups with them.
+struct PagedProjectionPlanes {
+  size_t data_off = 0, scales_off = 0, rs_off = 0;
+  size_t data_stride = 0, scales_stride = 0;
+};
+inline ExpertGroupTable expert_group_table(const uint8_t* const* group_base, int group_experts, bool has_rs,
+                                           const ExpertMat& w, const PagedProjectionPlanes& p) {
+  return {group_base, p.data_off, p.scales_off, p.rs_off, group_experts, int(has_rs && w.rs != nullptr)};
+}
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;
