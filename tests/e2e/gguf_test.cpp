@@ -1730,6 +1730,70 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
   }
 }
 
+// E2B's and E4B's layers on another's K/V write no cache, and nothing but the head reads their rows: a pass runs them
+// on its last rows alone, for the row it samples, and one that samples nothing skips them, whether or not it keeps a
+// checkpoint inside it (a checkpoint of a sequence without a drafter is its K/V).  So the sampled row's logits are the
+// bits option sampled_last=0 gives, those layers on every row of a pass that samples, and the same bits with a
+// checkpoint kept anywhere in the pass that samples, or in the pass before it, as with none.  (Passes of fewer than 512
+// rows, whose rows the Q8_0 weights' pass kernels compute alike whatever the pass's: prefill_passes has the others.)
+void gemma4_sampled_rows(const std::string& dir, const std::string& backend) {
+  std::vector<int32_t> prompt(400);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
+  const std::string path = dir + "/tiny_gemma4_e.gguf";
+  std::string why;
+  auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024}, &why);
+  if (!e || !e->api()->prefill_snapshot) {
+    std::printf("  skip tiny gemma4_e sampled rows: %s\n", e ? "no prefill_snapshot in this backend" : why.c_str());
+    return;
+  }
+  auto every = backend == "cpu_ref"
+                   ? nullptr
+                   : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "sampled_last=0"});
+  int lag = 0;
+  // The prompt as one pass that samples, or as a pass that samples nothing and one of `tail` rows that samples; the
+  // first pass keeping the state `back` rows before its end (0: none).
+  auto last_logits = [&](Engine& en, int back, int tail) {
+    const auto* api = en.api();
+    Session s(&en);
+    std::string err;
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    flyx_round_result rr{};
+    std::vector<float> z(size_t(en.model().desc().vocab));
+    const int first = int(prompt.size()) - tail;
+    bool ok = s.init(&err);
+    if (ok) lag = en.pass_limits(s, first).max_snap_lag;
+    if (ok && back > 0) ok = back <= lag && api->prefill_snapshot(s.seq(), first - back) == 0;
+    auto kept = [&] { return back == 0 || api->checkpoint(s.seq(), 0) == first - back; };  // the pass kept it
+    ok = ok && api->prefill(en.prefill_plan(), s.seq(), prompt.data(), first, tail ? nullptr : &g) == 0;
+    if (tail) ok = ok && kept() && api->prefill(en.prefill_plan(), s.seq(), prompt.data() + first, tail, &g) == 0;
+    ok = ok && api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
+    if (!tail) ok = ok && kept();
+    if (!ok) z.clear();
+    return z;
+  };
+  for (int tail : {0, 100}) {
+    const auto none = last_logits(*e, 0, tail);
+    auto same = [&](const std::vector<float>& z) {
+      return !none.empty() && z.size() == none.size() && std::memcmp(z.data(), none.data(), none.size() * 4) == 0;
+    };
+    const std::string what = tail ? "tiny gemma4_e: a pass that samples nothing, then one that samples"
+                                  : "tiny gemma4_e: a pass that samples";
+    check(!none.empty(), what);
+    if (every)
+      check(same(last_logits(*every, 0, tail)),
+            what + ": the last row's logits are the bits with its shared-K/V layers on every row (sampled_last=0)");
+    if (lag < 1) {
+      std::printf("  skip tiny gemma4_e sampled rows: no checkpoint kept inside a pass\n");
+      return;
+    }
+    for (int back : {1, std::min(lag, 5)})
+      check(same(last_logits(*e, back, tail)),
+            what + ": with a checkpoint kept " + std::to_string(back) +
+                " rows before the first pass's end, the last row's logits are the bits without one");
+  }
+}
+
 // Gemma 4's assistant on CUDA, through the model's tree: one --drafter auto chose (the companion `flyx pack` bundles
 // or the Hub gives) stays beside the model, its rounds plain decoding's tokens (gemma4_assistant checks it named).
 void gemma4_cuda_auto_assistant(const std::string& dir) {
@@ -1752,12 +1816,13 @@ void gemma4_cuda_auto_assistant(const std::string& dir) {
 // Gemma 4's: its experts in GGML blocks (Q8_0, 8-bit inputs) and in bf16 (the float32 file's in a pass, on bf16 tensor
 // cores, beside dense GEMMs whose configuration a pass's rows choose: a short pass's at 37 rows, a long one's at the
 // others); E2B's and E4B's layers, where a pass that samples nothing (the first of two) skips the layers that read
-// another's K/V, and keeps no pre-head vector for replay_head.
+// another's K/V and keeps no pre-head vector for replay_head, and one that samples runs them on its last rows alone.
 void gemma4_passes(const std::string& dir, const std::string& backend) {
   prefill_passes(dir + "/tiny_gemma4_moe.gguf", "tiny gemma4_moe", {""}, backend);
   prefill_passes(dir + "/tiny_gemma4_moe_f32.gguf", "tiny gemma4_moe_f32", {""}, backend);
   prefill_passes(dir + "/tiny_gemma4_e.gguf", "tiny gemma4_e", {""}, backend);
   gemma4_replay_after_skip(dir, backend);
+  gemma4_sampled_rows(dir, backend);
 }
 
 // Greedy through a session, the prompt checkpointed at `checkpoints`: the tokens, every result the device gave, and

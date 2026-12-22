@@ -246,6 +246,9 @@ struct BackendOptions {
   // bits are the same.
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
+  // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
+  // same bits (false: on every row)
+  bool sampled_last = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool stage_dma = true;
@@ -1554,7 +1557,8 @@ struct flyx_seq {
   // slot is free again by the time the ring comes back to it.
   static constexpr int kDraftSlots = 4;
   int* drafts_host = nullptr;
-  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows
+  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows, the last
+  // rows a pass runs the blocks only the head reads on (params_at)
   flyx::cuda::DevParams* P_shift = nullptr;
   int drafts_slot = 0;
   int test_oracle_len = 0;             // set_oracle's length: restored after a round with gen.drafts

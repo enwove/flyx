@@ -601,6 +601,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("fusion", &BackendOptions::fusion),
+      flag_opt("sampled_last", &BackendOptions::sampled_last),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
