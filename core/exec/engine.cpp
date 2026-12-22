@@ -1150,7 +1150,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       model_ = std::move(without);
     }
   }
-  decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   plan::SetupFacts facts;
@@ -1222,6 +1221,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
+    decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
     opt_ = opened_with;
     opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
               : setup->kv.format == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
