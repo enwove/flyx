@@ -52,9 +52,8 @@ void moe_lora_down(const float* x, int ldx, const int* ids, const float* ew, int
                    int rank, float* v, int ldv, cudaStream_t st);
 
 // The kernels' hard limits, which a load checks before it allocates (kernel_limits): the experts a MoE row routes to
-// (moe_route's top list) and those it chooses among (their scores in its shared memory), and the states an AttnRes
-// mix reads, the bank's blocks and the current one (attn_res_mix, shortconv_res_mix_norm).
-constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096, kAttnResMaxStates = 64;
+// (moe_route's top list) and those it chooses among (their scores in its shared memory).
+constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096;
 
 // Sparse MoE routing, SiTU activation, and row-independent expert GEMMs (ops/moe/ref.h, ops/activation/ref.h).
 struct ExpertMat {

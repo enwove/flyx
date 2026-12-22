@@ -11,7 +11,7 @@
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
-#include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"

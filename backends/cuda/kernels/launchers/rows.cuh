@@ -152,4 +152,8 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
                     int n, const MoeScratch& sc, bool mins, cudaStream_t st);
 
+// In-place logit scaling and softcapping: z = scale * z, then z = cap * tanh(z / cap) where cap > 0, for finite z
+// (leaves -inf untouched).
+void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale = 1.f);
+
 }  // namespace flyx::cuda

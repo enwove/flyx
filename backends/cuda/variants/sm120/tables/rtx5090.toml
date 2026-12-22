@@ -11,7 +11,7 @@ sku = "rtx5090"
 devices = ["NVIDIA GeForce RTX 5090"]
 # Programmatic dependent launch verified on Qwen3.8-27B UD-Q4_K_XL (+0.9% plain, +2.3% MTP, +0.3% DFlash2).
 pdl = true
-# loop_control's gate kernel (kernels/inkling2.cu: loop_gate_outs) takes two outputs a block from 6 rows times
+# loop_control's gate kernel (kernels/loop_ctrl.cu: loop_gate_outs) takes two outputs a block from 6 rows times
 # controllers and four from 16: the products from which those gave the shortest visit here (`cuda_bench loopctl
 # 1,2,3,4,6,8,12,16,24,32`, what it times: rtxpro6000.toml's loop_gate_two; us a visit with 1, 2 and 4 outputs a block,
 # an attention block's three controllers and a MoE block's one; `FLYX_BENCH_PDL=0`: the same without programmatic

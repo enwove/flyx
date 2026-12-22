@@ -257,7 +257,7 @@ void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS,
 int gemm_tuning_round_wide(int tuning);
 // The least blocks a wide round's relative attention launch gives a row and KV head on the GPUs tuning table `tuning`
 // names (the table's own rel_round_wide_least, which no table inherits: KernelOptions::rel_wide_least, rel_round_ctas
-// in kernels/inkling2.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  It is
+// in kernels/loop_ctrl.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  It is
 // for the GPUs the table names (take_table_counts).
 int gemm_tuning_rel_round_wide_least(int tuning);
 // Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
