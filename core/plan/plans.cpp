@@ -48,6 +48,11 @@ int expected_round_rows(const interfaces::Model& model, bool speculative, int fi
       const int tree = std::min(fixed_width, FLYX_MAX_ROWS - 1);
       const int draft = std::max(0, draft_trees && tree >= 2 ? tree : std::min(fixed_width, widths.back()));
       rows = std::max(rows, draft + 1);
+    } else if (!model.drafts_sequentially(d) && model.block_drafts(d) > 0) {
+      // Parallel block drafters (DFlash2/DFlash/DSpark/DSpine) generate their full block in one pass, so
+      // memory-bound and ungraphed verify rounds verify the full block width rather than the median width.
+      const int draft = std::max(0, std::min(model.block_drafts(d), widths.back()));
+      rows = std::max(rows, draft + 1);
     } else if (adaptive) {
       const std::vector<int> cps = model.adaptive_checkpoints(d);
       const int draft = std::max(0, (cps.size() >= 2 && cps.size() <= FLYX_MAX_STOP_BUCKETS)

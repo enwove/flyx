@@ -2015,12 +2015,27 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       const uint64_t share = arena > ring_granule ? (arena - ring_granule) / ring_granule * ring_granule : 0;
       return held - std::min(held, share) + ring;
     };
+    const double round_graph_loss_ms = [&]() -> double {
+      if (!req.speeds || req.speeds->is_cpu_backend) return 0.0;
+      // startup_measure_event_overhead measures the GPU event-timer floor (~0.002 ms), while ungraphed host-to-GPU
+      // kernel submission costs at least ~0.004 ms per kernel launch.
+      const double launch_ms = std::max(req.speeds->gpu_launch_overhead_ms, 0.004);
+      // Each step's launch_count counts primary GEMMs (~7/layer); actual CUDA round graphs execute ~2x as many
+      // kernels per step (norms, RoPE, KV write, SDPA split/combine, Q8 quant, SwiGLU) plus drafter/verify kernels
+      // on speculative rounds.
+      int64_t est_launches = 0;
+      for (size_t st = 0; st < m.steps.size(); ++st)
+        est_launches += 2ll * std::max(data.step_work[st].launch_count, 1);
+      if (dec_rows > 1) est_launches += int64_t(dec_rows) * 12ll;
+      return double(est_launches) * launch_ms;
+    }();
     if (dense_offload && !unlimited_vram && req.speeds) {
       std::vector<int> ids;
       DenseChoiceRequest dc;
       dc.rows = dec_rows;
       dc.decode_sessions = std::max(1, req.state.decode_sessions);
       dc.streaming_allowed = req.state.decode_streamed_weights;
+      dc.graph_loss_ms = round_graph_loss_ms;
       dc.allow_auto_cpu = req.work.allow_host_compute;
       dc.force_cpu = req.work.force_host_compute;
       dc.force_streamed = stream_all;
@@ -2610,7 +2625,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           step_sum += std::max(0.0, dense_ring_round_ms(pieces) - serial);
         }
-        step_sum += double(m.steps.size()) * req.speeds->gpu_launch_overhead_ms;
+        step_sum += round_graph_loss_ms;
       }
       // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
       // own quote (once for the whole model; the rows [ctx - R, ctx), the old chooser's clamp(length - sink, 0, R)).

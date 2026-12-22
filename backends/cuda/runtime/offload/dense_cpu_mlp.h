@@ -85,4 +85,9 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
                        DenseCpuMlpScratch& scratch, ColdPool* pool = nullptr,
                        Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
+// End-to-end cold-DRAM calibration of dense_cpu_mlp_run() (M=1 streaming BW and M=8 effective GFLOP/s including
+// Q8 quantization, gate|up, bit-exact SwiGLU, down, and pool synchronization).
+Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit = CpuIsa::avx512,
+                                          size_t stream_bytes = size_t(256) << 20);
+
 }  // namespace flyx::cuda

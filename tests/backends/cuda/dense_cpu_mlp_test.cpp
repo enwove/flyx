@@ -271,10 +271,15 @@ void test_calibration_and_cache() {
   check(rates.bw_gbs > 0.1 && rates.gflops > 0.1,
         "measure_q4k_panel_rates returns positive cold-DRAM BW and L2 GFLOP/s");
   const Q4KPanelRates rows_rates = measure_q4k_rows_rates(/*threads=*/2, CpuIsa::avx512, size_t(32) << 20);
-  std::printf("  measured Q4_K in-place rows rates (2 threads): %.2f GB/s cold-DRAM, %.2f GFLOP/s L2\n",
+  std::printf("  measured Q4_K in-place rows rates (2 threads): %.2f GB/s cold-DRAM, %.2f GFLOP/s cold-DRAM\n",
               rows_rates.bw_gbs, rows_rates.gflops);
   check(rows_rates.bw_gbs > 0.1 && rows_rates.gflops > 0.1,
-        "measure_q4k_rows_rates returns positive cold-DRAM BW and L2 GFLOP/s");
+        "measure_q4k_rows_rates returns positive cold-DRAM BW and GFLOP/s");
+  const Q4KPanelRates mlp_rates = measure_dense_cpu_mlp_rates(/*threads=*/2, CpuIsa::avx512, size_t(32) << 20);
+  std::printf("  measured dense_cpu_mlp rates (2 threads): %.2f GB/s cold-DRAM, %.2f GFLOP/s cold-DRAM\n",
+              mlp_rates.bw_gbs, mlp_rates.gflops);
+  check(mlp_rates.bw_gbs > 0.1 && mlp_rates.gflops > 0.1,
+        "measure_dense_cpu_mlp_rates returns positive cold-DRAM BW and GFLOP/s");
 
   // Round-trip serialization for dedicated q4k panel rates cache.
   const uint64_t qkey = q4k_panel_rates_key("TestCPU|2|avx2");
