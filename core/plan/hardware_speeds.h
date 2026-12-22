@@ -330,7 +330,7 @@ class HardwareSpeeds final {
   // The same price in its terms (price_step_compute_ms == step_compute_parts(...).priced_ms, bit for bit).
   PrefillStepSpeeds::StepParts step_compute_parts(const StepWorkEstimate& work, int rows) const;
 
-  // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and live_bridge::hardware_probe_of:
+  // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and the decode placement search:
   // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   // Each is a single-path rate (one kernel reading mapped host memory with nothing else running), never a joint bound
   // of reads and copies together; a joint bound comes only from one window that measured them at once

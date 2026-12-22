@@ -23,13 +23,13 @@
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/decode_placement.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
-#include "core/plan/planner/live_bridge.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -524,9 +524,9 @@ class UnifiedPlanner {
   uint64_t wide_cache_hits_ = 0;
   uint64_t wide_cache_misses_ = 0;
   KvGeometryInterner kv_geometries_;  // the cache keys' geometry identities (cleared with the caches)
-  // Each model's indexed manifests, built once per structure and movable set (kept across clear_cache(): the index
-  // holds no budget, heat or placement, only the manifest's structure, which its key covers).
-  ManifestTreeCache tree_cache_;
+  // Each model's indexed manifests, built once per structure and movable set (kept across clear_cache(): an index holds
+  // no budget or placement, and every solve checks the heat and prices it kept of the last one against its own).
+  PlacementIndexCache placement_index_;
 };
 
 }  // namespace flyx::plan
