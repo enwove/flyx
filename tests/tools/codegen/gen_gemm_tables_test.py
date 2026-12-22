@@ -1293,8 +1293,8 @@ refusals = {
                                              "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
-    "blocks_decode_once with unsupported MINS=1 type": (
-        '[[blocks_decode_once]]\ntypes = ["Q4_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
+    "blocks_decode_once with an unsupported type": (
+        '[[blocks_decode_once]]\ntypes = ["Q6_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
     "blocks_decode_once with min_rows below 17": (
         '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nmin_rows = 16\n', "min_rows must be an int"),
     "blocks_decode_once with k not divisible by 256": (

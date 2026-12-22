@@ -1,13 +1,16 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Decode-once + exact block-scaled int8 GEMM for large prefill passes on MINS=0 GGML block weights
-// (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M).
+// Decode-once + exact block-scaled int8 GEMM for large prefill passes on GGML block weights of 256 values
+// (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S, and Q4_K and Q5_K, which have a minimum; kSub=16: IQ2_S, IQ2_XS,
+// Q3_K, IQ1_M).
 //
 // Stage 1 (k_decode_once<F>) decodes the packed weight matrix [N, K] once per pass into contiguous int8 codes
 // [N][K] and per-subblock float32 scales [N][K/kSub] in the prefill workspace (Scratch::w_stage_q8 / w_stage_scale),
-// reusing F::tables / block_load<F> / F::share / F::codes / F::factors verbatim from gemm_blocks_types.cuh.
-// Stage 2 (k_gemm_q8_f32_pass) runs 16-warp 128x128 L2-swizzled cp.async + mbarrier (sm_90+) / barrier (<sm_90)
-// int8 tensor-core tiles with exact float32 sub-block scaling and the exact same runs-of-K partition as
-// k_gemm_blocks_q8, guaranteeing 0 bit diffs vs k_gemm_blocks_q8 (Gate 4: speculation never changes output).
+// for the types with a minimum its factors [N][K/kSub] after them (gemm_blocks_decode_once_planes), reusing
+// F::tables / block_load<F> / F::share / F::codes / F::factors verbatim from gemm_blocks_types.cuh.
+// Stage 2 (k_gemm_q8_f32_pass) runs L2-swizzled cp.async + mbarrier (sm_90+) / barrier (<sm_90) int8 tensor-core
+// tiles, 16 warps on 128x128 (12 on 128x96 for the types with a minimum), with exact float32 sub-block scaling and
+// the exact same runs-of-K partition as k_gemm_blocks_q8, guaranteeing 0 bit diffs vs k_gemm_blocks_q8 (Gate 4:
+// speculation never changes output).
 #include <algorithm>
 #include <climits>
 #include <cstddef>
@@ -57,9 +60,10 @@ __device__ __forceinline__ void mma_s8_k16_zero(int* d, uint32_t a0, uint32_t a1
 template <class F>
 __global__ void __launch_bounds__(256, 2)
     k_decode_once(Tables T, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, size_t total_blocks,
-                  int8_t* __restrict__ out_q8, float* __restrict__ out_scale) {
-  static_assert(F::kValues == 256 && F::kFlatRun == 0 && (F::kSub == 32 || F::kSub == 16),
-                "k_decode_once requires 256-weight MINS=0 block types with kSub 32 or 16");
+                  int8_t* __restrict__ out_q8, float* __restrict__ out_scale, float* __restrict__ out_min) {
+  constexpr bool MINS = F::kFlatRun != 0;
+  static_assert(F::kValues == 256 && (F::kSub == 32 || F::kSub == 16) && (!MINS || F::kSub == 32),
+                "k_decode_once requires 256-weight block types with kSub 32 or 16 (32 where they have a minimum)");
   pdl_trigger();
   __shared__ __align__(16) typename F::Local local;
   F::tables(T, local);
@@ -95,7 +99,10 @@ __global__ void __launch_bounds__(256, 2)
       if (in) {
         *reinterpret_cast<uint2*>(out_q8 + (blk << 8) + 32 * G + 8 * t) = make_uint2(w[0], w[1]);
         if constexpr (F::kSub == 32) {
-          if (!t) out_scale[(blk << 3) + G] = f;
+          if (!t) {
+            out_scale[(blk << 3) + G] = f;
+            if constexpr (MINS) out_min[(blk << 3) + G] = m;
+          }
         } else {
           if (!(t & 1)) out_scale[(blk << 4) + 2 * G + (t >> 1)] = f;
         }
@@ -104,15 +111,17 @@ __global__ void __launch_bounds__(256, 2)
   }
 }
 
-// ---- Stage 2: 16-Warp 128x128 L2-Swizzled Block-Scaled Int8 GEMM (Exact FP32 Scales) --------------------------
-template <int BM, int BN, int NS, int SU, int SUB>
+// ---- Stage 2: L2-Swizzled Block-Scaled Int8 GEMM (Exact FP32 Scales) --------------------------------------------
+// da: a span's row scales, SU rows of the tile's rows; with a minimum (MINS) each row's d sum p after them.  fw: its
+// scales, SU * HALVES rows of the tile's columns; with a minimum its minimums after them.
+template <int BM, int BN, int NS, int SU, int SUB, bool MINS>
 struct DecodeOnceSmem {
   static constexpr int HALVES = 32 / SUB;
   struct Stage {
     alignas(16) int8_t a[BM][SU * 32];
     alignas(16) int8_t b[BN][SU * 32];
-    alignas(16) float da[SU][BM];
-    alignas(16) float fw[SU * HALVES][BN];
+    alignas(16) float da[(MINS ? 2 : 1) * SU][BM];
+    alignas(16) float fw[(MINS ? 2 : 1) * SU * HALVES][BN];
   };
   Stage st[NS];
   uint64_t full[NS], empty[NS];
@@ -152,7 +161,11 @@ __device__ __forceinline__ void do_lds_floats(const float* p, float* v) {
 
 // Note: A, d_a, W, d_w are intentionally NOT __restrict__ (device.cuh pdl_wait rule: outputs of prior kernels
 // must not be hoisted ahead of pdl_wait() via read-only cache / __restrict__).
-template <int BM, int BN, int WM, int WN, int NS, int SU, int SUB, bool MBAR>
+// With a minimum (MINS, kSub 32), a sub-block's part is k_gemm_blocks_q8's: d (f sum c p) then (d sum p) m, where
+// d sum p is the row's scale times each 16 values' sum, the two added (its store_rows and step); the minimums are
+// d_w's second plane, N * K / 32 floats on.  A span's d sum p are made once a row and unit, by the four warps of the
+// rows' band from the span's rows in shared memory (one each for 128 threads), then shared at the band's barrier.
+template <int BM, int BN, int WM, int WN, int NS, int SU, int SUB, bool MBAR, bool MINS>
 __global__ void __launch_bounds__(32 * WM * WN, 1)
     k_gemm_q8_f32_pass(const int8_t* A, const float* d_a, const int8_t* W, const float* d_w, int N, int K, float* y,
                        int ldy, int M, int accumulate, int runs, int swizzle_m) {
@@ -162,11 +175,11 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
   } else {
 #endif
   constexpr int NTH = 32 * WM * WN, MI = BM / (16 * WM), NI = BN / (8 * WN), CH = SU * 2, ROW = SU * 32;
-  constexpr int HALVES = 32 / SUB, FWS = SU * HALVES;
+  constexpr int HALVES = 32 / SUB, FWS = SU * HALVES, PL = MINS ? 2 : 1;
   static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
-  static_assert(CH % 8 == 0 && (SUB == 32 || SUB == 16), "swizzle and subblock size");
+  static_assert(CH % 8 == 0 && (SUB == 32 || SUB == 16) && (!MINS || SUB == 32), "swizzle and subblock size");
   static_assert(SU >= 3 && kDecodeOnceWindow / 32 % SU == 0, "three parts of staging; runs end with a span");
-  using S_t = DecodeOnceSmem<BM, BN, NS, SU, SUB>;
+  using S_t = DecodeOnceSmem<BM, BN, NS, SU, SUB, MINS>;
   using Stage = typename S_t::Stage;
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -198,7 +211,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
   constexpr int RA = (BM * CH + NTH - 1) / NTH, RB = (BN * CH + NTH - 1) / NTH;
-  constexpr int PA = (BM * SU + NTH - 1) / NTH, PB = (BN * FWS + NTH - 1) / NTH;
+  constexpr int PA = (BM * SU + NTH - 1) / NTH, PB = (BN * PL * FWS + NTH - 1) / NTH;
   const int8_t* a_src[RA];
   const int8_t* b_src[RB];
   int a_dst[RA], b_dst[RB], a_c[RA], b_c[RB];
@@ -226,10 +239,11 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     if (part == 0) {
 #pragma unroll
       for (int i = 0; i < PB; ++i) {
-        const int x = tid + i * NTH, r = x / FWS, u = x % FWS;
-        if (BN * FWS % NTH == 0 || x < BN * FWS) {
+        const int x = tid + i * NTH, r = x / (PL * FWS), v = x % (PL * FWS), u = v % FWS;
+        if (BN * PL * FWS % NTH == 0 || x < BN * PL * FWS) {
           const bool ok = n0 + r < N && u < n_fw;
-          cp_async4(&S.fw[u][do_col_slot<NI>(r)], d_w + (ok ? size_t(n0 + r) * w_units + size_t(FWS) * j + u : 0), ok);
+          const size_t at = size_t(v / FWS) * N * w_units + size_t(n0 + r) * w_units + size_t(FWS) * j + u;
+          cp_async4(&S.fw[v][do_col_slot<NI>(r)], d_w + (ok ? at : 0), ok);
         }
       }
 #pragma unroll
@@ -334,10 +348,27 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     const Stage& S = sm.st[j % NS];
     const uint32_t so = uint32_t(j % NS) * uint32_t(sizeof(Stage));
     const int n_s = min(SU, units - SU * j);
+    if constexpr (MINS) {
+      Stage& span = sm.st[j % NS];
+#pragma unroll
+      for (int x = wn * 32 + lane; x < 16 * MI * SU; x += 32 * WN) {
+        const int r = wm * 16 * MI + x / SU, u = x % SU, slot = do_row_slot<MI>(r);
+        const uint4 v0 = *reinterpret_cast<const uint4*>(&span.a[r][16 * ((2 * u) ^ (r & 7))]);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(&span.a[r][16 * ((2 * u + 1) ^ (r & 7))]);
+        const int s0 = __dp4a(int(v0.x), 0x01010101, __dp4a(int(v0.y), 0x01010101,
+                              __dp4a(int(v0.z), 0x01010101, __dp4a(int(v0.w), 0x01010101, 0))));
+        const int s1 = __dp4a(int(v1.x), 0x01010101, __dp4a(int(v1.y), 0x01010101,
+                              __dp4a(int(v1.z), 0x01010101, __dp4a(int(v1.w), 0x01010101, 0))));
+        const float d = span.da[u][slot];  // products and sum rounded each, as k_gemm_blocks_q8 stores and adds them
+        span.da[SU + u][slot] = __fadd_rn(__fmul_rn(d, float(s0)), __fmul_rn(d, float(s1)));
+      }
+      asm volatile("bar.sync %0, %1;" ::"r"(1 + wm), "r"(32 * WN) : "memory");
+    }
     const int jn = j + NS - 1, kn = jn % NS;
     uint32_t af[MI][4], bf[NI][2];
     float da[2 * MI];
     float fw[HALVES][2 * NI];
+    [[maybe_unused]] float mw[MINS ? HALVES : 1][2 * NI], ds[MINS ? 2 * MI : 1];  // the minimums; each row's d sum p
     auto load = [&](int s) {
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi) do_ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
@@ -353,6 +384,11 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       do_lds_floats<2 * MI>(&S.da[s][da_at], da);
 #pragma unroll
       for (int u = 0; u < HALVES; ++u) do_lds_floats<2 * NI>(&S.fw[HALVES * s + u][fw_at], fw[u]);
+      if constexpr (MINS) {
+        do_lds_floats<2 * MI>(&S.da[SU + s][da_at], ds);
+#pragma unroll
+        for (int u = 0; u < HALVES; ++u) do_lds_floats<2 * NI>(&S.fw[FWS + HALVES * s + u][fw_at], mw[u]);
+      }
     };
     auto compute = [&] {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
@@ -364,26 +400,36 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       for (int u = 0; u < HALVES; ++u) {
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi) {
-          int C[NI][4];
+          // The column blocks whose sums are held at once: all of them, or one with a minimum, whose epilogue's
+          // registers would not fit beside them.
+          constexpr int CB = MINS ? 1 : NI;
 #pragma unroll
-          for (int ni = 0; ni < NI; ++ni) {
-            if constexpr (from_zero) {
-              if constexpr (SUB == 32) mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
-              else mma_s8_k16_zero(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
-            } else {
-              C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
-              if constexpr (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
-              else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+          for (int n0 = 0; n0 < NI; n0 += CB) {
+            int C[CB][4];
+#pragma unroll
+            for (int c = 0; c < CB; ++c) {
+              const int ni = n0 + c;
+              if constexpr (from_zero) {
+                if constexpr (SUB == 32) mma_s8_k32_zero(C[c], af[mi], bf[ni]);
+                else mma_s8_k16_zero(C[c], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+              } else {
+                C[c][0] = C[c][1] = C[c][2] = C[c][3] = kMagicBits;
+                if constexpr (SUB == 32) mma_s8_k32(C[c], af[mi], bf[ni]);
+                else mma_s8_k16(C[c], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+              }
             }
+#pragma unroll
+            for (int c = 0; c < CB; ++c)
+#pragma unroll
+              for (int e = 0; e < 4; ++e) {
+                const int ni = n0 + c;
+                const float d = da[2 * mi + (e >> 1)] * fw[u][2 * ni + (e & 1)];
+                const float sum = from_zero ? __int2float_rn(C[c][e]) : __int_as_float(C[c][e]) - kMagic;
+                acc[mi][ni][e] = fmaf(sum, d, acc[mi][ni][e]);
+                if constexpr (MINS)
+                  acc[mi][ni][e] = fmaf(ds[2 * mi + (e >> 1)], mw[u][2 * ni + (e & 1)], acc[mi][ni][e]);
+              }
           }
-#pragma unroll
-          for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              const float d = da[2 * mi + (e >> 1)] * fw[u][2 * ni + (e & 1)];
-              const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
-              acc[mi][ni][e] = fmaf(sum, d, acc[mi][ni][e]);
-            }
         }
       }
     };
@@ -417,8 +463,9 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
 // weight tile among `swizzle_m` CTAs: the band's activations must stay in the L2 while the wave streams the weights,
 // so a taller band is better until the L2 cannot hold it.  The wave is one CTA a SM by shared memory, not by the
 // launch bound (`__launch_bounds__(.., 1)` is a minimum the compiler plans registers for, no cap on residency): a
-// CTA's DecodeOnceSmem<128, 128, 2, 4, SUB> is 73,760 bytes (SUB 32) or 77,856 (SUB 16) and the driver keeps 1 KiB
-// of each CTA's, so two need 149,568 or 157,760 bytes against the 102,400 of an sm_120 SM (100 KiB).
+// CTA's DecodeOnceSmem is 73,760 bytes (128 x 128, SUB 32), 77,856 (SUB 16) or 71,712 (128 x 96 with a minimum) and
+// the driver keeps 1 KiB of each CTA's, so two need at least 145,472 bytes against the 102,400 of an sm_120 SM
+// (100 KiB).
 //
 // What the budget is made of (no sweep of it was run: the order of tiles moves no bit, each tile's sums are the
 // same, and the crossovers in the GPU's table were measured with this rule):
@@ -444,25 +491,30 @@ int choose_swizzle_m(int M, int K) {
 
 template <class F>
 void launch_decode(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, const Launch& L) {
+  // the minimums' plane after the scales' (gemm_blocks_decode_once_planes)
+  float* out_min = F::kFlatRun ? out_scale + size_t(W.rows) * size_t(K / F::kSub) : nullptr;
   const size_t total_blocks = size_t(W.rows) * size_t(K / 256);
   if (total_blocks == 0) return;
   static const int resident = resident_blocks(k_decode_once<F>, 256, 0);
   const int grid = std::max(1, std::min(resident, int(ceil_div(int(std::min<size_t>(total_blocks, INT_MAX)), 64))));
   // Note: when total_blocks > INT_MAX (never on current models), resident caps grid anyway.
   launch_dependent(k_decode_once<F>, dim3(grid), dim3(256), L, block_tables(), W.data, W.scales, total_blocks, out_q8,
-                   out_scale);
+                   out_scale, out_min);
 }
 
-template <int SUB, bool MBAR>
+template <int SUB, bool MBAR, bool MINS>
 void launch_stage2(const int8_t* A, const float* d_a, const int8_t* W, const float* d_w, int N, int K, float* y,
                    int ldy, int rows, bool accumulate, int runs, const Launch& L) {
-  using S_t = DecodeOnceSmem<128, 128, 2, 4, SUB>;
-  auto* kernel = k_gemm_q8_f32_pass<128, 128, 4, 4, 2, 4, SUB, MBAR>;
+  // With a minimum, 12 warps on 128 x 96 tiles: a thread's minimums and row sums beside the rest take more than the
+  // 128 registers 16 warps leave each, and 8 warps leave too few to hide the epilogue.
+  constexpr int WN = MINS ? 3 : 4, BN = 32 * WN;
+  using S_t = DecodeOnceSmem<128, BN, 2, 4, SUB, MINS>;
+  auto* kernel = k_gemm_q8_f32_pass<128, BN, 4, WN, 2, 4, SUB, MBAR, MINS>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t), true);
   if (!ready) throw std::runtime_error("gemm_blocks_decode_once: the device refused its shared memory");
   const int sw = choose_swizzle_m(rows, K);
-  const int total_tiles = ceil_div(rows, 128) * ceil_div(N, 128);
-  launch_dependent_smem(kernel, dim3(total_tiles), dim3(32 * 4 * 4), sizeof(S_t), L, A, d_a, W, d_w, N, K, y, ldy,
+  const int total_tiles = ceil_div(rows, 128) * ceil_div(N, BN);
+  launch_dependent_smem(kernel, dim3(total_tiles), dim3(32 * 4 * WN), sizeof(S_t), L, A, d_a, W, d_w, N, K, y, ldy,
                         rows, int(accumulate), runs, sw);
 }
 
@@ -472,13 +524,20 @@ int gemm_blocks_decode_once_sub(int dtype) {
     case FLYX_DT_GGML_IQ3_S:
     case FLYX_DT_GGML_IQ4_XS:
     case FLYX_DT_GGML_IQ2_XXS:
-    case FLYX_DT_GGML_IQ1_S: return 32;
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q5_K: return 32;
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_Q3_K:
     case FLYX_DT_GGML_IQ1_M: return 16;
     default: return 0;
   }
+}
+
+// The planes of factors a row keeps a sub-block: its scale, and for the types with a minimum the minimum.
+int gemm_blocks_decode_once_planes(int dtype) {
+  return dtype == FLYX_DT_GGML_Q4_K || dtype == FLYX_DT_GGML_Q5_K ? 2 : 1;
 }
 
 }  // namespace
@@ -495,7 +554,7 @@ size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K) {
 size_t gemm_blocks_decode_once_scales_bytes(int dtype, int N, int K) {
   const int sub = gemm_blocks_decode_once_sub(dtype);
   if (sub == 0 || N <= 0 || K <= 0 || K % 256 != 0) return 0;
-  return size_t(N) * size_t(K / sub) * sizeof(float);
+  return size_t(N) * size_t(K / sub) * size_t(gemm_blocks_decode_once_planes(dtype)) * sizeof(float);
 }
 
 int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K) {
@@ -534,24 +593,19 @@ void gemm_blocks_decode_once(const BlockMat& W, int K, float* y, int ldy, int ro
     case FLYX_DT_GGML_IQ2_XS: launch_decode<FIQ2_XS>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_Q3_K: launch_decode<FQ3_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_IQ1_M: launch_decode<FIQ1_M>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
+    case FLYX_DT_GGML_Q4_K: launch_decode<FQ4_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
+    case FLYX_DT_GGML_Q5_K: launch_decode<FQ5_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     default: throw std::runtime_error("gemm_blocks_decode_once: unsupported block type");
   }
 
   const int n_runs = runs > 0 ? std::min(runs, (K + kDecodeOnceWindow - 1) / kDecodeOnceWindow)
                               : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   const int sub = gemm_blocks_decode_once_sub(W.dtype);
-  const bool mb = sm90_or_newer();
-  if (sub == 32) {
-    if (mb) launch_stage2<32, true>(sc.q8, sc.q8_scale, sc.w_stage_q8, sc.w_stage_scale, W.rows, K, y, ldy, rows,
-                                    accumulate, n_runs, L);
-    else launch_stage2<32, false>(sc.q8, sc.q8_scale, sc.w_stage_q8, sc.w_stage_scale, W.rows, K, y, ldy, rows,
-                                  accumulate, n_runs, L);
-  } else {
-    if (mb) launch_stage2<16, true>(sc.q8, sc.q8_scale, sc.w_stage_q8, sc.w_stage_scale, W.rows, K, y, ldy, rows,
-                                    accumulate, n_runs, L);
-    else launch_stage2<16, false>(sc.q8, sc.q8_scale, sc.w_stage_q8, sc.w_stage_scale, W.rows, K, y, ldy, rows,
-                                  accumulate, n_runs, L);
-  }
+  const bool mb = sm90_or_newer(), mins = gemm_blocks_decode_once_planes(W.dtype) == 2;
+  auto* stage2 = sub == 16 ? (mb ? launch_stage2<16, true, false> : launch_stage2<16, false, false>)
+                 : mins    ? (mb ? launch_stage2<32, true, true> : launch_stage2<32, false, true>)
+                           : (mb ? launch_stage2<32, true, false> : launch_stage2<32, false, false>);
+  stage2(sc.q8, sc.q8_scale, sc.w_stage_q8, sc.w_stage_scale, W.rows, K, y, ldy, rows, accumulate, n_runs, L);
   if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
 }
 

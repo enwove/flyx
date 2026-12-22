@@ -594,7 +594,7 @@ void bench_decode_once(int argc, char** argv) {
                     double(work_bytes) / (1024.0 * 1024.0), codes_bytes, scales_bytes);
       } else {
         std::printf("\n== %-7s %-12s %6d x %-5d  runs=%d  decode_once unsupported "
-                    "(requires MINS=0, kValues=256, K%%256==0; timing blocks_q8 only) ==\n"
+                    "(no type of gemm_blocks_decode_once, or K no multiple of 256; blocks_q8 alone) ==\n"
                     "  rows     q8_us  q8_TOPS  checksum          check\n",
                     t->name, s.name.c_str(), s.N, s.K, runs);
       }

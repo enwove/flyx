@@ -2297,7 +2297,7 @@ void test_blocks_decode_once() {
   seed("blocks_decode_once");
   const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
                        FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
-                       FLYX_DT_GGML_IQ1_M};
+                       FLYX_DT_GGML_IQ1_M,   FLYX_DT_GGML_Q4_K,  FLYX_DT_GGML_Q5_K};
   // Non-multiple-of-128 M and odd N so both full tiles and edge predicates / scalar epilogue are exercised.
   const int N = 263, K = 1024, R = 149;
   const Vec x = randv(size_t(R) * K);
@@ -2308,7 +2308,7 @@ void test_blocks_decode_once() {
   float* dy_ref = dev<float>(size_t(R) * N);
   float* dbias = up(bias_v);
   int8_t* w_q8 = dev<int8_t>(size_t(N) * K);
-  float* w_sc = dev<float>(size_t(N) * (K / 16));
+  float* w_sc = dev<float>(size_t(N) * (K / 16));  // a scale for each 16, or a scale and a minimum for each 32
 
   Scratch sc = *TL.scratch;
   sc.w_stage_q8 = w_q8;
@@ -2322,10 +2322,12 @@ void test_blocks_decode_once() {
   CK(cudaGetLastError());
 
   const bool unsupported_ok =
-      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q4_K, K) &&
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q6_K, K) &&
       !gemm_blocks_decode_once_supported(FLYX_DT_GGML_IQ3_XXS, 320) &&
-      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX;
-  std::printf("  %-4s unsupported MINS=1 / non-256 K / defaults rejected\n", unsupported_ok ? "ok" : "FAIL");
+      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX &&
+      gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_Q4_K, N, K) == size_t(N) * (K / 16) * sizeof(float);
+  std::printf("  %-4s unsupported type / non-256 K / defaults rejected; Q4_K's minimums staged\n",
+              unsupported_ok ? "ok" : "FAIL");
   g_fail += !unsupported_ok;
 
   for (int dt : types) {

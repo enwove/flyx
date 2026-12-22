@@ -540,7 +540,8 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   ws.has_global_attn = true;
   check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ3_XXS) == 32, "IQ3_XXS decode-once sub-block is 32");
   check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ2_S) == 16, "IQ2_S decode-once sub-block is 16");
-  check(op_sizing::decode_once_sub(FLYX_DT_GGML_Q4_K) == 0, "Q4_K has no decode-once weight staging");
+  check(op_sizing::decode_once_sub(FLYX_DT_GGML_Q4_K) == 0,
+        "the manifests quote no Q4_K decode-once staging (the backend's floor sizes it)");
   const uint64_t ws_no_do = op_sizing::generic_workspace_bytes(16384, ws, /*prefill=*/true);
   ws.decode_once_codes_bytes = 34816ull * 5120ull;
   ws.decode_once_scales_bytes = 34816ull * (5120ull / 16ull) * sizeof(float);

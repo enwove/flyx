@@ -399,7 +399,8 @@ inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int
   return detail::gdn_set_floats(u * rg, nk, nv, dk, dv) + (u > 1 ? u * rg * uint64_t(nv) * uint64_t(dv) : 0ull);
 }
 
-// Decode-once Q8 weight staging sub-block size (0 where the dtype does not use decode-once staging).
+// Decode-once weight staging's sub-block for the types whose staging the models' manifests quote, 0 for any other
+// type: the backend's prefill_workspace_minimum floor sizes the staging of the other types it decodes once.
 inline int decode_once_sub(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ3_XXS:
