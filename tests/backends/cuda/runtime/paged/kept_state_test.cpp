@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <semaphore>
 #include <shared_mutex>
 #include <stdexcept>
