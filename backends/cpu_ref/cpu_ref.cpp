@@ -2783,7 +2783,8 @@ bool side_rows_written(const flyx_model_desc& d, int i) {
 }
 
 // An MoE block i (2.7; the addendum's A4.2 and A4.4).  Latent experts are RELU2's alone, and side rows feed the
-// router in place of the experts' normed rows, not a router norm's: two refusals of this backend's own words.
+// router in place of the experts' normed rows, not a router norm's: refused in core/interfaces/abi_checks.h's words
+// (kLatentAct, kRoutedFromSideNorm), which the CUDA backend's moe_latent_side_rule gives too (design 4.8).
 const char* moe_abi142_rule(const flyx_model_desc& d, int i) {
   namespace ac = flyx::interfaces::abi_checks;
   const flyx_moe_block& e = d.blocks[i].moe;

@@ -97,7 +97,10 @@ typedef enum {
   FLYX_ACT_MXFP8_Q8 = 5,  /* MXFP4 weights, mxfp8/q8: FLYX_ACT_MXFP8's in prefill, FLYX_ACT_Q8's in rounds */
   FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are (F32 or BF16 weights alone; the backends refuse
                              it on any other dtype): routers and the small linears llama.cpp keeps in float32 (NemoChonk's
-                             router and indexer head weights).  models/ sets it; --activations never names it. */
+                             router and indexer head weights).  Only on the weights read with float32 inputs: an MoE
+                             block's router, a DSA attention's index_w, a rel_attn block's sink_proj, k_conv_proj or
+                             v_conv_proj; the backends refuse it on any other weight.  models/ sets it; --activations
+                             never names it. */
 } flyx_activations;
 
 /* Host memory in pieces of one size: bytes go piece after piece, so
@@ -283,6 +286,8 @@ typedef struct {
    * WRITE: per row and stream s, X_s = fmaf(w[s], x, r_s * X_s) (w = weights, [streams] F32; r_s = retain[s, s] of
    *   retain, [streams, streams] F32 or BF16, whose other entries are not read: the retention is diagonal, and a
    *   description whose file has others refuses itself), x the pass's rows (the body's output).
+   * READ and WRITE make the streams static: beside them (a drafter's blocks included) the backends refuse an HC MIX,
+   *   SCATTER or COLLAPSE, an MTP layer with has_hc and a PLE block, whose dynamic reads they keep no rows for.
    * ops/hc/ref.h. */
   int32_t weights, retain;
   int32_t has_side, side_weights;
@@ -865,6 +870,7 @@ typedef struct {
    *   latent]; down [E, latent, inter]).  z = latent_down(r) ([latent, hidden]); the routed sum s = sum_k w_k
    *   expert_k(z) (in rank order); the block's routed output is latent_up(latent_norm(s)) ([hidden, latent];
    *   latent_norm an RMSNorm of width latent).  Without a shared expert of its own (has_shared 0): the beside MLP is it.
+   *   latent <= hidden: the backends refuse latent experts wider than hidden.
    * routed_from_side 1: r, what the router and latent_down read, is the pass's side rows (an HC READ's has_side, or
    *   an MTP's side_norm) in place of the block's normed input x_n.
    * router_bias_on_logits 1: the selection adds router_bias to the router's logits, not to the gated scores; the
