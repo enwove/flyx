@@ -49,6 +49,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
@@ -86,27 +87,6 @@ struct SmemT {
 template <int BT, int BN, int STAGES>
 constexpr size_t kSmemBytes = sizeof(SmemT<BT, BN, STAGES>) + 1024;
 
-__device__ __forceinline__ unsigned saddr(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(saddr(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
-  asm volatile(
-      "{\n .reg .pred done;\n wait_%=:\n mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
-      " @!done bra wait_%=;\n}\n" ::"r"(saddr(b)),
-      "r"(phase)
-      : "memory");
-}
-__device__ __forceinline__ void mb_arrive(unsigned long long* b) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(saddr(b)) : "memory");
-}
-__device__ __forceinline__ void mb_expect_tx(unsigned long long* b, unsigned bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr(b)), "r"(bytes) : "memory");
-}
-// This thread's earlier cp.async copies signal one arrival on b when they land, without stalling the issuing thread.
-__device__ __forceinline__ void cp_async_arrive_noinc(unsigned long long* b) {
-  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(saddr(b)) : "memory");
-}
 __device__ __forceinline__ void cp_async_n(void* dst, const void* src, int bytes, bool ok) {
   if (bytes == 16)
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(saddr(dst)), "l"(src), "r"(ok ? 16 : 0)
@@ -114,13 +94,6 @@ __device__ __forceinline__ void cp_async_n(void* dst, const void* src, int bytes
   else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(saddr(dst)), "l"(src), "r"(ok ? 8 : 0)
                  : "memory");
-}
-__device__ __forceinline__ void tma_2d(void* dst, const TmaMap* map, int x, int y, unsigned long long* bar) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
-          saddr(dst)),
-      "l"(map), "r"(x), "r"(y), "r"(saddr(bar))
-      : "memory");
 }
 __device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -226,10 +199,10 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
-      mb_init(&sm.full[s], 1 + kProducers);
-      mb_init(&sm.empty[s], kWarps);
+      mbar_init(&sm.full[s], 1 + kProducers);
+      mbar_init(&sm.empty[s], kWarps);
     }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_init_fence();
   }
   __syncthreads();
   pdl_trigger();
@@ -248,14 +221,14 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   uint32_t pend[4];  // the scales of the stage last issued: A's four floats, or W's four binary16
   auto issue_stage = [&](int kt) {  // producers only
     const int s = kt % STAGES;
-    if (kt >= STAGES) mb_wait(&sm.empty[s], ((kt / STAGES) - 1) & 1);
+    if (kt >= STAGES) mbar_wait(&sm.empty[s], ((kt / STAGES) - 1) & 1);
     if (tid == 0) {
       // Boxes of 64 rows wholly past the matrix are not issued: they would only feed outputs never stored, whatever
       // the stage's stale bytes hold there.
       const int a_boxes = min(BT / 64, (p.M - t0 + 63) / 64), w_boxes = min(BN / 64, (p.N - n0 + 63) / 64);
-      mb_expect_tx(&sm.full[s], unsigned(a_boxes + w_boxes) * 64u * kBK);
-      for (int b = 0; b < a_boxes; ++b) tma_2d(sm.a[s] + b * 64 * kBK, &p.a, kt * kBK, t0 + b * 64, &sm.full[s]);
-      for (int b = 0; b < w_boxes; ++b) tma_2d(sm.w[s] + b * 64 * kBK, &p.w, kt * kBK, n0 + b * 64, &sm.full[s]);
+      mbar_expect_tx(&sm.full[s], unsigned(a_boxes + w_boxes) * 64u * kBK);
+      for (int b = 0; b < a_boxes; ++b) tma_load_2d(sm.a[s] + b * 64 * kBK, &p.a, kt * kBK, t0 + b * 64, &sm.full[s]);
+      for (int b = 0; b < w_boxes; ++b) tma_load_2d(sm.w[s] + b * 64 * kBK, &p.w, kt * kBK, n0 + b * 64, &sm.full[s]);
     }
     // A's scales come from the kernel before (blocks_stage): a plain load after pdl_wait, never ld.global.nc.
     if (a_side) {
@@ -276,7 +249,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
 #pragma unroll
       for (int u = 0; u < 4; ++u) sm.ws[s][u][p_slot] = __half2float(__ushort_as_half(uint16_t(pend[u])));
     }
-    mb_arrive(&sm.full[s]);
+    mbar_arrive(&sm.full[s]);
   };
 
   if (producer) {
@@ -395,7 +368,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     const bool issue_next = producer && kt + STAGES - 1 < ktiles;
     if (issue_next) issue_stage(kt + STAGES - 1);
     const int s = kt % STAGES;
-    mb_wait(&sm.full[s], (kt / STAGES) & 1);
+    mbar_wait(&sm.full[s], (kt / STAGES) & 1);
     const unsigned a_s = a_ld + unsigned(s * BT * kBK), b_s = b_ld + unsigned(s * BN * kBK);
     // Read the next block's fragments while the current block feeds the tensor cores.
     uint32_t af[2][MI][4], bf[2][NI][2];
@@ -450,13 +423,13 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
           // refill overlaps them.  The stage's generic-proxy reads are ordered before the next TMA's writes.
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
           __syncwarp();
-          if (lane == 0) mb_arrive(&sm.empty[s]);
+          if (lane == 0) mbar_arrive(&sm.empty[s]);
         }
         mma_block(u & 1, da, dw);
       } else if (u == 3) {
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
-        if (lane == 0) mb_arrive(&sm.empty[s]);
+        if (lane == 0) mbar_arrive(&sm.empty[s]);
       }
     }
     if constexpr (RUNS) {
@@ -599,10 +572,10 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
-      mb_init(&sm.full[s], 1 + kScaleThreads);
-      mb_init(&sm.empty[s], kWarps);
+      mbar_init(&sm.full[s], 1 + kScaleThreads);
+      mbar_init(&sm.empty[s], kWarps);
     }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_init_fence();
   }
   __syncthreads();
   pdl_trigger();
@@ -610,11 +583,11 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
 
   auto issue_tile = [&](int s, int c, int kt, bool with_a, bool wait_empty, unsigned empty_phase) {
     if (tid < kScaleThreads) {
-      if (wait_empty) mb_wait(&sm.empty[s], empty_phase);
+      if (wait_empty) mbar_wait(&sm.empty[s], empty_phase);
       if (tid == 0) {
-        mb_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
-        if (with_a) tma_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
-        tma_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
+        mbar_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
+        if (with_a) tma_load_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
+        tma_load_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
       }
       if (with_a) {
         const bool ta = t0 + tid < p.M;
@@ -622,7 +595,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
       }
       const bool tw = i0 + tid < p.H;
       cp_async_n(sm.ws[s][tid], p.w_scale + (tw ? size_t(c) * p.H + i0 + tid : size_t(0)) * units + 4 * kt, 8, tw);
-      cp_async_arrive_noinc(&sm.full[s]);
+      mbar_arrive_copies(&sm.full[s]);
     }
   };
   issue_tile(0, 0, 0, true, false, 0);
@@ -676,7 +649,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
-    if (lane == 0) mb_arrive(&sm.empty[s]);
+    if (lane == 0) mbar_arrive(&sm.empty[s]);
   };
 
   using WpPair = typename HcWpType<WIDE16>::type;
@@ -844,7 +817,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
       for (int kt = 0; kt < 2; ++kt) {
         const bool do_issue = (kt == 0) ? (c > 0) : (c + 1 < p.streams);
         if (do_issue) issue_tile(kt ^ 1, c + kt, kt ^ 1, false, true, unsigned(c - 1 + kt) & 1u);
-        mb_wait(&sm.full[kt], unsigned(c) & 1u);
+        mbar_wait(&sm.full[kt], unsigned(c) & 1u);
         mma_stage(kt);
       }
       epilogue_stream(c, wp, inv);
@@ -873,7 +846,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         }
         if (kt == ktiles - 2) prefetch_stream(c, wp, inv);
         const int s = kt & 1;
-        mb_wait(&sm.full[s], unsigned(c_phase + (kt >> 1)) & 1u);
+        mbar_wait(&sm.full[s], unsigned(c_phase + (kt >> 1)) & 1u);
         mma_stage(s);
         if constexpr (RUNS) {
           if (kt + 1 == run_end) {
@@ -1098,10 +1071,10 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
-      mb_init(&sm.full[s], 1);
-      mb_init(&sm.empty[s], kWarps);
+      mbar_init(&sm.full[s], 1);
+      mbar_init(&sm.empty[s], kWarps);
     }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_init_fence();
   }
   __syncthreads();
   pdl_trigger();
@@ -1109,10 +1082,10 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
 
   auto issue_stage = [&](int s, int c, int kt, bool with_a, bool wait_empty, unsigned empty_phase) {
     if (tid == 0) {
-      if (wait_empty) mb_wait(&sm.empty[s], empty_phase);
-      mb_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
-      if (with_a) tma_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
-      tma_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
+      if (wait_empty) mbar_wait(&sm.empty[s], empty_phase);
+      mbar_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
+      if (with_a) tma_load_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
+      tma_load_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
     }
   };
   issue_stage(0, 0, 0, true, false, 0);
@@ -1157,7 +1130,7 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
-    if (lane == 0) mb_arrive(&sm.empty[s]);
+    if (lane == 0) mbar_arrive(&sm.empty[s]);
   };
 
   auto prefetch_stream = [&](int c, uint32_t (&wp)[2][NI], float (&inv)[2], float (&dw)[NI][2]) {
@@ -1285,7 +1258,7 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
     for (int kt = 0; kt < 2; ++kt) {
       const bool do_issue = (kt == 0) ? (c > 0) : (c + 1 < p.streams);
       if (do_issue) issue_stage(kt ^ 1, c + kt, kt ^ 1, false, true, unsigned(c - 1 + kt) & 1u);
-      mb_wait(&sm.full[kt], unsigned(c) & 1u);
+      mbar_wait(&sm.full[kt], unsigned(c) & 1u);
       mma_stage(kt);
     }
     epilogue_stream(c, wp, inv, dw);

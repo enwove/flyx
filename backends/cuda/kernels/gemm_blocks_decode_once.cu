@@ -18,6 +18,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "flyx/gemm_tables.inc"
@@ -127,27 +128,6 @@ __device__ __forceinline__ void do_ldsm_x4(uint32_t* r, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr));
-}
-__device__ __forceinline__ void do_mbar_init(uint32_t bar, int count) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
-}
-__device__ __forceinline__ void do_mbar_arrive(uint32_t bar) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(bar) : "memory");
-}
-__device__ __forceinline__ void do_mbar_arrive_copies(uint32_t bar) {
-  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(bar) : "memory");
-}
-__device__ __forceinline__ void do_mbar_wait(uint32_t bar, uint32_t parity) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile(
-      "{\n .reg .pred p;\n DO_W%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra DO_W%=;\n}\n" ::
-          "r"(bar),
-      "r"(parity)
-      : "memory");
-#else
-  (void)bar;
-  (void)parity;
-#endif
 }
 template <int n>
 __device__ __forceinline__ void do_lds_floats(const float* p, float* v) {
@@ -320,10 +300,10 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     if (tid == 0) {
 #pragma unroll
       for (int k = 0; k < NS; ++k) {
-        do_mbar_init(full0 + 8 * k, NTH);
-        do_mbar_init(empty0 + 8 * k, NTH);
+        mbar_init(full0 + 8 * k, NTH);
+        mbar_init(empty0 + 8 * k, NTH);
       }
-      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+      mbar_init_fence();
     }
     __syncthreads();
   }
@@ -335,14 +315,14 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       for (int part = 0; part < 3; ++part) stage_part(p, part);
     }
     if constexpr (MBAR) {
-      if (p < spans) do_mbar_arrive_copies(full0 + 8 * p);
+      if (p < spans) mbar_arrive_copies(full0 + 8 * p);
     } else {
       cp_async_commit();
     }
   }
   for (int j = 0; j < spans; ++j) {
     if constexpr (MBAR) {
-      do_mbar_wait(full0 + 8 * (j % NS), (j / NS) & 1);
+      mbar_wait(full0 + 8 * (j % NS), (j / NS) & 1);
     } else {
       cp_async_wait<NS - 2>();
       __syncthreads();
@@ -407,12 +387,12 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     for (int s = 0; s < SU; ++s) {
       if (s < n_s) load(s);
       if constexpr (MBAR) {
-        if (s == SU - 1) do_mbar_arrive(empty0 + 8 * (j % NS));
-        if (s == 0 && jn < spans && jn >= NS) do_mbar_wait(empty0 + 8 * kn, (jn / NS - 1) & 1);
+        if (s == SU - 1) mbar_arrive(empty0 + 8 * (j % NS));
+        if (s == 0 && jn < spans && jn >= NS) mbar_wait(empty0 + 8 * kn, (jn / NS - 1) & 1);
       }
       if (s < 3 && jn < spans) stage_part(jn, s);
       if constexpr (MBAR) {
-        if (s == 2 && jn < spans) do_mbar_arrive_copies(full0 + 8 * kn);
+        if (s == 2 && jn < spans) mbar_arrive_copies(full0 + 8 * kn);
       }
       if (s < n_s) compute();
     }

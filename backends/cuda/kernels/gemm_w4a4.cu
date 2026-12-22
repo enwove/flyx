@@ -24,6 +24,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/nvfp4_rows.cuh"
 
@@ -339,33 +340,8 @@ constexpr int kSmem = int(sizeof(Shared));
 constexpr int kFetchStages = 12;  // stages before the K loop's end an accumulating call asks for its output's lines
 static_assert(kSmem <= 99 * 1024, "one block's shared memory");
 
-__device__ __forceinline__ uint32_t saddr(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(saddr(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
-  asm volatile(
-      "{\n.reg .pred done;\nwait_loop_%=:\n"
-      "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-      "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n" ::"r"(saddr(b)),
-      "r"(phase), "r"(0x989680u)
-      : "memory");
-}
-__device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(saddr(b)) : "memory");
-}
-__device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr(b)), "r"(bytes) : "memory");
-}
 // a consumer's generic-proxy reads of a stage ordered before the producer's async-proxy refill of it
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-__device__ __forceinline__ void tma_load_2d(void* dst, const TmaDesc* map, int c0, int c1, uint64_t* bar) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
-          saddr(dst)),
-      "l"(reinterpret_cast<const CUtensorMap*>(map)), "r"(c0), "r"(c1), "r"(saddr(bar))
-      : "memory");
-}
 __device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -391,7 +367,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
   if (threadIdx.x == 0) {
 #pragma unroll
     for (int s = 0; s < kStages; ++s) mbar_init(&sh.full[s], 1), mbar_init(&sh.empty[s], kConsumerWarps);
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_init_fence();
   }
   __syncthreads();
 
@@ -402,7 +378,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
     const int fetch_at = ktiles > kFetchStages ? ktiles - kFetchStages : 0;
     for (int kt = 0; kt < ktiles; ++kt) {
       const int stage = kt % kStages;
-      mbar_wait(&sh.empty[stage], 1u ^ ((kt / kStages) & 1u));
+      mbar_wait_suspended(&sh.empty[stage], 1u ^ ((kt / kStages) & 1u));
       if (!GLU && p.accumulate && kt == fetch_at) {  // the output tile read back by the epilogue, toward L2 ahead
 #pragma unroll 4
         for (int i = 0; i < kBT * 4 / 32; ++i) {  // a row's 128 values: 4 lines of float32, 2 of bf16
@@ -454,7 +430,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
 #pragma unroll 1
     for (int kt = 0; kt < ktiles; ++kt) {
       const int stage = kt % kStages, slot = (kt / 2) % kScaleSlots;
-      mbar_wait(&sh.full[stage], (kt / kStages) & 1u);
+      mbar_wait_suspended(&sh.full[stage], (kt / kStages) & 1u);
 #pragma unroll
       for (int k64 = 0; k64 < kK64; ++k64) {
         uint32_t af[kMmaTokens][4], bf[kMmaRows][2], asc[kMmaTokens], bsc[kMmaRows];
@@ -495,7 +471,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
 #pragma unroll 1
     for (int kt = 0; kt < ktiles; ++kt) {
       const int stage = kt % kStages;
-      mbar_wait(&sh.full[stage], (kt / kStages) & 1u);
+      mbar_wait_suspended(&sh.full[stage], (kt / kStages) & 1u);
       fence_reads();
       __syncwarp();
       if (lane == 0) mbar_arrive(&sh.empty[stage]);

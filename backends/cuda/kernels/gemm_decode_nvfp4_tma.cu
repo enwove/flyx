@@ -56,6 +56,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
@@ -86,32 +87,6 @@ struct Params {
   int glu_I, glu_act, glu_exact;
 };
 
-__device__ __forceinline__ unsigned saddr(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void mb_init(unsigned b, unsigned n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(b), "r"(n) : "memory");
-}
-__device__ __forceinline__ void mb_wait(unsigned b, unsigned phase) {
-  asm volatile(
-      "{\n .reg .pred done;\n wait_%=:\n mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
-      " @!done bra wait_%=;\n}\n" ::"r"(b),
-      "r"(phase)
-      : "memory");
-}
-__device__ __forceinline__ void mb_arrive(unsigned b) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(b) : "memory");
-}
-__device__ __forceinline__ void mb_expect_tx(unsigned b, unsigned bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(b), "r"(bytes) : "memory");
-}
-// A box of `map` at (x, y) into shared memory at dst; its bytes complete a transaction on bar.  x times the element's
-// bytes must be a multiple of 16 (a stage's 256 values of K from a multiple of 256 keep every box so).
-__device__ __forceinline__ void tma_2d(unsigned dst, const TmaMap* map, int x, int y, unsigned bar) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
-          dst),
-      "l"(map), "r"(x), "r"(y), "r"(bar)
-      : "memory");
-}
 __device__ __forceinline__ uint4 lds128(unsigned a) {
   uint4 v;
   asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
@@ -151,10 +126,10 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   if (threadIdx.x == 0) {
     for (int s = 0; s < STAGES; ++s) {
-      mb_init(bars + 8 * s, 1);
-      mb_init(bars + 8 * (STAGES + s), CW);
+      mbar_init(bars + 8 * s, 1);
+      mbar_init(bars + 8 * (STAGES + s), CW);
     }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_init_fence();
   }
   __syncthreads();
   pdl_trigger();
@@ -191,18 +166,18 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       auto weights = [&](int slot, int tile, int k) {
         if constexpr (GLU) {  // the tile's gates, then their ups (boxes of kHalf rows; kHalf 128 bytes from 1024)
           const int j0 = tile * kHalf;
-          tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, j0, bars + 8 * slot);
-          tma_2d(codes0 + slot * L::kCodes + kHalf * 128, &p.q, k >> 1, p.glu_I + j0, bars + 8 * slot);
-          tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, j0, bars + 8 * slot);
-          tma_2d(scales0 + slot * L::kScales + kHalf * 16, &p.s, k >> 4, p.glu_I + j0, bars + 8 * slot);
+          tma_load_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, j0, bars + 8 * slot);
+          tma_load_2d(codes0 + slot * L::kCodes + kHalf * 128, &p.q, k >> 1, p.glu_I + j0, bars + 8 * slot);
+          tma_load_2d(scales0 + slot * L::kScales, &p.s, k >> 4, j0, bars + 8 * slot);
+          tma_load_2d(scales0 + slot * L::kScales + kHalf * 16, &p.s, k >> 4, p.glu_I + j0, bars + 8 * slot);
         } else {
-          tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, tile * BN, bars + 8 * slot);
-          tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, tile * BN, bars + 8 * slot);
+          tma_load_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, tile * BN, bars + 8 * slot);
+          tma_load_2d(scales0 + slot * L::kScales, &p.s, k >> 4, tile * BN, bars + 8 * slot);
         }
       };
       walk([&](int stage, int tile, int k) {
         if (stage >= STAGES) return false;
-        mb_expect_tx(bars + 8 * stage, L::kTx);
+        mbar_expect_tx(bars + 8 * stage, L::kTx);
         weights(stage, tile, k);
         return true;
       });
@@ -210,12 +185,13 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       walk([&](int stage, int tile, int k) {
         const int slot = stage % STAGES;
         if (stage >= STAGES) {
-          mb_wait(bars + 8 * (STAGES + slot), ((stage / STAGES) - 1) & 1);
-          mb_expect_tx(bars + 8 * slot, L::kTx);
+          mbar_wait(bars + 8 * (STAGES + slot), ((stage / STAGES) - 1) & 1);
+          mbar_expect_tx(bars + 8 * slot, L::kTx);
           weights(slot, tile, k);
         }
 #pragma unroll
-        for (int b = 0; b < 4; ++b) tma_2d(rows0 + slot * L::kRows + b * L::kRowBox, &p.x, k + 64 * b, 0, bars + 8 * slot);
+        for (int b = 0; b < 4; ++b)
+          tma_load_2d(rows0 + slot * L::kRows + b * L::kRowBox, &p.x, k + 64 * b, 0, bars + 8 * slot);
         return true;
       });
     }
@@ -269,7 +245,7 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
     int chunk = c_a, cend = (c_a + 1) * spans / CH;
     for (int sp0 = sp_a / kSpansAStage * kSpansAStage; sp0 < sp_b; sp0 += kSpansAStage, ++stage) {
       const int slot = stage % STAGES;
-      mb_wait(bars + 8 * slot, (stage / STAGES) & 1);
+      mbar_wait(bars + 8 * slot, (stage / STAGES) & 1);
       const unsigned cb = codes0 + slot * L::kCodes, sb = scales0 + slot * L::kScales, rb = rows0 + slot * L::kRows;
 #pragma unroll
       for (int j = 0; j < kSpansAStage; ++j) {
@@ -328,7 +304,7 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       // This warp's reads of the stage are done: they come before the next TMA's writes into it.
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       __syncwarp();
-      if (lane == 0) mb_arrive(bars + 8 * (STAGES + slot));
+      if (lane == 0) mbar_arrive(bars + 8 * (STAGES + slot));
     }
     while (chunk < c_b) {
       fold(chunk);
