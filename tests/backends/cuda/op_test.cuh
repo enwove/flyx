@@ -471,6 +471,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
 void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_attention_seqs();
+void test_attention_seqs_shapes();
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt);
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);

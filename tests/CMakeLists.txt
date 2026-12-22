@@ -1315,8 +1315,10 @@ if(TARGET flyx-cuda)
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
-  # The run's long families (test_inkling2_rounds in op_test.cu), which no part has: not a smoke test.
+  # The run's long families (test_inkling2_rounds and test_round_seqs in op_test.cu), which no part has: not smoke
+  # tests.
   add_test(NAME cuda_ops_inkling2_rounds COMMAND cuda_op_test --filter inkling2_rounds)
+  add_test(NAME cuda_ops_round_seqs COMMAND cuda_op_test --filter round_seqs)
   add_dependencies(inkling2_test flyx-cuda)
   # The CUDA run in parts for parallel GPU slots (inkling2_cuda_<section>, --section) with programmatic dependent
   # launch on in every CUDA load, and inkling2_cuda_no_pdl the whole run with it off (golden_cuda_pdl's and

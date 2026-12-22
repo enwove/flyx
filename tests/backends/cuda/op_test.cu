@@ -2,10 +2,14 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
-//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
+//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds,
+//                           cuda_ops_round_seqs)
 //   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid
 //                           a part of the run, for parallel GPU slots: the parts and the long families make the run
-//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
+//   cuda_op_test --filter inkling2_rounds          the long families of Inkling-2's rounds and the prefill GEMM
+//                                                   (ctest's cuda_ops_inkling2_rounds)
+//   cuda_op_test --filter round_seqs               the long family of one launch for a round's sequences (ctest's
+//                                                   cuda_ops_round_seqs)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
@@ -105,6 +109,17 @@ void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
   test_rel_rounds();
   test_gemm_tc_units();  // the prefill GEMM's configurations on a long prompt's passes (4096 rows of 17408 values)
+}
+
+// One launch for a round's sequences over its shapes, a long family as test_inkling2_rounds' (--filter round_seqs):
+// the attention's formats, row sets and forms, and the gated delta net's round at the models' heads.  The run's
+// attention part keeps a case a kernel (test_attention_seqs, and test_gdn_seqs at the tiny model's heads).
+void test_round_seqs() {
+  test_attention_seqs_shapes();
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});           // Qwen3.5 head dims
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});  // Qwen4 sigmoid output gate
+  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});             // a partial block of state rows
+  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});             // ck 2
 }
 
 void test_qsa_all() {
@@ -379,11 +394,7 @@ void run_shard_attention() {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
-  test_gdn_seqs(GdnDims{2, 4, 16, 16, 4});                 // tiny model
-  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});               // Qwen3.5 head dims
-  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});      // Qwen4 sigmoid output gate
-  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});                 // a partial block of state rows
-  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});                 // ck 2
+  test_gdn_seqs(GdnDims{2, 4, 16, 16, 4});                 // tiny model (the other heads: test_round_seqs)
   for (const bool bf16_rows : {false, true}) {
     test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
     test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block
@@ -431,6 +442,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_rounds") == 0) filtered_test = test_inkling2_rounds;
+    if (std::strcmp(argv[2], "round_seqs") == 0) filtered_test = test_round_seqs;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
     if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
@@ -463,7 +475,7 @@ int main(int argc, char** argv) {
   if (argc != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] [--filter inkling2_rounds|"
-                 "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "round_seqs|attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|moe_lora|prefill_shapes|gemm_tc|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
@@ -488,11 +500,12 @@ int main(int argc, char** argv) {
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
-    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
+    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits, a round's
+    // sequences stage their rows in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
-                       filtered_test != test_inkling2_rounds &&
+                       filtered_test != test_inkling2_rounds && filtered_test != test_round_seqs &&
                        filtered_test != test_nemotron_h;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
@@ -536,6 +549,7 @@ int main(int argc, char** argv) {
     run_shard_gpt_oss();
     run_shard_hybrid();
     test_inkling2_rounds();  // the long families
+    test_round_seqs();
   }
   return report_result();
 }

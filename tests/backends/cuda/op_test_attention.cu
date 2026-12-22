@@ -4491,15 +4491,35 @@ void seqs_graph_params() {
 
 }  // namespace
 
-// attn_prep_seqs and attention_seqs (seqs_case, seqs_refusals, seqs_graph_params): 2 to 16 sequences of 1 to 16 rows,
-// of none, at different positions, up to 64 rows in all; every format of cache; each kernel attention_split has for a
-// round's rows (grouped, per head, tensor cores, the latter two in one launch across rows_mma_from) with one and two
-// rows a block; sliding windows flat and over a ring that wraps; sinks; the split's bf16 parts and 8 bits; YaRN beside
-// the plain factors of its theta, M-RoPE sections with a sequence's own offset, a layer's own rotary table, a bias, v
-// normed; a prep that makes q alone; what one launch refuses; its kernels' parameters, which a round graph's kernel
-// node holds.
+// attn_prep_seqs and attention_seqs in the attention part of the run, a case a kernel attention_split has for a
+// round's rows (seqs_case: four sequences of 1 to 8 rows): each format's tensor-core and grouped kernels in one launch,
+// the sequence of 8 rows with keys on both sides of rows_mma_from; the per-head kernel, with sinks.  Then what one
+// launch refuses (seqs_refusals) and its kernels' parameters, which a round graph's kernel node holds
+// (seqs_graph_params).  The other shapes: test_attention_seqs_shapes.
 void test_attention_seqs() {
   std::printf("attention of several sequences in one launch\n");
+  using kv_storage::KvFormat;
+  const std::vector<int> round16 = {5, 2, 8, 1};
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    SeqsCase c{64, 64, 8, 2, fmt, round16, 88, 94};
+    c.from = 96;
+    seqs_case(c, "tensor cores from 96 keys");
+  }
+  SeqsCase heads{32, 8, 4, 2, KvFormat::binary16, round16, 0, 100};
+  heads.per_head = heads.sinks = true;
+  seqs_case(heads, "per head, sinks");
+  seqs_refusals();
+  seqs_graph_params();
+}
+
+// attn_prep_seqs and attention_seqs over their shapes (seqs_case; a long family of the run, test_round_seqs): 2 to 16
+// sequences of 1 to 16 rows, of none, at different positions, up to 64 rows in all; every format of cache; each kernel
+// attention_split has for a round's rows (grouped, per head, tensor cores, the latter two in one launch across
+// rows_mma_from) with one and two rows a block; sliding windows flat and over a ring that wraps; sinks; the split's
+// bf16 parts and 8 bits; YaRN beside the plain factors of its theta, M-RoPE sections with a sequence's own offset, a
+// layer's own rotary table, a bias, v normed; a prep that makes q alone.
+void test_attention_seqs_shapes() {
+  std::printf("attention of several sequences in one launch, its shapes\n");
   using kv_storage::KvFormat;
   cudaDeviceProp prop{};
   CK(cudaGetDeviceProperties(&prop, 0));
@@ -4596,8 +4616,6 @@ void test_attention_seqs() {
   w8.window = 100;
   w8.ring = 128;
   seqs_case(w8, "");
-  seqs_refusals();
-  seqs_graph_params();
 }
 
 }  // namespace flyx::optest
