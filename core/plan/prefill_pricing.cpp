@@ -394,8 +394,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      if (!pf.index) pf.index = std::make_shared<const WalkIndex>(m);
-      own = walk(*pf.index, proj.wp, pass_wopt);
+      std::call_once(pf.index->once, [&] { pf.index->value = std::make_shared<const WalkIndex>(m); });
+      own = walk(*pf.index->value, proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {
