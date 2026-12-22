@@ -5374,8 +5374,8 @@ void test_inkling2_moe() {
       expect_bits("expert banks over a whole 37-row pass, chunked by the dispatcher: down " + label,
                   down(d_y_direct, size_t(R) * H), prefill_bf16 ? chunks_y : got_y_grp);
     }
-    // Option moe_stage_once (streamed_prefill's order): every gate|up bank, then every down bank, over the whole pass
-    // in one chunk, one stage record for each projection.  The first call of a projection stages its rows and the rest
+    // Stage records (BankRange::staged; streamed_prefill's order): every gate|up bank, then every down bank, over the
+    // whole pass in one chunk, one record for each projection.  The first call of a projection stages its rows and the rest
     // read them from the stage buffer: the input rows are poisoned (NaN) after that first call wherever it left them
     // staged whole, so a later call that staged again, or read them directly, would read the poison.  Types whose
     // kernels read the float32 rows (bf16, a16h) stage nothing and keep their inputs.  The one GEMM's bits.
@@ -5406,14 +5406,14 @@ void test_inkling2_moe() {
       moe_sum_slots(once.down_buf, d_ew, R, top_k, H, d_y_direct, false, TL.st);
       const std::string forms = " (staged: gate|up " + std::to_string(int(gu_staged)) + ", down " +
                                 std::to_string(int(dn_staged)) + ") " + label;
-      expect_bits("moe_stage_once banks, inputs staged once: gate/up" + forms,
+      expect_bits("banks, inputs staged once: gate/up" + forms,
                   down(d_act_unfused, size_t(R) * top_k * I), prefill_bf16 ? chunks_act : got_act_f);
-      expect_bits("moe_stage_once banks, inputs staged once: down" + forms, down(d_y_direct, size_t(R) * H),
+      expect_bits("banks, inputs staged once: down" + forms, down(d_y_direct, size_t(R) * H),
                   prefill_bf16 ? chunks_y : got_y_grp);
       // The kernels that stage must have left their inputs whole (the reuse above actually ran).
       const bool stages = w_gu.q || (w_gu.packed() && w_gu.blk.q8);
       if (stages && (gu_staged == MoeStaged::none || dn_staged == MoeStaged::none)) {
-        std::printf("  FAIL moe_stage_once: no whole staging recorded %s\n", label.c_str());
+        std::printf("  FAIL banks: no whole staging recorded %s\n", label.c_str());
         ++g_fail;
       }
       cudaFree(x_in);
@@ -6742,9 +6742,9 @@ void test_inkling2_moe() {
       std::printf("  %-4s moe_nvfp4=2 calls of 33 + 4 rows of a 37-row pass == 37\n", k33 ? "ok" : "FAIL");
       std::printf("  %-4s moe_nvfp4=2 the 37-row pass again\n", again ? "ok" : "FAIL");
       g_fail += !k17 + !k33 + !again;
-      // Options moe_stage_once and moe_w4a4_fast: banks of 3 experts over the 37-row pass (streamed_prefill's order),
-      // the FP4 planes of each projection quantized once (the inputs poisoned after the first call) and by the fast
-      // quantizer: the 37-row pass's bits.
+      // Stage records (BankRange::staged) and moe_w4a4_fast: banks of 3 experts over the 37-row pass (streamed_prefill's
+      // order), the FP4 planes of each projection quantized once (the inputs poisoned after the first call) and by the
+      // fast quantizer: the 37-row pass's bits.
       for (bool fast : {false, true}) {
         KernelOptions o = a4_opts;
         o.moe_w4a4_fast = fast;
@@ -6781,10 +6781,11 @@ void test_inkling2_moe() {
         }
         moe_sum_slots(banks.down_buf, d_ew, R, top_k, H, y_s, false, TL.st);
         const std::string tag = fast ? " moe_w4a4_fast" : "";
-        expect_bits("moe_nvfp4=2 moe_stage_once banks: gate|up" + tag, down(act_s, size_t(R) * top_k * I), got_act);
-        expect_bits("moe_nvfp4=2 moe_stage_once banks: down" + tag, down(y_s, size_t(R) * H), y37);
+        expect_bits("moe_nvfp4=2 banks, inputs staged once: gate|up" + tag, down(act_s, size_t(R) * top_k * I),
+                    got_act);
+        expect_bits("moe_nvfp4=2 banks, inputs staged once: down" + tag, down(y_s, size_t(R) * H), y37);
         if (gu_staged != MoeStaged::a4 || dn_staged != MoeStaged::a4) {
-          std::printf("  FAIL moe_nvfp4=2 moe_stage_once: FP4 planes not recorded whole%s\n", tag.c_str());
+          std::printf("  FAIL moe_nvfp4=2 banks: FP4 planes not recorded whole%s\n", tag.c_str());
           ++g_fail;
         }
         cudaFree(x_in);

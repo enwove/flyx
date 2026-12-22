@@ -517,7 +517,6 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
-      flag_opt("ddr_probe", &BackendOptions::ddr_probe),
       {"alloc_audit",
        [](const std::string&, const std::string& val, BackendOptions* o, std::string*) {
          o->alloc_audit = val;
@@ -537,7 +536,6 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
-      whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
       {"dense_cpu",
@@ -568,13 +566,13 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       {"expert_path",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu", "exact"}, err)) return false;
-         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : val == "exact" ? 4 : 0;
+         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "exact"}, err)) return false;
+         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "exact" ? 3 : 0;
          return true;
        },
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
-         static const char* names[] = {"auto", "mapped", "hybrid", "cpu"};
-         return o.expert_path ? std::string("expert_path=") + names[o.expert_path & 3] : "";
+         static const char* const names[] = {"auto", "mapped", "hybrid", "exact"};
+         return o.expert_path ? std::string("expert_path=") + names[o.expert_path] : "";
        }},
       {"expert_path_cache",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -598,7 +596,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_profile != def.expert_profile ? "expert_profile=" + o.expert_profile : "";
        }},
-      flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
       flag_opt("profile", &BackendOptions::profile),
@@ -861,17 +858,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
-      {"kv_full_precision_rows",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         // New name for the AUTO switch quote-time position (§11.1); same hard
-         // semantics and storage as strata_from, which stays as the
-         // compatibility alias. Last value wins across both spellings via the
-         // option table's in-order application.
-         return parse_whole_val(key, val, &o->kernels.strata_from, err);
-       },
-       [](const BackendOptions&, const BackendOptions&) -> std::string {
-         return "";
-       }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
       kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
@@ -966,20 +952,9 @@ const std::vector<OptionSpec>& option_specs() {
       auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
                            {"mma", "vec", "q8"}),
       auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
-      // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
-      {"moe_vec_rounds",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         bool vec = false;
-         if (!parse_flag_val(key, val, &vec, err)) return false;
-         o->kernels.moe_nvfp4_rounds = vec ? kNvfp4RoundsVec : kNvfp4RoundsMma;
-         o->nvfp4_rounds_given = true;
-         return true;
-       },
-       [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
-      kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
@@ -1190,7 +1165,7 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
   // the q8 rounds where they name none (the owner's choice of 2026-11-30: of those the nearest to the CPU path's speed),
   // and the mapped path where they name the tensor cores' (the hybrid hands no gate|up to the CPU under them).  Resolved
   // here, after every option of the text, so the rest of the backend sees only mapped or hybrid.
-  if (o->expert_path == 4) {
+  if (o->expert_path == 3) {
     const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
     if (!rounds_given) {
       o->kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
@@ -1499,8 +1474,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
                                         (path == "mapped" && resolved.expert_hybrid)))
       return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
-    if (resolved.expert_path == 3)
-      return fail("CUDA paged weights require expert_path=mapped or expert_hybrid=1.");
     audit::start(resolved.alloc_audit.c_str());
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
@@ -1538,7 +1511,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.host_room = opts->ple_host_room;
       resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
-    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
     try {
@@ -1606,8 +1578,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     // The GPU's own table, else its architecture's, unless the options name one or none.
     if (!resolve_tuning(&resolved, &err)) return fail(err);
     const int grid_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);
-    if (resolved.expert_prefill_min < 0)
-      resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     take_table_counts(&resolved);
     // The far key tiles of a round's row (attn_round_far) change the bits of the rows that take them, and a table
@@ -1663,7 +1633,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
                      timing.bytes_per_ms / 1e6, 1000 * timing.extra_node_ms, 100 * timing.overlap);
     }
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
-    if (m->opt.ddr_probe) m->ddr = machine_ddr_envelope(m->opt, m->verbose);
     t[1] = load_clock();
     {
       struct Reads {  // the core's, for bind's copies only

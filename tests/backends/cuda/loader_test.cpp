@@ -2770,44 +2770,6 @@ void backend_abilities_report() {
           "a lower workspace fit limit leaves the kernel measurement ladder intact");
 }
 
-// Cold experts by what an MoE block is (cold_refusal).  A layer with GELU experts, a per-expert route scale, a router
-// norm of its own, an MLP beside the experts, a norm after them or a norm after their sum (Gemma 4 26B-A4B's layers
-// have all six) keeps every expert on the device: no cold path was written for it, and its reason is its own.
-void resident_only_experts() {
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
-  b.moe.n_experts = b.moe.top_k = 2;
-  b.moe.gate_up = 0, b.moe.down = 1, b.moe.router = 2;
-  b.moe.router_bias = b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-  b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
-  require(cold_refusal(b.moe).empty(), "a cold path takes a layer of SwiGLU experts");
-  struct Feature {
-    const char* why;
-    void (*set)(flyx_moe_block&);
-  };
-  const Feature features[] = {
-      {"GELU experts", [](flyx_moe_block& f) { f.act = FLYX_MOE_GELU_TANH; }},
-      {"a per-expert route scale", [](flyx_moe_block& f) { f.has_expert_scale = 1; }},
-      {"a router norm of its own", [](flyx_moe_block& f) { f.has_router_norm = 1; }},
-      {"an MLP beside the experts", [](flyx_moe_block& f) { f.has_mlp = 1; }},
-      {"a norm after the experts", [](flyx_moe_block& f) { f.has_post_norm = 1; }},
-      {"a norm after their sum", [](flyx_moe_block& f) { f.has_out_norm = 1; }},
-  };
-  const flyx_block plain = b;
-  for (const Feature& feature : features) {
-    b = plain;
-    feature.set(b.moe);
-    const std::string why = feature.why;
-    require(cold_refusal(b.moe) == why, (why + ": no cold path takes the layer, under that name").c_str());
-  }
-  // every one of them (26B-A4B's layer): the reasons in cold_refusal's order
-  b = plain;
-  for (const Feature& feature : features) feature.set(b.moe);
-  require(cold_refusal(b.moe) == "GELU experts, a per-expert route scale, a router norm of its own, an MLP beside the "
-                                 "experts, a norm after the experts, a norm after their sum",
-          "a layer with every one of them names each");
-}
-
 // The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
 // MTP drafter (Gemma 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason.
 // Per-layer inputs (E2B's and E4B's) take ordinary passes too.
@@ -4387,17 +4349,16 @@ void env_aliases() {
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
   }
 
-  // moe_nvfp4_rounds names the NVFP4 rounds' kernels, moe_vec_rounds its older spelling (1 vec, 0 mma); auto, the
-  // default, leaves them to the load (resolve_nvfp4_decode), the tensor cores until then.  A name given pins it, and the
-  // description says so; auto again unpins it.
+  // moe_nvfp4_rounds names the NVFP4 rounds' kernels; auto, the default, leaves them to the load
+  // (resolve_nvfp4_decode), the tensor cores until then.  A name given pins it, and the description says so; auto again
+  // unpins it.
   require(KernelOptions{}.moe_nvfp4_rounds == kNvfp4RoundsMma && !BackendOptions{}.nvfp4_rounds_given &&
               !BackendOptions{}.moe_situ_given,
           "NVFP4 decode options left to the load by default");
   for (const auto& [text, want, says] :
        {std::tuple{"moe_nvfp4_rounds=vec", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
         std::tuple{"moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
-        std::tuple{"moe_vec_rounds=1", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
-        std::tuple{"moe_nvfp4_rounds=vec,moe_vec_rounds=0", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
+        std::tuple{"moe_nvfp4_rounds=vec,moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
         std::tuple{"moe_nvfp4_rounds=q8,moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"},
         std::tuple{"moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"}}) {
     const BackendOptions o = resolved(text, {});
@@ -4538,7 +4499,7 @@ void env_aliases() {
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=",
                           "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
                           "round_wide=64", "round_wide="}) {
     BackendOptions o;
@@ -6583,7 +6544,6 @@ int main(int argc, char** argv) {
     expert_page_refusals();
     pinned_budget_left();
     copy_layout();
-    resident_only_experts();
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     pool_vmm_buf_lifecycle();

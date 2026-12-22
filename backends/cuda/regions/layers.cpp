@@ -4553,11 +4553,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       throw std::logic_error("moe_layer: a shared round on expert groups off the device");
     // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
     // Hybrid cold-expert execution (cold_plan.hand_to_hybrid) dispatches directly to paged pinned HostSlabs via
-    // HybridPool; pure expert_path=cpu without mapped pages still refuses loudly.
+    // HybridPool; a plan that has the CPU compute whole experts (a layer with no policy bound) is refused.
     if (!f.paged_all_resident && cold_plan.run_cpu_path) {
       throw std::runtime_error(
-          "paged expert_group: pure expert_path=cpu cold-expert split requested on a paged MoE layer "
-          "(use expert_path=mapped or expert_hybrid=1)");
+          "paged expert_group: no cold-expert plan that reads the MoE layer's host pages");
     }
     if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
       paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);

@@ -283,7 +283,7 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
   const ExpertGroupTable gt_gate = table(l, l.gate_planes), gt_up = table(l, l.up_planes),
                          gt_dn = table(l, l.down_planes);
   const BankRange in_place{0, E}, copied{E, copy_slots};
-  // Gate and up read the same normed rows: one record of what the stage buffer holds of them (moe_stage_once),
+  // Gate and up read the same normed rows: one record of what the stage buffer holds of them,
   // restaged where up's form (minima or not) differs from gate's.  Down its own (the activations).
   MoeStaged x_staged = r.q8_ready ? ((moe_q8_mins(l.gate) || moe_q8_mins(l.up)) ? MoeStaged::q8_mins : MoeStaged::q8)
                                   : MoeStaged::none;

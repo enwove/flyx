@@ -214,9 +214,6 @@ bool gemm_tuning_compiled_for(int tuning, int cc) {
 #endif
 }
 
-int gemm_tuning_expert_prefill(int tuning) {
-  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kExpertPrefillRows[tuning] : -1;
-}
 int gemm_w4a4_cfg(int tuning, int M, int K) {
   const int from = tuning >= 0 && tuning < tables::kSkuCount ? tables::kW4a4TmaRows[tuning] : -1;
   return from > 0 && M >= from && K % 256 == 0 ? 4 : -1;

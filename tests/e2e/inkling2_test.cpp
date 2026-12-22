@@ -2426,7 +2426,7 @@ void test_chat_and_format(const std::string& model_path) {
   check(!ids.empty() && ids.front() == 264 && ids.back() == 269, "inkling2/o200k tokenizer encodes control tokens");
 }
 
-// ---- Prefill chunk sizes on the unified path; the retired --plan-switch off refused ----
+// ---- Prefill chunk sizes on the unified path ----
 
 void test_unified_prefill_chunks(const std::string& model_path) {
   std::printf("\n-- Unified prefill chunk sizes --\n");
@@ -2436,19 +2436,6 @@ void test_unified_prefill_chunks(const std::string& model_path) {
     m.available = m.host_available = 24ull << 30;
     return m;
   });
-  {
-    Engine e;
-    EngineOptions eo;
-    eo.backend = "cpu_ref";
-    eo.max_ctx = 2048;
-    eo.ctx_given = true;
-    eo.speculative = false;
-    eo.drafter = "none";
-    eo.plan_switch = "off";
-    std::string err;
-    check(!e.load(model_path, eo, &err) && !e.bmodel() && err.find("--plan-switch off") != std::string::npos,
-          "the retired --plan-switch off is refused before opening a session: " + err);
-  }
   auto run_gen = [](Engine& eng, const std::vector<int32_t>& prompt, int n_new) {
     Session s(&eng);
     std::string err;

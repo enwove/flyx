@@ -29,7 +29,6 @@
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
-#include "core/os/env.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -451,7 +450,7 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
         "two generations at once: no round's cost learned");
 }
 
-// FLYX_PLAN=live's plan between requests runs only while its generation is the engine's only one, and a generation
+// The planner's step between requests runs only while its generation is the engine's only one, and a generation
 // that begins on another thread meanwhile waits for it (Engine::while_sole_generation; review of PR 140: the check and
 // the apply were apart, a race for C API callers on several threads).
 void test_while_sole_generation() {
@@ -1927,32 +1926,6 @@ void test_opening_single_token_grammar_mask(const char* model, const flyx_backen
   }
 }
 
-// RAII env guard for FLYX_USE_NEW_PLANNER.
-struct PlannerEnvGuard {
-  std::string key;
-  bool had = false;
-  std::string prev;
-  PlannerEnvGuard(const char* k, const char* v) : key(k) {
-    if (const char* cur = std::getenv(k)) {
-      had = true;
-      prev = cur;
-    }
-    set(v);
-  }
-  ~PlannerEnvGuard() { set(had ? prev.c_str() : nullptr); }
-  void set(const char* v) {
-#ifdef _WIN32
-    _putenv_s(key.c_str(), v ? v : "");
-#else
-    if (v) {
-      setenv(key.c_str(), v, 1);
-    } else {
-      unsetenv(key.c_str());
-    }
-#endif
-  }
-};
-
 const flyx_backend_api* g_prefill_cpu = nullptr;
 // The unified loop uses prefill_ex for text too. Delay each completion once so a
 // non-blocking caller must resume the pending pass, never submit it twice.
@@ -1979,7 +1952,6 @@ int delayed_ready(flyx_seq* seq) {
 }
 
 void test_unified_pass_completion(const char* model, const flyx_backend_api* cpu) {
-  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_prefill_cpu = cpu;
   auto delegated = *cpu;
   delegated.prefill_ex = record_prefill;
@@ -2029,57 +2001,52 @@ void test_unified_pass_completion(const char* model, const flyx_backend_api* cpu
   }
 }
 
-// Blocking #1 regression: with FLYX_USE_NEW_PLANNER unset (default-off),
-// Generation::prefill and Engine::prefill_end / Engine::active_prefill_end MUST
-// preserve 100% legacy pass and checkpoint geometry:
-// 1. seq_limits is NOT called on every pass and does NOT cap normal prefill
-//    submissions to seq_limits.max_rows when FLYX_USE_NEW_PLANNER is OFF.
-// 2. When a prompt crosses a cut on an aligned backend, seq_limits governs only
-//    snapshot retention (max_snap_lag), still submitting the full legacy pass width.
-// 3. Engine::prefill_end preserves exact legacy base-grid geometry for a narrower
-//    sequence on a widened base grid (including the loan path when widened).
-std::vector<int32_t> g_default_off_prefill_rows;
-int g_default_off_seq_limits_calls = 0;
-int32_t g_default_off_seq_max_rows = 8;
-int32_t g_default_off_seq_max_snap_lag = 1024;
+// The passes a prompt takes and where it is cut (Generation::prefill, Engine::prefill_end):
+// 1. a prompt without a cut takes the engine's own pass width: seq_limits is not called, and its max_rows caps nothing;
+// 2. a prompt that crosses a cut on an aligned backend still submits whole passes, seq_limits governing only what
+//    snapshot stays restorable (max_snap_lag);
+// 3. a narrower sequence on a widened base grid keeps that grid (the loan path too).
+std::vector<int32_t> g_pass_prefill_rows;
+int g_pass_seq_limits_calls = 0;
+int32_t g_pass_seq_max_rows = 8;
+int32_t g_pass_seq_max_snap_lag = 1024;
 int32_t g_checkpoint_floor = 0;
 int32_t g_limit_prompt_end = 0;
-int32_t g_default_off_align = 1;
+int32_t g_pass_align = 1;
 
-int32_t default_off_prefill_align(flyx_bmodel*) { return g_default_off_align; }
+int32_t pass_prefill_align(flyx_bmodel*) { return g_pass_align; }
 
-int default_off_seq_limits(flyx_seq*, int32_t prompt_end, flyx_seq_limits* out) {
-  ++g_default_off_seq_limits_calls;
+int pass_seq_limits(flyx_seq*, int32_t prompt_end, flyx_seq_limits* out) {
+  ++g_pass_seq_limits_calls;
   g_limit_prompt_end = prompt_end;
-  out->max_rows = g_default_off_seq_max_rows;
-  out->max_snap_lag = g_default_off_seq_max_snap_lag;
+  out->max_rows = g_pass_seq_max_rows;
+  out->max_snap_lag = g_pass_seq_max_snap_lag;
   out->checkpoint_floor = g_checkpoint_floor;
   return 0;
 }
 
-int default_off_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n, const flyx_gen_params* gp) {
-  g_default_off_prefill_rows.push_back(n);
+int pass_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n, const flyx_gen_params* gp) {
+  g_pass_prefill_rows.push_back(n);
   return g_prefill_cpu->prefill(p, s, toks, n, gp);
 }
 // The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
-int default_off_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
-  g_default_off_prefill_rows.push_back(in->n);
+int pass_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
+  g_pass_prefill_rows.push_back(in->n);
   return g_prefill_cpu->prefill_ex(p, s, in, gp);
 }
 
-void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_backend_api* cpu) {
-  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
+void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_api* cpu) {
   g_prefill_cpu = cpu;
-  g_default_off_prefill_rows.clear();
-  g_default_off_seq_limits_calls = 0;
-  g_default_off_seq_max_rows = 8;
-  g_default_off_seq_max_snap_lag = 1024;
-  g_default_off_align = 1;
+  g_pass_prefill_rows.clear();
+  g_pass_seq_limits_calls = 0;
+  g_pass_seq_max_rows = 8;
+  g_pass_seq_max_snap_lag = 1024;
+  g_pass_align = 1;
 
   auto delegated = *cpu;
-  delegated.seq_limits = default_off_seq_limits;
-  delegated.prefill = default_off_prefill;
-  delegated.prefill_ex = default_off_prefill_ex;
+  delegated.seq_limits = pass_seq_limits;
+  delegated.prefill = pass_prefill;
+  delegated.prefill_ex = pass_prefill_ex;
   flyx_test_delegate(&delegated);
 
   EngineOptions eo;
@@ -2092,24 +2059,24 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
   std::string err;
   if (!engine.load(model, eo, &err)) {
     flyx_test_delegate(nullptr);
-    check(false, "default-off load engine: " + err);
+    check(false, "pass geometry load: " + err);
     return;
   }
 
   Session s(&engine);
   if (!s.init(&err)) {
     flyx_test_delegate(nullptr);
-    check(false, "default-off session init: " + err);
+    check(false, "pass geometry session init: " + err);
     return;
   }
 
   // Reset counters after load/init so we observe only Generation::prefill.
-  g_default_off_prefill_rows.clear();
-  g_default_off_seq_limits_calls = 0;
+  g_pass_prefill_rows.clear();
+  g_pass_seq_limits_calls = 0;
 
   // Part 1: 40-token prompt with prefill_chunk=32 and seq_limits.max_rows=8.
-  // Default-off legacy geometry MUST submit [32, 8] (NOT [8, 8, 8, 8, 8]!) and
-  // MUST NOT call seq_limits when no message cut is crossed.
+  // It submits [32, 8], not [8, 8, 8, 8, 8], and
+  // never calls seq_limits while no message cut is crossed.
   std::vector<int32_t> prompt(40, 1);
   GenerateRequest rq;
   rq.prompt = prompt;
@@ -2117,30 +2084,30 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
   rq.ignore_eos = true;
   GenerateResult res;
   const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
-  check(rc == 0, "default-off 40-token prompt generates cleanly (err=" + err + ")");
-  check(g_default_off_prefill_rows == std::vector<int32_t>({32, 8}),
-        "default-off normal prefill submits exact legacy [32, 8], never capped by seq_limits.max_rows=8");
-  check(g_default_off_seq_limits_calls == 0,
-        "default-off prefill without cuts never calls seq_limits on every pass");
+  check(rc == 0, "a 40-token prompt generates cleanly (err=" + err + ")");
+  check(g_pass_prefill_rows == std::vector<int32_t>({32, 8}),
+        "a prompt without a cut submits [32, 8], never capped by seq_limits.max_rows=8");
+  check(g_pass_seq_limits_calls == 0,
+        "a prompt without a cut never calls seq_limits on every pass");
 
-  // Part 2: Narrower pass cap (most=16) on Engine::prefill_end matches exact
-  // legacy calculation with FLYX_USE_NEW_PLANNER unset.
+  // Part 2: a narrower pass cap (most=16) on Engine::prefill_end keeps the
+  // base grid.
   check(engine.prefill_end(0, 40, 40, 16) == 16 && engine.prefill_end(0, 40, 40, 32) == 32 &&
             engine.prefill_end(0, 40, 40, 0) == 32,
-        "default-off Engine::prefill_end matches legacy geometry");
+        "Engine::prefill_end keeps the base grid under a narrower cap");
 
   // Part 3: Cut inside pass with aligned backend (n=24, align=16, cut=16 ->
   // end/align*align == 16 == c): seq_limits governs only snapshot retention
-  // (max_snap_lag), still submitting the full legacy 24-row pass!
-  g_default_off_align = 16;
-  delegated.prefill_align = default_off_prefill_align;
+  // (max_snap_lag), still submitting the full 24-row pass!
+  g_pass_align = 16;
+  delegated.prefill_align = pass_prefill_align;
   flyx_test_delegate(&delegated);
   Engine engine_al;
   if (engine_al.load(model, eo, &err)) {
     Session s_al(&engine_al);
     if (s_al.init(&err)) {
-      g_default_off_prefill_rows.clear();
-      g_default_off_seq_limits_calls = 0;
+      g_pass_prefill_rows.clear();
+      g_pass_seq_limits_calls = 0;
       GenerateRequest rq_cut;
       rq_cut.prompt = std::vector<int32_t>(24, 2);
       rq_cut.checkpoints = {16};
@@ -2149,29 +2116,29 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
       GenerateResult res_cut;
       const int rc_cut =
           generate(s_al, rq_cut, [](std::string_view, const int32_t*, int) { return true; }, &res_cut, &err);
-      check(rc_cut == 0, "default-off aligned cut prompt generates cleanly (err=" + err + ")");
-      check(g_default_off_prefill_rows == std::vector<int32_t>({24}),
-            "default-off aligned cut crosses at 16 and submits full legacy 24-row pass despite seq_limits.max_rows=8");
-      check(g_default_off_seq_limits_calls == 1 && g_limit_prompt_end == 24,
+      check(rc_cut == 0, "an aligned cut prompt generates cleanly (err=" + err + ")");
+      check(g_pass_prefill_rows == std::vector<int32_t>({24}),
+            "an aligned cut crosses at 16 and submits the full 24-row pass despite seq_limits.max_rows=8");
+      check(g_pass_seq_limits_calls == 1 && g_limit_prompt_end == 24,
             "checkpoint selection and splitting share the prompt's limits");
 
       // A saved checkpoint may outlive the raw state used to capture it. Test expiry separately from
       // the in-pass snapshot lag, including the exact boundary and independently saved prefixes.
-      g_default_off_seq_max_snap_lag = 0;
+      g_pass_seq_max_snap_lag = 0;
       rq_cut.prompt.resize(48, 2);
       rq_cut.prefix_reuse = false;
       auto passes = [&](int floor, int keep, int share) {
         g_checkpoint_floor = floor;
-        g_default_off_seq_limits_calls = 0;
-        g_default_off_prefill_rows.clear();
+        g_pass_seq_limits_calls = 0;
+        g_pass_prefill_rows.clear();
         rq_cut.keep_checkpoint = keep;
         rq_cut.share_system_prefix = share;
         GenerateResult result;
         const int rc = generate(s_al, rq_cut, [](std::string_view, const int32_t*, int) { return true; },
                                 &result, &err);
-        check(rc == 0 && g_limit_prompt_end == 48 && g_default_off_seq_limits_calls == 1,
+        check(rc == 0 && g_limit_prompt_end == 48 && g_pass_seq_limits_calls == 1,
               "pending prompt end reaches seq_limits exactly once: " + err);
-        return g_default_off_prefill_rows;
+        return g_pass_prefill_rows;
       };
       const std::vector<int32_t> split = {16, 32};
       check(passes(0, -1, -1) == split, "a short capture horizon alone cannot discard a checkpoint");
@@ -2180,12 +2147,12 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
       check(passes(17, 16, -1) == split, "retain an explicit keep request");
       check(passes(17, -1, 19) == split, "retain the checkpoint before a shared prefix");
       g_checkpoint_floor = 0;
-      g_default_off_seq_max_snap_lag = 1024;
+      g_pass_seq_max_snap_lag = 1024;
     } else {
-      check(false, "default-off aligned session init: " + err);
+      check(false, "aligned session init: " + err);
     }
   } else {
-    check(false, "default-off aligned engine load: " + err);
+    check(false, "aligned engine load: " + err);
   }
 
   g_prefill_cpu = nullptr;
@@ -2241,7 +2208,6 @@ bool rtd_none_return() {
 }
 
 void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_api* cpu) {
-  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_rtd_cpu = cpu;
   g_rtd_fail_at = -1;
   g_rtd_passes.clear();
@@ -2410,7 +2376,6 @@ int rb_replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 }
 
 void test_replay_binds_own_decode_plan(const char* model, const flyx_backend_api* cpu) {
-  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_rb_cpu = cpu;
   auto delegated = *cpu;
   delegated.replay_head = rb_replay_head;
@@ -2588,7 +2553,6 @@ int ep_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const
 }
 
 void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu) {
-  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_ep_cpu = cpu;
   g_ep_events.clear();
   g_ep_recording = false;
@@ -2975,7 +2939,7 @@ int main(int argc, char** argv) {
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
   test_unified_pass_completion(argv[1], cpu);
-  test_default_off_prefill_and_loan_geometry(argv[1], cpu);
+  test_pass_prefill_and_loan_geometry(argv[1], cpu);
   test_return_to_decode_last_pass_only(argv[1], cpu);
   test_replay_binds_own_decode_plan(argv[1], cpu);
   test_early_prefill_prefetch(argv[1], cpu);

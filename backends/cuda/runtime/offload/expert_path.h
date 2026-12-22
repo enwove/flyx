@@ -18,7 +18,7 @@ namespace flyx::cuda {
 
 struct BackendOptions;
 
-enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2, cpu = 3 };
+enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2 };
 const char* expert_path_name(ExpertPath path);
 
 // A machine's rates, GB/s of expert bytes (0: not measured), measured once per machine configuration. v7 keeps only
@@ -33,11 +33,6 @@ struct PathRates {
   double exact_vec_gflops = 0, exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
 };
-
-// What of an MoE layer no cold-expert path takes: "GELU experts", "a per-expert route scale", "a router norm of its
-// own", "an MLP beside the experts", "a norm after the experts", "a norm after their sum", with commas between them;
-// empty where a cold path may take the layer.
-std::string cold_refusal(const flyx_moe_block& f);
 
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation

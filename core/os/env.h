@@ -27,12 +27,8 @@ inline constexpr const char* kSpecTrace = "FLYX_SPEC_TRACE";
 // The per-machine load measurements (host-keep records, plan caches): the directory they are kept in ("" or unset:
 // the user's cache's flyx/strata_profile_cache; "off": none kept or read).
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
-inline constexpr const char* kPlan = "FLYX_PLAN";
-inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
 inline constexpr const char* kDecodeStream = "FLYX_DECODE_STREAM";
-// The retired Track A planner switch: set, it refuses the load.
-inline constexpr const char* kUseNewPlanner = "FLYX_USE_NEW_PLANNER";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

@@ -191,8 +191,6 @@ struct KernelOptions {
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
-  bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
-                                // the stage buffer sized for a whole pass of cold 8-bit inputs
   bool moe_q8_fast = true;     // Q8_0 and Q5_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async (Q8_0's codes
                                 // read by a swizzled ldmatrix, Q5_0's blocks decoded by the lane that takes them);
                                 // the weighted sums of the down pairs in float4

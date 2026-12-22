@@ -138,14 +138,6 @@ struct EngineOptions {
   // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
-  int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
-  int gpu_layers = -1;   // resident target layers (-1: elastic placement)
-  // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
-  // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" asks for the retired joint fit and is refused.
-  std::string joint_fit;
-  // Per-request expert residency and session-placement switching ("auto", "on", "off"; empty = "auto").
-  // "auto" and "on" switch at request boundaries where applicable; "off" keeps the load's plan throughout.
-  std::string plan_switch;
   // Drafts verified per round: -1 = chosen each round by the speculation
   // controller from the measured cost of each width and the acceptance seen
   // so far; >= 0 pins the width (tests, benchmarks; the drafter is still
@@ -189,9 +181,6 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
-  // Reject retired live planning and calibration requests before opening the model.
-  bool plan_live = false;
-  std::string plan_calibration;  // a per-machine calibration file of the retired chooser; "" none
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
   // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
   // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
@@ -207,8 +196,6 @@ struct EngineOptions {
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
-  // Retired plan trace (--plan-trace): a non-empty path refuses the load (flyx solve-plan -v shows placement).
-  std::string plan_trace_path;
   // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
   // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
   // shape a request does not run, is refused (see publish_load_resource_manifest).

@@ -293,8 +293,8 @@ add_dependencies(new_planner_replace_test flyx-cpu_ref)
 if (MSVC)
   target_link_options(new_planner_replace_test PRIVATE /STACK:8388608)
 endif()
-flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
-add_dependencies(exec_plan_trace_test flyx-cpu_ref)
+flyx_add_unit_test(prefill_preview_test core/exec/prefill_preview_test.cpp)
+add_dependencies(prefill_preview_test flyx-cpu_ref)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
@@ -790,8 +790,8 @@ add_test(NAME decode_cadence COMMAND decode_cadence_test)
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
 # Retired trace refusal and fresh-session preview.
-add_test(NAME exec_plan_trace COMMAND exec_plan_trace_test ${ASSETS}/tiny.flyx)
-set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
+add_test(NAME prefill_preview COMMAND prefill_preview_test ${ASSETS}/tiny.flyx)
+set_tests_properties(prefill_preview PROPERTIES FIXTURES_REQUIRED assets)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
