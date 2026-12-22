@@ -1271,6 +1271,130 @@ void aliased_cache(const fs::path& tmp) {
   set_env("HF_HUB_OFFLINE", "");
 }
 
+// ---- Issue #170: Unicode case folding, canonical normalization, and default-ignorable aliasing -----------------
+void unicode_aliased_cache(const fs::path& tmp) {
+  using flyx::hub::detail::aliased_paths;
+  using flyx::hub::detail::fs_key;
+
+  // Non-ASCII case folding (NTFS/APFS), NFC vs NFD canonical equivalence (APFS/HFS+), and default-ignorable code
+  // points (APFS/HFS+) all collapse to the same fs_key; distinct non-ASCII names stay distinct.
+  const std::string cafe_nfc = "Caf\xC3\xA9-Q4_K_M.gguf";          // Café (U+00E9)
+  const std::string cafe_upper = "CAF\xC3\x89-Q4_K_M.gguf";        // CAFÉ (U+00C9)
+  const std::string cafe_nfd = "Cafe\xCC\x81-Q4_K_M.gguf";         // Cafe + U+0301
+  const std::string cafe_upper_nfd = "CAFE\xCC\x81-Q4_K_M.gguf.";  // CAFE + U+0301 + Win32 trailing dot
+  check(fs_key(cafe_nfc) == fs_key(cafe_upper) && fs_key(cafe_nfc) == fs_key(cafe_nfd) &&
+            fs_key(cafe_nfc) == fs_key(cafe_upper_nfd),
+        "fs_key folds non-ASCII case, NFC/NFD normalization, and trailing dots together");
+  check(fs_key("\xCE\xA9-Q8_0.flyx") == fs_key("\xCF\x89-Q8_0.flyx"), "fs_key folds Greek case (Omega)");
+  check(fs_key("\xCE\xA3.gguf") == fs_key("\xCF\x83.gguf") && fs_key("\xCE\xA3.gguf") == fs_key("\xCF\x82.gguf"),
+        "fs_key folds Greek Sigma / sigma / final sigma");
+  check(fs_key("\xD0\x9C\xD0\xB4.gguf") == fs_key("\xD0\xBC\xD0\x94.gguf"), "fs_key folds Cyrillic case");
+  check(fs_key("stra\xC3\x9F" "e.safetensors") == fs_key("STRASSE.safetensors"), "fs_key folds sharp s to ss");
+  check(fs_key("model.gguf") == fs_key("model.gguf.\xE2\x80\x8B") &&
+            fs_key("model.gguf") == fs_key("mo\xE2\x80\x8B" "del.gguf"),
+        "fs_key strips default-ignorable code points and newly exposed trailing dots");
+  check(fs_key("Caf\xC3\xA9/model.safetensors") == fs_key("CAFE\xCC\x81/MODEL.safetensors"),
+        "fs_key folds directory segments independently");
+  check(fs_key(cafe_nfc) != fs_key("Cafe-Q4_K_M.gguf") && fs_key("\xCE\xB1.gguf") != fs_key("\xCE\xB2.gguf"),
+        "distinct non-ASCII names keep distinct fs_keys");
+  check(fs_key("\xFF/Foo.GGUF") == fs_key("\xFF/foo.gguf"),
+        "invalid UTF-8 bytes fall back to ASCII folding without crashing");
+
+  // Online-style aliased_paths + flyx-aliased/<commit> persistence + offline refusal for Unicode-colliding GGUFs,
+  // .flyx files, and multi-file drafter safetensors.
+  const std::string commit = "5555555555555555555555555555555555555555";
+  set_env("HF_HUB_CACHE", from_path(tmp));
+  set_env("HF_HUB_OFFLINE", "1");
+
+  // 1) GGUF repo with Unicode case-colliding Q4_K_M files plus a clean Q8_0 file.
+  {
+    const fs::path repo = tmp / "models--acme--Unicode-GGUF";
+    put(repo, commit, cafe_upper, "overwritten-bytes");
+    put(repo, commit, "Other-Q8_0.gguf", "clean-q8-bytes");
+    fs::create_directories(repo / "refs");
+    std::ofstream(repo / "refs" / "main", std::ios::binary) << commit;
+    flyx::hub::Repo listed;
+    listed.id = "acme/Unicode-GGUF";
+    listed.commit = commit;
+    listed.files = {file(cafe_nfc, 17), file(cafe_upper, 17), file("Other-Q8_0.gguf", 14)};
+    listed.aliased = aliased_paths(listed.files);
+    check(listed.aliased == std::vector<std::string>{cafe_nfc, cafe_upper},
+          "aliased_paths detects Unicode case-folded GGUF pair while leaving clean file unaliased");
+    check(flyx::hub::detail::write_aliased(listed, {}), "write_aliased persists Unicode aliased pair");
+
+    flyx::hub::Repo offline;
+    std::string err;
+    std::vector<flyx::hub::RepoFile> picked;
+    std::vector<std::string> placed;
+    check(flyx::hub::describe("acme/Unicode-GGUF", "main", &offline, &err) && offline.from_cache &&
+              offline.aliased == std::vector<std::string>{cafe_nfc, cafe_upper},
+          "offline describe trusts and restores Unicode flyx-aliased record (" + err + ")");
+    check(flyx::hub::is_aliased(offline, cafe_nfc) && flyx::hub::is_aliased(offline, cafe_upper) &&
+              flyx::hub::is_aliased(offline, cafe_nfd) && !flyx::hub::is_aliased(offline, "Other-Q8_0.gguf"),
+          "is_aliased flags NFC, uppercase, and NFD spellings of the aliased GGUF");
+    check(flyx::hub::select(offline, {offline.id, "Q4_K_M"}, &picked, &err) &&
+              !flyx::hub::fetch(offline, picked, &placed, {}, nullptr, &err) &&
+              err.find("is the same name as another of its files") != std::string::npos,
+          "offline :Q4_K_M refuses the overwritten Unicode-aliased GGUF (" + err + ")");
+    check(flyx::hub::select(offline, {offline.id, "Q8_0"}, &picked, &err) &&
+              flyx::hub::fetch(offline, picked, &placed, {}, nullptr, &err) && placed.size() == 1 &&
+              read_all(to_path(placed[0])) == "clean-q8-bytes",
+          "offline :Q8_0 still serves the unaliased GGUF (" + err + ")");
+  }
+
+  // 2) Lone cached .flyx file whose other spelling differs only by Unicode case: refused by select() and fetch().
+  {
+    const fs::path repo = tmp / "models--acme--Unicode-flyx";
+    const std::string upper_flyx = "\xCE\xA9-Q8_0.flyx", lower_flyx = "\xCF\x89-Q8_0.flyx";
+    put(repo, commit, upper_flyx, "omega-bytes");
+    fs::create_directories(repo / "refs");
+    std::ofstream(repo / "refs" / "main", std::ios::binary) << commit;
+    flyx::hub::Repo listed;
+    listed.id = "acme/Unicode-flyx";
+    listed.commit = commit;
+    listed.files = {file(upper_flyx, 11), file(lower_flyx, 11)};
+    listed.aliased = aliased_paths(listed.files);
+    check(listed.aliased.size() == 2 && flyx::hub::detail::write_aliased(listed, {}),
+          "write_aliased persists Greek-aliased .flyx pair");
+    flyx::hub::Repo offline;
+    std::vector<flyx::hub::RepoFile> picked;
+    std::vector<std::string> placed;
+    std::string err;
+    check(flyx::hub::describe("acme/Unicode-flyx", "main", &offline, &err) && offline.from_cache &&
+              !flyx::hub::select(offline, {offline.id}, &picked, &err) &&
+              !flyx::hub::fetch(offline, offline.files, &placed, {}, nullptr, &err),
+          "offline lone Unicode-aliased .flyx is refused by both select and fetch (" + err + ")");
+  }
+
+  // 3) Multi-file fetch (e.g. drafter config + two safetensors equal under NFC/NFD): refused before placing.
+  {
+    const std::string st_nfc = "model-\xC3\xA9.safetensors";
+    const std::string st_nfd = "model-e\xCC\x81.safetensors";
+    flyx::hub::Repo drafter;
+    drafter.id = "acme/Unicode-Drafter";
+    drafter.commit = commit;
+    drafter.architectures = {"DFlashDraftModel"};
+    drafter.files = {file("config.json", 32, sha("cfg", true)), file(st_nfc, 64, sha("a", true)),
+                     file(st_nfd, 64, sha("b", true))};
+    drafter.aliased = aliased_paths(drafter.files);
+    check(drafter.aliased == std::vector<std::string>{st_nfc, st_nfd},
+          "aliased_paths detects NFC vs NFD drafter safetensors collision");
+    std::vector<flyx::hub::RepoFile> picked;
+    std::vector<std::string> placed;
+    std::string err;
+    check(flyx::hub::select(drafter, {drafter.id}, &picked, &err) && picked.size() == 3,
+          "select collects drafter config and both safetensors");
+    // Even if r.aliased were empty on an in-memory Repo, fetch() must refuse colliding files in the batch.
+    drafter.aliased.clear();
+    check(!flyx::hub::fetch(drafter, picked, &placed, {}, nullptr, &err) &&
+              err.find("is the same name as another of its files") != std::string::npos &&
+              !fs::exists(tmp / "models--acme--Unicode-Drafter"),
+          "multi-file fetch refuses NFC/NFD colliding safetensors before placing anything (" + err + ")");
+  }
+
+  set_env("HF_HUB_OFFLINE", "");
+}
+
 // ---- the room a fetch asks of the disk -------------------------------------------------------------------------
 // detail::has_room with the free space given: a partial file a fetch resumes counts what it holds on disk.  A fetch
 // cut short on a nearly full NTFS disk, whose partial file fetch_blob made its whole length (NTFS allocates all of
@@ -2072,6 +2196,7 @@ int main(int argc, char** argv) {
   cached_allow_path_guard();
   secondary_cache_policy_and_traversal(tmp.path / "p");
   aliased_cache(tmp.path / "aliased");
+  unicode_aliased_cache(tmp.path / "unicode-aliased");
   fetch_room(tmp.path / "room");
 #if !defined(_WIN32)
   void* curl = dlopen("libcurl.so.4", RTLD_NOW);
