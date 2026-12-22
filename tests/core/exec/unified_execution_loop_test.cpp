@@ -4385,9 +4385,10 @@ int mock_expert_cache_stats(flyx_bmodel* bm, flyx_expert_cache_stats* out) {
   return 0;
 }
 
-// Rounds that replace a layer's experts (flyx_backend_api::expert_cache_moves): a steady round asks nothing, the round
-// that solves a layout anew learns every move first and keeps the experts the device holds, also once the allocator
-// forgot what it bound.  A decode plan the backend gave no live cache layer asks nothing at all.
+// Rounds that replace a layer's experts (flyx_backend_api::expert_cache_moves): a steady round asks nothing, nor does
+// one whose solve gives the bound layout again (a server's sessions, more host memory); the round that publishes a
+// layout anew learns every move first and keeps the experts the device holds, also once the allocator forgot what it
+// bound.  A decode plan the backend gave no live cache layer asks nothing at all.
 void test_expert_moves_learnt_before_a_solve() {
   auto model = make_synthetic_model();
   HardwareSpeeds speeds = make_test_speeds();
@@ -4411,17 +4412,21 @@ void test_expert_moves_learnt_before_a_solve() {
   lctx.speeds = &speeds;
   lctx.expert_heat = &heat;
   lctx.model_name = "synthetic_moe";
-  lctx.decode_state_epoch = []() { return uint64_t(1); };
-  lctx.snapshot_state = [](const WorkBatch&) {
+  uint64_t state_epoch = 1, ram_bytes = 8192ull << 20;
+  int snapshots = 0;
+  lctx.decode_state_epoch = [&]() { return state_epoch; };
+  lctx.snapshot_state = [&](const WorkBatch&) {
+    ++snapshots;
     RuntimeStateSnapshot st;
     st.budgets.device_bytes = 1800ull << 20;
     st.budgets.pinned_bytes = 4096ull << 20;
-    st.budgets.ram_bytes = 8192ull << 20;
+    st.budgets.ram_bytes = ram_bytes;
     st.decode_budgets = st.budgets;
     st.active_classes_mask = ~0u;
     st.allow_layer_by_layer = true;
     st.include_lent_in_arena = true;
     st.expert_cache = true;
+    st.decode_sessions = 2;  // (a server's: its layouts leave a second session room)
     return st;
   };
   UnifiedExecutionLoop loop;
@@ -4460,8 +4465,16 @@ void test_expert_moves_learnt_before_a_solve() {
   const std::vector<flyx_expert_move> moved = mock_bm.moves;
 
   const int asked = mock_bm.moves_calls, published = mock_bm.set_plan_calls;
-  for (int i = 0; i < 5; ++i) CHECK(loop.prepare_decode_launch(decode_at(513 + i)).already_active);
-  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published);
+  CHECK(loop.prepare_decode_launch(decode_at(513)).already_active);
+  const int solved = snapshots;
+  for (int i = 1; i < 5; ++i) CHECK(loop.prepare_decode_launch(decode_at(513 + i)).already_active);
+  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published && snapshots == solved);
+  // A solve the bound layout serves (the facts changed, not the layout): the round runs on it, asking nothing.
+  ram_bytes += 64ull << 20;
+  ++state_epoch;
+  CHECK(loop.prepare_decode_launch(decode_at(518)).already_active);
+  CHECK(loop.prepare_step(decode_at(519)).allocated.already_active);
+  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published && mock_bm.moves.size() == moved.size());
 
   plan::KeySet held = allocator.last_decode_resident_keys();  // what the device holds by then
   for (const flyx_expert_move& m : moved) {

@@ -5,7 +5,8 @@
 // of its experts on the device: in replies, continued and edited conversations, sessions taking turns round by round,
 // rounds of several sessions at once, rewinds, checkpoints, lookup and MTP rounds, with and without graphs and fused
 // layers, with each expert read at its own address, and beside residents without a host copy.  The backend's counters
-// say that the rounds did replace experts (or, where a case turns the cache off, that none did).
+// say that the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
+// (the scheduler's sessions) publish about as many layouts as with every expert on the device.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/exec/scheduler.h"
 #include "core/session/session.h"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
@@ -330,6 +332,57 @@ long batched(const Model& m, Engine& whole, const std::string& what) {
   return test::shared_rounds_reported(log.finish());
 }
 
+// A server's requests (Scheduler, its sessions as a server's: a second one made ahead beside the rounds): each reply's
+// rounds through its decode home.  The replies are those of every expert on the device, and what the rounds' caches
+// exchanged republishes no layout: a reply publishes about as often as with every expert on the device, not once a
+// round.
+void served(const Model& m, const std::string& what) {
+  constexpr int kReplies = 3, kTokens = 40;
+  std::vector<std::string> texts[2];
+  uint64_t publishes[2] = {0, 0};
+  flyx_expert_cache_stats cache{};
+  for (const int cached : {0, 1}) {
+    SchedulerOptions so;
+    so.host_cache_bytes = 0;
+    Scheduler sched(m.file, options("", cached ? m.experts : -1), so);
+    std::string err;
+    require(sched.ok(&err), what + ": scheduler: " + err);
+    Engine& e = *sched.engine();
+    const auto published = [&] {
+      std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+      return e.plan_allocator().compile_cache_hits() + e.plan_allocator().compile_cache_misses();
+    };
+    const uint64_t before = published();
+    for (int r = 0; r < kReplies; ++r) {
+      Request rq;
+      rq.chat = false;
+      rq.tokens = prompt_of(14 + 9 * r, 21 + 17 * r, 3 + 2 * r);
+      rq.gen.max_new_tokens = kTokens;
+      rq.gen.ignore_eos = true;
+      int status = 0;
+      const auto job = sched.submit(rq, &err, &status);
+      require(job != nullptr, what + ": submit: " + err);
+      std::string text;
+      int tokens = -1;
+      for (JobEvent ev; tokens < 0;) {
+        require(job->next(&ev, 120000), what + ": no event for two minutes");
+        require(ev.kind != JobEvent::kError, what + ": " + ev.text);
+        if (ev.kind == JobEvent::kContent) text += ev.text;
+        if (ev.kind == JobEvent::kDone) tokens = ev.result.usage.new_tokens;
+      }
+      require(tokens == kTokens, what + ": a reply of " + std::to_string(tokens) + " tokens");
+      texts[cached].push_back(text);
+    }
+    publishes[cached] = published() - before;
+    if (cached) cache = stats_of(e);
+  }
+  check(texts[0] == texts[1], what + ": a server's replies: those of every expert on the device");
+  check(cache.layers > 0 && cache.fills > 0 && publishes[1] <= publishes[0] + kReplies,
+        what + ": a server's " + std::to_string(kReplies) + " replies of " + std::to_string(kTokens) + " tokens: " +
+            std::to_string(publishes[1]) + " layouts published (" + std::to_string(publishes[0]) +
+            " with every expert on the device; " + counted(cache) + ")");
+}
+
 struct Case {
   std::string options;
   enum { kCache, kNone, kEither } layers;  // whether its decode layout's layers have a cache
@@ -361,6 +414,7 @@ void model_cases(const Model& m, const char* only) {
     const long together = batched(m, *whole, what);
     check(together > 0 || !m.shares_rounds,
           what + ": " + std::to_string(together) + " of them with their rows together");
+    served(m, m.name + ", " + std::to_string(m.experts) + " experts a layer, a server's requests");
   }
   for (const Case& c : cases) {
     if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits)) continue;

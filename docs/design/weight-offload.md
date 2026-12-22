@@ -210,11 +210,14 @@ host memory, one launch for all of them. Both are nodes of the round's captured 
 change. Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory.
 Rounds of one session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
 
-**Between rounds.** Before a layout is bound, and before the core solves one, the backend waits for the rounds
-and brings its object table to what the slots hold: two experts that changed places swap names, keys and host
-copies, and keep their addresses (`ObjectTable::exchange_contents`). The core learns the same exchanges
-(`flyx_backend_api::expert_cache_moves`), so the next layout is priced from what the device holds. A layout solved
-from older names is still correct, and copies the experts it names back in.
+**Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
+for the rounds and brings its object table to what the slots hold: two experts that changed places swap names, keys
+and host copies, and keep their addresses (`ObjectTable::exchange_contents`). The core learns the same exchanges
+(`flyx_backend_api::expert_cache_moves`), so the next layout is priced from what the device holds. A decode round's
+layout is first solved from the bound layout's own facts, as without the cache: where that gives the bound layout,
+the round runs on it, and neither waits for the rounds in flight nor publishes (a server's rounds solve their layout
+each round). Only a layout to publish learns the exchanges first. A layout solved from older names is still correct,
+and copies the experts it names back in.
 
 **The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
 bytes the fixed split would have used. It keeps the experts the device holds, so a new reply waits for no copies but

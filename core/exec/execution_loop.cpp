@@ -82,6 +82,7 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.decode_stream_all = src.decode_stream_all;
   dst.expert_cache = src.expert_cache;
   dst.decode_experts = src.decode_experts;
+  dst.decode_sessions = src.decode_sessions;
   return dst;
 }
 
@@ -365,7 +366,12 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
     snapshot_taken = true;
   }
-  if (!preview) (void)learn_expert_moves();
+  // A decode layout is first solved from the bound layout's own facts, as without the cache: where it is the bound
+  // one, the round runs on it and what the rounds exchanged stays the backend's to tell (each ask waits for every round
+  // in flight).  Only a layout to publish learns the exchanges first, and is solved from what the device holds.
+  const bool moves_later = !preview && work.is_decode_round && ctx_.allocator->expert_cache_live() &&
+                           ctx_.allocator->active_phase() == 1;
+  if (!preview && !moves_later) (void)learn_expert_moves();
   const plan::RuntimeStateSnapshot& state = preq.state;
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
   complete_plan_request(ctx_, &preq);
@@ -394,6 +400,22 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   out.plan = ctx_.planner->plan(preq);
   out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
   ++steps_planned_;
+  if (moves_later && out.plan.ok) {
+    PreparedExecution bound;
+    if (ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, {}),
+                                          &bound)) {
+      out.allocated = std::move(bound);
+      if (out.plan.cache_hit) ++steady_fast_path_hits_;
+      record_steady_decode(work, state);
+      out.ok = true;
+      return out;
+    }
+    if (learn_expert_moves()) {
+      ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/false);
+      out.plan = ctx_.planner->plan(preq);
+      out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
+    }
+  }
   if (!out.plan.ok) {
     out.failure = PrepareFailure::rejected;
     out.error = out.plan.error;
