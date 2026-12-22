@@ -2202,6 +2202,73 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   check(full.layout.max_ctx == max_ctx && split_at_kv_gpu(full.layout) && full.size.qsa_prompt_bytes > 0,
         "the full QSA session holds 8192 positions and reads those past --kv-gpu 6144 from host memory (capacity " +
             std::to_string(full.layout.max_ctx) + ", device " + std::to_string(least_device(full.layout)) + ")");
+  check(full.size.rows_cap == opt.prefill_chunk,
+        "explicit --prefill-chunk keeps its rows_cap on hosted QSA (got " + std::to_string(full.size.rows_cap) + ")");
+  {
+    // Explicit --prefill-chunk 256 must NEVER be overridden to 2048 even when --kv-gpu is generous.
+    auto explicit_256_opt = opt;
+    explicit_256_opt.prefill_chunk = 256;
+    Engine explicit_256_eng;
+    load_or_throw(explicit_256_eng, moe, explicit_256_opt, "QSA: explicit --prefill-chunk 256 with --kv-gpu 6144");
+    const auto explicit_256_full = explicit_256_eng.full_session();
+    check(explicit_256_full.size.qsa_prompt_bytes > 0 && explicit_256_full.size.rows_cap == 256,
+          "explicit --prefill-chunk 256 preserves rows_cap=256 on hosted QSA (got " +
+              std::to_string(explicit_256_full.size.rows_cap) + ")");
+
+    // Default prefill_chunk == 0 derives rows_cap from remaining cache_dp headroom past sink+exact_window+min_slots
+    // while reserving at least half of that headroom for decode LRU slots (no cache_dp overflow, no slot starvation).
+    auto auto_opt = opt;
+    auto_opt.prefill_chunk = 0;
+    Engine auto_eng;
+    load_or_throw(auto_eng, moe, auto_opt, "QSA: default prefill_chunk with --kv-gpu 6144");
+    const auto auto_full = auto_eng.full_session();
+    check(auto_full.size.qsa_prompt_bytes > 0 && auto_full.size.rows_cap == 2048,
+          "hosted QSA without explicit --prefill-chunk derives rows_cap=2048 from --kv-gpu 6144 (got " +
+              std::to_string(auto_full.size.rows_cap) + ")");
+    // Non-starved LRU slots at --kv-gpu 6144 must fetch strictly fewer bytes/round than a starved qsa_slots=2 cache.
+    auto starved_opt = auto_opt;
+    starved_opt.backend_options += ",qsa_slots=2";
+    Engine starved_eng;
+    load_or_throw(starved_eng, moe, starved_opt, "QSA: starved qsa_slots=2 reference");
+    check(auto_full.size.qsa_round_bytes < starved_eng.full_session().size.qsa_round_bytes,
+          "hosted QSA --kv-gpu 6144 preserves non-starved decode LRU slots (round bytes " +
+              std::to_string(auto_full.size.qsa_round_bytes) + " < starved " +
+              std::to_string(starved_eng.full_session().size.qsa_round_bytes) + ")");
+
+    // Medium --kv-gpu 2048 reserves half of remaining headroom for LRU slots (rows_cap=512, not 2048).
+    auto mid_kv_opt = auto_opt;
+    mid_kv_opt.kv_gpu = 2048;
+    Engine mid_kv_eng;
+    load_or_throw(mid_kv_eng, moe, mid_kv_opt, "QSA: default prefill_chunk with --kv-gpu 2048");
+    const auto mid_kv_full = mid_kv_eng.full_session();
+    auto mid_starved_opt = mid_kv_opt;
+    mid_starved_opt.backend_options += ",qsa_slots=2";
+    Engine mid_starved_eng;
+    load_or_throw(mid_starved_eng, moe, mid_starved_opt, "QSA: starved qsa_slots=2 at --kv-gpu 2048");
+    check(mid_kv_full.size.qsa_prompt_bytes > 0 && mid_kv_full.size.rows_cap == 512,
+          "hosted QSA with --kv-gpu 2048 derives rows_cap=512 leaving decode slot headroom (got " +
+              std::to_string(mid_kv_full.size.rows_cap) + ")");
+    check(mid_kv_full.size.qsa_round_bytes < mid_starved_eng.full_session().size.qsa_round_bytes,
+          "hosted QSA --kv-gpu 2048 preserves non-starved decode LRU slots (round bytes " +
+              std::to_string(mid_kv_full.size.qsa_round_bytes) + " < starved " +
+              std::to_string(mid_starved_eng.full_session().size.qsa_round_bytes) + ")");
+
+    // Small --kv-gpu 512 cannot widen past 256 without overflowing cache_dp or starving slots: keeps 256 and
+    // matches explicit --prefill-chunk 256 device footprint identically (b.qsa_cells() <= 512).
+    auto small_kv_opt = auto_opt;
+    small_kv_opt.kv_gpu = 512;
+    Engine small_kv_eng;
+    load_or_throw(small_kv_eng, moe, small_kv_opt, "QSA: default prefill_chunk with --kv-gpu 512");
+    const auto small_kv_full = small_kv_eng.full_session();
+    auto small_exp256_opt = small_kv_opt;
+    small_exp256_opt.prefill_chunk = 256;
+    Engine small_exp256_eng;
+    load_or_throw(small_exp256_eng, moe, small_exp256_opt, "QSA: explicit 256 with --kv-gpu 512");
+    check(small_kv_full.size.qsa_prompt_bytes > 0 && small_kv_full.size.rows_cap == 256 &&
+              small_kv_full.size.device == small_exp256_eng.full_session().size.device,
+          "hosted QSA with --kv-gpu 512 stays at rows_cap=256 without overflowing cache_dp (got rows_cap=" +
+              std::to_string(small_kv_full.size.rows_cap) + ")");
+  }
   // 5120 lies within the device split: a shorter layout would drop the host QSA rounding, so the full plan returns.
   const auto small = plain.plan_for_capacity(within_split);
   check(small.layout.max_ctx == max_ctx && split_at_kv_gpu(small.layout) && small.size.qsa_prompt_bytes > 0,

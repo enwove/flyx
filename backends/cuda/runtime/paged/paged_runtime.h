@@ -253,6 +253,9 @@ class PagedRuntime {
   size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
   size_t ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero);
   void release_direct_kv_holds();
+  size_t active_host_lent_bytes() const noexcept;
+  size_t active_pageable_lent_bytes() const noexcept;
+  void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
   // Best-effort release of all recreatable pinned transfer buffers (stage ring, bounces, WC/D2H rings, WB bounce)
   // and idle pinned/pageable host pool granules after an OOM or failed phase transition.
   void reclaim_transient_pinned_memory(bool release_stage_ring = true) noexcept;
@@ -284,9 +287,6 @@ class PagedRuntime {
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
-  size_t active_host_lent_bytes() const noexcept;
-  size_t active_pageable_lent_bytes() const noexcept;
-  void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
   // Pool contents past `mapped_bytes` were unmapped: no entry there is valid any more.

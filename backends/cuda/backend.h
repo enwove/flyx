@@ -353,6 +353,7 @@ struct BackendOptions {
   // read lately stays (0: the hand takes any slot the tile does not read); qsa_stats=1 prints each layer's cache
   // counts when its session ends; qsa_trace=N writes its tiles' selections.
   int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
+  int qsa_rows_cap = -1;  // qsa_rows_cap=auto|0: auto widens hosted-QSA rows_cap within cache_dp; 0 keeps plan width
   int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end

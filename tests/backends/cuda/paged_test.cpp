@@ -9954,6 +9954,110 @@ void test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind() {
   EXPECT(seq.n_tree_kv == -1);
 }
 
+// Reclaiming single-copy host spans freed after bind_active_class_objects() releases dead load-staging
+// granules right at load (session_id == 0) instead of stalling Request 1's phase=0 publish with cuMemUnmap.
+static void test_post_bind_single_copy_host_pool_reclaim() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  const size_t g = vmm::granularity(/*host=*/false, 0);
+  const uint32_t mask = object_class_bit(ObjectClass::dense_weights);
+  PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
+
+  ResourceManifest m;
+  auto add = [&](const char* name, int idx, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, idx};
+    o.part = 0;
+    o.bytes = bytes;
+    o.key = default_object_key(ObjectKind::dense_weights, o.owner, 0);
+    return m.add_object(o);
+  };
+  const int w_single = add("w_single", 0, 3 * g);
+  const int w_dual = add("w_dual", 1, 2 * g);
+  m.visits = 1;
+  ResourceStep s0;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  s0.rows = 1;
+  s0.uses.push_back({w_single, 0, 3 * g, Access::read, 0, 0, 0, 0});
+  s0.uses.push_back({w_dual, 0, 2 * g, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(s0);
+
+  // 1. Load placement seeds both objects into PinnedPool (5 * g total).
+  WalkPlan wp_load = floor_plan(m);
+  wp_load.host_pageable = {0, 0};
+  const WalkResult wr_load = walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_load{};
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = req_load.pass_rows = 1;
+  const FlatResourcePlan flat_load = flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  place_flat(rt, flat_load);
+
+  const int tid_single = rt.find_object_by_key(m.objects[size_t(w_single)].key);
+  const int tid_dual = rt.find_object_by_key(m.objects[size_t(w_dual)].key);
+  EXPECT(tid_single >= 0 && tid_dual >= 0);
+
+  std::vector<uint8_t> pat_dual(2 * g);
+  for (size_t i = 0; i < pat_dual.size(); ++i) pat_dual[i] = uint8_t((i * 31u + 13u) & 0xFFu);
+  rt.objects().ensure_host_backing_range(tid_single, 0, 3 * g, HostTier::pinned);
+  rt.objects().add_host_valid_range(tid_single, 0, 3 * g);
+  rt.objects().ensure_host_backing_range(tid_dual, 0, 2 * g, HostTier::pinned);
+  std::memcpy(rt.objects().get(tid_dual).host_ptr(), pat_dual.data(), 2 * g);
+  rt.objects().add_host_valid_range(tid_dual, 0, 2 * g);
+  EXPECT(rt.host_pool().created_bytes() == 5 * g);
+
+  // 2. Load decode publish: w_single is single-copy resident, w_dual is dual-copy host_read.
+  WalkPlan wp_dec = floor_plan(m);
+  wp_dec.keep = {Keep::resident, Keep::host_read};
+  wp_dec.ownership = {OwnershipPolicy::single_copy, OwnershipPolicy::keep_host_for_streaming};
+  wp_dec.host_pageable = {0, 0};
+  const WalkResult wr_dec = walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  const FlatResourcePlan flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  publish_flat(rt, flat_dec);
+
+  // Simulate bind_active_class_objects() populating w_single on device and releasing its host span.
+  rt.objects().release_host_backing(tid_single);
+  EXPECT(rt.objects().pinned_span_idle_bytes() == 3 * g);
+  EXPECT(rt.active_host_lent_bytes() == 2 * g);
+  EXPECT(rt.host_pool().created_bytes() == 5 * g);
+
+  // Post-bind load reclaim returns the 3 * g dead load granules immediately while preserving w_dual.
+  VmmStats trim_stats{};
+  rt.trim_host_pool_reclaiming(0, &trim_stats);
+  EXPECT(rt.objects().pinned_span_idle_bytes() == 0);
+  EXPECT(rt.active_host_lent_bytes() == 2 * g);
+  EXPECT(rt.host_pool().created_bytes() == 2 * g);
+  EXPECT(trim_stats.unmap_granules == 3);
+  EXPECT(std::memcmp(rt.objects().get(tid_dual).host_ptr(), pat_dual.data(), 2 * g) == 0);
+
+  // 3. Subsequent Request 1 phase=0 prefill publish sees zero host unmap churn under tight ceiling.
+  WalkPlan wp_pre = floor_plan(m);
+  wp_pre.keep = {Keep::resident, Keep::host_read};
+  wp_pre.ownership = {OwnershipPolicy::single_copy, OwnershipPolicy::keep_host_for_streaming};
+  wp_pre.host_pageable = {0, 0};
+  const WalkResult wr_pre = walk(m, wp_pre);
+  EXPECT(wr_pre.valid);
+  ManifestRequest req_pre{};
+  req_pre.phase = ManifestPhase::prefill;
+  req_pre.rows = req_pre.pass_rows = 1;
+  FlatResourcePlan flat_pre = flatten_resource_plan(m, wr_pre, req_pre, 1, nullptr, &wp_pre);
+  flat_pre.header.pinned_peak_bytes = 2 * g;
+  const uint64_t unmap_before = rt.load_vmm_stats().unmap_granules;
+  rt.enter_prefill(*flat_pre.c_pass(), /*preserve_resident_kv=*/false,
+                   std::numeric_limits<size_t>::max(), /*live_pinned_ceiling=*/2 * g);
+  EXPECT(rt.load_vmm_stats().unmap_granules == unmap_before);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -10078,6 +10182,7 @@ int main() {
       test_paged_runtime_destructor_releases_warm_d2h_ring);
   run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",
       test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind);
+  run("test_post_bind_single_copy_host_pool_reclaim", test_post_bind_single_copy_host_pool_reclaim);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

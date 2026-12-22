@@ -3351,13 +3351,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const auto sm_ptr = manifest_for(req, smr, stay_pass == 1 ? 2 : 4);
     const ResourceManifest& sm = *sm_ptr;
     if (sm.objects.empty()) return false;
-    WalkPlan base_swp = floor_plan(sm);
-    base_swp.pull_ahead = 1;
-    base_swp.stage_ahead = 0;
-    base_swp.host_pageable.assign(sm.objects.size(), 0);
-    base_swp.ownership.assign(sm.objects.size(), OwnershipPolicy::keep_host_for_streaming);
-    // Object ids are stable for identical weight blocks. Check their keys before using dense tier/keep
-    // arrays. Order changes (e.g. another block family) use the general key projection.
+    const WalkIndex stay_index(sm);
+    const bool dense_streams = stay_pass > FLYX_MAX_ROWS;
     const auto& home_wp = decode_plan.walk_plan;
     const auto* home_m = decode_plan.manifest.get();
     std::optional<std::unordered_set<uint64_t>> home_pageable;
@@ -3371,59 +3366,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
       return home_pageable->count(k) != 0;
     };
-    bool base_any_pg = false;
-    uint64_t base_res_weight_bytes = 0;
-    // A pass wider than a round runs the GEMM kernels, which read a dense layer left in host memory once per tile of
-    // rows and far below the link's copy rate: such a layer streams through the arena (a copy, beside the compute)
-    // where the decode reads it in place.  Rounds and shorter passes read it as the decode's GEMV does, once.
-    const bool dense_streams = stay_pass > FLYX_MAX_ROWS;
-    for (const ResourceObject& o : sm.objects) {
-      const size_t id = size_t(o.id);
-      const uint64_t k = object_key_of(o);
-      if (is_weight_kind(o.kind)) {
-        const bool is_sess_res = req.state.session_resident_keys.count(k) != 0;
-        const bool direct = home_m && id < home_m->objects.size() && id < home_wp.keep.size() &&
-                            home_m->objects[id].id == o.id && object_key_of(home_m->objects[id]) == k;
-        const bool is_pg = !is_sess_res && (req.state.pageable_weight(k) ||
-            (direct ? id < home_wp.host_tier.size() && home_wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
-                    : pageable_by_key(k)));
-        if (is_sess_res || (direct ? home_wp.keep[id] == Keep::resident : decode_plan.resident_keys.count(k))) {
-          base_swp.keep[id] = Keep::resident;
-          base_swp.ownership[id] = OwnershipPolicy::single_copy;
-          base_res_weight_bytes += o.bytes;
-        } else if (!is_pg && !(dense_streams && o.kind == ObjectKind::dense_weights) &&
-                   (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
-          base_swp.keep[id] = Keep::host_read;
-          base_swp.ownership[id] = OwnershipPolicy::single_copy;
-        } else {
-          base_swp.keep[id] = Keep::streamed;
-          base_swp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
-        }
-        if (is_pg && base_swp.keep[id] != Keep::host_read) {
-          base_swp.host_pageable[id] = 1;
-          if (base_swp.keep[id] == Keep::streamed) base_any_pg = true;
-        }
-      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-        const auto placement = home ? decode_placement_key(o, home->manifest_req.session_id) : k;
-        if (decode_plan.resident_keys.count(placement) != 0) {
-          base_swp.keep[id] = Keep::resident;
-          base_swp.ownership[id] = OwnershipPolicy::single_copy;
-        } else if (decode_plan.host_read_keys.count(placement) != 0) {
-          base_swp.keep[id] = Keep::host_read;
-          base_swp.ownership[id] = OwnershipPolicy::single_copy;
-        } else {
-          base_swp.keep[id] = Keep::streamed;
-          base_swp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
-        }
-      } else if (o.kind == ObjectKind::graph) {
-        base_swp.keep[id] = Keep::resident;
-      } else if (o.kind == ObjectKind::kv_draft) {
-        base_swp.keep[id] = Keep::lent;
-      } else {
-        base_swp.keep[id] = Keep::streamed;
-      }
-    }
-    if (base_any_pg) base_swp.stage_ahead = 2;
 
     WalkOptions swopt;
     swopt.vmm = req.state.vmm_cost;
@@ -3452,11 +3394,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       return fits_device(r) && (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
     };
 
-    WalkPlan swp = base_swp;
-    const WalkIndex stay_index(sm);
-    WalkResult swr = walk(stay_index, swp, swopt);
-    bool stay_fits = fits_stay(swr);
-
     // The decode pool (pool_layout.h) holds the drafter and the head lowest, then the layers from the highest down, the
     // order the trim below takes dense layers in; the prefill's arena takes the pool from offset 0.  The prefill layout
     // moves the resident slots the arena reaches, and where they find no room that leaves the other slots in place, it
@@ -3481,238 +3418,525 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         else s.object_id = -1;  // only the decode reads it (a drafter's)
       }
     }
-    // The pass's pool may end as high as its arena and packed weights, the walk's charge, plus what the device budget
-    // leaves past the walk's need, each on the VMM page.
-    const auto pool_ceiling = [&]() -> uint64_t {
-      if (!sb.device_bytes) return 0;
-      const uint64_t need = device_need(swr);
-      const uint64_t left = need < sb.device_bytes ? sb.device_bytes - need : 0;
-      const uint64_t g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
-      uint64_t pool = swr.stream_arena_bytes;
-      for (const ResourceObject& o : sm.objects)
-        if (swp.keep[size_t(o.id)] == Keep::resident && o.bytes && is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
-            (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind))))
-          pool += (o.bytes + 255u) & ~uint64_t(255);
-      return (pool + g - 1) / g * g + left / g * g;
-    };
-    const auto arena_moves_home = [&] {
-      if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
-      std::vector<uint8_t> kept(home_to_stay.size(), 0);
-      for (const PoolSlotLayout& s : home_pool.slots)
-        if (s.object_id >= 0) kept[size_t(s.object_id)] = swp.keep[home_to_stay[size_t(s.object_id)]] == Keep::resident;
-      return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, pool_ceiling());
+
+    std::map<int, int> phys_total_exp;
+    std::map<int, double> phys_prior_sum;
+    for (const ResourceObject& o : sm.objects) {
+      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
+        phys_total_exp[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
+        if (o.prior_heat > 0.0) phys_prior_sum[o.owner.index] += o.prior_heat;
+      }
+    }
+    auto stay_share = [&](const ResourceObject& o) -> double {
+      const int p = o.owner.index;
+      const auto it_tot = phys_total_exp.find(p);
+      const int tot = std::max(it_tot != phys_total_exp.end() ? it_tot->second : 1, 1);
+      const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+      if (req.expert_heat && req.expert_heat->has_signal(p)) {
+        return req.expert_heat->heat_share(p, int(o.expert_first), cnt, tot);
+      }
+      if (auto it = phys_prior_sum.find(p); it != phys_prior_sum.end() && it->second > 0.0) {
+        return std::max(0.0, o.prior_heat) / it->second;
+      }
+      return double(cnt) / double(tot);
     };
 
-    // decode layout typically packs resident weights right up to decode_budgets.device_bytes; trim only the minimum
-    // lowest-priority resident weight objects needed to make room for prefill workspace + row activations, and the
-    // dense layers the arena needs to leave the decode's other slots in place.
-    if ((!stay_fits || arena_moves_home()) && allow_trim && base_res_weight_bytes > 0) {
-      std::map<int, int> phys_visits;
-      for (const auto& st : sm.steps) {
-        for (const auto& u : st.uses) {
-          if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
-          const auto& o = sm.objects[size_t(u.object)];
-          if (o.owner.kind == OwnerKind::layer && o.kind == ObjectKind::dense_weights) {
-            phys_visits[o.owner.index] += 1;
-          }
-        }
-      }
-      std::vector<int> trim_ids;
+    // Price a stay-home layout, optionally upgrading off-GPU pinned expert_group weights from Keep::host_read to
+    // Keep::streamed when stay_pass > FLYX_MAX_ROWS so multi-row MoE passes can overlap async H2D pulls with GPU
+    // compute whenever the cost model prefers streaming over serial in-place reads.
+    auto run_stay_variant = [&](bool stream_cold_experts, UnifiedPlan* out_cand, PrefillQuote* out_quote,
+                                bool* saw_host_read_expert) -> bool {
+      auto streams_in_pass = [&](ObjectKind kind) {
+        return dense_streams &&
+               (kind == ObjectKind::dense_weights || (stream_cold_experts && kind == ObjectKind::expert_group));
+      };
+      WalkPlan base_swp = floor_plan(sm);
+      base_swp.pull_ahead = 1;
+      base_swp.stage_ahead = 0;
+      base_swp.host_pageable.assign(sm.objects.size(), 0);
+      base_swp.ownership.assign(sm.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+      bool base_any_pg = false;
+      uint64_t base_res_weight_bytes = 0;
       for (const ResourceObject& o : sm.objects) {
         const size_t id = size_t(o.id);
-        if (base_swp.keep[id] != Keep::resident || o.bytes == 0) continue;
-        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
-        if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
-      }
-      std::map<int, int> phys_total_exp;
-      std::map<int, double> phys_prior_sum;
-      for (const ResourceObject& o : sm.objects) {
-        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
-          phys_total_exp[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
-          if (o.prior_heat > 0.0) phys_prior_sum[o.owner.index] += o.prior_heat;
-        }
-      }
-      auto stay_share = [&](const ResourceObject& o) -> double {
-        const int p = o.owner.index;
-        const int tot = std::max(phys_total_exp[p], 1);
-        const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
-        if (req.expert_heat && req.expert_heat->has_signal(p)) {
-          return req.expert_heat->heat_share(p, int(o.expert_first), cnt, tot);
-        }
-        if (auto it = phys_prior_sum.find(p); it != phys_prior_sum.end() && it->second > 0.0) {
-          return std::max(0.0, o.prior_heat) / it->second;
-        }
-        return double(cnt) / double(tot);
-      };
-      std::vector<float> density(sm.objects.size());
-      for (int id : trim_ids) {
-        const auto& o = sm.objects[size_t(id)];
-        const double visits = std::max(1, phys_visits[o.owner.index]);
-        const double share = o.kind == ObjectKind::expert_group ? stay_share(o) : 1.0;
-        density[size_t(id)] = sort_value(visits * share * double(1ull << 30) / double(std::max<uint64_t>(o.bytes, 1)));
-      }
-      // Only the evicted prefix needs ordering. Put the least valuable group at the root.
-      auto trim_later = [&](int b, int a) {
-        const auto& oa = sm.objects[size_t(a)];
-        const auto& ob = sm.objects[size_t(b)];
-        const bool a_exp = (oa.kind == ObjectKind::expert_group);
-        const bool b_exp = (ob.kind == ObjectKind::expert_group);
-        if (a_exp != b_exp) return a_exp;  // trim cold expert groups before dense layer weights
-        const float da = density[size_t(a)], db = density[size_t(b)];
-        if (da != db) return da < db;  // lowest heat density trimmed first
-        if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
-        if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
-        return a > b;
-      };
-      std::make_heap(trim_ids.begin(), trim_ids.end(), trim_later);
-
-      const auto aligned = [](uint64_t b) { return (b + 255u) & ~uint64_t(255); };
-      auto packed = [&](size_t id) {
-        const auto& o = sm.objects[id];
-        return swp.keep[id] == Keep::resident && o.bytes && is_weight_kind(o.kind) &&
-               uint32_t(o.kind) < 32 && (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind)));
-      };
-      uint64_t used = 0;
-      size_t last = 0;
-      for (size_t id = 0; id < sm.objects.size(); ++id) {
-        if (!packed(id)) continue;
-        used += aligned(sm.objects[id].bytes);
-        last = id + 1;
-      }
-      auto pool_bytes = [&] {
-        while (last && !packed(last - 1)) --last;
-        const auto b = last ? sm.objects[last - 1].bytes : 0;
-        return swr.stream_arena_bytes + used - (aligned(b) - b);
-      };
-      // The heap's root leaves the device: it streams (pageable, or dense in a wide pass) or is read in place.
-      const auto trim_coldest = [&] {
-        std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
-        const size_t id = size_t(trim_ids.back());
-        trim_ids.pop_back();
-        if (packed(id)) used -= aligned(sm.objects[id].bytes);
-        const bool pageable = swp.host_pageable[id] != 0;
-        const bool streams = pageable || (dense_streams && sm.objects[id].kind == ObjectKind::dense_weights);
-        swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
-        swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
-        if (pageable) swp.stage_ahead = 2;
-      };
-      if (!stay_fits) {
-        // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
-        // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
-        // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
-        if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
-        const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
-        while (!fits_device(swr)) {
-          const auto pool = pool_bytes();
-          const auto charge = (pool / g + (pool % g != 0)) * g;
-          if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
-          const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
-          if (pool <= limit) return false;
-          while (pool_bytes() > limit) {
-            if (trim_ids.empty()) return false;
-            trim_coldest();
+        const uint64_t k = object_key_of(o);
+        if (is_weight_kind(o.kind)) {
+          const bool is_sess_res = req.state.session_resident_keys.count(k) != 0;
+          const bool direct = home_m && id < home_m->objects.size() && id < home_wp.keep.size() &&
+                              home_m->objects[id].id == o.id && object_key_of(home_m->objects[id]) == k;
+          const bool is_pg = !is_sess_res && (req.state.pageable_weight(k) ||
+              (direct ? id < home_wp.host_tier.size() && home_wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
+                      : pageable_by_key(k)));
+          if (is_sess_res || (direct ? home_wp.keep[id] == Keep::resident : decode_plan.resident_keys.count(k))) {
+            base_swp.keep[id] = Keep::resident;
+            base_swp.ownership[id] = OwnershipPolicy::single_copy;
+            base_res_weight_bytes += o.bytes;
+          } else if (!is_pg && !streams_in_pass(o.kind) &&
+                     (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
+            base_swp.keep[id] = Keep::host_read;
+            base_swp.ownership[id] = OwnershipPolicy::single_copy;
+            if (saw_host_read_expert && o.kind == ObjectKind::expert_group) *saw_host_read_expert = true;
+          } else {
+            base_swp.keep[id] = Keep::streamed;
+            base_swp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
           }
-          // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
-          // residual, never undo a trim.
-          swr = walk(stay_index, swp, swopt);
-          if (!swr.valid) return false;
+          if (is_pg && base_swp.keep[id] != Keep::host_read) {
+            base_swp.host_pageable[id] = 1;
+            if (base_swp.keep[id] == Keep::streamed) base_any_pg = true;
+          }
+        } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+          const auto placement = home ? decode_placement_key(o, home->manifest_req.session_id) : k;
+          if (decode_plan.resident_keys.count(placement) != 0) {
+            base_swp.keep[id] = Keep::resident;
+            base_swp.ownership[id] = OwnershipPolicy::single_copy;
+          } else if (decode_plan.host_read_keys.count(placement) != 0) {
+            base_swp.keep[id] = Keep::host_read;
+            base_swp.ownership[id] = OwnershipPolicy::single_copy;
+          } else {
+            base_swp.keep[id] = Keep::streamed;
+            base_swp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+          }
+        } else if (o.kind == ObjectKind::graph) {
+          base_swp.keep[id] = Keep::resident;
+        } else if (o.kind == ObjectKind::kv_draft) {
+          base_swp.keep[id] = Keep::lent;
+        } else {
+          base_swp.keep[id] = Keep::streamed;
         }
       }
-      // Dense layers sit right above the drafter and the head in the decode pool, the highest lowest: trimmed in the
-      // heap's order, they free the bottom of the pool, which the arena and the slots it reaches then take.  A trim
-      // the pass no longer fits with (a layer read in place outgrowing the pinned budget) is taken back.
-      while (!trim_ids.empty() && sm.objects[size_t(trim_ids.front())].kind == ObjectKind::dense_weights &&
-             fits_stay(swr) && arena_moves_home()) {
-        const WalkPlan untrimmed = swp;
-        trim_coldest();
-        WalkResult trimmed = walk(stay_index, swp, swopt);
-        if (!fits_stay(trimmed)) {
-          swp = untrimmed;
-          break;
+      if (base_any_pg) base_swp.stage_ahead = 2;
+
+      WalkPlan swp = base_swp;
+      WalkResult swr = walk(stay_index, swp, swopt);
+      bool stay_fits = fits_stay(swr);
+
+      // The pass's pool may end as high as its arena and packed weights, the walk's charge, plus what the device budget
+      // leaves past the walk's need, each on the VMM page.
+      const auto pool_ceiling = [&]() -> uint64_t {
+        if (!sb.device_bytes) return 0;
+        const uint64_t need = device_need(swr);
+        const uint64_t left = need < sb.device_bytes ? sb.device_bytes - need : 0;
+        const uint64_t g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+        uint64_t pool = swr.stream_arena_bytes;
+        for (const ResourceObject& o : sm.objects)
+          if (swp.keep[size_t(o.id)] == Keep::resident && o.bytes && is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
+              (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind))))
+            pool += (o.bytes + 255u) & ~uint64_t(255);
+        return (pool + g - 1) / g * g + left / g * g;
+      };
+      const auto arena_moves_home_at = [&](uint64_t ceiling) {
+        if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
+        std::vector<uint8_t> kept(home_to_stay.size(), 0);
+        for (const PoolSlotLayout& s : home_pool.slots)
+          if (s.object_id >= 0) kept[size_t(s.object_id)] = swp.keep[home_to_stay[size_t(s.object_id)]] == Keep::resident;
+        return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, ceiling);
+      };
+      const auto arena_moves_home = [&] { return arena_moves_home_at(pool_ceiling()); };
+
+      // decode layout typically packs resident weights right up to decode_budgets.device_bytes; trim only the minimum
+      // lowest-priority resident weight objects needed to make room for prefill workspace + row activations, and the
+      // dense layers the arena needs to leave the decode's other slots in place.
+      if ((!stay_fits || arena_moves_home()) && allow_trim && base_res_weight_bytes > 0) {
+        std::map<int, int> phys_visits;
+        for (const auto& st : sm.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+            const auto& o = sm.objects[size_t(u.object)];
+            if (o.owner.kind == OwnerKind::layer && o.kind == ObjectKind::dense_weights) {
+              phys_visits[o.owner.index] += 1;
+            }
+          }
         }
-        swr = std::move(trimmed);
-      }
-      // When resident slots at the bottom of the decode pool (e.g., head_weights at offset 0 or the lowest layer
-      // slots) still collide with the prefill arena and force a full-pool repack, evict overlapping low-zone slots in
-      // ascending pool-offset order until the remaining slots stay stationary (rolled back if fit fails or repacking
-      // still cannot be avoided).
-      if (fits_stay(swr) && arena_moves_home() && home_pool.valid) {
-        const WalkPlan saved_wp = swp;
-        const WalkResult saved_wr = swr;
-        bool cleared = false;
-        for (const PoolSlotLayout& s : home_pool.slots) {
-          if (s.offset >= swr.stream_arena_bytes) break;
-          if (s.object_id < 0 || size_t(s.object_id) >= home_to_stay.size()) continue;
-          const size_t sid = home_to_stay[size_t(s.object_id)];
-          if (sid == SIZE_MAX || swp.keep[sid] != Keep::resident) continue;
-          const ResourceObject& o = sm.objects[sid];
+        std::vector<int> trim_ids;
+        for (const ResourceObject& o : sm.objects) {
+          const size_t id = size_t(o.id);
+          if (base_swp.keep[id] != Keep::resident || o.bytes == 0) continue;
           if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
-          const bool pageable = swp.host_pageable[sid] != 0;
-          const uint8_t src =
-              size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
-          const bool has_pinned_host = !pageable && src != kMoveInDeviceOnly;
-          const bool use_host_read = has_pinned_host && !(dense_streams && o.kind == ObjectKind::dense_weights);
-          swp.keep[sid] = use_host_read ? Keep::host_read : Keep::streamed;
-          swp.ownership[sid] =
-              use_host_read ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
+          if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
+        }
+        std::vector<float> density(sm.objects.size());
+        for (int id : trim_ids) {
+          const auto& o = sm.objects[size_t(id)];
+          const double visits = std::max(1, phys_visits[o.owner.index]);
+          const double share = o.kind == ObjectKind::expert_group ? stay_share(o) : 1.0;
+          density[size_t(id)] =
+              sort_value(visits * share * double(1ull << 30) / double(std::max<uint64_t>(o.bytes, 1)));
+        }
+        // Only the evicted prefix needs ordering. Put the least valuable group at the root.
+        // Prefer evicting pinned dual-copy residents (0 D2H, 0 staging) before pinned single-copy (fast D2H,
+        // 0 staging) before pageable-tier residents (slow CPU bounce + stage ring allocation + staging).
+        const std::vector<uint8_t> stay_src_codes = move_src.codes(sm);
+        auto evict_tier = [&](int id) -> int {
+          const size_t sid = size_t(id);
+          if (sid < base_swp.host_pageable.size() && base_swp.host_pageable[sid] != 0) return 2;
+          if (sid < stay_src_codes.size() && stay_src_codes[sid] == kMoveInDeviceOnly) return 1;
+          return 0;
+        };
+        auto trim_later = [&](int b, int a) {
+          const auto& oa = sm.objects[size_t(a)];
+          const auto& ob = sm.objects[size_t(b)];
+          const bool a_exp = (oa.kind == ObjectKind::expert_group);
+          const bool b_exp = (ob.kind == ObjectKind::expert_group);
+          if (a_exp != b_exp) return a_exp;  // trim cold expert groups before dense layer weights
+          const int ta = evict_tier(a), tb = evict_tier(b);
+          if (ta != tb) return ta < tb;  // evict pinned dual-copy before single-copy before pageable
+          const float da = density[size_t(a)], db = density[size_t(b)];
+          if (da != db) return da < db;  // lowest heat density trimmed first
+          if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
+          if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
+          return a > b;
+        };
+        std::make_heap(trim_ids.begin(), trim_ids.end(), trim_later);
+
+        const auto aligned = [](uint64_t b) { return (b + 255u) & ~uint64_t(255); };
+        auto packed = [&](size_t id) {
+          const auto& o = sm.objects[id];
+          return swp.keep[id] == Keep::resident && o.bytes && is_weight_kind(o.kind) &&
+                 uint32_t(o.kind) < 32 && (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind)));
+        };
+        uint64_t used = 0;
+        size_t last = 0;
+        for (size_t id = 0; id < sm.objects.size(); ++id) {
+          if (!packed(id)) continue;
+          used += aligned(sm.objects[id].bytes);
+          last = id + 1;
+        }
+        auto pool_bytes = [&] {
+          while (last && !packed(last - 1)) --last;
+          const auto b = last ? sm.objects[last - 1].bytes : 0;
+          return swr.stream_arena_bytes + used - (aligned(b) - b);
+        };
+        // The heap's root leaves the device: it streams (pageable, or dense / streamed cold experts in a wide pass)
+        // or is read in place.
+        const auto trim_coldest = [&] {
+          std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
+          const size_t id = size_t(trim_ids.back());
+          trim_ids.pop_back();
+          if (packed(id)) used -= aligned(sm.objects[id].bytes);
+          const bool pageable = swp.host_pageable[id] != 0;
+          const bool streams = pageable || streams_in_pass(sm.objects[id].kind);
+          swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
+          swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
+          if (!streams && saw_host_read_expert && sm.objects[id].kind == ObjectKind::expert_group) {
+            *saw_host_read_expert = true;
+          }
           if (pageable) swp.stage_ahead = 2;
+        };
+        if (!stay_fits) {
+          // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
+          // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
+          // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
+          if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
+          const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+          while (!fits_device(swr)) {
+            const auto pool = pool_bytes();
+            const auto charge = (pool / g + (pool % g != 0)) * g;
+            if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
+            const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
+            if (pool <= limit) return false;
+            while (pool_bytes() > limit) {
+              if (trim_ids.empty()) return false;
+              trim_coldest();
+            }
+            // Streamed evictions (pageable, or dense / cold experts in a wide pass) can grow the arena. Correct only
+            // that measured residual, never undo a trim.
+            swr = walk(stay_index, swp, swopt);
+            if (!swr.valid) return false;
+          }
+        }
+        // Dense layers sit right above the drafter and the head in the decode pool, the highest lowest: trimmed in the
+        // heap's order, they free the bottom of the pool, which the arena and the slots it reaches then take.  A trim
+        // the pass no longer fits with (a layer read in place outgrowing the pinned budget) is taken back.
+        while (!trim_ids.empty() && sm.objects[size_t(trim_ids.front())].kind == ObjectKind::dense_weights &&
+               fits_stay(swr) && arena_moves_home()) {
+          const WalkPlan untrimmed = swp;
+          trim_coldest();
           WalkResult trimmed = walk(stay_index, swp, swopt);
-          if (!fits_stay(trimmed)) break;
-          swr = std::move(trimmed);
-          if (!arena_moves_home()) {
-            cleared = true;
+          if (!fits_stay(trimmed)) {
+            swp = untrimmed;
             break;
           }
+          swr = std::move(trimmed);
         }
-        if (!cleared) {
-          swp = saved_wp;
-          swr = saved_wr;
+        // When resident slots at the bottom of the decode pool (e.g., head_weights at offset 0 or the lowest layer
+        // slots) still collide with the prefill arena and force a full-pool repack, evict overlapping low-zone slots in
+        // ascending pool-offset order until the remaining slots stay stationary (rolled back if fit fails or repacking
+        // still cannot be avoided). Batch slots per walk() so large expert-group pools do not run O(slots) walks.
+        if (fits_stay(swr) && arena_moves_home() && home_pool.valid) {
+          const WalkPlan saved_wp = swp;
+          const WalkResult saved_wr = swr;
+          bool cleared = false;
+          const uint64_t gran = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+          size_t slot_idx = 0;
+          while (slot_idx < home_pool.slots.size() && home_pool.slots[slot_idx].offset < swr.stream_arena_bytes) {
+            const uint64_t arena_target = swr.stream_arena_bytes;
+            const uint64_t ceil_before = pool_ceiling();
+            const uint64_t check_step = std::max<uint64_t>(gran, arena_target / 16u);
+            uint64_t evicted_since_check = 0;
+            bool changed = false;
+            while (slot_idx < home_pool.slots.size() && home_pool.slots[slot_idx].offset < arena_target) {
+              const PoolSlotLayout& s = home_pool.slots[slot_idx++];
+              if (s.object_id < 0 || size_t(s.object_id) >= home_to_stay.size()) continue;
+              const size_t sid = home_to_stay[size_t(s.object_id)];
+              if (sid == SIZE_MAX || swp.keep[sid] != Keep::resident) continue;
+              const ResourceObject& o = sm.objects[sid];
+              if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
+              const bool pageable = swp.host_pageable[sid] != 0;
+              const uint8_t src =
+                  size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
+              const bool has_pinned_host = !pageable && src != kMoveInDeviceOnly;
+              const bool use_host_read = has_pinned_host && !streams_in_pass(o.kind);
+              swp.keep[sid] = use_host_read ? Keep::host_read : Keep::streamed;
+              swp.ownership[sid] =
+                  use_host_read ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
+              if (use_host_read && saw_host_read_expert && o.kind == ObjectKind::expert_group) {
+                *saw_host_read_expert = true;
+              }
+              if (pageable) swp.stage_ahead = 2;
+              changed = true;
+              evicted_since_check += s.bytes;
+              if (evicted_since_check >= check_step) {
+                evicted_since_check = 0;
+                if (!arena_moves_home_at(ceil_before)) break;
+              }
+            }
+            if (!changed) break;
+            WalkResult trimmed = walk(stay_index, swp, swopt);
+            if (!fits_stay(trimmed)) break;
+            swr = std::move(trimmed);
+            if (!arena_moves_home()) {
+              cleared = true;
+              break;
+            }
+          }
+          if (!cleared) {
+            swp = saved_wp;
+            swr = saved_wr;
+          }
+        }
+        stay_fits = fits_stay(swr);
+      }
+
+      if (!stay_fits) return false;
+      // Mirror solve_decode_layout: when the decode layout kept host mirrors for resident movable weights
+      // (`keep_host_for_streaming`), preserve that ownership on stay-home prefill whenever pinned and host RAM
+      // budgets still hold it, rather than flipping those weights to `single_copy` on Prompt 1 and forcing
+      // Step C to tear down and cuMemUnmap GiBs of pinned host backing inside Prompt 1's TTFT.
+      if (home_m && !home_wp.ownership.empty() && req.state.host_tiers_fixed && sb.pinned_bytes > 0) {
+        std::unordered_set<uint64_t> home_dual_keys;
+        bool built_dual_keys = false;
+        auto home_keeps_host = [&](size_t sid, uint64_t key) -> bool {
+          if (sid < home_m->objects.size() && sid < home_wp.ownership.size() &&
+              home_m->objects[sid].id == sm.objects[sid].id && object_key_of(home_m->objects[sid]) == key) {
+            return home_wp.ownership[sid] == OwnershipPolicy::keep_host_for_streaming;
+          }
+          if (!built_dual_keys) {
+            built_dual_keys = true;
+            for (size_t hi = 0; hi < home_m->objects.size() && hi < home_wp.ownership.size(); ++hi) {
+              if (home_wp.ownership[hi] == OwnershipPolicy::keep_host_for_streaming &&
+                  is_weight_kind(home_m->objects[hi].kind)) {
+                home_dual_keys.insert(object_key_of(home_m->objects[hi]));
+              }
+            }
+          }
+          return home_dual_keys.count(key) != 0;
+        };
+        WalkPlan keep_wp = swp;
+        if (keep_wp.moves_off_device_in_other_phase.size() != sm.objects.size()) {
+          keep_wp.moves_off_device_in_other_phase.assign(sm.objects.size(), 0);
+        }
+        bool any_kept = false;
+        for (const ResourceObject& o : sm.objects) {
+          const size_t id = size_t(o.id);
+          if (!is_weight_kind(o.kind) || keep_wp.keep[id] != Keep::resident) continue;
+          if (keep_wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming) continue;
+          const uint64_t k = object_key_of(o);
+          if (req.state.session_resident_keys.count(k) != 0) continue;
+          if (!home_keeps_host(id, k)) continue;
+          keep_wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+          keep_wp.moves_off_device_in_other_phase[id] = 1;
+          any_kept = true;
+        }
+        if (any_kept) {
+          WalkResult keep_wr = walk(stay_index, keep_wp, swopt);
+          const uint64_t keep_ram = keep_wr.host_peak_bytes + keep_wr.private_pageable_bytes;
+          const bool ram_ok = (sb.ram_bytes == 0) || (keep_ram <= sb.ram_bytes);
+          if (fits_stay(keep_wr) && ram_ok) {
+            swp = std::move(keep_wp);
+            swr = std::move(keep_wr);
+          }
         }
       }
-      stay_fits = fits_stay(swr);
+      const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
+      UnifiedPlan cand;
+      cand.ok = true;
+      cand.phase = 0;
+      cand.shape = {rows, ManifestOrder::pass_by_pass, 0, stay_pass};
+      cand.walk_plan = std::move(swp);
+      cand.walk_result = std::move(swr);
+      cand.object_locations.resize(sm.objects.size(), ObjectLocation::streamed);
+      for (size_t i = 0; i < sm.objects.size() && i < cand.walk_plan.keep.size(); ++i) {
+        switch (cand.walk_plan.keep[i]) {
+          case Keep::resident: cand.object_locations[i] = ObjectLocation::resident; break;
+          case Keep::streamed: cand.object_locations[i] = ObjectLocation::streamed; break;
+          case Keep::lent: cand.object_locations[i] = ObjectLocation::lent; break;
+          case Keep::host_read: cand.object_locations[i] = ObjectLocation::host_read; break;
+        }
+      }
+      cand.layers = summarize_layers(sm, cand.walk_plan, cand.object_locations, req.expert_heat);
+      populate_key_sets(sm, cand.walk_plan, &cand);
+      cand.held_peak_bytes = dev_need;
+      cand.layout_hash =
+          compute_plan_layout_hash(sm, cand.walk_plan, cand.shape, cand.phase, req.state.active_classes_mask);
+      // Its manifest, request and walk contract (swopt is pass_walk_options' for this request), so the first pass binds
+      // on sm and, projected as its own, reuses this walk.
+      cand.manifest = sm_ptr;
+      cand.manifest_req = smr;
+      cand.walk_arena_mask = swopt.stream_arena_kind_mask;
+      cand.walk_include_lent = swopt.include_lent_in_arena;
+      cand.walk_granule_bytes = swopt.held_granule_bytes;
+      cand.walk_carried_prefill_bytes = swopt.carried_prefill_bytes;
+      // The one-pass walk above only picks the layout.  Its price is its quote over the passes the work runs (each pass
+      // at its own position, every one inside its own shape's budgets, the move-in and the return home once): a pass
+      // that does not fit makes this width no candidate.
+      PrefillQuote q = pricer.quote(cand, sm_ptr, &smr, &cand.walk_result, &swopt);
+      if (!q.feasible) return false;
+      cand.exec_ms = q.pass_ms;
+      cand.move_in = q.move_in;
+      cand.move_in_ms = q.move_in.ms;
+      cand.move_to_decode_ms = q.home_ms();
+      cand.total_cost_ms = q.keys.total_ms;
+      *out_cand = std::move(cand);
+      *out_quote = std::move(q);
+      return true;
+    };
+
+    UnifiedPlan hr_cand;
+    PrefillQuote hr_quote;
+    bool saw_host_read_expert = false;
+    const bool hr_ok = run_stay_variant(/*stream_cold_experts=*/false, &hr_cand, &hr_quote, &saw_host_read_expert);
+
+    UnifiedPlan st_cand;
+    PrefillQuote st_quote;
+    bool st_ok = false;
+    if (dense_streams && saw_host_read_expert) {
+      st_ok = run_stay_variant(/*stream_cold_experts=*/true, &st_cand, &st_quote, nullptr);
     }
 
-    if (!stay_fits) return false;
-    const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
-    UnifiedPlan cand;
-    cand.ok = true;
-    cand.phase = 0;
-    cand.shape = {rows, ManifestOrder::pass_by_pass, 0, stay_pass};
-    cand.walk_plan = std::move(swp);
-    cand.walk_result = std::move(swr);
-    cand.object_locations.resize(sm.objects.size(), ObjectLocation::streamed);
-    for (size_t i = 0; i < sm.objects.size() && i < cand.walk_plan.keep.size(); ++i) {
-      switch (cand.walk_plan.keep[i]) {
-        case Keep::resident: cand.object_locations[i] = ObjectLocation::resident; break;
-        case Keep::streamed: cand.object_locations[i] = ObjectLocation::streamed; break;
-        case Keep::lent: cand.object_locations[i] = ObjectLocation::lent; break;
-        case Keep::host_read: cand.object_locations[i] = ObjectLocation::host_read; break;
+    if (!hr_ok && !st_ok) return false;
+    bool pick_streamed = false;
+    if (st_ok && !hr_ok) {
+      pick_streamed = true;
+    } else if (st_ok && hr_ok) {
+      // price_walk_pass bills every Keep::host_read expert_group at 1.0 * bytes / pcie_mapped (as if each group
+      // were swept once sequentially) and bills per-piece H2D copy+event dispatch on streamed groups at 0 ms.
+      // On a multi-row pass (> FLYX_MAX_ROWS), adjust the two comparison keys symmetrically:
+      //  1) hr_cmp: coupon-collector sparsity p_touch (blending decode heat with uniform prompt routing) times
+      //     multi-row mapped-PCIe tile amplification (1 + max(0, E[rows | touched] - 2) / (FLYX_MAX_ROWS / 4)).
+      //  2) st_cmp: per-piece async H2D + fence dispatch overhead (4 stream ops per pulled expert_group: wait-slot,
+      //     async H2D copy, record-ready, compute-wait) so thousands of tiny cold slabs do not look artificially free.
+      PrefillQuoteKeys hr_cmp = hr_quote.keys;
+      PrefillQuoteKeys st_cmp = st_quote.keys;
+      const double r_mapped = std::max(req.speeds->mapped_read_bytes_per_ms(), 1.0);
+      std::unordered_map<int, std::pair<int, int>> layer_moe;  // layer -> (top_k, n_experts)
+      for (size_t s = 0; s < sm.steps.size(); ++s) {
+        const auto& st = sm.steps[s];
+        for (const auto& u : st.uses) {
+          if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+          const ResourceObject& o = sm.objects[size_t(u.object)];
+          if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
+          const int p = o.owner.index;
+          const int end_e = int(o.expert_first) + (o.expert_count > 0 ? int(o.expert_count) : 1);
+          auto& lm = layer_moe[p];
+          lm.second = std::max(lm.second, end_e);
+          if (lm.first == 0 && req.estimate_step_work) {
+            const StepWorkEstimate w = req.estimate_step_work(sm, int(s), stay_pass, post_ctx);
+            if (w.moe_top_k > 0) lm.first = w.moe_top_k;
+            if (w.moe_n_experts > 0) lm.second = std::max(lm.second, w.moe_n_experts);
+          }
+        }
       }
+      for (auto& [p, lm] : layer_moe) {
+        if (lm.first <= 0) lm.first = std::max(1, std::min(8, lm.second));
+      }
+      constexpr double kMappedTileRows = double(FLYX_MAX_ROWS) / 4.0;
+      double delta_bytes = 0.0;
+      size_t hr_streamed_expert_pulls = 0;
+      size_t st_streamed_expert_pulls = 0;
+      const auto accumulate_hr_pass = [&](int pass_r) {
+        if (pass_r <= 0) return;
+        for (const auto& st : sm.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+            const ResourceObject& o = sm.objects[size_t(u.object)];
+            if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || u.bytes == 0) continue;
+            if (size_t(u.object) >= hr_cand.walk_plan.keep.size()) continue;
+            if (hr_cand.walk_plan.keep[size_t(u.object)] == Keep::streamed) {
+              ++hr_streamed_expert_pulls;
+              continue;
+            }
+            if (hr_cand.walk_plan.keep[size_t(u.object)] != Keep::host_read) continue;
+            const auto it_lm = layer_moe.find(o.owner.index);
+            if (it_lm == layer_moe.end() || it_lm->second.second <= 0) continue;
+            const int tk = it_lm->second.first;
+            const int tot = it_lm->second.second;
+            const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+            const double draws = double(pass_r) * double(tk);
+            const double unif_share = double(cnt) / double(tot);
+            const double share =
+                (req.expert_heat && req.expert_heat->has_signal(o.owner.index))
+                    ? 0.5 * req.expert_heat->heat_share(o.owner.index, int(o.expert_first), cnt, tot) +
+                          0.5 * unif_share
+                    : unif_share;
+            const double p_single = std::clamp(share / double(cnt), 0.0, 1.0);
+            const double lambda = draws * p_single;
+            const double p_touch = 1.0 - std::pow(1.0 - p_single, draws);
+            const double rows_if_touched = std::min(double(pass_r), p_touch > 1e-12 ? (lambda / p_touch) : 1.0);
+            const double tile_amp = 1.0 + std::max(0.0, rows_if_touched - 2.0) / kMappedTileRows;
+            const double eff_b = double(u.bytes) * p_touch * tile_amp;
+            const double billed_b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+            delta_bytes += eff_b - billed_b;
+          }
+        }
+      };
+      const auto accumulate_st_pass = [&](int pass_r) {
+        if (pass_r <= 0) return;
+        for (const auto& st : sm.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+            const ResourceObject& o = sm.objects[size_t(u.object)];
+            if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || u.bytes == 0) continue;
+            if (size_t(u.object) < st_cand.walk_plan.keep.size() &&
+                st_cand.walk_plan.keep[size_t(u.object)] == Keep::streamed) {
+              ++st_streamed_expert_pulls;
+            }
+          }
+        }
+      };
+      if (!hr_quote.passes.empty()) {
+        for (const PrefillPassPrice& pp : hr_quote.passes) accumulate_hr_pass(pp.pass.rows);
+      } else {
+        accumulate_hr_pass(stay_pass);
+      }
+      if (!st_quote.passes.empty()) {
+        for (const PrefillPassPrice& pp : st_quote.passes) accumulate_st_pass(pp.pass.rows);
+      } else {
+        accumulate_st_pass(stay_pass);
+      }
+      constexpr double kStreamPullOps = 4.0;
+      const double pull_dispatch_ms = kStreamPullOps * std::max(0.0, req.speeds->gpu_launch_overhead_ms);
+      hr_cmp.total_ms =
+          std::max(0.0, hr_cmp.total_ms + delta_bytes / r_mapped) + double(hr_streamed_expert_pulls) * pull_dispatch_ms;
+      st_cmp.total_ms += double(st_streamed_expert_pulls) * pull_dispatch_ms;
+      pick_streamed = better_keys(st_cmp, hr_cmp);
     }
-    cand.layers = summarize_layers(sm, cand.walk_plan, cand.object_locations, req.expert_heat);
-    populate_key_sets(sm, cand.walk_plan, &cand);
-    cand.held_peak_bytes = dev_need;
-    cand.layout_hash = compute_plan_layout_hash(sm, cand.walk_plan, cand.shape, cand.phase, req.state.active_classes_mask);
-    // Its manifest, request and walk contract (swopt is pass_walk_options' for this request), so the first pass binds
-    // on sm and, projected as its own, reuses this walk.
-    cand.manifest = sm_ptr;
-    cand.manifest_req = smr;
-    cand.walk_arena_mask = swopt.stream_arena_kind_mask;
-    cand.walk_include_lent = swopt.include_lent_in_arena;
-    cand.walk_granule_bytes = swopt.held_granule_bytes;
-    cand.walk_carried_prefill_bytes = swopt.carried_prefill_bytes;
-    // The one-pass walk above only picks the layout.  Its price is its quote over the passes the work runs (each pass
-    // at its own position, every one inside its own shape's budgets, the move-in and the return home once): a pass
-    // that does not fit makes this width no candidate.
-    PrefillQuote q = pricer.quote(cand, sm_ptr, &smr, &cand.walk_result, &swopt);
-    if (!q.feasible) return false;
-    cand.exec_ms = q.pass_ms;
-    cand.move_in = q.move_in;
-    cand.move_in_ms = q.move_in.ms;
-    cand.move_to_decode_ms = q.home_ms();
-    cand.total_cost_ms = q.keys.total_ms;
-    stay_home_cand = std::move(cand);
-    stay_quote = std::move(q);
+    if (pick_streamed) {
+      stay_home_cand = std::move(st_cand);
+      stay_quote = std::move(st_quote);
+    } else {
+      stay_home_cand = std::move(hr_cand);
+      stay_quote = std::move(hr_quote);
+    }
     return true;
   };
   const int explicit_cap = (req.work.prefill_passes && req.work.prefill_passes->explicit_chunk > 0)

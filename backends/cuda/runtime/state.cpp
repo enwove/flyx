@@ -3964,6 +3964,75 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   return box;
 }
 
+// Derive a wider session rows_cap for paged models with hosted QSA caches when no explicit --prefill-chunk
+// fixed the pass width (qsa_rows_cap != 0 and plan_rows is unset or the 256-row default base plan).
+// Bounded by each hosted QSA cache's remaining device-position headroom past sink + exact_window + 3*group
+// + min_slots*group (reserving at least half of that headroom for decode LRU slots so b.qsa_cells() never
+// overflows cache_dp and c.slots is never starved), max_ctx, a 64 MiB ceiling on extra ring memory, and 2048
+// rows (matching qsa_enc_cap), floored to a power of two >= 256. Runs identically in dry and live build_seq.
+int hosted_qsa_prefill_rows_cap(const flyx_bmodel* m, const flyx_seq* s) {
+  constexpr int kDefaultCap = 256;
+  constexpr int kMaxCap = 2048;
+  constexpr size_t kExtraRingBudget = size_t(64) << 20;
+  if (!m || !s || s->max_ctx <= kDefaultCap) return 0;
+
+  const TargetKvVisits kv_visit = target_kv_visits(m);
+  bool any_hosted_qsa = false;
+  int min_tail_budget = std::min(s->max_ctx, kMaxCap);
+  size_t bytes_per_row = 0;
+  size_t max_enc_k_row = 0;
+  size_t max_enc_v_row = 0;
+  int ord = 0;
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+    const KvSpec& k = m->states.kv[i];
+    const int ord_i = k.draft ? -1 : ord++;
+    const int cache_dp =
+        paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
+    const QsaShape qs = k.sparse ? qsa_shape(m, int(i)) : QsaShape{};
+    const int paged_v = kv_visit.of(i, ord_i);
+    const bool qsa = !qsa_uses_paged(m, s, int(i), paged_v) && qsa_hosted(m, s, qs, cache_dp);
+    const size_t layers = size_t(std::max(1, k.layers));
+    const size_t kv_row =
+        size_mul(layers, 2 * kv_row_bytes(k) + (k.scaled() ? 2 * size_t(k.nkv) * sizeof(float) : 0));
+    if (qsa) {
+      any_hosted_qsa = true;
+      const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+      const int64_t sink = kv_storage::qsa_sink(qs.group, qs.keep);
+      const int64_t exact_window = store ? int64_t(qs.keep) * qs.group : 0;
+      const int64_t min_slots = std::max(qs.keep, m->opt.qsa_slots > 0 ? m->opt.qsa_slots : qs.keep);
+      const int64_t fixed_overhead = sink + exact_window + 3ll * qs.group + min_slots * qs.group;
+      if (cache_dp >= 0 && cache_dp < s->max_ctx) {
+        const int64_t avail_tail = int64_t(cache_dp) > fixed_overhead ? (int64_t(cache_dp) - fixed_overhead) : 0;
+        const int layer_tail_cap = int(std::min<int64_t>(int64_t(kMaxCap), avail_tail / 2));
+        min_tail_budget = std::min(min_tail_budget, layer_tail_cap);
+      }
+      bytes_per_row = size_add(bytes_per_row, kv_row);
+      if (store != kQsaStoreExact) {
+        if (!(store == kQsaStoreK8V4 && k.fp8()))
+          max_enc_k_row = std::max(max_enc_k_row, size_t(qsa_host_k_row(store, k.nkv, k.hd, k.fmt)));
+        max_enc_v_row = std::max(max_enc_v_row, size_t(qsa_host_v_row(store, k.nkv, k.hd, k.fmt)));
+      }
+    } else if (k.window > 0 || k.draft || tiered_cache(m, k)) {
+      bytes_per_row = size_add(bytes_per_row, kv_row);
+    }
+  }
+  if (!any_hosted_qsa) return 0;
+
+  for (const IndexSpec& ix : m->states.index) {
+    bytes_per_row = size_add(bytes_per_row, size_mul(size_t(ix.dim + 3), sizeof(float)));
+  }
+  bytes_per_row = size_add(bytes_per_row, size_add(max_enc_k_row, max_enc_v_row));
+
+  const int mem_extra =
+      bytes_per_row > 0 ? int(std::min<size_t>(size_t(kMaxCap), kExtraRingBudget / bytes_per_row)) : kMaxCap;
+  const int mem_cap = std::min(kMaxCap, kDefaultCap + mem_extra);
+  const int upper = std::min({s->max_ctx, kMaxCap, min_tail_budget, mem_cap});
+  if (upper <= kDefaultCap) return kDefaultCap;
+  int cap = kDefaultCap;
+  while (cap <= upper / 2) cap *= 2;
+  return cap;
+}
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
@@ -3971,7 +4040,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
   const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
   const int sub_rows = m->layer_major.sub_rows;
-  const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
+  int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const int dflash_at = m->drafters.dflash_block(), dspark_at = m->drafters.block_of(DrafterKind::kDSpark);
   const DFlashBlock* d = dflash_at >= 0 ? &block<DFlashBlock>(m, dflash_at) : nullptr;
   const DSparkBlock* ds = dspark_at >= 0 ? &block<DSparkBlock>(m, dspark_at) : nullptr;
@@ -3979,6 +4048,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
   s->cap = max_ctx + std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->drafters.tree_slots()});
+  if (m->opt.qsa_rows_cap != 0 && (plan_rows == 0 || plan_rows == 256) && sub_rows == 0 &&
+      m->owned_prefill_widths.empty()) {
+    const int qsa_cap = hosted_qsa_prefill_rows_cap(m, s);
+    if (qsa_cap > prefill_rows) prefill_rows = qsa_cap;
+  }
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
   s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;

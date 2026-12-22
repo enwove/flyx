@@ -1877,6 +1877,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
         interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
       open_text += ",expert_path=mapped,expert_hybrid=0";
+    // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
+    if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
+      open_text += ",qsa_rows_cap=0";
   }
   flyx_open_options open_oo{};
   open_oo.options = open_text.c_str();
