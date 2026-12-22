@@ -6,12 +6,14 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/pool_layout.h"
 #include "core/resources/core_ledger.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
@@ -1017,6 +1019,280 @@ int main(int argc, char** argv) {
     probe.reserve_resources = orig_reserve;
     probe.enter_prefill = orig_enter_prefill;
     probe.last_error = orig_last_error;
+  }
+
+  // WDDM auto (--vram-reserve auto, reserve_floor = 256 MiB, granularity = 2 MiB) post-gather retry with realistic
+  // live `paged_device` tracking and nonzero decode pool fragment room:
+  //   (a) retry enter_decode receives device_budget_bytes <= B2 (compacted without spending swap fragment room on
+  //       stale pass-1 holes), while pass 1 kept B1 + frag;
+  //   (b) PlanAllocator::decode_pool_fragment_bytes() is restored to decode_pool_fragment_room() after load;
+  //   (c) tail committed_room_at admits cleanly without double-charging already-occupied fragment room, and still
+  //       refuses when live free truly falls below the WDDM reserve plus committed sessions.
+  {
+    reject_phase = -2;
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kTotal = 16ull * kGiB;
+    constexpr uint64_t kFloor = 256ull * kMiB;
+    constexpr uint64_t kGranule = 2ull * kMiB;
+    constexpr uint64_t kBaseUsable = 14800ull * kMiB;
+    constexpr uint64_t kBaseSession = 100ull * kMiB;
+    constexpr uint64_t kGatherScratch = 400ull * kMiB;
+    constexpr uint64_t kPostGatherSession = kBaseSession + kGatherScratch;
+    constexpr uint64_t kFrag = 160ull * kMiB;
+    constexpr uint64_t kPass1Overhead = 180ull * kMiB;
+    // Platform-independent WDDM auto math (granularity > 0 && reserve_floor > 0 => kept == 256 MiB, wddm == true,
+    // session_room_device_reserve == 768 MiB, steady_headroom_pad == 768 MiB, kept + pad == 1024 MiB).
+    constexpr uint64_t kKeptPlusPad = 1024ull * kMiB;
+    constexpr uint64_t kB1 = kBaseUsable - kKeptPlusPad - kBaseSession - kFrag;                 // 13516 MiB
+    constexpr uint64_t kUsableAfterPass1 = kBaseUsable - kPass1Overhead;                        // 14620 MiB
+    constexpr uint64_t kB2 = kUsableAfterPass1 - kKeptPlusPad - kPostGatherSession - kFrag;     // 12936 MiB
+
+    static int s_decodes = 0;
+    static uint64_t s_free = 0;
+    static uint64_t s_paged = 0;
+    static uint64_t s_retry_extra_paged = 0;
+    static uint64_t s_retry_post_overhead = 0;
+    static std::vector<uint64_t> s_enter_budgets;
+
+    const auto orig_memory = probe.memory;
+    const auto orig_seq_size = probe.seq_size;
+    const auto orig_reserve = probe.reserve_resources;
+    const auto orig_place = probe.place_weights;
+    const auto orig_enter_decode = probe.enter_decode;
+
+    os::ScopedHostMemoryForTest mock_host([]() {
+      os::HostMemory hm{};
+      hm.total = hm.host_total = 64ull * kGiB;
+      hm.available = hm.host_available = 64ull * kGiB;
+      return hm;
+    });
+
+    // Scale dense weight objects to ~13.2 GiB total (between B2 = 12936 MiB and B1 = 13516 MiB) so pass 1
+    // keeps all layers resident and post-gather retry pass 2 genuinely shrinks the decode layout.
+    static auto scale_dense_weights = [](const flyx_res_layout* layout) {
+      if (!layout || !layout->objects || !layout->out_object_bytes) return;
+      uint32_t n_dense = 0;
+      for (uint32_t i = 0; i < layout->n_objects; ++i) {
+        if (layout->objects[i].kind == FLYX_RES_OBJ_DENSE_WEIGHTS) ++n_dense;
+      }
+      if (n_dense == 0) return;
+      const uint64_t each = (((13200ull * kMiB) / n_dense) / kGranule) * kGranule;
+      for (uint32_t i = 0; i < layout->n_objects; ++i) {
+        if (layout->objects[i].kind == FLYX_RES_OBJ_DENSE_WEIGHTS) layout->out_object_bytes[i] = each;
+      }
+    };
+    probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->reserve_resources(m, layout);
+      if (rc == 0) scale_dense_weights(layout);
+      return rc;
+    };
+    probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->place_weights(m, layout);
+      if (rc == 0) scale_dense_weights(layout);
+      return rc;
+    };
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = kTotal;
+      out->free = s_free;
+      out->paged_device = s_paged;
+      out->reserve_floor = kFloor;
+      out->granularity = kGranule;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc != 0) return rc;
+      out->device = out->unpaged_device = kBaseSession + (s_decodes > 0 ? kGatherScratch : 0);
+      return 0;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      const int rc = host->enter_decode(m, plan);
+      if (rc == 0) {
+        s_enter_budgets.push_back(plan ? plan->device_budget_bytes : 0);
+        ++s_decodes;
+        if (s_decodes == 1) {
+          s_paged = kB1;
+          s_free = kBaseUsable - s_paged - kPass1Overhead;
+        } else {
+          const uint64_t target = plan && plan->device_budget_bytes > 0
+                                      ? plan->device_budget_bytes + s_retry_extra_paged
+                                      : s_paged;
+          s_paged = std::min(s_paged, target);
+          const uint64_t used = s_paged + s_retry_post_overhead;
+          s_free = kUsableAfterPass1 > used ? kUsableAfterPass1 - used : 0;
+        }
+      }
+      return rc;
+    };
+
+    EngineOptions wddm_opts = o;
+    wddm_opts.vram_reserve = -1;  // --vram-reserve auto
+
+    struct WddmRetryCase {
+      const char* name;
+      uint64_t extra_paged;
+      uint64_t post_overhead;
+      bool expect_ok;
+    };
+    for (const WddmRetryCase& tc : {
+             WddmRetryCase{"compacted retry within B2", 0, 200ull * kMiB, true},
+             WddmRetryCase{"retry pool past B2 avoids double-charging frag", 120ull * kMiB, 180ull * kMiB, true},
+             WddmRetryCase{"genuinely short free VRAM still refused", 0, 500ull * kMiB, false},
+         }) {
+      s_decodes = 0;
+      s_free = kBaseUsable;
+      s_paged = 0;
+      s_retry_extra_paged = tc.extra_paged;
+      s_retry_post_overhead = tc.post_overhead;
+      s_enter_budgets.clear();
+
+      auto e = std::make_unique<Engine>();
+      e->set_decode_pool_fragment_room_for_test(kFrag);
+      err.clear();
+      const bool ok = e->load(argv[1], wddm_opts, &err);
+      check(ok == tc.expect_ok && s_decodes == 2 && s_enter_budgets.size() == 2,
+            std::string("WDDM auto retry (") + tc.name + "): ok=" + std::to_string(ok) + " decodes=" +
+                std::to_string(s_decodes) + " err=" + err);
+      if (s_enter_budgets.size() == 2) {
+        check(s_enter_budgets[0] == kB1 + kFrag,
+              std::string("WDDM auto retry (") + tc.name + "): pass 1 keeps B1 + frag budget");
+        check(s_enter_budgets[1] <= kB2 && s_enter_budgets[1] == kB2,
+              std::string("WDDM auto retry (") + tc.name + "): retry enter_decode compacted to <= B2 (" +
+                  std::to_string(s_enter_budgets[1] >> 20) + " MiB vs B2 " + std::to_string(kB2 >> 20) + " MiB)");
+      }
+      if (tc.expect_ok && ok) {
+        check(e->decode_pool_fragment_room() == kFrag &&
+                  e->plan_allocator().decode_pool_fragment_bytes() == kFrag,
+              std::string("WDDM auto retry (") + tc.name +
+                  "): PlanAllocator::decode_pool_fragment_bytes restored after retry");
+        check(e->budget().paged_device == s_paged && e->budget().sessions_room >= kPostGatherSession,
+              std::string("WDDM auto retry (") + tc.name + "): tail committed_room_at admits with paged_device synced");
+      } else if (!tc.expect_ok) {
+        check(err.find("too little GPU memory") != std::string::npos,
+              std::string("WDDM auto retry (") + tc.name + "): refusal names GPU session room: " + err);
+      }
+    }
+
+    probe.memory = orig_memory;
+    probe.seq_size = orig_seq_size;
+    probe.reserve_resources = orig_reserve;
+    probe.place_weights = orig_place;
+    probe.enter_decode = orig_enter_decode;
+  }
+
+  // Looped-MoE decode pool fragment room deduplication: multiple logical FLYX_BLOCK_MOE visits sharing the same
+  // physical gate_up/gate/up/down weight tensor indices (e.g., Inkling-2-Mini unfolding 24 physical layers into 48
+  // visits) must count each physical expert bank once, never twice.
+  {
+    auto make_tensor = [](int64_t nbytes) {
+      flyx_tensor_view t{};
+      t.nbytes = nbytes;
+      return t;
+    };
+    auto make_moe_block = [](int n_experts, int gate_up, int gate, int up, int down) {
+      flyx_block b{};
+      b.kind = FLYX_BLOCK_MOE;
+      b.moe.n_experts = n_experts;
+      b.moe.gate_up = gate_up;
+      b.moe.gate = gate;
+      b.moe.up = up;
+      b.moe.down = down;
+      return b;
+    };
+
+    // 1. Two unfolded FLYX_BLOCK_MOE visits sharing fused gate_up + down (Inkling-2-Mini pattern).
+    {
+      constexpr int kExperts = 64;
+      constexpr int64_t kGateUpPerExp = 3000000;
+      constexpr int64_t kDownPerExp = 1500000;
+      flyx_tensor_view t_gu = make_tensor(kExperts * kGateUpPerExp);
+      flyx_tensor_view t_dn = make_tensor(kExperts * kDownPerExp);
+      flyx_weight weights[2] = {{&t_gu, nullptr, nullptr, 0, 0}, {&t_dn, nullptr, nullptr, 0, 0}};
+      flyx_block blocks[2] = {
+          make_moe_block(kExperts, /*gate_up=*/0, -1, -1, /*down=*/1),
+          make_moe_block(kExperts, /*gate_up=*/0, -1, -1, /*down=*/1),
+      };
+      flyx_model_desc desc{};
+      desc.weights = weights;
+      desc.n_weights = 2;
+      desc.blocks = blocks;
+      desc.n_blocks = 2;
+      const uint64_t once = plan::decode_pool_fragment_bytes({uint64_t(kGateUpPerExp + kDownPerExp)});
+      const uint64_t got = Engine::compute_decode_pool_fragment_room(desc);
+      check(got == once && got > 0,
+            "looped MoE sharing gate_up/down counts physical bank once (" + std::to_string(got) + " vs " +
+                std::to_string(once) + ")");
+    }
+
+    // 2. Two unfolded FLYX_BLOCK_MOE visits sharing separate gate, up, and down tensors.
+    {
+      constexpr int kExperts = 32;
+      constexpr int64_t kPerExp = 1000000;
+      flyx_tensor_view t_g = make_tensor(kExperts * kPerExp);
+      flyx_tensor_view t_u = make_tensor(kExperts * kPerExp);
+      flyx_tensor_view t_d = make_tensor(kExperts * kPerExp);
+      flyx_weight weights[3] = {
+          {&t_g, nullptr, nullptr, 0, 0},
+          {&t_u, nullptr, nullptr, 0, 0},
+          {&t_d, nullptr, nullptr, 0, 0},
+      };
+      flyx_block blocks[2] = {
+          make_moe_block(kExperts, -1, /*gate=*/0, /*up=*/1, /*down=*/2),
+          make_moe_block(kExperts, -1, /*gate=*/0, /*up=*/1, /*down=*/2),
+      };
+      flyx_model_desc desc{};
+      desc.weights = weights;
+      desc.n_weights = 3;
+      desc.blocks = blocks;
+      desc.n_blocks = 2;
+      const uint64_t once = plan::decode_pool_fragment_bytes({uint64_t(3 * kPerExp)});
+      check(Engine::compute_decode_pool_fragment_room(desc) == once,
+            "looped MoE sharing separate gate/up/down counts physical bank once");
+    }
+
+    // 3. Prelude + 2x looped core + epilogue: counts 3 distinct physical banks, not 4 visits.
+    {
+      constexpr int kExperts = 16;
+      flyx_tensor_view t0 = make_tensor(kExperts * 1000000);
+      flyx_tensor_view t1 = make_tensor(kExperts * 2000000);
+      flyx_tensor_view t2 = make_tensor(kExperts * 4000000);
+      flyx_weight weights[3] = {
+          {&t0, nullptr, nullptr, 0, 0},
+          {&t1, nullptr, nullptr, 0, 0},
+          {&t2, nullptr, nullptr, 0, 0},
+      };
+      flyx_block blocks[4] = {
+          make_moe_block(kExperts, 0, -1, -1, -1),  // prelude
+          make_moe_block(kExperts, 1, -1, -1, -1),  // core pass 0
+          make_moe_block(kExperts, 1, -1, -1, -1),  // core pass 1 (shared)
+          make_moe_block(kExperts, 2, -1, -1, -1),  // epilogue
+      };
+      flyx_model_desc desc{};
+      desc.weights = weights;
+      desc.n_weights = 3;
+      desc.blocks = blocks;
+      desc.n_blocks = 4;
+      const uint64_t expected = plan::decode_pool_fragment_bytes({1000000, 2000000, 4000000});
+      check(Engine::compute_decode_pool_fragment_room(desc) == expected,
+            "prelude + 2x looped core + epilogue counts each distinct physical bank once");
+    }
+
+    // 4. Empty / non-routed blocks return 0.
+    {
+      flyx_model_desc empty{};
+      check(Engine::compute_decode_pool_fragment_room(empty) == 0, "empty model desc has zero fragment room");
+      flyx_tensor_view t = make_tensor(4096);
+      flyx_weight w = {&t, nullptr, nullptr, 0, 0};
+      flyx_block single = make_moe_block(/*n_experts=*/1, 0, -1, -1, -1);
+      flyx_model_desc one_exp{};
+      one_exp.weights = &w;
+      one_exp.n_weights = 1;
+      one_exp.blocks = &single;
+      one_exp.n_blocks = 1;
+      check(Engine::compute_decode_pool_fragment_room(one_exp) == 0, "single-expert MoE block has zero fragment room");
+    }
   }
   return test::finish("unified_load");
 }

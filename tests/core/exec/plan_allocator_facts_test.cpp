@@ -1598,6 +1598,28 @@ void test_decode_pool_room_published_to_backend() {
     r.device_budget_ceiling_bytes = 80 * kMiB;
     CHECK(f.alloc.prepare(r).ok && f.mock.last_device_budget_bytes == 80 * kMiB);
   }
+  {
+    // Temporarily zeroing decode_pool_fragment_bytes during load-time retry compacts strictly to ceiling, and
+    // restoring it afterwards keeps CompileKey unchanged so matches_active / try_active_decode still hits.
+    Fixture f;
+    const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD008);
+    const UnifiedPlan compact = make_plan(1, 1, {0, 1}, true, 0xD009);
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    CHECK(f.alloc.prepare(f.req(&wide)).ok);
+    const int calls_before = f.mock.calls;
+    f.alloc.set_decode_pool_fragment_bytes(0);
+    AllocateRequest r = f.req(&compact);
+    r.device_budget_ceiling_bytes = need_device(compact.walk_result);
+    CHECK(f.alloc.prepare(r).ok);
+    CHECK(f.mock.calls == calls_before + 1);
+    CHECK(f.mock.last_device_budget_bytes == r.device_budget_ceiling_bytes);
+    CHECK(f.mock.pool_end <= r.device_budget_ceiling_bytes);
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    PreparedExecution reused;
+    CHECK(f.alloc.try_active_decode(r, &reused) && reused.ok && reused.already_active);
+    const PreparedExecution again = f.alloc.prepare(r);
+    CHECK(again.ok && again.already_active && f.mock.calls == calls_before + 1);
+  }
 }
 
 // Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
