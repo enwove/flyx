@@ -59,8 +59,11 @@ class PackedRows {
   static constexpr int kWays = 8;
   static constexpr size_t kPageSize = 4096;
   // Pages one reader keeps in flight through read_batch: the depth of DirectFile::read_pages_batch's window on
-  // Windows (its IOCP keeps 256 reads in flight), so that one reader fills an NVMe queue.
+  // Windows (its IOCP keeps 256 reads in flight) and the threshold for waking additional batch readers.
   static constexpr size_t kBatchPages = 256;
+  // Pages one batch reader claims per work unit: 4x kBatchPages so read_pages_batch's sliding window stays full
+  // across 1024 pages (4x fewer drain-to-0 pipeline bubbles) while PrefetchVirtualMemory batches wider ranges.
+  static constexpr size_t kUnitPages = 1024;
   // The most bytes one read_batch request covers where its pages are adjacent in the file.
   static constexpr size_t kMaxRunBytes = 64 * 1024;
 
@@ -88,7 +91,7 @@ class PackedRows {
   }
   // The page buffers that pool may come to hold: worker_pool_pages() of a disk store given these options.
   static size_t pool_pages_for(bool has_read_batch, const Options& opts) {
-    return max_readers_for(has_read_batch, opts) * (has_read_batch ? kBatchPages : 1);
+    return max_readers_for(has_read_batch, opts) * (has_read_batch ? kUnitPages : 1);
   }
 
   struct Stats {
@@ -303,7 +306,7 @@ class PackedRows {
     }
     try {
       io_threads_ = opts.io_threads;
-      chunk_pages_ = table.read_batch ? kBatchPages : 1;
+      chunk_pages_ = table.read_batch ? kUnitPages : 1;
       max_readers_ = max_readers_for(table.read_batch != nullptr, opts);
       if (max_readers_ > 0) {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -598,10 +601,11 @@ class PackedRows {
     // holds no handle to wait for.  A batch read through read_batch splits evenly over the readers it wakes (each
     // part of a sliced batch does, the parts in turn).
     const size_t n_pages = state->pages.size();
+    const size_t wake_pages = table_.read_batch ? kBatchPages : 1;
     size_t wake = 0;
     {
       std::lock_guard<std::mutex> lk(queue_mu_);
-      const size_t want = (n_pages + chunk_pages_ - 1) / chunk_pages_;
+      const size_t want = (n_pages + wake_pages - 1) / wake_pages;
       if (workers_.size() < max_readers_) grow_readers(std::min(max_readers_, want));
       if (!workers_.empty()) {
         wake = std::min(want, workers_.size());
@@ -622,9 +626,10 @@ class PackedRows {
       const size_t chunk = std::min(chunk_pages_, n_pages);
       if (!local_pages.allocate(chunk * kPageSize, kPageSize))
         throw std::runtime_error("PLE: failed to allocate aligned page buffer");
+      std::vector<flyx_page_read> local_reqs;
       for (size_t s = 0; s < parts; ++s)
         for (size_t p = state->part_pages[s]; p < state->part_pages[s + 1]; p += chunk)
-          process_pages(*state, s, p, std::min(state->part_pages[s + 1], p + chunk), local_pages.data());
+          process_pages(*state, s, p, std::min(state->part_pages[s + 1], p + chunk), local_pages.data(), &local_reqs);
       return AsyncBatch(std::move(state));
     }
     for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
@@ -697,7 +702,8 @@ class PackedRows {
   // Pages [begin, end) of a batch, all of its part `part`, into page_buf (end - begin pages): through read_batch in
   // one call, adjacent pages as one request of up to kMaxRunBytes, else a read_at each.  Their rows go to the batch's
   // slots and the row cache.
-  void process_pages(BatchState& batch, size_t part, size_t begin, size_t end, uint8_t* page_buf) {
+  void process_pages(BatchState& batch, size_t part, size_t begin, size_t end, uint8_t* page_buf,
+                     std::vector<flyx_page_read>* reqs_buf) {
     const size_t n = end - begin;
     if (n && !batch.failed.load(std::memory_order_acquire)) {
       const uint64_t reading = reading_.fetch_add(n, std::memory_order_relaxed) + n;
@@ -707,8 +713,9 @@ class PackedRows {
       const int64_t t0 = steady_now_ns();
       size_t failed_at = SIZE_MAX;  // the first page of a failed read
       if (table_.read_batch) {
-        std::vector<flyx_page_read> reqs;
-        reqs.reserve(n);
+        std::vector<flyx_page_read>& reqs = *reqs_buf;
+        reqs.clear();
+        if (reqs.capacity() < n) reqs.reserve(n);
         for (size_t k = 0; k < n; ++k) {
           const uint64_t off = batch.pages[begin + k].page_index * kPageSize;
           if (!reqs.empty() && reqs.back().offset + reqs.back().bytes == off && reqs.back().bytes < kMaxRunBytes) {
@@ -794,6 +801,7 @@ class PackedRows {
   }
 
   void worker_loop(uint8_t* page_buf) {
+    std::vector<flyx_page_read> reqs;
     for (;;) {
       std::shared_ptr<BatchState> batch;
       size_t part = 0, page_begin = 0, page_end = 0;
@@ -819,7 +827,7 @@ class PackedRows {
           wakeups_.fetch_add(1, std::memory_order_relaxed);
         }
       }
-      process_pages(*batch, part, page_begin, page_end, page_buf);
+      process_pages(*batch, part, page_begin, page_end, page_buf, &reqs);
     }
   }
 

@@ -209,6 +209,30 @@ bool Generation::start() {
                            req_.divergence_checkpoints);
   if (reused < 0) return fail(err, true);
   if (!encode_held(reused)) return false;
+  if (api_->prefetch_inputs && s_->seq() && reused < n_) {
+    // Start Beat 2 token-table read-ahead immediately after prepare()/encode_held() so disk PLE/embed reads overlap
+    // open_request(), unified_bind_session(), checkpoint cut discovery, and UnifiedPlanner::plan().
+    const bool use_unified = e_->unified_loop_available();
+    const int explicit_chunk =
+        req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
+    const std::vector<int> start_cuts =
+        (use_unified && explicit_chunk <= 0) ? std::vector<int>{} : message_cuts(reused);
+    input_prep::PassWindow w;
+    w.pos = reused;
+    w.n = n_;
+    w.align = e_->prefill_align();
+    w.explicit_chunk = explicit_chunk;
+    w.unified = use_unified;
+    if (!use_unified) w.active_chunk = e_->active_prefill_chunk(*s_);
+    w.cuts = start_cuts;
+    w.cut = 0;
+    const int lookahead = input_prep::lookahead_rows(w);
+    if (lookahead > 0) {
+      input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, reused, lookahead);
+      early_prefetched_pos_ = reused;
+      early_prefetched_rows_ = lookahead;
+    }
+  }
   result_.plan = e_->plan_facts(s_->plan());
   pos_ = reused;
   phase_ = Phase::kAdmission;
@@ -525,7 +549,13 @@ bool Generation::prefill(bool wait) {
     }
     w.cuts = cuts_;
     w.cut = cut_;
-    input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, pos_, input_prep::lookahead_rows(w));
+    const int lookahead = input_prep::lookahead_rows(w);
+    const bool already_issued = pos_ == early_prefetched_pos_ && lookahead <= early_prefetched_rows_;
+    early_prefetched_pos_ = -1;
+    early_prefetched_rows_ = 0;
+    if (!already_issued) {
+      input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, pos_, lookahead);
+    }
   }
   flyx_plan* unified_handle = nullptr;
   std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);

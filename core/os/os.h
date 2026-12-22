@@ -145,6 +145,9 @@ class MappedFile {
 
  private:
   const DirectFile* ensure_direct() const;
+#ifdef _WIN32
+  bool read_mapped_batch(const DirectFile::PageRead* reqs, size_t count) const;
+#endif
 
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;

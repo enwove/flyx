@@ -753,7 +753,7 @@ void batched_reads(const std::filesystem::path& path) {
                                  std::to_string(threads) + ", io_depth " + std::to_string(depth) + ")";
           check(PackedRows::max_readers_for(batch, opts) == want_readers, "max_readers_for" + at);
           check(PackedRows::pool_pages_for(batch, opts) == store.worker_pool_pages() &&
-                    store.worker_pool_pages() == want_readers * (batch ? PackedRows::kBatchPages : 1) &&
+                    store.worker_pool_pages() == want_readers * (batch ? PackedRows::kUnitPages : 1) &&
                     store.storage_bytes() == store.worker_pool_pages() * PackedRows::kPageSize,
                 "pool_pages_for gives the store's pool pages" + at);
         }
@@ -768,9 +768,9 @@ void batched_reads(const std::filesystem::path& path) {
       PackedRows store(table, FLYX_PLE_DISK, hot, 0, opts);
       // io_depth 0: io_threads readers; else depth / kBatchPages of them, at most io_threads, at least one.
       const size_t readers = depth == 256 ? 1 : 4;
-      check(store.pages_per_reader() == PackedRows::kBatchPages &&
-                store.worker_pool_pages() == readers * PackedRows::kBatchPages,
-            "a batch reader holds kBatchPages pages, the pool as many readers as io_depth's pages take");
+      check(store.pages_per_reader() == PackedRows::kUnitPages &&
+                store.worker_pool_pages() == readers * PackedRows::kUnitPages,
+            "a batch reader holds kUnitPages pages, the pool as many readers as io_depth's pages take");
       const size_t pool = store.worker_pool_pages() * PackedRows::kPageSize;
       check(hot ? store.storage_bytes() >= pool + store.cache_capacity_rows() * kStride &&
                       store.storage_bytes() <= pool + hot
@@ -789,8 +789,9 @@ void batched_reads(const std::filesystem::path& path) {
       check(same, "read_batch gives every row's bytes in batch order" + at);
       const auto st = store.stats();
       check(st.pages_read == pages.size() && src.pages == pages.size(), "each page read once" + at);
-      check(src.most_pages <= PackedRows::kBatchPages && src.calls >= int((pages.size() + 255) / 256),
-            "no call reads past kBatchPages pages" + at);
+      check(src.most_pages <= PackedRows::kUnitPages &&
+                src.calls >= int((pages.size() + PackedRows::kUnitPages - 1) / PackedRows::kUnitPages),
+            "no call reads past kUnitPages pages" + at);
       check(src.requests < src.pages, "adjacent pages go as one request" + at);
       check(st.readers == readers, "the pool grows to " + std::to_string(readers) + " readers" + at);
       // Again: with a row cache the rows it holds are not read.
@@ -917,8 +918,8 @@ void batch_readers_split(const std::filesystem::path& path) {
     return size_t(hi - lo + 1);
   };
 
-  PackedRows store(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: four readers of kBatchPages pages
-  check(store.stats().readers == 4 && store.worker_pool_pages() == 4 * PackedRows::kBatchPages,
+  PackedRows store(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: four readers of kUnitPages pages
+  check(store.stats().readers == 4 && store.worker_pool_pages() == 4 * PackedRows::kUnitPages,
         "the default read_batch pool keeps four readers");
   for (const int32_t end : {int32_t(40), int32_t(4000), kRows}) {
     const size_t n_pages = pages_of(0, end);
@@ -1444,7 +1445,7 @@ void sliced_batches(const std::filesystem::path& path) {
              !std::memcmp(rows->data() + size_t(plan.local_ids[i]) * kStride, row_of(size_t(ids[i])), kStride);
     check(same && b.pending(), "slice 0's rows are there before any later slice is read" + how);
     // Dropping the batch: the readers held in the gate finish their reads; no page is read after.
-    const size_t held = batch ? 4 * PackedRows::kBatchPages : 4;  // at most a unit a reader in flight
+    const size_t held = batch ? 4 * PackedRows::kUnitPages : 4;  // at most a unit a reader in flight
     const uint64_t cancelled_before = PackedRows::cancelled_batches_for_test();
     auto drop = std::async(std::launch::async, [&] { b = {}; });
     const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);

@@ -31,7 +31,8 @@ void bind_file_reads(flyx_tensor_view* v, const os::MappedFile* file, uint64_t f
   v->read_batch = [](const void* f, const flyx_page_read* reqs, size_t count) {
     if (count == 0) return 0;
     if (!reqs) return -1;
-    std::vector<os::DirectFile::PageRead> pages(count);
+    thread_local std::vector<os::DirectFile::PageRead> pages;
+    pages.resize(count);
     for (size_t i = 0; i < count; ++i) pages[i] = {reqs[i].offset, reqs[i].dst, reqs[i].bytes};
     return static_cast<const os::MappedFile*>(f)->read_direct_batch(pages.data(), count) ? 0 : -1;
   };

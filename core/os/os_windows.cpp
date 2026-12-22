@@ -401,6 +401,8 @@ struct DirectFile::BatchPort {
   // As long as the port: a read in flight writes its OVERLAPPED, so a port whose reads could not be drained is never
   // freed (read_pages_batch leaks it).
   std::vector<BatchOp> ops = std::vector<BatchOp>(kBatchInFlight);
+  std::vector<BatchOp*> idle;
+  BatchPort() { idle.reserve(kBatchInFlight); }
   ~BatchPort() {
     if (iocp) CloseHandle(iocp);
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
@@ -442,8 +444,8 @@ bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::strin
   }
 
   const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
-  std::vector<BatchOp*> idle;
-  idle.reserve(port->ops.size());
+  std::vector<BatchOp*>& idle = port->idle;
+  idle.clear();
   for (BatchOp& op : port->ops) idle.push_back(&op);
   size_t next = 0, active = 0;
   bool failed = false;
@@ -581,6 +583,49 @@ void MappedFile::read_ahead(size_t offset, size_t len) const {
   if (!data_ || offset >= size_) return;
   WIN32_MEMORY_RANGE_ENTRY range{const_cast<uint8_t*>(data_) + offset, std::min(len, size_ - offset)};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+}
+
+namespace {
+
+// Copy validated page spans out of a read-only file mapping under SEH so storage I/O faults return false cleanly.
+bool copy_mapped_pages_seh(const uint8_t* base, uint64_t file_size, const DirectFile::PageRead* reqs,
+                           size_t count) noexcept {
+  __try {
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t off = reqs[i].offset;
+      const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, file_size - off));
+      std::memcpy(reqs[i].dst, base + off, want);
+      if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);
+    }
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
+}  // namespace
+
+bool MappedFile::read_mapped_batch(const DirectFile::PageRead* reqs, size_t count) const {
+  if (count == 0) return true;
+  if (!data_ || !reqs) return false;
+  constexpr size_t kMaxPrefetchRun = 64 * 1024;
+  thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+  ranges.clear();
+  if (ranges.capacity() < count) ranges.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
+    uint8_t* ptr = const_cast<uint8_t*>(data_) + reqs[i].offset;
+    if (!ranges.empty() &&
+        static_cast<uint8_t*>(ranges.back().VirtualAddress) + ranges.back().NumberOfBytes == ptr &&
+        ranges.back().NumberOfBytes + want <= kMaxPrefetchRun) {
+      ranges.back().NumberOfBytes += want;
+    } else {
+      ranges.push_back(WIN32_MEMORY_RANGE_ENTRY{ptr, want});
+    }
+  }
+  PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+  return copy_mapped_pages_seh(data_, size_, reqs, count);
 }
 
 const DirectFile* MappedFile::ensure_direct() const {
