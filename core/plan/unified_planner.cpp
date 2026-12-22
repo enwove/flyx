@@ -5106,9 +5106,22 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // (e.g. newly promoted non-home residents or tight spare push hard_ceil below the kept decode slots, triggering a
   // multi-GB full-pool repack on both phase=0 and phase=1), try evicting non-home promotions, top-of-pool slots past
   // hard_ceil, and colliding low-zone slots to eliminate the repack, keeping the repaired plan whenever total_ms +
-  // pool_repack_round_trip_ms strictly improves.
+  // pool_repack_round_trip_ms strictly improves.  The stay-at-home plan's round trip is priced once, here, for the final
+  // comparison below: a winner whose pass alone costs more than the stay-at-home plan with its round trip loses to it
+  // whatever its own round trip, and a repair only evicts the winner's residents, which leaves its pass no cheaper, so
+  // none is tried for it.
+  const bool stay_compared = stay_home_cand.ok && automatic;
+  PrefillQuoteKeys stay_keys = stay_quote.keys;
+  if (stay_compared) {
+    const auto stay_b = budgets_of(req, stay_home_cand.shape).value_or(req.state.budgets);
+    stay_keys.total_ms +=
+        pool_repack_round_trip_ms(*stay_home_cand.manifest, stay_home_cand.walk_plan, stay_home_cand.walk_result, stay_b);
+  }
+  const bool solved_loses_anyway = stay_compared && solved.prefill_quote &&
+                                   stay_keys.total_ms + 1e-6 < solved.prefill_quote->keys.total_ms;  // past the tie band
   if (automatic && !req.state.weights_on_disk && home_m_shared && home_pool_shared.valid &&
-      !home_pool_shared.slots.empty() && solved.prefill_quote && solved.prefill_quote->feasible) {
+      !home_pool_shared.slots.empty() && solved.prefill_quote && solved.prefill_quote->feasible &&
+      !solved_loses_anyway) {
     const auto& win_entry_rep = inputs_for(solved.hand_plan.shape);
     const ResourceManifest& wm = *win_entry_rep.manifest;
     const PrefillBudgets sb_rep = budgets_of(req, solved.hand_plan.shape).value_or(req.state.budgets);
@@ -5257,16 +5270,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
   // Both quoted alike, plus each candidate's exact shared-pool round-trip repack cost from build_prefill_resident_slots:
   // the stay-at-home plan keeps the request unless the winner is better on better_keys' order.
-  if (stay_home_cand.ok && automatic) {
+  if (stay_compared) {
     PrefillQuoteKeys solved_keys = solved.prefill_quote->keys;
-    PrefillQuoteKeys stay_keys = stay_quote.keys;
-    const auto solved_b = budgets_of(req, solved.hand_plan.shape).value_or(req.state.budgets);
-    const auto stay_b = budgets_of(req, stay_home_cand.shape).value_or(req.state.budgets);
-    solved_keys.total_ms += pool_repack_round_trip_ms(*inputs_for(solved.hand_plan.shape).manifest, solved.walk_plan,
-                                                      solved.walk_result, solved_b);
-    stay_keys.total_ms +=
-        pool_repack_round_trip_ms(*stay_home_cand.manifest, stay_home_cand.walk_plan, stay_home_cand.walk_result, stay_b);
-    if (!better_keys(solved_keys, stay_keys)) {
+    if (!solved_loses_anyway) {
+      const auto solved_b = budgets_of(req, solved.hand_plan.shape).value_or(req.state.budgets);
+      solved_keys.total_ms += pool_repack_round_trip_ms(*inputs_for(solved.hand_plan.shape).manifest,
+                                                        solved.walk_plan, solved.walk_result, solved_b);
+    }
+    if (solved_loses_anyway || !better_keys(solved_keys, stay_keys)) {
       stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
       store_wide_cache(stay_home_cand,
                        stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
