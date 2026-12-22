@@ -45,73 +45,19 @@
 #include "backends/cuda/backend.h"
 #include "core/exec/engine.h"
 #include "ops/sampling/sampling.h"
+#include "tests/backends/cuda/batch_rounds.h"
 #include "tests/common/shared_rounds.h"
-
-extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 using namespace flyx;
 
 namespace {
 
-// A model file with an EAGLE-4 drafter and how its engines open it: the backend options beside wide=1, how the
-// drafter's linears are then held (held_as), and whether its chain's draft node runs on the fused region.
-struct ModelCase {
-  std::string what;
-  std::string file;     // in the tiny models' directory
-  std::string options;  // "": none
+// A model file with an EAGLE-4 drafter as its engines open it (ModelCase; model_rounds opens it with wide rows), how
+// the drafter's linears are then held (held_as), and whether its chain's draft node runs on the fused region.
+struct ChainCase : ModelCase {
   std::string linears = "NVFP4";
   bool fused = true;
 };
-
-// A sequence of a round: its prompt and its round's drafts: the drafter's chain of that width, or given (a lookup
-// round: plain decoding's own tokens by its request, one in five changed); 0: plain decoding.  masked: each round's
-// first row chooses among the even tokens only.  oracle: its drafter drafts plain decoding's tokens by its request,
-// one in seven changed (its rounds accept runs of drafts, where a tiny drafter's own are mostly rejected).
-struct Member {
-  std::vector<int32_t> prompt;
-  int drafts = 0;
-  bool given = false;
-  flyx_gen_params g = greedy_params();
-  bool masked = false;
-  bool oracle = false;
-};
-
-// What a model counts of its rounds of several sequences whose rows it ran together: the rounds, their rows, and the
-// rounds it launched from a graph.
-struct Shared {
-  long rounds = 0, rows = 0, graphed = 0;
-};
-
-Shared shared_of(Engine* e) {
-  const cuda::BatchRounds* B = e->bmodel()->batch.get();
-  return B ? Shared{B->launched, B->rows, B->graphed} : Shared{};
-}
-
-// The engine of a model file on the CUDA backend linked into this program, with wide rows, lookup rounds and the
-// EAGLE-4 drafter's chains; its K/V binary16 on the device, every position read.
-std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
-  EngineOptions opt;
-  opt.backend = "cuda";
-  opt.backend_options = c.options.empty() ? "wide=1" : "wide=1," + c.options;
-  opt.max_ctx = 512;
-  opt.prefill_chunk = 16;
-  opt.kv = FLYX_KV_16;
-  opt.kv_ram = 0;
-  opt.kv_method = "exact";
-  opt.speculative = true;
-  opt.drafter = "eagle4";
-  opt.lookup = opt.lookup_given = true;
-  opt.draft_trees = false;
-  opt.draft_trees_given = true;
-  opt.adaptive = false;
-  opt.adaptive_given = true;
-  auto e = std::make_unique<Engine>();
-  std::string err;
-  if (!e->load(dir + "/" + c.file, opt, &err)) throw std::runtime_error(c.what + ": load: " + err);
-  if (e->api() != flyx_backend_get_api())
-    throw std::runtime_error(c.what + ": the engine took another CUDA backend than the one linked into this test");
-  return e;
-}
 
 const cuda::Eagle4Block& eagle4_of(const flyx_bmodel* m) {
   return cuda::block<cuda::Eagle4Block>(m, m->drafters.block_of(cuda::DrafterKind::kEagle4));
@@ -351,8 +297,8 @@ void steps_together(Engine* e, const std::vector<int>& widths, const std::string
 }
 
 // A model's rounds of several sequences whose members draft with its EAGLE-4 drafter.
-void model_rounds(const std::string& dir, const ModelCase& c) {
-  auto e = load(dir, c);
+void model_rounds(const std::string& dir, const ChainCase& c) {
+  auto e = load(dir, c, "wide=1");
   const flyx_bmodel* m = e->bmodel();
   if (!m->drafters.has(cuda::DrafterKind::kEagle4)) throw std::runtime_error(c.what + ": no EAGLE-4 drafter");
   const cuda::Eagle4Block& b = eagle4_of(m);
@@ -432,16 +378,28 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[1];
-  const ModelCase cases[] = {
-      {"NVFP4 drafter linears (the tiny Qwen3.5)", "tiny_eagle4.flyx", ""},
-      {"bf16 drafter linears (draft_weights=exact)", "tiny_eagle4.flyx", "draft_weights=exact", "bf16"},
-      {"drafter linears of Q8_0 blocks (draft_weights=q8)", "tiny_eagle4.flyx", "draft_weights=q8", "blocks"},
-      {"the generic regions (fusion=0)", "tiny_eagle4.flyx", "fusion=0", "NVFP4", false},
-      {"the target's NVFP4 copy", "tiny_eagle4_nvfp4.flyx", ""},
-      {"a sliding window", "tiny_eagle4_window.flyx", ""},
-      {"a target of attention alone (the tiny Qwen3)", "tiny_qwen3_eagle4.flyx", ""},
+  const ChainCase cases[] = {
+      {{.what = "NVFP4 drafter linears (the tiny Qwen3.5)", .file = "tiny_eagle4.flyx", .drafter = "eagle4"}},
+      {{.what = "bf16 drafter linears (draft_weights=exact)",
+        .file = "tiny_eagle4.flyx",
+        .drafter = "eagle4",
+        .options = "draft_weights=exact"},
+       "bf16"},
+      {{.what = "drafter linears of Q8_0 blocks (draft_weights=q8)",
+        .file = "tiny_eagle4.flyx",
+        .drafter = "eagle4",
+        .options = "draft_weights=q8"},
+       "blocks"},
+      {{.what = "the generic regions (fusion=0)",
+        .file = "tiny_eagle4.flyx",
+        .drafter = "eagle4",
+        .options = "fusion=0"},
+       "NVFP4", false},
+      {{.what = "the target's NVFP4 copy", .file = "tiny_eagle4_nvfp4.flyx", .drafter = "eagle4"}},
+      {{.what = "a sliding window", .file = "tiny_eagle4_window.flyx", .drafter = "eagle4"}},
+      {{.what = "a target of attention alone (the tiny Qwen3)", .file = "tiny_qwen3_eagle4.flyx", .drafter = "eagle4"}},
   };
-  for (const ModelCase& c : cases) {
+  for (const ChainCase& c : cases) {
     try {
       model_rounds(dir, c);
     } catch (const std::exception& ex) {

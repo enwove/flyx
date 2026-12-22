@@ -42,7 +42,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -54,234 +53,39 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/exec/engine.h"
+#include "tests/backends/cuda/batch_rounds.h"
 #include "tests/common/shared_rounds.h"
-
-extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 using namespace flyx;
 
 namespace {
 
-// A model file and how its engine opens it.
-struct ModelCase {
-  std::string what;
-  std::string file;                 // in the tiny models' directory
-  std::string options{};            // the backend's options ("": none)
-  int kv = FLYX_KV_16;              // EngineOptions::kv
-  std::string lora{};               // EngineOptions::lora_file, a directory beside the file ("": none)
-  std::string kv_method = "exact";  // EngineOptions::kv_method
-  bool host = false;                // its sessions' K/V in host memory (EngineOptions::kv_gpu = 0)
-  bool reads_other = false;         // some of its attention layers read another layer's K/V (Gemma 4's E2B, E4B)
+// A model file as its engine opens it (ModelCase), and whether some of its attention layers read another layer's K/V
+// (Gemma 4's E2B, E4B).
+struct SeqsCase : ModelCase {
+  bool reads_other = false;
 };
-
-// A sequence of a round: its prompt, its round's given drafts (a lookup round: plain decoding's own tokens by its
-// request, one in five changed; 0: plain decoding) and its request.  masked: each round's first row chooses among
-// the even tokens only.  placed: the plan its sessions are made by (where their K/V lie); null: the engine's own.
-struct Member {
-  std::vector<int32_t> prompt;
-  int drafts = 0;
-  flyx_gen_params g = greedy_params();
-  bool masked = false;
-  const plan::SessionPlan* placed = nullptr;
-};
-
-// What a model counts of its rounds of several sequences whose rows it ran together: the rounds, their rows, and the
-// rounds it launched from a graph.
-struct Shared {
-  long rounds = 0, rows = 0, graphed = 0;
-};
-
-Shared shared_of(Engine* e) {
-  const cuda::BatchRounds* B = e->bmodel()->batch.get();
-  return B ? Shared{B->launched, B->rows, B->graphed} : Shared{};
-}
-
-// The engine of a model file on the CUDA backend linked into this program, with lookup rounds and no drafter.
-std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
-  EngineOptions opt;
-  opt.backend = "cuda";
-  opt.backend_options = c.options;
-  if (!c.lora.empty()) opt.lora_file = dir + "/" + c.lora;
-  opt.max_ctx = 512;
-  opt.prefill_chunk = 16;
-  opt.kv = c.kv;
-  opt.kv_gpu = c.host ? 0 : -1;
-  opt.kv_ram = c.host ? 1'000'000'000 : 0;
-  opt.kv_method = c.kv_method;
-  opt.speculative = true;
-  opt.drafter = "none";
-  opt.lookup = opt.lookup_given = true;
-  opt.draft_trees = false;
-  opt.draft_trees_given = true;
-  opt.adaptive = false;
-  opt.adaptive_given = true;
-  auto e = std::make_unique<Engine>();
-  std::string err;
-  if (!e->load(dir + "/" + c.file, opt, &err)) throw std::runtime_error(c.what + ": load: " + err);
-  if (e->api() != flyx_backend_get_api())
-    throw std::runtime_error(c.what + ": the engine took another CUDA backend than the one linked into this test");
-  return e;
-}
 
 std::string of(long x, long y) { return std::to_string(x) + " of " + std::to_string(y); }
 
-// The members' rounds: each round a batch of all of them (launch_batch), each by its own plan and request, and
-// before it the same round of each one's twin alone.  What the header says of a sequence and its twin, of plain
-// decoding, and of the model's count of the rounds whose rows it ran together: rounds of them from the batch's graph
-// where they come BatchRounds::kGraphWarmHits times and more (the launch that captures it).
-void twin_rounds(Engine* e, const std::vector<Member>& members, int rounds, const std::string& what) {
-  const auto* api = e->api();
-  const size_t n = members.size();
-  const size_t V = size_t(e->model().desc().vocab);
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  flyx_plan* plain_plan = round_plan_of(*e, 0);
-  // Each member's plan and mask, and plain decoding by its request without the request's limit (a round of one row
-  // after the other, as many as its rounds' rows: all it can say): the tokens from the one its prompt's end chooses
-  // on, which its lookup rounds are given as drafts.
-  std::vector<flyx_plan*> plans(n);
-  std::vector<std::vector<uint32_t>> mask(n);
-  std::vector<std::vector<int32_t>> plain(n);
-  int rows = 0;
-  bool accepts = false, stops = false;
-  for (size_t i = 0; i < n; ++i) {
-    const Member& mb = members[i];
-    plans[i] = mb.drafts > 0 ? lookup_plan_of(*e, mb.drafts) : plain_plan;
-    rows += mb.drafts + 1;
-    accepts = accepts || mb.drafts > 0;
-    stops = stops || mb.g.limit > 0;
-    if (mb.masked) mask[i].assign((V + 31) / 32, 0x55555555u);
-    flyx_gen_params g = mb.g;
-    g.limit = 0;
-    int position = 0;
+// A session at the end of a prompt of its own, for the rounds that are counted.
+struct Counted {
+  std::unique_ptr<Session> s;
+  int position = 0;
+};
+
+// `count` such sessions, by the prompts from the `from`-th on; placed: the plan they are made by (null: the
+// engine's own).
+std::vector<Counted> counted_sessions(Engine* e, int from, int count, const std::string& what,
+                                      const plan::SessionPlan* placed = nullptr) {
+  std::vector<Counted> all(static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    const int at = from + i;
     int32_t first = 0;
-    auto s = prompted_session(e, mb.prompt, g, what, &position, &first, false, mb.placed);
-    plain[i].push_back(first);
-    if (mb.masked) g.mask = mask[i].data();
-    for (int t = 0; t < rounds * (mb.drafts + 1); ++t) {
-      flyx_round_result r{};
-      const DecodeHome home(e, *s, what);
-      must(api->launch(plain_plan, s->seq(), &g) == 0 && api->read(s->seq(), &r) == 0, "a plain round");
-      plain[i].insert(plain[i].end(), r.tokens, r.tokens + r.n_tokens);
-    }
+    all[size_t(i)].s = prompted_session(e, seeded_prompt(5 + at, 10 + 6 * at, 3 + 2 * at), greedy_params(), what,
+                                        &all[size_t(i)].position, &first, false, placed);
   }
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0;
-    std::vector<int32_t> drafts;  // a lookup round's
-  };
-  std::vector<Seq> alone(n), with(n);
-  std::vector<flyx_seq*> seqs(n);
-  std::vector<Session*> sessions(n);  // seqs' sessions: a batch's decode homes are theirs, in its order
-  std::vector<std::vector<int32_t>> said(n);
-  for (size_t i = 0; i < n; ++i) {
-    for (Seq* q : {&alone[i], &with[i]}) {
-      int32_t first = 0;
-      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &first, false,
-                              members[i].placed);
-      if (q == &with[i]) said[i].push_back(first);
-    }
-    seqs[i] = with[i].s->seq();
-    sessions[i] = with[i].s.get();
-  }
-  auto params = [&](Seq& q, size_t i) {
-    flyx_gen_params g = members[i].g;
-    if (members[i].masked) g.mask = mask[i].data();
-    if (members[i].drafts > 0) {
-      const int P = int(members[i].prompt.size());
-      q.drafts.assign(size_t(members[i].drafts), 0);
-      for (int j = 0; j < members[i].drafts; ++j) {
-        const int at = q.position + 1 + j;  // the position the draft is for
-        const size_t k = size_t(at - P);
-        const int32_t d = k < plain[i].size() ? plain[i][k] : 0;
-        q.drafts[size_t(j)] = at % 5 == 2 ? (d + 1) % 240 : d;
-      }
-      g.drafts = q.drafts.data();
-      g.n_drafts = members[i].drafts;
-      g.drafts_at = q.position + 1;
-    }
-    return g;
-  };
-  // A sequence's rows of its last round's logits as the ABI reads them, where the sequence had not stopped before
-  // the round (`ended`: a stopped sequence's rows are no round's).
-  std::vector<bool> ended(n, false);
-  auto head_rows = [&](flyx_seq* s, size_t i, std::vector<float>* out) {
-    const int count = ended[i] ? 0 : members[i].drafts + 1;
-    out->assign(size_t(count) * V, 0.f);
-    for (int row = 0; row < count; ++row)
-      must(api->logits(s, row, out->data() + size_t(row) * V) == 0, "a round's logits");
-  };
-  const Shared before = shared_of(e);
-  int same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0;
-  int late = 0;  // the tokens of a sequence's rounds after the one that stopped it
-  for (int r = 0; r < rounds; ++r) {
-    std::vector<flyx_gen_params> ga(n), gb(n);
-    std::vector<const flyx_gen_params*> gens(n);
-    std::vector<flyx_round_result> a(n), b(n);
-    std::vector<std::vector<float>> la(n), lb(n);
-    for (size_t i = 0; i < n; ++i) {
-      ga[i] = params(alone[i], i);
-      const DecodeHome home(e, *alone[i].s, what);
-      must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
-           "a round alone");
-      head_rows(alone[i].s->seq(), i, &la[i]);
-      gb[i] = params(with[i], i);
-      gens[i] = &gb[i];
-    }
-    {
-      const DecodeHome home(e, sessions.data(), n, what);
-      must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
-    }
-    for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
-    for (size_t i = 0; i < n; ++i) head_rows(seqs[i], i, &lb[i]);
-    for (size_t i = 0; i < n; ++i, ++total) {
-      same += same_entry(a[i], b[i]);
-      accepted += b[i].n_accepted;
-      stopped += b[i].stopped != 0;
-      if (ended[i]) late += b[i].n_tokens;
-      said[i].insert(said[i].end(), b[i].tokens, b[i].tokens + b[i].n_tokens);
-      alone[i].position = a[i].position;
-      with[i].position = b[i].position;
-      for (size_t row = 0; row * V < la[i].size(); ++row, ++scored)
-        scored_same += std::memcmp(la[i].data() + row * V, lb[i].data() + row * V, V * sizeof(float)) == 0;
-      ended[i] = b[i].stopped != 0;
-    }
-  }
-  const Shared after = shared_of(e);
-  // Each sequence's state after its rounds: a checkpoint of it saved, byte for byte its twin's.
-  int states = 0, held = 0, held_same = 0;
-  for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = test::saved_state(api, alone[i].s->seq(), &x), py = test::saved_state(api, seqs[i], &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
-    // (a lookup round's mask is its first row's alone, plain decoding's every token's: not held to it)
-    if (members[i].masked && members[i].drafts > 0) continue;
-    ++held;
-    // All it said: a round of several rows ends past the request's limit where its drafts are accepted past it, and
-    // those tokens too are the ones plain decoding gives without the limit.
-    held_same += said[i].size() <= plain[i].size() && std::equal(said[i].begin(), said[i].end(), plain[i].begin());
-  }
-  check(total > 0 && same == total && (!accepts || accepted > 0) && (!stops || stopped > 0),
-        what + ": each sequence gets what its rounds alone give it (" + of(same, total) + " ring entries, " +
-            std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) + " of a stopped sequence)");
-  check(scored > 0 && scored_same == scored,
-        what + ": every row of the head's logits is, bit for bit, the row of the sequence's round alone (" +
-            of(scored_same, scored) + " rows)");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" + of(states, long(n)) +
-                              " checkpoints, byte for byte)");
-  check(held_same == held && late == 0,
-        what + ": all a sequence said is plain decoding's by its request, a limit of its left out (" +
-            of(held_same, held) + " sequences), and once stopped it says nothing in the rounds after (" +
-            std::to_string(late) + " tokens)");
-  const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
-  const long graphed = after.graphed - before.graphed;
-  check(ran == rounds && ran_rows == long(rounds) * rows &&
-            (rounds < int(cuda::BatchRounds::kGraphWarmHits) || graphed > 0),
-        what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + of(ran, rounds) +
-            " rounds, " + std::to_string(ran_rows) + " rows; " + std::to_string(graphed) +
-            " of the rounds from a graph)");
+  return all;
 }
 
 // The kernels a call launches on `st`: the kernel nodes of the graph that records it (the call captured: nothing
@@ -341,26 +145,6 @@ cuda::BatchPass round_of(const std::vector<flyx_plan*>& plans, const std::vector
     bp.rows += ps.rows;
   }
   return bp;
-}
-
-// A session at the end of a prompt of its own, for the rounds that are counted.
-struct Counted {
-  std::unique_ptr<Session> s;
-  int position = 0;
-};
-
-// `count` such sessions, by the prompts from the `from`-th on; placed: the plan they are made by (null: the
-// engine's own).
-std::vector<Counted> counted_sessions(Engine* e, int from, int count, const std::string& what,
-                                      const plan::SessionPlan* placed = nullptr) {
-  std::vector<Counted> all(static_cast<size_t>(count));
-  for (int i = 0; i < count; ++i) {
-    const int at = from + i;
-    int32_t first = 0;
-    all[size_t(i)].s = prompted_session(e, seeded_prompt(5 + at, 10 + 6 * at, 3 + 2 * at), greedy_params(), what,
-                                        &all[size_t(i)].position, &first, false, placed);
-  }
-  return all;
 }
 
 // The rows' pass of a round (run_batch's kBatchRows: the embedding of every row, the layers, the head's logits): the
@@ -522,21 +306,28 @@ struct Requests {
     limited.limit = int(p3.size()) + 6;  // its prompt's tokens and 6 more
     pressed.presence_penalty = 1.5f;
   }
+  // Lookup rounds of 7 and 3 given drafts, the second's first row under the mask, beside two plain ones.  placed: the
+  // plan the sessions of the first and the plain ones are made by (null: the engine's own, as the second's are).
+  std::vector<Member> fourteen(const plan::SessionPlan* placed = nullptr) const {
+    return {{p1, 7, true, greedy, false, false, placed},
+            {p2, 3, true, pressed, true},
+            {p3, 0, false, limited, false, false, placed},
+            {p4, 0, false, sampled, false, false, placed}};
+  }
 };
 
 // A model whose rounds give the gated delta net's round and the attention one launch for the round's sequences.
 // every: sixteen sequences' rounds too (they are the same on every model).
-void one_launch(const std::string& dir, const ModelCase& c, bool every) {
+void one_launch(const std::string& dir, const SeqsCase& c, bool every) {
   auto e = load(dir, c);
   const Requests q;
-  twin_rounds(e.get(),
-              {{q.p1, 7, q.greedy}, {q.p2, 3, q.pressed, true}, {q.p3, 0, q.limited}, {q.p4, 0, q.sampled}}, 12,
-              c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
+  batch_rounds(e.get(), q.fourteen(), Rounds{},
+               c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
   if (every) {
     std::vector<Member> sixteen;
     for (int i = 0; i < FLYX_MAX_ROWS; ++i)
-      sixteen.push_back({seeded_prompt(5 + i, 10 + 6 * i, 3 + 2 * i), 0, i % 5 == 4 ? q.seeded : q.greedy});
-    twin_rounds(e.get(), sixteen, 10, c.what + ": sixteen plain sequences (16 rows)");
+      sixteen.push_back({seeded_prompt(5 + i, 10 + 6 * i, 3 + 2 * i), 0, false, i % 5 == 4 ? q.seeded : q.greedy});
+    batch_rounds(e.get(), sixteen, Rounds{10}, c.what + ": sixteen plain sequences (16 rows)");
   }
   std::vector<Counted> all = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what);
   const std::vector<std::vector<RowsPass>> k = split_passes(e.get(), all, c.what);
@@ -552,14 +343,14 @@ void one_launch(const std::string& dir, const ModelCase& c, bool every) {
 // copy past every position here): rotary and the K/V append write the copy's codes too, which the launch of several
 // sequences does not, so the round's attention is a launch a sequence, and the gated delta net's round one launch.
 void copy_kept(const std::string& dir) {
-  ModelCase c{"a low-bit copy beside the K/V (--kv-method auto, the tiny Qwen3.5)", "tiny.flyx",
-              "strata_denom=8,strata_least=1,strata_from=200"};
-  c.kv_method = "auto";
+  const ModelCase c{.what = "a low-bit copy beside the K/V (--kv-method auto, the tiny Qwen3.5)",
+                    .file = "tiny.flyx",
+                    .options = "strata_denom=8,strata_least=1,strata_from=200",
+                    .kv_method = "auto"};
   auto e = load(dir, c);
   const Requests q;
-  twin_rounds(e.get(),
-              {{q.p1, 7, q.greedy}, {q.p2, 3, q.pressed, true}, {q.p3, 0, q.limited}, {q.p4, 0, q.sampled}}, 12,
-              c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
+  batch_rounds(e.get(), q.fourteen(), Rounds{},
+               c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
   std::vector<Counted> all = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what);
   const std::vector<std::vector<RowsPass>> k = split_passes(e.get(), all, c.what);
   bool copies = true;
@@ -573,8 +364,9 @@ void copy_kept(const std::string& dir) {
 // A sequence whose K/V lie in host memory beside sequences whose K/V are on the device (an engine that places its
 // sessions' K/V in host memory, and a plan of it that places a session's on the device).
 void host_beside(const std::string& dir) {
-  ModelCase c{"K/V in host memory beside K/V on the device (the tiny Qwen3.5)", "tiny.flyx"};
-  c.host = true;
+  const ModelCase c{.what = "K/V in host memory beside K/V on the device (the tiny Qwen3.5)",
+                    .file = "tiny.flyx",
+                    .host = true};
   auto e = load(dir, c);
   flyx_seq_layout gpu = e->kv_layout();
   gpu.device_positions = INT32_MAX;  // every position, the cache's rows past the context too
@@ -583,12 +375,8 @@ void host_beside(const std::string& dir) {
   std::string err;
   if (!e->session_plan(gpu, &on_gpu, &err)) throw std::runtime_error(c.what + ": the device's plan: " + err);
   const Requests q;
-  twin_rounds(e.get(),
-              {{q.p1, 7, q.greedy, false, &on_gpu},
-               {q.p2, 3, q.pressed, true},
-               {q.p3, 0, q.limited, false, &on_gpu},
-               {q.p4, 0, q.sampled, false, &on_gpu}},
-              12, c.what + ": a lookup round of 3 in host memory, one of 7 and plain ones on the device (14 rows)");
+  batch_rounds(e.get(), q.fourteen(&on_gpu), Rounds{},
+               c.what + ": a lookup round of 3 in host memory, one of 7 and plain ones on the device (14 rows)");
   std::vector<Counted> dev = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what, &on_gpu);
   std::vector<Counted> host = counted_sessions(e.get(), FLYX_MAX_ROWS, 1, c.what);
   const bool hosted = reads_host(host[0].s->seq());
@@ -621,16 +409,18 @@ void host_beside(const std::string& dir) {
 
 // More than FLYX_MAX_ROWS rows in all (the backend option wide=1): the rows' nodes on the generic regions.
 void wide_round(const std::string& dir) {
-  const ModelCase c{"more than FLYX_MAX_ROWS rows in all (wide=1, the tiny Qwen3.5)", "tiny.flyx", "wide=1"};
+  const ModelCase c{.what = "more than FLYX_MAX_ROWS rows in all (wide=1, the tiny Qwen3.5)",
+                    .file = "tiny.flyx",
+                    .options = "wide=1"};
   auto e = load(dir, c);
   const Requests q;
-  twin_rounds(e.get(),
-              {{q.p1, 15, q.greedy},
-               {q.p2, 7, q.seeded},
-               {q.p3, 7, q.limited},
-               {q.p4, 3, q.pressed, true},
-               {q.p5, 0, q.sampled}},
-              10, c.what + ": lookup rounds of 15, 7, 7 and 3 beside a plain one (37 rows)");
+  batch_rounds(e.get(),
+               {{q.p1, 15, true, q.greedy},
+                {q.p2, 7, true, q.seeded},
+                {q.p3, 7, true, q.limited},
+                {q.p4, 3, true, q.pressed, true},
+                {q.p5, 0, false, q.sampled}},
+               Rounds{10}, c.what + ": lookup rounds of 15, 7, 7 and 3 beside a plain one (37 rows)");
 }
 
 }  // namespace
@@ -644,34 +434,42 @@ int main(int argc, char** argv) {
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[1];
   const std::string cut = "rows_attention_from=16";
-  const ModelCase cases[] = {
-      {"the tiny Qwen3.5", "tiny.flyx"},
-      {"the tiny Qwen3.5, attention split with the rows kernel (" + cut + ")", "tiny.flyx", cut},
-      {"the tiny Qwen3.5, FP8 K/V (" + cut + ")", "tiny.flyx", cut, FLYX_KV_FP8},
-      {"the tiny Qwen3.5, NVFP4 K/V", "tiny.flyx", "", FLYX_KV_NVFP4},
-      {"the tiny Qwen3.5, the gated delta net's round without clusters (gdn_round_cluster=0)", "tiny.flyx",
-       "gdn_round_cluster=0"},
-      {"the tiny Qwen3.5, its gated delta nets off the fused round (gdn_round=0)", "tiny.flyx", "gdn_round=0"},
-      {"NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", "tiny_nvfp4.flyx"},
-      {"a gated delta net of 128-wide heads", "tiny_gdn128.flyx"},
-      {"packed blocks, 8-bit inputs (the tiny Qwen3.5 of quantized blocks)", "tiny_q8.gguf"},
-      {"a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)", "tiny.flyx", "",
-       FLYX_KV_16, "peft_qwen35"},
-      {"attention with sinks and a window beside experts (the tiny gpt-oss at gpt-oss's head dimension)",
-       "tiny_gpt_oss_hd64.gguf"},
-      {"attention and MLPs alone (the tiny Qwen3)", "tiny_qwen3.flyx"},
-      {"attention and MLPs alone, NVFP4 linears (the tiny Llama's NVFP4 copy)", "tiny_llama_nvfp4.flyx"},
+  const SeqsCase cases[] = {
+      {{.what = "the tiny Qwen3.5", .file = "tiny.flyx"}},
+      {{.what = "the tiny Qwen3.5, attention split with the rows kernel (" + cut + ")",
+        .file = "tiny.flyx",
+        .options = cut}},
+      {{.what = "the tiny Qwen3.5, FP8 K/V (" + cut + ")", .file = "tiny.flyx", .options = cut, .kv = FLYX_KV_FP8}},
+      {{.what = "the tiny Qwen3.5, NVFP4 K/V", .file = "tiny.flyx", .kv = FLYX_KV_NVFP4}},
+      {{.what = "the tiny Qwen3.5, the gated delta net's round without clusters (gdn_round_cluster=0)",
+        .file = "tiny.flyx",
+        .options = "gdn_round_cluster=0"}},
+      {{.what = "the tiny Qwen3.5, its gated delta nets off the fused round (gdn_round=0)",
+        .file = "tiny.flyx",
+        .options = "gdn_round=0"}},
+      {{.what = "NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", .file = "tiny_nvfp4.flyx"}},
+      {{.what = "a gated delta net of 128-wide heads", .file = "tiny_gdn128.flyx"}},
+      {{.what = "packed blocks, 8-bit inputs (the tiny Qwen3.5 of quantized blocks)", .file = "tiny_q8.gguf"}},
+      {{.what = "a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)",
+        .file = "tiny.flyx",
+        .lora = "peft_qwen35"}},
+      {{.what = "attention with sinks and a window beside experts (the tiny gpt-oss at gpt-oss's head dimension)",
+        .file = "tiny_gpt_oss_hd64.gguf"}},
+      {{.what = "attention and MLPs alone (the tiny Qwen3)", .file = "tiny_qwen3.flyx"}},
+      {{.what = "attention and MLPs alone, NVFP4 linears (the tiny Llama's NVFP4 copy)",
+        .file = "tiny_llama_nvfp4.flyx"}},
       // Gemma 4: sliding layers of a window of 8 and global ones whose rotary is proportional, v normed without a
       // weight.  E: an input of its own for every layer, global heads of 512, the last two layers q and o alone.
-      {.what = "Gemma 4's E2B and E4B layers, the last two reading the K/V of the layer of their kind before them "
-               "(the tiny Gemma 4 E)",
-       .file = "tiny_gemma4_e.gguf",
-       .reads_other = true},
-      {"Gemma 4 with experts beside every MLP, its global layers' v their k's projection (the tiny Gemma 4 MoE)",
-       "tiny_gemma4_moe.gguf"},
+      {{.what = "Gemma 4's E2B and E4B layers, the last two reading the K/V of the layer of their kind before them "
+                "(the tiny Gemma 4 E)",
+        .file = "tiny_gemma4_e.gguf"},
+       true},
+      {{.what = "Gemma 4 with experts beside every MLP, its global layers' v their k's projection (the tiny Gemma 4 "
+                "MoE)",
+        .file = "tiny_gemma4_moe.gguf"}},
   };
   bool first = true;
-  for (const ModelCase& c : cases) {
+  for (const SeqsCase& c : cases) {
     try {
       one_launch(dir, c, std::exchange(first, false));
     } catch (const std::exception& ex) {

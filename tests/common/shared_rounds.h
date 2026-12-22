@@ -9,8 +9,9 @@
 // rows together (shared_rounds_reported, shared_rounds_rows, shared_rounds_by_sequence, shared_rounds_graphs), and of
 // the DSpark drafting of those a test counts as it launches them (DraftTally, tally_drafts).
 // twin_rounds drives a round's sequences and their twins: for shared_rounds, and through its hooks for the tests that
-// hold such rounds to more on the CUDA backend's own structures (wide_batch_test.cpp: more than FLYX_MAX_ROWS rows in
-// all; eagle4_batch_test.cpp: sequences that draft EAGLE-4 chains).
+// hold such rounds to more on the CUDA backend's own structures (tests/backends/cuda/batch_rounds.h, for
+// wide_batch_test.cpp: more than FLYX_MAX_ROWS rows in all, and round_seqs_test.cpp: one launch for a round's
+// sequences; eagle4_batch_test.cpp: sequences that draft EAGLE-4 chains).
 // A prompt pass, a replayed head and a round go out under the decode home of the sessions they read (DecodeHome).
 // The n sequences of a helper and their n twins are 2n sessions alive at once, each with K/V and state of its own,
 // and the backend runs a round's rows together only while the model's weights and the K/V of the round's sequences
@@ -49,6 +50,8 @@ struct RoundMember {
   // Plain decoding's tokens from the one its prompt's end chooses on, as its caller decoded them (plain_reply): its
   // lookup rounds are given these and its oracle drafts these, in place of plain greedy decoding's.
   std::vector<int32_t> reply{};
+  // The plan its sessions are made by (Engine::session_plan: where their K/V caches lie); null: the engine's own.
+  const flyx::plan::SessionPlan* placed = nullptr;
 };
 
 inline flyx_gen_params greedy_params() {
@@ -236,15 +239,16 @@ inline std::vector<uint32_t> even_tokens(Engine* e) {
 
 // Plain decoding of `prompt` by g: the token the prompt's end chooses and those of `rounds` rounds of one row after
 // it, as far as they go (the round that stops the reply is its last).  masked: each round chooses among the even
-// tokens, as the first row of a masked member's rounds does.
+// tokens, as the first row of a masked member's rounds does.  placed: prompted_session's.
 inline std::vector<int32_t> plain_reply(Engine* e, const std::vector<int32_t>& prompt, flyx_gen_params g, bool masked,
-                                        int rounds, const std::string& what) {
+                                        int rounds, const std::string& what,
+                                        const plan::SessionPlan* placed = nullptr) {
   const auto* api = e->api();
   flyx_plan* plain = round_plan_of(*e, 0);
   const std::vector<uint32_t> mask = masked ? even_tokens(e) : std::vector<uint32_t>();
   int position = 0;
   int32_t first = 0;
-  const auto s = prompted_session(e, prompt, g, what, &position, &first);
+  const auto s = prompted_session(e, prompt, g, what, &position, &first, false, placed);
   std::vector<int32_t> reply{first};
   if (masked) g.mask = mask.data();
   flyx_round_result r{};
@@ -318,7 +322,7 @@ inline TwinTally twin_rounds(Engine* e, const std::vector<RoundMember>& members,
     std::vector<int32_t> drafts;   // a lookup round's
   };
   auto start = [&](Seq& q, const RoundMember& m, const flyx_gen_params& g) {
-    q.s = prompted_session(e, m.prompt, g, what, &q.position, &q.next);
+    q.s = prompted_session(e, m.prompt, g, what, &q.position, &q.next, false, m.placed);
   };
   // A lookup sequence's reply (the member's, else by plain greedy rounds): its rounds are given those tokens as
   // drafts, one in five of them changed, so that a round accepts some of its drafts and rejects the rest.  A sequence
@@ -332,7 +336,8 @@ inline TwinTally twin_rounds(Engine* e, const std::vector<RoundMember>& members,
     const int each = members[i].oracle ? 8 : members[i].given + 1;  // a round's tokens at most (a drafter's: 7 drafts)
     reply[i] = members[i].reply;
     if (reply[i].empty())
-      reply[i] = plain_reply(e, members[i].prompt, greedy_params(), false, (how.rounds + 2) * each, what);
+      reply[i] = plain_reply(e, members[i].prompt, greedy_params(), false, (how.rounds + 2) * each, what,
+                             members[i].placed);
     if (!members[i].oracle) continue;
     oracle[i] = members[i].prompt;  // a draft for position p is oracle[p]
     for (const int32_t t : reply[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
@@ -853,7 +858,8 @@ inline int rounds_in_flight(Engine* e, const std::vector<RoundMember>& members, 
   std::vector<Session*> sessions(n);  // the sessions of the sequences that run together
   for (size_t i = 0; i < n; ++i) {
     for (Seq* q : {&alone[i], &together[i]})
-      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &q->next);
+      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &q->next, false,
+                              members[i].placed);
     sessions[i] = together[i].s.get();
   }
   int launched = 0, same = 0, total = 0;

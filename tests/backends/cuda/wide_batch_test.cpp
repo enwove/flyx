@@ -21,7 +21,7 @@
 //     sequence's own; sixteen sequences that all draft their narrowest chain (32 rows or 64); and five sequences'
 //     rounds launched again while the rounds before are unread, two a sequence in flight (27 rows or 29,
 //     rounds_in_flight).
-//   - The tiny Qwen3, the tiny Qwen3.5's NVFP4 copy and the tiny Gemma 4's NVFP4 copy besides (ModelCase::every):
+//   - The tiny Qwen3, the tiny Qwen3.5's NVFP4 copy and the tiny Gemma 4's NVFP4 copy besides (WideCase::every):
 //     sixteen sequences, three of them lookup rounds of 15 (61 rows).  Two sequences whose own rounds are 32 rows run
 //     one after the other, each what it is alone, its tokens plain decoding's.  A batch of more rows than any round
 //     holds (80), or of more sequences than a round's tables (17), is refused before any sequence's round went out:
@@ -42,225 +42,34 @@
 // (flyx_backend_api::batch_rows), and its engine plans by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "backends/cuda/backend.h"
 #include "core/exec/engine.h"
+#include "tests/backends/cuda/batch_rounds.h"
 #include "tests/common/shared_rounds.h"
-
-extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 using namespace flyx;
 
 namespace {
 
-// A model file and how its engines open it; the rows its rounds of several sequences hold in all.
-struct ModelCase {
-  std::string what;
-  std::string file;                // in the tiny models' directory
-  std::string drafter = "none";    // EngineOptions::drafter
-  std::string drafter_file{};      // EngineOptions::drafter_files' one, beside the file ("": the file's own drafter)
-  std::string activations{};       // EngineOptions::activations ("": as the file has it)
-  std::string options = "wide=1";  // EngineOptions::backend_options
-  std::string lora{};              // EngineOptions::lora_file, a directory beside the file ("": none)
+// A model file as its engines open it (ModelCase; model_rounds opens it with wide rows), and the rows its rounds of
+// several sequences hold in all.
+struct WideCase : ModelCase {
   int batch_rows = FLYX_MAX_WIDE_ROWS;
   // The batches of sixteen sequences, of sequences whose own rounds are wide, and the refused ones too (model_rounds).
   bool every = false;
 };
 
-// A sequence of a round: its prompt and its round's drafts: given (a lookup round: plain decoding's own tokens by its
-// request, one in five changed), else the engine's drafter's (0: plain decoding); its request.  masked: each round's
-// first row chooses among the even tokens only.  oracle: its drafter drafts plain decoding's tokens by its request,
-// one in seven changed (its rounds accept runs of drafts, where a tiny drafter's own are mostly rejected).
-struct Member {
-  std::vector<int32_t> prompt;
-  int drafts = 0;
-  bool given = false;
-  flyx_gen_params g = greedy_params();
-  bool masked = false;
-  bool oracle = false;
-};
-
-// How the members' rounds go out.
-struct Rounds {
-  int rounds = 12;
-  // Every own_every-th round each sequence launches by itself, on its own fused layers, between the rounds with the
-  // others (0: none).
-  int own_every = 0;
-  // The model runs each batch's rows together; else one sequence after the other.
-  bool together = true;
-  // Not empty: the backend refuses every batch, its error naming this, and each sequence then launches its round by
-  // itself.
-  std::string refused{};
-};
-
-// What a model counts of its rounds of several sequences whose rows it ran together: the rounds, their rows, and the
-// rounds it launched from a graph.
-struct Shared {
-  long rounds = 0, rows = 0, graphed = 0;
-};
-
-Shared shared_of(Engine* e) {
-  const cuda::BatchRounds* B = e->bmodel()->batch.get();
-  return B ? Shared{B->launched, B->rows, B->graphed} : Shared{};
-}
-
-// The model's count, from `before` to `after`, of `batches` batches of `rows` rows each, the same sequences and plans
-// every time.  together: it ran every batch's rows together, and rounds of them from the batch's graph where they
-// came BatchRounds::kGraphWarmHits times and more (the launch that captures it); else it ran none so, each batch one
-// sequence after the other.
-void counted(const Shared& before, const Shared& after, int batches, int rows, bool together,
-             const std::string& what) {
-  const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
-  const long graphed = after.graphed - before.graphed;
-  if (together)
-    check(ran == batches && ran_rows == long(batches) * rows &&
-              (batches < int(cuda::BatchRounds::kGraphWarmHits) || graphed > 0),
-          what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + std::to_string(ran) +
-              " of " + std::to_string(batches) + " rounds, " + std::to_string(ran_rows) + " rows; " +
-              std::to_string(graphed) + " of the rounds from a graph)");
-  else
-    check(ran == 0, what + ": the model ran each round's sequences one after the other (" + std::to_string(ran) +
-                        " rounds with their rows together)");
-}
-
-// The engine of a model file on the CUDA backend linked into this program, by the case's backend options (wide rows),
-// with lookup rounds and the drafter's chains; its K/V binary16 on the device, every position read.
-std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
-  EngineOptions opt;
-  opt.backend = "cuda";
-  opt.backend_options = c.options;
-  opt.activations = c.activations;
-  if (!c.lora.empty()) opt.lora_file = dir + "/" + c.lora;
-  opt.max_ctx = 512;
-  opt.prefill_chunk = 16;
-  opt.kv = FLYX_KV_16;
-  opt.kv_ram = 0;
-  opt.kv_method = "exact";
-  opt.speculative = true;
-  opt.drafter = c.drafter;
-  if (!c.drafter_file.empty()) opt.drafter_files = {dir + "/" + c.drafter_file};
-  opt.lookup = opt.lookup_given = true;
-  opt.draft_trees = false;
-  opt.draft_trees_given = true;
-  opt.adaptive = false;
-  opt.adaptive_given = true;
-  auto e = std::make_unique<Engine>();
-  std::string err;
-  if (!e->load(dir + "/" + c.file, opt, &err)) throw std::runtime_error(c.what + ": load: " + err);
-  if (e->api() != flyx_backend_get_api())
-    throw std::runtime_error(c.what + ": the engine took another CUDA backend than the one linked into this test");
-  return e;
-}
-
-// The members' rounds (how), by the driver the tests of such rounds share (twin_rounds): each round a batch of all of
-// them (launch_batch), each by its own plan and request, and before it the same round of each one's twin alone.  What
-// the header says of a sequence and its twin, of plain decoding, and of the model's count of the rounds whose rows it
-// ran together.
-void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& how, const std::string& what) {
-  const auto* api = e->api();
-  const size_t n = members.size();
-  const size_t V = size_t(e->model().desc().vocab);
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  auto of = [](long x, long y) { return std::to_string(x) + " of " + std::to_string(y); };
-  // Each member with its plan, and with plain decoding by its request without the request's limit (a round of one row
-  // after the other, as many as its rounds' rows: all it can say): the tokens from the one its prompt's end chooses
-  // on, which its lookup rounds are given as drafts and its oracle drafts.
-  std::vector<RoundMember> twins;
-  int rows = 0;
-  bool accepts = false, stops = false;
-  bool scores = false;  // a member's rounds have no drafter: its rows of the head's logits are read (head_rows)
-  for (const Member& mb : members) {
-    flyx_gen_params g = mb.g;
-    g.limit = 0;
-    twins.push_back({mb.prompt, mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts),
-                     mb.given ? mb.drafts : 0, mb.g, mb.masked, mb.oracle,
-                     plain_reply(e, mb.prompt, g, mb.masked, how.rounds * (mb.drafts + 1), what)});
-    rows += mb.drafts + 1;
-    accepts = accepts || mb.given || mb.oracle;
-    stops = stops || mb.g.limit > 0;
-    scores = scores || mb.given || mb.drafts == 0;
-  }
-  // A sequence's rows of its last round's logits as the ABI reads them (its first FLYX_MAX_ROWS), where the round
-  // has no drafter and the sequence had not stopped before it (`ended`: a stopped sequence's rows are no round's).
-  std::vector<bool> ended(n, false);
-  auto head_rows = [&](flyx_seq* s, size_t i, std::vector<float>* out) {
-    const bool reads = !ended[i] && (members[i].given || members[i].drafts == 0);
-    const int count = reads ? std::min(members[i].drafts + 1, FLYX_MAX_ROWS) : 0;
-    out->assign(size_t(count) * V, 0.f);
-    for (int row = 0; row < count; ++row)
-      must(api->logits(s, row, out->data() + size_t(row) * V) == 0, "a round's logits");
-  };
-  std::vector<std::vector<float>> la(n), lb(n);  // a round's rows: the twin's, the sequence's
-  int refusals = 0, idle = 0, scored = 0, scored_same = 0;
-  int late = 0;  // the tokens of a sequence's rounds after the one that stopped it
-  TwinRounds twin;
-  twin.rounds = how.rounds;
-  twin.own_every = how.own_every;
-  twin.read = [&](size_t i, bool alone, flyx_seq* s) { head_rows(s, i, alone ? &la[i] : &lb[i]); };
-  twin.round = [&](size_t i, flyx_seq*, const flyx_round_result&, flyx_seq*, const flyx_round_result& b) {
-    if (ended[i]) late += b.n_tokens;
-    for (size_t row = 0; row * V < la[i].size(); ++row, ++scored)
-      scored_same += std::memcmp(la[i].data() + row * V, lb[i].data() + row * V, V * sizeof(float)) == 0;
-    ended[i] = b.stopped != 0;
-  };
-  if (!how.refused.empty())  // (nothing of a refused batch is out: each sequence then launches its round by itself)
-    twin.refused = [&](const std::string& error, const std::vector<flyx_seq*>& seqs) {
-      refusals += error.find(how.refused) != std::string::npos;
-      bool pending = false;
-      for (const flyx_seq* s : seqs) pending = pending || !s->pending.empty();
-      idle += !pending;
-    };
-  std::vector<std::vector<int32_t>> said;
-  const Shared before = shared_of(e);
-  const TwinTally t = twin_rounds(e, twins, twin, what, &said);
-  const Shared after = shared_of(e);
-  int held = 0, held_same = 0;
-  for (size_t i = 0; i < n; ++i) {
-    // (a lookup round's mask is its first row's alone, plain decoding's every token's: not held to it)
-    if (members[i].masked && members[i].drafts > 0) continue;
-    ++held;
-    // All it said: a round of several rows ends past the request's limit where its drafts are accepted past it (the
-    // reply ends after the round, ops/sampling/sampling.h reply_ends), and those tokens too are the ones plain
-    // decoding gives without the limit.
-    const std::vector<int32_t>& plain = twins[i].reply;
-    held_same += said[i].size() <= plain.size() && std::equal(said[i].begin(), said[i].end(), plain.begin());
-  }
-  check(t.total > 0 && t.same == t.total && (!accepts || t.accepted > 0) && (!stops || t.stopped > 0),
-        what + ": each sequence gets what its rounds alone give it (" + of(t.same, t.total) + " ring entries, " +
-            std::to_string(t.accepted) + " drafts accepted, " + std::to_string(t.stopped) + " of a stopped sequence)");
-  if (scores)
-    check(scored > 0 && scored_same == scored,
-          what + ": every row of the head's logits of a round without a drafter is, bit for bit, the row of the "
-                 "sequence's round alone (" + of(scored_same, scored) + " rows)");
-  check(t.states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
-                                of(t.states, long(n)) + " checkpoints, byte for byte)");
-  check(held_same == held && late == 0,
-        what + ": all a sequence said is plain decoding's by its request, a limit of its left out (" +
-            of(held_same, held) + " sequences), and once stopped it says nothing in the rounds after (" +
-            std::to_string(late) + " tokens)");
-  if (!how.refused.empty())
-    check(refusals == t.launched && idle == t.launched && after.rounds == before.rounds,
-          what + ": every batch is refused before a round of it went out (" + of(refusals, t.launched) +
-              " refused naming " + how.refused + ", " + of(idle, t.launched) +
-              " with nothing of a sequence's to read)");
-  else
-    counted(before, after, t.launched, rows, how.together, what);
-}
-
-// A model's rounds of several sequences: of 16 rows and fewer, and of more; where the case says so (ModelCase::every)
-// the batches of sixteen sequences, of sequences whose own rounds are wide, and the refused ones too.
-void model_rounds(const std::string& dir, const ModelCase& c) {
-  auto e = load(dir, c);
+// A model's rounds of several sequences under the backend option wide=1: of 16 rows and fewer, and of more; where the
+// case says so (WideCase::every) the batches of sixteen sequences, of sequences whose own rounds are wide, and the
+// refused ones too.
+void model_rounds(const std::string& dir, const WideCase& c) {
+  auto e = load(dir, c, "wide=1");
   const flyx_bmodel* m = e->bmodel();
   const bool wide = c.batch_rows > FLYX_MAX_ROWS;
   check(m->wide_rows == FLYX_MAX_WIDE_ROWS && m->head_once_rows == c.batch_rows,
@@ -370,10 +179,9 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
 // either way (batch_row_limit).  A batch of fewer rows runs them together; a batch of more runs one sequence after
 // the other, each what it is alone.
 void default_rounds(const std::string& dir) {
-  const ModelCase c{.what = "the backend's own choice of wide rows (the tiny Qwen3.5's NVFP4 copy, no wide option)",
-                    .file = "tiny_nvfp4.flyx",
-                    .options = "",
-                    .batch_rows = FLYX_MAX_ROWS};
+  const WideCase c{{.what = "the backend's own choice of wide rows (the tiny Qwen3.5's NVFP4 copy, no wide option)",
+                    .file = "tiny_nvfp4.flyx"},
+                   FLYX_MAX_ROWS};
   auto e = load(dir, c);
   const int says = e->api()->batch_rows(e->bmodel());
   check(says == c.batch_rows && e->batch_rows() == c.batch_rows,
@@ -399,61 +207,60 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[1];
-  const ModelCase cases[] = {
-      {.what = "bf16 linears (the tiny Qwen3)", .file = "tiny_qwen3.flyx", .every = true},
-      {.what = "NVFP4 linears (the tiny Llama's NVFP4 copy)", .file = "tiny_llama_nvfp4.flyx"},
-      {.what = "packed blocks, 8-bit inputs (the tiny Qwen3 of Q8_0 blocks)", .file = "quant_Q8_0.gguf"},
+  const WideCase cases[] = {
+      {{.what = "bf16 linears (the tiny Qwen3)", .file = "tiny_qwen3.flyx"}, FLYX_MAX_WIDE_ROWS, true},
+      {{.what = "NVFP4 linears (the tiny Llama's NVFP4 copy)", .file = "tiny_llama_nvfp4.flyx"}},
+      {{.what = "packed blocks, 8-bit inputs (the tiny Qwen3 of Q8_0 blocks)", .file = "quant_Q8_0.gguf"}},
       // (the MLP's gate|up and down as one exact SwiGLU on 8-bit inputs: the default of Q4_K blocks, an option of Q8_0)
-      {.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q4_K blocks)",
-       .file = "quant_Q4_K.gguf"},
-      {.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q8_0 blocks, moe_situ=exact)",
-       .file = "quant_Q8_0.gguf",
-       .options = "wide=1,moe_situ=exact"},
-      {.what = "a gated delta net beside attention (the tiny Qwen3.5)", .file = "tiny.flyx"},
-      {.what = "a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)",
-       .file = "tiny_nvfp4.flyx",
-       .every = true},
-      {.what = "a gated delta net of 128-wide heads", .file = "tiny_gdn128.flyx"},
-      {.what = "experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)",
-       .file = "tiny_gpt_oss_hd64.gguf"},
-      {.what = "the MTP layer drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "mtp"},
-      {.what = "the DFlash2 drafter drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "dflash2"},
-      {.what = "an EAGLE-4 drafter", .file = "tiny_eagle4.flyx", .drafter = "eagle4"},
-      {.what = "an EAGLE-4 drafter beside NVFP4 linears", .file = "tiny_eagle4_nvfp4.flyx", .drafter = "eagle4"},
-      {.what = "a DSpine drafter", .file = "tiny_dspine.flyx", .drafter = "dspine"},
-      {.what = "a DFlash drafter", .file = "tiny_dflash.flyx", .drafter = "dflash"},
-      {.what = "a DFlash2 drafter of blocks of 8, its chains drafted in groups",
-       .file = "tiny_block8.flyx",
-       .drafter = "dflash2"},
-      {.what = "a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)",
-       .file = "tiny.flyx",
-       .lora = "peft_qwen35"},
-      {.what = "NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)",
-       .file = "tiny_llama_nvfp4_lora.flyx"},
+      {{.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q4_K blocks)",
+        .file = "quant_Q4_K.gguf"}},
+      {{.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q8_0 blocks, moe_situ=exact)",
+        .file = "quant_Q8_0.gguf",
+        .options = "moe_situ=exact"}},
+      {{.what = "a gated delta net beside attention (the tiny Qwen3.5)", .file = "tiny.flyx"}},
+      {{.what = "a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", .file = "tiny_nvfp4.flyx"},
+       FLYX_MAX_WIDE_ROWS, true},
+      {{.what = "a gated delta net of 128-wide heads", .file = "tiny_gdn128.flyx"}},
+      {{.what = "experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)",
+        .file = "tiny_gpt_oss_hd64.gguf"}},
+      {{.what = "the MTP layer drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "mtp"}},
+      {{.what = "the DFlash2 drafter drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "dflash2"}},
+      {{.what = "an EAGLE-4 drafter", .file = "tiny_eagle4.flyx", .drafter = "eagle4"}},
+      {{.what = "an EAGLE-4 drafter beside NVFP4 linears", .file = "tiny_eagle4_nvfp4.flyx", .drafter = "eagle4"}},
+      {{.what = "a DSpine drafter", .file = "tiny_dspine.flyx", .drafter = "dspine"}},
+      {{.what = "a DFlash drafter", .file = "tiny_dflash.flyx", .drafter = "dflash"}},
+      {{.what = "a DFlash2 drafter of blocks of 8, its chains drafted in groups",
+        .file = "tiny_block8.flyx",
+        .drafter = "dflash2"}},
+      {{.what = "a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)",
+        .file = "tiny.flyx",
+        .lora = "peft_qwen35"}},
+      {{.what = "NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)",
+        .file = "tiny_llama_nvfp4_lora.flyx"}},
       // Gemma 4 (tests/e2e/gguf_test.cpp loads the files so): sliding and global layers, the head's logits capped.
-      {.what = "Gemma 4's E2B and E4B layers, an input of its own for every layer (the tiny Gemma 4 E)",
-       .file = "tiny_gemma4_e.gguf"},
-      {.what = "Gemma 4's assistant drafting, its head clustered (the tiny Gemma 4 E)",
-       .file = "tiny_gemma4_e.gguf",
-       .drafter = "mtp",
-       .drafter_file = "tiny_gemma4_e_assistant"},
+      {{.what = "Gemma 4's E2B and E4B layers, an input of its own for every layer (the tiny Gemma 4 E)",
+        .file = "tiny_gemma4_e.gguf"}},
+      {{.what = "Gemma 4's assistant drafting, its head clustered (the tiny Gemma 4 E)",
+        .file = "tiny_gemma4_e.gguf",
+        .drafter = "mtp",
+        .drafter_file = "tiny_gemma4_e_assistant"}},
       // (its MLPs' down projections read 96 inputs: NVFP4 rows whose K is no multiple of 64, gemm_fp4_rows)
-      {.what = "Gemma 4 with NVFP4 MLPs (the tiny Gemma 4's NVFP4 copy)",
-       .file = "tiny_gemma4_nvfp4.flyx",
-       .activations = "exact",
-       .every = true},
-      {.what = "Gemma 4's assistant drafting (the tiny Gemma 4's NVFP4 copy)",
-       .file = "tiny_gemma4_nvfp4.flyx",
-       .drafter = "mtp",
-       .drafter_file = "tiny_gemma4_assistant",
-       .activations = "exact"},
-      {.what = "Gemma 4 with experts beside every MLP (the tiny Gemma 4 MoE)", .file = "tiny_gemma4_moe.gguf"},
-      {.what = "a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)",
-       .file = "quant_Q8_0.gguf",
-       .activations = "exact",
-       .batch_rows = FLYX_MAX_ROWS},
+      {{.what = "Gemma 4 with NVFP4 MLPs (the tiny Gemma 4's NVFP4 copy)",
+        .file = "tiny_gemma4_nvfp4.flyx",
+        .activations = "exact"},
+       FLYX_MAX_WIDE_ROWS, true},
+      {{.what = "Gemma 4's assistant drafting (the tiny Gemma 4's NVFP4 copy)",
+        .file = "tiny_gemma4_nvfp4.flyx",
+        .drafter = "mtp",
+        .drafter_file = "tiny_gemma4_assistant",
+        .activations = "exact"}},
+      {{.what = "Gemma 4 with experts beside every MLP (the tiny Gemma 4 MoE)", .file = "tiny_gemma4_moe.gguf"}},
+      {{.what = "a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)",
+        .file = "quant_Q8_0.gguf",
+        .activations = "exact"},
+       FLYX_MAX_ROWS},
   };
-  for (const ModelCase& c : cases) {
+  for (const WideCase& c : cases) {
     try {
       model_rounds(dir, c);
     } catch (const std::exception& ex) {
