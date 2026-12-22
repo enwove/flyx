@@ -18,8 +18,9 @@
 // attention_seqs: the sequences in a table the kernel takes by value, each one's bytes those of a launch of its own)
 // where one launch takes them: a gated delta net of dims gdn_round takes, each sequence's rows the ones it takes of
 // one sequence (gdn_rounds_fit; a Mamba-2 block's fused round stays a launch a sequence: gdn_round_seqs' kernels are
-// the delta rule's), and sequences whose caches lie whole on the device, of one format and on the same kernels
-// (attention_seqs_takes).  Elsewhere, and on the generic regions, they are a launch a sequence.
+// the delta rule's), and sequences whose caches lie whole on the device, of one format and on the same kernels, each
+// on the warps and blocks of its own launch (attention_seqs_takes: a GPU's table may give a launch of FP8 caches'
+// rows its own).  Elsewhere, and on the generic regions, they are a launch a sequence.
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"

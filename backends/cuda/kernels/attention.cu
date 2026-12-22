@@ -1457,7 +1457,9 @@ bool attn_seqs_plan(const AttnSeq* seqs, int n, int nh, int nkv, int hd, int win
     if (i && own != *from) return false;
     *from = own;
   }
-  return true;
+  // The rows kernel of one launch runs the default warps and blocks: where a GPU's table gives a sequence's own
+  // launch of it others, the table keeps deciding, and the sequences are a launch each.
+  return *from == INT_MAX || attention_rows_mma_seqs_takes(*t, nh, nkv, hd, window, L);
 }
 }  // namespace
 

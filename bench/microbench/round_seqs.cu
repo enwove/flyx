@@ -8,7 +8,8 @@
 // into float32 rows.  For each: the kernels a layer and us a layer either way (graphs of 6 GDN layers and of 2
 // attention blocks, the mean of REPS replays (200)), and whether the one launch left the bytes that the launches a
 // sequence leave in the output rows ('=', or '!').  A GDN round of more rows than the one kernel takes
-// (gdn_round_fits) has no line.
+// (gdn_round_fits) has no line, nor has an attention that one launch does not take (attention_seqs_takes: FP8 caches
+// under a GPU's table that gives their rows' launch warps and blocks of its own).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -174,10 +175,14 @@ void bench_seqs(int argc, char** argv) {
                   out + size_t(s.first) * qd, qd, part, kRoundSplits, L);
       }
   };
+  auto attn_table = [&](int b) {  // an attention block's sequences
+    std::vector<AttnSeq> t;
+    for (const Seq& s : ss) t.push_back(AttnSeq{s.kv[b], s.P, s.first, s.rows});
+    return t;
+  };
   auto attn_one = [&](float* out) {
     for (int b = 0; b < kAttnBlocks; ++b) {
-      std::vector<AttnSeq> t;
-      for (const Seq& s : ss) t.push_back(AttnSeq{s.kv[b], s.P, s.first, s.rows});
+      const std::vector<AttnSeq> t = attn_table(b);
       attn_prep_seqs(t.data(), seqs, qkv, ld_a, 0, qd, qd + kd, qn, kn, 0.f, 1e-6f, kTheta, kRot, m.nh, m.nkv, m.hd,
                      q, st);
       attention_seqs(t.data(), seqs, q, m.nh, m.nkv, m.hd, scale, nullptr, 0, out, qd, part, kRoundSplits, L);
@@ -200,7 +205,8 @@ void bench_seqs(int argc, char** argv) {
   };
   if (gdn_round_fits(d, rows, ss[0].S[0], s_stride, L))
     line("GDN round", kGdnLayers, gdn_each, gdn_one, y, size_t(total) * vd);
-  line("attention (prep, attend)", kAttnBlocks, attn_each, attn_one, o, size_t(total) * qd);
+  if (attention_seqs_takes(attn_table(0).data(), seqs, m.nh, m.nkv, m.hd, 0, L))
+    line("attention (prep, attend)", kAttnBlocks, attn_each, attn_one, o, size_t(total) * qd);
   CK(cudaStreamDestroy(st));
 }
 

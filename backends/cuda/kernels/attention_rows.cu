@@ -666,6 +666,20 @@ int rows_mma_warps(int rows, int G) {
   return std::max(std::min(SCALED ? kFp8Warps : kLoadWarps, MAX_WARPS), ceil_div(rows * G, 8));
 }
 
+// The warps and blocks of a launch of `rows` rows of FP8 caches: the GPU table's (variants/attention_rows.h, for KV
+// heads whose query heads fill one warp at most) where the loaded code holds that kernel, else the default ones.
+// The same bits either way: a row gets them whatever rows share its block.
+AttentionRowsConfig fp8_rows_config(int nh, int nkv, int rows, const Launch& L) {
+  if (!attention_rows_one_warp(nh, nkv)) return kAttentionRowsDefault;
+  const AttentionRowsConfig cfg = attention_rows_config(opts(L).tuning, rows);
+  const int cc = compiled_arch();
+  auto held = [](bool compiled, AttentionRowsConfig c) { return compiled ? c : kAttentionRowsDefault; };
+  if (cfg.max_warps == 6) return held(rows_mma_compiled<false, 6, 2>(cc), {6, 2});
+  if (cfg.min_blocks == 2) return held(rows_mma_compiled<false, 8, 2>(cc), {8, 2});
+  if (cfg.min_blocks == 1) return held(rows_mma_compiled<false, 8, 1>(cc), {8, 1});
+  return kAttentionRowsDefault;
+}
+
 template <int HD, kv_storage::KvFormat F, int MAX_WARPS, int MIN_BLKS>
 void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
                          const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
@@ -696,10 +710,11 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   pick(std::false_type{});
 }
 
-// The sequences' rows on the default warps and blocks: a sequence's blocks hold the rows its own launch's hold, and
-// run the warps rows_mma_warps gives the launch's most rows of a sequence.  A sequence of that many rows runs the
-// warps of its own launch; one of fewer rows as many or more, the ones past its rows' columns loading (binary16
-// caches: kLoadWarps in either launch, all the default kernel has).
+// The sequences' rows on the default warps and blocks, which each sequence's own launch runs too
+// (attention_rows_mma_seqs_takes): a sequence's blocks hold the rows its own launch's hold, and run the warps
+// rows_mma_warps gives the launch's most rows of a sequence.  A sequence of that many rows runs the warps of its own
+// launch; one of fewer rows as many or more, the ones past its rows' columns loading (binary16 caches: kLoadWarps in
+// either launch, all the default kernel has).
 template <int HD, kv_storage::KvFormat F>
 void launch_rows_mma_seqs(const AttnSeqs& t, const float* q, int nh, int nkv, float scale, float* partial, int splits,
                           const Launch& L, int from, int window) {
@@ -745,24 +760,18 @@ void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool c
                      const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
                      const TreeRows* tree, const SplitWindow& sw, int window) {
   if constexpr (F == kv_storage::KvFormat::fp8) {
-    if (!sw.state && attention_rows_one_warp(nh, nkv)) {
-      // The table's configuration where the loaded code holds it (every one a picked table names): the same bits as
-      // the default's, which a row gets whatever rows share its block.
-      const auto cfg = attention_rows_config(opts(L).tuning, rows);
-      const int cc = compiled_arch();
-      if (cfg.max_warps == 6) {
-        if (rows_mma_compiled<false, 6, 2>(cc))
-          return launch_rows_mma_cfg<HD, F, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                  pos_add, from, tree, sw, window);
-      } else if (cfg.min_blocks == 2) {
-        if (rows_mma_compiled<false, 8, 2>(cc))
-          return launch_rows_mma_cfg<HD, F, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                  pos_add, from, tree, sw, window);
-      } else if (cfg.min_blocks == 1) {
-        if (rows_mma_compiled<false, 8, 1>(cc))
-          return launch_rows_mma_cfg<HD, F, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                  pos_add, from, tree, sw, window);
-      }
+    if (!sw.state) {
+      // The table's configuration where the loaded code holds it (every one a picked table names).
+      const AttentionRowsConfig cfg = fp8_rows_config(nh, nkv, rows, L);
+      if (cfg.max_warps == 6)
+        return launch_rows_mma_cfg<HD, F, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                pos_add, from, tree, sw, window);
+      if (cfg.min_blocks == 2)
+        return launch_rows_mma_cfg<HD, F, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                pos_add, from, tree, sw, window);
+      if (cfg.min_blocks == 1)
+        return launch_rows_mma_cfg<HD, F, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                pos_add, from, tree, sw, window);
     }
   }
   launch_rows_mma_cfg<HD, F, kMaxWarps, kAttentionRowsDefault.min_blocks>(
@@ -793,6 +802,20 @@ bool attention_rows_mma_takes(const KvRef& kv, int nh, int nkv, int hd, int wind
   return hd == 32 || hd == 64 || hd == 128 || hd == 256 || (hd == 512 && !kv.scaled());
 }
 
+bool attention_rows_mma_seqs_takes(const AttnSeqs& seqs, int nh, int nkv, int hd, int window, const Launch& L) {
+  for (int i = 0; i < kRoundSeqs; ++i) {
+    if (!seqs.e[i].rows) continue;
+    const KvRef kv = seqs.kv(i);
+    if (!attention_rows_mma_takes(kv, nh, nkv, hd, window)) return false;
+    if (!kv.fp8()) continue;
+    // (the sequence's own launch: a GPU's table decides its warps and blocks)
+    const AttentionRowsConfig own = fp8_rows_config(nh, nkv, seqs.e[i].rows, L);
+    if (own.max_warps != kAttentionRowsDefault.max_warps || own.min_blocks != kAttentionRowsDefault.min_blocks)
+      return false;
+  }
+  return true;
+}
+
 bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra,
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree, const SplitWindow& sw, int window) {
@@ -817,8 +840,7 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
 
 bool attention_rows_mma_seqs(const AttnSeqs& seqs, const float* q, int nh, int nkv, int hd, float scale,
                              float* partial, int splits, const Launch& L, int from, int window) {
-  for (int i = 0; i < kRoundSeqs; ++i)
-    if (seqs.e[i].rows > 0 && !attention_rows_mma_takes(seqs.kv(i), nh, nkv, hd, window)) return false;
+  if (!attention_rows_mma_seqs_takes(seqs, nh, nkv, hd, window, L)) return false;
   switch (hd) {
   case 32: launch_rows_mma_seqs<32>(seqs, q, nh, nkv, scale, partial, splits, L, from, window); break;
   case 64: launch_rows_mma_seqs<64>(seqs, q, nh, nkv, scale, partial, splits, L, from, window); break;

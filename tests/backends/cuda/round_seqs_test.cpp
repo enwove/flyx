@@ -27,6 +27,11 @@
 //     so have sequences that keep a low-bit copy of their K/V (--kv-method auto): three or four kernels a sequence
 //     and attention layer (rotary and the K/V append, the attention's one or two, their sum), and the gated delta
 //     net's round still once for all of them.
+//   - A launch a sequence where a GPU's table decides a sequence's own launch: a table may give a launch of FP8
+//     caches' rows on the tensor-core rows kernel warps and blocks of its own, which the launch of several sequences
+//     does not run.  Under the RTX 5070 Ti's table, which has them for every row count (named, tuning=rtx5070ti, so
+//     that the rule is held on every GPU that table's kernels run on), the round's attention is a launch a sequence;
+//     the one launch of FP8 caches is counted without a table (tuning=defaults: the default warps and blocks).
 // The models: the tiny Qwen3.5 (gated delta nets beside attention, bf16 linears) with its K/V binary16, FP8 and
 // NVFP4, its attention's rows on the float32 kernels and split with the tensor-core rows kernel
 // (rows_attention_from=16), its gated delta nets' round without clusters (gdn_round_cluster=0) and off the fused
@@ -350,6 +355,37 @@ void host_beside(const std::string& dir) {
             " for two sequences on the device alone)");
 }
 
+// A GPU's table that gives a launch of FP8 caches' rows on the tensor-core rows kernel warps and blocks of its own
+// (variants/attention_rows.h; the RTX 5070 Ti's, named): each sequence's own launch runs them and the launch of
+// several sequences the default ones, so the table keeps the round's attention a launch a sequence; a gated delta
+// net's round is one launch where the table's fused round takes the sequences' rows (*: where it does not).  A build
+// without that table's kernels for the loaded code refuses the name: there the rounds are passed over.
+void table_rows(const std::string& dir) {
+  const ModelCase c{.what = "FP8 K/V under a table with warps and blocks for the rows kernel (tuning=rtx5070ti, the "
+                            "tiny Qwen3.5)",
+                    .file = "tiny.flyx",
+                    .options = "tuning=rtx5070ti,rows_attention_from=16",
+                    .kv = FLYX_KV_FP8};
+  std::unique_ptr<Engine> e;
+  try {
+    e = load(dir, c);
+  } catch (const std::runtime_error& refused) {
+    if (std::string(refused.what()).find("is not compiled for") == std::string::npos) throw;
+    std::printf("  (this build has no kernels of table rtx5070ti for the loaded code: a round's attention under a "
+                "table's warps and blocks is not checked here)\n");
+    return;
+  }
+  const Requests q;
+  batch_rounds(e.get(), q.fourteen(), Rounds{},
+               c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
+  std::vector<Counted> all = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what);
+  const std::vector<std::vector<RowsPass>> k = split_passes(e.get(), all, c.what);
+  check(k[0][0].attn > 0 && counts_hold(k, true),
+        c.what + ": each further sequence of a round launches three or four kernels for each of the " +
+            std::to_string(k[0][0].attn) + " attention layers, and three for a gated delta net off the table's "
+            "fused round (*) (" + listed(k) + ")");
+}
+
 // More than FLYX_MAX_ROWS rows in all (the backend option wide=1): the rows' nodes on the generic regions.
 void wide_round(const std::string& dir) {
   const ModelCase c{.what = "more than FLYX_MAX_ROWS rows in all (wide=1, the tiny Qwen3.5)",
@@ -382,7 +418,12 @@ int main(int argc, char** argv) {
       {{.what = "the tiny Qwen3.5, attention split with the rows kernel (" + cut + ")",
         .file = "tiny.flyx",
         .options = cut}},
-      {{.what = "the tiny Qwen3.5, FP8 K/V (" + cut + ")", .file = "tiny.flyx", .options = cut, .kv = FLYX_KV_FP8}},
+      // (no GPU's table: a table may give a sequence's own launch of FP8 caches' rows warps and blocks of its own, and
+      // the round's attention is then a launch a sequence: table_rows)
+      {{.what = "the tiny Qwen3.5, FP8 K/V (tuning=defaults, " + cut + ")",
+        .file = "tiny.flyx",
+        .options = "tuning=defaults," + cut,
+        .kv = FLYX_KV_FP8}},
       {{.what = "the tiny Qwen3.5, NVFP4 K/V", .file = "tiny.flyx", .kv = FLYX_KV_NVFP4}},
       {{.what = "the tiny Qwen3.5, the gated delta net's round without clusters (gdn_round_cluster=0)",
         .file = "tiny.flyx",
@@ -422,6 +463,7 @@ int main(int argc, char** argv) {
   const std::pair<const char*, void (*)(const std::string&)> others[] = {
       {"a low-bit copy beside the K/V", copy_kept},
       {"K/V in host memory beside K/V on the device", host_beside},
+      {"FP8 K/V under a table with warps and blocks for the rows kernel", table_rows},
       {"more than FLYX_MAX_ROWS rows in all", wide_round},
   };
   for (const auto& [what, run] : others) {

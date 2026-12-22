@@ -287,8 +287,9 @@ static_assert(sizeof(AttnSeqs) <= 784, "AttnSeqs: 1 KB of parameters with a kern
 static_assert(FLYX_MAX_WIDE_ROWS <= UINT8_MAX, "AttnSeqs: a round's rows in 8 bits");
 // Whether one launch takes the sequences' attention: sequences and caches the table holds (AttnSeqs), all on the same
 // kernels (attention_split's choice for each: its `from`, the per-head kernel only on binary16 caches whose ring keeps
-// no first positions).  Elsewhere each sequence is a launch of its own (attn_prep, attention), and attention_seqs
-// throws std::invalid_argument; attn_prep_seqs throws it for sequences the table does not hold.
+// no first positions), the tensor-core rows kernel among them on the warps and blocks of each sequence's own launch
+// (attention_rows_mma_seqs_takes).  Elsewhere each sequence is a launch of its own (attn_prep, attention), and
+// attention_seqs throws std::invalid_argument; attn_prep_seqs throws it for sequences the table does not hold.
 bool attention_seqs_takes(const AttnSeq* seqs, int n, int nh, int nkv, int hd, int window, const Launch& L);
 // mrope: the layer's sections and YaRN (no positions of its own: pos_3d null); bias, v_eps, rope: attn_prep's.
 void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
@@ -299,9 +300,14 @@ void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_
 void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                     const Launch& L, int window = 0, const float* sinks = nullptr, bool q8 = false);
+// The sequences attention_rows_mma_seqs takes: a shape and caches attention_rows_mma takes, and each sequence's rows
+// on the default warps and blocks in a launch of its own, which are the ones this launch runs.  A GPU's table may
+// give a launch of FP8 caches' rows others (KernelOptions::tuning, variants/attention_rows.h: the same bits): the
+// table keeps deciding, and such sequences are a launch each.
+bool attention_rows_mma_seqs_takes(const AttnSeqs& seqs, int nh, int nkv, int hd, int window, const Launch& L);
 // attention_rows_mma for the sequences' rows of `from` active keys or more, a row's blocks, warps and parts those of
-// a launch of its sequence alone at the default blocks (the same bits); false (nothing launched): a shape or a cache
-// attention_rows_mma_takes refuses.
+// a launch of its sequence alone (the same bits); false (nothing launched): sequences attention_rows_mma_seqs_takes
+// refuses.
 bool attention_rows_mma_seqs(const AttnSeqs& seqs, const float* q, int nh, int nkv, int hd, float scale,
                              float* partial, int splits, const Launch& L, int from, int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple

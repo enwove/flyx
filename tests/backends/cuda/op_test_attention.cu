@@ -4333,25 +4333,50 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
 }
 
 // What one launch does not take: attention_seqs_takes says so, and attention_seqs refuses the table; attn_prep_seqs
-// refuses what the kernels' table does not hold.
+// refuses what the kernels' table does not hold.  Among it the sequences whose own launch of the tensor-core rows
+// kernel a GPU's table gives warps and blocks of its own (variants/attention_rows.h: FP8 caches; the RTX 5070 Ti's
+// table, named, has them for every row count of a round): the table keeps deciding, the kernels it names are the ones
+// such a sequence's own launch runs, and without that kernel, or on binary16 caches, one launch takes the sequences.
 void seqs_refusals() {
   const int nh = 8, nkv = 2, hd = 64, w = nh * hd, ld = w + 2 * nkv * hd;  // [q | k | v]
   const auto fp16 = kv_storage::KvFormat::binary16, fp8 = kv_storage::KvFormat::fp8;
   SeqsCache a = seqs_cache(64, nkv, hd, fp16, 0), b = seqs_cache(64, nkv, hd, fp16, 0);
-  SeqsCache e = seqs_cache(64, nkv, hd, fp8, 0);
+  SeqsCache e = seqs_cache(64, nkv, hd, fp8, 0), f = seqs_cache(64, nkv, hd, fp8, 0);
   DevParams* P = params(8);
   constexpr int kRows = 2 * FLYX_MAX_ROWS, kSplits = 64;
   float *q = dev<float>(size_t(kRows) * w), *out = dev<float>(size_t(kRows) * w), *qkv = dev<float>(size_t(kRows) * ld);
   float* part = dev<float>(attention_partial_floats(kRows, nh, hd, kSplits));
-  auto takes = [&](const std::vector<AttnSeq>& t, int window = 0) {
-    const bool ok = attention_seqs_takes(t.data(), int(t.size()), nh, nkv, hd, window, TL);
+  auto takes = [&](const std::vector<AttnSeq>& t, int window = 0, const Launch& L = TL) {
+    const bool ok = attention_seqs_takes(t.data(), int(t.size()), nh, nkv, hd, window, L);
     bool thrown = false;
     try {
-      attention_seqs(t.data(), int(t.size()), q, nh, nkv, hd, 0.125f, nullptr, 0, out, w, part, kSplits, TL, window);
+      attention_seqs(t.data(), int(t.size()), q, nh, nkv, hd, 0.125f, nullptr, 0, out, w, part, kSplits, L, window);
     } catch (const std::invalid_argument&) {
       thrown = true;
     }
     return ok && !thrown ? 1 : !ok && thrown ? 0 : -1;  // -1: the two disagree
+  };
+  // The launches under that table, with the rows kernel and without it.  held: the loaded code has the table's
+  // kernels (a release build compiles them into the code a GPU of that table runs); elsewhere a sequence's own
+  // launch runs the default ones under the table too, and one launch takes the sequences.
+  KernelOptions tabled = opts(TL);
+  tabled.tuning = gemm_tuning_named("rtx5070ti");
+  KernelOptions grouped = tabled;
+  grouped.rows_mma = false;
+  Launch table_L = TL, grouped_L = TL;
+  table_L.opt = &tabled;
+  grouped_L.opt = &grouped;
+  const bool held = gemm_tuning_compiled_for(tabled.tuning, compiled_arch());
+  const int tabled_fp8 = held ? 0 : 1;
+  // The kernels a sequence's own launch of 3 rows of a cache runs.
+  cudaStream_t cap;
+  CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+  auto own = [&](const KvRef& kv, const Launch& L) {
+    Launch on = L;
+    on.st = cap;
+    return launched_kernels(cap, [&] {
+      attention(q, kv, nh, nkv, hd, 3, true, 0, 0.125f, P, nullptr, 0, out, w, part, kSplits, on);
+    });
   };
   auto preps = [&](const std::vector<AttnSeq>& t) {  // whether attn_prep_seqs takes the table
     try {
@@ -4367,6 +4392,7 @@ void seqs_refusals() {
     return s;
   };
   const AttnSeq s0{a.kv, P, 0, 2}, s1{b.kv, P, 2, 3};
+  const AttnSeq e0{e.kv, P, 0, 2}, e1{f.kv, P, 2, 3};
   std::vector<AttnSeq> many;
   for (int i = 0; i <= kRoundSeqs; ++i) many.push_back(AttnSeq{a.kv, P, i, 1});
   static uint32_t codes[1];
@@ -4394,6 +4420,11 @@ void seqs_refusals() {
       {"a sequence of more than 16 rows", takes({AttnSeq{a.kv, P, 0, FLYX_MAX_ROWS + 1}}), 0},
       {"a first row past 255", takes({s0, AttnSeq{b.kv, P, UINT8_MAX + 1, 3}}), 0},
       {"more than 16 sequences", takes(many), 0},
+      {"two sequences of FP8 caches", takes({e0, e1}), 1},
+      {"FP8 caches whose rows' launch a GPU's table gives warps and blocks of its own (rtx5070ti)",
+       takes({e0, e1}, 0, table_L), tabled_fp8},
+      {"FP8 caches under that table, the tensor-core rows kernel off", takes({e0, e1}, 0, grouped_L), 1},
+      {"binary16 caches under that table", takes({s0, s1}, 0, table_L), 1},
       {"the prep of two sequences of one format", preps({s0, s1}), 1},
       {"the prep of caches of two formats", preps({s0, AttnSeq{e.kv, P, 2, 3}}), 0},
       {"the prep of a cache with a low-bit copy", preps({s0, with(s1, [](KvRef& kv) { kv.kq = codes; })}), 0},
@@ -4405,9 +4436,18 @@ void seqs_refusals() {
     std::printf("  %-4s %s: %s\n", ok ? "ok" : "FAIL", k.what, k.want ? "taken" : "refused");
     g_fail += !ok;
   }
+  // What the table decides is the kernels of a sequence's own launch: others than without the table for FP8 caches
+  // (where the loaded code holds them), the same for binary16 ones.
+  const bool other = own(e.kv, table_L) != own(e.kv, TL), same16 = own(a.kv, table_L) == own(a.kv, TL);
+  const bool decides = tabled.tuning >= 0 && other == held && same16;
+  std::printf("  %-4s under that table a sequence's own launch runs %s kernels on FP8 caches, and its own on binary16 "
+              "ones\n", decides ? "ok" : "FAIL", held ? "the table's" : "the default");
+  g_fail += !decides;
+  CK(cudaStreamDestroy(cap));
   free_cache(a);
   free_cache(b);
   free_cache(e);
+  free_cache(f);
   CK(cudaDeviceSynchronize());
   for (void* p : std::initializer_list<void*>{P, q, out, qkv, part}) CK(cudaFree(p));
 }
