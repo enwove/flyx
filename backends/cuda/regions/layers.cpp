@@ -4576,6 +4576,13 @@ struct MoeRun {
   // every expert call's widths as they were.
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
+  // The layer's expert cache (paged_experts).  In a round of a latent block, its copies run beside what this stream
+  // does between the router and the experts' GEMMs (latent_down, and the MLP beside the experts): the plan right after
+  // the router (route), the copies on the gather stream, which paged_experts waits for.  The same kernels in the same
+  // order on the cache's tables; the work beside them reads none of what they write.
+  const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
+  const bool cache_beside = cache_runs && latent && ps.round && !ps.batch && s->m->opt.expert_overlap &&
+                            s->gather_side.st && st == s->st;
   float* const gu_out = fuse_act ? rv.b.moe_act : rv.b.moe_gu;  // the gate|up GEMM's: activations [I], or its rows
   const int gu_ld = fuse_act ? I : 2 * I;
   const int ldu = s->m->need.lora;
@@ -4949,6 +4956,9 @@ void MoeRun::route() {
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
+  if (cache_beside)
+    expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
+                        s->gather_side.join);
   residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
   if (latent) {
     // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
@@ -5186,9 +5196,11 @@ void MoeRun::paged_experts() {
   // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
   // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
   // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
-  // wait (moe_bank_down) starts after that kernel's, so after the copies.  A pass of more pairs than a plan takes reads
-  // the experts where they are.
-  if (f.paged_cache && R * K <= kExpertCachePairs) {
+  // wait (moe_bank_down) starts after that kernel's, so after the copies.  Copies made beside (cache_beside, route)
+  // are waited for here, before that kernel.  A pass of more pairs than a plan takes reads the experts where they are.
+  if (cache_beside) {
+    CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));
+  } else if (cache_runs) {
     expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
     expert_cache_fill(*f.paged_cache, st);
   }

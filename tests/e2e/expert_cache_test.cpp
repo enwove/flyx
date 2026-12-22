@@ -7,7 +7,7 @@
 // layers, with each expert read at its own address, and beside residents without a host copy.  The backend's counters
 // say that the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
 // (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
-// rounds run from their graph.
+// rounds run from their graph, and so do an MTP reply's with the cache live.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +44,7 @@ struct Model {
   bool cpu = true;      // expert_hybrid=1 loads (squared-ReLU experts have no CPU path)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
   bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
+  bool latent = false;    // its MoE blocks run on latent rows (a cache's copies beside the block's projections)
 };
 
 EngineOptions options(const std::string& extra, int experts, const std::string& drafter = "none") {
@@ -385,13 +386,16 @@ void served(const Model& m, const std::string& what) {
 }
 
 // A reply's rounds run from their graph: the room a session keeps for its graphs counts the cache's kernels ahead of
-// each cached block's GEMMs, which the rounds the load counted ran without (no decode plan was bound yet).  Plain
-// rounds alone (no lookup), so the room holds their graph and no other; no gathers, whose flags would have the rounds
-// counted again.
-void graphed(const Model& m, const std::string& what) {
-  EngineOptions o = options("expert_gather=0", m.experts);
+// each cached block's GEMMs, and a latent block's branches to its copies beside them (expert_overlap=1), which the
+// rounds the load counted ran without (no decode plan was bound yet).  Plain rounds alone (no lookup), so the room
+// holds their graph and no other; no gathers, whose flags would have the rounds counted again.  And the MTP layer's
+// rounds (mtp), with the cache live on the target's layers (the MTP layer's experts are part of the drafter's weights,
+// whose draft steps replace none).
+void graphed(const Model& m, const std::string& what, bool mtp = false) {
+  EngineOptions o = options("expert_gather=0", m.experts, mtp ? "mtp" : "none");
   o.lookup = false;
   o.lookup_given = true;
+  if (mtp && !m.sidecar.empty()) o.drafter_files = {m.sidecar};
   auto engine = load(m, o, what);
   Engine& e = *engine;
   auto s = std::make_unique<Session>(&e);
@@ -400,10 +404,10 @@ void graphed(const Model& m, const std::string& what) {
   (void)reply(*s, request(prompt_of(16, 44, 9), 32, false));
   flyx_graph_stats g{};
   require(e.api()->graph_stats && e.api()->graph_stats(s->seq(), &g) == 0, what + ": graph_stats");
-  check(g.from_graph > 2 * g.without_graph,
-        what + ": a reply's rounds from their graph: " + std::to_string(g.from_graph) + " from it, " +
-            std::to_string(g.without_graph) + " without (" + std::to_string(g.held) + " of " +
-            std::to_string(g.room) + " bytes held)");
+  const std::string rounds = std::to_string(g.from_graph) + " from it, " + std::to_string(g.without_graph) +
+                             " without (" + std::to_string(g.held) + " of " + std::to_string(g.room) + " bytes held)";
+  std::printf("%s: a reply's rounds: %s\n", what.c_str(), rounds.c_str());
+  check(g.from_graph > 0 && g.without_graph == 0, what + ": a reply's rounds from their graph: " + rounds);
 }
 
 struct Case {
@@ -424,6 +428,8 @@ void model_cases(const Model& m, const char* only) {
                                    // Rounds no table kernel takes: each expert at its own address, a slot's through
                                    // its host copy (the slot may hold another by then).
                                    {"moe_tables=0", Case::kCache},
+                                   // A latent block's copies in line, before its experts.
+                                   {"expert_overlap=0", Case::kCache},
                                    // The CPU computes the cold experts it has kernels for; the others are cached.
                                    {"expert_hybrid=1", Case::kEither}};
   if (only) cases = {{only, Case::kEither}};
@@ -440,7 +446,9 @@ void model_cases(const Model& m, const char* only) {
     served(m, m.name + ", " + std::to_string(m.experts) + " experts a layer, a server's requests");
   }
   for (const Case& c : cases) {
-    if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits)) continue;
+    if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits) ||
+        (c.options == "expert_overlap=0" && !m.latent))
+      continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
     auto e = load(m, options(c.options, m.experts), what);
@@ -492,6 +500,7 @@ void model_cases(const Model& m, const char* only) {
     if (mtp && !m.sidecar.empty()) o.drafter_files = full.drafter_files = {m.sidecar};
     auto e = load(m, o, what);
     check(same_replies(conversations(*e), want), what + ": plain decoding's replies");
+    if (mtp) graphed(m, what, /*mtp=*/true);
     const auto s = stats_of(*e);
     check(s.layers > 0 && s.fills > 0, what + ": rounds replaced experts (" + counted(s) + ")");
     // (A verifying round's rows route to more experts than a layer has slots: the rest are read where they are.)
@@ -521,9 +530,9 @@ int main(int argc, char** argv) {
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true, true},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
-         false},
+         false, false, true, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
-         false},
+         false, false, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);

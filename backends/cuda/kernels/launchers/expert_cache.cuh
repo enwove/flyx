@@ -59,6 +59,17 @@ void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cu
 // The last plan's copies, read by the shaders from mapped host memory, in one launch of `blocks` blocks
 // (0: kExpertCacheFillBlocks); none: every block leaves at once.
 constexpr int kExpertCacheFillBlocks = 128;
+// Copies made beside other work on the device (a latent block's projections): fewer blocks, which reach the same rate
+// (16 to 256 blocks alike on the bus) and leave the SMs to that work.
+constexpr int kExpertCacheBesideBlocks = 32;
 void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0);
+
+// A latent block's round: the plan on `st` (its end recorded on `fork`), then the copies on `side`, beside what `st`
+// runs next, and `join` recorded after them, which the block's first expert GEMM waits for.  A graph captured over
+// such rounds gains kExpertCacheBesideForks branches a block: the plan's to the copies, and the copies' to what `side`
+// runs next (the next block's copies).
+constexpr size_t kExpertCacheBesideForks = 2;
+void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
+                         cudaEvent_t fork, cudaEvent_t join);
 
 }  // namespace flyx::cuda

@@ -206,11 +206,15 @@ a host copy keeps its place. Other layers run as [routed experts](#routed-expert
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the layer's
 slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
 rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
-for all of them. Both are nodes of the round's captured graph, whose addresses do not change; the room kept for the
-round graphs counts them for every MoE block whose layer may take the cache, also in a graph counted before a layout
-gave its layer one (at load, say). Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are
-read from host memory. Rounds of one session or of several at once, and prompt passes, follow one another on the GPU
-while a cache is live.
+for all of them. In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
+on a second stream (32 blocks) beside the block's `latent_down` and the MLP beside its experts, which read none of
+what they write; the experts' first GEMM waits for them (`expert_overlap=0`: in line, before it). Both are nodes of
+the round's captured graph, whose addresses do not change; the room kept for the round graphs counts them, and the
+two branches a latent block's copies add (the plan's to them, theirs to the next block's), for every MoE block whose
+layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
+experts to, also in a graph counted before a layout gave its layer one (at load, say).
+Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory. Rounds of one
+session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
 
 **Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
 for the rounds and brings its object table to what the slots hold: two experts that changed places swap names, keys
@@ -254,10 +258,20 @@ resident is a slot (`expert_cache_static=0`) and the prior has no weight (`exper
 0.96 and 2.3 experts a layer on the three models.
 
 On an RTX 5090 32 GB (PCIe 4.0 x16, driver 595.112.13, Linux), Mistral 5 NemoChonk Nano MXFP4 decodes slower with
-the cache: 142.7 tok/s (270 of 512 experts a layer, 94.9% of the routed experts on the device) against 153 to 156
-without it (`expert_cache_mb=0` with `FLYX_DECODE_EXPERTS=400`, with graphs and without), in `flyx bench --no-spec`
-on 4 chat prompts of 256 tokens at `--ctx 16384`, two interleaved runs. Without the cache the layout gives its hot
-layers up to 400 experts, where the cache gives every layer the same part.
+the cache: 142.7 tok/s (270 of 512 experts a layer, 94.9% of the routed experts on the device) against 153.3 without
+it (155.8 with `--backend-opt graphs=0` added), medians of two interleaved runs of these commands on the first 4
+prompts of `bench/prompts/chat_short.jsonl`, 256 tokens each:
+
+```sh
+flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --no-spec --prompts bench/prompts/chat_short.jsonl \
+  --limit 4 -n 256 --ignore-eos --ctx 16384 --backend-opt expert_overlap=0
+FLYX_DECODE_EXPERTS=400 flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --no-spec \
+  --prompts bench/prompts/chat_short.jsonl --limit 4 -n 256 --ignore-eos --ctx 16384 --backend-opt expert_cache_mb=0
+```
+
+Without the cache the layout gives its hot layers up to 400 experts, where the cache gives every layer the same part.
+With `expert_overlap=0` a latent block's missing experts are copied in line, before its experts' first GEMM; the
+default, with the copies beside the block's projections, is not measured on that card yet.
 
 `cuda_op_test --filter expert_cache_rate` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from

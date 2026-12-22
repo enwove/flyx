@@ -170,4 +170,13 @@ void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks) 
       t.copies, t.copy, uint32_t(t.bytes / 16));
 }
 
+void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
+                         cudaEvent_t fork, cudaEvent_t join) {
+  expert_cache_plan(t, ids, pairs, st);
+  if (cudaEventRecord(fork, st) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)
+    throw std::runtime_error("expert_cache_beside: the copies' fork");
+  expert_cache_fill(t, side, kExpertCacheBesideBlocks);
+  if (cudaEventRecord(join, side) != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' join");
+}
+
 }  // namespace flyx::cuda

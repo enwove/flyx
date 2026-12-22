@@ -283,7 +283,9 @@ struct BackendOptions {
   int eagle4_beam = 4, eagle4_steps = 0;
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
   bool expert_gather = true;
-  bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
+  // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
+  // copies beside its projections (else right before its experts' GEMMs).
+  bool expert_overlap = true;
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
   // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
   // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
@@ -734,6 +736,7 @@ struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE blocks whose rounds ran the expert cache when bytes was counted
+  size_t beside_at_count = 0;     // ... of them, latent blocks (whose rounds fork the cache's copies)
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again

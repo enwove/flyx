@@ -8949,6 +8949,46 @@ void test_expert_cache_turn_beside_a_capture() {
   cache.dirty = false;
 }
 
+// Rounds of latent blocks whose cache copies run beside their projections (expert_cache_beside, as moe_layer's): a
+// graph captured over n of them has 2n - 1 branches, within the kExpertCacheBesideForks a block that the round graphs'
+// room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
+void test_expert_cache_beside_forks() {
+  constexpr int kBlocks = 6;
+  uint8_t* scratch = nullptr;
+  CK(cudaMalloc(&scratch, 4096));
+  ExpertCacheTables t;
+  t.head = reinterpret_cast<ExpertCacheHead*>(scratch);
+  t.copies = reinterpret_cast<int32_t*>(scratch + 1024);
+  t.copy = reinterpret_cast<ExpertCacheCopy*>(scratch + 2048);
+  t.experts = 8;
+  t.bytes = size_t(1) << 20;
+  const int* ids = reinterpret_cast<const int*>(scratch + 3072);
+  cudaStream_t st = nullptr, side = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+  CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+  cudaGraph_t graph = nullptr;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  for (int b = 0; b < kBlocks; ++b) {
+    expert_cache_beside(t, ids, 2, st, side, fork, join);
+    CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
+    CK(cudaStreamWaitEvent(st, join, 0));
+    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its first expert GEMM)
+  }
+  CK(cudaStreamEndCapture(st, &graph));
+  const GraphSize size = graph_size(graph, graph_prices(120));
+  EXPECT(size.forks == 2 * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
+  (void)cudaGraphDestroy(graph);
+  (void)cudaEventDestroy(fork);
+  (void)cudaEventDestroy(join);
+  (void)cudaStreamDestroy(st);
+  (void)cudaStreamDestroy(side);
+  (void)cudaFree(scratch);
+  (void)cudaGetLastError();
+}
+
 // A slot's expert must be there to read again once another took its place: a resident whose host copy goes when it
 // moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.
 void test_expert_cache_seeds_no_single_copy() {
@@ -11157,6 +11197,7 @@ int main() {
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
   run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
   run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
+  run("test_expert_cache_beside_forks", test_expert_cache_beside_forks);
   run("test_expert_cache_seeds_no_single_copy", test_expert_cache_seeds_no_single_copy);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_settled_weights_stay_as_the_whole_publish_leaves_them",

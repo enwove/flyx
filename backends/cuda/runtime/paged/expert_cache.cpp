@@ -87,6 +87,29 @@ bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {
   });
 }
 
+// The most slots expert_cache_mb leaves a layer: its share of the bytes, by every layer with tables.
+int64_t most_slots(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l) {
+  if (m->opt.expert_cache_mb <= 0) return INT32_MAX;
+  int64_t cached_layers = 0;
+  for (const ExpertCacheLayer& x : c.layers) cached_layers += x.tables.head != nullptr;
+  return std::min<int64_t>(INT32_MAX, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
+}
+
+int fixed_percent(const flyx_bmodel* m) { return std::clamp(m->opt.expert_cache_static, 0, 100); }
+
+// The slots the options leave a layer with `residents` experts on the device, `candidates` of them with a host copy
+// they keep: expert_cache_static's part of the residents, the hottest, keeps its place, within most_slots.
+int64_t slots_left(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, int64_t residents,
+                   int64_t candidates) {
+  return std::min(std::max<int64_t>(0, candidates - residents * fixed_percent(m) / 100), most_slots(m, c, l));
+}
+
+// Whether the options leave a layer top-k slots at the most residents it can have (all of its experts but one).
+bool slots_can_serve(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, const ExpertLayer& el) {
+  const int64_t most = int64_t(el.n_experts) - 1;
+  return slots_left(m, c, l, most, most) >= std::max(1, el.top_k);
+}
+
 }  // namespace
 
 ExpertCacheState::~ExpertCacheState() {
@@ -160,13 +183,7 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     // A slot's expert must be there to read again once another took its place.
     if (on_host && (!rec.release_host_on_move || m->paged->is_dual_copy_host(tid))) order.push_back(e);
   }
-  const int fixed = int(int64_t(residents) * std::clamp(m->opt.expert_cache_static, 0, 100) / 100);
-  int64_t slots = std::max<int64_t>(0, int64_t(order.size()) - fixed);
-  if (m->opt.expert_cache_mb > 0) {
-    int64_t cached_layers = 0;
-    for (const ExpertCacheLayer& x : c.layers) cached_layers += x.tables.head != nullptr;
-    slots = std::min<int64_t>(slots, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
-  }
+  const int64_t slots = slots_left(m, c, l, residents, int64_t(order.size()));
   if (!cold || residents >= E || slots < std::max(1, el.top_k) || !layer_takes_cache(m, el)) {
     *im.head = {};  // (no order to keep: the next plan with a cache starts from the prompt's routes)
     return false;
@@ -331,15 +348,19 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->route_reads = c.route_reads;
 }
 
-size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
-  if (!m || !m->paged_weights) return 0;
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
+  ExpertCacheBlocks n;
+  if (!m || !m->paged_weights) return n;
   const PagedWeightsState& st = *m->paged_weights;
   const ExpertCacheState& c = st.expert_cache;
-  size_t n = 0;
   for (size_t li = 0; li < c.layers.size() && li < st.expert_layers.size(); ++li) {
     const ExpertCacheLayer& l = c.layers[li];
-    if (live_only ? l.live : l.tables.head && layer_takes_cache(m, st.expert_layers[li]))
-      n += st.expert_layers[li].moe_blocks.size();
+    const ExpertLayer& el = st.expert_layers[li];
+    if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el) && slots_can_serve(m, c, l, el))) continue;
+    for (int b : el.moe_blocks) {
+      ++n.blocks;
+      if (std::get<MoeBlock>(m->blocks[size_t(b)]).latent > 0) ++n.beside;
+    }
   }
   return n;
 }

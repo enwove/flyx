@@ -100,9 +100,15 @@ class ExpertCacheTurn {
 };
 
 // The MoE blocks whose decode rounds may run the cache (its plan and fill kernels, kExpertCacheKernels of them, ahead of
-// their GEMMs): those of every layer a plan may give a cache, or only those of the layers the bound plan gives one.
+// their GEMMs, and in a latent block's round kExpertCacheBesideForks branches, its copies beside the block's
+// projections: expert_cache_beside): those of every layer some plan may give a cache (one that takes it, whose
+// options leave it top-k slots at its most residents), whatever the bound plan leaves its cold experts to, or only
+// those of the layers the bound plan gives one.
 constexpr size_t kExpertCacheKernels = 2;
-size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only);
+struct ExpertCacheBlocks {
+  size_t blocks = 0, beside = 0;  // beside: of the blocks, the latent ones
+};
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only);
 
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept;
