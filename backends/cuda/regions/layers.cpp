@@ -2012,6 +2012,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // qsa_host_store, the ring and host store stay exact while qsa_prepare rounds fetched groups for [sink, q - W).
   const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
   const bool qsa_copies = qsa && !ps.round && s->qsa_side.st;
+  // In a multi-sub-pass layer-major prefill (ps.sub > 0), sub-pass j - 1 dispatched async encode/D2H for this same
+  // hosted-QSA layer onto s->qsa_side.st (and a shared-KV consumer reads a prior layer's host store). Join
+  // s->qsa_side.st onto compute stream st before writing new ring cells in attn_prep or fetching committed groups from
+  // host_k/host_v in qsa_prepare (device event wait, zero CPU stall; never during graph capture because !ps.round).
+  if (qsa && !ps.round && (ps.sub > 0 || a.kv_shared) && s->qsa_copying) {
+    CK(cudaEventRecord(s->qsa_side.join, s->qsa_side.st));
+    CK(cudaStreamWaitEvent(st, s->qsa_side.join, 0));
+    s->qsa_copying = false;
+  }
   if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   // A pass's attention on the kernel for heads of 64 on binary16 caches (gpt-oss's) makes q from the projection's rows
   // itself, by the rows' rotary factors attn_prep leaves in qbuf, and writes the out projection's 8-bit rows itself
@@ -2108,8 +2117,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // Passes of kQsaPassQ8MaxRows rows or fewer: from 512 rows gemm_blocks may take a Q8_0 projection's float32
       // rows on gemm_i8_row_tma with a scale a row (try_gemm_i8_row_tma_f32), other bits than k_stage_q8's.
       constexpr int kQsaPassQ8MaxRows = 511;
-      if (fused && prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 && R > FLYX_MAX_ROWS &&
-          R <= kQsaPassQ8MaxRows && L.scratch && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
+      if (fused && prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 &&
+          (hd == 32 || hd == 64 || hd == 128 || hd == 256) && R > FLYX_MAX_ROWS && R <= kQsaPassQ8MaxRows &&
+          L.scratch && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
           size_t(R) * nh * hd <= L.scratch->dispatch_abuf_cap())
         qsa_stage_q8 = true;
       // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
@@ -2147,7 +2157,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
           qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
                                  a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
                                  st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
-                                 s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8);
+                                 s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8, R);
         }
         s->qsa_stage_after(st);
       } else {
@@ -5119,9 +5129,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                 return;
               }
               // Pageable groups are staged into the table alone. The 8-bit round path also requires a table.
-              if (ps.round && tables && !biased &&
+              if (ps.round &&
                   ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
-                   (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
+                   (tables && !biased && paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
                 throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
                                        "read their group tables (MoE scratch or kernel without them)");
               grouped_blocks = 0;
@@ -5191,6 +5201,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           bank_act.bias = nullptr;
           const bool fuse_bank = fuse_act && !f.act.bias;
           act_after = !fuse_bank;
+          if (ps.round && f.paged_any_pageable_cold && !f.paged_all_resident)
+            throw std::logic_error("paged expert_group: a round with pageable cold gate|up experts cannot fall back "
+                                   "to direct_groups()");
           MoeStaged gu_staged = MoeStaged::none;
           for (const auto& g : direct_groups()) {
             const BankRange bank{g.first_expert, g.count, &gu_staged};
@@ -5276,6 +5289,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             shared_sum_deferred = fuse_shared_sum;
           }
         } else {
+          if (ps.round && f.paged_any_pageable_cold && !f.paged_all_resident)
+            throw std::logic_error("paged expert_group: a round with pageable cold down experts cannot fall back "
+                                   "to direct_groups()");
           MoeStaged dn_staged = MoeStaged::none;
           for (const auto& g : direct_groups()) {
             const BankRange bank{g.first_expert, g.count, &dn_staged};

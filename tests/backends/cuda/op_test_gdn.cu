@@ -1532,6 +1532,86 @@ void test_qsa_decode_tc() {
       CK(cudaFree(mem_ref));
     }
   }
+  // Tiled prompt-pass Q8 output layout (Wave 106a Bug #1 regression):
+  // Hosted-QSA prefill tiles in chunks of kQsaCacheTile=8 for 17 <= R <= 511.  Passing total_rows=R must select pass
+  // layout (o.q8_sums == nullptr) and match blocks_stage(..., q8=true) bit-for-bit across all tiles; omitting
+  // total_rows on a <=16-row tile must still refuse with std::invalid_argument.
+  {
+    constexpr int GR = 4, keep = 8, base = 96, nkv = 2;
+    for (int R : {17, 24}) {
+      for (const KvFormat fmt : {KvFormat::fp8, KvFormat::binary16}) {
+        seed("qsa pass tiled q8 stage", R, int(fmt));
+        const int nh = 8 * nkv, hd = 128, K = nh * hd;
+        const SparseIndex ix = make_ix(keep);
+        TestKv tkv = make_test_kv(base + R, nkv, hd, fmt);
+        std::vector<int> sel(size_t(R) * keep);
+        for (int r = 0; r < R; ++r) {
+          const int groups = (base + r + 1) / GR;
+          const std::vector<int> g = random_groups(groups, keep, groups - 1);
+          std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+        }
+        const size_t n = size_t(R) * K;
+        float* dq = up(randv(n));
+        float* dg = up(randv(n));
+        float* out_f32 = dev<float>(n);
+        float* out_scratch = dev<float>(n);
+        int* dsel = upload_values(sel.data(), sel.size());
+        DevParams* p = params(base);
+
+        KernelOptions ko{};
+        const size_t sb = scratch_bytes(R, K, /*q8_parts=*/true);
+        auto* mem_fused = dev<unsigned char>(sb);
+        auto* mem_ref = dev<unsigned char>(sb);
+        const Scratch sc_fused = scratch_in(mem_fused, sb, R, K, /*q8_parts=*/true);
+        const Scratch sc_ref = scratch_in(mem_ref, sb, R, K, /*q8_parts=*/true);
+        Launch L_fused{0, &sc_fused, &ko};
+        Launch L_ref{0, &sc_ref, &ko};
+
+        bool threw_missing_total = false;
+        try {
+          qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, 0, kQsaCacheTile, p, nullptr,
+                                 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused, /*stage_q8=*/true);
+        } catch (const std::invalid_argument&) {
+          threw_missing_total = true;
+        }
+        std::printf("  %-4s qsa_selected_attention pass Q8 tile refuses total_rows=0 (R=%d %s)\n",
+                    threw_missing_total ? "ok" : "FAIL", R, kv_fmt_tag(fmt));
+        if (!threw_missing_total) ++g_fail;
+
+        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, R, p, nullptr, 0, nullptr, 1,
+                               /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_ref, /*stage_q8=*/false);
+        blocks_stage(out_f32, K, K, R, L_ref, /*q8=*/true);
+
+        CK(cudaMemset(sc_fused.q8, 0xa5, n));
+        CK(cudaMemset(sc_fused.q8_scale, 0xa5, (n / 32) * sizeof(float)));
+        for (int at = 0; at < R; at += kQsaCacheTile) {
+          const int m = std::min(kQsaCacheTile, R - at);
+          qsa_selected_attention(ix, dsel + size_t(at) * keep, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, at, m, p,
+                                 nullptr, 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused,
+                                 /*stage_q8=*/true, /*total_rows=*/R);
+        }
+        CK(cudaDeviceSynchronize());
+
+        std::vector<int8_t> q_f(n), q_r(n);
+        std::vector<float> d_f(n / 32), d_r(n / 32);
+        CK(cudaMemcpy(q_f.data(), sc_fused.q8, n, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(q_r.data(), sc_ref.q8, n, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(d_f.data(), sc_fused.q8_scale, d_f.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(d_r.data(), sc_ref.q8_scale, d_r.size() * 4, cudaMemcpyDeviceToHost));
+        const bool ok = q_f == q_r && std::memcmp(d_f.data(), d_r.data(), d_f.size() * 4) == 0;
+        std::printf("  %-4s qsa_selected_attention tiled pass Q8 == blocks_stage (R=%d %s)\n", ok ? "ok" : "FAIL", R,
+                    kv_fmt_tag(fmt));
+        if (!ok) ++g_fail;
+
+        free_kv(tkv.ref);
+        for (float* b : {dq, dg, out_f32, out_scratch}) CK(cudaFree(b));
+        CK(cudaFree(dsel));
+        CK(cudaFree(p));
+        CK(cudaFree(mem_fused));
+        CK(cudaFree(mem_ref));
+      }
+    }
+  }
   CK(cudaFree(ones));
 }
 

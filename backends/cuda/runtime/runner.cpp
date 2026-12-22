@@ -2287,7 +2287,7 @@ bool prewarm_round_graph(flyx_seq* s) {
       if (s->has_page_exact(s->strata_phase(p->width + 1), p->width + 1)) continue;
       RoundPass r = round_pass(p, s, &greedy);
       if (s->graph.count(r.key)) continue;
-      const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
+      const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
       const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       uint64_t direct_expert_epoch = 0;
       r.ps.direct_expert_epoch = &direct_expert_epoch;
@@ -2450,11 +2450,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
                             s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
-    const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
+    const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
-    // since its capture (restart_gen) captures it again too, as a relayout of the paged weights does.  The old
+    // since its capture (restart_gen) captures it again too, as a relayout of paged weights or K/V does.  The old
     // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
     // one's until they end.
     if (it != s->graph.end() &&
@@ -2870,10 +2870,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
       drafted = run_batch(bp, kBatchBefore);
     }
-    const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
+    const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it != B.graphs.end()) {
-      // A member restarted since its capture (restart_gen), or paged weights moved (gather_gen / expert_base_epoch):
+      // A member restarted since its capture (restart_gen), or paged weights or K/V moved
+      // (gather_gen / expert_base_epoch):
       // drop and capture again, as submit_round does for solo rounds.  (A graph of rows alone: one made of other
       // kernels than these rows' too, BatchRounds::seq_kernels; its members are its holders.)
       bool stale = it->second.gather_gen != ggen ||
