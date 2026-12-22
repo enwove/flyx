@@ -24,9 +24,9 @@
 //     kernels, three for such a gated delta net, and no other.
 //   - A launch a sequence where one launch does not take the round's caches: beside a sequence whose K/V lie in host
 //     memory, the sequences whose K/V are on the device have their attention launched a sequence at a time too, and
-//     so have sequences that keep a low-bit copy of their K/V (--kv-method auto): three or four kernels a sequence
-//     and attention layer (rotary and the K/V append, the attention's one or two, their sum), and the gated delta
-//     net's round still once for all of them.
+//     so have sequences that keep a low-bit copy of their K/V (--kv-method auto; none of them stops at a limit,
+//     copy_kept): three or four kernels a sequence and attention layer (rotary and the K/V append, the attention's
+//     one or two, their sum), and the gated delta net's round still once for all of them.
 //   - A launch a sequence where a GPU's table decides a sequence's own launch: a table may give a launch of FP8
 //     caches' rows on the tensor-core rows kernel warps and blocks of its own, which the launch of several sequences
 //     does not run.  Under the RTX 5070 Ti's table, which has them for every row count (named, tuning=rtx5070ti, so
@@ -261,12 +261,13 @@ struct Requests {
     limited.limit = int(p3.size()) + 6;  // its prompt's tokens and 6 more
     pressed.presence_penalty = 1.5f;
   }
-  // Lookup rounds of 7 and 3 given drafts, the second's first row under the mask, beside two plain ones.  placed: the
-  // plan the sessions of the first and the plain ones are made by (null: the engine's own, as the second's are).
-  std::vector<Member> fourteen(const plan::SessionPlan* placed = nullptr) const {
+  // Lookup rounds of 7 and 3 given drafts, the second's first row under the mask, beside two plain ones, the first of
+  // them stopping at its limit part way (stops).  placed: the plan the sessions of the first and the plain ones are
+  // made by (null: the engine's own, as the second's are).
+  std::vector<Member> fourteen(const plan::SessionPlan* placed = nullptr, bool stops = true) const {
     return {{p1, 7, true, greedy, false, false, placed},
             {p2, 3, true, pressed, true},
-            {p3, 0, false, limited, false, false, placed},
+            {p3, 0, false, stops ? limited : greedy, false, false, placed},
             {p4, 0, false, sampled, false, false, placed}};
   }
 };
@@ -297,6 +298,11 @@ void one_launch(const std::string& dir, const SeqsCase& c, bool every) {
 // Sequences that keep a low-bit copy of their K/V, every position still read (--kv-method auto, the switch to the
 // copy past every position here): rotary and the K/V append write the copy's codes too, which the launch of several
 // sequences does not, so the round's attention is a launch a sequence, and the gated delta net's round one launch.
+// No sequence of these rounds stops at a limit: a checkpoint saves the copy's codes a tile of 16 positions at a time,
+// the slot at the sequence's position among them, and there the rows a stopped sequence runs in the rounds after
+// leave what its gated delta nets made of them: the fused round's outputs, or the rows as the buffers held them (the
+// convolution, gates and recurrence off the fused round skip a stopped sequence), by what the GPU's table and the
+// round's rows have the layer run.  It is no state: the next round's append writes the slot before a row reads it.
 void copy_kept(const std::string& dir) {
   const ModelCase c{.what = "a low-bit copy beside the K/V (--kv-method auto, the tiny Qwen3.5)",
                     .file = "tiny.flyx",
@@ -304,7 +310,7 @@ void copy_kept(const std::string& dir) {
                     .kv_method = "auto"};
   auto e = load(dir, c);
   const Requests q;
-  batch_rounds(e.get(), q.fourteen(), Rounds{},
+  batch_rounds(e.get(), q.fourteen(nullptr, false), Rounds{},
                c.what + ": lookup rounds of 7 and 3 beside plain ones (14 rows)");
   std::vector<Counted> all = counted_sessions(e.get(), 0, FLYX_MAX_ROWS, c.what);
   const std::vector<std::vector<RowsPass>> k = split_passes(e.get(), all, c.what);
