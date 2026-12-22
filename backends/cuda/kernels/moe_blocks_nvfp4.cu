@@ -7,6 +7,8 @@
 // group, lane l of a warp taking the 32-value units l, l + 32, ... in ascending K, the xor tree 1, 2, 4, 8, 16, then
 // the expert's gain.  Only the dp4a kernels and the hybrid's finish are compiled for the type: longer prompt passes
 // keep the tensor cores (moe_nvfp4_rounds_kind), and a wide round of more than 16 rows takes the dp4a tile's tasks.
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_blocks_impl.cuh"
 
 namespace flyx::cuda {
@@ -82,7 +84,7 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
-  // The tile's instances here apply SiTU's two betas alone (kernels.cuh moe_act_base): bind.cpp refuses the clamped
+  // The tile's instances here apply SiTU's two betas alone (moe.cuh moe_act_base): bind.cpp refuses the clamped
   // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
   if (fuse_act && !moe_act_base(mact))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");

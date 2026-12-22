@@ -23,6 +23,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/runtime/checked_size.h"
 
 namespace flyx::cuda {

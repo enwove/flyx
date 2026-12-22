@@ -719,18 +719,22 @@ if empty_t:
           "the defaults name no split configuration and no architecture reaches one",
           [(hex(lo), hex(hi)) for lo, hi in empty_reach])
 
+
+def launcher_header(family):
+    with open(os.path.join(ROOT, "backends/cuda/kernels/launchers", family + ".cuh"), encoding="utf-8") as f:
+        return f.read()
+
+
 # The split schedule's partial sums an NVFP4 round set holds by GPU (kNvfp4SplitFloats, ScratchRoom::fp4_parts): the
 # most a shape rule the table runs keeps (nvfp4_split_floats: chunks x tiles x bn x 8 for 1..8 rows, 16 past them;
-# kernels.cuh's gemm_fp4_tma_split_floats), its own shapes' and, where it lists a shape not itself, the nearest
+# launchers/gemm.cuh's gemm_fp4_tma_split_floats), its own shapes' and, where it lists a shape not itself, the nearest
 # inherited table's (shape_rule's walk); none for a shape whose K the TMA kernel does not take (K % 256), and none
 # where no rule names one.
-with open(os.path.join(ROOT, "backends/cuda/kernels/kernels.cuh"), encoding="utf-8") as f:
-    kernels_cuh = f.read()
-m = re.search(r"constexpr size_t kRoundCounts = (\d+);", kernels_cuh)
-check(m is not None and int(m.group(1)) == gen.ROUND_COUNTS, "ROUND_COUNTS is kernels.cuh's kRoundCounts",
+m = re.search(r"constexpr size_t kRoundCounts = (\d+);", launcher_header("scratch"))
+check(m is not None and int(m.group(1)) == gen.ROUND_COUNTS, "ROUND_COUNTS is launchers/scratch.cuh's kRoundCounts",
       m and m.group(1))
 check(re.search(r"tiles \* size_t\(c\.cw\) <= kRoundCounts \? size_t\(c\.chunks\) \* tiles \* size_t\(c\.bn\) \* "
-                r"\(rows > 8 \? 16 : 8\) : 0;", kernels_cuh) is not None,
+                r"\(rows > 8 \? 16 : 8\) : 0;", launcher_header("gemm")) is not None,
       "gemm_fp4_tma_split_floats is nvfp4_split_floats' rule (chunks x tiles x bn x 8 or 16, within the counters)")
 
 

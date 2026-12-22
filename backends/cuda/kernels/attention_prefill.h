@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/variants/flash_gqa_split.h"
 
 namespace flyx::cuda {

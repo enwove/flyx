@@ -31,7 +31,7 @@ inline constexpr bool rel_flash_heads(int sku, int nh, int nkv, int hd, bool fp8
 // head; where d_rel > 32 or the pass has 32 rows or fewer, 32 rows of each).
 // A pass [[rel_flash_heads]] names: 0.  Else [[rel_flash_block]]'s for the head shape and the cache's dtype, whatever
 // the pass's rows (more than 16: a prompt pass), d_rel, rel_extent and window: an entry is the measurement of the
-// GPUs its table names, so it is asked of `own`, the launch's own table (kernels.cuh's own_table: -1, none, where
+// GPUs its table names, so it is asked of `own`, the launch's own table (options.cuh's own_table: -1, none, where
 // the GPU runs `sku` as its architecture's table).  No rule: 1, the group's 64 rows of each head wherever they fit
 // (else its 32).
 inline constexpr int rel_flash_block(int sku, int own, int nh, int nkv, int hd, bool fp8, int d_rel, int rel_extent,

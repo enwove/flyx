@@ -245,7 +245,7 @@ FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
 # unsigned long long), whose TMA tiles over three K partitions outgrew 32.
 REACH_BITS = {"fp4": 64}
 FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
-# The counters every scratch holds for split launches, one a tile's consumer warp (kernels.cuh: kRoundCounts).
+# The counters every scratch holds for split launches, one a tile's consumer warp (launchers/scratch.cuh: kRoundCounts).
 ROUND_COUNTS = 4608
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
@@ -294,14 +294,14 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
               ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
               ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"))
-# The rows a launch of the split kernel holds, 16 a slice (kernels.cuh: kRoundWideRows): blocks_round_wide's.
+# The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
-# The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (kernels.cuh: kRoundWideTcBit).
+# The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
-# The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
+# The types every moe_dp4a configuration is compiled for, the others the original tiles alone (launchers/moe.cuh:
 # kMoeDp4aTypes).
 MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts.
@@ -467,8 +467,8 @@ def nvfp4_rules(d, where, c: Compiled):
 def nvfp4_split_floats(n, hi, cfg):
     """The floats an NVFP4 rule's configuration keeps for its partial sums at n columns and up to hi rows: the
     TMA kernel's split schedule, every chunk of every tile of bn weight rows, a consumer warp's accumulators as its
-    lanes hold them, a tile of 8 rows (1..8 rows) or two (9..16); 0 without one (kernels.cuh:
-    gemm_fp4_tma_split_floats, the same rule)."""
+    lanes hold them, a tile of 8 rows (1..8 rows) or two (9..16); 0 without one
+    (launchers/gemm.cuh: gemm_fp4_tma_split_floats, the same rule)."""
     chunks, bn, cw, split = cfg[1], cfg[5], cfg[6], cfg[8]
     tiles = -(-n // bn) if bn else 0
     if not split or not bn or tiles * cw > ROUND_COUNTS:
@@ -1264,8 +1264,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                 elif eng == 7:
                                     round_tc[bi][di] |= 1 << (10 if rows <= 8 else 11)
                                 break
-        # blocks_round_wide: the split kernel's launch of a wide round's rows, every type (bit 12, kernels.cuh's
-        # kRoundWideTcBit: bits 0 to 11 are the kernels of rounds of 16 rows or fewer)
+        # blocks_round_wide: the split kernel's launch of a wide round's rows, every type (bit 12,
+        # launchers/gemm_blocks.cuh's kRoundWideTcBit: bits 0 to 11 are the kernels of rounds of 16 rows or fewer)
         wide = sku_counts["blocks_round_wide"]
         if any(sid >= 0 and wide[sid] > 16 for sid in bskus):
             for di in range(n_dt):

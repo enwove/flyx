@@ -1,12 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Grouped-expert decode and gather kernel declarations for paged expert_group objects.
-// Kept outside kernels.cuh so only the MoE kernel translation units and MoE layer runner include it.
+// Kept outside launchers/moe.cuh so only the MoE kernel translation units and MoE layer runner include it.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

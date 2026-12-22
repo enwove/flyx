@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
+
 namespace flyx::cuda {
 
 // ---- scratch and options ----------------------------------------------------------------
@@ -15,6 +19,8 @@ const KernelOptions& opts(const Launch& L) {
   static const KernelOptions defaults;
   return L.opt ? *L.opt : defaults;
 }
+
+bool pdl_on(const Launch& L) { return opts(L).pdl; }
 
 const Scratch& scratch(const Launch& L) {
   if (!L.scratch) {
