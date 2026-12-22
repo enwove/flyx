@@ -942,6 +942,73 @@ moe_down = [
         check(all((dn_reach[i][0][q8_i] == ((1 << original) | ((1 << moe[(2, 2)]) if i >= 5 else 0))) and
                   (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
               "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
+
+    # MOE_DP4A_TYPES parity with launchers/moe.cuh (kMoeDp4aTypes[] and has_moe_dp4a_variants) and IQ3_S dispatch.
+    with open(os.path.join(ROOT, "backends/cuda/kernels/launchers/moe.cuh"), encoding="utf-8") as f:
+        moe_cuh = f.read()
+    m_arr = re.search(r"kMoeDp4aTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
+    arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_arr.group(1))) if m_arr else frozenset()
+    m_fn = re.search(r"has_moe_dp4a_variants\(int dtype\)\s*\{(.*?)\}", moe_cuh, re.S)
+    fn_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_fn.group(1))) if m_fn else frozenset()
+    check(gen.MOE_DP4A_TYPES == arr_types and gen.MOE_DP4A_TYPES == fn_types,
+          "MOE_DP4A_TYPES matches launchers/moe.cuh kMoeDp4aTypes and has_moe_dp4a_variants",
+          (sorted(gen.MOE_DP4A_TYPES), sorted(arr_types), sorted(fn_types)))
+
+    MOE_IQ3_S = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+moe_gate_up = [
+  { types = ["IQ3_S"], rows = [1, 1], columns = 1, units = 1 },
+  { types = ["IQ3_S"], columns = 2, units = 1 },
+  { columns = 0, units = 0 },
+]
+moe_down = [
+  { types = ["IQ3_S"], rows = [1, 1], columns = 1, units = 2 },
+  { types = ["IQ3_S"], columns = 4, units = 1 },
+  { columns = 0, units = 0 },
+]
+"""
+    iq3s_t, iq3s_err = generate({"a": MOE_IQ3_S, "b": 'sku = "b"\narchitectures = ["8.9"]\n'})
+    check(iq3s_t is not None, "a table with IQ3_S moe_gate_up and moe_down rules generates", iq3s_err)
+    if iq3s_t:
+        own_gu = [r for r in entries(iq3s_t, "kMoeGateUp") if r.startswith("{0,")]
+        own_dn = [r for r in entries(iq3s_t, "kMoeDown") if r.startswith("{0,")]
+        check(own_gu == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 1)]}}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(2, 1)]}}}",
+                         f"{{0, -1, 1, {INF}, {original}}}"],
+              "kMoeGateUp emits IQ3_S rules in order followed by original fallback", own_gu)
+        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 2)]}}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(4, 1)]}}}",
+                         f"{{0, -1, 1, {INF}, {original}}}"],
+              "kMoeDown emits IQ3_S rules in order followed by original fallback", own_dn)
+        gu_reach = moe_reach(iq3s_t)
+        dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", iq3s_t, re.S).group(1)
+        dn_rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", dn_body)]
+        dn_reach = [[dn_rows[2 * i], dn_rows[2 * i + 1]] for i in range(7)]
+        iq3s_i = gen.GGML_TYPES.index("IQ3_S")
+        check(all((gu_reach[i][0][iq3s_i] == ((1 << original) | ((1 << moe[(1, 1)]) if i >= 5 else 0))) and
+                  (gu_reach[i][1][iq3s_i] == ((1 << original) | ((1 << moe[(2, 1)]) if i >= 5 else 0)))
+                  for i in range(7)),
+              "IQ3_S kReachMoeDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
+        check(all((dn_reach[i][0][iq3s_i] == ((1 << original) | ((1 << moe[(1, 2)]) if i >= 5 else 0))) and
+                  (dn_reach[i][1][iq3s_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0)))
+                  for i in range(7)),
+              "IQ3_S kReachMoeDownDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
+        # Default / unconfigured SKU lookup for IQ3_S resolves to original tiles (0x0 / kMoeDp4aOriginal).
+        def moe_lookup(arr, sku_id, dt_tok, rows):
+            for e in entries(iq3s_t, arr):
+                parts = [p.strip() for p in e.strip("{}").split(",")]
+                if int(parts[0]) == sku_id and (parts[1] == dt_tok or parts[1] == "-1") and int(parts[2]) <= rows <= int(parts[3]):
+                    return int(parts[4])
+            return -1
+        check(moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 1)] and
+              moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 8) == moe[(2, 1)] and
+              moe_lookup("kMoeDown", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 2)] and
+              moe_lookup("kMoeDown", 0, "FLYX_DT_GGML_IQ3_S", 8) == moe[(4, 1)] and
+              moe_lookup("kMoeGateUp", -1, "FLYX_DT_GGML_IQ3_S", 1) == original and
+              moe_lookup("kMoeDown", -1, "FLYX_DT_GGML_IQ3_S", 8) == original,
+              "IQ3_S lookup selects SKU rules for configured GPU and original fallback for unconfigured GPUs")
 # The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
 # a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
 # rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
@@ -1419,14 +1486,16 @@ if text is not None:
           ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 48 and len(do_all) == 48,
-          "RTX 5070 Ti alone emits its 48 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 88 and len(do_all) == 88,
+          "RTX 5070 Ti alone emits its 88 measured decode-once shape rules", (len(do_5070), len(do_all)))
     check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
                   for r in do_5070),
           "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
     check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
-          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070,
-          "RTX 5070 Ti keeps IQ3_XXS gate|up (385) and down (513) crossovers distinct", do_5070[:6])
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_S, 39936, 6656, 512}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ4_XS, 12288, 2048, 257}}" in do_5070,
+          "RTX 5070 Ti keeps distinct crossovers across 27B, Muse, and Qwen4 shapes", do_5070[:6])
     names = {}
     for path in committed:
         t = gen._load_toml(path)

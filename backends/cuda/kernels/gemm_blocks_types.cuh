@@ -1799,15 +1799,17 @@ struct FIQ3_S {
       L.signed_rows[i] = __vsub4(pick(T.iq3_s8[1][0], T.iq3_s8[1][1], T.iq3s[i & 511]) ^ m, m);
     }
   }
-  // Compact 2 KB shared table for Q8 codes / unit_codes: unsigned 4-byte magnitude rows with inline negate_bits4
-  // (replaces Local's 3.3 KB scaled+signs+rows+pick path).
-  struct Q8Local {
+  // Compact 2 KB shared table for Q8 codes / unit_codes (dense & MoE round kernels): unsigned 4-byte magnitude rows
+  // with inline negate_bits4 (replaces Local's 3.3 KB scaled+signs+rows+pick path).
+  struct UnitLocal {
     uint32_t u32_rows[512];
   };
-  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+  using Q8Local = UnitLocal;
+  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
     for (int i = threadIdx.x; i < 512; i += blockDim.x)
       L.u32_rows[i] = pick(T.iq3_s8[1][0], T.iq3_s8[1][1], T.iq3s[i]);
   }
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { unit_tables(T, L); }
   struct Raw {
     uint32_t own[kOwn], ninth[2], scales;  // a quarter's 16 row bytes and 8 sign bytes; the block's qh and scales
   };
