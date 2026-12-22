@@ -283,7 +283,7 @@ class Generation {
   std::vector<int> message_cuts(int from) const;
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
-  FreshPasses fresh_passes() const;
+  plan::FreshPasses fresh_passes() const;
   const flyx_seq_limits& prefill_limits();
   // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows with the
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
@@ -361,7 +361,7 @@ class Generation {
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   int saved_prefill_chunk_ = 0;  // A positive width must be restored on completion, failure or destruction.
   void restore_forced_width();
-  FreshPasses fresh_;              // fresh_passes()
+  plan::FreshPasses fresh_;        // fresh_passes()
   int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply

@@ -99,8 +99,12 @@ class PrefixCache {
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
   void clear();
+  // The snapshot in the store that a session without the prompt's tokens starts it from (null: none).
+  const SnapshotStore::Entry* stored(const std::vector<int32_t>& prompt,
+                                     const std::vector<interfaces::MediaSpan>& media) const;
   // Free the oldest reusable prefix under physical page pressure. Never touch live work or the selected history.
-  bool release_idle_prefix(const Session* keep);
+  // `restore`: the snapshot the incoming request starts from (stored()), which what leaves never takes the room of.
+  bool release_idle_prefix(const Session* keep, const SnapshotStore::Entry* restore = nullptr);
   // Whether a request beside its `history` gets one more session made, once `gone` conversations at rest left: a new
   // conversation does, unless the reserved one is there for it or every slot is taken.
   bool makes_one(const Session* history, size_t gone = 0) const {
@@ -111,8 +115,9 @@ class PrefixCache {
   std::vector<Session*> at_rest(const Session* keep) const;
   // Parks the first `n` of at_rest(keep): the device memory they hold goes to the weights.  A new conversation (no
   // `keep`) of `capacity` positions takes the slot of one of them over (choice->place, taken_over's), so that its
-  // session is not made, and what the two share is not run, again.
-  void make_way(size_t n, const Session* keep, int capacity, Choice* choice);
+  // session is not made, and what the two share is not run, again.  `restore` as release_idle_prefix.
+  void make_way(size_t n, const Session* keep, int capacity, Choice* choice,
+                const SnapshotStore::Entry* restore = nullptr);
   // The one of those n whose slot it takes: the one it shares a prefix with (choice.sibling) before the others.  Null:
   // none has the capacity, or the request has a session (`keep`, or the reserved one).
   const Session* taken_over(size_t n, const Session* keep, int capacity, const Choice& choice) const;

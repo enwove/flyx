@@ -3525,12 +3525,11 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
   return 0;
 }
 
-// Whether the state after any token is all by position here (K and V, the hidden ring): no gated delta net, ShortConv,
-// PLE or index state a later row replaces.
+// Whether the state after any token is all K and V, by position: no gated delta net, ShortConv, PLE or index state a
+// later row replaces, and no hidden ring, of which a snapshot holds the row before its position alone.
 bool positional(const RefSeq* s) {
-  return std::all_of(s->m->states.begin(), s->m->states.end(), [](const flyx_state& st) {
-    return st.kind == FLYX_STATE_KV || st.kind == FLYX_STATE_RING;
-  });
+  return std::all_of(s->m->states.begin(), s->m->states.end(),
+                     [](const flyx_state& st) { return st.kind == FLYX_STATE_KV; });
 }
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {

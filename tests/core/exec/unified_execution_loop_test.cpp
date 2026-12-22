@@ -2111,6 +2111,50 @@ void test_a3_calibration_clean_windows() {
     CHECK(sp.gpu_attn_flops_per_ms == base.gpu_attn_flops_per_ms);
     CHECK(std::fabs(sp.gemm_anchors.back().flops_per_ms - 145.0e9) < 1.0e3);
   }
+  // 2b. The same window with an embedding table read in place from host memory, 2 ms more at the current rate: the same
+  //     fit, and the in-place rate stays.  Reads past the held share, of unknown bytes, or beside a copy fit nothing.
+  {
+    ExecutionMetrics m;
+    m.rows = 4096;
+    m.compute_events = true;
+    m.attn_flops = 0.32e12;
+    m.total_flops = 4.0e12 + m.attn_flops;
+    m.held_hbm_bytes = 600.0e6;
+    m.compute_ms = 45.0;
+    m.host_in_kernels = true;
+    m.host_read_bytes = 2.0 * base.host_read_bytes_per_ms;
+    HardwareSpeeds sp = base;
+    CHECK(sp.ingest(m));
+    CHECK(std::fabs(sp.gpu_compute_flops_per_ms - 145.0e9) < 1.0e3);
+    CHECK(sp.host_read_bytes_per_ms == base.host_read_bytes_per_ms && sp.fitted_host_read_bytes_per_ms <= 0.0);
+    m.host_read_bytes = 20.0 * base.host_read_bytes_per_ms;
+    HardwareSpeeds beside = base;
+    CHECK(!beside.ingest(m));
+    m.host_read_bytes = 0.0;
+    HardwareSpeeds unknown = base;
+    CHECK(!unknown.ingest(m));
+    // A copy or staging in the window shares the link with the reads, and the kernels may wait on it: no fit.
+    m.host_read_bytes = 2.0 * base.host_read_bytes_per_ms;
+    m.h2d_bytes = 64ull << 20;
+    m.h2d_ms = 3.0;
+    HardwareSpeeds copied = base;
+    CHECK(!copied.ingest(m) && copied.gpu_compute_flops_per_ms == base.gpu_compute_flops_per_ms);
+    m.h2d_bytes = 0;
+    m.h2d_ms = 0.0;
+    m.stage_bytes = 64ull << 20;
+    m.stage_ms = 3.0;
+    HardwareSpeeds staged = base;
+    CHECK(!staged.ingest(m) && staged.gpu_compute_flops_per_ms == base.gpu_compute_flops_per_ms);
+    m.stage_bytes = 0;
+    m.stage_ms = 0.0;
+    // A window of 100 ms whose GEMMs are priced at 20 and its reads at 4: both rests are a quarter of it at most, and
+    // the larger part, the GEMMs, takes the time: the curve slows, and the in-place rate is not fitted.
+    m.compute_ms = 100.0;
+    m.host_read_bytes = 4.0 * base.host_read_bytes_per_ms;
+    HardwareSpeeds both = base;
+    CHECK(both.ingest(m));
+    CHECK(both.gpu_compute_flops_per_ms < base.gpu_compute_flops_per_ms && both.fitted_host_read_bytes_per_ms <= 0.0);
+  }
   // 3. A narrower last slice is priced at its own width: 4096-row slices with a 512-row tail at 1 GFLOP a row price
   //    20.48 + 3.2 ms; run in 47.36 ms -> scale exactly 0.5 again (pricing the tail at 4096 rows would give 143.5).
   {
