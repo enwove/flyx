@@ -619,7 +619,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
 }
 // attention_rows_mma_seqs: grid (the sequences' row blocks, nkv, splits), the default warps and blocks; a block is
 // k_attention_rows_mma's for its rows of the launch's (q and the partials: the launch's rows) on their sequence: its
-// cache, and its positions P->position + r - first.
+// cache, and its positions P->position + the launch's pos_add + r - first.
 template <int HD, int NP, kv_storage::KvFormat F, bool Q8>
 __global__ void __launch_bounds__(32 * kMaxWarps, kAttentionRowsDefault.min_blocks) k_attention_rows_mma_seqs(
     const __grid_constant__ AttnSeqs t, const float* q, int nh, int nkv, int rows_per_block, float scale,
@@ -628,8 +628,8 @@ __global__ void __launch_bounds__(32 * kMaxWarps, kAttentionRowsDefault.min_bloc
   int r0;
   const int i = t.of_block(rows_per_block, blockIdx.x, &r0);
   attention_rows_mma_block<HD, NP, F, Q8, kMaxWarps, kAttentionRowsDefault.min_blocks>(
-      q, t.kv(i), nh, nkv, t.e[i].first + t.e[i].rows, rows_per_block, 1, 0, scale, t.e[i].P, part,
-      -int(t.e[i].first), from, nullptr, q_e4m3, SplitWindow{}, window, r0);
+      q, t.kv(i), nh, nkv, t.e[i].first + t.e[i].rows, rows_per_block, 1, 0, scale, t.e[i].P, part, t.shift(i), from,
+      nullptr, q_e4m3, SplitWindow{}, window, r0);
 }
 
 // How a launch's q goes into the tensor cores.

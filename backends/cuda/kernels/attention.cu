@@ -161,17 +161,18 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
                            v_eps, blockIdx.y);
 }
 // attn_prep_seqs: grid (ceil((nh + nkv) / hpb), the sequences' rows); a block is k_attn_prep's for its row r of the
-// launch's rows (qkv and q_out: the launch's) on that row's sequence: its cache, and the position
-// P->position + r - first.
+// launch's rows (qkv and q_out: the launch's) on that row's sequence: its cache, and the position its base (pos_sel)
+// + the launch's pos_add + r - first.
 __global__ void k_attn_prep_seqs(const __grid_constant__ AttnSeqs t, const float* qkv, int ld, int q_off, int k_off,
                                  int v_off, const float* q_norm, const float* k_norm, float norm_offset, float eps,
-                                 double theta, int rot_dim, int nh, int nkv, int hd, float* q_out, int hpb,
-                                 const double* rope, MRoPE mrope, const float* bias, float v_eps) {
+                                 double theta, int rot_dim, int nh, int nkv, int hd, int pos_sel, int skip_if_noop,
+                                 float* q_out, int hpb, const double* rope, MRoPE mrope, const float* bias,
+                                 float v_eps) {
   pdl_trigger();
   int r;
   const int i = t.of_block(1, blockIdx.y, &r);
   attn_prep_block<false>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd,
-                         t.e[i].P, kPosPosition, 0, q_out, t.kv(i), -int(t.e[i].first), hpb, nullptr, rope, 0, mrope,
+                         t.e[i].P, pos_sel, skip_if_noop, q_out, t.kv(i), t.shift(i), hpb, nullptr, rope, 0, mrope,
                          bias, v_eps, r);
 }
 
@@ -413,16 +414,17 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
 // attention_seqs' kernels (this one, k_attention_gqa_seqs, k_attention_combine_seqs): the grids of k_attention,
 // k_attention_gqa and k_attention_combine with the sequences' row blocks (AttnSeqs::blocks) where those have one
 // sequence's; a block is that kernel's for its rows of the launch's (q, the partials, gate and out: the launch's rows)
-// on their sequence: its cache, and its positions P->position + r - first (causal, no tree).
+// on their sequence: its cache, and its positions P->position + the launch's pos_add + r - first (causal, no tree).
 template <int HD>
 __global__ void __launch_bounds__(128) k_attention_seqs(const __grid_constant__ AttnSeqs t, const float* q, int nh,
                                                         int nkv, float scale, float* part, int window, int slots,
                                                         int mma_from) {
   pdl_trigger();
   int r0;
-  const AttnSeqs::Seq& s = t.e[t.of_block(4, blockIdx.z, &r0)];
+  const int i = t.of_block(4, blockIdx.z, &r0);
+  const AttnSeqs::Seq& s = t.e[i];
   attention_head_block<HD, 4>(q, static_cast<const kv16*>(s.k), static_cast<const kv16*>(s.v), nh, nkv,
-                              s.first + s.rows, 1, 0, scale, s.P, part, -int(s.first), window, slots, nullptr,
+                              s.first + s.rows, 1, 0, scale, s.P, part, t.shift(i), window, slots, nullptr,
                               SplitWindow{}, window > 0 ? s.ring : 0, mma_from, r0);
 }
 
@@ -865,7 +867,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa_seqs(const __grid_constan
   int r0;
   const int i = t.of_block(RT, blockIdx.x, &r0);
   attention_gqa_block<HD, G, RT, F>(q, t.kv(i), nh, nkv, t.e[i].first + t.e[i].rows, 1, 0, scale, t.e[i].P, part,
-                                    -int(t.e[i].first), below, slots, nullptr, SplitWindow{}, r0);
+                                    t.shift(i), below, slots, nullptr, SplitWindow{}, r0);
 }
 
 // grid (nh, rows); block HD.
@@ -968,8 +970,8 @@ __global__ void k_attention_combine_seqs(const __grid_constant__ AttnSeqs t, con
                                          const float* sinks, int short_per_head, int window) {
   pdl_trigger();
   int r;
-  const AttnSeqs::Seq& s = t.e[t.of_block(1, blockIdx.y, &r)];
-  attention_combine_block<false, SINKS>(part, nh, hd, splits, gate, ld_gate, out, ld_out, s.P, 1, 0, -int(s.first),
+  const int i = t.of_block(1, blockIdx.y, &r);
+  attention_combine_block<false, SINKS>(part, nh, hd, splits, gate, ld_gate, out, ld_out, t.e[i].P, 1, 0, t.shift(i),
                                         from, nullptr, sinks, short_per_head, window, r);
 }
 
@@ -1035,20 +1037,21 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
 void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
                     const float* q_norm, const float* k_norm, float norm_offset, float eps, double theta, int rot_dim,
                     int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope, const float* bias,
-                    float v_eps, const double* rope) {
+                    float v_eps, const double* rope, int pos_sel, bool skip_if_noop, int pos_add) {
   AttnSeqs t{};
   int rows = 0;
   if (!attn_seqs_table(seqs, n, &t, &rows))
     throw std::invalid_argument("attn_prep_seqs: sequences or caches the launch's table does not hold (AttnSeqs)");
   if (mrope.pos_3d) throw std::invalid_argument("attn_prep_seqs: rows with M-RoPE positions of their own");
+  t.pos_add = pos_add;
   const int total = t.blocks(1);
   if (!total) return;
   // Heads per block as attn_prep's for the launch's rows (every grouping gives the same bits).
   const int H = nh + nkv, hpb = std::clamp(H * total / 512, 1, H);
   const double* rtab = rope ? rope : rope_table(theta, rot_dim, mrope.yarn);
   k_attn_prep_seqs<<<dim3((H + hpb - 1) / hpb, total), hd, (hd + rot_dim) * sizeof(float), st>>>(
-      t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, q_out, hpb, rtab,
-      mrope, bias, v_eps);
+      t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, pos_sel,
+      skip_if_noop, q_out, hpb, rtab, mrope, bias, v_eps);
 }
 
 namespace {
@@ -1471,12 +1474,13 @@ bool attention_seqs_takes(const AttnSeq* seqs, int n, int nh, int nkv, int hd, i
 
 void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
-                    const Launch& L, int window, const float* sinks, bool q8) {
+                    const Launch& L, int window, const float* sinks, bool q8, int pos_add) {
   AttnSeqs t{};
   int rows = 0, from = INT_MAX;
   if (!attn_seqs_plan(seqs, n, nh, nkv, hd, window, L, &t, &rows, &from))
     throw std::invalid_argument("attention_seqs: sequences one launch does not take (attention_seqs_takes)");
   if (!rows) return;
+  t.pos_add = pos_add;
   if (q8 && (out || hd % 32 != 0))
     throw std::logic_error("attention_seqs: 8-bit staged output needs null out and hd % 32 == 0");
   if (!out && rows > FLYX_MAX_ROWS)
