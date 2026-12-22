@@ -65,7 +65,7 @@ class Session {
             plan::SessionPlan* refused_bill = nullptr);
   int capacity() const { return plan_.layout.max_ctx; }
   // The rows a prefill pass of this session takes at most: the engine's passes, no wider than its sequence was made
-  // for (a request's plan widens them for the sessions made after it: Engine::plan_move).
+  // for (a request's plan can widen them for the sessions made after it).
   int pass_rows() const;
   int seq_rows() const { return seq_rows_; }  // the engine's prefill rows when its sequence was made (0: none)
   const flyx_seq_size& bytes() const { return plan_.size; }
@@ -86,48 +86,6 @@ class Session {
   int32_t paged_kv() const { return paged_kv_; }
   // True for every session whose sequence bound any paged objects.
   bool paged_owner() const { return paged_owner_; }
-
-  // ---- the same state in another layout (a request's plan, Engine::plan_move) ----------------
-  struct Relayout {
-    bool moved = false;   // the session is on the new layout (false: still on its old one, or on none)
-    uint64_t bytes = 0;   // the state's snapshot: these bytes went to host memory and came back
-    double ms = 0;        // the whole move, the sequences' release and creation among it
-    int from = 0, at = 0; // the state's position before, and after (the latest a fresh prefill reproduces)
-  };
-  // Moves this session's state to a sequence of layout `to`: a checkpoint of the state saved to host memory, the
-  // sequence and its leases released, one of `to` created, the snapshot loaded into it.  Where positions and copies
-  // are placed never changes their bits (snapshots load across placements, `to` keeping the caches' formats and the
-  // AUTO switch), so what follows is the same as without the move.  The session's other checkpoints go (their slots
-  // were the old sequence's).  Only between rounds with nothing in flight on the sequence.  next: the prompt about
-  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused, or its
-  // sequence takes no snapshot of the state (the session back on its old layout, its state there: out->moved false,
-  // seq() set); seq() null where neither layout could be created again.
-  bool relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out, std::string* err);
-  // relayout in two halves, for a caller that changes what the device holds in between (Engine's request plans):
-  // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
-  // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
-  // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
-  // the state parked and the session's history as it was, for another layout (*failure: kBackendOom where the device
-  // refused a sequence its ledger had room for, kHostOom where the host's page-locked memory was refused); abandon
-  // gives them up where none can be made.  detach is save_state then release_sequence: between those the session keeps
-  // its sequence and serves on it as before (only the slot the save used is forgotten), the parked state then dropped.
-  struct Parked {
-    static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
-    std::vector<HostBuffer> pieces;
-    std::vector<void*> at_piece;
-    uint64_t bytes = 0;     // the state's snapshot (0: nothing to keep)
-    int from = 0, at = 0;   // the state's position, and the checkpoint's
-    plan::SessionPlan plan; // the plan it left
-    double t0 = 0;
-  };
-  // host_room: the host memory the state may take; a checkpoint larger than it is refused before any of it is
-  // allocated (the session keeps its sequence).
-  bool detach(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
-  bool save_state(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
-  void release_sequence();
-  bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-              std::string* err, InitFailure* failure = nullptr);
-  void abandon(Parked& parked);
 
   // ---- the unified path's admission (init) -------------------------------------------------
   // A sequence there is leased at the exact bill of the build it gets, never at a bill saved before (the loaded

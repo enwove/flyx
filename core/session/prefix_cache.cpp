@@ -403,16 +403,6 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     choice->room_host = room_host;
     return nullptr;
   };
-  // A session left without a sequence (a request plan's move gave its state up: Session::abandon) holds nothing and
-  // serves nothing: its slot goes, and its conversation is placed again as a new one.
-  for (auto it = slots_.begin(); it != slots_.end();) {
-    if (!it->s->seq() && !it->s->in_use()) {
-      if (it->id == reserved_) reserved_ = 0;
-      it = slots_.erase(it);
-    } else {
-      ++it;
-    }
-  }
   auto take_over = [&](Slot& slot, const char* why) {
     choice->reason = "session " + std::to_string(slot.id) + " reused (" + why + ")";
     choice->park = store_ && store_->keeps() && slot.s->resident_tokens();

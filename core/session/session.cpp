@@ -30,7 +30,7 @@ void Session::release_leases(const flyx_seq_size& size) {
 
 void Session::sequence_freed() {
   kv_geometry_.reset();
-  // A relayout rebuilds the VAs. Never reuse a compiled plan for the preceding incarnation.
+  // A sequence made later has its own VAs. Never reuse a compiled plan for the preceding one.
   plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
   if (paged_owner_) {
     paged_owner_ = false;
@@ -312,140 +312,6 @@ int Session::pass_rows() const {
   return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
 }
 
-bool Session::detach(Parked* out, std::string* err, uint64_t host_room) {
-  if (!save_state(out, err, host_room)) return false;
-  release_sequence();
-  return true;
-}
-
-bool Session::save_state(Parked* out, std::string* err, uint64_t host_room) {
-  *out = {};
-  out->from = out->at = state_pos_;
-  out->plan = plan_;
-  out->t0 = os::now_ms();
-  if (!seq_) return *err = "relayout: the session has no sequence", false;
-  const auto* api = e_->api();
-  auto backend_error = [&](const char* what) {
-    const char* detail = api->last_error();
-    return std::string("relayout: ") + what + (detail && *detail ? std::string(": ") + detail : std::string());
-  };
-  // The state as bytes, through a checkpoint of it.  Any slot will do: every checkpoint goes with the old sequence.
-  if (state_pos_ > 0 && !needs_reset_) {
-    const int slot = std::max(0, checkpoint_slot());
-    ck_[slot] = {};
-    const int at = api->checkpoint(seq_, slot);
-    if (at < 0 || at > state_pos_) return *err = backend_error("checkpoint"), false;
-    if (at > 0 && vision::inside_media_span(media_, at))
-      return *err = "relayout: the state's latest exact position is inside an image", false;
-    if (at > 0) {
-      uint64_t bytes = 0;
-      if (api->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return *err = backend_error("snapshot_bytes"), false;
-      // The whole checkpoint (recurrent state, window K/V and all), not the K/V a plan priced it at.  Refused here, the
-      // slot's older checkpoint is gone (its record cleared above, the backend's slot written over): the session
-      // decodes on without it.
-      if (bytes > host_room)
-        return *err = "relayout: the state's checkpoint (" + gb(bytes) + ") does not fit in the host memory free (" +
-                      gb(host_room) + ")",
-               false;
-      for (uint64_t off = 0; off < bytes; off += Parked::kPiece) {
-        out->pieces.emplace_back(api, std::min(Parked::kPiece, bytes - off));
-        if (!out->pieces.back().get()) {
-          *out = {};
-          return *err = "relayout: no host memory for the state's " + gb(bytes), false;
-        }
-        out->at_piece.push_back(out->pieces.back().get());
-      }
-      const flyx_host_pieces dst{out->at_piece.data(), static_cast<int32_t>(out->at_piece.size()), 0, Parked::kPiece};
-      if (api->snapshot_save(seq_, slot, 0, &dst, bytes) != at) {
-        *out = {};
-        return *err = backend_error("snapshot_save"), false;
-      }
-      out->bytes = bytes;
-    }
-    out->at = at;
-  } else {
-    out->at = 0;
-  }
-  return true;
-}
-
-void Session::release_sequence() {
-  if (!seq_) return;
-  // The sequence and its leases go: the next layout may need their room.
-  e_->api()->seq_free(seq_);
-  seq_ = nullptr;
-  sequence_freed();
-  release_leases(plan_.size);
-  init_error_ = "the session is between layouts";
-}
-
-bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-                     std::string* err, InitFailure* failure) {
-  *out = {};
-  out->from = out->at = parked.from;
-  if (failure) *failure = InitFailure::kError;
-  if (seq_) return *err = "relayout: the session already has a sequence", false;
-  const auto* api = e_->api();
-  std::string refused;
-  if (!init(to, &refused, failure)) {
-    // Nothing placed: the state stays parked, and the session's history with it, for another layout.
-    out->ms = os::now_ms() - parked.t0;
-    return *err = "relayout: " + refused, false;
-  }
-  needs_reset_ = false;
-  int pos = 0;
-  if (parked.at > 0) {
-    const size_t at = size_t(parked.at);
-    const int32_t anchor = at < tokens_.size() ? tokens_[at] : at < next.size() ? next[at] : 0;
-    const flyx_host_pieces src{parked.at_piece.data(), static_cast<int32_t>(parked.at_piece.size()), 0, Parked::kPiece};
-    pos = api->snapshot_load(seq_, &src, parked.bytes, anchor);
-    if (pos != parked.at) {
-      // The state does not load on `to` (a snapshot binds the caches' formats and the rows exact attention computed:
-      // a layout that adds or drops a copy, or moves the switch, takes none).  `to` is given up as a refused layout
-      // is, the state kept parked for another one (the layout it left loads it): a move that lost a long state cost
-      // its whole prefill again (a 40K-token conversation's next turn, 14 s).
-      const char* detail = api->last_error();
-      const std::string why =
-          pos < 0 ? std::string("relayout: snapshot_load") + (detail && *detail ? std::string(": ") + detail : "")
-                  : "relayout: the state came back at another position";
-      release_sequence();
-      out->ms = os::now_ms() - parked.t0;
-      return *err = why + " (the state kept for another layout)", false;
-    }
-  }
-  out->moved = true;
-  // The new sequence holds the state at `pos` and no checkpoint.  Its bits are the old sequence's there, so the round
-  // tail, the canonical prefix and the disk lineage up to `pos` still hold.
-  drop_checkpoints();
-  if (pos == 0) {
-    forget_state();
-  } else {
-    cut_checkpoints(pos);
-    state_pos_ = pos;
-    prompt_len_ = std::min(prompt_len_, pos);
-    if (tokens_.size() > size_t(pos) + 1) tokens_.resize(size_t(pos) + 1);
-    media_ = vision::slice_media_prefix(media_, size_t(pos));
-    rounds_.cut(tokens_.size());
-  }
-  out->bytes = parked.bytes;
-  out->at = pos;
-  out->ms = os::now_ms() - parked.t0;
-  parked = {};
-  return true;
-}
-
-void Session::abandon(Parked& parked) {
-  if (seq_) return;
-  // Nothing of the conversation stays: a history kept here matched its next turn to this session, which the prefix
-  // cache handed back by its capacity to fail ("the session has no sequence"), turn after turn.  No plan either: no
-  // capacity, no bytes, no room it would free (PrefixCache::acquire releases it).
-  forget_state();
-  clear_history();
-  plan_ = {};
-  init_error_ = "the session's state was given up: no layout could be made for it";
-  parked = {};
-}
-
 void Session::clear_live_state() {
   state_pos_ = 0;
   prompt_len_ = 0;
@@ -477,32 +343,6 @@ void Session::forget_state() {
   tail_from_ = tail_to_ = -1;
   canon_ = 0;
   disk_tip_ = 0;
-}
-
-bool Session::relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out,
-                       std::string* err) {
-  Parked parked;
-  if (!detach(&parked, err)) {
-    *out = {};
-    out->from = out->at = state_pos_;
-    return false;
-  }
-  if (attach(to, parked, next, out, err)) return true;
-  if (seq_) return false;
-  // `to` refused: the layout the session left, its state loaded there; else none, and the state forgotten.
-  const std::string refused = *err;
-  const plan::SessionPlan back = parked.plan;
-  std::string again;
-  Relayout r;
-  const bool kept = attach(back, parked, next, &r, &again);
-  if (!seq_) {
-    abandon(parked);
-    return *err = refused + "; the old layout could not be created again: " + again, false;
-  }
-  *out = r;
-  out->moved = false;
-  *err = refused + (kept ? " (kept the old layout)" : "; " + again);
-  return false;
 }
 
 namespace {
