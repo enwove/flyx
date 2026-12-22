@@ -256,10 +256,7 @@ flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricin
 flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
-flyx_add_unit_test(formula_test core/plan/formula_test.cpp)
-flyx_add_unit_test(tree_planner_test core/plan/tree_planner_test.cpp)
-flyx_add_unit_test(planner_oracle_test core/plan/planner_oracle_test.cpp)
-flyx_add_unit_test(live_bridge_test core/plan/live_bridge_test.cpp)
+flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -388,13 +385,14 @@ flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
 # plan bound, so a drafter's bytes that change the placement change no read (Gate 4) (pure CPU).
 flyx_add_unit_test(strata_phase_test backends/cuda/runtime/strata_phase_test.cpp)
 flyx_register_test(strata_phase strata_phase_test)
-flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
-flyx_register_test(slot_owner slot_owner_test)
+# Which sequences' state a plan's publish keeps, and the residency lock around it (pure CPU).
+flyx_add_unit_test(kept_state_test backends/cuda/runtime/paged/kept_state_test.cpp)
+flyx_register_test(kept_state kept_state_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
 flyx_add_unit_test(kv_plane_fit_test backends/cuda/runtime/paged/kv_plane_fit_test.cpp)
 flyx_register_test(kv_plane_fit kv_plane_fit_test)
-# ABI 113 paged_kv over the slots' one owner: OFF/LIVE/OWNER claims, FLYX_ERR_BUSY, dry pricing, homes (pure CPU).
-flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp Threads::Threads)
+# ABI 113 paged_kv: which builds and which dry sizings take the slots, and each cache's home (pure CPU).
+flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp)
 flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
@@ -422,9 +420,9 @@ flyx_register_test(restore_pacing restore_pacing_test)
 # Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)
-# A pass's transfers as one fence program: 10,000+ random passes against a brute-force hazard oracle and a jittered
-# device model driving TransferEngine, cycle injection, lane arbitration, the executor's fences, online batches and the
-# background lane on a model device (pure CPU, no CUDA).
+# A pass's copies as one fence program: 10,000+ random passes against a brute-force hazard oracle, cycle injection, the
+# executor's fences; then TransferEngine's online batches, single copies and background lane on a jittered model of the
+# device's streams (pure CPU, no CUDA).
 flyx_add_unit_test(fence_program_test backends/cuda/runtime/paged/fence_program_test.cpp Threads::Threads)
 target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
 flyx_register_test(fence_program fence_program_test)
@@ -475,10 +473,6 @@ flyx_add_unit_test(file_reads_test backends/cuda/file_reads_test.cpp)
 target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
-add_executable(host_link_test backends/cuda/host_link_test.cpp
-                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/host_link.cpp)
-target_include_directories(host_link_test PRIVATE ${CMAKE_SOURCE_DIR} backends/cuda/host_link_mock)
-target_link_libraries(host_link_test PRIVATE Threads::Threads)
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -695,7 +689,6 @@ flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
 flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
-flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME divergence_checkpoint COMMAND divergence_checkpoint_test ${ASSETS}/tiny.flyx)
@@ -742,27 +735,16 @@ add_test(NAME resource_walk COMMAND resource_walk_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
-# The planner's pure physics (core/plan/formula): topology, max-min bandwidth over links and buses, per-node space and the
-# short-prompt trim lower bound, and the canonical tree timeline evaluator (prefetch depth, staging ring, offers, tail restore; pure CPU).
-add_test(NAME formula COMMAND formula_test)
-# The tree formula and the unified planner (core/plan/formula/{space,compute,tree_formula}, core/plan/planner/): the four
-# space inequalities, the roofline, a ModelTree's index (loops counted once in space, R times in
-# time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
-# example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
-add_test(NAME tree_planner COMMAND tree_planner_test)
-# Exhaustive brute-force small-scale planner oracle (core/plan/planner against every legal placement through
-# formula::evaluate_tree across dense, MoE, tight VRAM/pinned/pageable, CPU+DDR contention, heterogeneous and infeasible cases; pure CPU).
-add_test(NAME planner_oracle COMMAND planner_oracle_test)
-# The live bridge (core/plan/planner/live_bridge): a manifest's movable weights indexed as a tree, the structural index
-# cache, packed_pool_end against build_pool_layout, and plan_live_step's residents (pure CPU).
-add_test(NAME live_bridge COMMAND live_bridge_test)
+# The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
+# of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
+add_test(NAME decode_placement COMMAND decode_placement_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME residency_identity COMMAND residency_identity_test)
 add_test(NAME step_position_pricing COMMAND step_position_pricing_test)
-add_test(NAME stream_arena COMMAND stream_arena_test ${CMAKE_SOURCE_DIR}/tools/plans)
+add_test(NAME stream_arena COMMAND stream_arena_test)
 add_test(NAME inkling2_manifest COMMAND inkling2_manifest_test)
 add_test(NAME decoder_tree COMMAND decoder_tree_test)
 add_test(NAME model_tree COMMAND model_tree_test ${CMAKE_SOURCE_DIR}/tools/plans)
@@ -1029,7 +1011,7 @@ add_test(NAME paged_admission COMMAND paged_admission_test)
 flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 
-# Online speed calibration: provenance, the decode round regression, prediction reconciliation (pure CPU).
+# Online speed calibration: provenance and the decode round regression (pure CPU).
 flyx_add_unit_test(online_calibration_test core/plan/online_calibration_test.cpp)
 add_test(NAME online_calibration COMMAND online_calibration_test)
 
@@ -1123,10 +1105,9 @@ if(TARGET flyx-cuda)
   target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
-  # TransferEngine on the device through CudaTransferBackend (copy, tail and d2h streams, pooled events, host
-  # workers): 300 random passes of pinned, pageable and disk-sourced pulls, write-backs, evictions, chunked tail
-  # restores, offers, run_now and a bounced move, every byte checked; dropped fences caught.  Then the phase switch's
-  # swaps as online batches (with a failure and recover) and the background lane's restores beside critical copies.
+  # TransferEngine on the device through CudaTransferBackend (copy, tail and d2h streams, pooled events): the phase
+  # switch's swaps as online batches (with a failure and recover) and the background lane's restores beside critical
+  # copies, every word checked.
   add_executable(cuda_transfer_backend_test backends/cuda/runtime/paged/cuda_transfer_backend_test.cpp
                  backends/cuda/runtime/paged/cuda_transfer_backend_test.cu
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
@@ -1144,23 +1125,23 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
-  # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
+  # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
-  # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
+  # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, sessions' own slots.
   add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
-  # ABI 113's claims raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
-  # published as the load's VA reservation (real kv_exact slots): two OWNERs one made one FLYX_ERR_BUSY, OFF private,
-  # two LIVEs one owner, the owner freed and claimed again, each build's bindings and arena checked.  Runs alone so
+  # Sessions' own slots raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
+  # published as the load's VA reservation (real kv_exact slots): two OWNERs each on their session's objects, OFF
+  # private, a freed session's set taken over by the next, each build's bindings and arena checked.  Runs alone so
   # its builds overlap on an idle device (the assertions hold in any interleaving); 77 without a device or CUDA VMM.
-  # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
-  # session's plan (its windows folded in their host copies) is tested on it.
+  # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under a plan
+  # stating none of its planes (its windows folded in their host copies) is tested on it.
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
@@ -1184,10 +1165,6 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
   set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
   set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
-  # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
-  flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
-  # The probe refused once for want of host memory: probed again at the next call (a process of its own).
-  flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
   # A round of several sequences that fails (launch_batch's contract, by the backend's own fault point): refused whole
   # before anything of it is out, each sequence's own failure after that, on the tiny Inkling-2 (the rows' pass a graph
   # of its own) and the tiny Qwen4Exp (whole rounds).  The backend is linked in: the fault point is its own.  A run a

@@ -14,11 +14,10 @@
 // Persistent per-sequence state (kv_exact, kv_draft, recurrent_state) keeps its fixed VA: never packed here, its
 // address must not move while kernels write it.  Weights a session keeps on a fixed VA are left out the same way.
 //
-// Strategy A (dual copy): D_dual = min(safe_free_pinned_bytes, max_prefill_arena_bytes).  A slot wholly below D_dual
-// keeps its host copy (keep_host_for_streaming): a prefill that clobbers it simply drops the device copy.  A slot
-// reaching above D_dual is single-copy: only a prefill arena that grows past D_dual reaches it, and it is saved by D2H
-// first (evict).  D_dual is bounded by the pinned room, so the dual-copy host mirrors always fit in pinned RAM, and
-// it is kept apart from the device span the decode pool may occupy (device_room - fixed - arena).
+// The dual-copy boundary D_dual (tag_dual_copy; load_placement.cpp sizes it from the pinned room and RAM left, so the
+// host mirrors always fit).  A slot wholly below it keeps its host copy: a prefill that clobbers it simply drops the
+// device copy.  A slot reaching above it is single-copy: only a prefill arena that grows past D_dual reaches it, and it
+// is saved by D2H first (evict).
 //
 // Plain C++: no backend, model or kernel knowledge; deterministic for equal inputs.
 #pragma once
@@ -56,12 +55,10 @@ struct PoolLayout {
   uint64_t end_bytes = 0;             // end of the last slot (not rounded to a granule)
   uint64_t dual_copy_boundary = 0;    // the boundary tag_dual_copy applied (D_dual); 0 when none was applied
   uint64_t dual_copy_bytes = 0;       // sum of dual_copy slots' bytes (<= dual_copy_boundary)
-
-  const PoolSlotLayout* find(int object_id) const;
 };
 
-// find() for every object id below object_count at once (O(slots) instead of O(slots) a lookup): entry i is the
-// first slot holding object i, or nullptr.  Slots naming other ids are left out.
+// The slot of every object id below object_count, in one pass over the slots: entry i is the first slot holding
+// object i, or nullptr.  Slots naming other ids are left out.
 std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count);
 
 // True for kinds that hold mutable per-sequence state and so never move with the phase pool.
@@ -126,28 +123,8 @@ std::optional<uint64_t> prefill_arena_offset(const PoolLayout& decode_layout, co
 bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
                                uint64_t ceiling_bytes = 0, uint64_t alignment = kPoolSlotAlignment);
 
-struct DualCopyBudget {
-  uint64_t safe_free_pinned_bytes = 0;   // pinned host RAM free for host mirrors after every other pinned need
-  uint64_t max_prefill_arena_bytes = 0;  // the largest prefill arena a pass of this session may map from offset 0
-  uint64_t device_room_bytes = 0;        // device bytes for the phase pool plus fixed objects
-  uint64_t fixed_bytes = 0;              // device bytes of fixed-VA objects (persistent state, session weights)
-
-  // D_dual: the host-mirror bound.  Never derived from the device room.
-  uint64_t dual_copy_watermark() const {
-    return safe_free_pinned_bytes < max_prefill_arena_bytes ? safe_free_pinned_bytes : max_prefill_arena_bytes;
-  }
-  // The device span the decode pool may hold above the widest prefill arena (saturating at zero).
-  uint64_t device_resident_span() const {
-    const uint64_t taken = fixed_bytes + max_prefill_arena_bytes;
-    return device_room_bytes > taken ? device_room_bytes - taken : 0;
-  }
-};
-
 // Tags every slot with offset + bytes <= boundary dual_copy (and clears the rest); records the boundary.
 void tag_dual_copy(PoolLayout& layout, uint64_t boundary);
-inline void tag_dual_copy(PoolLayout& layout, const DualCopyBudget& budget) {
-  tag_dual_copy(layout, budget.dual_copy_watermark());
-}
 
 // One prefill step's write into the pool: [lo, hi) from the pool base.  object_id names the arena piece written
 // (-1: workspace or unknown).

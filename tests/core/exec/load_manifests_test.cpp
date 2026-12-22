@@ -34,6 +34,7 @@
 #include "flyx/backend_abi.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
+#include "tests/common/keep_everything.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -602,8 +603,8 @@ void test_workspace_minimum_walk_budget_short_one_byte() {
         "walk: applied (" + err + ")");
   plan::WalkOptions wo;
   wo.held_granule_bytes = 1;  // the logical peak itself, no granule rounding between the bytes
-  const auto wr_before = plan::walk(before, plan::keep_everything(before, plan::Keep::resident), wo);
-  const auto wr = plan::walk(m, plan::keep_everything(m, plan::Keep::resident), wo);
+  const auto wr_before = plan::walk(before, test::keep_everything(before, plan::Keep::resident), wo);
+  const auto wr = plan::walk(m, test::keep_everything(m, plan::Keep::resident), wo);
   check(wr_before.valid && wr.valid, "walk: both manifests walk");
   check(wr_before.peak_bytes == 6000 && wr.peak_bytes == 10000,
         "walk: the raised step's peak is the floor plus the resident weights");

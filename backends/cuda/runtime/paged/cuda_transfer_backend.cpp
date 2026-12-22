@@ -4,36 +4,19 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace flyx::cuda::paged {
 
-CudaTransferBackend::CudaTransferBackend(cudaStream_t compute, Hooks hooks, BackgroundHooks background)
-    : compute_(compute), hooks_(std::move(hooks)), bg_hooks_(std::move(background)) {
-  if (bool(hooks_.enqueue_copy) != bool(hooks_.run_host))
-    throw std::invalid_argument("CudaTransferBackend: a program's hooks come in pairs");
+CudaTransferBackend::CudaTransferBackend(BackgroundHooks background) : bg_hooks_(std::move(background)) {
   CK(cudaGetDevice(&device_));
   copy_.create();
   tail_.create();
   d2h_.create();
 }
 
-void CudaTransferBackend::ensure_workers() {
-  if (workers_started_) return;
-  if (!hooks_.run_host) throw std::logic_error("CudaTransferBackend: a host op without Hooks::run_host");
-  disk_thread_ = std::thread([this] { worker(&disk_jobs_); });
-  pool_thread_ = std::thread([this] { worker(&pool_jobs_); });
-  workers_started_ = true;
-}
-
 CudaTransferBackend::~CudaTransferBackend() {
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    stop_ = true;
-  }
-  work_cv_.notify_all();
-  if (disk_thread_.joinable()) disk_thread_.join();
-  if (pool_thread_.joinable()) pool_thread_.join();
   // No event may be destroyed while a stream can still record or wait on it.
   for (cudaStream_t s : {cudaStream_t(copy_), cudaStream_t(tail_), cudaStream_t(d2h_)})
     if (s && cudaStreamSynchronize(s) != cudaSuccess) (void)cudaGetLastError();
@@ -63,7 +46,6 @@ void CudaTransferBackend::record(FenceRef token, cudaStream_t on) {
 }
 
 void CudaTransferBackend::stream_wait(FenceStream waiter, FenceRef token) {
-  if (host_token(token)) throw std::logic_error("CudaTransferBackend: a GPU stream cannot wait for a host token");
   const auto it = live_events_.find(key(token));
   if (it == live_events_.end()) {
     throw std::logic_error(std::string("CudaTransferBackend: wait for an unrecorded or retired token on ") +
@@ -72,70 +54,13 @@ void CudaTransferBackend::stream_wait(FenceStream waiter, FenceRef token) {
   CK(cudaStreamWaitEvent(stream(waiter), *it->second, 0));
 }
 
-void CudaTransferBackend::enqueue_copy(const FenceOp& op, size_t chunk_lo, size_t chunk_bytes, FenceRef token) {
-  if (!hooks_.enqueue_copy) throw std::logic_error("CudaTransferBackend: a program's copy without Hooks::enqueue_copy");
-  const cudaStream_t s = stream(op.stream);
-  hooks_.enqueue_copy(op, chunk_lo, chunk_bytes, s);
-  record(token, s);
-}
-
-void CudaTransferBackend::record_compute(FenceRef token) { record(token, compute_); }
-
 void CudaTransferBackend::enqueue_custom(FenceStream s, const CustomCopy& work, FenceRef token) {
   const cudaStream_t st = stream(s);
   if (work) work(static_cast<void*>(st));
   record(token, st);
 }
 
-void CudaTransferBackend::start_host(const FenceOp& op, bool host_phase, FenceRef token) {
-  ensure_workers();
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    (op.stream == FenceStream::kDisk ? disk_jobs_ : pool_jobs_).push_back({token, &op, host_phase});
-  }
-  work_cv_.notify_all();
-}
-
-void CudaTransferBackend::worker(std::deque<HostJob>* jobs) {
-  for (;;) {
-    HostJob job;
-    {
-      std::unique_lock<std::mutex> lock(mu_);
-      work_cv_.wait(lock, [&] { return stop_ || !jobs->empty(); });
-      if (stop_ && jobs->empty()) return;
-      job = jobs->front();
-      jobs->pop_front();
-    }
-    std::exception_ptr error;
-    try {
-      hooks_.run_host(*job.op, job.host_phase);
-    } catch (...) {
-      error = std::current_exception();
-    }
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (error && !host_error_) host_error_ = error;
-      host_done_.insert(key(job.token));
-    }
-    done_cv_.notify_all();
-  }
-}
-
-void CudaTransferBackend::rethrow_host_error() {
-  std::exception_ptr error;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    error = std::exchange(host_error_, nullptr);
-  }
-  if (error) std::rethrow_exception(error);
-}
-
 bool CudaTransferBackend::done(FenceRef token) {
-  if (host_token(token)) {
-    rethrow_host_error();
-    std::lock_guard<std::mutex> lock(mu_);
-    return host_done_.erase(key(token)) != 0;
-  }
   const auto it = live_events_.find(key(token));
   if (it == live_events_.end()) return true;  // already reported done (the engine asks once more at most)
   const cudaError_t e = cudaEventQuery(*it->second);
@@ -150,30 +75,17 @@ bool CudaTransferBackend::done(FenceRef token) {
 }
 
 void CudaTransferBackend::wait_progress(FenceRef hint) {
-  if (hint.valid() && !host_token(hint)) {
-    const auto it = live_events_.find(key(hint));
-    if (it != live_events_.end()) {
-      CK(cudaEventSynchronize(*it->second));
-      return;
-    }
-  }
-  std::unique_lock<std::mutex> lock(mu_);
-  if (hint.valid() && host_token(hint)) {
-    done_cv_.wait(lock, [&] { return host_error_ || host_done_.count(key(hint)) != 0; });
+  const auto it = live_events_.find(key(hint));
+  if (it != live_events_.end()) {
+    CK(cudaEventSynchronize(*it->second));
     return;
   }
-  done_cv_.wait_for(lock, std::chrono::microseconds(100));
+  std::this_thread::sleep_for(std::chrono::microseconds(100));
 }
 
 void CudaTransferBackend::sync_stream(FenceStream s) { CK(cudaStreamSynchronize(stream(s))); }
 
 void CudaTransferBackend::discard(FenceRef token) noexcept {
-  if (host_token(token)) {
-    std::lock_guard<std::mutex> lock(mu_);
-    host_done_.erase(key(token));
-    host_error_ = nullptr;
-    return;
-  }
   const auto it = live_events_.find(key(token));
   if (it != live_events_.end()) {
     // An event of a failed copy may report the error again: a fresh one replaces it in the pool.
@@ -191,7 +103,7 @@ void CudaTransferBackend::order_after_background(cudaStream_t waiter) {
 void CudaTransferBackend::bg_order_after(FenceStream waiter) { order_after_background(stream(waiter)); }
 
 void CudaTransferBackend::wait_token(cudaStream_t waiter, FenceRef token) {
-  if (!waiter || !token.valid() || host_token(token)) return;
+  if (!waiter || !token.valid()) return;
   const auto it = live_events_.find(key(token));
   if (it == live_events_.end()) return;  // complete: the engine retired it
   CK(cudaStreamWaitEvent(waiter, *it->second, 0));
@@ -266,7 +178,7 @@ bool CudaTransferBackend::bg_host_busy() { return bg_hooks_.host_busy && bg_hook
 
 void CudaTransferBackend::bg_sync() { CK(cudaStreamSynchronize(tail_)); }
 
-// ---- TransferLanes: bulk copies outside a pass's program ----
+// ---- TransferLanes: bulk copies outside a pass's step lists ----
 
 FenceRef TransferLanes::issue(FenceStream lane, const LaneWork& work, cudaStream_t on) {
   if (lane != FenceStream::kH2DCritical && lane != FenceStream::kD2H)
@@ -285,8 +197,7 @@ FenceRef TransferLanes::issue(FenceStream lane, const LaneWork& work, cudaStream
   const CustomCopy copy = [&work](void* st) {
     if (work) work(static_cast<cudaStream_t>(st));
   };
-  const TransferToken t = lane == FenceStream::kD2H ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
-  const FenceRef ref = fence_ref(t);
+  const FenceRef ref = lane == FenceStream::kD2H ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
   if (on) backend.wait_token(on, ref);
   return ref;
 }

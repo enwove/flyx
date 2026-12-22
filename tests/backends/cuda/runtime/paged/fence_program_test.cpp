@@ -1,21 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A pass's transfers as one fence program (backends/cuda/runtime/paged/fence_program.h), the lane arbiter
-// (transfer_arbiter.h) and TransferEngine (transfer_engine.h) on random passes, without a GPU:
+// A pass's copies as one fence program (backends/cuda/runtime/paged/fence_program.h) and TransferEngine
+// (transfer_engine.h) on random inputs, without a GPU:
 //   - every compiled program of 10,000+ random passes (pass-by-pass and layer-by-layer with 2, 4 and 8 slices a layer,
-//     looped layers, tight arena reuse with pull_ahead 1..3 and stage_ahead 0..2, a bounded staging ring, clobbers
-//     with evictions to pinned and pageable host copies, tail restores, external prefetch offers, write-backs under
+//     looped layers, tight arena reuse with pull_ahead 1..3, resident slots under the arena's top, write-backs under
 //     later pulls) passes its cycle and issue-window checks, and an independent brute-force oracle finds every
-//     read-after-write, write-after-read and write-after-write overlap of two ops (device bytes, host copies, the
-//     physical staging-ring slots) ordered by the program's waits, lane order and ring waits: 0 missing fences;
-//   - TransferEngine runs each program on a discrete-event model of the device (four GPU streams with CUDA's event
-//     semantics, one shared host-to-device copy engine, host lanes, random op times with 1x..10x jitter and 10x
-//     stalls): every op's reads see the values the plan's sequential order gives them at the op's start and end, a
-//     write in progress poisons its bytes, the final device and host contents are the plan's: 0 stale reads, 0
-//     overwrites, 0 deadlocks, 0 waits on events never recorded;
-//   - deliberate cycles (staging-ring capacity, cross-lane waits, random back edges into valid programs) are rejected,
-//     every one, with the cycle named;
-//   - the arbiter: kH2DCritical before kH2DBackground, background chunks of the 2 ms pacing size with at most two in
-//     flight, kCpuStage > kCpuDrain > a restore's host phase, evictions a pull waits for critical and early;
+//     read-after-write, write-after-read and write-after-write overlap of two ops ordered by the program's waits and
+//     lane order: 0 missing fences; a wait dropped from a valid program is found (unless other edges imply it);
+//   - deliberate cycles (cross-lane waits, random back edges into valid programs) are rejected, every one, with the
+//     cycle named;
 //   - StepExecutor's fences from the program (plan_step_fences) on random step lists, against a byte-level model of
 //     its copy and compute streams: every accepted pass runs in its logical order, every refused one has a conflict
 //     no fences of the executor can order, and a dropped fence is caught;
@@ -27,22 +19,19 @@
 //     order_batch the hazards show up;
 //   - the background lane (tail restores) on a threaded model of the tail stream: jobs in deadline order, chunks of
 //     what the measured link moves in 2 ms with at most two in flight, no copy started while a critical copy is
-//     issued, a low-zone stop, cancel, a pageable restore yielding to staging, an error reported by drain, a pass
-//     finishing while restores still run;
-//   - copies outside the program (run_now on kH2DCritical, submit_d2h on kD2H: what TransferLanes issues for loads,
-//     binds, sparse K/V, checkpoints, resident uploads and evictions): issued under CriticalHold, so no restore copy
-//     starts meanwhile, after the tokens they name, no token taken by a copy that throws, carried across a program
-//     load (a program with its own copies in flight refuses the next), order_after_background after a drain; and
-//     1,500+ random interleavings beside random passes on the jittered device model: 0 deadlocks, 0 missing waits,
-//     0 waits on tokens never recorded, no background chunk beside a critical copy;
-//   - the checks are not vacuous: a wait dropped from a valid program is found by the oracle (unless other edges imply
-//     it) and, run on the device model, shows up as stale reads or overwrites.
-// No GPU.  An optional argument scales the number of random passes (default 1).
+//     issued, a low-zone stop, cancel, a pageable restore yielding to staging, an error reported by drain, the
+//     engine's own copies settling while restores still run;
+//   - single copies (run_now on kH2DCritical, submit_d2h on kD2H: what TransferLanes issues for loads, binds, sparse
+//     K/V, checkpoints, resident uploads and evictions): issued under CriticalHold, so no restore copy starts
+//     meanwhile, after the tokens they name, no token taken by a copy that throws, order_after_background after a
+//     drain; and 1,500+ random interleavings with online batches on the jittered stream model: 0 deadlocks, 0 missing
+//     waits, 0 waits on tokens never recorded.
+// No GPU.  An optional argument scales the number of random cases (default 1).
 #include "backends/cuda/runtime/paged/fence_program.h"
-#include "backends/cuda/runtime/paged/transfer_arbiter.h"
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -61,6 +50,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "tests/common/check.h"
@@ -78,7 +68,6 @@ bool chance(Rng& rng, int percent) { return int(rng() % 100) < percent; }
 
 struct GenPass {
   PassDescription d;
-  std::vector<int> offer_ready;  // the step at whose begin each offer is registered
   std::string shape;
 };
 
@@ -91,16 +80,13 @@ GenPass random_pass(Rng& rng, bool large) {
   const int layers = large ? pick(rng, 6, 16) : pick(rng, 1, 5);
   d.num_steps = std::min(large ? 192 : 40, layers * slices * loops);
   d.pull_ahead = pick(rng, 1, 3);
-  d.stage_ahead = pick(rng, 0, 2);
-  d.ring_slots = chance(rng, 25) ? 0 : pick(rng, 1, 4);
   const bool dense = chance(rng, 50);  // offsets anywhere in a small arena; otherwise a wrapping bump allocator
   g.shape = std::string(layer_by_layer ? "layer_by_layer x" + std::to_string(slices) : "pass_by_pass") +
             " loops " + std::to_string(loops) + " steps " + std::to_string(d.num_steps) + " pull_ahead " +
-            std::to_string(d.pull_ahead) + " stage_ahead " + std::to_string(d.stage_ahead) + " ring " +
-            std::to_string(d.ring_slots) + (dense ? " dense" : " bump");
+            std::to_string(d.pull_ahead) + (dense ? " dense" : " bump");
   const int n = d.num_steps;
 
-  // Device bytes: the arena [0, A), the pool's slots from P0 (overlapping the arena's top: clobbered), the offers' region.
+  // Device bytes: the arena [0, A) and the pool's slots from P0, overlapping the arena's top.
   const size_t arena = size_t(pick(rng, 16, 64));
   const int objects = pick(rng, 1, 5);
   std::vector<std::pair<size_t, size_t>> slot(static_cast<size_t>(objects));
@@ -109,7 +95,6 @@ GenPass random_pass(Rng& rng, bool large) {
     slot[size_t(o)] = {p0, size_t(pick(rng, 2, 6))};
     p0 += slot[size_t(o)].second;
   }
-  size_t offer_at = std::max(p0, arena) + 1;  // above the arena and the slots: no op touches it before its offer
   size_t bump = 0;
   auto place = [&](size_t bytes) -> size_t {
     if (dense) return size_t(rng() % (arena - bytes + 1));
@@ -126,22 +111,6 @@ GenPass random_pass(Rng& rng, bool large) {
       p.step = s;
       p.bytes = size_t(pick(rng, 1, 6));
       p.last_use = std::min(n - 1, s + (chance(rng, 25) ? pick(rng, 1, 3) : 0));
-      const int src = pick(rng, 0, 99);
-      if (src < 50) {
-        p.source = PullSource::kPinned;
-      } else if (src < 70) {
-        p.source = PullSource::kPageable;
-      } else if (src < 85) {
-        p.source = PullSource::kDisk;
-      } else {
-        p.source = PullSource::kExternalOffer;
-        p.offer = d.num_offers++;
-        p.offset = offer_at;
-        offer_at += p.bytes;
-        g.offer_ready.push_back(pick(rng, 0, s));
-        d.pieces.push_back(p);
-        continue;
-      }
       p.offset = place(p.bytes);
       d.pieces.push_back(p);
     }
@@ -183,60 +152,40 @@ GenPass random_pass(Rng& rng, bool large) {
       } else {
         p.offset = place(p.bytes);
       }
-      p.compute_writes = chance(rng, 80);
       d.pieces.push_back(p);
     }
-  }
-  if (d.num_offers > 0 && chance(rng, 30)) {
-    ++d.num_offers;  // an offer no piece names: registered, never waited for
-    g.offer_ready.push_back(pick(rng, 0, n - 1));
-  }
-
-  // Clobbers: a slot's first write (pulls for s, compute writes at s) makes it one.
-  auto overlaps = [](size_t a, size_t ab, size_t b, size_t bb) { return a < b + bb && b < a + ab; };
-  std::vector<int> first_write(static_cast<size_t>(objects), -1);
-  for (int o = 0; o < objects; ++o) {
-    const auto& sl = slot[size_t(o)];
-    int best = -1;
-    for (const PassPiece& p : d.pieces) {
-      const bool writes = p.kind == PassPieceKind::kPull || p.kind == PassPieceKind::kAllocate ||
-                          p.kind == PassPieceKind::kWorkspace ||
-                          (p.kind == PassPieceKind::kWriteBack && p.compute_writes);
-      if (writes && overlaps(p.offset, p.bytes, sl.first, sl.second) && (best < 0 || p.step < best)) best = p.step;
-    }
-    first_write[size_t(o)] = best;
-    if (best >= 0) {
-      PassClobber c;
-      c.object = o;
-      c.first_write_step = best;
-      c.offset = sl.first;
-      c.bytes = sl.second;
-      c.evict = chance(rng, 75);
-      c.pageable = chance(rng, 50);
-      d.clobbers.push_back(c);
-    }
-  }
-  // Tail restores: an object's slot once the pass released it (at or after its clobber).
-  for (int o = 0; o < objects; ++o) {
-    if (!chance(rng, 60)) continue;
-    PassTailRestore t;
-    t.object = o;
-    t.release_step = pick(rng, std::max(0, first_write[size_t(o)]), n - 1);
-    t.offset = slot[size_t(o)].first;
-    t.bytes = slot[size_t(o)].second;
-    t.pageable = chance(rng, 50);
-    d.tails.push_back(t);
   }
   return g;
 }
 
 // ---- The independent oracle ---------------------------------------------------------------------------------------
-// The plan's sequential order, derived from the description alone (not from the compiled ops), with the physical
-// staging-ring slots: every conflicting pair must be ordered in the program.
 
-constexpr size_t kOracleRing = size_t(1) << 50;
-constexpr size_t kOraclePrivate = size_t(1) << 51;
+// before(a, b): op a completes before op b starts, by the program's waits and lane order (transitively).  Bitsets over
+// a topological order: O(V * E / 64).
+class FenceReachability {
+ public:
+  explicit FenceReachability(const FenceProgram& p) : words_((p.ops.size() + 63) / 64) {
+    const FenceVerifyResult v = verify_acyclic(p);
+    if (!v.ok) throw std::logic_error("reachability of a cyclic program: " + v.error);
+    bits_.assign(p.ops.size() * words_, 0);
+    for (uint32_t b : v.order) {
+      uint64_t* row = &bits_[size_t(b) * words_];
+      for_each_fence_edge_into(p, b, [&](uint32_t a, int) {
+        const uint64_t* arow = &bits_[size_t(a) * words_];
+        for (size_t w = 0; w < words_; ++w) row[w] |= arow[w];
+        row[a / 64] |= uint64_t(1) << (a % 64);
+      });
+    }
+  }
+  bool before(uint32_t a, uint32_t b) const { return (bits_[size_t(b) * words_ + a / 64] >> (a % 64) & 1u) != 0; }
 
+ private:
+  size_t words_ = 0;
+  std::vector<uint64_t> bits_;
+};
+
+// The plan's sequential order, derived from the description alone (not from the compiled ops): every conflicting pair
+// must be ordered in the program.
 struct OracleOp {
   FenceOpKind kind;
   int source;
@@ -246,43 +195,12 @@ struct OracleOp {
 
 std::vector<OracleOp> oracle_ops(const PassDescription& d) {
   std::vector<OracleOp> out;
-  size_t priv = 0, staged = 0;
-  auto dev = [](size_t lo, size_t b, bool w) { return FenceAccess{AccessSpace::kDevice, lo, lo + b, w}; };
-  auto host = [](size_t k, bool w) { return FenceAccess{AccessSpace::kHost, k, k + 1, w}; };
-  const int n = d.num_steps;
-  for (int s = 0; s < n; ++s) {
-    for (size_t i = 0; i < d.clobbers.size(); ++i) {
-      const PassClobber& c = d.clobbers[i];
-      if (!c.evict || !c.bytes || c.first_write_step != s) continue;
-      if (c.pageable) {
-        const size_t b = kOraclePrivate + priv++;
-        out.push_back({FenceOpKind::kEvict, int(i), s, {dev(c.offset, c.bytes, false), host(b, true)}});
-        out.push_back({FenceOpKind::kDrain, int(i), s, {host(b, false), host(size_t(c.object), true)}});
-      } else {
-        out.push_back({FenceOpKind::kEvict, int(i), s, {dev(c.offset, c.bytes, false), host(size_t(c.object), true)}});
-      }
-    }
+  auto dev = [](const PassPiece& p, bool w) { return FenceAccess{p.offset, p.offset + p.bytes, w}; };
+  for (int s = 0; s < d.num_steps; ++s) {
     for (size_t i = 0; i < d.pieces.size(); ++i) {
       const PassPiece& p = d.pieces[i];
-      if (p.kind != PassPieceKind::kPull || p.step != s || !p.bytes) continue;
-      if (p.source == PullSource::kExternalOffer) {
-        out.push_back({FenceOpKind::kOffer, int(i), s, {dev(p.offset, p.bytes, true)}});
-        continue;
-      }
-      if (p.source == PullSource::kPinned) {
-        out.push_back({FenceOpKind::kPull, int(i), s, {dev(p.offset, p.bytes, true)}});
-        continue;
-      }
-      const size_t ring = kOracleRing + (d.ring_slots > 0 ? staged % size_t(d.ring_slots) : staged);
-      ++staged;
-      if (p.source == PullSource::kDisk) {
-        const size_t b = kOraclePrivate + priv++;
-        out.push_back({FenceOpKind::kDiskRead, int(i), s, {host(b, true)}});
-        out.push_back({FenceOpKind::kStage, int(i), s, {host(b, false), host(ring, true)}});
-      } else {
-        out.push_back({FenceOpKind::kStage, int(i), s, {host(ring, true)}});
-      }
-      out.push_back({FenceOpKind::kPull, int(i), s, {host(ring, false), dev(p.offset, p.bytes, true)}});
+      if (p.kind == PassPieceKind::kPull && p.step == s && p.bytes)
+        out.push_back({FenceOpKind::kPull, int(i), s, {dev(p, true)}});
     }
     OracleOp compute{FenceOpKind::kCompute, -1, s, {}};
     for (const PassPiece& p : d.pieces) {
@@ -290,20 +208,18 @@ std::vector<OracleOp> oracle_ops(const PassDescription& d) {
       const int last = p.last_use < 0 ? p.step : p.last_use;
       switch (p.kind) {
         case PassPieceKind::kPull:
-          if (p.step <= s && s <= last) compute.acc.push_back(dev(p.offset, p.bytes, false));
+          if (p.step <= s && s <= last) compute.acc.push_back(dev(p, false));
           break;
         case PassPieceKind::kAllocate:
-          if (p.step == s) compute.acc.push_back(dev(p.offset, p.bytes, true));
-          else if (p.step < s && s <= last) compute.acc.push_back(dev(p.offset, p.bytes, false));
+          if (p.step == s) compute.acc.push_back(dev(p, true));
+          else if (p.step < s && s <= last) compute.acc.push_back(dev(p, false));
           break;
         case PassPieceKind::kWorkspace:
-          if (p.step == s) compute.acc.push_back(dev(p.offset, p.bytes, true));
+        case PassPieceKind::kWriteBack:
+          if (p.step == s) compute.acc.push_back(dev(p, true));
           break;
         case PassPieceKind::kResident:
-          if (p.step == s) compute.acc.push_back(dev(p.offset, p.bytes, false));
-          break;
-        case PassPieceKind::kWriteBack:
-          if (p.step == s && p.compute_writes) compute.acc.push_back(dev(p.offset, p.bytes, true));
+          if (p.step == s) compute.acc.push_back(dev(p, false));
           break;
       }
     }
@@ -311,13 +227,7 @@ std::vector<OracleOp> oracle_ops(const PassDescription& d) {
     for (size_t i = 0; i < d.pieces.size(); ++i) {
       const PassPiece& p = d.pieces[i];
       if (p.kind == PassPieceKind::kWriteBack && p.step == s && p.bytes)
-        out.push_back({FenceOpKind::kWriteBack, int(i), s, {dev(p.offset, p.bytes, false)}});
-    }
-    for (size_t i = 0; i < d.tails.size(); ++i) {
-      const PassTailRestore& t = d.tails[i];
-      if (t.release_step == s && t.bytes)
-        out.push_back({FenceOpKind::kTailRestore, int(i), s,
-                       {host(size_t(t.object), false), dev(t.offset, t.bytes, true)}});
+        out.push_back({FenceOpKind::kWriteBack, int(i), s, {dev(p, false)}});
     }
   }
   return out;
@@ -360,7 +270,7 @@ OracleResult oracle_check(const PassDescription& d, const FenceProgram& p, const
       bool conflict = false;
       for (const FenceAccess& a : ops[i].acc) {
         for (const FenceAccess& b : ops[j].acc) {
-          if (a.space == b.space && (a.write || b.write) && a.lo < b.hi && b.lo < a.hi) {
+          if ((a.write || b.write) && a.lo < b.hi && b.lo < a.hi) {
             conflict = true;
             break;
           }
@@ -379,445 +289,18 @@ OracleResult oracle_check(const PassDescription& d, const FenceProgram& p, const
   return r;
 }
 
-// ---- The device model ---------------------------------------------------------------------------------------------
-
-constexpr int64_t kPoison = -7;
-
-struct SimStats {
-  long stale_reads = 0;     // a read saw a value other than the plan's (an overwrite under it, or a stale value)
-  long final_mismatch = 0;  // final contents other than the plan's (a lost or reordered write)
-  long unrecorded_waits = 0;
-  long lane_overlap = 0;    // two ops of one host lane at once, or more pool ops than slots
-  long background_beside_critical = 0;  // a non-critical background chunk enqueued while a critical pull was in flight
-  long background_beside_custom = 0;    // ... while a critical copy outside the program (run_now) was on its stream
-  long offer_copies = 0;    // copies enqueued for an external offer (must be 0)
-  std::string first;
-};
-
-class SimDevice final : public TransferBackend {
- public:
-  SimDevice(const FenceProgram& p, Rng& rng, int jitter, int pool_slots) : p_(p), rng_(rng), jitter_(jitter),
-                                                                           pool_slots_(pool_slots) {
-    replay();
-    for (FenceStream s : {FenceStream::kH2DCritical, FenceStream::kH2DBackground, FenceStream::kD2H,
-                          FenceStream::kCompute})
-      streams_[size_t(s)].gpu = true;
-  }
-  void attach(const TransferEngine* engine) { engine_ = engine; }
-  SimStats stats;
-  double now = 0;
-
-  // Device and host contents per the plan's order, the reads' expected values.
-  void replay() {
-    size_t max_dev = 0;
-    for (const FenceAccess& a : p_.accesses)
-      if (a.space == AccessSpace::kDevice) max_dev = std::max(max_dev, a.hi);
-    init_dev_.resize(max_dev);
-    for (size_t u = 0; u < max_dev; ++u) init_dev_[u] = -1000 - int64_t(u);
-    dev_ = init_dev_;
-    std::vector<int64_t> dev = init_dev_;
-    std::unordered_map<size_t, int64_t> host;
-    expected_.assign(p_.ops.size(), {});
-    for (uint32_t i = 0; i < p_.ops.size(); ++i) {
-      const FenceAccessSpan acc = p_.accesses_of(i);
-      auto& exp = expected_[i];
-      exp.resize(acc.size());
-      for (size_t k = 0; k < acc.size(); ++k) {
-        const FenceAccess& a = acc[k];
-        if (a.write) continue;
-        for (size_t u = a.lo; u < a.hi; ++u)
-          exp[k].push_back(a.space == AccessSpace::kDevice ? dev[u] : (host.count(u) ? host[u] : -1));
-      }
-      for (const FenceAccess& a : acc) {
-        if (!a.write) continue;
-        for (size_t u = a.lo; u < a.hi; ++u) (a.space == AccessSpace::kDevice ? dev[u] : host[u]) = int64_t(i);
-      }
-    }
-    final_dev_ = dev;
-    final_host_ = host;
-  }
-
-  // TransferBackend.
-  void stream_wait(FenceStream waiter, FenceRef token) override {
-    const int st = token_state(token);
-    if (st == 0) {
-      ++stats.unrecorded_waits;
-      note("a wait on a token never recorded");
-      return;  // CUDA: a wait on an event never recorded does nothing
-    }
-    if (st == 2) return;
-    streams_[size_t(waiter)].q.push_back({Item::kWait, token, 0, 0, 0, 0});
-    advance();
-  }
-  void enqueue_copy(const FenceOp& op, size_t lo, size_t bytes, FenceRef token) override {
-    const uint32_t idx = index_of(op);
-    if (op.kind == FenceOpKind::kOffer) ++stats.offer_copies;
-    if (op.stream == FenceStream::kH2DBackground && !op.critical && engine_ &&
-        engine_->arbiter().in_flight(FenceStream::kH2DCritical) > 0)
-      ++stats.background_beside_critical;
-    if (op.stream == FenceStream::kH2DBackground && !op.critical)
-      for (const Item& it : streams_[size_t(FenceStream::kH2DCritical)].q)
-        if (it.kind == Item::kCustom) {
-          ++stats.background_beside_custom;
-          note("a background chunk enqueued while a run_now copy was on the critical stream");
-          break;
-        }
-    Stream& s = streams_[size_t(op.stream)];
-    s.q.push_back({Item::kWork, {}, idx, lo, bytes, duration(1.0 + 0.5 * double(bytes))});
-    s.q.push_back({Item::kRecord, token, 0, 0, 0, 0});
-    tokens_[key(token)] = 1;
-    advance();
-  }
-  void start_host(const FenceOp& op, bool host_phase, FenceRef token) override {
-    const uint32_t idx = index_of(op);
-    tokens_[key(token)] = 1;
-    const bool pool = host_phase || op.stream != FenceStream::kDisk;
-    int& lane = host_running_[host_phase ? size_t(FenceStream::kExternal) : size_t(op.stream)];
-    if (++lane > 1) ++stats.lane_overlap;
-    if (pool && ++pool_running_ > pool_slots_) ++stats.lane_overlap;
-    begin_access(idx, 0, op.bytes, host_phase ? kPhase : kWhole);
-    schedule(duration(2.0 + 0.3 * double(op.bytes)), [this, idx, host_phase, token, pool, &lane] {
-      end_access(idx, 0, p_.ops[idx].bytes, host_phase ? kPhase : kWhole);
-      --lane;
-      if (pool) --pool_running_;
-      tokens_[key(token)] = 2;
-    });
-  }
-  void record_compute(FenceRef token) override {
-    streams_[size_t(FenceStream::kCompute)].q.push_back({Item::kRecord, token, 0, 0, 0, 0});
-    tokens_[key(token)] = 1;
-    advance();
-  }
-  void enqueue_custom(FenceStream stream, const CustomCopy& work, FenceRef token) override {
-    work(nullptr);
-    Stream& s = streams_[size_t(stream)];
-    custom_spans.push_back({-1, -1});
-    s.q.push_back({Item::kCustom, token, 0, custom_spans.size() - 1, 0, duration(2.0)});
-    s.q.push_back({Item::kRecord, token, 0, 0, 0, 0});
-    tokens_[key(token)] = 1;
-    advance();
-  }
-  bool done(FenceRef token) override { return token_state(token) == 2; }
-  void wait_progress(FenceRef) override {
-    if (events_.empty()) throw std::runtime_error("sim: the engine waits with nothing in flight on the device");
-    if (++waits_ > 5'000'000) throw std::runtime_error("sim: too many waits");
-    step_event();
-  }
-  void sync_stream(FenceStream stream) override {
-    const Stream& st = streams_[size_t(stream)];
-    while (st.busy || !st.q.empty()) {
-      if (events_.empty()) throw std::runtime_error("sim: a stream synchronized with work that can never run");
-      step_event();
-    }
-  }
-
-  // The caller's kernels for a step (between wait_critical_for_compute and on_step_end).
-  void launch_compute(int step) {
-    const uint32_t idx = p_.compute_op[size_t(step)];
-    streams_[size_t(FenceStream::kCompute)].q.push_back({Item::kWork, {}, idx, 0, 0, duration(3.0)});
-    advance();
-  }
-  // The host busy elsewhere for `dt`: the device runs on.
-  void idle(double dt) {
-    const double until = now + dt;
-    while (!events_.empty() && events_.top().t <= until) step_event();
-    now = std::max(now, until);
-  }
-  // An external offer's copy landed (its owner's work): its bytes hold its value.
-  void land_offer(int offer) {
-    const auto& ext = p_.stream_ops[size_t(FenceStream::kExternal)];
-    if (size_t(offer) >= ext.size() || ext[size_t(offer)] == ~uint32_t(0)) return;
-    const uint32_t idx = ext[size_t(offer)];
-    for (const FenceAccess& a : p_.accesses_of(idx))
-      if (a.write && a.space == AccessSpace::kDevice)
-        for (size_t u = a.lo; u < a.hi; ++u) dev_[u] = int64_t(idx);
-  }
-  // After the pass: nothing queued, contents as the plan's.
-  void check_final() {
-    for (const Stream& s : streams_)
-      if (!s.q.empty() || s.busy) note("a stream still has work after finish_pass"), ++stats.final_mismatch;
-    for (size_t u = 0; u < final_dev_.size(); ++u)
-      if (dev_[u] != final_dev_[u]) ++stats.final_mismatch, note("final device byte " + std::to_string(u));
-    for (const auto& [k, v] : final_host_) {
-      if (k >= kHostStagedBase) continue;  // private buffers
-      auto it = host_.find(k);
-      if (it == host_.end() || it->second != v) ++stats.final_mismatch, note("final host copy " + std::to_string(k));
-    }
-  }
-  std::vector<std::pair<double, double>> custom_spans;  // [start, end] per custom item, in enqueue order
-  double op_end(uint32_t op) const {
-    auto it = op_end_.find(op);
-    return it == op_end_.end() ? -1 : it->second;
-  }
-
- private:
-  struct Item {
-    enum Kind : uint8_t { kWait, kWork, kRecord, kCustom } kind;
-    FenceRef token;
-    uint32_t op;
-    size_t lo, bytes;
-    double dur;
-  };
-  struct Stream {
-    std::deque<Item> q;
-    bool busy = false;
-    bool gpu = false;
-    double ready_at = -1;
-  };
-  struct Event {
-    double t;
-    uint64_t seq;
-    std::function<void()> fn;
-    bool operator<(const Event& o) const { return t != o.t ? t > o.t : seq > o.seq; }
-  };
-  enum Part { kWhole, kChunk, kPhase };
-
-  static uint64_t key(FenceRef t) { return uint64_t(t.stream) << 32 | t.seq; }
-  int token_state(FenceRef t) const {
-    auto it = tokens_.find(key(t));
-    return it == tokens_.end() ? 0 : it->second;
-  }
-  // The engine passes ops of its own copy of the program: ops sit in semantic order, so an op's index is its sem.
-  uint32_t index_of(const FenceOp& op) const { return op.sem; }
-  void note(const std::string& what) {
-    if (stats.first.empty()) stats.first = what;
-  }
-  double duration(double base) {
-    if (!jitter_) return base;
-    double f = 1.0 + double(rng_() % 900) / 100.0;  // 1x..10x
-    if (chance(rng_, 5)) f *= 10.0;                   // a stall
-    return base * f;
-  }
-  void schedule(double dt, std::function<void()> fn) { events_.push({now + dt, event_seq_++, std::move(fn)}); }
-  void step_event() {
-    Event e = events_.top();
-    events_.pop();
-    now = std::max(now, e.t);
-    e.fn();
-    advance();
-  }
-
-  int64_t& cell(AccessSpace sp, size_t u) {
-    if (sp == AccessSpace::kDevice) return dev_[u];
-    auto it = host_.find(u);
-    if (it == host_.end()) it = host_.emplace(u, -1).first;
-    return it->second;
-  }
-  // Which accesses a part of an op touches: a chunk writes its device bytes and reads the host copy (a pinned source);
-  // a host phase reads the host copy; a whole op everything.  Plus the physical ring slot of a stage or a pull.
-  template <class Visit>
-  void for_part(uint32_t idx, size_t lo, size_t bytes, Part part, Visit visit) {
-    const FenceOp& o = p_.ops[idx];
-    const FenceAccessSpan acc = p_.accesses_of(idx);
-    for (size_t k = 0; k < acc.size(); ++k) {
-      const FenceAccess& a = acc[k];
-      size_t from = a.lo, to = a.hi;
-      if (part == kPhase && (a.write || a.space != AccessSpace::kHost)) continue;
-      if (part == kChunk) {
-        if (a.space == AccessSpace::kDevice) {
-          from = a.lo + lo;
-          to = std::min(a.hi, from + bytes);
-        } else if (o.host_phase) {
-          continue;  // read by the host phase, the chunks copy the bounce
-        }
-      }
-      visit(a, k, from, to);
-    }
-  }
-  bool ring_op(const FenceOp& o) const {
-    return o.ring_slot >= 0 && (o.kind == FenceOpKind::kStage || o.kind == FenceOpKind::kPull);
-  }
-  void check_reads(uint32_t idx, size_t lo, size_t bytes, Part part, bool at_end) {
-    const FenceOp& o = p_.ops[idx];
-    for_part(idx, lo, bytes, part, [&](const FenceAccess& a, size_t k, size_t from, size_t to) {
-      if (a.write) return;
-      for (size_t u = from; u < to; ++u) {
-        if (at_end && writes_unit(idx, a.space, u)) continue;
-        const int64_t want = expected_[idx][k][u - a.lo];
-        if (cell(a.space, u) != want) {
-          ++stats.stale_reads;
-          note(describe_op(p_, idx) + (at_end ? " end" : " start") + " read byte " + std::to_string(u) + " saw " +
-               std::to_string(cell(a.space, u)) + ", the plan gives " + std::to_string(want));
-        }
-      }
-    });
-    if (ring_op(o) && o.kind == FenceOpKind::kPull && part == kWhole) {
-      const int64_t want = int64_t(p_.ops[idx].sem) - 1;  // its own stage, right before it
-      int64_t& c = ring_[size_t(o.ring_slot)];
-      if (c != want) {
-        ++stats.stale_reads;
-        note(describe_op(p_, idx) + " read staging ring slot " + std::to_string(o.ring_slot) + " holding " +
-             std::to_string(c));
-      }
-    }
-  }
-  bool writes_unit(uint32_t idx, AccessSpace sp, size_t u) const {
-    for (const FenceAccess& a : p_.accesses_of(idx))
-      if (a.write && a.space == sp && a.lo <= u && u < a.hi) return true;
-    return false;
-  }
-  void begin_access(uint32_t idx, size_t lo, size_t bytes, Part part) {
-    check_reads(idx, lo, bytes, part, false);
-    for_part(idx, lo, bytes, part, [&](const FenceAccess& a, size_t, size_t from, size_t to) {
-      if (!a.write) return;
-      for (size_t u = from; u < to; ++u) cell(a.space, u) = kPoison;
-    });
-    const FenceOp& o = p_.ops[idx];
-    if (ring_op(o) && o.kind == FenceOpKind::kStage) ring_[size_t(o.ring_slot)] = kPoison;
-  }
-  void end_access(uint32_t idx, size_t lo, size_t bytes, Part part) {
-    check_reads(idx, lo, bytes, part, true);
-    for_part(idx, lo, bytes, part, [&](const FenceAccess& a, size_t, size_t from, size_t to) {
-      if (!a.write) return;
-      for (size_t u = from; u < to; ++u) cell(a.space, u) = int64_t(idx);
-    });
-    const FenceOp& o = p_.ops[idx];
-    if (ring_op(o) && o.kind == FenceOpKind::kStage) ring_[size_t(o.ring_slot)] = int64_t(idx);
-  }
-
-  bool is_h2d(size_t s) const {
-    return s == size_t(FenceStream::kH2DCritical) || s == size_t(FenceStream::kH2DBackground);
-  }
-  // Run every stream as far as it goes: waits pass once their token completes, records complete their token, work
-  // starts when its stream is free (host-to-device work also needs the one copy engine: the longest-ready goes first).
-  void advance() {
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (size_t s = 0; s < streams_.size(); ++s) {
-        Stream& st = streams_[s];
-        while (!st.busy && !st.q.empty()) {
-          Item& it = st.q.front();
-          if (it.kind == Item::kWait) {
-            if (token_state(it.token) != 2) break;
-            st.q.pop_front();
-            changed = true;
-          } else if (it.kind == Item::kRecord) {
-            tokens_[key(it.token)] = 2;
-            st.q.pop_front();
-            changed = true;
-          } else {
-            if (st.ready_at < 0) st.ready_at = now;
-            break;
-          }
-        }
-      }
-      for (size_t s = 0; s < streams_.size(); ++s) {
-        Stream& st = streams_[s];
-        if (st.busy || st.q.empty() || st.q.front().kind == Item::kWait || st.q.front().kind == Item::kRecord) continue;
-        if (is_h2d(s)) {
-          if (h2d_busy_) continue;
-          const size_t other = s == size_t(FenceStream::kH2DCritical) ? size_t(FenceStream::kH2DBackground)
-                                                                      : size_t(FenceStream::kH2DCritical);
-          const Stream& ot = streams_[other];
-          const bool other_ready = !ot.busy && !ot.q.empty() && ot.q.front().kind != Item::kWait &&
-                                   ot.q.front().kind != Item::kRecord && ot.ready_at >= 0;
-          if (other_ready && ot.ready_at < st.ready_at) continue;
-          h2d_busy_ = true;
-        }
-        start_item(s);
-        changed = true;
-      }
-    }
-  }
-  void start_item(size_t s) {
-    Stream& st = streams_[s];
-    Item it = st.q.front();
-    st.busy = true;
-    st.ready_at = -1;
-    const bool chunk = it.kind == Item::kWork && p_.ops[it.op].kind == FenceOpKind::kTailRestore;
-    if (it.kind == Item::kWork) begin_access(it.op, it.lo, it.bytes, chunk ? kChunk : kWhole);
-    if (it.kind == Item::kCustom) custom_spans[it.lo].first = now;
-    schedule(it.dur, [this, s, it, chunk] {
-      if (it.kind == Item::kWork) {
-        end_access(it.op, it.lo, it.bytes, chunk ? kChunk : kWhole);
-        op_end_[it.op] = now;
-      }
-      if (it.kind == Item::kCustom) custom_spans[it.lo].second = now;
-      Stream& st2 = streams_[s];
-      st2.q.pop_front();
-      st2.busy = false;
-      if (is_h2d(s)) h2d_busy_ = false;
-    });
-  }
-
-  const FenceProgram& p_;
-  Rng& rng_;
-  int jitter_;
-  int pool_slots_;
-  const TransferEngine* engine_ = nullptr;
-  std::array<Stream, kFenceStreamCount> streams_;
-  std::unordered_map<uint64_t, int> tokens_;  // 1: recorded (enqueued), 2: complete
-  std::priority_queue<Event> events_;
-  uint64_t event_seq_ = 0;
-  long waits_ = 0;
-  bool h2d_busy_ = false;
-  std::array<int, kFenceStreamCount> host_running_{};
-  int pool_running_ = 0;
-  std::vector<int64_t> init_dev_, dev_, final_dev_;
-  std::unordered_map<size_t, int64_t> host_, final_host_;
-  std::unordered_map<size_t, int64_t> ring_;
-  std::unordered_map<uint32_t, double> op_end_;
-  std::vector<std::vector<std::vector<int64_t>>> expected_;  // [op][access][unit]
-};
-
-struct RunResult {
-  bool deadlock = false;
-  std::string error;
-  SimStats sim;
-  ArbiterStats arbiter;
-};
-
-RunResult run_pass(const GenPass& g, const FenceProgram& program, Rng& rng, int jitter, ArbiterConfig config) {
-  RunResult r;
-  SimDevice sim(program, rng, jitter, config.cpu_pool_slots);
-  TransferEngine engine(sim, config);
-  sim.attach(&engine);
-  if (!engine.load_program(program)) {
-    r.deadlock = true;
-    r.error = engine.error();
-    return r;
-  }
-  try {
-    for (int s = 0; s < program.num_steps; ++s) {
-      for (size_t o = 0; o < g.offer_ready.size(); ++o) {
-        if (g.offer_ready[o] != s) continue;
-        sim.land_offer(int(o));
-        engine.register_external_offer(int(o));
-      }
-      engine.on_step_begin(s);
-      if (jitter && chance(rng, 30)) sim.idle(double(pick(rng, 1, 20)));
-      engine.wait_critical_for_compute(s);
-      sim.launch_compute(s);
-      if (jitter && chance(rng, 30)) sim.idle(double(pick(rng, 1, 20)));
-      engine.on_step_end(s);
-    }
-    engine.finish_pass();
-  } catch (const std::exception& e) {
-    r.deadlock = true;
-    r.error = e.what();
-  }
-  if (!r.deadlock) sim.check_final();
-  r.sim = sim.stats;
-  r.arbiter = engine.arbiter().stats();
-  return r;
-}
-
-// ---- 1. Random passes: oracle + simulator --------------------------------------------------------------------------
+// ---- 1. Random passes against the oracle ---------------------------------------------------------------------------
 
 void random_passes(int scale) {
   Rng rng(0xF1A5C0DEu);
   const int cases = 10000 * scale;
-  long compiled = 0, verified = 0, pairs = 0, missing = 0, unmapped = 0, sims = 0, deadlocks = 0, stale = 0,
-       final_bad = 0, unrecorded = 0, overlap = 0, beside = 0, offer_copies = 0, max_bg = 0, waits = 0, ops = 0;
-  long critical_evicts = 0, background_critical = 0;
-  std::string first, first_deadlock, first_stale;
+  long compiled = 0, verified = 0, pairs = 0, missing = 0, unmapped = 0, waits = 0, ops = 0;
+  std::string first;
   auto note = [&](const std::string& shape, const std::string& what) {
     if (first.empty()) first = shape + ": " + what;
   };
   for (int c = 0; c < cases; ++c) {
-    const bool large = c % 100 == 99;
-    const GenPass g = random_pass(rng, large);
+    const GenPass g = random_pass(rng, c % 100 == 99);
     const FenceCompileResult compiledr = compile_fence_program(g.d);
     if (!compiledr.ok) {
       note(g.shape, compiledr.error);
@@ -833,73 +316,27 @@ void random_passes(int scale) {
     ++verified;
     ops += long(p.ops.size());
     waits += long(p.wait_count());
-    for (const FenceOp& o : p.ops) {
-      if (o.kind == FenceOpKind::kEvict && o.critical) ++critical_evicts;
-      if (o.stream == FenceStream::kH2DBackground && o.critical) ++background_critical;
-    }
-    const FenceReachability reach(p);
-    const OracleResult orc = oracle_check(g.d, p, reach);
-    if (!orc.mapped) {
-      ++unmapped;
-      note(g.shape, orc.first);
-    }
+    const OracleResult orc = oracle_check(g.d, p, FenceReachability(p));
+    if (!orc.mapped) ++unmapped;
     pairs += orc.pairs;
     missing += orc.missing;
-    if (orc.missing) note(g.shape, orc.first);
-
-    // Simulate: every case once with jitter; one in four again without (the arbiter's own order) and with chunks.
-    for (int run = 0; run < (c % 4 == 0 ? 2 : 1); ++run) {
-      ArbiterConfig cfg;
-      cfg.background_chunk_bytes = size_t(pick(rng, 0, 3));
-      cfg.cpu_pool_slots = chance(rng, 80) ? 1 : 2;
-      const RunResult rr = run_pass(g, p, rng, run == 0 ? 1 : 0, cfg);
-      ++sims;
-      if (rr.deadlock) {
-        ++deadlocks;
-        if (first_deadlock.empty()) first_deadlock = g.shape + ": " + rr.error;
-      }
-      if (rr.sim.stale_reads && first_stale.empty()) first_stale = g.shape + ": " + rr.sim.first;
-      stale += rr.sim.stale_reads;
-      final_bad += rr.sim.final_mismatch;
-      unrecorded += rr.sim.unrecorded_waits;
-      overlap += rr.sim.lane_overlap;
-      beside += rr.sim.background_beside_critical;
-      offer_copies += rr.sim.offer_copies;
-      max_bg = std::max<long>(max_bg, rr.arbiter.max_background_in_flight);
-      if (!rr.sim.first.empty() && (rr.sim.stale_reads || rr.sim.final_mismatch || rr.sim.unrecorded_waits))
-        note(g.shape, "sim: " + rr.sim.first);
-    }
+    if (!orc.mapped || orc.missing) note(g.shape, orc.first);
   }
   std::printf(
       "random passes: %d generated, %ld compiled, %ld verified acyclic with consistent windows, %ld ops, %ld waits\n"
-      "  oracle: %ld conflicting op pairs checked, %ld missing fences, %ld unmapped\n"
-      "  simulator: %ld runs, %ld deadlocks, %ld stale reads, %ld final mismatches, %ld unrecorded waits, %ld lane "
-      "overlaps, %ld background chunks beside critical, %ld offer copies, max background chunks in flight %ld\n"
-      "  inheritance: %ld critical evictions, %ld critical background restores\n",
-      cases, compiled, verified, ops, waits, pairs, missing, unmapped, sims, deadlocks, stale, final_bad, unrecorded,
-      overlap, beside, offer_copies, max_bg, critical_evicts, background_critical);
+      "  oracle: %ld conflicting op pairs checked, %ld missing fences, %ld unmapped\n",
+      cases, compiled, verified, ops, waits, pairs, missing, unmapped);
   if (!first.empty()) std::printf("  first problem: %s\n", first.c_str());
-  if (!first_deadlock.empty()) std::printf("  first deadlock: %s\n", first_deadlock.c_str());
-  if (!first_stale.empty()) std::printf("  first stale read: %s\n", first_stale.c_str());
   check(compiled == cases, "every random pass compiles");
   check(verified == cases, "every compiled program is acyclic with consistent issue windows");
   check(cases >= 10000, "at least 10,000 random passes");
   check(pairs > 0 && missing == 0 && unmapped == 0, "the brute-force oracle finds every hazard ordered");
-  check(deadlocks == 0, "no simulated pass deadlocks");
-  check(stale == 0 && final_bad == 0, "no stale read, overwrite or lost write in the simulator");
-  check(unrecorded == 0, "no wait on an event never recorded");
-  check(overlap == 0, "host lanes run one op at a time, the CPU pool within its slots");
-  check(beside == 0, "no background chunk beside a critical pull (unless inherited critical)");
-  check(offer_copies == 0, "external offers are never copied again");
-  check(max_bg <= 2, "at most two background chunks in flight");
-  check(critical_evicts > 0 && background_critical > 0, "the random passes exercise priority inheritance");
 }
 
-// ---- 1b. The checks are not vacuous: drop one wait, and the oracle and the simulator see the hazard it ordered --
-
+// The oracle is not vacuous: drop one wait, and it sees the hazard the wait ordered (unless other edges imply it).
 void mutations() {
   Rng rng(0xBADFE11CEu);
-  long dropped = 0, oracle_caught = 0, sim_runs = 0, sim_caught = 0;
+  long dropped = 0, caught = 0;
   for (int c = 0; c < 1500; ++c) {
     const GenPass g = random_pass(rng, false);
     const FenceCompileResult cr = compile_fence_program(g.d);
@@ -909,34 +346,17 @@ void mutations() {
     for (uint32_t i = 0; i < p.ops.size(); ++i)
       if (!p.ops[i].waits.empty()) with_waits.push_back(i);
     if (with_waits.empty()) continue;
-    const uint32_t victim = with_waits[rng() % with_waits.size()];
-    auto& w = p.ops[victim].waits;
+    auto& w = p.ops[with_waits[rng() % with_waits.size()]].waits;
     w.erase(w.begin() + std::ptrdiff_t(rng() % w.size()));
     ++dropped;
-    const FenceReachability reach(p);
-    const OracleResult orc = oracle_check(g.d, p, reach);
-    if (!orc.missing) continue;  // the wait was implied by others
-    ++oracle_caught;
-    // Run the weakened program a few times: some interleaving should expose it.
-    for (int run = 0; run < 3; ++run) {
-      ArbiterConfig cfg;
-      cfg.background_chunk_bytes = size_t(pick(rng, 0, 2));
-      const RunResult rr = run_pass(g, p, rng, 1, cfg);
-      ++sim_runs;
-      if (rr.sim.stale_reads || rr.sim.final_mismatch) {
-        ++sim_caught;
-        break;
-      }
-    }
+    caught += oracle_check(g.d, p, FenceReachability(p)).missing > 0;
   }
-  std::printf("mutations: %ld waits dropped, %ld caught by the oracle (the rest implied by other edges), %ld of those "
-              "caught by the simulator (%ld runs)\n",
-              dropped, oracle_caught, sim_caught, sim_runs);
-  check(dropped > 1000 && oracle_caught > dropped / 10, "the oracle catches dropped waits");
-  check(sim_caught > oracle_caught / 4, "the simulator exposes many dropped waits as stale reads or overwrites");
+  std::printf("mutations: %ld waits dropped, %ld caught by the oracle (the rest implied by other edges)\n", dropped,
+              caught);
+  check(dropped > 1000 && caught > dropped / 10, "the oracle catches dropped waits");
 }
 
-// ---- 2. Cycles ------------------------------------------------------------------------------------------------------
+// ---- 2. Cycles and refusals -----------------------------------------------------------------------------------------
 
 FenceProgram compile_or_die(const PassDescription& d) {
   FenceCompileResult r = compile_fence_program(d);
@@ -951,43 +371,23 @@ uint32_t find_op(const FenceProgram& p, FenceOpKind kind, int source) {
 }
 
 void cycles() {
-  // A staging ring of one slot: the second stage must wait for the first pull; make the first pull wait for the
-  // second stage's pull and the ring deadlocks.
-  {
-    PassDescription d;
-    d.num_steps = 2;
-    d.ring_slots = 1;
-    d.pieces.push_back({0, 0, 4, PassPieceKind::kPull, -1, PullSource::kPageable});
-    d.pieces.push_back({1, 4, 4, PassPieceKind::kPull, -1, PullSource::kPageable});
-    FenceProgram p = compile_or_die(d);
-    const uint32_t stage1 = find_op(p, FenceOpKind::kStage, 1);
-    check(p.ops[stage1].ring_wait.valid(), "a ring of one slot makes the second stage wait for the first pull");
-    check(verify_acyclic(p).ok, "the ring program as compiled is acyclic");
-    FenceProgram bad = p;
-    const uint32_t pull0 = find_op(bad, FenceOpKind::kPull, 0);
-    // The first pull waits for the second stage (which waits, by the ring, for the first pull).
-    bad.ops[pull0].waits.push_back({FenceStream::kCpuStage, bad.ops[stage1].seq});
-    const FenceVerifyResult v = verify_acyclic(bad);
-    check(!v.ok && v.error.find("cycle") != std::string::npos && v.error.find("staging ring") != std::string::npos,
-          "a staging-ring capacity deadlock is rejected, the ring edge named");
-    check(!v.cycle.empty(), "the cycle's ops are listed");
-  }
   // Cross-lane waits: a write-back waits for a later pull, which (through compute) waits for the write-back.
   {
     PassDescription d;
     d.num_steps = 3;
     d.pieces.push_back({0, 0, 4, PassPieceKind::kWriteBack});
     d.pieces.push_back({2, 0, 4, PassPieceKind::kPull});
-    FenceProgram p = compile_or_die(d);
+    const FenceProgram p = compile_or_die(d);
     const uint32_t wb = find_op(p, FenceOpKind::kWriteBack, 0);
     const uint32_t pull = find_op(p, FenceOpKind::kPull, 1);
     FenceProgram bad = p;
     bad.ops[wb].waits.push_back({FenceStream::kH2DCritical, bad.ops[pull].seq});
     const FenceVerifyResult v = verify_acyclic(bad);
     check(!v.ok && v.error.find("wait") != std::string::npos, "a cross-lane wait cycle is rejected");
+    check(!v.cycle.empty(), "the cycle's ops are listed");
     // A wait on its own lane's later op.
     FenceProgram self = p;
-    self.ops[p.compute_op[0]].waits.push_back({FenceStream::kCompute, 3});
+    self.ops[self.index({FenceStream::kCompute, 1})].waits.push_back({FenceStream::kCompute, 3});
     check(!verify_acyclic(self).ok, "a compute step waiting for a later step of its own stream is rejected");
     // A wait on no op.
     FenceProgram dangling = p;
@@ -1010,7 +410,7 @@ void cycles() {
   }
   // Random back edges into valid programs: every one closes a cycle and is rejected.
   Rng rng(0xC1C1Eu);
-  long injected = 0, rejected = 0, ring_injected = 0, ring_rejected = 0, named = 0;
+  long injected = 0, rejected = 0, named = 0;
   for (int c = 0; c < 2000; ++c) {
     const GenPass g = random_pass(rng, false);
     const FenceCompileResult cr = compile_fence_program(g.d);
@@ -1022,278 +422,41 @@ void cycles() {
       const uint32_t b = uint32_t(rng() % n);
       std::vector<uint32_t> later;
       for (uint32_t a = 0; a < n; ++a)
-        if (reach.before(b, a) && p.ops[a].stream != FenceStream::kExternal) later.push_back(a);
+        if (reach.before(b, a)) later.push_back(a);
       if (later.empty()) continue;
       const uint32_t a = later[rng() % later.size()];
       FenceProgram bad = p;
-      // b waits for a, which already happens after b: a cycle (a ring wait when b is a stage with one).
-      const bool ring = bad.ops[b].ring_wait.valid() && chance(rng, 50);
-      if (ring) {
-        bad.ops[b].ring_wait = bad.ref(a);
-        ++ring_injected;
-      } else {
-        bad.ops[b].waits.push_back(bad.ref(a));
-        ++injected;
-      }
+      bad.ops[b].waits.push_back({p.ops[a].stream, p.ops[a].seq});  // b waits for a, which already happens after b
+      ++injected;
       const FenceVerifyResult v = verify_acyclic(bad);
-      if (!v.ok) (ring ? ring_rejected : rejected)++;
+      if (!v.ok) ++rejected;
       if (!v.ok && v.error.find("cycle (deadlock)") != std::string::npos && !v.cycle.empty()) ++named;
     }
   }
-  std::printf("cycle injection: %ld wait back edges (%ld rejected), %ld ring back edges (%ld rejected), %ld named\n",
-              injected, rejected, ring_injected, ring_rejected, named);
-  check(injected > 1000 && rejected == injected, "every injected cross-lane wait cycle is rejected");
-  check(ring_injected > 0 && ring_rejected == ring_injected, "every injected staging-ring cycle is rejected");
-  check(named == injected + ring_injected, "every rejection names the cycle");
+  std::printf("cycle injection: %ld wait back edges (%ld rejected), %ld named\n", injected, rejected, named);
+  check(injected > 1000 && rejected == injected, "every injected wait cycle is rejected");
+  check(named == injected, "every rejection names the cycle");
 }
 
-// ---- 3. The arbiter ------------------------------------------------------------------------------------------------
-
-void arbiter_priorities() {
-  // Critical before background; background chunks paced, two at most, never beside a critical pull.
-  {
+// A malformed description is refused with its reason, not thrown.
+void refusals() {
+  auto refused = [](int num_steps, int pull_ahead, const PassPiece& piece, const char* why) {
     PassDescription d;
-    d.num_steps = 3;
-    d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
-    d.pieces.push_back({2, 4, 4, PassPieceKind::kPull});
-    d.tails.push_back({0, 0, 100, 8, false});  // object 0, released at step 0, 8 bytes at 100
-    const FenceProgram p = compile_or_die(d);
-    ArbiterConfig cfg;
-    cfg.background_chunk_bytes = 2;
-    TransferArbiter arb(&p, cfg);
-    const uint32_t pull1 = find_op(p, FenceOpKind::kPull, 0), pull2 = find_op(p, FenceOpKind::kPull, 1);
-    const uint32_t tail = find_op(p, FenceOpKind::kTailRestore, 0);
-    check(!p.ops[tail].critical, "a tail restore nothing critical waits for stays background");
-    arb.open_window(1);  // pull for step 1 (window 0) and the restore (window 1) both open
-    ArbiterAction a = arb.next();
-    check(a.kind == ArbiterActionKind::kIssue && a.op == pull1, "the critical pull goes first");
-    check(!arb.next(), "no background chunk while a critical pull is in flight");
-    arb.complete(pull1);
-    ArbiterAction c1 = arb.next(), c2 = arb.next();
-    check(c1.kind == ArbiterActionKind::kIssueChunk && c1.chunk_bytes == 2 && c1.first_chunk && c2.chunk_lo == 2,
-          "background goes in chunks of the configured size");
-    check(!arb.next() && arb.background_in_flight() == 2, "at most two background chunks in flight");
-    arb.open_window(2);
-    a = arb.next();
-    check(a.kind == ArbiterActionKind::kIssue && a.op == pull2, "a critical pull is issued beside background chunks");
-    arb.chunk_complete(tail, false);
-    check(!arb.next(), "a freed chunk slot stays empty while the critical pull is in flight");
-    arb.complete(pull2);
-    const ArbiterAction c3 = arb.next();
-    check(c3.chunk_lo == 4 && !arb.next(), "the restore resumes after the pull, two chunks in flight again");
-    arb.chunk_complete(tail, false);
-    const ArbiterAction c4 = arb.next();
-    check(c4.chunk_lo == 6 && c4.last_chunk && arb.issued(tail), "the restore is issued with its last chunk");
-    check(arb.stats().background_beside_critical == 0, "no non-critical chunk beside a critical pull");
-  }
-  // The pacing chunk: what the link moves in the 2 ms budget, whole granules.
-  {
-    const size_t granule = size_t(2) << 20;
-    const size_t gen5 = background_chunk_bytes(55e6, granule);
-    check(gen5 == restore_chunk_bytes(55e6, kRestoreLatencyBudgetMs, restore_chunking(granule)) &&
-              gen5 % granule == 0 && gen5 <= size_t(110e6) && gen5 + granule > size_t(110e6),
-          "a background chunk is the 2 ms link volume in whole granules");
-    check(background_chunk_bytes(0, granule) == 8 * granule, "an unmeasured link takes the fallback chunk");
-  }
-  // CPU pool: stage > drain > a restore's host phase.
-  {
-    PassDescription d;
-    d.num_steps = 4;
-    d.pieces.push_back({3, 0, 2, PassPieceKind::kPull, -1, PullSource::kPageable});  // stage A
-    d.pieces.push_back({3, 2, 2, PassPieceKind::kPull, -1, PullSource::kPageable});  // stage B
-    d.pieces.push_back({1, 20, 2, PassPieceKind::kPull});                            // clobbers object 1
-    d.clobbers.push_back({1, 1, 20, 2, true, true});                                 // pageable eviction: drain
-    d.tails.push_back({2, 0, 40, 2, true});                                          // pageable restore: host phase
-    const FenceProgram p = compile_or_die(d);
-    TransferArbiter arb(&p, ArbiterConfig{});
-    arb.open_window(100);
-    std::vector<FenceOpKind> grants;
-    std::vector<uint32_t> held;
-    auto drain_gpu = [&] {
-      // Issue and complete everything that is not CPU pool work; record pool grants (held until released).
-      for (;;) {
-        const ArbiterAction a = arb.next();
-        if (!a) return;
-        const FenceOp& o = p.ops[a.op];
-        if (a.kind == ArbiterActionKind::kStartHostPhase) {
-          grants.push_back(FenceOpKind::kTailRestore);
-          held.push_back(a.op | 0x80000000u);
-        } else if (a.kind == ArbiterActionKind::kStartHost && o.stream != FenceStream::kDisk) {
-          grants.push_back(o.kind);
-          held.push_back(a.op);
-        } else if (a.kind == ArbiterActionKind::kIssueChunk) {
-          arb.chunk_complete(a.op, a.last_chunk);
-        } else {
-          arb.complete(a.op);
-        }
-      }
-    };
-    drain_gpu();
-    while (!held.empty()) {
-      const uint32_t h = held.front();
-      held.erase(held.begin());
-      if (h & 0x80000000u) arb.host_phase_complete(h & 0x7fffffffu);
-      else arb.complete(h);
-      drain_gpu();
-    }
-    for (int s = 0; s < d.num_steps; ++s) {
-      arb.compute_issued(s);
-      arb.compute_complete(s);
-      drain_gpu();
-    }
-    const std::vector<FenceOpKind> want = {FenceOpKind::kStage, FenceOpKind::kStage, FenceOpKind::kDrain,
-                                           FenceOpKind::kTailRestore};
-    check(grants == want, "the CPU pool serves stages, then drains, then a restore's host phase");
-    check(arb.all_complete(), "the pool scenario completes");
-  }
-  // Priority inheritance: an eviction a pull overwrites is critical and issued by the pull's window; one only a
-  // background restore overwrites stays background and late.
-  {
-    PassDescription d;
-    d.num_steps = 6;
-    d.pull_ahead = 2;
-    d.pieces.push_back({4, 10, 4, PassPieceKind::kPull});        // overwrites object 0's slot [10, 14) at step 4
-    d.pieces.push_back({2, 30, 2, PassPieceKind::kWriteBack});   // a write-back at step 2 (window 5)
-    d.clobbers.push_back({0, 4, 10, 4, true, false});            // evict object 0 before step 4
-    d.clobbers.push_back({1, 5, 20, 4, true, false});            // evict object 1 before step 5 ...
-    d.tails.push_back({2, 5, 20, 4, false});                     // ... whose slot only object 2's restore takes
-    const FenceProgram p = compile_or_die(d);
-    const uint32_t ev0 = find_op(p, FenceOpKind::kEvict, 0), ev1 = find_op(p, FenceOpKind::kEvict, 1);
-    const uint32_t pull = find_op(p, FenceOpKind::kPull, 0), wb = find_op(p, FenceOpKind::kWriteBack, 1);
-    check(p.ops[wb].window == 5, "the write-back opens after its step's compute");
-    check(p.ops[ev0].critical && p.ops[ev0].window <= p.ops[pull].window,
-          "an eviction a pull waits for inherits critical priority and the pull's issue window");
-    check(p.ops[ev0].seq < p.ops[wb].seq, "the critical eviction precedes a later-window write-back on the D2H lane");
-    check(!p.ops[ev1].critical && p.ops[ev1].window == 2 * 5, "an eviction only background work needs stays late");
-    bool pull_waits_evict = false;
-    for (const FenceRef& w : p.ops[pull].waits) pull_waits_evict |= w.stream == FenceStream::kD2H;
-    check(pull_waits_evict, "the pull waits for the eviction's event");
-    // The arbiter issues the critical eviction before the pull can go, both at the pull's window.
-    TransferArbiter arb(&p, ArbiterConfig{});
-    arb.open_window(p.ops[pull].window);
-    std::vector<uint32_t> order;
-    for (ArbiterAction a = arb.next(); a; a = arb.next()) order.push_back(a.op);
-    check(order.size() >= 2 && order[0] == ev0 && order[1] == pull,
-          "the eviction is issued, then the pull waiting on its recorded event");
-  }
-  // Inheritance through a restore: a pull over a released slot waits for the restore, which turns critical.
-  {
-    PassDescription d;
-    d.num_steps = 4;
-    d.tails.push_back({0, 0, 8, 4, false});               // restore object 0 into [8, 12) after step 0
-    d.pieces.push_back({2, 8, 4, PassPieceKind::kPull});  // a later pull overwrites it (looped arena)
-    const FenceProgram p = compile_or_die(d);
-    const uint32_t tail = find_op(p, FenceOpKind::kTailRestore, 0);
-    check(p.ops[tail].critical, "a tail restore a later pull overwrites inherits critical priority");
-    ArbiterConfig cfg;
-    cfg.background_chunk_bytes = 1;
-    TransferArbiter arb(&p, cfg);
-    arb.open_window(2);
-    // The pull is issued once the restore's last chunk is; with the restore critical, chunks go beside the pull.
-    int chunks = 0;
-    for (ArbiterAction a = arb.next(); a; a = arb.next())
-      if (a.kind == ArbiterActionKind::kIssueChunk) ++chunks, arb.chunk_complete(a.op, a.last_chunk);
-    check(chunks == 4 && arb.completed(tail), "the inherited-critical restore is chunked through");
-  }
-}
-
-// ---- 4. TransferEngine API --------------------------------------------------------------------------------------
-
-void engine_api() {
-  Rng rng(7);
-  // External offers: compute waits for registration; the offer is never copied.
-  {
-    PassDescription d;
-    d.num_steps = 2;
-    d.num_offers = 1;
-    PassPiece offer{1, 50, 4, PassPieceKind::kPull, -1, PullSource::kExternalOffer, 0};
-    d.pieces.push_back(offer);
-    const FenceProgram p = compile_or_die(d);
-    SimDevice sim(p, rng, 0, 1);
-    TransferEngine engine(sim);
-    sim.attach(&engine);
-    check(engine.load_program(p), "an offer pass loads");
-    engine.on_step_begin(0);
-    engine.wait_critical_for_compute(0);
-    sim.launch_compute(0);
-    engine.on_step_end(0);
-    engine.on_step_begin(1);
-    bool stalled = false;
-    try {
-      engine.wait_critical_for_compute(1);
-    } catch (const std::logic_error& e) {
-      stalled = std::string(e.what()).find("stalled") != std::string::npos;
-    }
-    check(stalled, "a compute waiting for an unregistered offer with nothing in flight reports a stall");
-    sim.land_offer(0);
-    engine.register_external_offer(0);
-    engine.wait_critical_for_compute(1);
-    sim.launch_compute(1);
-    engine.on_step_end(1);
-    engine.finish_pass();
-    sim.check_final();
-    check(sim.stats.offer_copies == 0 && sim.stats.stale_reads == 0 && sim.stats.final_mismatch == 0,
-          "a registered offer releases its compute without a copy");
-  }
-  // run_now and submit_bounced_d2d: ordered after their tokens, the bounce's H2D after its D2H.
-  {
-    PassDescription d;
-    d.num_steps = 2;
-    d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
-    d.tails.push_back({0, 0, 20, 6, false});
-    const FenceProgram p = compile_or_die(d);
-    SimDevice sim(p, rng, 1, 1);
-    TransferEngine engine(sim, ArbiterConfig{2, 2, 1});
-    sim.attach(&engine);
-    check(engine.load_program(p), "the custom-op pass loads");
-    engine.on_step_begin(0);
-    const uint32_t pull = find_op(p, FenceOpKind::kPull, 0);
-    const FenceRef pull_token = engine.token_of(pull);
-    check(pull_token.valid(), "the pull for step 1 was issued at step 0's begin");
-    int ran = 0;
-    const TransferToken now = engine.run_now({pull_token}, [&](void*) { ++ran; });
-    const TransferToken moved =
-        engine.submit_bounced_d2d({}, [&](void*) { ++ran; }, [&](void*) { ++ran; });
-    check(ran == 3 && now.valid() && moved.valid() && now.lane == TransferLane::kH2DCritical,
-          "custom copies are enqueued at once on their lanes");
-    engine.wait_critical_for_compute(0);
-    sim.launch_compute(0);
-    engine.on_step_end(0);
-    engine.on_step_begin(1);
-    engine.wait_critical_for_compute(1);
-    sim.launch_compute(1);
-    engine.on_step_end(1);
-    engine.finish_pass();
-    check(engine.done(now) && engine.done(moved), "custom tokens complete");
-    // Custom spans in enqueue order: run_now's H2D, the bounce's D2H, the bounce's H2D.
-    check(sim.custom_spans.size() == 3 && sim.custom_spans[2].first >= sim.custom_spans[1].second,
-          "a bounced move's H2D starts after its D2H ended");
-    check(sim.custom_spans[0].first >= sim.op_end(pull), "run_now's copy starts after the token it waits for");
-    sim.check_final();
-    check(sim.stats.stale_reads == 0 && sim.stats.final_mismatch == 0 && sim.stats.unrecorded_waits == 0,
-          "custom copies leave the compiled pass intact");
-    check(engine.stats().custom_ops == 3, "three custom copies counted");
-  }
-  // A compile error is reported, not thrown.
-  {
-    PassDescription d;
-    d.num_steps = 2;
-    d.num_offers = 1;
-    d.pieces.push_back({0, 0, 4, PassPieceKind::kAllocate, 1});
-    d.pieces.push_back({1, 2, 4, PassPieceKind::kPull, -1, PullSource::kExternalOffer, 0});  // over live bytes
+    d.num_steps = num_steps;
+    d.pull_ahead = pull_ahead;
+    d.pieces.push_back(piece);
     const FenceCompileResult r = compile_fence_program(d);
-    check(!r.ok && r.error.find("offer") != std::string::npos,
-          "an offer landing on bytes touched earlier is refused (nothing could order it)");
-    PassDescription e;
-    e.num_steps = 3;
-    e.pieces.push_back({0, 10, 4, PassPieceKind::kAllocate});
-    e.clobbers.push_back({0, 2, 10, 4, true, false});  // first write is at step 0, not 2
-    const FenceCompileResult re = compile_fence_program(e);
-    check(!re.ok && re.error.find("clobber") != std::string::npos, "a clobber written before its first_write_step is refused");
-  }
+    return !r.ok && r.error.find(why) != std::string::npos;
+  };
+  const PassPiece ok{0, 0, 4, PassPieceKind::kPull};
+  check(refused(0, 1, ok, "at least one step"), "a pass of no steps is refused");
+  check(refused(1, 0, ok, "pull_ahead"), "pull_ahead 0 is refused");
+  check(refused(2, 1, {2, 0, 4, PassPieceKind::kPull}, "outside [0, 2)"), "a piece past the last step is refused");
+  check(refused(2, 1, {1, ~size_t(0) - 2, 4, PassPieceKind::kPull}, "overflows"), "a wrapped range is refused");
+  check(refused(2, 1, {1, 0, 4, PassPieceKind::kAllocate, 0}, "last_use"), "a last use before its step is refused");
 }
 
-// ---- 5. StepExecutor's fences from the program -------------------------------------------------------------------
+// ---- 3. StepExecutor's fences from the program -------------------------------------------------------------------
 //
 // plan_step_fences against a model of the executor's two streams (step_executor.h): the copy stream runs, in order,
 // pull_before_first, then per step i its pull batch P(i) (for step i + pull_ahead) and its write-back batch W(i) (after
@@ -1697,6 +860,8 @@ void step_fences_timing() {
 // reading its source when it starts and again when it ends (a write in progress poisons its bytes) against the values
 // the issue order gives it.  A stream can break (a device failure): it starts nothing more.
 
+constexpr int64_t kPoison = -7;
+
 class BatchSim final : public TransferBackend {
  public:
   enum class Space : uint8_t { kDev, kHost };
@@ -1708,14 +873,18 @@ class BatchSim final : public TransferBackend {
   BatchSim(Rng& rng, size_t dev_words, size_t host_words, bool jitter)
       : dev(dev_words, 0), host(host_words, 0), rng_(rng), jitter_(jitter) {}
   std::vector<int64_t> dev, host;
+  std::vector<std::pair<double, double>> spans;  // [start, end] per copy, in enqueue order (-1: not yet)
   long corrupted = 0, unrecorded = 0, discarded = 0;
   std::string first;
 
   void copy(FenceStream s, Copy c) {
     copies_.push_back(std::move(c));
+    spans.push_back({-1, -1});
     streams_[idx(s)].q.push_back({Item::kCopy, {}, copies_.size() - 1});
     advance();
   }
+  // A copy of no words: it takes its time on the stream (a single copy whose order alone is checked).
+  void mark(FenceStream s) { copy(s, {Space::kHost, Space::kHost, 0, 0, 0, {}}); }
   // The host busy elsewhere: the device runs for `dt`.
   void idle(double dt) {
     const double until = now_ + dt;
@@ -1753,11 +922,8 @@ class BatchSim final : public TransferBackend {
     streams_[idx(waiter)].q.push_back({Item::kWait, token, 0});
     advance();
   }
-  void enqueue_copy(const FenceOp&, size_t, size_t, FenceRef) override { throw std::logic_error("batch sim: no ops"); }
-  void start_host(const FenceOp&, bool, FenceRef) override { throw std::logic_error("batch sim: no host ops"); }
-  void record_compute(FenceRef) override { throw std::logic_error("batch sim: no compute"); }
   void enqueue_custom(FenceStream stream, const CustomCopy& work, FenceRef token) override {
-    if (work) throw std::logic_error("batch sim: a batch's record carries no work");
+    if (work) work(nullptr);
     streams_[idx(stream)].q.push_back({Item::kRecord, token, 0});
     tokens_[key(token)] = 1;
     advance();
@@ -1846,10 +1012,12 @@ class BatchSim final : public TransferBackend {
           } else {
             st.busy = true;
             const Copy& c = copies_[it.copy];
+            spans[it.copy].first = now_;
             check_source(c, "start");
             for (size_t u = 0; u < c.n; ++u) cell(c.dst_space, c.dst + u) = kPoison;
             events_.push({now_ + duration(), seq_++, [this, s, it] {
                             const Copy& c2 = copies_[it.copy];
+                            spans[it.copy].second = now_;
                             check_source(c2, "end");
                             for (size_t u = 0; u < c2.n; ++u) cell(c2.dst_space, c2.dst + u) = c2.want[u];
                             streams_[s].q.pop_front();
@@ -1931,6 +1099,10 @@ void swap_round(Rng& rng, bool jitter, bool fail, bool drop_order, SwapRoundStat
   auto order = [&](FenceStream s, const std::vector<ArenaAccess>& acc) {
     if (!drop_order) lanes.order_batch(s, acc);
   };
+  auto work_left = [&] {
+    return lanes.deferred_through(kH2d, {kH2d, ~uint32_t(0)}).valid() ||
+           lanes.deferred_through(kD2h, {kD2h, ~uint32_t(0)}).valid();
+  };
   const size_t bounce = host_alloc(64);
   const int ops = pick(rng, 4, 40);
   const int fail_at = fail ? pick(rng, 1, ops) : -1;
@@ -1944,7 +1116,7 @@ void swap_round(Rng& rng, bool jitter, bool fail, bool drop_order, SwapRoundStat
       const long before = ran_count;
       lanes.recover();
       out.recovered += ran_count - before;
-      if (lanes.deferred_count() != 0) {
+      if (work_left()) {
         ++out.lost_work;
         if (out.first.empty()) out.first = "deferred work left after recover";
       }
@@ -2032,7 +1204,7 @@ void swap_round(Rng& rng, bool jitter, bool fail, bool drop_order, SwapRoundStat
     ++out.final_bad;
     if (out.first.empty()) out.first = "settle returned with copies still queued";
   }
-  if (lanes.deferred_count() != 0) {
+  if (work_left()) {
     ++out.lost_work;
     if (out.first.empty()) out.first = "deferred work left after settle";
   }
@@ -2404,7 +1576,7 @@ void background_lane() {
       const auto hold = lane.hold_critical();
       lane.submit(jobs.jobs);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      check(sim.copies.load() == 0 && !lane.idle(), "background lane: nothing copied under a critical hold");
+      check(sim.copies.load() == 0, "background lane: nothing copied under a critical hold");
     }
     std::vector<RestoreDone> done;
     check(!lane.drain(false, &done) && done.size() == 4, "background lane: released, the jobs complete");
@@ -2500,7 +1672,7 @@ void background_lane() {
     lane.submit(jobs.jobs);
     while (copies.load() < 3) std::this_thread::yield();
     lane.cancel();
-    check(lane.idle(), "background lane: cancel waits until the lane is idle");
+    check(sim.copies.load() == copies.load(), "background lane: cancel waits for the copy in progress");
     const size_t moved = sim.bytes.load();
     size_t total = 0;
     for (const RestoreJob& j : jobs.jobs) total += j.bytes;
@@ -2558,50 +1730,36 @@ void background_lane() {
   }
 }
 
-// Restores across passes: the engine's pass finishes (finish_pass) while the lane still copies; the next phase drains
-// it.  And the engine's critical copies (run_now) hold the lane back while they are issued.
-void background_across_passes() {
+// The engine's own copies beside restores that outlive them: settle completes the copies while the lane still runs (the
+// next phase drains it), and run_now holds the lane back while it issues.
+void background_beside_engine() {
   Rng rng(0xC0FFu);
   constexpr size_t kGranule = 4096;
-  PassDescription d;
-  d.num_steps = 3;
-  d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
-  d.pieces.push_back({2, 8, 4, PassPieceKind::kPull});
-  const FenceProgram p = compile_or_die(d);
-  SimDevice dev(p, rng, 1, 1);
+  BatchSim dev(rng, 0, 0, true);
   SimBackground bg(kGranule, double(kGranule) * 5.0 + 100.0);
-  TransferEngine engine(dev, ArbiterConfig{}, &bg);
-  dev.attach(&engine);
+  TransferEngine engine(dev, &bg);
   BackgroundLane& lane = engine.background();
   bg.lane = &lane;
   check(lane.available(), "engine: the background lane has its device");
   lane.arm();
   std::atomic<bool> release{false};
-  std::atomic<int> copies{0};
+  std::atomic<int> started{0};
   bg.on_copy = [&](size_t) {
-    if (++copies == 2)
-      while (!release.load()) std::this_thread::yield();  // a slow restore: still copying when the pass ends
+    if (++started == 2)
+      while (!release.load()) std::this_thread::yield();  // a slow restore: still copying when settle returns
   };
   BgJobs jobs(rng, bg, 5, kGranule, 30);
   lane.submit(jobs.jobs);
-  while (copies.load() < 2) std::this_thread::yield();
-  check(engine.load_program(p), "engine: the pass loads beside the background lane");
-  for (int s = 0; s < d.num_steps; ++s) {
-    engine.on_step_begin(s);
-    engine.wait_critical_for_compute(s);
-    dev.launch_compute(s);
-    engine.on_step_end(s);
-  }
-  engine.finish_pass();
-  check(!lane.idle(), "engine: finish_pass does not wait for the background lane");
-  dev.check_final();
-  check(dev.stats.stale_reads == 0 && dev.stats.final_mismatch == 0, "engine: the pass ran beside the lane intact");
+  while (started.load() < 2) std::this_thread::yield();
   int ran = 0;
-  (void)engine.run_now({}, [&](void*) {
+  const FenceRef up = engine.run_now({}, [&](void*) {
+    dev.mark(FenceStream::kH2DCritical);
     ++ran;
     if (!lane.critical_held()) ++ran;  // run_now issues under a critical hold
   });
   check(ran == 1, "engine: run_now issues its copy under a critical hold");
+  engine.settle();
+  check(engine.done(up) && bg.copies.load() == 1, "engine: settle does not wait for the background lane");
   release = true;
   std::vector<RestoreDone> done;
   check(!lane.drain(true, &done) && done.size() == jobs.jobs.size(), "engine: the next phase drains the restores");
@@ -2610,139 +1768,122 @@ void background_across_passes() {
   check(landed, "engine: the restores landed");
 }
 
-// ---- Copies outside the program ---------------------------------------------------------------------------------
+// ---- Single copies ------------------------------------------------------------------------------------------------
 // run_now (kH2DCritical) and submit_d2h (kD2H): what TransferLanes issues for loads, binds, sparse K/V, checkpoints,
-// resident uploads and evictions (cuda_transfer_backend.h).  Each issues under CriticalHold, after its tokens, takes
-// the next token of its lane only once its copy is enqueued, and outlives a program load.
+// resident uploads and evictions (cuda_transfer_backend.h).  Each issues under CriticalHold, after its tokens, and
+// takes the next token of its lane only once its copy is enqueued.
 
-FenceProgram one_pull_program() {
-  PassDescription d;
-  d.num_steps = 2;
-  d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
-  d.tails.push_back({0, 0, 20, 6, false});
-  return compile_or_die(d);
-}
-
-void run_program(TransferEngine& engine, SimDevice& sim, const FenceProgram& p) {
-  for (int s = 0; s < p.num_steps; ++s) {
-    engine.on_step_begin(s);
-    engine.wait_critical_for_compute(s);
-    sim.launch_compute(s);
-    engine.on_step_end(s);
-  }
-  engine.finish_pass();
-}
-
-void out_of_program_copies() {
+void single_copies() {
   Rng rng(0x0C0Fu);
   constexpr size_t kGranule = 4096;
+  constexpr FenceStream kH2d = FenceStream::kH2DCritical, kD2h = FenceStream::kD2H;
   const double rate = double(kGranule) * 5.0 + 100.0;
-  const FenceProgram p = one_pull_program();
   // Lanes, holds and order: an H2D, then a D2H after it.
   {
-    SimDevice sim(p, rng, 1, 1);
+    BatchSim sim(rng, 0, 0, true);
     SimBackground bg(kGranule, rate);
-    TransferEngine engine(sim, ArbiterConfig{}, &bg);
-    sim.attach(&engine);
+    TransferEngine engine(sim, &bg);
     const BackgroundLane& lane = engine.background();
     bool held_up = false, held_down = false;
-    const TransferToken up = engine.run_now({}, [&](void*) { held_up = lane.critical_held(); });
-    const TransferToken down = engine.submit_d2h({fence_ref(up)}, [&](void*) { held_down = lane.critical_held(); });
-    check(up.valid() && up.lane == TransferLane::kH2DCritical && down.valid() && down.lane == TransferLane::kD2H,
-          "outside the program: run_now on kH2DCritical, submit_d2h on kD2H");
-    check(held_up && held_down && !lane.critical_held(), "outside the program: each copy issues under a critical hold");
+    const FenceRef up = engine.run_now({}, [&](void*) {
+      held_up = lane.critical_held();
+      sim.mark(kH2d);
+    });
+    const FenceRef down = engine.submit_d2h({up}, [&](void*) {
+      held_down = lane.critical_held();
+      sim.mark(kD2h);
+    });
+    check(up.valid() && up.stream == kH2d && down.valid() && down.stream == kD2h,
+          "single copies: run_now on kH2DCritical, submit_d2h on kD2H");
+    check(held_up && held_down && !lane.critical_held(), "single copies: each issues under a critical hold");
     engine.settle();
-    check(engine.done(up) && engine.done(down), "outside the program: settle completes both lanes");
-    check(sim.custom_spans.size() == 2 && sim.custom_spans[1].first >= sim.custom_spans[0].second,
-          "outside the program: a D2H after an H2D's token starts after it ended");
-    check(sim.stats.unrecorded_waits == 0 && engine.stats().custom_ops == 2, "outside the program: no stray waits");
+    check(engine.done(up) && engine.done(down), "single copies: settle completes both lanes");
+    check(sim.spans.size() == 2 && sim.spans[1].first >= sim.spans[0].second,
+          "single copies: a D2H after an H2D's token starts after it ended");
+    check(sim.unrecorded == 0 && engine.stats().custom_ops == 2, "single copies: no stray waits");
   }
   // A copy that throws takes no token and leaves no hold: the next copy's token follows the last one.
   for (const bool d2h : {false, true}) {
-    SimDevice sim(p, rng, 1, 1);
+    BatchSim sim(rng, 0, 0, true);
     SimBackground bg(kGranule, rate);
-    TransferEngine engine(sim, ArbiterConfig{}, &bg);
-    sim.attach(&engine);
+    TransferEngine engine(sim, &bg);
     auto issue = [&](const std::vector<FenceRef>& after, const CustomCopy& copy) {
       return d2h ? engine.submit_d2h(after, copy) : engine.run_now(after, copy);
     };
-    const TransferToken a = issue({}, [](void*) {});
+    const CustomCopy copy = [&](void*) { sim.mark(d2h ? kD2h : kH2d); };
+    const FenceRef a = issue({}, copy);
     bool threw = false;
     try {
-      (void)issue({fence_ref(a)}, [](void*) { throw std::runtime_error("sim: a copy failed"); });
+      (void)issue({a}, [](void*) { throw std::runtime_error("sim: a copy failed"); });
     } catch (const std::runtime_error&) {
       threw = true;
     }
-    const TransferToken b = issue({fence_ref(a)}, [](void*) {});
+    const FenceRef b = issue({a}, copy);
     check(threw && b.seq == a.seq + 1 && !engine.background().critical_held(),
           d2h ? "submit_d2h: a copy that throws takes no token and no hold"
               : "run_now: a copy that throws takes no token and no hold");
     engine.settle();
-    check(engine.done(b) && sim.stats.unrecorded_waits == 0 && engine.stats().custom_ops == 2,
-          "outside the program: after a failed copy the lane settles (no wait on a token never recorded)");
+    check(engine.done(b) && sim.unrecorded == 0 && engine.stats().custom_ops == 2,
+          "single copies: after a failed copy the lane settles (no wait on a token never recorded)");
   }
-  // A program loads while copies outside it are still in flight; one with its own copies in flight is refused.  The
-  // critical copies in flight keep the new program's background chunks back.
+  // An online batch on a lane with single copies still in flight takes the lane's next token; its completion covers
+  // them and runs its deferred work.
   {
-    SimDevice sim(p, rng, 1, 1);
-    TransferEngine engine(sim, ArbiterConfig{});
-    sim.attach(&engine);
-    std::vector<TransferToken> before;
+    BatchSim sim(rng, 16, 16, true);
+    TransferEngine engine(sim);
+    std::vector<FenceRef> before;
     for (int i = 0; i < 4; ++i)
-      before.push_back(i % 2 ? engine.submit_d2h({}, [](void*) {}) : engine.run_now({}, [](void*) {}));
+      before.push_back(i % 2 ? engine.submit_d2h({}, [&](void*) { sim.mark(kD2h); })
+                             : engine.run_now({}, [&](void*) { sim.mark(kH2d); }));
     bool open = false;
-    for (const TransferToken& t : before) open = open || !engine.done(t);
-    check(open, "outside the program: the copies are still in flight");
-    check(engine.load_program(p), "a program loads while copies outside it are in flight");
-    engine.on_step_begin(0);
-    check(!engine.load_program(p), "a program with its own copies in flight refuses the next load");
-    engine.wait_critical_for_compute(0);
-    sim.launch_compute(0);
-    engine.on_step_end(0);
-    engine.on_step_begin(1);
-    engine.wait_critical_for_compute(1);
-    sim.launch_compute(1);
-    engine.on_step_end(1);
-    engine.finish_pass();
+    for (const FenceRef& t : before) open = open || !engine.done(t);
+    check(open, "single copies: still in flight when the batch is issued");
+    engine.order_batch(kH2d, {{0, 4, true}});
+    const FenceRef batch = engine.close_batch(kH2d, {{0, 4, true}});
+    bool freed = false;
+    engine.defer(batch, [&] { freed = true; });
+    check(batch.seq == before[2].seq + 1 && !freed, "a batch takes the token after its lane's single copies");
+    engine.wait(batch);
+    check(freed && engine.done(before[0]) && engine.done(before[2]),
+          "a batch's completion covers the copies before it");
     engine.settle();
-    sim.check_final();
-    bool all = true;
-    for (const TransferToken& t : before) all = all && engine.done(t);
-    check(all && sim.stats.stale_reads == 0 && sim.stats.final_mismatch == 0 && sim.stats.unrecorded_waits == 0,
-          "outside the program: the pass beside them runs intact");
-    check(sim.stats.background_beside_custom == 0,
-          "outside the program: no background chunk beside a critical copy carried across the load");
-    check(engine.load_program(p), "after finish_pass the next program loads");
+    check(engine.done(before[1]) && engine.done(before[3]) && sim.unrecorded == 0,
+          "single copies: settle completes the other lane's");
+    bool refused = false;
+    try {
+      engine.wait({kH2d, batch.seq + 5});
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    check(refused, "a wait for a token never issued is refused");
   }
   // order_after_background: nothing to order before the lane ran; after a drain, ordered after all its copies.
   {
-    SimDevice sim(p, rng, 1, 1);
+    BatchSim sim(rng, 0, 0, true);
     SimBackground bg(kGranule, rate);
-    TransferEngine engine(sim, ArbiterConfig{}, &bg);
-    sim.attach(&engine);
+    TransferEngine engine(sim, &bg);
     BackgroundLane& lane = engine.background();
-    engine.order_after_background(FenceStream::kH2DCritical);
+    engine.order_after_background(kH2d);
     check(bg.order_afters.load() == 0, "order_after_background: a lane that never ran orders nothing");
     lane.arm();
     BgJobs jobs(rng, bg, 6, kGranule, 8);
     lane.submit(jobs.jobs);
     std::vector<RestoreDone> done;
     check(!lane.drain(false, &done) && done.size() == jobs.jobs.size(), "order_after_background: the lane drained");
-    engine.order_after_background(FenceStream::kH2DCritical);
-    check(bg.order_afters.load() == 1 && bg.order_waiter.load() == int(FenceStream::kH2DCritical) &&
+    engine.order_after_background(kH2d);
+    check(bg.order_afters.load() == 1 && bg.order_waiter.load() == int(kH2d) &&
               bg.copies_at_order.load() == bg.copies.load() && bg.copies.load() > 0,
           "order_after_background: after a drain, the critical lane follows every copy the lane made");
-    TransferEngine bare(sim, ArbiterConfig{});
-    bare.order_after_background(FenceStream::kD2H);  // no background device: nothing to order
+    TransferEngine bare(sim);
+    bare.order_after_background(kD2h);  // no background device: nothing to order
     check(!bare.background().available(), "order_after_background: a no-op without a background device");
   }
   // Critical copies preempt restores: while a run_now or submit_d2h copy is issued the lane starts no copy (the one
   // that had passed its check may finish), and the lane goes on afterwards.
   for (const bool d2h : {false, true}) {
-    SimDevice sim(p, rng, 0, 1);
+    BatchSim sim(rng, 0, 0, false);
     SimBackground bg(kGranule, rate);
-    TransferEngine engine(sim, ArbiterConfig{}, &bg);
-    sim.attach(&engine);
+    TransferEngine engine(sim, &bg);
     BackgroundLane& lane = engine.background();
     bg.lane = &lane;
     std::atomic<long> started{0};
@@ -2764,7 +1905,7 @@ void out_of_program_copies() {
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // ~20 copies' time
       during = started.load() - at;
     };
-    const TransferToken t = d2h ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
+    const FenceRef t = d2h ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
     check(during >= 0 && during <= 1, d2h ? "submit_d2h: no restore copy starts while it is issued"
                                           : "run_now: no restore copy starts while it is issued");
     std::vector<RestoreDone> done;
@@ -2777,118 +1918,118 @@ void out_of_program_copies() {
   }
 }
 
-// Random interleavings on the jittered device model (1x..10x op times, 10x stalls): copies outside the program on
-// both lanes, each after random earlier tokens of either lane, before, between the steps of and after random passes,
-// with syncs, waits, idle host time and failing copies among them.  Every copy starts after the copies it waits for
-// ended, the passes run intact, no background chunk goes beside a critical copy, nothing deadlocks and no wait is on
-// a token never recorded.
-void out_of_program_random(int scale) {
+// Random interleavings on the jittered stream model (1x..10x copy times, 10x stalls): single copies on both lanes,
+// each after random earlier tokens of either lane, among online batches over overlapping ranges, with pumps, syncs,
+// waits, idle host time and failing copies.  Every copy starts after the copies it waits for ended, the batches read
+// their issue order's values and run their deferred work, nothing deadlocks and no wait is on a token never recorded.
+void single_copies_random(int scale) {
   Rng rng(0xD15C0u);
+  constexpr size_t kDev = 64, kHost = 128;  // host: [0, 64) the restores' sources, [64, 128) the evictions' copies
+  constexpr FenceStream kH2d = FenceStream::kH2DCritical, kD2h = FenceStream::kD2H;
   const int cases = 1500 * scale;
-  long runs = 0, deadlocks = 0, missing = 0, stale = 0, final_bad = 0, unrecorded = 0, beside = 0, customs = 0,
-       failed = 0, unfinished = 0;
+  long deadlocks = 0, missing = 0, corrupted = 0, unrecorded = 0, singles = 0, batches = 0, failed = 0, unfinished = 0,
+       lost_work = 0;
   std::string first;
+  auto note = [&](const std::string& what) {
+    if (first.empty()) first = what;
+  };
   for (int c = 0; c < cases; ++c) {
-    GenPass g = random_pass(rng, false);
-    const FenceCompileResult compiled = compile_fence_program(g.d);
-    if (!compiled.ok || !verify_fence_program(compiled.program).ok) continue;
-    const FenceProgram& p = compiled.program;
-    ++runs;
-    const ArbiterConfig config{};
-    SimDevice sim(p, rng, 1, config.cpu_pool_slots);
-    TransferEngine engine(sim, config);
-    sim.attach(&engine);
+    BatchSim sim(rng, kDev, kHost, true);
+    for (size_t u = 0; u < kHost; ++u) sim.host[u] = 1'000'000 + int64_t(u);
+    std::vector<int64_t> ref = sim.dev;  // the device's words in the issue order
+    TransferEngine engine(sim);
     struct Issued {
-      TransferToken token;
+      FenceRef token;
       size_t span;
       std::vector<size_t> after;  // indices into issued
     };
     std::vector<Issued> issued;
-    auto custom = [&] {
+    long deferred = 0, ran = 0;
+    auto single = [&] {
       const bool d2h = chance(rng, 45);
       std::vector<size_t> after;
       std::vector<FenceRef> refs;
-      const int n_after = issued.empty() ? 0 : pick(rng, 0, 3);
-      for (int k = 0; k < n_after; ++k) {
-        const size_t i = size_t(rng() % issued.size());
-        after.push_back(i);
-        refs.push_back(fence_ref(issued[i].token));
+      for (int k = issued.empty() ? 0 : pick(rng, 0, 3); k-- > 0;) {
+        after.push_back(size_t(rng() % issued.size()));
+        refs.push_back(issued[after.back()].token);
       }
       const bool fail = chance(rng, 4);
-      const CustomCopy copy = [fail](void*) {
+      const CustomCopy copy = [&sim, d2h, fail](void*) {
         if (fail) throw std::runtime_error("sim: a copy failed");
+        sim.mark(d2h ? FenceStream::kD2H : FenceStream::kH2DCritical);
       };
       try {
-        const TransferToken t = d2h ? engine.submit_d2h(refs, copy) : engine.run_now(refs, copy);
-        issued.push_back({t, sim.custom_spans.size() - 1, std::move(after)});
+        const FenceRef t = d2h ? engine.submit_d2h(refs, copy) : engine.run_now(refs, copy);
+        issued.push_back({t, sim.spans.size() - 1, std::move(after)});
+        ++singles;
       } catch (const std::runtime_error&) {
         if (!fail) throw;
         ++failed;
       }
     };
-    auto between = [&] {
-      const int n = pick(rng, 0, 3);
-      for (int k = 0; k < n; ++k) custom();
-      if (chance(rng, 20)) sim.idle(double(pick(rng, 1, 30)));
-      if (!issued.empty() && chance(rng, 10)) engine.wait(fence_ref(issued[rng() % issued.size()].token));
-      if (chance(rng, 5)) engine.sync(chance(rng, 50) ? FenceStream::kD2H : FenceStream::kH2DCritical);
-    };
-    bool dead = false;
-    try {
-      between();
-      if (!engine.load_program(p)) throw std::runtime_error(engine.error());
-      for (int s = 0; s < p.num_steps; ++s) {
-        for (size_t o = 0; o < g.offer_ready.size(); ++o) {
-          if (g.offer_ready[o] != s) continue;
-          sim.land_offer(int(o));
-          engine.register_external_offer(int(o));
-        }
-        engine.on_step_begin(s);
-        between();
-        engine.wait_critical_for_compute(s);
-        sim.launch_compute(s);
-        between();
-        engine.on_step_end(s);
+    auto batch = [&] {
+      const bool d2h = chance(rng, 50);
+      const FenceStream lane = d2h ? kD2h : kH2d;
+      const size_t n = size_t(pick(rng, 1, 16)), lo = size_t(pick(rng, 0, int(kDev - n)));
+      const std::vector<ArenaAccess> acc = {{lo, n, !d2h}};
+      engine.order_batch(lane, acc);
+      size_t src = 0;
+      if (!d2h) {
+        src = size_t(pick(rng, 0, int(kDev - n)));
+        for (size_t u = 0; u < n; ++u) ref[lo + u] = 1'000'000 + int64_t(src + u);
       }
-      engine.finish_pass();
-      between();
+      std::vector<int64_t> want(ref.begin() + std::ptrdiff_t(lo), ref.begin() + std::ptrdiff_t(lo + n));
+      if (d2h) {
+        sim.copy(lane, {BatchSim::Space::kDev, BatchSim::Space::kHost, lo, kDev + lo, n, std::move(want)});
+      } else {
+        sim.copy(lane, {BatchSim::Space::kHost, BatchSim::Space::kDev, src, lo, n, std::move(want)});
+      }
+      const FenceRef t = engine.close_batch(lane, acc);
+      issued.push_back({t, sim.spans.size() - 1, {}});
+      ++batches;
+      if (chance(rng, 50)) {
+        ++deferred;
+        engine.defer(t, [&ran] { ++ran; });
+      }
+    };
+    try {
+      for (int op = pick(rng, 5, 40); op-- > 0;) {
+        if (chance(rng, 65)) single();
+        else batch();
+        if (chance(rng, 20)) engine.pump();
+        if (chance(rng, 20)) sim.idle(double(pick(rng, 1, 30)));
+        if (!issued.empty() && chance(rng, 10)) engine.wait(issued[rng() % issued.size()].token);
+        if (chance(rng, 5)) engine.sync(chance(rng, 50) ? kD2h : kH2d);
+      }
       engine.settle();
     } catch (const std::exception& e) {
-      dead = true;
       ++deadlocks;
-      if (first.empty()) first = g.shape + ": " + e.what();
+      note(e.what());
+      continue;
     }
-    if (dead) continue;
-    sim.check_final();
     for (const Issued& is : issued) {
-      customs++;
       if (!engine.done(is.token)) ++unfinished;
-      const auto& span = sim.custom_spans[is.span];
       for (size_t a : is.after)
-        if (span.first < sim.custom_spans[issued[a].span].second) {
+        if (sim.spans[is.span].first < sim.spans[issued[a].span].second) {
           ++missing;
-          if (first.empty()) first = g.shape + ": a copy started before a copy it waits for ended";
+          note("a copy started before a copy it waits for ended");
         }
     }
-    stale += sim.stats.stale_reads;
-    final_bad += sim.stats.final_mismatch;
-    unrecorded += sim.stats.unrecorded_waits;
-    beside += sim.stats.background_beside_custom;
-    if (first.empty() && !sim.stats.first.empty()) first = g.shape + ": " + sim.stats.first;
+    if (ran != deferred) ++lost_work;
+    corrupted += sim.corrupted + (sim.dev != ref);
+    unrecorded += sim.unrecorded;
+    if (!sim.first.empty()) note(sim.first);
   }
-  std::printf("outside the program: %ld passes, %ld copies (%ld failed), %ld deadlocks, %ld missing waits, %ld stale "
-              "reads, %ld final mismatches, %ld unrecorded waits, %ld background chunks beside a critical copy, %ld "
-              "unfinished%s%s\n",
-              runs, customs, failed, deadlocks, missing, stale, final_bad, unrecorded, beside, unfinished,
+  std::printf("single copies: %d cases, %ld copies (%ld failed) among %ld batches, %ld deadlocks, %ld missing waits, "
+              "%ld corrupted words, %ld unrecorded waits, %ld unfinished, %ld cases with deferred work lost%s%s\n",
+              cases, singles, failed, batches, deadlocks, missing, corrupted, unrecorded, unfinished, lost_work,
               first.empty() ? "" : "; first: ", first.c_str());
-  check(runs >= cases / 2, "outside the program: most random passes compiled");
-  check(customs > 10 * runs && failed > 0, "outside the program: copies on both lanes, some failing");
-  check(deadlocks == 0, "outside the program: 0 deadlocks");
-  check(missing == 0, "outside the program: 0 missing waits (every copy after the copies it waits for)");
-  check(stale == 0 && final_bad == 0, "outside the program: the passes beside them run intact");
-  check(unrecorded == 0, "outside the program: 0 waits on tokens never recorded");
-  check(beside == 0, "outside the program: 0 background chunks beside a critical copy");
-  check(unfinished == 0, "outside the program: settle completes every copy");
+  check(singles > 10 * cases && batches > 5 * cases && failed > 0, "single copies: many among batches, some failing");
+  check(deadlocks == 0, "single copies: 0 deadlocks");
+  check(missing == 0, "single copies: 0 missing waits (every copy after the copies it waits for)");
+  check(corrupted == 0 && lost_work == 0, "single copies: the batches beside them run intact");
+  check(unrecorded == 0, "single copies: 0 waits on tokens never recorded");
+  check(unfinished == 0, "single copies: settle completes every copy");
 }
 
 }  // namespace
@@ -2897,17 +2038,16 @@ int main(int argc, char** argv) {
   const int scale = argc > 1 ? std::max(1, std::atoi(argv[1])) : 1;
   try {
     cycles();
-    arbiter_priorities();
-    engine_api();
+    refusals();
     step_fences();
     step_fences_timing();
     random_passes(scale);
     mutations();
     online_batches(scale);
     background_lane();
-    background_across_passes();
-    out_of_program_copies();
-    out_of_program_random(scale);
+    background_beside_engine();
+    single_copies();
+    single_copies_random(scale);
   } catch (const std::exception& e) {
     std::printf("exception: %s\n", e.what());
     ++flyx::test::failures;

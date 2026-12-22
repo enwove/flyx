@@ -201,7 +201,8 @@ The retired loader's options (`gpu_layers`, `gpu_experts`, `expert_direct`, `exp
 `prefill_layer_major`, `head_cert`, `head_w12`, `joint_fit`, `cost_fit`, `plan_switch`, and its fixed hybrid split,
 CPU-path and placement options) are no longer options: the backend refuses each as an unknown option. Leave them out for [automatic routing](design/weight-offload.md#routed-experts);
 use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to set the worker count, and
-`--resource-plan-file` for an explicit placement or a layer-by-layer pass order.
+`--resource-plan-file` for an explicit placement or a layer-by-layer pass order. `moe_w4a4_fast` is refused the same way:
+`moe_nvfp4=2` always rounds its FP4 inputs in one pass.
 
 ### Execution, Fusion, and Profiling
 
@@ -227,6 +228,7 @@ use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to
 | `expert_path_cache` | `auto`, `0` or a directory | `auto` | Persist the machine rates `expert_path=auto` measured across processes in a `v5-*` file keyed by the GPU, its PCI slot and driver, the CPU, thread counts, and runtime mode flags (rates are also kept in process memory once measured, while the resolved path still depends on each load's round shape and host/commit headroom); `auto` is `flyx/expert_paths` beside the decode profiles, `0` disables disk reads and writes (measuring once per process for each machine configuration). |
 | `graphs` | `0` \| `1` | `1` | Capture and replay decode rounds as CUDA graphs (each session's memory budget includes room for its graphs; `0`: none counted). |
 | `fusion` | `0` \| `1` | `1` | Enable fused region overrides (`0` = generic ops only). |
+| `sampled_last` | `0` \| `1` | `1` | A prefill pass that samples runs the blocks only the head reads (Gemma 4 E2B's and E4B's layers on another's K/V) on its last 17 rows alone (`0`: on every row; the same bits). |
 | `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 8 rows (fewer where the GPU's tuning table sets `round_max_rows`). |
 | `gdn_round_cluster` | `0` \| `1` | `1` | That one kernel as a cluster of blocks a head on sm_90 and later (`0`: one CTA a head, what GPUs before sm_90 run; the same bits). |
 | `stacks` | `0` \| `1` | `1` | Combine adjacent mixed-type projection runs in one round launch (rounds of 1 or 2 rows). |
@@ -270,7 +272,6 @@ use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to
 | `moe_group_wide` | `0` \| `1` | `1` | MoE prompt passes (more than 16 rows): the routed pairs grouped into each expert's tiles by 1,024 threads that read the pairs' experts once, in one batch, instead of 256 threads that read them twice, one after another (once for each bank of the CPU path). The same bits as `0`. |
 | `moe_pairs_f16` | `auto` \| `0` \| `1` | `auto` | MoE prompt passes (more than 16 rows): the routed pairs' down outputs kept in binary16 (half the bytes written and read) where every expert kernel of the pass writes them so (NVFP4 experts on `moe_nvfp4=2` with even `H` and without `moe_vec`, Q8_0 experts on `moe_q8_fast`); each finite pair value is clamped to `±65504`, rounded once to binary16, then summed in float32 as before. `auto`: on for NVFP4 expert files (the same rule as `moe_nvfp4_rounds=auto`), off for every GGML-type MoE file. `0`: float32 pairs; `1`: binary16 pairs where supported (numerics.md). Rounds and a layer with down biases (gpt-oss) keep float32 pairs. |
 | `moe_q8_fast` | `0` \| `1` | `1` | Q8_0 and Q5_0 experts in prompt passes (with `moe_mmq`): a 64x128 tile with a three-stage asynchronous copy (one block an SM where the GPU's table says `moe_q8_l1`), and the weighted sums of the down rows four columns a thread (one with down biases). The same bits as `0`. |
-| `moe_w4a4_fast` | `0` \| `1` | `1` | `moe_nvfp4=2`'s FP4 input rounding in one pass over the values (sm_120's FP4 conversions), K up to 4,096. The same bits as `0`. |
 | `moe_act16` | `0` \| `1` | `1` | NVFP4 MoE fused gate\|up prompt passes (`moe_nvfp4=2`, more than 16 rows): write activated rows (`moe_act`) in bf16 (half the bytes written and read by the down quantizer) instead of float32; rounds keep float32 activations ([Numerics](design/numerics.md)). |
 | `moe_a4_gu_terms` | `1` \| `2` | `1` | FP4 input terms per 16-value block for NVFP4 MoE gate\|up prompt passes (`moe_nvfp4=2`, more than 16 rows): `1` one 4over6 dynamic-scale FP4 term (minimum squared error between `bmax / 6` and `1.5 * bmax / 6` per block); `2` two residual FP4 terms under one row scale ([Numerics](design/numerics.md)). |
 | `moe_a4_dn_terms` | `1` \| `2` | `1` | FP4 input terms per 16-value block for NVFP4 MoE down prompt passes (`moe_nvfp4=2`, more than 16 rows): `1` one 4over6 dynamic-scale FP4 term; `2` two residual FP4 terms ([Numerics](design/numerics.md)). |

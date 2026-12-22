@@ -242,12 +242,6 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
   return best < 0 ? 0 : best;
 }
 
-int SpecController::choose(int context) {
-  const int best = preview(context);
-  commit(size_t(best), context);
-  return best;
-}
-
 void SpecController::commit(size_t round, int context) {
   const int drafter = (*drafters_)[round];
   // Each plain round pays in kRetryShare of its measured cost; a drafted round

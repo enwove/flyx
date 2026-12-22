@@ -6,12 +6,9 @@
 // 16 rows in low/high nibbles of one 64-byte vector so every ISA (AVX2, AVX-VNNI, AVX-512 BW, AVX-512 VNNI) reads
 // sequentially with zero gather instructions and zero horizontal reductions.
 //
-// Two accumulation contracts share the exact same repacked panel layout:
-//   - q8k_fast:   per-256 Q8_K activation quantization with exact int32 sub-block scale/min accumulation per
-//                 super-block (two float32 FMAs per super-block per output row, ascending super-block order).
-//   - cuda_exact: per-32 Q8 activation quantization (matching CUDA k_stage_q8_round_fast / ops::round_q8_group)
-//                 with exact 32-stream lane accumulation (u % 32) and balanced warp xor-tree reduction, reproducing
-//                 CUDA FQ4_K round kernels (k_round_blocks_q8 / mma / cols / split / warps) bit for bit (0 ULP).
+// The kernels give the GPU's bits (cuda_exact, 0 ULP against FQ4_K's round kernels, k_round_blocks_q8 and its mma,
+// cols, split and warps forms): per-32 Q8 activation quantization (k_stage_q8_round_fast, ops::round_q8_group), 32
+// stream lanes (group u in lane u % 32) and the warp's balanced xor-tree reduction.
 #pragma once
 
 #include <cstddef>
@@ -39,15 +36,6 @@ struct alignas(64) Q4KPanelSB {
                            //   high nibble = q[r, 32*g + 8*c + 4 + k]   (k = 0..3)
 };
 static_assert(sizeof(Q4KPanelSB) == 2368, "Q4KPanelSB must stay 37 x 64-byte cache lines");
-
-// Per-256 activation super-block for q8k_fast (symmetric int8 quantization: d = amax / 127, q in [-127, 127]).
-struct alignas(64) Q8KBlock {
-  int8_t qs[256];       // 256 B: 8 sub-blocks of 32 int8 values
-  int16_t bsum32[8];    // 16 B: exact int16 sum of each 32-value sub-block (range [-4064, 4064])
-  float d;              // 4 B: super-block float32 scale
-  uint8_t pad[44];      // 44 B: pad to 320 B (5 x 64-byte cache lines)
-};
-static_assert(sizeof(Q8KBlock) == 320, "Q8KBlock must stay 5 x 64-byte cache lines");
 
 // Per-32 activation groups covering one 256-weight super-block, matching CUDA k_stage_q8_round_fast bit for bit:
 // d[g] = amax / 127.f, q[g] = clamp(nearbyint(x / d[g]), -127, 127),
@@ -90,8 +78,7 @@ Q4KPanelMatrix repack_q4k_panels(const uint8_t* raw_q4k, int rows, int cols, Col
 Q4KPanelMatrix repack_q4k_panels_strided(const uint8_t* raw_q4k, size_t row_stride, int rows, int cols,
                                          ColdPool* pool = nullptr);
 
-// Activation quantizers (cols % 256 == 0).  AVX2 matches scalar bit for bit (0 ULP).
-void quantize_q8k(const float* x, Q8KBlock* out, int cols, CpuIsa limit = CpuIsa::avx512);
+// Activation quantizer (cols % 256 == 0).  AVX2 matches scalar bit for bit (0 ULP).
 void quantize_q8_cuda(const float* x, Q8CudaSB* out, int cols, CpuIsa limit = CpuIsa::avx512);
 // Pack GPU-staged per-32 Q8 activations (q8_a[cols], q8_d[cols / 32]) into Q8CudaSB blocks, computing exact
 // non-contracted half-group sums ds_sum[g] = (d * sum(q[0..15])) + (d * sum(q[16..31])) (0 ULP vs GPU k_moe_stage_q8).
@@ -99,8 +86,6 @@ void pack_q8_cuda_from_staged(const int8_t* q8_a, const float* q8_d, Q8CudaSB* o
 
 // Multi-row GEMM over panel range [panel_begin, panel_end) for arbitrary M >= 1 (tiled in chunks of kQ4KPanelMaxM=8).
 // Output layout: Y[m * ld_y + n] for 0 <= m < M and panel_begin * 16 <= n < min(panel_end * 16, W.rows).
-void q4k_panel_gemm_q8k(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
-                        int panel_begin, int panel_end, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 void q4k_panel_gemm_cuda_exact(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, int M, float* Y, int ld_y,
                                int panel_begin, int panel_end, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
@@ -144,8 +129,6 @@ void q4k_rows_cuda_exact(const uint8_t* W, size_t row_bytes, int K, const Q8Cuda
                          int M, float* Y, size_t ldy, int r0, int r1, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
 // Convenience full-matrix drivers (parallelized across panels via `pool` when non-null).
-void q4k_panel_gemm_q8k_mt(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
-                           ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, int M, float* Y, int ld_y,
                                   ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
@@ -162,10 +145,7 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512
 Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                      size_t stream_bytes = size_t(256) << 20);
 
-// Un-repacked row-by-row Q4_K baselines on raw block_q4_K rows (for accuracy oracle & apples-to-apples benchmarking).
-float q4k_unrepacked_q8k_dot_scalar(const uint8_t* raw_row, const Q8KBlock* a, int cols);
+// One raw block_q4_K row x one per-32 Q8 row: the scalar path and the tests' oracle.
 float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols);
-void q4k_unrepacked_q8k_gemm(const uint8_t* raw_q4k, int rows, int cols, const Q8KBlock* const* A, int M, float* Y,
-                             int ld_y, int row_begin, int row_end, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
 }  // namespace flyx::cuda

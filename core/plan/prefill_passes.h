@@ -27,8 +27,6 @@
 
 namespace flyx::plan {
 
-struct UnifiedPlan;
-
 // The session's flyx_seq_limits as the split uses them.
 struct PrefillPassLimits {
   int max_rows = 0;      // most rows one pass may take (<= 0: no cap)
@@ -163,12 +161,6 @@ class PrefillPassSplit {
 
 // The shape one pass runs: rows and pass_rows its own, the pass's order and sub-batch.
 HandPlanShape prefill_pass_shape(const PrefillPass& pass);
-
-// `solved` narrowed to one pass: only `shape` changes (prefill_pass_shape) and cache_hit is false (no planner ran).
-// walk_plan, walk_result, manifest, manifest_req and layout_hash stay the source walk's: the shape-change signal is
-// that the pass's manifest request (shape, work position) no longer equals manifest_req, and the allocator projects
-// the source walk onto the pass's manifest.
-UnifiedPlan project_prefill_pass(const UnifiedPlan& solved, const PrefillPass& pass);
 
 // Where a prompt's prefill stands between passes: the split of its latest solve, the next pass, and the bound state
 // (PlanAllocator::epoch) the last pass was prepared at.

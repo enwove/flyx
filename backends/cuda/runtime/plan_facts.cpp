@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The plan chooser's figures (flyx_plan_facts, ABI 67): the loaded cold-expert choice, the machine's rates for every
-// candidate choice (one expert_path probe, cached per machine), the shared DDR envelope where the load probed it, and
-// the loaded path's decode counters.  It reads; nothing here changes what runs.
+// The plan chooser's figures (flyx_plan_facts): which cold-expert arithmetic the loaded model runs, the machine's rates
+// for every candidate choice (one expert_path probe, cached per machine) and the shared DDR envelope where the load
+// probed it.  It reads; nothing here changes what runs.
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -49,8 +49,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!m || !out) return -1;
   if (device_lost()) return fail_device_lost();
   *out = {};
-  out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
-  out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
   const bool has_paged_moe =
       std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& b) { return std::holds_alternative<MoeBlock>(b); });
   // Identify non-target (drafter / MoE-beside) MLP blocks so target dense Q4_K SwiGLU models also report calibrated
@@ -101,20 +99,16 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = any_dense_q4k_exact;
       Q4KPanelRates qr{};
-      uint64_t machine = 0;
       const int eff_threads = dense_cpu_mlp_threads(m->opt);
       {
         std::lock_guard<std::mutex> lock(m->plan_rates_mu);
         if (!m->plan_q4k_rates_ready) {
           m->plan_q4k_rates = cached_dense_cpu_mlp_rates(m->opt);
-          if (m->plan_machine == 0) m->plan_machine = expert_path_machine_key(m->opt);
           m->plan_q4k_rates_ready = true;
         }
         qr = m->plan_q4k_rates;
-        machine = m->plan_machine;
         out->cold_worker_threads = eff_threads;
       }
-      out->machine = machine;
       out->hybrid_dot[kNvfp4RoundsQ8] = qr.bw_gbs * 1e9;
       out->cpu_cold_flops[kNvfp4RoundsQ8] = qr.gflops * 1e9;
       out->hybrid_threads = eff_threads;
@@ -144,22 +138,18 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     }
     out->cpu_gpu_order = any_moe && all_moe_bit_exact;
     PathRates r{};
-    uint64_t machine = 0;
     {
       std::lock_guard<std::mutex> lock(m->plan_rates_mu);
       if (!m->plan_rates_ready) {
         m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k);
-        m->plan_machine = expert_path_machine_key(m->opt);
         m->plan_rates_ready = true;
       }
       if (has_paged_moe && m->ddr.points.empty()) {
         m->ddr = machine_ddr_envelope(m->opt, m->verbose);
       }
       r = m->plan_rates;
-      machine = m->plan_machine;
       out->cold_worker_threads = effective_hybrid_threads(m->opt);
     }
-    out->machine = machine;
     out->link = r.link * 1e9;
     out->link_mapped = r.link_mapped * 1e9;
     out->cpu_dot[0] = r.cpu_ggml * 1e9;

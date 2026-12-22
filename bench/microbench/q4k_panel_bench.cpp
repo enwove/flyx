@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Reproducible CPU microbenchmark for Q4_K 16-row panel repacking and multi-row (M = 1..8) x86 SIMD GEMM/GEMV on
-// 30B/27B Dense MLP shapes:
+// The CPU's Q4_K kernels for a dense MLP on the CPU (repacked 16-row panels and raw rows, M input rows) and, with
+// --moe, for whole cold experts through HybridPool.  Dense shapes:
 //   - Shape A (Muse-Glimmer-1.5-30B MLP): gate_up [39936, 6656] + down [6656, 19968] (~224.28 MB Q4_K / layer)
 //   - Shape B (Qwen3.8-27B MLP):          gate_up [34816, 5120] + down [5120, 17408] (~150.41 MB Q4_K / layer)
 //
@@ -36,7 +36,6 @@ using cuda::CpuIsa;
 using cuda::Q4KPanelIsa;
 using cuda::Q4KPanelMatrix;
 using cuda::Q8CudaSB;
-using cuda::Q8KBlock;
 using cuda::RowPool;
 
 struct MlpShape {
@@ -75,7 +74,6 @@ std::vector<uint8_t> make_q4k_weights(int N, int K, uint32_t seed) {
 }
 
 int g_rows_chunk = 32;  // --rows-chunk: rows a task of the raw rows kernel
-bool g_cuda_only = false;  // --cuda-only: the CUDA-order kernels (and the un-repacked baseline) alone
 int g_threads = 0;  // --threads: this many threads alone (0: 1, 4, 8 and every physical core)
 std::vector<int> g_m_list;  // --m 1,2,8: these row counts alone
 
@@ -146,16 +144,6 @@ void run_swiglu(const float* gu, float* act, int M, int inter, ColdPool& pool) {
   }
 }
 
-void quantize_q8k_rows(const float* x, Q8KBlock* out, int M, int cols, ColdPool& pool) {
-  const int n_sb = cols / 256;
-  if (M == 1 || pool.threads() <= 1) {
-    for (int m = 0; m < M; ++m)
-      cuda::quantize_q8k(x + size_t(m) * size_t(cols), out + size_t(m) * size_t(n_sb), cols);
-    return;
-  }
-  pool.run(M, [&](int m) { cuda::quantize_q8k(x + size_t(m) * size_t(cols), out + size_t(m) * size_t(n_sb), cols); });
-}
-
 void quantize_q8_cuda_rows(const float* x, Q8CudaSB* out, int M, int cols, ColdPool& pool) {
   const int n_sb = cols / 256;
   if (M == 1 || pool.threads() <= 1) {
@@ -167,23 +155,8 @@ void quantize_q8_cuda_rows(const float* x, Q8CudaSB* out, int M, int cols, ColdP
            [&](int m) { cuda::quantize_q8_cuda(x + size_t(m) * size_t(cols), out + size_t(m) * size_t(n_sb), cols); });
 }
 
-void run_unrepacked_mt(const uint8_t* raw, int rows, int cols, const Q8KBlock* const* A, int M, float* Y,
-                       ColdPool& pool, Q4KPanelIsa isa) {
-  if (pool.threads() <= 1) {
-    cuda::q4k_unrepacked_q8k_gemm(raw, rows, cols, A, M, Y, rows, 0, rows, isa);
-    return;
-  }
-  const int chunk = std::max(16, std::min(256, rows / (pool.threads() * 4)));
-  const int tasks = (rows + chunk - 1) / chunk;
-  pool.run(tasks, [&](int t) {
-    const int r0 = t * chunk;
-    const int r1 = std::min(rows, r0 + chunk);
-    cuda::q4k_unrepacked_q8k_gemm(raw, rows, cols, A, M, Y, rows, r0, r1, isa);
-  });
-}
-
 void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, const std::vector<int>& m_list,
-                 int trials, bool run_existing_f32, bool run_isa_sweep) {
+                 int trials, bool run_f32, bool run_isa_sweep) {
   std::printf("\n==========================================================================================\n");
   std::printf("SHAPE: %s  (gate_up [%d, %d] + down [%d, %d], %d layers)\n", sh.name, sh.gu_n(), sh.gu_k(), sh.dn_n(),
               sh.dn_k(), sh.layers);
@@ -240,15 +213,10 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
 
   const int gu_sb = sh.gu_k() / 256;
   const int dn_sb = sh.dn_k() / 256;
-  std::vector<Q8KBlock> q8k_in(size_t(max_m) * size_t(gu_sb));
-  std::vector<Q8KBlock> q8k_mid(size_t(max_m) * size_t(dn_sb));
   std::vector<Q8CudaSB> qcu_in(size_t(max_m) * size_t(gu_sb));
   std::vector<Q8CudaSB> qcu_mid(size_t(max_m) * size_t(dn_sb));
-  std::vector<const Q8KBlock*> p_q8k_in(static_cast<size_t>(max_m)), p_q8k_mid(static_cast<size_t>(max_m));
   std::vector<const Q8CudaSB*> p_qcu_in(static_cast<size_t>(max_m)), p_qcu_mid(static_cast<size_t>(max_m));
   for (int m = 0; m < max_m; ++m) {
-    p_q8k_in[size_t(m)] = q8k_in.data() + size_t(m) * size_t(gu_sb);
-    p_q8k_mid[size_t(m)] = q8k_mid.data() + size_t(m) * size_t(dn_sb);
     p_qcu_in[size_t(m)] = qcu_in.data() + size_t(m) * size_t(gu_sb);
     p_qcu_mid[size_t(m)] = qcu_mid.data() + size_t(m) * size_t(dn_sb);
   }
@@ -282,21 +250,35 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
     ColdPool cpool(threads, 200);
     std::printf("\n--- Threads = %d (auto ISA = %s) ---\n", threads, cuda::q4k_panel_isa_name(best_isa));
     std::printf("  %-3s | %-22s | %8s | %8s | %8s | %8s | %9s | %10s\n", "M", "Kernel", "ms/layer", "GB/s raw",
-                "vs F32", "vs Unrep", (std::to_string(sh.layers) + "L tok/s").c_str(), "checksum");
+                "vs F32", "vs panel", (std::to_string(sh.layers) + "L tok/s").c_str(), "checksum");
     std::printf("  ----+------------------------+----------+----------+----------+----------+-----------+-----------\n");
 
     for (int M : m_list) {
-      // A) Existing flyx cold_dot AVX2 float32 Q4_K baseline (optional at lower thread counts to save time)
-      double f32_ms = 0.0;
-      if (run_existing_f32 && (threads == n_phys || (threads == 1 && M == 1))) {
+      double f32_ms = 0.0, panel_ms = 0.0;  // 0: not timed
+      auto print_row = [&](const std::string& label, double ms) {
+        auto against = [&](double base) {
+          char s[16] = "-";
+          if (base > 0.0) std::snprintf(s, sizeof(s), "%.2fx", base / ms);
+          return std::string(s);
+        };
+        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %8s | %9.2f | %.4g\n", M, label.c_str(), ms,
+                    raw_gb / (ms / 1000.0), against(f32_ms).c_str(), against(panel_ms).c_str(),
+                    double(M) / (ms * sh.layers / 1000.0), double(y_dn[0]));
+      };
+
+      // The float32 kernel (cold_dot), one thread only at M = 1 to save time
+      if (run_f32 && (threads == n_phys || (threads == 1 && M == 1))) {
         cuda::ExpertKernel gu_shared = nullptr, dn_shared = nullptr;
         const auto gu_dot = cuda::cold_float_kernel(FLYX_DT_GGML_Q4_K, sh.gu_k(), CpuIsa::avx2, &gu_shared);
         const auto dn_dot = cuda::cold_float_kernel(FLYX_DT_GGML_Q4_K, sh.dn_k(), CpuIsa::avx2, &dn_shared);
         const size_t gu_stride = size_t(gu_sb) * sizeof(ops::ggml::block_q4_K);
         const size_t dn_stride = size_t(dn_sb) * sizeof(ops::ggml::block_q4_K);
-        int slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
-        cuda::ActRows gu_rows{slots, M, 1, sh.gu_k(), FLYX_DT_GGML_Q4_K, x_in.data(), nullptr, 1.f, gu_dot, nullptr};
-        cuda::ActRows dn_rows{slots, M, 1, sh.dn_k(), FLYX_DT_GGML_Q4_K, act_mid.data(), nullptr, 1.f, dn_dot, nullptr};
+        std::vector<int> slots(static_cast<size_t>(M));
+        std::iota(slots.begin(), slots.end(), 0);
+        cuda::ActRows gu_rows{slots.data(), M,   1,      sh.gu_k(), FLYX_DT_GGML_Q4_K,
+                              x_in.data(),  nullptr, 1.f, gu_dot,    nullptr};
+        cuda::ActRows dn_rows{slots.data(),   M,       1,   sh.dn_k(), FLYX_DT_GGML_Q4_K,
+                              act_mid.data(), nullptr, 1.f, dn_dot,    nullptr};
         auto run_f32_mat = [&](const uint8_t* raw, int rows, int cols, size_t stride, const cuda::ActRows& ar,
                                const float* x_ptr, auto dot, cuda::ExpertKernel shared, float* out) {
           const int chunk = std::max(16, std::min(256, rows / std::max(1, threads * 4)));
@@ -322,80 +304,33 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
                           dn_shared, y_dn.data());
             },
             std::max(3, trials / 2));
-        const double bw = raw_gb / (f32_ms / 1000.0);
-        const double tok_s = double(M) / (f32_ms * sh.layers / 1000.0);
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %7.2fx | %8s | %9.2f | %.4g\n", M, "existing_f32_avx2",
-                    f32_ms, bw, 1.0, "-", tok_s, double(y_dn[0]));
+        print_row("f32_avx2", f32_ms);
       }
 
-      // B) Un-repacked row-by-row Q4_K x Q8_K baseline (using best ISA)
-      const double unrep_ms = time_layer(
-          [&](int c) {
-            quantize_q8k_rows(x_in.data(), q8k_in.data(), M, sh.gu_k(), cpool);
-            run_unrepacked_mt(raw_gu[size_t(c)].data(), sh.gu_n(), sh.gu_k(), p_q8k_in.data(), M, y_gu.data(), cpool,
-                              best_isa);
-            run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
-            quantize_q8k_rows(act_mid.data(), q8k_mid.data(), M, sh.dn_k(), cpool);
-            run_unrepacked_mt(raw_dn[size_t(c)].data(), sh.dn_n(), sh.dn_k(), p_q8k_mid.data(), M, y_dn.data(), cpool,
-                              best_isa);
-          },
-          trials);
-      {
-        const double bw = raw_gb / (unrep_ms / 1000.0);
-        const double tok_s = double(M) / (unrep_ms * sh.layers / 1000.0);
-        const std::string vs_f32 = f32_ms > 0.0 ? (std::to_string(f32_ms / unrep_ms).substr(0, 5) + "x") : "-";
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M,
-                    (std::string("unrepacked_") + cuda::q4k_panel_isa_name(best_isa)).c_str(), unrep_ms, bw,
-                    vs_f32.c_str(), 1.0, tok_s, double(y_dn[0]));
-      }
-
-      // C) 16-row Panel Q4_K x Q8_K (fast mode) — auto ISA (and optional per-ISA sweep at n_phys)
-      std::vector<Q4KPanelIsa> isas_to_run = {best_isa};
-      if (run_isa_sweep && threads == n_phys) {
-        isas_to_run = {Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni, Q4KPanelIsa::avx512, Q4KPanelIsa::avx512_vnni};
-      }
-      for (Q4KPanelIsa isa : isas_to_run) {
-        if (!cuda::q4k_panel_isa_available(isa) || g_cuda_only) continue;
-        const double pan_ms = time_layer(
-            [&](int c) {
-              quantize_q8k_rows(x_in.data(), q8k_in.data(), M, sh.gu_k(), cpool);
-              cuda::q4k_panel_gemm_q8k_mt(pan_gu[size_t(c)], p_q8k_in.data(), M, y_gu.data(), sh.gu_n(), &cpool, isa);
-              run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
-              quantize_q8k_rows(act_mid.data(), q8k_mid.data(), M, sh.dn_k(), cpool);
-              cuda::q4k_panel_gemm_q8k_mt(pan_dn[size_t(c)], p_q8k_mid.data(), M, y_dn.data(), sh.dn_n(), &cpool, isa);
-            },
-            trials);
-        const double bw = raw_gb / (pan_ms / 1000.0);
-        const double tok_s = double(M) / (pan_ms * sh.layers / 1000.0);
-        const std::string vs_f32 = f32_ms > 0.0 ? (std::to_string(f32_ms / pan_ms).substr(0, 5) + "x") : "-";
-        const std::string label = std::string("panel_q8k_") + cuda::q4k_panel_isa_name(isa);
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M, label.c_str(), pan_ms, bw,
-                    vs_f32.c_str(), unrep_ms / pan_ms, tok_s, double(y_dn[0]));
-      }
-
-      // D) 16-row Panel Q4_K x Q8_Cuda (Gate-4 0-ULP CUDA-exact 32-stream mode)
-      {
-        const double cu_ms = time_layer(
+      // Repacked 16-row panels (the GPU's bits), the best ISA first; every other one too at the most threads
+      std::vector<Q4KPanelIsa> isas = {best_isa};
+      if (run_isa_sweep && threads == n_phys)
+        for (Q4KPanelIsa isa :
+             {Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni, Q4KPanelIsa::avx512, Q4KPanelIsa::avx512_vnni})
+          if (isa != best_isa && cuda::q4k_panel_isa_available(isa)) isas.push_back(isa);
+      for (Q4KPanelIsa isa : isas) {
+        const double ms = time_layer(
             [&](int c) {
               quantize_q8_cuda_rows(x_in.data(), qcu_in.data(), M, sh.gu_k(), cpool);
               cuda::q4k_panel_gemm_cuda_exact_mt(pan_gu[size_t(c)], p_qcu_in.data(), M, y_gu.data(), sh.gu_n(), &cpool,
-                                                 best_isa);
+                                                 isa);
               run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
               quantize_q8_cuda_rows(act_mid.data(), qcu_mid.data(), M, sh.dn_k(), cpool);
               cuda::q4k_panel_gemm_cuda_exact_mt(pan_dn[size_t(c)], p_qcu_mid.data(), M, y_dn.data(), sh.dn_n(), &cpool,
-                                                 best_isa);
+                                                 isa);
             },
             trials);
-        const double bw = raw_gb / (cu_ms / 1000.0);
-        const double tok_s = double(M) / (cu_ms * sh.layers / 1000.0);
-        const std::string vs_f32 = f32_ms > 0.0 ? (std::to_string(f32_ms / cu_ms).substr(0, 5) + "x") : "-";
-        const std::string label = std::string("panel_cu32_") + cuda::q4k_panel_isa_name(best_isa);
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M, label.c_str(), cu_ms, bw,
-                    vs_f32.c_str(), unrep_ms / cu_ms, tok_s, double(y_dn[0]));
+        if (isa == best_isa) panel_ms = ms;
+        print_row(std::string("panel_cu32_") + cuda::q4k_panel_isa_name(isa), ms);
       }
 
-      // E) Raw Q4_K rows x Q8_Cuda: the same CUDA order on the bytes the GPU reads (no repacked copy), rows taken in
-      // chunks of g_rows_chunk by whichever thread is free (P and E cores finish together); rows8: more than one input
+      // Raw Q4_K rows: the same bits from the bytes the GPU reads (no repacked copy), rows taken in chunks of
+      // g_rows_chunk by whichever thread is free (P and E cores finish together); rows8: more than one input
       // row side by side (the input rows transposed once a GEMV, inside the timing)
       for (const bool side_by_side : {false, true}) {
         if (side_by_side && M == 1) continue;
@@ -431,12 +366,9 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
         rows_mt(raw_gu[0].data(), sh.gu_n(), sh.gu_k(), p_qcu_in.data(), y_gu.data());
         const bool same = std::memcmp(want.data(), y_gu.data(), want.size() * sizeof(float)) == 0;
         const double rw_ms = time_layer(layer, trials);
-        const double bw = raw_gb / (rw_ms / 1000.0);
-        const double tok_s = double(M) / (rw_ms * sh.layers / 1000.0);
         const std::string label = std::string(side_by_side ? "rows8_cu32_" : "rows_cu32_") +
                                   cuda::q4k_panel_isa_name(best_isa) + (same ? "" : "!");
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M, label.c_str(), rw_ms, bw,
-                    "-", unrep_ms / rw_ms, tok_s, double(y_dn[0]));
+        print_row(label, rw_ms);
         if (!same) std::printf("  %s differs from panel_cu32 (gate|up, copy 0)\n", label.c_str());
       }
     }
@@ -643,7 +575,6 @@ int main(int argc, char** argv) {
     else if (arg == "--moe") moe_only = true;
     else if (arg == "--shape" && i + 1 < argc) only_shape = argv[++i];
     else if (arg == "--rows-chunk" && i + 1 < argc) g_rows_chunk = std::max(1, std::atoi(argv[++i]));
-    else if (arg == "--cuda-only") g_cuda_only = true;
     else if (arg == "--threads" && i + 1 < argc) g_threads = std::max(1, std::atoi(argv[++i]));
     else if (arg == "--m" && i + 1 < argc) {
       for (const char* p = argv[++i]; *p;) {

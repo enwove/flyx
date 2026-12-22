@@ -200,8 +200,10 @@ bool gemm_fp4_glu_takes(const float* x, int ldx, const bf16* out, int I, int K, 
 // A round's NVFP4 GEMM of any number of rows, every row's bits those of the 1..16-row kernels (the shape's K
 // partition): 17..64 rows (staged in the scratch's prefill rows) decode each span of weights once for up to four
 // tiles of 16 rows (k_gemm_skinny_fp4_mt);
-// more, or a configuration it is not compiled for, 16 rows at a time.  For rounds of large trees (phase 2).  cfg:
-// a 1..16-row configuration (tests), -1 the shape's for 9..16 rows.
+// more, or a configuration it is not compiled for, 16 rows at a time.  Rows gemm_fp4 keeps from those kernels (a K
+// that is no multiple of 64, an odd stride, rows not 8-byte aligned) go through gemm_fp4, 16 rows at a time, whatever
+// cfg: with such a K on gemm_fp4_mma, each row the bits it has alone.  For rounds of large trees (phase 2).  cfg: a
+// 1..16-row configuration (tests), -1 the shape's for 9..16 rows.
 void gemm_fp4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int rows, bool accumulate, const Launch& L, int cfg = -1);
 void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
@@ -246,9 +248,8 @@ bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const floa
 // (and an even cw); false, launching nothing, where it cannot run (gemm_fp4_glu then runs the plain kernel's GLU).
 bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
                       int rows, int act, bool exact, const Fp4Config& c, const Launch& L);
-// FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
-// e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
-void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);
+// FP8 weights for the output head (opt-in, KernelOptions::head_fp8): W [N, K] e4m3 codes, the nearest of
+// w / RS[n], RS [N] = max|w[n]| / 448.
 // gemm_fp8_skinny: 1..16 rows, K % 32 == 0. The sliced kernel reads only the bf16 high part of x.
 __host__ __device__ constexpr bool gemm_fp8_skinny_rounds_input(int K) { return K % 256 == 0; }
 void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
@@ -259,8 +260,6 @@ int gemm_tuning_round_wide(int tuning);
 // in kernels/rel_attention.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  It is
 // for the GPUs the table names (take_table_counts).
 int gemm_tuning_rel_round_wide_least(int tuning);
-// Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
-void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

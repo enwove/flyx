@@ -608,6 +608,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     // Re-assign disjoint per-row tap offsets across materialized tap-consuming drafters (bind_single_block creates
     // fresh DFlashBlock/DSparkBlock structs with feats_offset=0).
     assign_feature_taps(m->blocks, m->hidden);
+    st.head_read_by_context = st.head_obj_idx >= 0 && drafter_context_reads_head(m);
     if (st.embed_obj_idx >= 0) {
       st.embed_tied_heads = tied_heads;
       st.embed_drafters = embed_drafter_readers(m, st.embed_block);

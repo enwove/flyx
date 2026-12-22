@@ -61,8 +61,7 @@ class PagePool {
   // Optional callback invoked by trim(0) before releasing idle handles so lazy-unmap caches return handles first.
   using ReclaimCallback = std::function<void(size_t need_bytes, VmmStats* stats)>;
 
-  explicit PagePool(bool host, int device = -1, size_t cap_bytes = std::numeric_limits<size_t>::max(),
-                    BytesCallback on_bytes_changed = {});
+  explicit PagePool(bool host, int device = -1, BytesCallback on_bytes_changed = {});
   PagePool(const PagePool&) = delete;
   PagePool& operator=(const PagePool&) = delete;
   ~PagePool();
@@ -82,6 +81,7 @@ class PagePool {
   // Release idle handles back to the driver until free_bytes() <= target_free_bytes.
   void trim(size_t target_free_bytes = 0, VmmStats* stats = nullptr);
 
+  // Testing: acquire_granules refuses to create a handle past `cap_bytes`, as the driver does where memory is short.
   void set_cap_bytes(size_t cap_bytes);
   void set_reclaim_callback(ReclaimCallback cb);
 
@@ -101,7 +101,6 @@ class PagePool {
   size_t lent_bytes() const;
   size_t free_bytes() const;
   size_t peak_lent_bytes() const;
-  size_t cap_bytes() const;
 
  private:
   void notify_delta_locked(int64_t delta);

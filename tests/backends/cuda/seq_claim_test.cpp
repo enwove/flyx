@@ -1,34 +1,29 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Concurrent claims of the model's single-sequence paged K/V slots (ABI 113 flyx_seq_layout::paged_kv) through the real
-// CUDA backend.  The tiny model is opened as the load opens it, and its own resource manifest is published as the load's
-// VA reservation (set_resource_plan, phase 3): the manifest sized from the primary session's geometry, which
+// Each session's own set of the paged K/V slots (ABI 113 flyx_seq_layout::paged_kv, ABI 116 session_id) through the
+// real CUDA backend.  The tiny model is opened as the load opens it, and its own resource manifest is published as the
+// load's VA reservation (reserve_resources): the manifest sized from the primary session's geometry, which
 // seq_kv_geometry gives under FLYX_PAGED_KV_OWNER before the slots exist (as the load asks it), so the plan's per-visit
-// kv_exact objects are the slots a sequence of the same layout binds.  Then seq_new_in runs from several threads that
+// kv_exact objects are the template whose set each OWNER session gets.  Then seq_new_in runs from several threads that
 // one std::barrier releases together, and every sequence made stays alive until all have returned:
-//   OWNER, OWNER, OFF:  exactly one OWNER made (it binds the slots and owns them), the other FLYX_ERR_BUSY with nothing
-//                       made; the OFF sequence made in its own memory, claiming nothing.
-//   LIVE, LIVE:         both made; exactly one binds the slots and is their owner, the other in its own memory.  With
-//                       the owner freed, that private sequence is not promoted (its planes, its memory and the owner
-//                       unchanged), the slots are free (LIVE's pricing takes them again), and an OWNER claims them again,
-//                       binding the same objects at the same cost.
-//   OWNER, LIVE, LIVE, OFF:  one binder, the owner; an OWNER that did not bind was refused.
+//   OWNER, OWNER, OFF:  all made; each OWNER binds the objects of its own session, no object bound twice; the OFF
+//                       sequence in its own memory.  With one OWNER freed the other keeps its planes, and the next
+//                       session takes the freed set over, binding the same objects at the same cost.
 // The evidence is the real build's: each binder's K and V planes are its visit's kv_exact objects (kind, visit, part,
-// the object's VA, room for its positions), a private sequence's lie in no such object; the homes the real builds give
-// are seq_kv_geometry's; and what each pays: a private sequence's own arena holds the planes the owner's does not (their
-// bytes at least), two private sequences pay the same, a re-claimed owner pays the first's; seq_size prices OWNER the
-// same held or free, LIVE as OWNER when the slots are free and as OFF when they are held.  Interleavings vary from run
-// to run and every assertion holds in each; nothing sleeps.
-// Then an OWNER's planes across owners of other lengths (binary16 and fp8 target caches, a model each): with the load's
+// its session's key, the object's VA, room for its positions), a private sequence's lie in no such object; the homes
+// the real builds give are seq_kv_geometry's; and what each pays: a private sequence's own arena holds the planes an
+// owner's does not (their bytes at least), two OWNERs pay the same; seq_size prices OWNER and LIVE the same however
+// many sessions are live.  Interleavings vary from run to run and every assertion holds in each; nothing sleeps.
+// Then an OWNER's planes under records of other lengths (binary16 and fp8 target caches, a model each): with the load's
 // long layout published, a shorter OWNER binds its own slots (its fp8 scales after its own data plane, not after the
 // record's) inside the key's VA, and a pass step refuses its planes until a manifest of its own geometry is published;
-// then they are used.  With that short layout published and the short owner freed, a longer OWNER still binds (the VA
-// holds it) at the price the load's layout gave, and its steps refuse the short record.
+// then they are used.  With a short layout published for the template and the short owner freed, a longer OWNER still
+// binds (the VA holds it) at the price the load's layout gave, and its steps refuse the short record.
 // Then the paged 2-bit draft's lazy strata scratch at a short capacity (paged_draft_scratch_case): the tiny model
 // published with kv_draft objects quotes LIVE at least that scratch more than published without, while the live build
 // holds none of it until the draft activates (ensure_paged_strata_scratch).
 // Then, on a model with ShortConv layers (the second file, the tiny Inkling-2), an OWNER's rewind into its last round
-// after an OFF session's plan kept its state off the device: taken, its windows folded in their host copies exactly as
-// the kernel folds them on the device (owner_rewind_under_off_home_case).
+// after a plan stating none of its planes kept its state off the device: taken, its windows folded in their host copies
+// exactly as the kernel folds them on the device (owner_rewind_under_off_home_case).
 // Needs a GPU with CUDA VMM (skipped, 77, without).
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
@@ -41,18 +36,17 @@
 #include "core/plan/resource_walk.h"
 #include "models/model.h"
 #include "tests/common/check.h"
+#include "tests/common/keep_everything.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <barrier>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,9 +62,11 @@ constexpr int32_t kCtx = 1024;
 constexpr int kPassRows = 64;  // the published prefill pass's rows (the slots' sizes come from the geometry alone)
 constexpr int kRounds = 8;     // races of each kind: more interleavings, the same assertions in each
 
-flyx_seq_layout layout_of(int paged_kv) {
+// `session`: the session a build is for (an OWNER's own set of the slots); 0 for a quote and for LIVE and OFF builds.
+flyx_seq_layout layout_of(int paged_kv, uint64_t session = 0) {
   flyx_seq_layout layout{kCtx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   layout.paged_kv = paged_kv;
+  layout.session_id = session;
   return layout;
 }
 
@@ -85,7 +81,7 @@ const char* mode_name(int paged_kv) {
 
 // ---- The model with its slots ----
 
-// The tiny model with the load's VA reservation published: its kv_exact objects are the slots.
+// The tiny model with the load's VA reservation published: its kv_exact objects are the slots' template.
 struct PagedModel {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* m = nullptr;
@@ -101,12 +97,13 @@ struct PagedModel {
 // Publishes `model`'s manifest for a session of `geometry` (`context` positions; fp8 or binary16 target caches) as the
 // load's VA reservation (no weight migration, no pool prewarm: the objects' fixed VAs).  An object of a key already
 // reserved keeps its VA and takes the manifest's logical bytes.  `kv_draft`: the manifest also declares the global
-// caches' 2-bit draft objects (ManifestRequest::kv_draft, the engine's unless --kv-method exact).  false: *why says
-// which step refused.
+// caches' 2-bit draft objects (ManifestRequest::kv_draft, the engine's unless --kv-method exact).  `session`: whose
+// objects it states (a live one's; 0: the template's).  false: *why says which step refused.
 bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
                          std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context, bool fp8,
-                         std::string* why, bool kv_draft = false) {
+                         std::string* why, bool kv_draft = false, uint64_t session = 0) {
   flyx::interfaces::ManifestRequest req;
+  req.session_id = session;
   req.phase = flyx::interfaces::ManifestPhase::prefill;
   req.order = flyx::interfaces::ManifestOrder::pass_by_pass;
   req.rows = kPassRows;
@@ -126,7 +123,7 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
     return o.kind == flyx::interfaces::ObjectKind::kv_exact;
   });
   if (declared == 0) {
-    *why = "the model's manifest declares no kv_exact object (no slots to claim)";
+    *why = "the model's manifest declares no kv_exact object (no slots to bind)";
     return false;
   }
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(manifest);
@@ -238,17 +235,6 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
 
 // ---- What a sequence bound, and where its caches went ----
 
-// The slots' state, read under their mutex.
-struct Slots {
-  bool claimed = false;
-  const flyx_seq* owner = nullptr;
-};
-
-Slots slots_of(flyx_bmodel* m) {
-  std::lock_guard<std::mutex> lock(m->active_seqs_mu);
-  return {m->paged_kv_owner.claimed(), m->paged_kv_owner.owner()};
-}
-
 bool in_kv_object(const paged::ObjectTable& table, const void* p) {
   const auto at = reinterpret_cast<uintptr_t>(p);
   for (size_t i = 0; i < table.size(); ++i) {
@@ -264,7 +250,8 @@ bool in_kv_object(const paged::ObjectTable& table, const void* p) {
 struct Bound {
   int caches = 0;                   // caches whose planes are the slots' objects
   uint64_t plane_bytes = 0;         // their K and V planes' bytes (positions x row each): the slots', not the arena's
-  bool consistent = true;           // each its visit's kv_exact K (part 0) and V (part 1), at their VA, with room
+  bool consistent = true;           // each its session's kv_exact K (part 0) and V (part 1) of its visit, at their
+                                    // VA, with room
   bool others_outside = true;       // every other cache's planes lie in no kv_exact object
   std::vector<int> k_ids;           // the K objects, cache by cache
   std::vector<const void*> planes;  // every cache's K and V pointers, in order
@@ -295,10 +282,16 @@ Bound bound_of(const flyx_bmodel* m, const flyx_seq* s) {
     const bool visit = k.owner_kind == FLYX_RES_OWNER_VISIT && v.owner_kind == FLYX_RES_OWNER_VISIT &&
                        k.owner_index == kb.paged_visit && v.owner_index == kb.paged_visit && k.part == 0 &&
                        v.part == 1;
+    using namespace flyx::interfaces;
+    const auto session_key = [&](const paged::ObjectRecord& rec) {
+      return scoped_object_key(ObjectKind::kv_exact, {OwnerKind::visit, rec.owner_index}, rec.part,
+                               ObjectScope::session, s->session_id);
+    };
+    const bool session = s->session_id != 0 && k.key == session_key(k) && v.key == session_key(v);
     const bool at = kb.k != nullptr && kb.k == table.current_device_base_ptr(kb.paged_k_id) &&
                     kb.v == table.current_device_base_ptr(kb.paged_v_id);
     const bool room = plane > 0 && plane <= k.logical_bytes && plane <= v.logical_bytes;
-    b.consistent = b.consistent && kinds && visit && at && room;
+    b.consistent = b.consistent && kinds && visit && session && at && room;
   }
   return b;
 }
@@ -338,7 +331,7 @@ int count_home(const std::vector<int32_t>& homes, int32_t home) {
   return int(std::count(homes.begin(), homes.end(), home));
 }
 
-// What each mode's dry build pays with nobody holding the slots, read once per model.
+// What each mode's dry build pays before any session, read once per model.
 struct Prices {
   Geometry owner, live, off;
   int paged_homes = 0;  // target caches OWNER puts on the slots
@@ -378,21 +371,21 @@ struct Seqs {
 
 // One thread's seq_new_in: its return, the sequence, the backend's reason (last_error is the thread's own).
 struct Made {
-  int mode = FLYX_PAGED_KV_LIVE;
+  flyx_seq_layout layout{};
   int rc = 1;
   flyx_seq* s = nullptr;
   std::string error;
   bool threw = false;
-  std::chrono::steady_clock::time_point returned{};
 };
 
-// seq_new_in of each mode from a thread of its own, the threads released together by one barrier.  Nothing before a
+// seq_new_in of each layout from a thread of its own, the threads released together by one barrier.  Nothing before a
 // thread's arrival can fail, and a thread the system refuses to start gives its place up (arrive_and_drop), so no thread
 // waits for one that never comes; *started says whether all ran.  Every sequence made is returned alive.
-std::vector<Made> race(const flyx_backend_api* api, flyx_bmodel* m, const std::vector<int>& modes, bool* started) {
-  const size_t n = modes.size();
+std::vector<Made> race(const flyx_backend_api* api, flyx_bmodel* m, const std::vector<flyx_seq_layout>& layouts,
+                       bool* started) {
+  const size_t n = layouts.size();
   std::vector<Made> out(n);
-  for (size_t i = 0; i < n; ++i) out[i].mode = modes[i];
+  for (size_t i = 0; i < n; ++i) out[i].layout = layouts[i];
   std::barrier<> go(static_cast<std::ptrdiff_t>(n));
   std::vector<std::thread> threads;
   threads.reserve(n);
@@ -402,15 +395,13 @@ std::vector<Made> race(const flyx_backend_api* api, flyx_bmodel* m, const std::v
     for (; spawned < n; ++spawned) {
       threads.emplace_back([&, i = spawned] {
         Made& r = out[i];
-        const flyx_seq_layout layout = layout_of(r.mode);
         go.arrive_and_wait();
         try {
-          r.rc = api->seq_new_in(m, &layout, &r.s);
+          r.rc = api->seq_new_in(m, &r.layout, &r.s);
           if (r.rc != 0) r.error = api->last_error();
         } catch (...) {
           r.threw = true;
         }
-        r.returned = std::chrono::steady_clock::now();
       });
     }
   } catch (...) {
@@ -421,58 +412,42 @@ std::vector<Made> race(const flyx_backend_api* api, flyx_bmodel* m, const std::v
   return out;
 }
 
-// What a race made, every sequence kept by the caller's Seqs: `binder` the one sequence that bound the slots (null when
-// none or more than one did: `binders` counts them).
-struct Outcome {
-  std::vector<Made> made;
-  flyx_seq* binder = nullptr;
-  int binders = 0;
-};
-
-Outcome run_race(const flyx_backend_api* api, flyx_bmodel* m, const std::vector<int>& modes, Seqs* seqs,
-                 const std::string& as) {
+// What a race made, every sequence kept by the caller's Seqs.
+std::vector<Made> run_race(const flyx_backend_api* api, flyx_bmodel* m, const std::vector<flyx_seq_layout>& layouts,
+                           Seqs* seqs, const std::string& as) {
   bool started = false;
-  Outcome o;
-  o.made = race(api, m, modes, &started);
+  std::vector<Made> made = race(api, m, layouts, &started);
   check(started, as + ": every thread started");
-  for (const Made& r : o.made) {
+  for (const Made& r : made) {
+    const char* const mode = mode_name(r.layout.paged_kv);
     seqs->keep(r.s);
-    check(!r.threw, as + ": " + mode_name(r.mode) + "'s seq_new_in returned (no exception through the ABI)");
-    check((r.rc == 0) == (r.s != nullptr), as + ": " + mode_name(r.mode) + " made a sequence exactly when it returned 0" +
-                                               (r.rc ? " (rc " + std::to_string(r.rc) + ": " + r.error + ")" : ""));
-    if (r.s && r.s->binds_paged_slots()) {
-      ++o.binders;
-      o.binder = r.s;
-    }
+    check(!r.threw, as + ": " + mode + "'s seq_new_in returned (no exception through the ABI)");
+    check(r.rc == 0 && r.s, as + ": " + mode + " made (rc " + std::to_string(r.rc) + ": " + r.error + ")");
   }
-  if (o.binders != 1) o.binder = nullptr;
-  return o;
+  return made;
 }
 
-// A sequence on the slots: their owner, its planes the visits' kv_exact objects, its homes OWNER's geometry's.
+// A sequence on the slots: its planes its session's kv_exact objects, visit by visit, its homes OWNER's geometry's.
 void check_binder(flyx_bmodel* m, const Prices& prices, const flyx_seq* s, const std::string& as) {
-  const Slots slots = slots_of(m);
-  check(slots.claimed && slots.owner == s, as + ": the binder owns the slots");
-  check(s->allow_paged_kv, as + ": the binder held the claim while it was built");
+  check(s->allow_paged_kv && s->session_id != 0, as + ": built on its session's slots");
   const Bound b = bound_of(m, s);
   check(b.caches == prices.paged_homes && b.caches > 0,
         as + ": the binder put " + std::to_string(b.caches) + " caches on the slots, the " +
             std::to_string(prices.paged_homes) + " OWNER's geometry puts there");
-  check(b.consistent, as + ": each binding is its visit's kv_exact K and V objects, at their VA, with room");
+  check(b.consistent, as + ": each binding is its session's kv_exact K and V of its visit, at their VA, with room");
   check(b.others_outside, as + ": the binder's other caches lie in no kv_exact object");
   check(target_homes(m, s) == prices.owner.homes, as + ": the binder's homes are OWNER's geometry's");
 }
 
-// A sequence in its own memory: no claim held, no plane in a slot object, its homes OFF's geometry's, and (beside an
-// owner) its arena holding the planes the owner's leaves to the slots.
+// A sequence in its own memory: no plane in a slot object, its homes OFF's geometry's, and (beside an owner) its arena
+// holding the planes the owner's leaves to the slots.
 void check_private(flyx_bmodel* m, const Prices& prices, const flyx_seq* s, const flyx_seq* owner,
                    const std::string& as) {
   const Bound b = bound_of(m, s);
   check(!s->allow_paged_kv && !s->binds_paged_slots() && b.caches == 0,
-        as + ": built in its own memory (no claim held, nothing bound)");
+        as + ": built in its own memory (nothing bound)");
   check(b.others_outside, as + ": none of its planes lies in a kv_exact object");
   check(target_homes(m, s) == prices.off.homes, as + ": its homes are OFF's geometry's");
-  check(slots_of(m).owner != s, as + ": never the slots' owner");
   if (owner) {
     const Bound ob = bound_of(m, owner);
     check(s->arena_dev_bytes >= owner->arena_dev_bytes + ob.plane_bytes,
@@ -484,174 +459,94 @@ void check_private(flyx_bmodel* m, const Prices& prices, const flyx_seq* s, cons
 
 // ---- The cases ----
 
-// The published slots priced: OWNER and a free LIVE bind them, OFF never; OFF alone takes no claim.  false: no slots a
-// build binds, so the races would prove nothing.
+// The published slots priced: OWNER and LIVE bind them, OFF never; a LIVE or an OFF build takes its own memory, and an
+// OWNER one without a session id is refused.  false: no slots a build binds, so the race would prove nothing.
 bool check_prices(const flyx_backend_api* api, PagedModel& p, const Prices& prices) {
   check(prices.owner.rc == 0 && prices.live.rc == 0 && prices.off.rc == 0, "seq_kv_geometry in every mode");
   check(prices.owner.size.paged == 1 && prices.paged_homes > 0,
         "OWNER's dry build binds the published slots (" + std::to_string(prices.paged_homes) + " caches PAGED)");
   check(prices.off.size.paged == 0 && count_home(prices.off.homes, FLYX_KV_HOME_PAGED) == 0, "OFF's binds none");
-  check(same_price(prices.live, prices.owner), "LIVE with the slots free prices as OWNER");
+  check(same_price(prices.live, prices.owner), "LIVE prices the published slots as OWNER");
   check(prices.owner.size.device >= prices.owner.size.unpaged_device &&
             prices.owner.size.unpaged_device <= prices.off.size.unpaged_device,
         "OWNER prices the slots' planes, outside its own memory, which is at most OFF's");
   Seqs seqs(api);
-  flyx_seq* s = nullptr;
-  const flyx_seq_layout off = layout_of(FLYX_PAGED_KV_OFF);
-  check(api->seq_new_in(p.m, &off, &s) == 0 && s, "OFF with the slots free: made");
-  seqs.keep(s);
-  if (s) check_private(p.m, prices, s, nullptr, "OFF with the slots free");
-  check(!slots_of(p.m).claimed, "OFF takes no claim");
+  for (const int mode : {FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_OFF}) {
+    const std::string as = std::string(mode_name(mode)) + " beside the slots";
+    flyx_seq* s = nullptr;
+    const flyx_seq_layout own_memory = layout_of(mode);
+    check(api->seq_new_in(p.m, &own_memory, &s) == 0 && s, as + ": made");
+    seqs.keep(s);
+    if (s) check_private(p.m, prices, s, nullptr, as);
+  }
+  flyx_seq* anonymous = nullptr;
+  const flyx_seq_layout no_id = layout_of(FLYX_PAGED_KV_OWNER);
+  check(api->seq_new_in(p.m, &no_id, &anonymous) == -1 && !anonymous,
+        "OWNER without a session id is refused, nothing made");
+  seqs.keep(anonymous);
   return prices.owner.rc == 0 && prices.owner.size.paged == 1 && prices.paged_homes > 0;
 }
 
-// Two OWNERs and an OFF together, kept alive: one OWNER owns, the other FLYX_ERR_BUSY, OFF private.
-void owner_race(const flyx_backend_api* api, PagedModel& p, const Prices& prices) {
-  int refused_in_flight = 0;
+// Two OWNERs and an OFF together, kept alive: each OWNER on its own session's objects, OFF private.  Then one OWNER
+// freed: the other unchanged, and the next session takes the freed set over.
+void session_race(const flyx_backend_api* api, PagedModel& p, const Prices& prices) {
+  uint64_t session = 0;
   for (int round = 0; round < kRounds; ++round) {
     const std::string as = "OWNER, OWNER, OFF round " + std::to_string(round);
     Seqs seqs(api);
-    const Outcome o =
-        run_race(api, p.m, {FLYX_PAGED_KV_OWNER, FLYX_PAGED_KV_OWNER, FLYX_PAGED_KV_OFF}, &seqs, as);
-    const Made* won = nullptr;
-    const Made* busy = nullptr;
-    int made = 0, refused = 0;
-    for (const Made& r : o.made) {
-      if (r.mode != FLYX_PAGED_KV_OWNER) continue;
-      if (r.rc == 0 && r.s) {
-        ++made;
-        won = &r;
-      } else if (r.rc == FLYX_ERR_BUSY && !r.s) {
-        ++refused;
-        busy = &r;
-      }
-    }
-    check(made == 1 && refused == 1, as + ": exactly one OWNER made and one FLYX_ERR_BUSY (" + std::to_string(made) +
-                                         " made, " + std::to_string(refused) + " busy)");
-    if (busy) {
-      check(busy->error.find("FLYX_PAGED_KV_OWNER") != std::string::npos, as + ": the refusal says why");
-      if (won && busy->returned < won->returned) ++refused_in_flight;
-    }
-    check(o.binders == 1 && won && o.binder == won->s, as + ": the OWNER made is the one binder");
-    if (won) check_binder(p.m, prices, won->s, as + ": OWNER");
-    for (const Made& r : o.made) {
-      if (r.mode != FLYX_PAGED_KV_OFF) continue;
-      check(r.rc == 0 && r.s, as + ": OFF beside them made");
-      if (r.s) check_private(p.m, prices, r.s, won ? won->s : nullptr, as + ": OFF");
-    }
-    if (round == 0 && won) {
-      // The owner alive and no build in flight: OWNER still refused; the dry pricing as ABI 113 states it.
-      flyx_seq* again = nullptr;
-      const flyx_seq_layout owner = layout_of(FLYX_PAGED_KV_OWNER);
-      check(api->seq_new_in(p.m, &owner, &again) == FLYX_ERR_BUSY && !again,
-            as + ": a later OWNER beside the live owner is FLYX_ERR_BUSY, nothing made");
-      seqs.keep(again);
-      check(same_price(geometry(api, p.m, FLYX_PAGED_KV_OWNER), prices.owner), as + ": OWNER held prices as free");
-      const Geometry live_held = geometry(api, p.m, FLYX_PAGED_KV_LIVE);
-      check(live_held.size.paged == 0 && same_price(live_held, prices.off), as + ": LIVE held prices as OFF");
-    }
-    if (won) {
-      seqs.release(won->s);
-      check(!slots_of(p.m).claimed, as + ": the owner freed gives the slots back");
-    }
-  }
-  std::printf("OWNER, OWNER, OFF: %d rounds, %d refused before the winner's build returned\n", kRounds,
-              refused_in_flight);
-}
+    const uint64_t first_id = ++session, second_id = ++session;
+    const std::vector<Made> made =
+        run_race(api, p.m,
+                 {layout_of(FLYX_PAGED_KV_OWNER, first_id), layout_of(FLYX_PAGED_KV_OWNER, second_id),
+                  layout_of(FLYX_PAGED_KV_OFF)},
+                 &seqs, as);
+    flyx_seq *const a = made[0].s, *const b = made[1].s, *const off = made[2].s;
+    if (!a || !b || !off) continue;
+    check(a->session_id == first_id && b->session_id == second_id, as + ": each OWNER is its layout's session");
+    check_binder(p.m, prices, a, as + ": the first OWNER");
+    check_binder(p.m, prices, b, as + ": the second OWNER");
+    const Bound first = bound_of(p.m, a), second = bound_of(p.m, b);
+    check(std::find_first_of(first.k_ids.begin(), first.k_ids.end(), second.k_ids.begin(), second.k_ids.end()) ==
+              first.k_ids.end(),
+          as + ": no object bound by both");
+    check(a->arena_dev_bytes == b->arena_dev_bytes && first.plane_bytes == second.plane_bytes,
+          as + ": two OWNERs pay the same");
+    check_private(p.m, prices, off, a, as + ": OFF");
+    check(same_price(geometry(api, p.m, FLYX_PAGED_KV_OWNER), prices.owner) &&
+              same_price(geometry(api, p.m, FLYX_PAGED_KV_LIVE), prices.live) &&
+              same_price(geometry(api, p.m, FLYX_PAGED_KV_OFF), prices.off),
+          as + ": every mode is priced as with no session live");
 
-// Two LIVEs together: one owns, the other private; then the owner freed: the private one not promoted, the slots
-// claimed again by an OWNER, binding the same objects at the same cost.
-void live_race(const flyx_backend_api* api, PagedModel& p, const Prices& prices) {
-  for (int round = 0; round < kRounds; ++round) {
-    const std::string as = "LIVE, LIVE round " + std::to_string(round);
-    Seqs seqs(api);
-    const Outcome o = run_race(api, p.m, {FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_LIVE}, &seqs, as);
-    check(o.made[0].rc == 0 && o.made[1].rc == 0, as + ": both LIVEs made");
-    check(o.binders == 1, as + ": exactly one binds the slots (" + std::to_string(o.binders) + " did)");
-    if (!o.binder || !o.made[0].s || !o.made[1].s) continue;
-    flyx_seq* owner = o.binder;
-    flyx_seq* other = o.made[0].s == owner ? o.made[1].s : o.made[0].s;
-    check(target_homes(p.m, owner) == prices.live.homes, as + ": the binder's homes are free LIVE's geometry's");
-    check_binder(p.m, prices, owner, as + ": LIVE owner");
-    check_private(p.m, prices, other, owner, as + ": LIVE beside it");
-    if (round != 0) {
-      seqs.release(owner);
-      check(!slots_of(p.m).claimed, as + ": the owner freed gives the slots back");
-      continue;
-    }
-    // The owner freed, the private sequence alive.
-    const Bound first = bound_of(p.m, owner);
-    const size_t owner_dev = owner->arena_dev_bytes;
-    const std::vector<const void*> other_planes = bound_of(p.m, other).planes;
-    const size_t other_dev = other->arena_dev_bytes, other_host = other->arena_host_bytes;
-    seqs.release(owner);
-    const Slots after = slots_of(p.m);
-    check(!after.claimed && after.owner == nullptr, as + ": the owner freed: nobody holds the slots");
-    check(!other->allow_paged_kv && !other->binds_paged_slots() && bound_of(p.m, other).planes == other_planes &&
-              other->arena_dev_bytes == other_dev && other->arena_host_bytes == other_host,
-          as + ": the private sequence is not promoted: its planes and its memory unchanged");
-    check(same_price(geometry(api, p.m, FLYX_PAGED_KV_LIVE), prices.live), as + ": LIVE prices the free slots again");
-    // Claimed again, the private sequence still alive.
-    flyx_seq* again = nullptr;
-    const flyx_seq_layout owner_layout = layout_of(FLYX_PAGED_KV_OWNER);
-    check(api->seq_new_in(p.m, &owner_layout, &again) == 0 && again, as + ": an OWNER claims the slots again");
-    seqs.keep(again);
-    if (!again) continue;
-    check_binder(p.m, prices, again, as + ": OWNER again");
-    const Bound second = bound_of(p.m, again);
-    check(second.k_ids == first.k_ids, as + ": the same kv_exact objects bound again");
-    check(again->arena_dev_bytes == owner_dev && second.plane_bytes == first.plane_bytes,
-          as + ": at the first owner's cost");
-    check(!other->binds_paged_slots() && other->arena_dev_bytes == other_dev && slots_of(p.m).owner == again,
-          as + ": the private sequence still in its own memory, the new owner the owner");
-    flyx_seq* late = nullptr;
-    const flyx_seq_layout live_layout = layout_of(FLYX_PAGED_KV_LIVE);
-    check(api->seq_new_in(p.m, &live_layout, &late) == 0 && late, as + ": a LIVE beside the new owner made");
-    seqs.keep(late);
-    if (late) {
-      check_private(p.m, prices, late, again, as + ": LIVE beside the new owner");
-      check(late->arena_dev_bytes == other_dev && late->arena_host_bytes == other_host,
-            as + ": two private sequences pay the same");
-    }
-    seqs.release(again);
-    check(!slots_of(p.m).claimed, as + ": the new owner freed gives the slots back");
+    // The first freed, the others alive; then a session of another id.
+    const size_t first_dev = a->arena_dev_bytes, off_dev = off->arena_dev_bytes;
+    const std::vector<const void*> off_planes = bound_of(p.m, off).planes;
+    seqs.release(a);
+    flyx_seq* next = nullptr;
+    const flyx_seq_layout next_layout = layout_of(FLYX_PAGED_KV_OWNER, ++session);
+    check(api->seq_new_in(p.m, &next_layout, &next) == 0 && next, as + ": an OWNER after the first is freed: made");
+    seqs.keep(next);
+    if (!next) continue;
+    check_binder(p.m, prices, next, as + ": the OWNER after it");
+    const Bound third = bound_of(p.m, next);
+    check(third.k_ids == first.k_ids, as + ": it takes the freed session's objects over");
+    check(next->arena_dev_bytes == first_dev && third.plane_bytes == first.plane_bytes,
+          as + ": at the freed session's cost");
+    check_binder(p.m, prices, b, as + ": the second OWNER still");
+    check(bound_of(p.m, b).planes == second.planes, as + ": the second OWNER's planes unchanged");
+    check(!off->binds_paged_slots() && off->arena_dev_bytes == off_dev && bound_of(p.m, off).planes == off_planes,
+          as + ": OFF still in its own memory");
   }
 }
 
-// An OWNER, two LIVEs and an OFF together: one binder, the owner; an OWNER that did not bind was refused.
-void mixed_race(const flyx_backend_api* api, PagedModel& p, const Prices& prices) {
-  int owner_won = 0;
-  for (int round = 0; round < kRounds; ++round) {
-    const std::string as = "OWNER, LIVE, LIVE, OFF round " + std::to_string(round);
-    Seqs seqs(api);
-    const Outcome o = run_race(
-        api, p.m, {FLYX_PAGED_KV_OWNER, FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_OFF}, &seqs, as);
-    check(o.binders == 1, as + ": exactly one binds the slots (" + std::to_string(o.binders) + " did)");
-    for (const Made& r : o.made) {
-      if (r.mode == FLYX_PAGED_KV_OWNER) {
-        const bool won = o.binder && r.s == o.binder;
-        owner_won += won ? 1 : 0;
-        check(won ? r.rc == 0 : (r.rc == FLYX_ERR_BUSY && !r.s), as + ": OWNER either owns the slots or is refused");
-      } else {
-        check(r.rc == 0 && r.s, as + ": " + mode_name(r.mode) + " made");
-      }
-    }
-    if (!o.binder) continue;
-    check_binder(p.m, prices, o.binder, as + ": the binder");
-    for (const Made& r : o.made)
-      if (r.s && r.s != o.binder) check_private(p.m, prices, r.s, o.binder, as + ": " + mode_name(r.mode));
-    seqs.release(o.binder);
-    check(!slots_of(p.m).claimed, as + ": the owner freed gives the slots back");
-  }
-  std::printf("OWNER, LIVE, LIVE, OFF: %d rounds, the OWNER owned in %d\n", kRounds, owner_won);
-}
-
-// ---- An OWNER's own layout across owners of other lengths ----
+// ---- An OWNER's own layout under records of other lengths ----
 
 constexpr int32_t kShortCtx = kCtx / 4;  // a shorter owner a multi-session server opens (scheduler plan_for_capacity)
 
-flyx_seq_layout owner_layout(int32_t ctx) {
-  flyx_seq_layout layout = layout_of(FLYX_PAGED_KV_OWNER);
+// The sessions of the cases below: the one the case is about, and a later one where it has a second.
+constexpr uint64_t kSession = 1, kNextSession = 2;
+
+flyx_seq_layout owner_layout(int32_t ctx, uint64_t session = 0) {
+  flyx_seq_layout layout = layout_of(FLYX_PAGED_KV_OWNER, session);
   layout.max_ctx = ctx;
   return layout;
 }
@@ -739,7 +634,7 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
 
     // A short owner under the load's long layout: its own slots, its steps refused until its manifest is published.
     flyx_seq* short_s = nullptr;
-    const flyx_seq_layout sl = owner_layout(kShortCtx);
+    const flyx_seq_layout sl = owner_layout(kShortCtx, kSession);
     check(api->seq_new_in(p.m, &sl, &short_s) == 0 && short_s, at + ": a short OWNER is made under the long layout");
     seqs.keep(short_s);
     if (!short_s) continue;
@@ -747,7 +642,7 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
     int refused = 0;
     check_step_gate(p.m, short_s, at + ": short under long", &refused);
     if (fp8) check(refused > 0, at + ": short under long: its fp8 planes are refused before its own manifest");
-    if (!publish_reservation(api, model, p.m, short_g, kShortCtx, fp8, &why)) {
+    if (!publish_reservation(api, model, p.m, short_g, kShortCtx, fp8, &why, /*kv_draft=*/false, kSession)) {
       check(false, at + ": the short owner's manifest: " + why);
       continue;
     }
@@ -761,14 +656,18 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
     }
     check(synced, at + ": short under its own manifest: its pointers sync");
     seqs.release(short_s);
-    check(!slots_of(p.m).claimed, at + ": the short owner freed gives the slots back");
 
-    // A long owner after the short layout: bound (the VA holds it) at the long layout's price, its steps refused under
-    // the short record (fewer slots than its own), then used under its own manifest.
+    // A long owner after a short layout of the template, whose bytes a new session's records start with: bound (the VA
+    // holds it) at the long layout's price, its steps refused under the short record (fewer slots than its own), then
+    // used under its own manifest.
+    if (!publish_reservation(api, model, p.m, short_g, kShortCtx, fp8, &why)) {
+      check(false, at + ": the template's short layout: " + why);
+      continue;
+    }
     check(same_price(geometry(api, p.m, FLYX_PAGED_KV_OWNER), long_price),
           at + ": OWNER priced the same under the short record as under the long one");
     flyx_seq* long_s = nullptr;
-    const flyx_seq_layout ll = owner_layout(kCtx);
+    const flyx_seq_layout ll = owner_layout(kCtx, kNextSession);
     const int rc = api->seq_new_in(p.m, &ll, &long_s);
     check(rc == 0 && long_s, at + ": a long OWNER is made after the short layout (rc " + std::to_string(rc) + ": " +
                                  (rc ? api->last_error() : "") + ")");
@@ -779,25 +678,25 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
     int linear = 0;
     for (const OwnCache& c : own_caches(long_s)) linear += c.ring ? 0 : 1;
     check(refused >= linear && linear > 0, at + ": long under short: every linear cache's step refused");
-    if (!publish_reservation(api, model, p.m, long_g, kCtx, fp8, &why)) {
+    if (!publish_reservation(api, model, p.m, long_g, kCtx, fp8, &why, /*kv_draft=*/false, kNextSession)) {
       check(false, at + ": the long owner's manifest: " + why);
       continue;
     }
     check_step_gate(p.m, long_s, at + ": long under its own", &refused);
     check(refused == 0, at + ": long under its own manifest: every step takes its planes");
     seqs.release(long_s);
-    check(!slots_of(p.m).claimed, at + ": every owner freed");
   }
 }
 
 // ---- Snapshots of an OWNER before its own plan (runner.cpp snapshot_*, bind_kv.cpp paged_range_unmapped) ----
 
-// Publishes `model`'s decode manifest for `geometry` (fp8 target caches) with every kv_exact object resident (phase 1,
-// a decode plan): the planes the live plan activates, laid out as that geometry's record.
+// Publishes `model`'s decode manifest of live session `session` for `geometry` (fp8 target caches) with every kv_exact
+// object resident (phase 1, a decode plan): the planes the live plan activates, laid out as that geometry's record.
 bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
-                             std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
-                             std::string* why) {
+                             uint64_t session, std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry,
+                             int32_t context, std::string* why) {
   flyx::interfaces::ManifestRequest req;
+  req.session_id = session;
   req.phase = flyx::interfaces::ManifestPhase::decode;
   req.order = flyx::interfaces::ManifestOrder::pass_by_pass;
   req.rows = 1;
@@ -834,7 +733,7 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
       }
     }
   }
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(manifest);
   wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) return *why = std::string("decode walk: ") + (wr.error ? wr.error : "invalid"), false;
@@ -874,7 +773,7 @@ int no_throw(Fn&& fn, bool* threw) {
 //     unmapped-range refusal is not a refusal of every snapshot;
 //   - under a decode plan laying the planes out as the long record (resident), snapshot_bytes, snapshot_save and
 //     snapshot_load return the binding's refusal through the C ABI (no exception), and the load leaves the position;
-//   - the control: a long OWNER under that same plan (its own layout) takes snapshot_bytes, save and load.
+//   - the control: a long OWNER under such a plan of its own takes snapshot_bytes, save and load.
 void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Model& model) {
   const std::string at = "fp8 owner snapshots";
   PagedModel p;
@@ -887,7 +786,7 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
     return check(false, at + ": geometry: " + why);
   Seqs seqs(api);
   flyx_seq* s = nullptr;
-  const flyx_seq_layout sl = owner_layout(kShortCtx);
+  const flyx_seq_layout sl = owner_layout(kShortCtx, kSession);
   check(api->seq_new_in(p.m, &sl, &s) == 0 && s, at + ": a short OWNER is made under the long layout");
   seqs.keep(s);
   if (!s) return;
@@ -933,7 +832,7 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
                                (rc < 0 ? api->last_error() : "") + ")");
 
   // The long layout's decode plan: the short owner's planes resident, laid out otherwise.
-  if (!publish_decode_resident(api, model, p.m, long_g, kCtx, &why)) return check(false, at + ": " + why);
+  if (!publish_decode_resident(api, model, p.m, kSession, long_g, kCtx, &why)) return check(false, at + ": " + why);
   const int before = s->position;
   for (const char* call : {"snapshot_bytes", "snapshot_save", "snapshot_load"}) {
     const std::string name = call;
@@ -956,10 +855,12 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
 
   // The control: the long OWNER under its own layout's plan.
   flyx_seq* l = nullptr;
-  const flyx_seq_layout ll = owner_layout(kCtx);
-  check(api->seq_new_in(p.m, &ll, &l) == 0 && l, at + ": a long OWNER is made under its own decode plan");
+  const flyx_seq_layout ll = owner_layout(kCtx, kNextSession);
+  check(api->seq_new_in(p.m, &ll, &l) == 0 && l, at + ": a long OWNER is made after it");
   seqs.keep(l);
   if (!l) return;
+  if (!publish_decode_resident(api, model, p.m, kNextSession, long_g, kCtx, &why))
+    return check(false, at + ": control: " + why);
   check(no_throw([&] { return api->checkpoint(l, 0); }, &threw) == 0 && !threw, at + ": control: a checkpoint at 0");
   uint64_t lneed = 0;
   rc = no_throw([&] { return api->snapshot_bytes(l, 0, 0, &lneed); }, &threw);
@@ -977,7 +878,7 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
 // at Generation::begin): positions [0, 37) of every bound plane, data and fp8 scales, at their homes (a plane without
 // device pages: its object's host copy, committed as a streamed pass's write-back commits it; else its device pages).
 //   - snapshot_save routes each range by object and offset (runner.cpp kv_routed) to that home; saved twice, the same;
-//   - with the homes wiped (host ranges dropped as a fresh claim drops them, device pages zeroed) and the sequence reset,
+//   - with the homes wiped (host ranges dropped, device pages zeroed) and the sequence reset,
 //     snapshot_load restores every range's bytes to where it lives now, host ranges committed again: positive length,
 //     non-zero bytes, the scales at the scale plane's offset;
 //   - a save with one plane range in no home, and a delta load whose kept prefix has none, refuse through the C ABI
@@ -989,7 +890,7 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
   if (!open_paged(api, model, &p, &why, /*fp8=*/true)) return check(false, at + ": the tiny model with slots: " + why);
   Seqs seqs(api);
   flyx_seq* s = nullptr;
-  const flyx_seq_layout sl = owner_layout(kShortCtx);
+  const flyx_seq_layout sl = owner_layout(kShortCtx, kSession);
   check(api->seq_new_in(p.m, &sl, &s) == 0 && s, at + ": a short OWNER is made under the long reservation");
   seqs.keep(s);
   if (!s) return;
@@ -1123,38 +1024,41 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
   check(s->position == before, at + ": the refused delta left the position");
 }
 
-// ---- Rounds of an OWNER whose planes a plan published for another session leaves unmapped (runner.cpp
-// refuse_unbacked_round, bind_kv.cpp paged_round_backed) ----
+// ---- Rounds of an OWNER whose planes the live plan leaves unmapped (runner.cpp refuse_unbacked_round, bind_kv.cpp
+// paged_round_backed) ----
 
-// Publishes `model`'s decode manifest for `geometry` (fp8 target caches) as a decode plan (phase 1) keeping every object
-// resident, except, when !planes_resident, the visits' K/V planes, packed copies and ShortConv windows: lent, so the
-// plan still lists them but maps none of them on the device and reads none from host memory. Lent, not streamed: a
-// decode plan that streams an active object is refused by PagedRuntime::load_plan (captured graphs hold fixed
-// pointers; decode objects must be resident, lent or host_read), and this publish must be accepted for the round
-// guard to be exercised. Only visit-owned planes are lent (a model's own drafter planes keep their placement), and
-// their step uses are dropped with them: no pass executes this manifest's steps, so walk/flatten emit no
-// allocate/pull piece for a lent plane and nothing can map it. A geometry stating no visit planes (an OFF session's)
-// has no such object to lend, so this changes nothing there.
+// Publishes `model`'s decode manifest of live session `session` for `geometry` (fp8 target caches) as a decode plan
+// (phase 1) keeping every object resident, except, when !planes_resident, the visits' K/V planes, packed copies and
+// ShortConv windows: lent, so the plan still lists them but maps none of them on the device and reads none from host
+// memory. Lent, not streamed: a decode plan that streams an active object is refused by PagedRuntime::load_plan
+// (captured graphs hold fixed pointers; decode objects must be resident, lent or host_read), and this publish must be
+// accepted for the round guard to be exercised. Only visit-owned planes are lent (a model's own drafter planes keep
+// their placement), and their step uses are dropped with them: no pass executes this manifest's steps, so walk/flatten
+// emit no allocate/pull piece for a lent plane and nothing can map it. A geometry stating no visit planes (OFF's) has
+// no such object to lend, so this changes nothing there.
 // The general form: `lend(object)` says which of the visits' K/V planes, packed copies and ShortConv windows are lent
 // (none: every one resident).
 template <class Lend>
 bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
+                                 uint64_t session,
                                  std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
                                  Lend&& lend, std::string* why);
 
 bool publish_decode_plan(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
-                         std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
-                         bool planes_resident, std::string* why) {
+                         uint64_t session, std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry,
+                         int32_t context, bool planes_resident, std::string* why) {
   return publish_decode_plan_lending(
-      api, model, m, std::move(geometry), context,
+      api, model, m, session, std::move(geometry), context,
       [&](const flyx::interfaces::ResourceObject&) { return !planes_resident; }, why);
 }
 
 template <class Lend>
 bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
+                                 uint64_t session,
                                  std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
                                  Lend&& lend, std::string* why) {
   flyx::interfaces::ManifestRequest req;
+  req.session_id = session;
   req.phase = flyx::interfaces::ManifestPhase::decode;
   req.order = flyx::interfaces::ManifestOrder::pass_by_pass;
   req.rows = 1;
@@ -1191,7 +1095,7 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
       }
     }
   }
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(manifest);
   wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   using Kind = flyx::interfaces::ObjectKind;
   std::vector<char> lent_planes(manifest.objects.size(), 0);
@@ -1235,11 +1139,11 @@ RoundState round_state(const flyx_seq* s) {
 
 // An fp8 OWNER (the load's layout) beside an OFF sequence, round plan width 0:
 //   - under its own decode plan (planes resident) launch and launch_batch go out and read back (the control);
-//   - under a decode plan of the same objects that maps none of its planes, and under the plan an OFF session's geometry
-//     gives (no visit planes stated: as a session of other planes leaves the slots after its last request), launch and
-//     launch_batch (the owner first and last) return the binding's refusal through the C ABI: no exception, no round of
-//     any member queued (positions, ring counters and graph counts unchanged), and the device context intact; the OFF
-//     sequence's own round goes out under that same plan (the refusal is the planes', not the session's);
+//   - under a decode plan of the same objects that maps none of its planes, and under the plan OFF's geometry gives (no
+//     visit planes stated), launch and launch_batch (the owner first and last) return the binding's refusal through the
+//     C ABI: no exception, no round of any member queued (positions, ring counters and graph counts unchanged), and the
+//     device context intact; the OFF sequence's own round goes out under that same plan (the refusal is the planes',
+//     not the session's);
 //   - with its own plan published again, the owner's rounds go out again.
 void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces::Model& model) {
   const std::string at = "owner rounds under another plan";
@@ -1259,7 +1163,7 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   std::unique_ptr<flyx_plan, decltype(api->plan_free)> round(raw, api->plan_free);
   Seqs seqs(api);
   flyx_seq *s = nullptr, *o = nullptr;
-  const flyx_seq_layout sl = owner_layout(kCtx), ol = layout_of(FLYX_PAGED_KV_OFF);
+  const flyx_seq_layout sl = owner_layout(kCtx, kSession), ol = layout_of(FLYX_PAGED_KV_OFF);
   check(api->seq_new_in(p.m, &sl, &s) == 0 && s, at + ": an OWNER is made");
   seqs.keep(s);
   check(api->seq_new_in(p.m, &ol, &o) == 0 && o, at + ": an OFF sequence is made");
@@ -1298,7 +1202,7 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
     check(cudaDeviceSynchronize() == cudaSuccess, at + ": " + as + ": the device context intact");
   };
 
-  if (!publish_decode_plan(api, model, p.m, own_g, kCtx, /*planes_resident=*/true, &why))
+  if (!publish_decode_plan(api, model, p.m, kSession, own_g, kCtx, /*planes_resident=*/true, &why))
     return check(false, at + ": its own plan: " + why);
   runs("control: its round under its own plan", {s});
   runs("control: its batch with the OFF sequence", {o, s});
@@ -1307,11 +1211,11 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   const struct {
     const char* name;
     bool off_geometry;
-  } others[] = {{"a plan mapping none of its planes", false}, {"an OFF session's plan", true}};
+  } others[] = {{"a plan mapping none of its planes", false}, {"a plan stating none of its planes", true}};
   for (const auto& other : others) {
     const std::string as = other.name;
-    if (!publish_decode_plan(api, model, p.m, other.off_geometry ? off_g : own_g, kCtx, /*planes_resident=*/false,
-                             &why)) {
+    if (!publish_decode_plan(api, model, p.m, kSession, other.off_geometry ? off_g : own_g, kCtx,
+                             /*planes_resident=*/false, &why)) {
       check(false, at + ": " + as + ": " + why);
       continue;
     }
@@ -1354,7 +1258,7 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
     refused(as + ": launch again (a refusal is not kept)", {s});
     runs(as + ": the OFF sequence's own round", {o});
 
-    if (!publish_decode_plan(api, model, p.m, own_g, kCtx, /*planes_resident=*/true, &why)) {
+    if (!publish_decode_plan(api, model, p.m, kSession, own_g, kCtx, /*planes_resident=*/true, &why)) {
       check(false, at + ": " + as + ": its own plan again: " + why);
       continue;
     }
@@ -1363,8 +1267,8 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   }
 }
 
-// ---- An OWNER's rewind into its last round after another session's plan kept its state off the device (runner.cpp
-// rewind, bind_kv.cpp paged_window_host_foldable and paged_fold_host_window) ----
+// ---- An OWNER's rewind into its last round after a plan kept its state off the device (runner.cpp rewind, bind_kv.cpp
+// paged_window_host_foldable and paged_fold_host_window) ----
 
 // Every ShortConv window's round slot `slot`, read where it lives now: its device pages, else its committed host copy (a
 // window with neither: a failed check, zero bytes).  *homes (optional): per window, 'd' (device) or 'h' (host).
@@ -1404,15 +1308,14 @@ std::vector<std::vector<uint8_t>> window_slots(const flyx_bmodel* m, const flyx_
 // more: replay rows alone):
 //   - the control, under its own decode plan (every window on the device: the kernel folds): the rewind is taken (1),
 //     each window's next round slot, and the next plain rounds' tokens (the greedy continuation);
-//   - the same state, then an OFF session's decode plan published (another session's request publishing its home
-//     between two of the owner's: the owner's state kept, every window without device pages and wholly in its host
-//     copy) and a round of the OFF sequence under it, then the rewind (as Session::prepare runs it, before the owner's
-//     request publishes its own home): taken (1, not the reset's 0); the windows still without device pages (folded in
-//     their host copies); every window's next round slot the control's byte for byte, read from the host copy, through
-//     a checkpoint of the unmapped windows, and on the device after its own plan is published again (bind_paged_kv's
-//     replay); the next rounds' tokens the control's.
+//   - the same state, then a decode plan of OFF's geometry published (none of the owner's objects stated: its state
+//     kept, every window without device pages and wholly in its host copy) and a round of the OFF sequence under it,
+//     then the rewind (as Session::prepare runs it, before the owner's request publishes its own home): taken (1, not
+//     the reset's 0); the windows still without device pages (folded in their host copies); every window's next round
+//     slot the control's byte for byte, read from the host copy, through a checkpoint of the unmapped windows, and on
+//     the device after its own plan is published again (bind_paged_kv's replay); the next rounds' tokens the control's.
 // Then a plan of its own geometry lending every other window (the kernel for those on the device, the host copy for the
-// rest, in one rewind): the same.  Last, one window's host copy dropped under the OFF session's plan: no state to fold
+// rest, in one rewind): the same.  Last, one window's host copy dropped under the OFF geometry's plan: no state to fold
 // from, so the rewind is refused (0, the state reset, every host copy left the zero state) and the context is intact.
 void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::interfaces::Model& model) {
   const std::string at = "owner rewind under another plan";
@@ -1440,7 +1343,7 @@ void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::i
   std::unique_ptr<flyx_plan, decltype(api->plan_free)> wide(raw_wide, api->plan_free);
   Seqs seqs(api);
   flyx_seq *s = nullptr, *o = nullptr;
-  const flyx_seq_layout sl = owner_layout(kCtx), ol = layout_of(FLYX_PAGED_KV_OFF);
+  const flyx_seq_layout sl = owner_layout(kCtx, kSession), ol = layout_of(FLYX_PAGED_KV_OFF);
   check(api->seq_new_in(p.m, &sl, &s) == 0 && s, at + ": an OWNER is made");
   seqs.keep(s);
   check(api->seq_new_in(p.m, &ol, &o) == 0 && o, at + ": an OFF sequence is made");
@@ -1470,9 +1373,10 @@ void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::i
         },
         &threw);
   };
-  // Its own decode plan (every plane and window resident), or the OFF session's (none of the owner's stated).
+  // Its own decode plan (every plane and window resident), or OFF's geometry's (none of the owner's stated).
   const auto publish = [&](const std::string& as, bool own) {
-    const bool ok = publish_decode_plan(api, model, p.m, own ? own_g : off_g, kCtx, /*planes_resident=*/true, &why);
+    const bool ok =
+        publish_decode_plan(api, model, p.m, kSession, own ? own_g : off_g, kCtx, /*planes_resident=*/true, &why);
     check(ok, at + ": " + as + ": " + why);
     return ok;
   };
@@ -1565,17 +1469,17 @@ void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::i
     c.tokens = after(as + ": control");
     check(c.tokens == greedy_after(pos), at + ": " + as + ": control: the rounds after it give the greedy tokens");
 
-    // The same state, the OFF session's plan published and its round run, then the rewind.
-    if (!publish(as + ": its own plan", true) || !build(as) || !publish(as + ": the OFF session's plan", false))
+    // The same state, OFF's plan published and its round run, then the rewind.
+    if (!publish(as + ": its own plan", true) || !build(as) || !publish(as + ": OFF's plan", false))
       continue;
     const std::string kept = window_homes();
-    check(kept == in_host, at + ": " + as + ": under the OFF session's plan every window has no device page and its whole "
-                                "state in its host copy (" + kept + ")");
+    check(kept == in_host, at + ": " + as + ": under OFF's plan every window has no device page and its whole state in "
+                                "its host copy (" + kept + ")");
     flyx_round_result r{};
     check(round_of(plain.get(), o, &r) == 0, at + ": " + as + ": the OFF sequence's round under its plan");
     rc = rewind_to(pos);
     check(rc == 1 && !threw && s->position == pos,
-          at + ": " + as + ": under the OFF session's plan the rewind is taken (1), not reset (rc " + std::to_string(rc) +
+          at + ": " + as + ": under OFF's plan the rewind is taken (1), not reset (rc " + std::to_string(rc) +
               ", position " + std::to_string(s->position) + ": " + (rc < 0 ? api->last_error() : "") + ")");
     check(cudaDeviceSynchronize() == cudaSuccess, at + ": " + as + ": the device context intact");
     if (rc != 1) continue;
@@ -1622,7 +1526,7 @@ void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::i
     };
     bool ready = publish(as + ": its own plan", true) && build(as);
     if (ready) {
-      ready = publish_decode_plan_lending(api, model, p.m, own_g, kCtx, lend_even, &why);
+      ready = publish_decode_plan_lending(api, model, p.m, kSession, own_g, kCtx, lend_even, &why);
       check(ready, at + ": " + as + ": the plan lending them: " + why);
     }
     if (ready) {
@@ -1648,11 +1552,11 @@ void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::i
     }
   }
 
-  // One window's host copy dropped under the OFF session's plan: the rewind has no state to fold it from.
+  // One window's host copy dropped under OFF's plan: the rewind has no state to fold it from.
   {
     const int32_t pos = kLead + 1;
     const std::string as = "a window's host copy dropped (a rewind to " + std::to_string(pos) + ")";
-    if (publish(as + ": its own plan", true) && build(as) && publish(as + ": the OFF session's plan", false)) {
+    if (publish(as + ": its own plan", true) && build(as) && publish(as + ": OFF's plan", false)) {
       paged::ObjectTable& table = p.m->paged->objects();
       const auto first = std::find_if(s->sconv.begin(), s->sconv.end(),
                                       [](const ShortConvBuf& sc) { return sc.paged && sc.paged_obj_id >= 0; });
@@ -1709,8 +1613,8 @@ void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interface
 
   Seqs seqs(api);
   flyx_seq* s = nullptr;
-  const flyx_seq_layout live = layout_of(FLYX_PAGED_KV_LIVE);
-  check(api->seq_new_in(drafted.m, &live, &s) == 0 && s, at + ": a LIVE sequence is made on the drafted model");
+  const flyx_seq_layout own = owner_layout(kCtx, kSession);
+  check(api->seq_new_in(drafted.m, &own, &s) == 0 && s, at + ": an OWNER is made on the drafted model");
   seqs.keep(s);
   if (!s) return;
   const bool draft_bound =
@@ -1734,15 +1638,13 @@ void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interface
   check(with.size.unpaged_device >= without.size.unpaged_device + scratch,
         at + ": the separate scratch is counted outside the paged slots");
   check(with.size.pinned > without.size.pinned, at + ": the sparse fetcher's pinned buffers are budgeted");
-  seqs.release(s);
-  check(!slots_of(drafted.m).claimed, at + ": the sequence freed gives the slots back");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   // The second model has ShortConv layers (the tiny Inkling-2), which tiny.flyx (Qwen3.5) does not: the OWNER's rewind
-  // under another session's plan is tested on it.
+  // with its state off the device is tested on it.
   if (argc != 3) return std::fprintf(stderr, "usage: cuda_seq_claim_test tiny.flyx tiny_inkling2.gguf\n"), 2;
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -1763,28 +1665,17 @@ int main(int argc, char** argv) {
   if (!model) return std::fprintf(stderr, "%s\n", err.c_str()), 2;
 
   // Each case on a model of its own: a failure in one leaves nothing held in the next.
-  using Case = void (*)(const flyx_backend_api*, PagedModel&, const Prices&);
-  const struct {
-    const char* name;
-    Case run;
-  } cases[] = {{"OWNER race", owner_race}, {"LIVE race", live_race}, {"mixed race", mixed_race}};
-  bool first = true;
-  for (const auto& c : cases) {
+  {
     PagedModel p;
     std::string why;
     if (!open_paged(api, *model, &p, &why)) {
-      check(false, std::string(c.name) + ": the tiny model with published slots: " + why);
-      continue;
-    }
-    const Prices prices = prices_of(api, p.m);
-    if (first) {
+      check(false, "the tiny model with published slots: " + why);
+    } else {
+      const Prices prices = prices_of(api, p.m);
       std::printf("tiny: %d kv_exact objects published, %d target caches on the slots under OWNER\n", p.kv_objects,
                   prices.paged_homes);
-      first = false;
+      if (check_prices(api, p, prices)) session_race(api, p, prices);
     }
-    if (!check_prices(api, p, prices)) continue;
-    c.run(api, p, prices);
-    check(!slots_of(p.m).claimed, std::string(c.name) + ": every sequence freed, nobody holds the slots");
   }
   owner_geometry_case(api, *model);
   owner_snapshot_case(api, *model);

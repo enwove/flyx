@@ -34,13 +34,8 @@ int main(int argc, char** argv) {
   check(flyx_backend_has_abilities(api), "cuda backend exposes backend_abilities");
 
   flyx_backend_abilities abilities{};
-  check(api->backend_abilities(bm, &abilities) == 0 && abilities.prefill_launch_rows > 0 &&
-            abilities.n_prefill_widths > 0,
-        "backend_abilities reports valid prefill widths");
-  for (int32_t i = 1; i < abilities.n_prefill_widths; ++i) {
-    check(abilities.prefill_widths[i] > abilities.prefill_widths[i - 1],
-          "backend_abilities prefill_widths strictly ascending");
-  }
+  check(api->backend_abilities(bm, &abilities) == 0 && abilities.prefill_launch_rows > 0,
+        "backend_abilities reports the prefill launch limit");
 
   flyx_plan* round_plan = engine.round_plan(0);
   auto capture_round = [&] {
@@ -65,7 +60,7 @@ int main(int argc, char** argv) {
   check(api->memory(bm, &before) == 0, "read model memory before probes");
 
   flyx_startup_point_result ev{};
-  check(api->startup_measure_event_overhead(10, &ev) == 0 && ev.ok && ev.sample_count >= 10,
+  check(api->startup_measure_event_overhead(10, &ev) == 0 && ev.ok,
         "empty-stream cudaEvent overhead measured");
 
   for (int32_t dir : {0, 1, 2}) {
@@ -75,7 +70,7 @@ int main(int argc, char** argv) {
       for (uint64_t bytes : {uint64_t(256u << 10), uint64_t(1u << 20), uint64_t(4u << 20)}) {
         flyx_startup_point_result pt{};
         check(api->startup_measure_pcie(dir, pinned, bytes, 3, &pt) == 0 && pt.ok && pt.min_ms > 0.0 &&
-                  pt.max_ms >= pt.min_ms && pt.sample_count >= 3,
+                  pt.max_ms >= pt.min_ms,
               "PCIe/HBM probe ok");
         check(double(bytes) > prev_bytes, "PCIe ladder strictly increasing bytes");
         prev_bytes = double(bytes);

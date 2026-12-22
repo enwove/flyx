@@ -47,18 +47,22 @@ inherit = "a"
 """
 
 
-def generate(tables, archs=None):
+def generate(tables, archs=None, extra=""):
     """The generated header for these tables (name -> TOML text), or the generator's refusal; archs: the build's
-    (--archs, FLYX_CUDA_ARCHS)."""
+    (--archs, FLYX_CUDA_ARCHS); extra: TOML text after candidates.toml's."""
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for name, text in tables.items():
             paths.append(os.path.join(d, name + ".toml"))
             open(paths[-1], "w", encoding="utf-8").write(text)
-        out = os.path.join(d, "gemm_tables.inc")
+        out, candidates = os.path.join(d, "gemm_tables.inc"), CANDIDATES
+        if extra:
+            candidates = os.path.join(d, "candidates.toml")
+            with open(CANDIDATES, encoding="utf-8") as f, open(candidates, "w", encoding="utf-8") as g:
+                g.write(f.read() + extra)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", CANDIDATES, "--out", out] + (["--archs", archs] if archs else []) + paths)
+                gen.main(["--candidates", candidates, "--out", out] + (["--archs", archs] if archs else []) + paths)
         except SystemExit as e:
             return None, str(e)
         return open(out, encoding="utf-8").read(), None
@@ -669,15 +673,17 @@ def fp4_reach(t):  # kReachFp4Skinny: per architecture bucket, the configuration
     return [tuple(int(v.rstrip("ul"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
 
 
-far = [i for i, c in enumerate(FP4) if i >= 32]
-check(len(FP4) > 32 and bool(far), "candidates.toml lists NVFP4 configurations past bit 31", len(FP4))
-if plain_t and far:
-    rule = ", ".join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, FP4[far[-1]]))
+MORE = [(128, 4, 1, 4, 16 * i) for i in range(1, 34 - len(FP4) + 1)]  # candidates past the list's, 34 in all
+far = len(FP4) + len(MORE) - 1
+check(far == 33 and all(c + (0,) * 5 not in FP4 for c in MORE), "configurations of its own past bit 31", len(FP4))
+if plain_t and far == 33:
+    keys = lambda c, sep: sep.join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, c))
     far_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4096\n'
-                                f"rules = [{{ rows = [1, 16], {rule} }}]\n"})
+                                f"rules = [{{ rows = [1, 16], {keys(MORE[-1], ', ')} }}]\n"},
+                          extra="".join("\n[[nvfp4_skinny]]\n" + keys(c, "\n") + "\n" for c in MORE))
     check(far_t is not None, "a table naming an NVFP4 configuration past bit 31 generates", err)
     if far_t:
-        bit, base = 1 << far[-1], fp4_reach(plain_t)
+        bit, base = 1 << far, fp4_reach(plain_t)
         want = [(lo | bit, hi | bit) if b >= 5 else (lo, hi) for b, (lo, hi) in enumerate(base)]
         check(fp4_reach(far_t) == want and not any((lo | hi) & bit for lo, hi in base),
               "its bit (past 31) is reached on its architecture (sm_120) and in a build for any, alone",
@@ -692,20 +698,10 @@ check(compiled_tma | {(0, 0, 0)} == gen.FP4_TMA and len(compiled_tma) == len(gen
       "FP4_TMA lists the instances FLYX_FP4_TMA_INSTANCES compiles", (sorted(compiled_tma), sorted(gen.FP4_TMA)))
 check({c[5:8] for c in FP4 if c[5]} == compiled_tma, "candidates.toml names every TMA instance",
       sorted({c[5:8] for c in FP4 if c[5]}))
-check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn, cw, _ in compiled_tma),
-      "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
-      sorted(compiled_tma))
+check(all(bn == 16 * cw for bn, cw, _ in compiled_tma),
+      "a TMA instance's consumer warp takes one tile of 16 weight rows", sorted(compiled_tma))
 
-# The split schedule on every multi-tile instance (2 or 4 MMA tiles a consumer warp: (128, 4, 3), (256, 8, 2),
-# (256, 4, 2)) at each 128-value partition, appended after the weights-as-A configurations so every other keeps its
-# index; each split configuration the same keys as a whole-tile one but split; 63 at most (the 64-bit masks).
-MULTI_TILE = [(128, 4, 3), (256, 8, 2), (256, 4, 2)]
-split_multi = sorted((c[5], c[6], c[7], c[1]) for c in FP4 if c[8] and c[5] // c[6] > 16)
-check(split_multi == sorted((bn, cw, st, ch) for bn, cw, st in MULTI_TILE for ch in (4, 8, 16)),
-      "candidates.toml splits each multi-tile instance at chunks 4, 8 and 16", split_multi)
-check(len(FP4) == 48 and len(FP4) <= gen.REACH_BITS["fp4"] - 1 and
-      all(c[8] and c[5] // c[6] > 16 for c in FP4[39:]) and not any(c[8] for c in FP4[26:39]),
-      "48 NVFP4 configurations, the 9 multi-tile split ones last (indices 39..47), within the 64-bit mask", len(FP4))
+# Each split configuration has the same keys as a whole-tile one but split.
 check(all(c[:8] + (0,) + c[9:] in FP4 for c in FP4 if c[8]),
       "every split configuration has the whole-tile one of the same keys",
       [c for c in FP4 if c[8] and c[:8] + (0,) + c[9:] not in FP4])
@@ -744,9 +740,9 @@ def split_floats(t):  # kNvfp4SplitFloats: a table's floats each
 
 
 DOWN_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
-              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 4, stages = 3, '
+              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, '
               'split = 1 },\n'
-              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 256, cw = 8, stages = 2, '
+              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, '
               'split = 1 },\n]\n')
 DOWN_WHOLE = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
               '  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4 },'
@@ -757,11 +753,11 @@ QKV_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 8704\nk = 6656\nrules = [\n'
 NO_TMA_K = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4224\nrules = [\n'
             '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
             'split = 1 },\n]\n')
-down_floats = max(16 * 52 * 128 * 8, 16 * 26 * 256 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 256
+down_floats = max(16 * 52 * 128 * 8, 16 * 104 * 64 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 64
 qkv_floats = 4 * 136 * 64 * 16
-check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 4, 3, 1, 0)]
-      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 1, 0)) == 1703936 and
-      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 0, 0)) == 0 and
+check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 8, 3, 1, 0)]
+      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 64, 4, 4, 1, 0)) == 1703936 and
+      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 64, 4, 4, 0, 0)) == 0 and
       gen.nvfp4_split_floats(202048, 16, (128, 4, 1, 4, 4, 64, 4, 4, 1, 0)) == 0,
       "nvfp4_split_floats: chunks x tiles x bn x 8 or 16; none whole or past the counters")
 split_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + DOWN_SPLIT + QKV_SPLIT,
@@ -792,8 +788,8 @@ check(err is not None and "parts 3 with chunks 16" in err,
       "refused: a one-part bf16_mt configuration", err)
 
 # NVFP4's weights-as-A kernel (wa = 1, k_gemm_skinny_fp4_wa): candidates.toml compiles it for configurations of an even
-# nt and no TMA keys, X(..., wa) the X-macro's last field; measured on no GPU yet, so the defaults name none and reach
-# none; a GPU's table names one by its keys, reaching it for 1..8 rows on its architecture alone.
+# nt and no TMA keys, X(..., wa) the X-macro's last field; the defaults name none and reach none; a GPU's table names
+# one by its keys, reaching it for 1..8 rows on its architecture alone.
 base, _ = generate({})
 if base:
     listed = base.split("#define FLYX_FP4_SKINNY(X)")[1].split("#define FLYX_FP4_SKINNY_COUNT")[0]

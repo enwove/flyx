@@ -1,12 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The low-bit copies core prices (plan::copy_position_bytes: a hosted copy's bus traffic, the head's give-back) against
-// the device memory a CUDA session of real models takes for them: seq_size of FLYX_KV_STRATA less FLYX_KV_READ_ALL
-// with every position on the GPU (so no host part: no staging pool, no hot-pair cache), at 2, 3 and 4 bits.  The
-// difference also holds strata attention's scratch (by the selection's denominator: one at 2 bits, another at 3 and
-// 4) and the arena's rounding to the VMM granularity; so the copies are a floor of it at every width, and 4 bits less
-// 3 bits is their difference alone, which also says the 3-bit words' padding is the backend's.  And
-// FLYX_KV_AUTO's switch as the backend resolves it for a layout (ABI 60): each strata_from, the advice, the open's
-// lock and a backend option above all of them.
+// The low-bit copies core sizes manifests by (op_sizing::kv_draft_layout) against the device memory a CUDA session of
+// real models takes for them: seq_size of FLYX_KV_STRATA less FLYX_KV_READ_ALL with every position on the GPU (so no
+// host part: no staging pool, no hot-pair cache), at 2, 3 and 4 bits.  The difference also holds strata attention's
+// scratch (by the selection's denominator: one at 2 bits, another at 3 and 4) and the arena's rounding to the VMM
+// granularity; so the copies are a floor of it at every width, and 4 bits less 3 bits is their difference alone, which
+// also says the 3-bit words' padding is the backend's.  And FLYX_KV_AUTO's switch as the backend resolves it for a
+// layout (ABI 60): each strata_from, the advice, the open's lock and a backend option above all of them.
 //   strata_copy_bytes_test BACKEND MODEL...   (tiny Qwen3.5 .flyx, tiny Inkling-2 GGUF, tiny Qwen4Exp GGUF)
 #include <cstdint>
 #include <cstdio>
@@ -17,8 +16,9 @@
 
 #include "core/exec/engine.h"
 #include "core/interfaces/model.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/budget.h"
+#include "flyx/kv_storage.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -82,6 +82,23 @@ void resolved_switch(const flyx_backend_api* api, const flyx_model_desc& desc, f
   }
 }
 
+// One layer's low-bit copy of kCtx positions: the first cache in tiers (no drafter is open to read one) whose heads the
+// copy lays out, 0 where the model has none.
+uint64_t copy_bytes(const flyx_model_desc& model, int bits) {
+  for (int i = 0; i < model.n_states; ++i) {
+    const flyx_state& st = model.states[i];
+    if (st.kind != FLYX_STATE_KV || !kv_storage::copy_takes(st.head_dim, kv_storage::KvFormat::fp8)) continue;
+    bool indexed = false;
+    for (int b = 0; b < model.n_blocks; ++b) {
+      const flyx_block& block = model.blocks[b];
+      indexed = indexed || (block.kind == FLYX_BLOCK_ATTN && block.attn.kv == i && block.attn.has_indexer != 0);
+    }
+    if (kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, indexed, /*drafter_reads=*/false))
+      return interfaces::op_sizing::kv_draft_layout(kCtx, st.n_kv, st.head_dim, bits).total_bytes;
+  }
+  return 0;
+}
+
 void one_model(const flyx_backend_api* api, const flyx_device_info& info, const std::string& path) {
   ModelFile file;
   std::string err;
@@ -121,21 +138,20 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
       if (unsupported) std::printf("skip %s: %s\n", at.c_str(), why.c_str());
       continue;
     }
-    const uint64_t per = uint64_t(s.copies) * plan::copy_position_bytes(desc, bits);
     sized[bits] = true;
     took[bits] = int64_t(s.device) - int64_t(ex.device);
-    priced[bits] = int64_t(per) * kCtx;
+    priced[bits] = int64_t(s.copies) * int64_t(copy_bytes(desc, bits));
     check(took[bits] + kPad >= priced[bits],
           at + ": the session takes " + std::to_string(took[bits]) + " bytes for its copies and scratch, at least the "
               "priced copies' " + std::to_string(priced[bits]));
-    if (per == 0)
+    if (priced[bits] == 0)
       check(abs64(took[bits]) <= kPad, at + ": no cache in tiers, no copy: " + std::to_string(took[bits]) + " bytes");
   }
   if (sized[3] && sized[4]) {
     const int64_t want = priced[4] - priced[3], slack = abs64(want) / kCtx * 1024 + kPad;
     check(abs64(took[4] - took[3] - want) <= slack,
           path + ": 4-bit copies less 3-bit ones take " + std::to_string(took[4] - took[3]) + " bytes, priced " +
-              std::to_string(want) + " (copy_words' 3-bit padding is the backend's)");
+              std::to_string(want) + " (strata_words' 3-bit padding is the backend's)");
   }
   api->close(bm);
   if (!sized[2]) return;  // strata's kernels do not take this attention: no switch to resolve

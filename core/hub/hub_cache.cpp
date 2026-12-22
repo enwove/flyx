@@ -480,7 +480,6 @@ ResolvedSetting resolve_endpoint() {
 }
 
 std::string endpoint() { return resolve_endpoint().value; }
-std::string endpoint_source() { return resolve_endpoint().source; }
 
 bool offline() { return os::env_bool(env::kHfHubOffline).value_or(false); }
 

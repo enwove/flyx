@@ -150,7 +150,7 @@ def blocks_text(blocks) -> str:
 
 def joined(messages, template: str):
     """Messages as the engine hands them to a template: content parts joined into
-    one string (core/render/chat_json.cpp content_text), as vLLM does for
+    one string (core/render/chat_json.cpp parse_content_parts), as vLLM does for
     templates that take string content.  A template written for strings only
     (Qwen3's) would otherwise render a list of parts as nothing.  Thinking given
     as a list of blocks is joined too for a template that adds a turn's thinking

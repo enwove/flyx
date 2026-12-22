@@ -244,8 +244,6 @@ class Generation {
   int in_flight() const { return in_flight_; }
   // The next call that waits for the device would not wait.
   bool device_ready() const;
-  // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
-  bool next_round(NextRound* out);
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
@@ -405,15 +403,10 @@ class Generation {
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
   bool unified_prefill_timing_pending_ = false;
-  // What the plans priced, reconciled against what ran (ExecutionMetrics::predicted_ms): the latest prompt solve's
-  // pass where it was one pass from unified_prefill_predicted_pos_ (0: no such pass), and the decode home's round at
-  // its priced rows (1 + the work's round width).
-  double unified_prefill_predicted_ms_ = 0.0;
+  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's).
   int64_t unified_prefill_predicted_pos_ = -1;
   int unified_prefill_predicted_rows_ = 0;
-  uint64_t unified_prefill_host_read_bytes_ = 0;  // that pass's in-place reads (its solve's walk)
-  double unified_decode_predicted_ms_ = 0.0;
-  int unified_decode_predicted_rows_ = 0;
+  uint64_t unified_prefill_host_read_bytes_ = 0;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
@@ -445,19 +438,6 @@ int generate(Session& s, const GenerateRequest& req, const TextSink& sink, Gener
 // manifest load alone, else none: the static sizing) and the capacity that geometry was sized for.  What a Generation
 // binds its loop to, so a session's manifests are sized in this one place whoever asks.
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin);
-
-// Rounds a caller launches itself through the backend ABI (flyx_backend_api::launch, launch_batch), outside generate()
-// and the Scheduler: the decode resource plan they must run under, published as a Generation publishes its own before
-// each of its rounds. The caller holds resource_plan_mu() from publication through launch.
-//
-//   publish_session_decode_home   `s`'s own decode home: bound to its geometry and capacity at its live position,
-//                                 through the engine's planner and allocator as Generation::ensure_decode_home does
-//                                 (a home already active publishes nothing); nothing where the engine runs no unified
-//                                 loop (Engine::unified_loop_available: the rounds run under the load's plan).
-//   publish_batch_decode_home     map each member's ranges in order, retaining all earlier bindings.
-// false: nothing to launch under, *err says why.
-bool publish_session_decode_home(Session& s, std::string* err);
-bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err);
 
 // Whether a prompt can run on the engine at all (not empty, fits the context, every token in the vocabulary), else
 // why not: what a generation checks as it starts, for a caller that checks many prompts before running any.

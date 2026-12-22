@@ -887,7 +887,7 @@ void test_reclaimable_held_counted_once() {
   CHECK(!f.alloc.prepare(r).ok && f.mock.calls == 1);
 }
 
-// A narrowed pass keeps its solve's walk plan and manifest (project_prefill_pass); its own manifest lists the same
+// A narrowed pass keeps its solve's walk plan and manifest (prefill_pass_shape); its own manifest lists the same
 // objects in another order. Every decision binds by key: keep, CPU target, host tier, ownership and depth.
 void test_same_count_reorder_restored_by_key() {
   Fixture f;

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for NVFP4 K/V cache reference (ops/attention/kv_nvfp4.h), row-byte/storage helpers,
-// and planner budgeting (KvCache, op_sizing, ExactStepWorkModel, copy_position_bytes).
+// and planner budgeting (KvCache, op_sizing, ExactStepWorkModel).
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10,7 +10,6 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
-#include "core/plan/budget.h"
 #include "core/plan/step_work.h"
 #include "flyx/kv_storage.h"
 #include "ops/attention/kv_nvfp4.h"
@@ -102,7 +101,7 @@ void test_row_bytes_and_sizing() {
   check(swa_kv.format(req) == KvFormat::binary16 && swa_kv.row_bytes(req) == 1024,
         "KvCache sliding window stays binary16 (1024 B/tok)");
 
-  // ExactStepWorkModel & copy_position_bytes under NVFP4.
+  // ExactStepWorkModel under NVFP4.
   flyx_state st{};
   st.kind = FLYX_STATE_KV;
   st.layers = 1;
@@ -121,10 +120,6 @@ void test_row_bytes_and_sizing() {
   d.states = &st;
   d.n_blocks = 1;
   d.blocks = &blk;
-  const uint64_t fp8_copy = plan::copy_position_bytes(d, 2, KvFormat::fp8);
-  check(fp8_copy > 0, "FP8 tiered cache has copy_position_bytes > 0");
-  check(plan::copy_position_bytes(d, 2, KvFormat::nvfp4) == fp8_copy,
-        "NVFP4 tiered cache has the same Strata copy_position_bytes as FP8");
   const auto sw4 = plan::ExactStepWorkModel::from_desc(d, {}, KvFormat::nvfp4);
   check(sw4->visits().size() == 1 && sw4->visits()[0].kv_bytes_per_token == 304.0,
         "ExactStepWorkModel NVFP4 Muse 128x2 = 304 B/tok");

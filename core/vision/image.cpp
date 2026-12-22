@@ -328,31 +328,11 @@ void VisionCache::grant(const VisionCacheKey& key, VisionGrant g) {
   }
 }
 
-void VisionCache::clear() {
-  std::lock_guard<std::mutex> lock(mu_);
-  lru_.clear();
-  index_.clear();
-  cur_bytes_ = 0;
-  grant_lru_.clear();
-  grant_index_.clear();
-  grant_bytes_ = 0;
-}
-
 void VisionCache::clear_embeddings() {
   std::lock_guard<std::mutex> lock(mu_);
   lru_.clear();
   index_.clear();
   cur_bytes_ = 0;
-}
-
-size_t VisionCache::grants() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return grant_lru_.size();
-}
-
-size_t VisionCache::bytes() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return cur_bytes_;
 }
 
 }  // namespace flyx::vision

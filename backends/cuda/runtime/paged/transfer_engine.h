@@ -1,28 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// One engine for a pass's transfers: the bind-time FenceProgram (fence_program.h), the lane arbiter
-// (transfer_arbiter.h) and the device it drives, behind TransferBackend.  The engine is plain C++: the CUDA backend
-// (cuda_transfer_backend.h: the critical, tail and D2H copy streams, event pools, host workers) is one implementation,
-// a discrete-event simulator in tests/backends/cuda/runtime/paged/fence_program_test.cpp is another.
+// The paged runtime's one transfer engine: it orders copies on the device's three copy streams behind TransferBackend.
+// The engine is plain C++: the CUDA backend (cuda_transfer_backend.h: the critical, tail and D2H copy streams, event
+// pools) is one implementation, a discrete-event simulator in
+// tests/backends/cuda/runtime/paged/fence_program_test.cpp is another.
 //
-// A pass, driven by the thread that launches compute:
-//
-//   engine.compile_pass(pass);           // FenceProgram + cycle check + issue-window check
-//   for (int s = 0; s < n; ++s) {
-//     engine.on_step_begin(s);           // opens window 2s, issues what may go
-//     engine.wait_critical_for_compute(s);  // blocks until compute(s)'s inputs are issued or done; compute waits
-//     ... launch step s's kernels on the compute stream ...
-//     engine.on_step_end(s);             // records compute(s), opens window 2s+1 (write-backs, restores)
-//   }
-//   engine.finish_pass();                // everything issued and complete
-//
-// Outside the program: run_now (a critical H2D issued at once: a load's or bind's uploads, a prefill's sparse K/V
-// materialization, a checkpoint restore, a resident upload), submit_d2h (a D2H issued at once: a checkpoint save, a
-// load's tail save, a pinned eviction), submit_bounced_d2d (a device-to-device move through a pinned bounce),
-// register_external_offer (a PrefetchOffer's copy finished: compute waiting for it may go; nothing is re-issued).
-// Each holds CriticalHold while it is issued, and its token is a runtime one the engine retires like any other.  Work
-// outside the program may still be in flight when the next program loads (load_program only refuses a previous
-// program's ops in flight); order_after_background makes a lane's later copies follow every copy the background lane
-// issued (bind_paged_weights' uploads after it drained the tail preload).
+// Single copies: run_now (a critical H2D issued at once: a load's or bind's uploads, a prefill's sparse K/V
+// materialization, a checkpoint restore, a resident upload) and submit_d2h (a D2H issued at once: a checkpoint save, a
+// load's tail save, a pinned eviction).  Each holds CriticalHold while it is issued.  order_after_background makes a
+// lane's later copies follow every copy the background lane issued (bind_paged_weights' uploads after it drained the
+// tail preload).
 //
 // Online batches (a phase switch's in-place pool swaps, phase_switch.cpp): copies the caller issues on the kH2DCritical
 // or kD2H stream between order_batch and close_batch.  A batch waits only for the latest batch of the other lane that
@@ -33,16 +19,17 @@
 //
 // The background lane (kH2DBackground, BackgroundLane below): restores that outlive passes (the tail-of-pass decode
 // preload, phase_copies.cpp), issued by the lane's own thread in paced chunks (restore_pacing.h) so a kernel launch on
-// the compute thread never waits for one.  Critical copies being issued (StepExecutor's pulls, run_now, a bounced
-// move) hold CriticalHold: the lane issues no chunk meanwhile, so the critical copy reaches the copy engine first.
+// the compute thread never waits for one.  Critical copies being issued (StepExecutor's pulls, run_now, submit_d2h)
+// hold CriticalHold: the lane issues no chunk meanwhile, so the critical copy reaches the copy engine first.
 //
 // Events: the engine waits for a token only while it is in flight (never one it saw complete), so a backend may reuse
 // a token's event as soon as done(token) reported it.
 #pragma once
 
 #include "backends/cuda/runtime/paged/fence_program.h"
-#include "backends/cuda/runtime/paged/transfer_arbiter.h"
+#include "backends/cuda/runtime/paged/restore_pacing.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -51,36 +38,31 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
+#include <limits>
+#include <map>
 #include <mutex>
-#include <string>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 namespace flyx::cuda::paged {
 
-// The work a custom op enqueues on its stream (the backend's native stream handle, e.g. a cudaStream_t).
+// The work a copy enqueues on its stream (the backend's native stream handle, e.g. a cudaStream_t).
 using CustomCopy = std::function<void(void* stream)>;
 
-// Tokens are runtime ones: (stream, n) for the n-th thing the engine put on that stream (compiled ops, chunks, custom
-// ops, compute steps).  Host streams' tokens complete on a worker; GPU streams' are events.  A background restore's
-// host phase takes a token of the kExternal stream (offers themselves have no runtime tokens).
+// Tokens: (stream, n) for the n-th copy or batch the engine put on that stream, each an event.
 class TransferBackend {
  public:
   virtual ~TransferBackend() = default;
-  // Later work on GPU stream `waiter` waits for GPU token `token` (issued, not seen complete).
+  // Later work on `waiter` waits for `token` (issued, not seen complete).
   virtual void stream_wait(FenceStream waiter, FenceRef token) = 0;
-  // Enqueue bytes [chunk_lo, chunk_lo + chunk_bytes) of `op`'s copy on its GPU stream, then record `token`.
-  virtual void enqueue_copy(const FenceOp& op, size_t chunk_lo, size_t chunk_bytes, FenceRef token) = 0;
-  // Start host op `op` (or a background op's host phase) on a worker; `token` completes when it is done.
-  virtual void start_host(const FenceOp& op, bool host_phase, FenceRef token) = 0;
-  // Record `token` on the compute stream, after the step's kernels.
-  virtual void record_compute(FenceRef token) = 0;
-  // Enqueue custom work on GPU stream `stream`, then record `token`.
+  // Enqueue `work` (none: a batch the caller enqueued) on `stream`, then record `token`.
   virtual void enqueue_custom(FenceStream stream, const CustomCopy& work, FenceRef token) = 0;
   virtual bool done(FenceRef token) = 0;
-  // Block until something in flight may have completed; `hint` names the token the engine needs most (may be none).
+  // Block until something in flight may have completed; `hint` names the token the engine waits for.
   virtual void wait_progress(FenceRef hint) = 0;
-  // Block until everything enqueued on GPU stream `s` completed (an online batch's copies included).
+  // Block until everything enqueued on `s` completed (an online batch's copies included).
   virtual void sync_stream(FenceStream s) = 0;
   // Forget a token the engine will never ask about again (recover() after a failure); clears a sticky error report.
   virtual void discard(FenceRef token) noexcept { (void)token; }
@@ -184,7 +166,6 @@ class BackgroundLane {
   // Nothing to order without a device or before the lane's thread ever ran.
   void order_after(FenceStream waiter);
   bool running() const noexcept { return running_; }
-  bool idle();
   // A low-zone stop reached the lane (drain(true) or cancel(); arm() clears it): a low-zone job not yet begun copies
   // nothing from here on.
   bool low_zone_stopped() const noexcept { return stop_low_zone_.load(std::memory_order_acquire); }
@@ -226,46 +207,68 @@ class BackgroundLane {
 };
 
 struct TransferEngineStats {
-  uint64_t stream_waits = 0;        // GPU event waits made
-  uint64_t skipped_waits = 0;       // waits not needed (already complete)
-  uint64_t custom_ops = 0;
-  uint64_t batches = 0;             // online batches closed
-  uint64_t batch_waits = 0;         // cross-lane waits they needed
+  uint64_t stream_waits = 0;  // GPU event waits made
+  uint64_t custom_ops = 0;    // run_now and submit_d2h copies
+  uint64_t batches = 0;       // online batches closed
+  uint64_t batch_waits = 0;   // cross-lane waits they needed
+};
+
+// ---- Byte ranges shared by two FIFO lanes (the online batches) -----------------------------------------------------
+// The latest batch reading or writing each byte of a device arena: a wait on one batch of a FIFO lane covers every
+// earlier one of that lane, so only the latest matters.  Splits only at a new range's endpoints.
+class RangeReaders {
+ public:
+  void read(size_t lo, size_t bytes, int64_t seq) {
+    if (!bytes) return;
+    const size_t hi = end(lo, bytes);
+    auto after = readers_.upper_bound(hi);
+    const int64_t prior = after == readers_.begin() ? -1 : std::prev(after)->second;
+    auto first = readers_.lower_bound(lo);
+    readers_.erase(first, after);
+    readers_.emplace_hint(after, lo, seq);
+    readers_.emplace_hint(after, hi, prior);
+  }
+  // The latest batch touching [lo, lo + bytes) (-1: none).
+  int64_t before_write(size_t lo, size_t bytes) const {
+    if (!bytes) return -1;
+    const size_t hi = end(lo, bytes);
+    auto it = readers_.upper_bound(lo);
+    int64_t seq = it == readers_.begin() ? -1 : std::prev(it)->second;
+    for (; it != readers_.end() && it->first < hi; ++it) seq = std::max(seq, it->second);
+    return seq;
+  }
+  void clear() noexcept { readers_.clear(); }
+
+ private:
+  static size_t end(size_t lo, size_t bytes) {
+    if (bytes > std::numeric_limits<size_t>::max() - lo) throw std::out_of_range("arena range overflow");
+    return lo + bytes;
+  }
+  std::map<size_t, int64_t> readers_;
+};
+
+// One access of an online batch to the device arena.
+struct ArenaAccess {
+  size_t lo = 0;
+  size_t bytes = 0;
+  bool write = false;
 };
 
 class TransferEngine {
  public:
   // `background`: what the background lane drives (none: the lane is unavailable).
-  explicit TransferEngine(TransferBackend& backend, ArbiterConfig config = {}, BackgroundDevice* background = nullptr);
+  explicit TransferEngine(TransferBackend& backend, BackgroundDevice* background = nullptr);
 
-  // Compiles `pass`, checks the program is acyclic and its issue windows consistent; false (and error()) otherwise.
-  bool compile_pass(const PassDescription& pass);
-  // A program compiled elsewhere (checked the same way).
-  bool load_program(FenceProgram program);
-  const std::string& error() const { return error_; }
-  const FenceProgram& program() const { return program_; }
-  const TransferArbiter& arbiter() const { return arbiter_; }
   const TransferEngineStats& stats() const { return stats_; }
 
-  void on_step_begin(int step);
-  void wait_critical_for_compute(int step);
-  void on_step_end(int step);
-  void finish_pass();
-  // Polls completions and issues what the arbiter allows; true when anything changed.
+  // Polls completions, running the deferred work of the batches they complete; true when anything completed.
   bool pump();
 
-  void register_external_offer(int offer);
-  // A critical host-to-device copy issued now (ahead of compiled pulls not yet issued), after `after` (runtime tokens).
-  TransferToken run_now(const std::vector<FenceRef>& after, const CustomCopy& copy);
+  // A critical host-to-device copy issued now, after `after`.
+  FenceRef run_now(const std::vector<FenceRef>& after, const CustomCopy& copy);
   // A device-to-host copy issued now on the D2H lane (under the critical hold, as run_now), after `after`.
-  TransferToken submit_d2h(const std::vector<FenceRef>& after, const CustomCopy& copy);
-  // A device-to-device move through a pinned bounce: `d2h` on the D2H lane, then `h2d` on the critical lane.
-  TransferToken submit_bounced_d2d(const std::vector<FenceRef>& after, const CustomCopy& d2h, const CustomCopy& h2d);
-  bool done(TransferToken token);
-  bool done(FenceRef runtime_token);
-
-  // The runtime token of a compiled op once issued (a background op: its last chunk); invalid before.
-  FenceRef token_of(uint32_t op) const { return op < tokens_.size() ? tokens_[op] : FenceRef{}; }
+  FenceRef submit_d2h(const std::vector<FenceRef>& after, const CustomCopy& copy);
+  bool done(FenceRef token) const;  // seen complete (by pump, wait, sync or settle)
 
   // ---- Online batches (kH2DCritical: promotions, relocations, bounces; kD2H: evictions) ----
   // Before the caller issues copies touching `accesses` on `lane`: the lane's stream waits for the latest pending batch
@@ -289,7 +292,6 @@ class TransferEngine {
   // After a failure, with the streams drained: runs the on_recover work of the batches that verifiably completed,
   // forgets the rest and every in-flight token.  Never throws.
   void recover() noexcept;
-  size_t deferred_count() const;
 
   BackgroundLane& background() { return background_; }
   const BackgroundLane& background() const { return background_; }
@@ -301,8 +303,7 @@ class TransferEngine {
  private:
   struct InFlight {
     FenceRef token;
-    uint32_t op = ~uint32_t(0);  // ~0: a custom op
-    enum Kind : uint8_t { kOp, kChunk, kLastChunk, kHostPhase, kCompute, kCustom, kBatch } kind = kOp;
+    enum Kind : uint8_t { kCustom, kBatch } kind = kCustom;
   };
   struct Deferred {
     uint32_t seq = 0;
@@ -321,34 +322,19 @@ class TransferEngine {
   void run_deferred(FenceRef token);
   void forget_batches_if_idle();
   FenceRef next_token(FenceStream s);
-  void perform(const ArbiterAction& a);
-  void make_waits(FenceStream waiter, uint32_t op);
   void await_tokens(FenceStream waiter, const std::vector<FenceRef>& after);
-  // A custom op on GPU lane `s` after `after`, its token taken only once the backend enqueued it (a copy that throws
+  // A copy on lane `s` after `after`, its token taken only once the backend enqueued it (a copy that throws
   // leaves no token behind that nothing would ever complete).
   FenceRef issue_custom(FenceStream s, const std::vector<FenceRef>& after, const CustomCopy& copy);
-  bool program_in_flight() const;  // a compiled op, chunk, host phase or compute step still in flight
   bool poll();
   void retire(const InFlight& f);
-  FenceRef hint() const;
   bool anything_in_flight() const;
-  void block(FenceRef hint, const char* where);
-  bool reset_program(FenceProgram program);
 
   TransferBackend& backend_;
-  ArbiterConfig config_;
-  FenceProgram program_;
-  TransferArbiter arbiter_;
-  std::string error_;
-  std::vector<FenceRef> tokens_;
   std::array<uint32_t, kFenceStreamCount> next_seq_{};
-  std::array<std::deque<InFlight>, kFenceStreamCount> gpu_in_flight_;  // per GPU stream, issue order
-  std::vector<InFlight> host_in_flight_;
-  // The latest runtime token per stream seen complete: every stream completes in its order (GPU streams are FIFO, a
-  // host lane runs one op at a time, and background host phases, which take the kExternal stream's runtime tokens,
-  // one at a time).
+  std::array<std::deque<InFlight>, kFenceStreamCount> in_flight_;  // per stream, issue order
+  // The latest token per stream seen complete: every stream completes in its order.
   std::array<uint32_t, kFenceStreamCount> completed_through_{};
-  std::vector<char> compute_waited_;
   TransferEngineStats stats_;
   std::array<BatchLane, 2> batches_;
   BackgroundLane background_;

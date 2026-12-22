@@ -206,13 +206,7 @@ add_library(flyx_core STATIC
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
   core/plan/file_fit.cpp
-  core/plan/formula/bandwidth.cpp
-  core/plan/formula/compute.cpp
-  core/plan/formula/space.cpp
-  core/plan/formula/tree_formula.cpp
-  core/plan/planner/tree_index.cpp
-  core/plan/planner/planner.cpp
-  core/plan/planner/live_bridge.cpp
+  core/plan/decode_placement.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
@@ -259,7 +253,7 @@ add_library(flyx_models OBJECT models/model.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
-            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp
+            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp models/qwen4exp/model_tree.cpp
             models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp

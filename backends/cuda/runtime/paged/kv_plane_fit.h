@@ -113,11 +113,11 @@ inline KvPlanesFit fit_kv_planes(const KvPlaneObject* k, const KvPlaneObject* v,
 // published for it lays each plane object out for the session's own slots: kv_cap for a linear cache, swa_ring_slots
 // for a ring (core/interfaces/model_tree.h KvCache::total_slots of a bound request), the scale plane at slots x
 // plane_row (models/common/model_tree_builder.cpp).  The record's logical bytes when the session is built are another
-// cache's: the load's phase-3 reservation, or the previous owner's last manifest, longer or shorter.  Read as slots
-// they put a shorter session's fp8 scales past the planes its own manifests declare (unmapped, never written back), and
-// refuse a longer session the VA holds.  So the binding takes the session's own slots, bound when the VA its key
-// reserved holds them (never past it: a key's reservation never grows), and its use waits for a manifest that states
-// them (kv_plane_live below).
+// cache's: the load's phase-3 reservation, or the last plan published without a session, longer or shorter.  Read as
+// slots they put a shorter session's fp8 scales past the planes its own manifests declare (unmapped, never written
+// back), and refuse a longer session the VA holds.  So the binding takes the session's own slots, bound when the VA its
+// key reserved holds them (never past it: a key's reservation never grows), and its use waits for a manifest that
+// states them (kv_plane_live below).
 inline KvPlaneFit fit_kv_plane_own(const KvPlaneObject& obj, int64_t slots, size_t plane_row, bool fp8,
                                    size_t scale_row) {
   KvPlaneFit out;

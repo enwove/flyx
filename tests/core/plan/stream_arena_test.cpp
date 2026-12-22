@@ -3,9 +3,7 @@
 //   * lifetime extraction (pull_before_first, pull_for_next with pull_ahead, allocate, release, looped re-pulls);
 //   * zero address overlap among simultaneously live lifetimes, 256-byte alignment, arena_bytes >= peak lower bound;
 //   * coalescing of adjacent same-layer experts in ascending model order at group sizes 1, 8, and scattered subsets;
-//   * negative validation checks;
-//   * real Inkling-2-Mini-NVFP4.gguf suite (when argv[2] is passed): 32K ring-2 Mode A & Mode B, 32K sub-8192 floor,
-//     and decode g=1 with scattered hot experts (CPU only).
+//   * negative validation checks.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -19,13 +17,13 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
-#include "core/modelfile/modelfile.h"
-#include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
-#include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/common/held_peak_sim.h"
+#include "tests/common/pool_slot.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -45,42 +43,13 @@ namespace inkling2 = flyx::models::inkling2;
 
 namespace {
 
-inkling2::Layout small_layout() {
-  inkling2::Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  const int physical = 5;
-  L.dense_bytes.assign(size_t(physical), 4096);
-  L.expert_bytes.assign(size_t(physical), 16 * 8192);  // 16 experts x 8 KiB each
-  L.embed_bytes = 16384;
-  L.head_bytes = 16384;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    inkling2::VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
-    v.n_experts = 16, v.top_k = 2, v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, true, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
-  }
-  visit(4, 0, true, 0, 0);
-  return L;
+// 16 experts of 8 KiB a layer.
+ModuleNode small_tree() {
+  return test::inkling_tree(test::paged_inkling_layout(/*layer_expert_bytes=*/16 * 8192, /*push_every_pass=*/true));
 }
 
 void test_looped_lifetimes_and_alignment() {
-  const auto spec = inkling2::spec_from_layout(small_layout());
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  const ModuleNode tree = small_tree();
 
   ManifestRequest req;
   req.phase = ManifestPhase::prefill;
@@ -147,8 +116,7 @@ void test_looped_lifetimes_and_alignment() {
 }
 
 void test_scattered_hot_coalescing_and_non_streamed_exclusion() {
-  const auto spec = inkling2::spec_from_layout(small_layout());
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  const ModuleNode tree = small_tree();
 
   ManifestRequest dec;
   dec.phase = ManifestPhase::decode;
@@ -239,149 +207,6 @@ void test_pull_ahead_2_and_negative_validation() {
     plan::StreamArenaPlan bad = ap;
     bad.arena_bytes = ap.peak_streamed_bytes - 256;
     check(!plan::validate_stream_arena(m, wp, wr, bad, &err), "validator catches arena_bytes < peak_streamed_bytes");
-  }
-}
-
-void run_real_model_suite(const std::string& plans_dir, const std::string& model_path) {
-  std::printf("\n================ REAL MODEL STREAMING ARENA SUITE: %s ================\n", model_path.c_str());
-  ModelFile file;
-  std::string err;
-  check(file.open(model_path, &err), "open GGUF (" + err + ")");
-  inkling2::InklingTreeSpec spec;
-  check(inkling2::read_inkling_tree_spec(file, &spec, &err), "read_inkling_tree_spec (" + err + ")");
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
-
-  plan::HandPlan ring2;
-  check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2.json", &ring2, &err), "load ring2 plan");
-  ManifestRequest base;
-  base.context = 33280;
-  const ManifestRequest ring_req = plan::hand_plan_request(ring2, base);
-
-  plan::VmmCostModel vmm_model;
-  vmm_model.granule_bytes = plan::kLegacyVmmGranuleBytes;
-  vmm_model.map_ms_per_granule = 0.001;
-  vmm_model.unmap_ms_per_granule = 0.064;
-  vmm_model.access_ms_per_granule = 0.017;
-  plan::WalkOptions wo;
-  wo.vmm = vmm_model;
-
-  auto run_case = [&](const char* label, const ResourceManifest& m, const plan::WalkPlan& wp) {
-    const plan::WalkResult wr = plan::walk(m, wp, wo);
-    check(wr.valid, std::string("walk valid: ") + label);
-
-    {
-      plan::StreamArenaOptions opt;
-      opt.strategy = plan::StreamArenaStrategy::largest_first;
-      const plan::StreamArenaPlan ap = plan::plan_stream_arena(m, wp, wr, opt);
-      std::string verr;
-      check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
-            std::string("arena valid (") + label + "): " + verr);
-      // Verify streamed + workspace VMM granule counts reconcile with walk() (0 streamed/workspace unmaps).
-      bool has_lent = false;
-      uint64_t res_g = 0;
-      const uint64_t gran = plan::kLegacyVmmGranuleBytes;
-      for (size_t i = 0; i < wp.keep.size(); ++i) {
-        if (wp.keep[i] == plan::Keep::lent) has_lent = true;
-        if (wp.keep[i] == plan::Keep::resident && m.objects[i].bytes > 0)
-          res_g += (m.objects[i].bytes + gran - 1) / gran;
-      }
-      if (!has_lent) {
-        const uint64_t arena_g = wr.stream_arena_bytes > 0 ? (wr.stream_arena_bytes + gran - 1) / gran : 0;
-        check(arena_g + res_g == wr.vmm_mapped_granules_total && wr.vmm_unmapped_granules_total == 0,
-              std::string("unified transient-arena VMM granules reconcile with walk() (0 unmaps) on ") + label);
-      }
-      const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
-      const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
-      check(wr.held_peak_bytes == sim_peak,
-            std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
-
-      const double peak_mib = double(ap.peak_transient_bytes) / double(1ull << 20);
-      const double arena_mib = double(ap.arena_bytes) / double(1ull << 20);
-      const double held_mib = double(wr.held_peak_bytes) / double(1ull << 20);
-      const double gap_mib = arena_mib - peak_mib;
-      const double gap_pct = ap.peak_transient_bytes > 0 ? (100.0 * gap_mib / peak_mib) : 0.0;
-      std::printf("  %-44s | largest_first  | trans=%8.2f MiB | arena=%8.2f MiB | waste=%+6.2f MiB (%4.2f%%) | "
-                  "held=%8.2f MiB | copies=%5llu -> %4llu\n",
-                  label, peak_mib, arena_mib, gap_mib, gap_pct, held_mib, (unsigned long long)ap.raw_pull_pieces,
-                  (unsigned long long)ap.coalesced_pull_copies);
-    }
-  };
-
-  // 1. 32K ring-2 Mode A (g=8, global moe_stage)
-  {
-    ManifestGenOptions opt;
-    opt.expert_group_size = 8;
-    const auto g = inkling2::generate_manifest(tree, ring_req, opt);
-    plan::WalkPlan wp;
-    check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode A g8");
-    run_case("32K ring-2 Mode A (g=8)", g.manifest, wp);
-  }
-  // 1b. 32K ring-2 pageable (Mode A g=8): compare active-class mask before Class 5 (Classes 1-4) vs after (Classes 1-5)
-  {
-    plan::HandPlan ring2_pg;
-    check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2-pageable.json", &ring2_pg, &err),
-          "load ring2 pageable plan");
-    const ManifestRequest pg_req = plan::hand_plan_request(ring2_pg, base);
-    ManifestGenOptions opt;
-    opt.expert_group_size = 8;
-    const auto g = inkling2::generate_manifest(tree, pg_req, opt);
-    plan::WalkPlan wp;
-    check(plan::build_hand_plan_walk(ring2_pg, g.manifest, &wp, &err), "ring2 pageable Mode A g8");
-    run_case("32K ring-2 pageable Mode A (g=8)", g.manifest, wp);
-
-    const uint32_t mask_c14 = (1u << uint32_t(ObjectKind::kv_exact)) | (1u << uint32_t(ObjectKind::recurrent_state)) |
-                              (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::expert_group)) |
-                              (1u << uint32_t(ObjectKind::embed_weights)) | (1u << uint32_t(ObjectKind::head_weights)) |
-                              plan::kWorkspaceClassBit;
-    const uint32_t mask_c15 = mask_c14 | (1u << uint32_t(ObjectKind::row_result));
-    auto dump_mask = [&](const char* tag, uint32_t mask) {
-      plan::WalkOptions wmo = wo;
-      wmo.stream_arena_kind_mask = mask;
-      const plan::WalkResult wrm = plan::walk(g.manifest, wp, wmo);
-      check(wrm.valid, std::string("ring2 pageable walk valid (") + tag + ")");
-      const double mib = double(1ull << 20);
-      std::printf("  %-44s | vram_peak=%8.2f MiB (s%d) | held_peak=%8.2f MiB (s%d) | arena=%8.2f MiB (waste %5.2f) | "
-                  "pinned_peak=%8.2f MiB (s%d) | pageable=%8.2f MiB\n",
-                  tag, double(wrm.peak_bytes) / mib, wrm.peak_step, double(wrm.held_peak_bytes) / mib,
-                  wrm.held_peak_step, double(wrm.stream_arena_bytes) / mib,
-                  double(wrm.arena_packing_waste_bytes) / mib, double(wrm.host_peak_bytes) / mib,
-                  wrm.host_peak_step, double(wrm.pageable_bytes) / mib);
-    };
-    dump_mask("ring2-pageable [before: Classes 1-4 mask]", mask_c14);
-    dump_mask("ring2-pageable [after:  Classes 1-5 mask]", mask_c15);
-    dump_mask("ring2-pageable [unmasked full manifest]", ~0u);
-  }
-  // 2. 32K sub-8192 floor (Mode A g=8)
-  {
-    ManifestRequest sub8192 = ring_req;
-    sub8192.sub_rows = 8192;
-    ManifestGenOptions opt;
-    opt.expert_group_size = 8;
-    const auto g = inkling2::generate_manifest(tree, sub8192, opt);
-    run_case("32K sub-8192 floor Mode A (g=8)", g.manifest, plan::floor_plan(g.manifest));
-  }
-  // 3. Decode g=1 with scattered hot experts (24 hot experts/layer at stride 5 resident; 104 cold experts/layer
-  //    streamed into the arena, verifying coalescing of 4-expert contiguous cold runs; dense/KV/head resident)
-  {
-    ManifestRequest dec1;
-    dec1.phase = ManifestPhase::decode;
-    dec1.round_rows = 1;
-    dec1.context = 33280;
-    ManifestGenOptions opt;
-    opt.expert_group_size = 1;
-    const auto g = inkling2::generate_manifest(tree, dec1, opt);
-    plan::WalkPlan wp;
-    wp.keep.assign(g.manifest.objects.size(), plan::Keep::resident);
-    for (size_t i = 0; i < g.manifest.objects.size(); ++i) {
-      const auto& o = g.manifest.objects[i];
-      if (o.kind == ObjectKind::embed_weights) {
-        wp.keep[i] = plan::Keep::host_read;
-      } else if (o.kind == ObjectKind::expert_group) {
-        const bool hot = (o.expert_first < 120u && (o.expert_first % 5u) == 0u);
-        wp.keep[i] = hot ? plan::Keep::resident : plan::Keep::streamed;
-      }
-    }
-    run_case("Decode g=1 scattered 24 hot (104 streamed)", g.manifest, wp);
   }
 }
 
@@ -489,7 +314,7 @@ void test_walk_masked_arena_parity() {
   check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
         "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
   check(wr_masked.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
         "walk held_peak_bytes equals backend publish sim under restrictive mask");
 }
 
@@ -548,7 +373,7 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   check(wr_uni.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -626,7 +451,7 @@ void test_lent_rows_packed_in_prefill_arena() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_lent, req, 0, nullptr, &wp, &ap);
   check(wr_lent.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -781,7 +606,7 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
   dreq.objects = {l0, l1, l2, l3, hd};
   plan::PoolLayout dec = plan::build_pool_layout(m, dreq);
   plan::tag_dual_copy(dec, 2 * MiB);  // head at [0, 2M) is dual-copy (DROP); L3 at [2M, 4M) is single-copy (EVICT)
-  check(dec.valid && dec.find(hd)->offset == 0 && dec.find(l3)->offset == 2 * MiB,
+  check(dec.valid && test::slot_of(dec, hd)->offset == 0 && test::slot_of(dec, l3)->offset == 2 * MiB,
         "decode layout places head at 0 and L3 at 2 MiB");
 
   plan::WalkPlan wp = plan::floor_plan(m);
@@ -902,7 +727,7 @@ int count_at_decode_slot(const ResourceManifest& m, const plan::StreamArenaPlan&
   }
   int n = 0;
   for (const auto& lt : ap.lifetimes) {
-    const plan::PoolSlotLayout* slot = dec.find(lt.object);
+    const plan::PoolSlotLayout* slot = test::slot_of(dec, lt.object);
     if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
         lt.release_step == last_release[size_t(lt.object)] && lt.arena_offset == slot->offset) {
       ++n;
@@ -1017,7 +842,7 @@ int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& b
   };
   std::vector<Candidate> cands;
   for (const auto& lt : base.lifetimes) {
-    const plan::PoolSlotLayout* slot = c.dec.find(lt.object);
+    const plan::PoolSlotLayout* slot = test::slot_of(c.dec, lt.object);
     if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
         lt.release_step == last_release[size_t(lt.object)] && slot->offset % align == 0 &&
         slot->offset + slot->bytes <= base.arena_bytes) {
@@ -1459,8 +1284,7 @@ void test_scattered_moe_scale() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
+int main() {
   test_looped_lifetimes_and_alignment();
   test_scattered_hot_coalescing_and_non_streamed_exclusion();
   test_pull_ahead_2_and_negative_validation();
@@ -1476,9 +1300,5 @@ int main(int argc, char** argv) {
   test_promotion_at_moe_scale();
   test_refusals();
   test_scattered_moe_scale();
-
-  if (argc > 2 && argv[2][0] != '\0') {
-    run_real_model_suite(plans_dir, argv[2]);
-  }
   return flyx::test::finish("stream_arena_test");
 }

@@ -486,12 +486,6 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int
 // so their product is exact in bf16; the per-tensor scale is applied to the
 // output columns after accumulation (a per-row factor of the weight matrix).
 
-__global__ void k_fp4_decode_test(const uint32_t* in, uint32_t* out, int n) {
-  pdl_trigger();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) fp4x8_to_bf16(in[i], out + 4 * size_t(i));
-}
-
 // Skinny NVFP4 GEMM, 1..16 rows.  Like k_gemm_skinny, but:
 //  * activations are plain bf16: their rounding is far below the 4-bit
 //    weights' error, and it halves the MMAs;
@@ -995,20 +989,6 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sliced(const bf16* xh, int ldk
   }
 }
 
-// grid N; block 256.  RS[n] = max|W[n]| / 448; codes e4m3(w / RS[n]), nearest.
-__global__ void k_quantize_fp8_rows(const bf16* __restrict__ W, int K, uint8_t* __restrict__ Q, float* __restrict__ RS) {
-  pdl_trigger();
-  const int n = blockIdx.x;
-  const bf16* w = W + size_t(n) * K;
-  float amax = 0.f;
-  for (int k = threadIdx.x; k < K; k += blockDim.x) amax = fmaxf(amax, fabsf(__bfloat162float(w[k])));
-  amax = block_max(amax);
-  const float rs = amax > 0.f ? amax / 448.f : 1.f;
-  if (threadIdx.x == 0) RS[n] = rs;
-  for (int k = threadIdx.x; k < K; k += blockDim.x)
-    Q[size_t(n) * K + k] = uint8_t(__nv_cvt_float_to_fp8(__bfloat162float(w[k]) / rs, __NV_SATFINITE, __NV_E4M3));
-}
-
 // Activations for the skinny GEMMs: each float split into three bf16 parts (split3, as put() does), rows packed
 // with stride K.
 __global__ void k_split(const float* __restrict__ x, int ldx, int K, int total, uint32_t* __restrict__ hi,
@@ -1392,24 +1372,27 @@ void gemm_fp4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, 
     gemm_fp4(x, ldx, Q, S, RS, N, K, y, ldy, rows, accumulate, L);
     return;
   }
+  // Rows gemm_fp4 keeps from the configurations' kernels (its rule: a K that is no multiple of 64, an odd stride, rows
+  // not 8-byte aligned; every 16 rows' slice lies as the first does): through gemm_fp4, 16 rows at a time.  With such a
+  // K that is gemm_fp4_mma, a row's bits whatever the rows beside it.
+  if (K % 64 != 0 || ldx % 2 != 0 || reinterpret_cast<uintptr_t>(x) % 8 != 0) {
+    for (int r0 = 0; r0 < rows; r0 += 16)
+      gemm_fp4(x + size_t(r0) * ldx, ldx, Q, S, RS, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0),
+               accumulate, L);
+    return;
+  }
   // The shape's configuration for 9..16 rows: its K partition is every row count's (one partition a shape).
   if (cfg < 0) cfg = gemm_config(opts(L).tuning, 1, N, K, 16);
   const Fp4Config& c = kFp4Configs[cfg];
-  if (K % 64 == 0 && ldx % 2 == 0 && reinterpret_cast<uintptr_t>(x) % 8 == 0) {
-    const bf16* xh = rows <= 64 ? rows_hi(L, x, ldx, rows, K) : nullptr;
-    const bool done = rows <= 32   ? skinny_fp4_mt<2>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L)
-                      : rows <= 48 ? skinny_fp4_mt<3>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L)
-                      : rows <= 64 && skinny_fp4_mt<4>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L);
-    if (done) return;
-  }
+  const bf16* xh = rows <= 64 ? rows_hi(L, x, ldx, rows, K) : nullptr;
+  const bool done = rows <= 32   ? skinny_fp4_mt<2>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L)
+                    : rows <= 48 ? skinny_fp4_mt<3>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L)
+                    : rows <= 64 && skinny_fp4_mt<4>(c, xh, K, Q, S, RS, N, K, y, ldy, rows, accumulate, L);
+  if (done) return;
   // Not compiled for this configuration (or more than 64 rows): 16 rows at a time, the same bits.
   for (int r0 = 0; r0 < rows; r0 += 16)
     gemm_fp4_skinny_cfg(cfg, x + size_t(r0) * ldx, ldx, Q, S, RS, N, K, y + size_t(r0) * ldy, ldy,
                         std::min(16, rows - r0), accumulate, L);
-}
-
-void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st) {
-  k_quantize_fp8_rows<<<N, 256, 0, st>>>(W, K, Q, RS);
 }
 
 // 1..16 rows (K % 32 == 0); one configuration (16 warps, the bf16 head's): every one gives the same bits.
@@ -1431,10 +1414,6 @@ void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS,
   else
     launch_dependent(k_gemm_skinny_fp8<2, true, 16, 8>, dim3(ceil_div(N, 16)), dim3(512), L, p, K, W, RS, N, K, y,
                      ldy, rows, int(accumulate));
-}
-
-void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st) {
-  k_fp4_decode_test<<<ceil_div(n, 128), 128, 0, st>>>(in, out, n);
 }
 
 }  // namespace flyx::cuda

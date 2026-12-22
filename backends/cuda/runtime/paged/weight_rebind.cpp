@@ -63,25 +63,30 @@ void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTabl
   }
 }
 
-// A moved kept embedding (PagedWeightsState::embed_kept) read outside the embed step -- by a tied head at the head step,
-// by a drafter at its context or round -- through the pointers its object's fixups set: rebound for the step as the
-// embed step binds it, and refused unless the GPU can read it there (resident or mapped on the device, bound in the
-// step's streaming arena, or in GPU-readable pinned host memory).  Anything else would leave those pointers on the
-// object's unmapped fixed VA (or pageable host memory) while the step's kernels read them.
-void bind_embed_for_reader(PagedWeightsState& wst, const PagedRuntime& rt, const ObjectTable& tbl,
-                           const char* reader) {
-  if (wst.embed_obj_idx < 0) return;
-  DenseObject& obj = wst.dense_objs[size_t(wst.embed_obj_idx)];
-  rebind_dense_obj(obj, rt, tbl, wst.from_test);
+// A weight object read outside its own step through the pointers its fixups set: rebound for the step as its own step
+// binds it, and refused unless the GPU can read it there (resident or mapped on the device, bound in the step's
+// streaming arena, or in GPU-readable pinned host memory).  Anything else would leave those pointers on the object's
+// unmapped fixed VA (or pageable host memory) while the step's kernels read them.
+void bind_for_reader(DenseObject& obj, const PagedRuntime& rt, const ObjectTable& tbl, bool from_test, const char* what,
+                     const char* reader) {
+  rebind_dense_obj(obj, rt, tbl, from_test);
   const auto& rec = tbl.get(obj.tid);
-  const bool gpu_acc = wst.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  const bool gpu_acc = from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
   const bool readable = rec.is_arena_bound() || is_object_resident(rt, obj.tid) ||
                         rec.mapped_bytes >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
   if (!readable) {
-    throw std::logic_error("paged weights: " + std::string(reader) + " reads the kept embedding '" + rec.name +
+    throw std::logic_error("paged weights: " + std::string(reader) + " reads " + what + " '" + rec.name +
                            "' at a step where the plan neither holds it on the device nor in GPU-readable pinned "
                            "host memory");
   }
+}
+
+// A moved kept embedding (PagedWeightsState::embed_kept) read outside the embed step: by a tied head at the head step,
+// by a drafter at its context or round.
+void bind_embed_for_reader(PagedWeightsState& wst, const PagedRuntime& rt, const ObjectTable& tbl,
+                           const char* reader) {
+  if (wst.embed_obj_idx < 0) return;
+  bind_for_reader(wst.dense_objs[size_t(wst.embed_obj_idx)], rt, tbl, wst.from_test, "the kept embedding", reader);
 }
 
 }  // namespace
@@ -106,6 +111,11 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
     const bool context = step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT;
     if (wst.embed_kept && (context ? wst.embed_drafters.context : wst.embed_drafters.rounds))
       bind_embed_for_reader(wst, rt, tbl, context ? "a drafter's context" : "a drafter's round");
+    // The head's norm, which the context's rows take (kv_shared_mtp_context, mtp_context): the plan holds the head for
+    // this step where it fits, which is not where the head step or the decode layout last bound it.
+    if (context && wst.head_read_by_context && wst.head_obj_idx >= 0)
+      bind_for_reader(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl, wst.from_test, "the head",
+                      "a drafter's context");
     return;
   }
   if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;
@@ -189,6 +199,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     else if (obj.kind == ObjectClass::dense_weights && obj.layer_index >= 0) st.phys_to_dense[obj.layer_index] = idx;
     st.dense_objs.push_back(std::move(obj));
   }
+  st.head_read_by_context = st.head_obj_idx >= 0 && drafter_context_reads_head(m);
 
   for (const auto& ed : expert_descs) {
     ExpertLayer el;

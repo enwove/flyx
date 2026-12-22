@@ -224,8 +224,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   flyx_device_info dev{};
   const bool have_dev = (req.api->probe && req.api->probe(&dev) == 0 && dev.mem_total > 0);
 
-  // probe_group = "gpu_overhead": measure or anchor the per-kernel launch floor (before the HBM probe, whose copy
-  // must outlast it for the event timer to resolve the copy).
+  // Measure or anchor the per-kernel launch floor (before the HBM probe, whose copy must outlast it for the event
+  // timer to resolve the copy).
   if (req.api->startup_measure_event_overhead) {
     flyx_startup_point_result eo{};
     if (req.api->startup_measure_event_overhead(5, &eo) == 0 && eo.ok && eo.min_ms > 0.0) {
@@ -248,7 +248,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     out.host_pin_alloc_bytes_per_ms = static_hw.host_pin_alloc_bytes_per_ms;
     probed_h2d = probed_d2h = probed_hbm = probed_stage = true;  // an earlier load's measurement of this machine
   } else {
-    // probe_group = "pcie_dma": measure pinned H2D & D2H ceiling once (32 MiB x 3 reps).
+    // Pinned H2D & D2H ceiling once (32 MiB x 3 reps).
     if (req.api->startup_measure_pcie) {
       constexpr uint64_t kPcieBytes = 32ull << 20;
       flyx_startup_point_result pm{};
@@ -264,8 +264,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
         probed_d2h = true;
       }
 
-      // probe_group = "gpu_hbm": the device's memory rate from one D2D copy (reads one buffer, writes the other), sized
-      // by hbm_probe_bytes past any last-level cache.  No ceiling: a reading the event timer resolves is the rate.
+      // The device's memory rate from one D2D copy (reads one buffer, writes the other), sized by hbm_probe_bytes past
+      // any last-level cache.  No ceiling: a reading the event timer resolves is the rate.
       const uint64_t hbm_bytes = hbm_probe_bytes(dev, have_dev);
       pm = {};
       if (hbm_bytes > 0 &&
@@ -285,7 +285,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     if (!(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = 24.0e6;
     if (!(out.pcie_d2h_bytes_per_ms > 0.0)) out.pcie_d2h_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.9;
 
-    // probe_group = "cpu_stage": measure 1-thread staging (scaled by 2/3 under concurrent DMA) and MT copy-back once.
+    // 1-thread staging (scaled by 2/3 under concurrent DMA) and MT copy-back once.
     const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
     // The same two pinned buffers time pinned allocation: the second (the driver warm) first, else the first.
     double alloc_free_solo_ms = 0.0, alloc_free_mt_ms = 0.0;
@@ -305,8 +305,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     }
   }
 
-  // probe_group = "backend_plan_facts": pull mapped host_read, active-rounds CPU cold BW + FLOP/s, gather break-even,
-  // and shared DDR contention envelope from the backend in one single ABI query (0 duplicate micro-benches).
+  // Mapped host_read, active-rounds CPU cold BW + FLOP/s, gather break-even, and shared DDR contention envelope from
+  // the backend in one single ABI query (0 duplicate micro-benches).
   if (req.api->plan_facts && req.bmodel) {
     flyx_plan_facts pf{};
     if (req.api->plan_facts(req.bmodel, &pf) == 0) {

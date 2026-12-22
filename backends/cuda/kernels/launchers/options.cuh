@@ -194,8 +194,6 @@ struct KernelOptions {
   bool moe_q8_fast = true;     // Q8_0 and Q5_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async (Q8_0's codes
                                 // read by a swizzled ldmatrix, Q5_0's blocks decoded by the lane that takes them);
                                 // the weighted sums of the down pairs in float4
-  bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
-                                // sm_120a e2m1x2 conversions
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so

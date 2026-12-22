@@ -142,19 +142,18 @@ int main() {
     limited.struct_size = sizeof(limited);
     limited.backend_abilities = [](flyx_bmodel*, flyx_backend_abilities* out) {
       out->prefill_launch_rows = 32;
-      out->orders = 1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
-      out->max_layer_by_layer_rows = 128;
       return 0;
     };
     flyx_bmodel bm{};
     Built b;
-    check(!plan::user_prefill_width_refused(&limited, &bm, 128, /*allow_layered=*/true, &b.err) &&
-              plan::user_prefill_width_refused(&limited, &bm, 129, /*allow_layered=*/true, &b.err),
-          "automatic order can use the reported layer-major limit");
+    check(!plan::user_prefill_width_refused(&limited, &bm, 32, &b.err) && b.err.empty() &&
+              plan::user_prefill_width_refused(&limited, &bm, 33, &b.err) &&
+              b.err.find("--prefill-chunk 33") != std::string::npos,
+          "a width up to the reported launch limit passes, one past it is refused by name");
     b.err.clear();
     b.ok = plan::build(&limited, &bm, chain, 64, -1, true, false, &b.plans, &b.err);
     check(!b.ok && !b.plans.prefill && b.err.find("prefill_launch_rows") != std::string::npos,
-          "a wider layer-major limit cannot admit a pass-by-pass load plan");
+          "a load plan wider than the launch limit is refused before it is lowered");
     plan::free_plans(&limited, &b.plans);
   }
   for (auto plan : {OptionalPlan::given_tree, OptionalPlan::draft_tree, OptionalPlan::wide_given, OptionalPlan::adaptive}) {

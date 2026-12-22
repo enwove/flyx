@@ -16,7 +16,6 @@
 //
 // Each prepare is the same pipeline: snapshot the runtime state, plan = planner.plan(bound model, state, speeds,
 // work), allocator.prepare(plan) (resident diff, cached walk/StreamArena, the backend publish only on change).
-// Outside a request, publish_session_decode_home (generation.h) runs the same decode prepare on a loop of its own.
 #pragma once
 
 #include <cstdint>
@@ -101,7 +100,7 @@ struct PreparedStep {
   plan::UnifiedPlan plan;
   PreparedExecution allocated;
   // work.prefill_passes: the split of `plan` the prompt's passes follow (set before binding, also when the bind was
-  // refused).  Its first pass is the one bound: narrower than the plan's pass, alone (project_prefill_pass).
+  // refused).  Its first pass is the one bound: narrower than the plan's pass, alone (prefill_pass_shape).
   std::optional<plan::PrefillPassSplit> passes;
   plan::HandPlanShape bound_shape;  // the shape handed to the allocator: plan.shape, or the narrowed first pass's
   double plan_ms = 0.0;
