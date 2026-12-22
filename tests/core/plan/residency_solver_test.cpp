@@ -26,9 +26,9 @@
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
-#include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 #include "tests/common/keep_everything.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -481,40 +481,6 @@ void test_tight_ram_solved_by_gpu_residency() {
   check(!res_evicted.ok, "if another phase moves all weights off GPU, 800 B host copy cannot fit 500 B RAM -> refused");
 }
 
-// Synthetic Inkling-2 layout (5 physical layers, 9 visits with 3x looped core L2..L3).
-flyx::models::inkling2::Layout synthetic_inkling_layout() {
-  using namespace flyx::models::inkling2;
-  Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  L.dense_bytes.assign(5, 4096);
-  L.expert_bytes.assign(5, 65536);  // 2 groups of 8 experts = 32768 B each
-  L.embed_bytes = 16384;
-  L.head_bytes = 16384;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
-    v.n_experts = 16, v.top_k = 2, v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, pass == 0, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
-  }
-  visit(4, 0, true, 0, 0);
-  return L;
-}
-
 void test_monotonic_device_budget_sweep_synthetic() {
   ManifestRequest req;
   req.phase = ManifestPhase::prefill;
@@ -523,7 +489,9 @@ void test_monotonic_device_budget_sweep_synthetic() {
   req.pass_rows = 1024;
   req.sub_rows = 1024;
   req.context = 1280;
-  const ResourceManifest m = flyx::models::inkling2::build_manifest(synthetic_inkling_layout(), req);
+  // 2 expert groups of 8 a layer: 32768 B each.
+  const ResourceManifest m =
+      test::inkling_manifest(test::paged_inkling_layout(/*layer_expert_bytes=*/65536, /*push_every_pass=*/false), req);
   const auto floor_wr = plan::walk(m, plan::floor_plan(m));
   check(floor_wr.valid, "synthetic inkling floor walk valid");
 

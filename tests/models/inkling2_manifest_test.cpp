@@ -12,13 +12,12 @@
 
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
-#include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 #include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using flyx::test::check;
-using namespace flyx::models::inkling2;
+using flyx::test::inkling_manifest;
 using interfaces::ManifestOrder;
 using interfaces::ManifestPhase;
 using interfaces::ManifestRequest;
@@ -29,7 +28,9 @@ using interfaces::StepKind;
 
 namespace {
 
-Layout small_layout(bool drafter) { return flyx::test::small_inkling_layout(drafter, /*push_every_pass=*/false); }
+test::InklingLayout small_layout(bool drafter) {
+  return test::small_inkling_layout(drafter, /*push_every_pass=*/false);
+}
 
 const interfaces::ResourceObject* find_object(const ResourceManifest& m, const std::string& name) {
   for (const auto& o : m.objects)
@@ -46,13 +47,13 @@ bool step_reads(const ResourceManifest& m, const interfaces::ResourceStep& st, c
 }  // namespace
 
 int main() {
-  const Layout L = small_layout(true);
+  const test::InklingLayout L = small_layout(true);
   ManifestRequest req;
   req.rows = 1000;
   req.context = 1200;
 
   {  // a prompt pass: embedding, the 9 visits in order, the head
-    const ResourceManifest m = build_manifest(L, req);
+    const ResourceManifest m = inkling_manifest(L, req);
     check(m.visits == 9, "9 visits");
     check(m.steps.size() == 11, "embedding, 9 visits and the head are 11 steps");
     check(m.steps.front().kind == StepKind::embed && m.steps.back().kind == StepKind::head, "embedding first, head last");
@@ -128,7 +129,7 @@ int main() {
     const auto rows_of = [&](int rows) {
       ManifestRequest r = req;
       r.rows = rows;
-      return build_manifest(L, r);
+      return inkling_manifest(L, r);
     };
     const ResourceManifest a = rows_of(500), b = rows_of(1000);
     check(a.steps[3].workspace_bytes() < b.steps[3].workspace_bytes(), "the workspace grows with the rows");
@@ -137,19 +138,20 @@ int main() {
     check(out_a && out_b && out_b->bytes == 2 * out_a->bytes && out_b->bytes == 1000ull * 64 * 4, "a row result is rows x hidden x 4 B");
     ManifestRequest longer = req;
     longer.context = 5000;
-    const ResourceManifest c = build_manifest(L, longer);
+    const ResourceManifest c = inkling_manifest(L, longer);
     check(find_object(c, "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
           "a global layer's K/V grows with the context");
     check(find_object(c, "K/V visit 0 (L0) K")->bytes == find_object(b, "K/V visit 0 (L0) K")->bytes,
           "a window layer's ring does not");
     ManifestRequest fp16 = req;
     fp16.kv_format = kv_storage::KvFormat::binary16;
-    check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
+    check(find_object(inkling_manifest(L, fp16), "K/V visit 1 (L1) K")->bytes >
+              find_object(b, "K/V visit 1 (L1) K")->bytes,
           "16-bit K/V is larger than FP8");
     ManifestRequest draft = req;
     draft.kv_draft = true;
     bool has_draft = false;
-    for (const auto& o : build_manifest(L, draft).objects) has_draft = has_draft || o.kind == ObjectKind::kv_draft;
+    for (const auto& o : inkling_manifest(L, draft).objects) has_draft = has_draft || o.kind == ObjectKind::kv_draft;
     check(has_draft, "the 2-bit draft K/V exists only when asked for");
   }
 
@@ -157,7 +159,7 @@ int main() {
     ManifestRequest lbl = req;
     lbl.order = ManifestOrder::layer_by_layer;
     lbl.sub_rows = 400;
-    const ResourceManifest m = build_manifest(L, lbl);
+    const ResourceManifest m = inkling_manifest(L, lbl);
     int layer_steps = 0;
     for (const auto& st : m.steps) layer_steps += st.kind == StepKind::layer;
     check(layer_steps == 9 * 3, "1000 rows in sub-batches of 400: 3 steps a visit");
@@ -191,14 +193,14 @@ int main() {
     dec.phase = ManifestPhase::decode;
     dec.round_rows = 8;
     dec.speculation = true;
-    const ResourceManifest m = build_manifest(L, dec);
+    const ResourceManifest m = inkling_manifest(L, dec);
     check(m.steps.front().kind == StepKind::drafter_round, "the drafter's round is the first step of a round");
     int taps = 0;
     for (const auto& o : m.objects) taps += o.kind == ObjectKind::feature_tap;
     check(taps == 2, "taps exist while speculating");
     ManifestRequest plain = dec;
     plain.speculation = false;
-    const ResourceManifest p = build_manifest(L, plain);
+    const ResourceManifest p = inkling_manifest(L, plain);
     taps = 0;
     for (const auto& o : p.objects) taps += o.kind == ObjectKind::feature_tap;
     check(taps == 0 && p.steps.front().kind != StepKind::drafter_round, "without speculation: no taps, no drafter step");
@@ -216,7 +218,7 @@ int main() {
     ManifestRequest pre = req;
     pre.phase = ManifestPhase::prefill;
     pre.speculation = true;
-    const ResourceManifest pm = build_manifest(L, pre);
+    const ResourceManifest pm = inkling_manifest(L, pre);
     int ctx_steps = 0;
     bool header_only = true;
     for (const auto& st2 : pm.steps)
@@ -264,7 +266,7 @@ int main() {
       fresh.rows = 32768;
       fresh.pass_rows = 32768;
       fresh.context = 33280;
-      const ResourceManifest m = build_manifest(L, fresh);
+      const ResourceManifest m = inkling_manifest(L, fresh);
       const int v0 = find_step(m, "visit 0 L0");
       check(v0 > 0, "fresh 32768: visit 0 step exists");
       const auto r = plan::walk(m, plan::floor_plan(m));
@@ -277,7 +279,7 @@ int main() {
             "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 40 B fp8 plane+scales)");
       ManifestRequest fresh_bf16 = fresh;
       fresh_bf16.kv_format = kv_storage::KvFormat::binary16;
-      const ResourceManifest m_bf16 = build_manifest(L, fresh_bf16);
+      const ResourceManifest m_bf16 = inkling_manifest(L, fresh_bf16);
       const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
       const auto alloc_bf16 = pieces_named(m_bf16, r_bf16.steps[size_t(find_step(m_bf16, "visit 0 L0"))].allocate,
                                            "K/V visit 0 (L0) K");
@@ -291,7 +293,7 @@ int main() {
       second.rows = 1000;
       second.pass_rows = 500;
       second.context = 1200;
-      const ResourceManifest m = build_manifest(L, second);
+      const ResourceManifest m = inkling_manifest(L, second);
       const int v0c1 = find_step(m, "visit 0 L0 chunk 1");
       const int embc1 = v0c1 - 1;
       check(v0c1 > 0 && m.steps[size_t(embc1)].name.find("embedding") != std::string::npos,
@@ -323,7 +325,7 @@ int main() {
       small.rows = 100;
       small.pass_rows = 100;
       small.context = 1000;
-      const ResourceManifest m_fp8 = build_manifest(L, small);
+      const ResourceManifest m_fp8 = inkling_manifest(L, small);
       const int v0_fp8 = find_step(m_fp8, "visit 0 L0");
       const auto r_fp8 = plan::walk(m_fp8, plan::floor_plan(m_fp8));
       check(r_fp8.valid && !any_pull_for(m_fp8, r_fp8, "K/V visit 0 (L0) K"),
@@ -334,7 +336,7 @@ int main() {
             "window passed, fresh (fp8): visit 0 acquires 100 rows at each plane's first slot");
 
       small.kv_format = kv_storage::KvFormat::binary16;
-      const ResourceManifest m_bf16 = build_manifest(L, small);
+      const ResourceManifest m_bf16 = inkling_manifest(L, small);
       const int v0_bf16 = find_step(m_bf16, "visit 0 L0");
       const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
       check(r_bf16.valid && !any_pull_for(m_bf16, r_bf16, "K/V visit 0 (L0) K"),
@@ -350,7 +352,7 @@ int main() {
       cont.pass_rows = 8;
       cont.pos_begin = 8;
       cont.context = 1000;
-      const ResourceManifest m = build_manifest(L, cont);
+      const ResourceManifest m = inkling_manifest(L, cont);
       const int v0 = find_step(m, "visit 0 L0");
       const int v1 = find_step(m, "visit 1 L1");
       const auto r = plan::walk(m, plan::floor_plan(m));
@@ -380,7 +382,7 @@ int main() {
         wrap.pos_begin = 316;  // ring_slots = 320 -> [309, 320) + [0, 4) wraps across 0
         wrap.context = 1000;
         wrap.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
-        const ResourceManifest m = build_manifest(L, wrap);
+        const ResourceManifest m = inkling_manifest(L, wrap);
         const auto* kv0 = find_object(m, "K/V visit 0 (L0) K");
         check(kv0 != nullptr && kv0->slices == 1,
               std::string("wrapped SWA ring (") + (kv_fp8 ? "fp8" : "bf16") + ") K object uses a single slice");
@@ -418,7 +420,7 @@ int main() {
       req.phase = ManifestPhase::decode;
       req.context = 64;
       req.expert_group = g;
-      const ResourceManifest m = build_manifest(L, req);
+      const ResourceManifest m = inkling_manifest(L, req);
       const size_t n_phys = L.dense_bytes.size();
       std::vector<std::vector<std::pair<uint32_t, uint32_t>>> ranges(n_phys);
       for (const auto& o : m.objects) {
@@ -444,7 +446,7 @@ int main() {
     }
   }
 
-  {  // An explicit FLYX_PAGED_KV_OFF session through the real Inkling-2 builder (build_manifest -> the shared
+  {  // An explicit FLYX_PAGED_KV_OFF session through the real Inkling-2 builder (inkling_manifest -> the shared
      // generator): visit K/V, the 2-bit draft and ShortConv recurrent state are published for an owner/unknown
      // geometry and not at all for an OFF one, whose quote already priced them in the session's own memory.
     const auto geo = [](std::vector<interfaces::KvHome> homes, interfaces::PagedKvMode mode) {
@@ -465,7 +467,7 @@ int main() {
     base.rows = 64, base.context = 128, base.kv_draft = true, base.speculation = true;
     const auto build = [&](ManifestRequest r, const GeoPtr& g) {
       r.kv_geometry = g;
-      return build_manifest(L, r);
+      return inkling_manifest(L, r);
     };
     const auto is_visit_state = [](const interfaces::ResourceObject& o) {
       return o.owner.kind == OwnerKind::visit &&

@@ -24,7 +24,6 @@
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
-#include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "models/vision/preprocess.h"
 #include "models/vision/vit_layer.h"
@@ -620,7 +619,6 @@ void Inkling2::ensure_model_tree() const {
       seen[size_t(p)] = true;
       PhysicalLayerSpec& ls = spec.layers[size_t(p)];
       ls.physical_layer = p;
-      ls.is_swa = a.window > 0;
       ls.window = a.window;
       ls.res_push = a.res_push != 0;
       ls.n_heads = a.n_heads;
@@ -671,7 +669,7 @@ void Inkling2::ensure_model_tree() const {
       for (const auto& t : spec.taps) seen_tap |= t.after_visits == tap.after_visits && t.normed == tap.normed;
       if (!seen_tap) spec.taps.push_back(tap);
     }
-    cached_tree_ = build_inkling_model_tree(spec, &d);
+    cached_tree_ = build_inkling_model_tree(spec, d);
   });
 }
 

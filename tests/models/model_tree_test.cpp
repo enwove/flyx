@@ -5,7 +5,7 @@
 //   * shared op_sizing formulas against backend kernel formulas;
 //   * loop-node weight sharing, per-expert packed leaves (group size 1 vs 8), and compute-time hook stub;
 //   * node-scoped placement with subtree inheritance and host_compute MoE GPU/CPU splitting;
-//   * Mode A: models/inkling2/manifest.cpp delegates to the tree, and its manifests walk, at all four required shapes;
+//   * Mode A: its manifests walk, at all four required shapes;
 //   * Mode B walk with tools/plans/inkling2-32k-ring2.json and decode group-1 vs group-8 placement.
 #include <algorithm>
 #include <cmath>
@@ -27,7 +27,6 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "models/common/model_tree_builder.h"
-#include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
 #include "tests/models/inkling2_test_layout.h"
@@ -61,7 +60,7 @@ namespace inkling2 = flyx::models::inkling2;
 
 namespace {
 
-inkling2::Layout small_layout(bool drafter) { return flyx::test::small_inkling_layout(drafter); }
+test::InklingLayout small_layout(bool drafter) { return test::small_inkling_layout(drafter); }
 
 ModuleNode make_mlp_layers(flyx::models::common::ModelTreeBuilder& tb, int hidden, int count) {
   const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
@@ -295,8 +294,7 @@ void test_op_sizing_formulas() {
 }
 
 void test_tree_structure_and_time_hook() {
-  const auto spec = inkling2::spec_from_layout(small_layout(true));
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  const ModuleNode tree = test::inkling_tree(small_layout(true));
   check(tree.kind == ModuleKind::model, "root is ModuleKind::model");
 
   const ModuleNode* loop = find_kind_node(tree, ModuleKind::loop);
@@ -319,9 +317,7 @@ void test_tree_structure_and_time_hook() {
 }
 
 void test_mode_a_synthetic() {
-  const auto L = small_layout(true);
-  const auto spec = inkling2::spec_from_layout(L);
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  const ModuleNode tree = test::inkling_tree(small_layout(true));
 
   struct Case {
     const char* name;
@@ -369,12 +365,8 @@ void test_mode_a_synthetic() {
   ManifestGenOptions mode_a;
   mode_a.expert_group_size = 8;
   for (const auto& c : cases) {
-    const ResourceManifest from_entry = inkling2::build_manifest(L, c.req);
-    const GeneratedManifest from_tree = inkling2::generate_manifest(tree, c.req, mode_a);
-    check(from_entry.objects.size() == from_tree.manifest.objects.size() &&
-              from_entry.steps.size() == from_tree.manifest.steps.size(),
-          std::string("manifest.cpp entry point delegates solely to tree on ") + c.name);
-    const auto wr = plan::walk(from_entry, plan::floor_plan(from_entry));
+    const ResourceManifest m = inkling2::generate_manifest(tree, c.req, mode_a).manifest;
+    const auto wr = plan::walk(m, plan::floor_plan(m));
     check(wr.valid, std::string("walk() valid on Mode A synthetic ") + c.name);
   }
 }
@@ -388,8 +380,7 @@ void test_expert_grouping_synthetic(const std::string& plans_dir) {
   base.context = 33280;
   const ManifestRequest ring_req = plan::hand_plan_request(ring2, base);
 
-  const auto spec = inkling2::spec_from_layout(small_layout(false));
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  const ModuleNode tree = test::inkling_tree(small_layout(false));
 
   ManifestGenOptions opt_a8{8};
   ManifestGenOptions opt_a1{1};
@@ -442,9 +433,8 @@ void test_kv_slot_size_matches_backend_layout() {
   // Verify every KV object's per-plane slot size matches the CUDA backend's KvBuf layout
   // (row_all = n_kv * head_dim * (fp8 ? 1 : 2) + (fp8 ? n_kv * 4 : 0), backends/cuda/runtime/paged/bind_kv.cpp)
   // for BOTH kv_fp8=true and kv_fp8=false, across global layers, sliding-window layers, and drafter layers.
-  auto check_layout = [](const inkling2::Layout& L, const char* tag) {
-    const auto spec = inkling2::spec_from_layout(L);
-    const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+  auto check_layout = [](const test::InklingLayout& L, const char* tag) {
+    const ModuleNode tree = test::inkling_tree(L);
     for (bool kv_fp8 : {true, false}) {
       ManifestRequest req;
       req.phase = ManifestPhase::prefill;
@@ -1407,7 +1397,7 @@ void test_inkling2_drafter_tree_delegation() {
     }
   };
 
-  auto base_spec = inkling2::spec_from_layout(small_layout(false));
+  auto base_spec = test::inkling_tree_spec(small_layout(false));
   for (auto& ls : base_spec.layers) {
     ls.has_q8_dense = false;
     ls.expert_dtype = FLYX_DT_BF16;
@@ -1428,7 +1418,7 @@ void test_inkling2_drafter_tree_delegation() {
     plain_d.add(hb);
   }
   const flyx_model_desc plain_view = plain_d.view();
-  const ModuleNode plain_tree = inkling2::build_inkling_model_tree(base_spec, &plain_view);
+  const ModuleNode plain_tree = inkling2::build_inkling_model_tree(base_spec, plain_view);
   check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr && plain_tree.dims.qsa_index_dim == 0 &&
             plain_tree.dims.gdn_nk == 0 && plain_tree.dims.gdn_nv == 0 && !plain_tree.dims.hc,
         "Inkling-2 tree with plain desc has no drafter node and zero drafter workspace widening");
@@ -1463,7 +1453,7 @@ void test_inkling2_drafter_tree_delegation() {
     }
   }
   const flyx_model_desc dspark_view = dspark_d.view();
-  const ModuleNode dspark_tree = inkling2::build_inkling_model_tree(base_spec, &dspark_view);
+  const ModuleNode dspark_tree = inkling2::build_inkling_model_tree(base_spec, dspark_view);
   const ModuleNode* ds_dr = find_kind_node(dspark_tree, ModuleKind::drafter);
   const ModuleNode* plain_head = find_kind_node(plain_tree, ModuleKind::head);
   const ModuleNode* ds_head = find_kind_node(dspark_tree, ModuleKind::head);
@@ -1503,7 +1493,7 @@ void test_inkling2_drafter_tree_delegation() {
     }
   }
   const flyx_model_desc df_view = df_d.view();
-  const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, &df_view);
+  const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, df_view);
   const ModuleNode* df_dr = find_kind_node(df_tree, ModuleKind::drafter);
   check(df_dr != nullptr && df_dr->dims.sliding_window == 16 && df_dr->dims.shared_inter == 100 &&
             df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 2,

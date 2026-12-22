@@ -22,10 +22,10 @@
 #include "core/plan/walk_projection.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
-#include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 #include "tests/common/held_peak_sim.h"
 #include "tests/common/keep_everything.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -387,41 +387,6 @@ void fit_refusals_name_the_peak() {
   }
 }
 
-// Inkling-2's manifest builder on a small synthetic layout (inkling2_manifest_test's: 2 prelude layers, 2 core
-// layers run 3 times, 1 coda layer: 9 visits), at the ring-2 plan's own 32768 rows.
-flyx::models::inkling2::Layout small_inkling_layout() {
-  using namespace flyx::models::inkling2;
-  Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  L.dense_bytes.assign(5, 1000);
-  L.expert_bytes.assign(5, 16000);
-  L.embed_bytes = 5000;
-  L.head_bytes = 6000;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
-    v.n_experts = 16, v.top_k = 2, v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, pass == 0, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
-  }
-  visit(4, 0, true, 0, 0);
-  return L;
-}
-
 void print_peak_breakdown(const char* what, const ResourceManifest& m, const plan::WalkResult& wr) {
   std::printf("%s: peak %llu bytes (%.1f MiB) at step %d", what, static_cast<unsigned long long>(wr.peak_bytes),
               double(wr.peak_bytes) / double(1ull << 20), wr.peak_step);
@@ -471,7 +436,9 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         "ring-2 refuses the sub-8192 shape: " + err);
 
   {
-    const ResourceManifest m = flyx::models::inkling2::build_manifest(small_inkling_layout(), ring_req);
+    // 2 prelude layers, 2 core layers run 3 times, 1 coda layer: 9 visits.
+    const test::InklingLayout layout = test::small_inkling_layout(/*drafter=*/false, /*push_every_pass=*/false);
+    const ResourceManifest m = test::inkling_manifest(layout, ring_req);
     check(!m.objects.empty() && m.visits == 9, "the Inkling manifest at 32768 rows (9 visits, synthetic layout)");
     plan::WalkPlan wp;
     check(plan::build_hand_plan_walk(ring2, m, &wp, &err), "ring-2 builds on the Inkling manifest (" + err + ")");
@@ -495,7 +462,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
           "ring-2's peak equals the walk's own number for that placement");
     print_peak_breakdown("hand_plan_test inkling2(synthetic layout) ring-2", m, wr);
     const ManifestRequest sub_req = plan::hand_plan_request(sub8192, base);
-    const ResourceManifest subm = flyx::models::inkling2::build_manifest(small_inkling_layout(), sub_req);
+    const ResourceManifest subm = test::inkling_manifest(layout, sub_req);
     plan::WalkPlan sub_wp;
     check(plan::build_hand_plan_walk(sub8192, subm, &sub_wp, &err), "sub-8192 floor builds (" + err + ")");
     const auto sub_wr = plan::walk(subm, sub_wp);
