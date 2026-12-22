@@ -37,7 +37,9 @@ struct DenseCpuMlpLayer {
 
   bool separate_gu() const { return up != nullptr; }
   bool repacked() const { return down_panels.panels != nullptr; }
-  bool valid() const { return hidden > 0 && inter > 0 && gate_up != nullptr && down != nullptr; }
+  bool valid() const {
+    return hidden > 0 && inter > 0 && (repacked() || (gate_up != nullptr && down != nullptr));
+  }
   size_t repacked_bytes() const {
     return gate_up_panels.packed_bytes() + up_panels.packed_bytes() + down_panels.packed_bytes();
   }
@@ -84,5 +86,10 @@ struct DenseCpuMlpScratch {
 void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int ld_x, int rows, float* out, int ld_out,
                        DenseCpuMlpScratch& scratch, ColdPool* pool = nullptr,
                        Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
+
+// End-to-end cold-DRAM calibration of dense_cpu_mlp_run() (M=1 streaming BW and M=8 effective GFLOP/s including
+// Q8 quantization, gate|up, bit-exact SwiGLU, down, and pool synchronization).
+Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit = CpuIsa::avx512,
+                                          size_t stream_bytes = size_t(256) << 20);
 
 }  // namespace flyx::cuda

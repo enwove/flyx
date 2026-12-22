@@ -2386,6 +2386,63 @@ void graph_room_hosted() {
             "graph_keep: FLYX_MAX_ROWS-row plan alone reserves zero batch graph share");
     forget_graphs(&m, &wide15);
   }
+
+  // QSA split-select and hosted-QSA extra kernels in graph_keep (past kGraphCountCtx baseline capture):
+  // split-select adds +1 kernel per QSA AttnBlock when index_select_scratch_bytes > 0 (rows <= FLYX_MAX_ROWS);
+  // hosted QSA adds +(1 + 4*tiles + 2*(tiles-1)) kernels per hosted QSA AttnBlock (+5 for 1..8 rows, +11 for 9..16).
+  for (int cc : {86, 120}) {
+    BackendOptions options;
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(cc);
+    const size_t kernel = m.graph_prices.kernel;
+    for (int i = 0; i < 3; ++i) {
+      AttnBlock a{};
+      a.index_state = i;
+      a.kv = i;
+      m.blocks.emplace_back(a);
+    }
+    {
+      AttnBlock non_qsa{};
+      non_qsa.index_state = -1;
+      non_qsa.kv = 3;
+      m.blocks.emplace_back(non_qsa);
+    }
+    auto keep_for = [&](int width, size_t select_scratch, int hosted_qsa) {
+      flyx_plan p{};
+      p.m = &m;
+      p.phase = FLYX_PHASE_ROUND;
+      p.width = width;
+      p.max_rows = width + 1;
+      plan_lowered(&m, &p);
+      plan_counted(&m, &p, size_t(1) << 20, m.gather_flips.load());
+      flyx_seq s;
+      s.dry = true;
+      s.m = &m;
+      s.index_select_scratch_bytes = select_scratch;
+      s.kv.resize(4);
+      for (int i = 0; i < hosted_qsa; ++i) s.kv[size_t(i)].qsa.host_k = reinterpret_cast<uint8_t*>(uintptr_t(256));
+      const size_t bytes = graph_keep(s);
+      forget_graphs(&m, &p);
+      return bytes;
+    };
+    const size_t base1 = keep_for(0, 0, 0);
+    require(keep_for(0, 4096, 0) - base1 == 3 * kernel,
+            "graph_keep: QSA split-select adds 1 kernel per QSA AttnBlock");
+    require(keep_for(0, 0, 2) - base1 == 2 * 5 * kernel,
+            "graph_keep: hosted QSA adds 5 kernels per hosted QSA block for 1-row plan");
+    const size_t base8 = keep_for(7, 0, 0);
+    require(keep_for(7, 0, 2) - base8 == 2 * 5 * kernel,
+            "graph_keep: hosted QSA adds 5 kernels per hosted QSA block for 8-row plan");
+    const size_t base9 = keep_for(8, 0, 0);
+    require(keep_for(8, 0, 2) - base9 == 2 * 11 * kernel,
+            "graph_keep: hosted QSA adds 11 kernels per hosted QSA block for 9-row plan");
+    const size_t base16 = keep_for(15, 0, 0);
+    require(keep_for(15, 0, 2) - base16 == 2 * 11 * kernel,
+            "graph_keep: hosted QSA adds 11 kernels per hosted QSA block for 16-row plan");
+    require(keep_for(15, 4096, 2) - base16 == (3 + 2 * 11) * kernel,
+            "graph_keep: QSA split-select and hosted QSA kernels sum cleanly");
+  }
 }
 
 void replay_rows_right_sizing() {

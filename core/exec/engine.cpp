@@ -3512,13 +3512,14 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
 }
 
 int Engine::compute_unified_decode_round_width() const {
-  if (!has_drafter()) return 0;
-  if (opt_.width > 0) return opt_.width;
+  if (!has_drafter() || !model_) return 0;
+  const int exp_w = std::max(
+      0, plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees) - 1);
   int max_w = 0;
   for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i) {
     if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
   }
-  return std::min(max_w, 4);
+  return max_w > 0 ? std::min(exp_w, max_w) : exp_w;
 }
 
 uint64_t Engine::compute_decode_pool_fragment_room(const flyx_model_desc& d) {

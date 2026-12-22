@@ -133,7 +133,7 @@ void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const
                                   ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
 // Pure-CPU startup calibration for Q4_K 16-row panel CUDA-exact cold experts: cold-DRAM M=1 raw Q4_K streaming
-// bandwidth (GB/s) and L2-resident M=8 compute ceiling (GFLOP/s).
+// bandwidth (GB/s) and cold-DRAM M=8 multi-row effective throughput (GFLOP/s).
 struct Q4KPanelRates {
   double bw_gbs = 0.0;
   double gflops = 0.0;
@@ -141,7 +141,7 @@ struct Q4KPanelRates {
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);
 // The same two rates for q4k_rows_cuda_exact, the dense MLPs' kernel: raw rows read in place from cold DRAM at M = 1,
-// and 16 rows (a decode round's widest pass, side by side) on rows hot in L2.
+// and M = 8 side-by-side rows over the same cold-DRAM matrix.
 Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                      size_t stream_bytes = size_t(256) << 20);
 

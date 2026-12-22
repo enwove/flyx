@@ -631,9 +631,9 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
 
 namespace {
 
-// One Q4_K kernel's rates on `threads` threads (`rows`: q4k_rows_cuda_exact, else the 16-row panels): kept in memory,
-// else the cache's file, else measured and written there.
-Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, bool rows, const char** source) {
+// One Q4_K kernel's rates on `threads` threads (0: 16-row panels, 1: raw rows, 2: end-to-end dense_cpu_mlp_run):
+// kept in memory, else the cache's file, else measured and written there.
+Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, int mode, const char** source) {
   const CpuIsa limit = hybrid_isa(o);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   {
@@ -645,8 +645,8 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, bool rows, 
   }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, Q4KPanelRates>> kept;
-  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa) +
-                         (rows ? "|rows" : "");
+  const char* suffix = mode == 2 ? "|mlp2" : mode == 1 ? "|rows|cold2" : "|cold2";
+  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa) + suffix;
   const uint64_t key = q4k_panel_rates_key(id);
   std::lock_guard lock(mu);
   for (const auto& [k, r] : kept) {
@@ -665,7 +665,8 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, bool rows, 
     }
   }
   if (!cached) {
-    r = rows ? measure_q4k_rows_rates(threads, limit) : measure_q4k_panel_rates(threads, limit);
+    r = mode == 2 ? measure_dense_cpu_mlp_rates(threads, limit)
+                  : mode == 1 ? measure_q4k_rows_rates(threads, limit) : measure_q4k_panel_rates(threads, limit);
     if (!file.empty() && r.bw_gbs > 0.0 && r.gflops > 0.0) {
       const std::string encoded = encode_q4k_panel_rates(key, r);
       if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
@@ -679,12 +680,11 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, bool rows, 
 }  // namespace
 
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source) {
-  return cached_q4k_rates(o, effective_hybrid_threads(o), false, source);
+  return cached_q4k_rates(o, effective_hybrid_threads(o), 0, source);
 }
 
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source) {
-  const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(hybrid_isa(o));
-  return cached_q4k_rates(o, dense_cpu_mlp_threads(o), dense_cpu_mlp_layout(isa) == DenseCpuMlpLayout::in_place, source);
+  return cached_q4k_rates(o, dense_cpu_mlp_threads(o), 2, source);
 }
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");

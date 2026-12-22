@@ -487,37 +487,24 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
   }
   if (best_bw_s > 0.0) out.bw_gbs = double(mat.raw_bytes()) / best_bw_s / 1e9;
 
-  // 2. L2-resident M=8 compute ceiling (GFLOP/s): 16 panels (~303 KB) hot in L2, best of 3 passes after 1 warmup.
-  constexpr int kL2Panels = 16;
-  constexpr int kTaskPanels = 4;
-  const int n_tasks = std::max(64, threads * 32);
-  const IsaSet* set = select_set(isa);
-  const q4k_simd::PanelCudaFn fn8 = (*set->panel_cuda)[kBatch - 1];
-  std::atomic<float> sink{0.f};
+  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
+  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
+  std::vector<float> y_batch;
+  try {
+    y_batch.assign(size_t(kBatch) * size_t(mat.rows), 0.f);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
   double best_comp_s = 0.0;
   for (int pass = 0; pass < 4; ++pass) {
     const auto t0 = std::chrono::steady_clock::now();
-    auto work = [&](int t) {
-      alignas(64) float tile[kBatch * kQ4KPanelRows];
-      float local = 0.f;
-      const int p_start = (t * kTaskPanels) & (kL2Panels - 1);
-      for (int i = 0; i < kTaskPanels; ++i) {
-        const int p = (p_start + i) & (kL2Panels - 1);
-        fn8(mat.panel(p), kNSB, a_ptrs, tile, kQ4KPanelRows, kQ4KPanelRows);
-        local += tile[0];
-      }
-      sink.store(local, std::memory_order_relaxed);
-    };
-    if (threads > 1) pool.run(n_tasks, work);
-    else
-      for (int t = 0; t < n_tasks; ++t) work(t);
+    q4k_panel_gemm_cuda_exact_mt(mat, a_ptrs, kBatch, y_batch.data(), mat.rows, &pool, isa);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
   }
-  const double total_flops = 2.0 * double(n_tasks) * double(kTaskPanels) * double(kQ4KPanelRows) * double(kBatch) *
-                             double(kHidden);
+  const double total_flops = 2.0 * double(mat.rows) * double(kBatch) * double(kHidden);
   if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
-  volatile float keep = y[0] + sink.load(std::memory_order_relaxed);
+  volatile float keep = y[0] + y_batch[0];
   (void)keep;
   return out;
 }
@@ -557,7 +544,7 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
       }
   });
 
-  constexpr int kBatch = 16;
+  constexpr int kBatch = 8;
   std::vector<float> xs(size_t(kBatch) * kHidden);
   for (int m = 0; m < kBatch; ++m)
     for (int k = 0; k < kHidden; ++k) xs[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
@@ -585,28 +572,28 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
   }
   if (best_bw_s > 0.0) out.bw_gbs = double(W.size()) / best_bw_s / 1e9;
 
-  // 2. L2-resident M=16 compute ceiling (GFLOP/s): 64 rows (~74 KB) hot in L2, 16 of them a task, best of 3 passes
-  //    after 1 warmup.
-  constexpr int kL2Rows = 64;
-  constexpr int kTaskRows = 16;
-  const int n_tasks = std::max(64, threads * 32);
-  std::atomic<float> sink{0.f};
+  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
+  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
+  std::vector<float> y_batch;
+  try {
+    y_batch.assign(size_t(kBatch) * size_t(n_rows), 0.f);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
   double best_comp_s = 0.0;
   for (int pass = 0; pass < 4; ++pass) {
     const auto t0 = std::chrono::steady_clock::now();
-    run(n_tasks, [&](int t) {
-      alignas(64) float tile[kBatch * kTaskRows];
-      const int r0 = (t * kTaskRows) & (kL2Rows - 1);
-      q4k_rows_cuda_exact(W.data() + size_t(r0) * kRowBytes, kRowBytes, kHidden, a_ptrs, t_buf.data(), kBatch, tile,
-                          kTaskRows, 0, kTaskRows, isa);
-      sink.store(tile[0], std::memory_order_relaxed);
+    run(n_pieces, [&](int p) {
+      const int r0 = p * kPiece;
+      q4k_rows_cuda_exact(W.data(), kRowBytes, kHidden, a_ptrs, t_buf.data(), kBatch, y_batch.data(), size_t(n_rows),
+                          r0, std::min(n_rows, r0 + kPiece), isa);
     });
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
   }
-  const double total_flops = 2.0 * double(n_tasks) * double(kTaskRows) * double(kBatch) * double(kHidden);
+  const double total_flops = 2.0 * double(n_rows) * double(kBatch) * double(kHidden);
   if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
-  volatile float keep = y[0] + sink.load(std::memory_order_relaxed);
+  volatile float keep = y[0] + y_batch[0];
   (void)keep;
   return out;
 }

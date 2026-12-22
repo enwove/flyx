@@ -359,6 +359,8 @@ class Generation {
                                    // the first token is the kept one
   bool end_dynamic_ = false;       // the last pass crossed a dynamic divergence cut
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
+  int early_prefetched_pos_ = -1;  // Beat 2 prefetch issued in start() to overlap admit/plan (-1: none)
+  int early_prefetched_rows_ = 0;
   int saved_prefill_chunk_ = 0;  // A positive width must be restored on completion, failure or destruction.
   void restore_forced_width();
   plan::FreshPasses fresh_;        // fresh_passes()
