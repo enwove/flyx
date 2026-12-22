@@ -74,8 +74,6 @@ class Model {
   // Drafter d's name, and all of them ("mtp+dflash2"; "none" without one): for logs and reports.
   virtual const char* drafter_name(int d) const = 0;
   virtual const char* drafter_title(int d) const { return drafter_name(d); }
-  // Single-drafter subsets to try when the active configuration runs out of memory.
-  virtual std::vector<std::string> drafter_fallbacks() const { return {}; }
   virtual const char* drafter() const = 0;
   // The draft counts a round of drafter d may verify, ascending; the last is
   // the most it is worth in one round.  The engine lowers a round plan for

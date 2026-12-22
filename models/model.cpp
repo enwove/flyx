@@ -185,21 +185,6 @@ int Model::block_drafts(int d) const {
 
 bool Model::widest_trees(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).widest_trees; }
 
-std::vector<std::string> Model::drafter_fallbacks() const {
-  std::vector<std::string> modes;
-  bool tapped = false;
-  for (const auto& d : drafters_) {
-    if (tables_.blocks[size_t(d.block)].kind == FLYX_BLOCK_DSPARK) {
-      if (drafters_.size() > 1) modes.emplace_back(models::drafter_name(d.kind));
-    } else if (is_tapped_drafter(d.kind)) {
-      tapped = true;
-    }
-  }
-  if (tapped || drafters_.size() > 1) modes.emplace_back(models::drafter_name(Drafter::kMtp));
-  for (const Drafter d : passed_over_) modes.emplace_back(models::drafter_name(d));
-  return modes;
-}
-
 void Model::add_drafter(Drafter kind, int block, DrafterReach reach) {
   drafters_.push_back({kind, block, reach.max_drafts, reach.stretch});
   drafter_names_.clear();
@@ -207,10 +192,8 @@ void Model::add_drafter(Drafter kind, int block, DrafterReach reach) {
     drafter_names_ += (drafter_names_.empty() ? "" : "+") + std::string(models::drafter_name(d.kind));
 }
 
-bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
-                     std::vector<Drafter>* passed_over) {
+bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err) {
   out->clear();
-  if (passed_over) passed_over->clear();
   interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
   if (!interfaces::parse_drafter_mode(o.drafter, &mode))
     return *err = "unknown drafter '" + o.drafter + "' (" + interfaces::drafter_mode_words() + ")", false;
@@ -259,10 +242,6 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
   if (mtp) out->push_back(Drafter::kMtp);
   if (block) out->push_back(has.block);  // its drafter of the target's taps
   if (dspark_gguf) out->push_back(Drafter::kDSpark);
-  // The model file's own drafter of the target's taps where AUTO keeps its MTP layer instead: the load tries it where
-  // the MTP layer does not fit (Model::drafter_fallbacks).
-  if (passed_over && mode == interfaces::DrafterMode::kAuto && mtp && !block && has_block && !has.block_beside)
-    passed_over->push_back(has.block);
   return true;
 }
 

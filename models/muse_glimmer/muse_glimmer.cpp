@@ -143,7 +143,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   // measurements in docs/design/numerics.md.
   default_kv_format_ = kv_storage::KvFormat::nvfp4;
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
+  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 
