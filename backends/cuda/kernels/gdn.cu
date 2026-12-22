@@ -10,13 +10,20 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/gdn.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
 #include <cooperative_groups.h>
 
 namespace flyx::cuda {
 namespace {
+
+__device__ __forceinline__ float* slot_base(const GdnBufs& b, const DevParams* P, int sel) {
+  return b.slot_stride ? b.base + size_t(replay_slot_of(P, sel)) * b.slot_stride : b.base;
+}
 
 // ---- gated delta net ----------------------------------------------------------------------
 // The pieces below are shared by the per-step kernels and k_gdn_round, so both

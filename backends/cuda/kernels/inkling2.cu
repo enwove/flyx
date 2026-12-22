@@ -16,7 +16,14 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/attention.cuh"
+#include "backends/cuda/kernels/launchers/inkling2.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/rows.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/strata_pack.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
@@ -5722,7 +5729,7 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
 static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
               "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
 static_assert(kAttnRelMaxSplits + kRelRoundFarSplits == kRelRoundPartSplits,
-              "the splits a caller's partials hold for the near and the far partials (kernels.cuh)");
+              "the splits a caller's partials hold for the near and the far partials (launchers/inkling2.cuh)");
 
 // Whether a launch at this head shape is the grouped round kernel's (k_rel_round_gqa: both dispatchers' branch).
 bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {

@@ -5,8 +5,9 @@
 #pragma once
 
 #include "backends/cuda/kernels/expert_groups.h"
-#include "backends/cuda/kernels/kernels.cuh"
 #ifdef __CUDACC__
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 #endif
 #include "flyx/gemm_tables.inc"

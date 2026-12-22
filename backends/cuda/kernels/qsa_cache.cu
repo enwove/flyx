@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A QSA layer's K/V in host memory, read by selection (kernels.cuh: QsaCache).  The layer writes its positions to the
+// A QSA layer's K/V in host memory, read by selection (qsa.cuh: QsaCache).  The layer writes its positions to the
 // device cells (positions below sink in place, the others in a ring); qsa_flush copies them to host memory once they
 // are final.  A tile's selected groups that are neither below sink nor in the ring's window come from host memory into
 // slots of the cache before its attention reads them: a slot this tile reads stays, the others go round a hand (and,
@@ -13,7 +13,9 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
+#include "backends/cuda/kernels/launchers/qsa.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/qsa_store.cuh"
 
 namespace flyx::cuda {

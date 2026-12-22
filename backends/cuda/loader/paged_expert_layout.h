@@ -18,7 +18,7 @@
 
 namespace flyx::cuda {
 
-struct ExpertMat;  // kernels.cuh
+struct ExpertMat;  // kernels/launchers/moe.cuh
 
 // One projection's matrix as expert_mat builds it on mapped pages: every expert, `rows` rows an expert.
 struct PagedExpertProjection {

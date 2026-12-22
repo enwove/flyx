@@ -4,7 +4,8 @@
 // the groups compile side by side, and gemm_blocks.cu dispatches through these tables.
 #pragma once
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

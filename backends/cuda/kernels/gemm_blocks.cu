@@ -24,9 +24,16 @@
 #include <string>
 #include <vector>
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
+#include "backends/cuda/kernels/launchers/gemm.cuh"
+#include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/launchers/vision.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "flyx/gemm_tables.inc"
 

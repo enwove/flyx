@@ -11,8 +11,12 @@
 #include <utility>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
+#include "backends/cuda/kernels/launchers/gemm.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -176,10 +180,10 @@ struct TcSmem {
 // GRP: experts' GEMMs (bf16 weights [n_experts][N][K]), a block a task of grp (blockIdx.x; up to BM of one expert's
 // pairs): its rows of A gathered (a pair's row: the pair, or the pair's token for the gate|up input), its outputs
 // scattered to the pairs' rows of y, times the expert's scale.  A row's sums are the same MMAs as ungrouped.
-// LOOP: a block's loop controllers' down projections (kernels.cuh LoopDown, the last argument in place of TcGroup),
-// controller blockIdx.z's: its rows of A from two bf16 planes [M][lda], cur's for the first lda values of K and msg's
-// for the rest (lda % BK == 0: a k-tile lies in one plane), W and y its own.  A row's sums are the same MMAs as on
-// the planes' rows side by side.
+// LOOP: a block's loop controllers' down projections (launchers/gemm.cuh LoopDown, the last argument in place of
+// TcGroup), controller blockIdx.z's: its rows of A from two bf16 planes [M][lda], cur's for the first lda values of K
+// and msg's for the rest (lda % BK == 0: a k-tile lies in one plane), W and y its own.  A row's sums are the same
+// MMAs as on the planes' rows side by side.
 struct TcGroup {
   const MoeTask* tasks = nullptr;
   const int* n_tasks = nullptr;
@@ -483,7 +487,7 @@ void tc_dispatch(int cfg, int K, F&& f) {
   tc_dispatch<FP4>(cfg, K, f, std::make_integer_sequence<int, kTcConfigs>{});
 }
 
-// kMoeBf16PassConfigs (kernels.cuh): every configuration whose block tile has 64 rows, a task's.
+// kMoeBf16PassConfigs (launchers/moe.cuh): every configuration whose block tile has 64 rows, a task's.
 constexpr bool moe_bf16_pass_configs_listed() {
   int listed = 0, tiles_of_64 = 0;
   for (const int c : kMoeBf16PassConfigs) listed += c >= 0 && c < kTcConfigs && kTcTiles[c].wm == 1;
@@ -785,7 +789,7 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
   tc_rows(-1, sc.glu, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
 }
 
-// The stacked kernel unless the table names this shape's configuration (kernels.cuh: loop_ctrl_down_ruled).
+// The stacked kernel unless the table names this shape's configuration (launchers/gemm.cuh: loop_ctrl_down_ruled).
 bool loop_ctrl_down_ruled(int rank, int rows, int H, const Launch& L) {
   return prefill_tc_cfg(opts(L).tuning, rank, 2 * H, rows) >= 0;
 }

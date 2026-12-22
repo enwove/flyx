@@ -39,7 +39,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 namespace {

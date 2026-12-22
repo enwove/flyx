@@ -23,9 +23,11 @@
 #include <type_traits>
 #include <utility>
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_mxfp4.cuh"
 
 namespace flyx::cuda {
@@ -348,7 +350,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
         if (part == 2 && tid < WROWS)
           cp_async_s<SU>(so + uint32_t(offsetof(Stage, ws) + tid * SU), E8 + esrc + uint32_t(j) * SU);
         // XW words from the one holding the span's first scale: up to SU + 3 bytes past the last row's last scale,
-        // inside the scratch's scales (4 bytes a unit) or the 20 bytes moe_gate_up's act8 holds past its (kernels.cuh)
+        // inside the scratch's scales (4 bytes a unit) or the 20 bytes moe_gate_up's act8 holds past its (moe.cuh)
         if (part == 3 && xs_mine) {
           const int r = opaque(tid - XS0);
 #pragma unroll

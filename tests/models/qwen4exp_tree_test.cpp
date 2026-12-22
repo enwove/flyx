@@ -1458,7 +1458,7 @@ void check_source(const std::string& m, const flyx_model_desc& d, const Qwen4Tru
 // takes in the backend's order (in a prefill pass the MoE execution buffers overlaying slots p, a and b, h taken
 // apart from slot b), the GEMM scratch and the MoE stage from the shared op_sizing mirrors, and the
 // attention partials the backend reserves per block - the flash base (8 splits over min(rows, 16) rows), for a
-// block with an indexer state (QSA) 32 splits over those rows (kQsaDecodeSplits in kernels.cuh; the indexer's
+// block with an indexer state (QSA) 32 splits over those rows (kQsaDecodeSplits in qsa.cuh; the indexer's
 // own 128-wide indexer blocks do not enter the partials), and for a non-indexed global block past 16 rows the
 // split-KV flash upper bound op_sizing prices (the backend's exact fp8 split count is tuning/KV dependent and
 // no larger).  Decode-once staging is 0 here, as in the model's estimates: the backend carves it only where a

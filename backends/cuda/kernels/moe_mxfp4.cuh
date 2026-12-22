@@ -2,6 +2,8 @@
 // MXFP4 expert rounds and prefill passes share the same weight layout and output order.
 #pragma once
 
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 
 namespace flyx::cuda {
