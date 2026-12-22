@@ -185,6 +185,9 @@ class BackgroundLane {
   void order_after(FenceStream waiter);
   bool running() const noexcept { return running_; }
   bool idle();
+  // A low-zone stop reached the lane (drain(true) or cancel(); arm() clears it): a low-zone job not yet begun copies
+  // nothing from here on.
+  bool low_zone_stopped() const noexcept { return stop_low_zone_.load(std::memory_order_acquire); }
   const RestoreTelemetry& telemetry() const noexcept { return telemetry_; }
   void reset_telemetry() noexcept { telemetry_.reset(); }
 
