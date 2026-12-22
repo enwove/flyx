@@ -14,7 +14,6 @@
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
-#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"

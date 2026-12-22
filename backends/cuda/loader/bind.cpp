@@ -2895,8 +2895,7 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
   profile.load_profile();
 }
 
-void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_pinned_ram_bytes) {
-  (void)free_pinned_ram_bytes;
+void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
   m->blocks.resize(size_t(d.n_blocks));

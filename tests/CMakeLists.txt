@@ -475,10 +475,6 @@ flyx_add_unit_test(file_reads_test backends/cuda/file_reads_test.cpp)
 target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
-add_executable(host_link_test backends/cuda/host_link_test.cpp
-                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/host_link.cpp)
-target_include_directories(host_link_test PRIVATE ${CMAKE_SOURCE_DIR} backends/cuda/host_link_mock)
-target_link_libraries(host_link_test PRIVATE Threads::Threads)
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -695,7 +691,6 @@ flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
 flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
-flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME divergence_checkpoint COMMAND divergence_checkpoint_test ${ASSETS}/tiny.flyx)
@@ -1183,10 +1178,6 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
   set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
   set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
-  # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
-  flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
-  # The probe refused once for want of host memory: probed again at the next call (a process of its own).
-  flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
   # A round of several sequences that fails (launch_batch's contract, by the backend's own fault point): refused whole
   # before anything of it is out, each sequence's own failure after that, on the tiny Inkling-2 (the rows' pass a graph
   # of its own) and the tiny Qwen4Exp (whole rounds).  The backend is linked in: the fault point is its own.  A run a

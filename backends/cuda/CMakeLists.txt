@@ -142,7 +142,7 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp
   runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/host_link.cpp runtime/ple_prefetch.cpp
+  runtime/vision_disk.cpp runtime/ple_prefetch.cpp
   regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
   regions/paged_row_banks.cpp regions/plan.cpp)
 set(FLYX_CUDA_BIND_SOURCES
