@@ -749,8 +749,10 @@ size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const
     h = fnv1a_mix(h, uint64_t(int64_t(ps.align)));
     h = fnv1a_mix(h, uint64_t(int64_t(ps.explicit_chunk)));
     h = fnv1a_mix(h, uint64_t(int64_t(ps.base_chunk)));
-    h = fnv1a_mix(h, uint64_t(ps.fresh_cut));
-    h = fnv1a_mix(h, uint64_t(ps.fresh_last));
+    h = fnv1a_mix(h, uint64_t(ps.fresh.n));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.fresh.width)));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.fresh.restarts)));
+    for (int64_t r : ps.fresh.restart) h = fnv1a_mix(h, uint64_t(r));
     h = fnv1a_mix(h, uint64_t(int64_t(ps.cut_count)));
     for (int64_t c : ps.cuts) h = fnv1a_mix(h, uint64_t(c));
     h = fnv1a_mix(h, uint64_t(int64_t(ps.max_rows)));
@@ -3152,8 +3154,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     ps.base_chunk = in.base_chunk;
     ps.prefill_snapshot = in.prefill_snapshot;
     ps.keeps_any = in.keeps_any;
-    ps.fresh_cut = in.fresh_cut;
-    ps.fresh_last = in.fresh_last;
+    ps.fresh = in.fresh;
     ps.cut_count = in.cut_count;  // past kMaxCuts: refused by the split, kept as it is so it keys apart
     const int held_cuts = std::clamp(in.cut_count, 0, PrefillPassInputs::kMaxCuts);
     for (int i = 0; i < held_cuts; ++i) ps.cuts[size_t(i)] = in.cuts[size_t(i)];

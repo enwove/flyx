@@ -468,8 +468,7 @@ class UnifiedPlanner {
     int base_chunk = 0;
     bool prefill_snapshot = false;
     bool keeps_any = false;
-    int64_t fresh_cut = 0;
-    int64_t fresh_last = -1;
+    FreshPasses fresh;
     int cut_count = 0;
     std::array<int64_t, PrefillPassInputs::kMaxCuts> cuts{};
     bool limits_frozen = false;

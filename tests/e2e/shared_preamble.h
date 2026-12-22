@@ -11,6 +11,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/plan/prefill_passes.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 #include "tests/e2e/e2e_common.h"
@@ -54,18 +55,15 @@ inline Turn turn(Session& s, const std::vector<int32_t>& prompt, int n, std::vec
 inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int ring, const std::string& what) {
   constexpr int kShared = 40, kPrompt = 70, kReply = 16;
   const bool deep = by_position(e) && !e.options().speculative;
-  // Where a rollback goes (Session::rewind_target): as far as a fresh prefill runs in passes longer than a round's rows
-  // (FreshPasses::long_end; on a backend that keeps states inside its passes, any past a round's rows where the chunk
-  // lets them be), so do the passes after it, and it goes back as far as that takes.  Where the last pass is a round's
-  // rows, so was the last prompt's, and a rollback goes on inside it.
+  // Where a rollback goes (Session::rewind_target): back to where passes can follow a fresh prefill's, none of a
+  // round's rows where its are longer (FreshPasses::runs_from).  These prompts have no cuts, so their passes run from
+  // the start to the end, as wide as the engine's.
   const int chunk = e.prefill_chunk();
-  const int fresh_last = chunk <= FLYX_MAX_ROWS ? -1
-                         : e.api()->prefill_snapshot && Session::first_long_pass(kPrompt, chunk) > 0
-                             ? kPrompt - FLYX_MAX_ROWS - 1
-                             : (kPrompt - 1) / chunk * chunk;
-  const int64_t long_end = FreshPasses{0, fresh_last}.long_end(kPrompt);
+  plan::FreshPasses fresh_passes;
+  fresh_passes.n = kPrompt;
+  fresh_passes.width = e.prefill_align() == 1 && chunk > FLYX_MAX_ROWS ? chunk : 0;
   int reach = kPrompt - 5;  // where `late` parts from b
-  while (fresh_last >= 0 && reach < long_end && Session::first_long_pass(long_end - reach, chunk) == 0) --reach;
+  while (!fresh_passes.runs_from(reach)) --reach;
   const int vocab = e.model().desc().vocab;
   auto prompt = [&](int own) {
     std::vector<int32_t> p;

@@ -612,41 +612,22 @@ void Session::cut_checkpoints(int pos) {
   if (disk_tip_) disk_tip_ = store_->ancestor(disk_tip_, static_cast<size_t>(pos));
 }
 
-bool Session::tail_serves(int from, int to, size_t n, int fresh_last) {
+bool Session::tail_serves(int from, int to, size_t n, int64_t round_tail) {
   if (from < 0 || n == size_t(to)) return true;
   // A fresh prefill's last pass, of a round's rows or fewer, computes the tail's rows as the state's own passes did
   // where it starts at the tail's start.
-  return n > size_t(to) && fresh_last == from && int64_t(n) - from <= FLYX_MAX_ROWS;
+  return n > size_t(to) && round_tail == from;
 }
 
-int Session::first_long_pass(int64_t rows, int chunk) {
-  // k passes of least to chunk rows each hold k * least to k * chunk rows.  The fewest that can hold `rows`,
-  // k = ceil(rows / chunk), hold them where k * least <= rows (more passes need more rows); the first then takes all
-  // but the least the other k - 1 need, up to a chunk.
-  const int64_t least = FLYX_MAX_ROWS + 1, k = chunk > 0 ? (rows + chunk - 1) / chunk : 0;
-  if (rows < least || chunk < least || k * least > rows) return 0;
-  return static_cast<int>(std::min<int64_t>(chunk, rows - (k - 1) * least));
-}
-
-bool Session::runs_as_fresh(int pos, size_t n, const FreshPasses& fresh) const {
-  // From before the fresh prefill's last boundary, the passes past it are its own.
-  const int64_t long_end = fresh.long_end(int64_t(n));
-  return fresh.last < 0 || pos < fresh.cut || pos >= long_end || first_long_pass(long_end - pos, pass_rows()) > 0;
-}
-
-bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const {
-  return int64_t(n) - fresh.last <= FLYX_MAX_ROWS || runs_as_fresh(pos, n, fresh);
-}
-
-int Session::rewind_target(int shared, size_t n, const FreshPasses& fresh,
+int Session::rewind_target(int shared, const plan::FreshPasses& fresh,
                            const std::vector<interfaces::MediaSpan>& media) const {
-  if (fresh.last < 0) return shared;
-  int to = shared;
-  // If a fresh prefill computes [fresh.last, n) in round class (<= FLYX_MAX_ROWS), do not reuse Class K rows inside it.
-  if (int64_t(n) - fresh.last <= FLYX_MAX_ROWS && canon_ > fresh.last && to > fresh.last)
-    to = fresh.last;
-  while (to > 0 && (!runs_as_fresh(to, n, fresh) || vision::inside_media_span(media, to))) --to;
-  return to;
+  if (fresh.width == 0) return shared;
+  // Rows the state computed in a longer pass (canonical()) are not reused where the fresh prefill computes them in a
+  // round's, from the first of those on.
+  int64_t to = shared;
+  if (const int64_t round = fresh.first_round(0); canon_ > round && to > round) to = round;
+  while (to > 0 && (!fresh.runs_from(to) || vision::inside_media_span(media, int(to)))) --to;
+  return int(to);
 }
 
 void Session::prefilled(int from, int to) {
@@ -1006,16 +987,15 @@ void Session::observe_divergence(const std::vector<int32_t>& prompt, const std::
 // changed the sequence, so rewind it to zero before trying a shorter snapshot or starting a fresh prefill.
 std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                          const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                         std::string* err, bool require_head, const FreshPasses& fresh, bool restart,
-                                         bool observe_div) {
+                                         std::string* err, bool require_head, const plan::FreshPasses& fresh,
+                                         bool restart, bool observe_div) {
   if (!store_ || limit <= floor) return std::nullopt;
   // The longest snapshot in (lo, hi] that serves the prompt, the first one tried and any fallback after a failed read
   // alike.
   auto serving = [&](size_t hi, size_t lo, bool head) {
     const SnapshotStore::Entry* got = store_->find(prompt, hi, lo, &media, head);
     auto serves = [&](int pos) {
-      return (!restart || restart_serves(pos, prompt.size(), fresh)) &&
-             (!got->in_pass || runs_as_fresh(pos, prompt.size(), fresh));
+      return !(restart || got->in_pass) || fresh.runs_from(pos);
     };
     while (got && !serves(static_cast<int>(got->prefix.size())))
       got = store_->find(prompt, got->prefix.size() - 1, lo, &media, head);
@@ -1080,16 +1060,15 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
 
 std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                             const std::vector<interfaces::MediaSpan>& media, bool require_head,
-                                            const FreshPasses& fresh, bool restart) const {
+                                            const plan::FreshPasses& fresh, bool restart) const {
   int best = -1, best_pos = 0;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     const auto& ck = ck_[c];
     const int pos = static_cast<int>(ck.prefix.size());
     if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos ||
         !kept_state_serves(ck.in_pass, size_t(pos), prompt.size()) ||
-        !tail_serves(ck.tail_from, pos, prompt.size(), fresh.last) ||
-        (ck.in_pass && !runs_as_fresh(pos, prompt.size(), fresh)) ||
-        (restart && !restart_serves(pos, prompt.size(), fresh)))
+        !tail_serves(ck.tail_from, pos, prompt.size(), fresh.round_tail()) ||
+        ((ck.in_pass || restart) && !fresh.runs_from(pos)))
       continue;
     if (pos == best_pos && best >= 0 && (!ck.has_head || ck_[best].has_head)) continue;
     if (vision::media_prefix_equal(ck.prefix, ck.media, prompt, media)) {
@@ -1123,7 +1102,7 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // Bring the device state to the longest usable prefix of `prompt`.  Returns
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay, FreshPasses fresh,
+                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay, plan::FreshPasses fresh,
                      bool allow_reuse, bool allow_divergence) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
@@ -1159,15 +1138,14 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
                        prev_system_end_, /*check_local_ckpts=*/true);
   }
   // A prompt that shares rows of the state's round tail prefills them again, from its start, unless it is that tail's
-  // own prompt again or its fresh prefill computes them as one round's pass from there too.  Where its fresh prefill
-  // ends in a pass longer than a round's rows, from where its passes can all be so too (restart_serves): the latest
-  // such state at or before the tail's start, a checkpoint, or a stored snapshot of any length.
-  const bool tail_kept =
-      (shared == tail_to_ && n == tail_to_) || (fresh.last == tail_from_ && n - tail_from_ <= FLYX_MAX_ROWS);
+  // own prompt again or its fresh prefill computes them as one round's pass from there too; otherwise from where passes
+  // compute the rest as its fresh prefill does (FreshPasses::runs_from): the latest such state at or before the tail's
+  // start, a checkpoint, or a stored snapshot of any length.
+  const bool tail_kept = (shared == tail_to_ && n == tail_to_) || fresh.round_tail() == tail_from_;
   const bool tail_again = tail_to_ > 0 && shared > tail_from_ && shared <= tail_to_ && !tail_kept;
   int common = shared;
   if (tail_again)
-    for (common = tail_from_; common > 0 && !restart_serves(common, prompt.size(), fresh);) --common;
+    for (common = tail_from_; common > 0 && !fresh.runs_from(common);) --common;
   const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
   auto rewind_failed = [&]() {
@@ -1258,7 +1236,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   if (!device_reset) {
     // Inside the last reply as far as the prompt goes with it (the last rounds, or a state that is K/V by position
     // alone); inside the prompt before it, which only the latter holds, where a fresh prefill's passes can follow.
-    const int to = L < prompt_len_ ? rewind_target(L, prompt.size(), fresh, pm) : L;
+    const int to = L < prompt_len_ ? rewind_target(L, fresh, pm) : L;
     const int r = api->rewind(seq_, to, prompt[to]);
     if (r < 0) return rewind_failed();
     if (r == 1 && (to > 0 || L == 0)) {

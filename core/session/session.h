@@ -31,16 +31,6 @@ namespace flyx {
 
 struct SnapshotRates;
 
-// How a fresh prefill of a prompt, under its request's boundaries, ends its passes (Session::round_tail).
-struct FreshPasses {
-  int cut = 0;    // its last boundary, where its last passes start (0: none)
-  int last = -1;  // where its last pass starts (-1: no round tails, at an alignment above 1 or passes of a round's
-                  // rows)
-  // Where its passes longer than a round's rows end: at the prompt's end `n`, or where a last pass of a round's rows or
-  // fewer starts.
-  int64_t long_end(int64_t n) const { return last >= 0 && n - last <= FLYX_MAX_ROWS ? last : n; }
-};
-
 class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
@@ -193,18 +183,15 @@ class Session {
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
   // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
-  // request's own boundaries ends its passes (round_tail; none: not known).  allow_reuse false (bench --prompts
+  // request's own boundaries computes its rows (none: not known).  allow_reuse false (bench --prompts
   // "prefix_reuse": false): skips all prefix-cache lookup/reuse (live state, checkpoints, stored snapshots,
   // replay_head) and prefills from token 0; the device is rewound there first.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              FreshPasses fresh = {}, bool allow_reuse = true, bool allow_divergence = true);
+              plan::FreshPasses fresh = {}, bool allow_reuse = true, bool allow_divergence = true);
   // Explicit message boundaries of the prompt currently admitted on this session (for distinguishing
   // mid-prompt divergences from ordinary message-boundary edits on the following turn).
   void set_prompt_boundaries(const std::vector<int32_t>& checkpoints, int32_t system_end);
-  // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
-  // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
-  static int first_long_pass(int64_t rows, int chunk);
   // How many of the prompt's first tokens a request that gets this session is sure not to run again.
   int resumes_at(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& media) const;
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
@@ -280,8 +267,8 @@ class Session {
   // The state's prompt ends in rows [from, to) computed as rounds (numerics.md: K), from a state at `from` a fresh
   // prefill reproduces (canonical() == from), where a fresh prefill of a longer prompt gives them a longer pass's
   // bits.  The state there, and a checkpoint taken there (never kept nor stored), serve only a prompt of `to` tokens,
-  // or one whose fresh prefill computes those rows as one round's pass from `from` too (its last pass, starting there:
-  // fresh_last == from, and of a round's rows or fewer).  Another, longer prompt that leaves the state at `to`
+  // or one whose fresh prefill computes those rows as one round's pass from `from` too (its last pass, a round's,
+  // starting there: FreshPasses::round_tail).  Another, longer prompt that leaves the state at `to`
   // resumes at `from` or before it: a checkpoint, a stored snapshot, a rollback there, or the start.
   void round_tail(int from, int to) {
     tail_from_ = from;
@@ -339,15 +326,15 @@ class Session {
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.  One kept
   // inside a longer prefill pass only where more than a round's rows follow it (kept_state_serves) and those run as a
-  // fresh prefill's (runs_as_fresh), as a stored snapshot load_snapshot gives.  `restart`: only checkpoints a restart
-  // serves (restart_serves).
+  // fresh prefill's (FreshPasses::runs_from), as a stored snapshot load_snapshot gives.  `restart` (a round tail
+  // prefilled again): only checkpoints from which passes run the rest as a fresh prefill does, wherever they were kept.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media, bool require_head = false,
-                                     const FreshPasses& fresh = {}, bool restart = false) const;
+                                     const plan::FreshPasses& fresh = {}, bool restart = false) const;
   // As checkpoint_for, the fallback after a failed read too.
   std::optional<int> load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                   std::string* err, bool require_head, const FreshPasses& fresh, bool restart,
+                                   std::string* err, bool require_head, const plan::FreshPasses& fresh, bool restart,
                                    bool observe_divergence);
   void observe_divergence(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& pm,
                           const std::vector<int32_t>& prev_tokens, size_t prev_prompt_len,
@@ -364,22 +351,13 @@ class Session {
   void forget_state();
   void release_leases(const flyx_seq_size& size);
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
-  // starts its last pass at fresh_last (round_tail).
-  static bool tail_serves(int from, int to, size_t n, int fresh_last);
-  // Whether the passes from `pos` compute a prompt of n tokens as its fresh prefill does: as far as that runs in passes
-  // longer than a round's rows (FreshPasses::long_end), they can be too, each of a chunk's rows or fewer
-  // (first_long_pass; Generation::prefill()).
-  bool runs_as_fresh(int pos, size_t n, const FreshPasses& fresh) const;
-  // Whether a restart of a round tail's rows at `pos`, from a state a fresh prefill reproduces, serves a prompt of n
-  // tokens: where that prompt's fresh prefill ends in a pass longer than a round's rows, as it does (runs_as_fresh).
-  // Where it ends in a round's rows, from any `pos`: a recurrent state goes back to no other near it, and the prompt
-  // would run from the start.
-  bool restart_serves(int pos, size_t n, const FreshPasses& fresh) const;
-  // Where a rewind goes inside the state's prompt for a prompt of n tokens that has its first `shared`: the latest
-  // position at or before that from which the rest runs as a fresh prefill's (runs_as_fresh; numerics.md: K), outside
-  // any image.
-  int rewind_target(int shared, size_t n, const FreshPasses& fresh,
-                    const std::vector<interfaces::MediaSpan>& media) const;
+  // starts its last pass, a round's, at `round_tail` (FreshPasses::round_tail).
+  static bool tail_serves(int from, int to, size_t n, int64_t round_tail);
+  // Where a rewind goes inside the state's prompt for a prompt that has its first `shared`: the latest position at or
+  // before that from which its passes compute the rest as its fresh prefill does (FreshPasses::runs_from; numerics.md:
+  // K), outside any image, and before the first row that prefill computes in a round's pass where the state has it
+  // from a longer one (canonical()).
+  int rewind_target(int shared, const plan::FreshPasses& fresh, const std::vector<interfaces::MediaSpan>& media) const;
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 

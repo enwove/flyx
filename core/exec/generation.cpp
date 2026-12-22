@@ -308,7 +308,7 @@ bool Generation::admit(bool wait) {
   // preserving alignment, checkpoint_floor, media-span boundaries, round-tail semantics, and Class K long-pass
   // invariants.  When a fresh prefill on align == 1 already ends in a <= FLYX_MAX_ROWS round tail, skip dynamic
   // cuts so the trailing pass keeps its round-kernel bits and Session::round_tail contract.
-  const bool fresh_round_tail = align == 1 && fresh_.last >= 0 && n_ - fresh_.last <= FLYX_MAX_ROWS;
+  const bool fresh_round_tail = fresh_.round_tail() >= 0;
   if (!fresh_round_tail && req_.prefix_reuse && req_.divergence_checkpoints &&
       !s_->divergence_signatures().empty()) {
     const auto matches = s_->divergence_signatures().find_last_matches(prompt, reused, n_);
@@ -466,25 +466,20 @@ std::vector<int> Generation::message_cuts(int from) const {
   return cuts;
 }
 
-FreshPasses Generation::fresh_passes() const {
-  FreshPasses fresh;
-  const std::vector<int> cuts = message_cuts(0);
-  if (!cuts.empty()) fresh.cut = cuts.back();  // a fresh request's last cut: its passes restart there (prefill())
-  // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
-  // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
-  // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
-  const int chunk = e_->prefill_base();
-  if (e_->prefill_align() != 1 || chunk <= FLYX_MAX_ROWS) return fresh;
+plan::FreshPasses Generation::fresh_passes() const {
+  plan::FreshPasses fresh;
+  fresh.n = n_;
+  // The load's own passes (prefill_base), of which wider ones join whole ones, or the session's where they are
+  // narrower: which rows a fresh prefill computes as a round's does not depend on how wide its passes join, and the
+  // passes the session runs can follow it.
+  const int width = std::min(e_->prefill_base(), s_->pass_rows());
+  if (e_->prefill_align() != 1 || width <= FLYX_MAX_ROWS) return fresh;
+  fresh.width = width;
+  // A backend that keeps the state at a cut inside a pass restarts its passes at none; one that keeps none at each of a
+  // fresh request's cuts (prefill()).
   const int lag = api_->prefill_snapshot ? e_->pass_limits(*s_, n_).max_snap_lag : 0;
-  if (lag <= 0) {
-    fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
-    return fresh;
-  }
-  // The backend keeps the state at a cut inside a pass: the passes restart at none, and every pass of a prompt longer
-  // than a round's rows is longer than those too where the chunk lets them be (end_prefill_pass), so that a prompt that
-  // goes back to any position (Session::rewind_target) gives a fresh one's bits.
-  fresh.cut = 0;
-  fresh.last = Session::first_long_pass(n_, chunk) > 0 ? n_ - FLYX_MAX_ROWS - 1 : (n_ - 1) / chunk * chunk;
+  if (lag <= 0)
+    for (const int at : message_cuts(0)) fresh.add_restart(at);
   return fresh;
 }
 
@@ -1581,8 +1576,7 @@ plan::PrefillPassInputs Generation::prefill_pass_inputs(int align) const {
   // K/V by position alone: a state behind the pass's end is still there after it, unless the decode positions of the
   // prompt moved off its tokens' (prefill_snapshot names one with the offset at the pass's end).
   in.keeps_any = in.prefill_snapshot && in.align == 1 && req_.rope_delta == 0;
-  in.fresh_cut = fresh_.cut;
-  in.fresh_last = fresh_.last;
+  in.fresh = fresh_;
   for (size_t i = cut_; i < cuts_.size(); ++i) {
     // admit() keeps the last kMaxCuts cuts, ascending: one more is refused by the split, never dropped here.
     if (cuts_[i] > pos_ && !in.add_cut(cuts_[i])) in.cut_count = plan::PrefillPassInputs::kMaxCuts + 1;
