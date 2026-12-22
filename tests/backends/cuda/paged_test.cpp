@@ -9639,6 +9639,247 @@ void test_paged_runtime_destructor_releases_warm_d2h_ring() {
   CK(cudaFree(dev_src));
 }
 
+// Regression test for Issue #564:
+// Prefill's rebind_step_kv_pointers() and restore_fixed_kv_pointers() overwrite live KvBuf/ShortConvBuf pointers and
+// unbind SparseKvFetcher without bumping m->opened_epoch or resetting s->n_tree_kv.  When decode resumes and
+// sync_paged_kv_pointers() runs, comparing only against the already-rewritten live fields would miss residency/tier
+// transitions (resident -> host_read, kv_draft activation, pageable_staged <-> resident, ShortConv move) and launch a
+// stale CUDA round graph holding an unmapped fixed_device_ptr().
+void test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind() {
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.opened_epoch.store(1, std::memory_order_relaxed);
+  bm.round_rows = 2;
+  bm.wide_rows = 8;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  constexpr int kCap = 1024;
+  constexpr int kNkv = 4;
+  constexpr int kHd = 256;
+  const size_t row_bytes = size_t(kNkv) * size_t(kHd);  // 1024 B (FP8)
+  const size_t kv_plane_bytes = size_t(kCap) * row_bytes;
+  const size_t sc_plane_bytes = size_t(kCap) * size_t(kNkv) * sizeof(float);
+  const size_t kv_obj_bytes = kv_plane_bytes + sc_plane_bytes;
+  const size_t draft_bytes = 512 * 1024;
+  const size_t sconv_bytes = size_t(FLYX_ROUND_SLOTS) * 4 * 64 * sizeof(float);
+
+  auto build_manifest = [&](bool include_draft) {
+    ResourceManifest cur;
+    auto add = [&](const char* name, ObjectKind kind, int part, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {OwnerKind::visit, 0};
+      o.part = part;
+      o.bytes = bytes;
+      o.persistent = true;
+      return cur.add_object(o);
+    };
+    const int lk = add("kv_k_v0", ObjectKind::kv_exact, 0, kv_obj_bytes);
+    const int lv = add("kv_v_v0", ObjectKind::kv_exact, 1, kv_obj_bytes);
+    const int ld = include_draft ? add("kv_d_v0", ObjectKind::kv_draft, 0, draft_bytes) : -1;
+    const int lsc = add("sconv_v0", ObjectKind::recurrent_state, 0, sconv_bytes);
+    cur.visits = 1;
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.visit = 0;
+    st.physical_layer = 0;
+    st.rows = 1;
+    st.uses.push_back({lk, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+    st.uses.push_back({lv, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+    if (ld >= 0) st.uses.push_back({ld, 0, draft_bytes, Access::read_write, 0, 0, 0, 0});
+    st.uses.push_back({lsc, 0, sconv_bytes, Access::read_write, 0, 0, 0, 0});
+    cur.steps.push_back(st);
+    return std::tuple{cur, lk, lv, ld, lsc};
+  };
+
+  // Reserve all 4 objects (including kv_draft) in ObjectTable at load.
+  {
+    auto [load_m, lk, lv, ld, lsc] = build_manifest(/*include_draft=*/true);
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(load_m);
+    wp.keep[size_t(lk)] = flyx::plan::Keep::resident;
+    wp.keep[size_t(lv)] = flyx::plan::Keep::resident;
+    wp.keep[size_t(ld)] = flyx::plan::Keep::resident;
+    wp.keep[size_t(lsc)] = flyx::plan::Keep::resident;
+    const flyx::plan::WalkResult wr = flyx::plan::walk(load_m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = 1;
+    req.pass_rows = 1;
+    auto flat_load = flyx::plan::flatten_resource_plan(load_m, wr, req, 0, nullptr, &wp);
+    place_flat(rt, flat_load);
+  }
+
+  auto publish_decode = [&](flyx::plan::Keep kv_keep, bool kv_pageable, flyx::plan::Keep draft_keep,
+                            flyx::plan::Keep sconv_keep) {
+    const bool include_draft = (draft_keep != flyx::plan::Keep::streamed);
+    auto [cur, lk, lv, ld, lsc] = build_manifest(include_draft);
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(cur);
+    wp.keep[size_t(lk)] = kv_keep;
+    wp.keep[size_t(lv)] = kv_keep;
+    if (ld >= 0) wp.keep[size_t(ld)] = draft_keep;
+    wp.keep[size_t(lsc)] = sconv_keep;
+    wp.host_tier.assign(cur.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
+    wp.host_pageable.assign(cur.objects.size(), 0);
+    if (kv_pageable) {
+      wp.host_tier[size_t(lk)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+      wp.host_tier[size_t(lv)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+      wp.host_pageable[size_t(lk)] = 1;
+      wp.host_pageable[size_t(lv)] = 1;
+    }
+    const flyx::plan::WalkResult wr = flyx::plan::walk(cur, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = 1;
+    req.pass_rows = 1;
+    auto flat_dec = flyx::plan::flatten_resource_plan(cur, wr, req, 0, nullptr, &wp);
+    rt.enter_decode(*flat_dec.c_pass());
+  };
+
+  // Phase 1a: kv_exact GPU resident, kv_draft inactive (omitted from decode plan), ShortConv GPU resident.
+  publish_decode(flyx::plan::Keep::resident, /*kv_pageable=*/false, flyx::plan::Keep::streamed,
+                 flyx::plan::Keep::resident);
+
+  int tk = -1, tv = -1, td = -1, tsc = -1;
+  for (size_t i = 0; i < rt.objects().size(); ++i) {
+    const auto& rec = rt.objects().get(int(i));
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 0) tk = int(i);
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 1) tv = int(i);
+    if (rec.kind == ObjectClass::kv_draft) td = int(i);
+    if (rec.kind == ObjectClass::recurrent_state) tsc = int(i);
+  }
+  EXPECT(tk >= 0 && tv >= 0 && td >= 0 && tsc >= 0);
+
+  flyx_seq seq;
+  seq.m = &bm;
+  seq.cap = kCap;
+  seq.position = 128;
+  seq.strata.sel_stride = 64;
+  CK(cudaStreamCreateWithFlags(&seq.st, cudaStreamNonBlocking));
+
+  KvBuf kb;
+  kb.paged_visit = 0;
+  kb.paged_k_id = tk;
+  kb.paged_v_id = tv;
+  kb.paged_draft_id = td;
+  kb.paged_k_scale_off = kv_plane_bytes;
+  kb.paged_v_scale_off = kv_plane_bytes;
+  kb.paged_draft_vq_off = 128 * 1024;
+  kb.paged_draft_kqs_off = 256 * 1024;
+  kb.paged_draft_vqs_off = 320 * 1024;
+  kb.paged_kv_hd = kHd;
+  kb.nkv = kNkv;
+  kb.row = row_bytes;
+  kb.cap = kCap;
+  kb.k = rt.objects().current_device_base_ptr(tk);
+  kb.v = rt.objects().current_device_base_ptr(tv);
+  kb.ks = reinterpret_cast<float*>(static_cast<uint8_t*>(kb.k) + kv_plane_bytes);
+  kb.vs = reinterpret_cast<float*>(static_cast<uint8_t*>(kb.v) + kv_plane_bytes);
+  seq.kv.push_back(kb);
+
+  ShortConvBuf sc;
+  sc.paged = true;
+  sc.paged_visit = 0;
+  sc.paged_obj_id = tsc;
+  sc.conv = 4;
+  sc.channels = 64;
+  sc.w_stride = 4 * 64;
+  sc.win = reinterpret_cast<float*>(rt.objects().current_device_base_ptr(tsc));
+  seq.sconv.push_back(sc);
+
+  // 1) Initial decode sync records baseline snapshot and bumps epoch / resets n_tree_kv.
+  seq.n_tree_kv = 1;
+  uint64_t ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 1);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+  EXPECT(!seq.kv[0].paged_kv_host_read);
+
+  // Steady-state repeat decode sync must be a no-op (no spurious graph invalidation).
+  seq.n_tree_kv = 1;
+  ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 1);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+  EXPECT(seq.n_tree_kv == 1);
+
+  // 2) Exact Issue #564 transition: kv_exact moves GPU resident -> pinned host_read, and prefill runs
+  // rebind_step_kv_pointers + restore_fixed_kv_pointers BEFORE decode's sync_paged_kv_pointers.
+  publish_decode(flyx::plan::Keep::host_read, /*kv_pageable=*/false, flyx::plan::Keep::streamed,
+                 flyx::plan::Keep::resident);
+  rebind_step_kv_pointers(&bm, &seq, 0);
+  restore_fixed_kv_pointers(&bm, &seq);
+  // Prefill already rewrote live kb pointers to host_ptr() / host_read=true without bumping opened_epoch.
+  EXPECT(seq.kv[0].paged_kv_host_read);
+  EXPECT(seq.kv[0].k == rt.objects().get(tk).host_ptr());
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+  EXPECT(seq.n_tree_kv == 1);
+
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 1);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+
+  // Steady-state repeat stays clean.
+  seq.n_tree_kv = 1;
+  ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 1);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+  EXPECT(seq.n_tree_kv == 1);
+
+  // 3) kv_draft activation across prefill rebind + restore must invalidate graphs.
+  publish_decode(flyx::plan::Keep::host_read, /*kv_pageable=*/false, flyx::plan::Keep::resident,
+                 flyx::plan::Keep::resident);
+  rebind_step_kv_pointers(&bm, &seq, 0);
+  restore_fixed_kv_pointers(&bm, &seq);
+  EXPECT(seq.kv[0].kq != nullptr);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 1);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+
+  // 4) Enter pageable_staged, then leave pageable_staged -> GPU resident across prefill rebind + restore.
+  seq.n_tree_kv = 1;
+  ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  publish_decode(flyx::plan::Keep::host_read, /*kv_pageable=*/true, flyx::plan::Keep::resident,
+                 flyx::plan::Keep::resident);
+  restore_fixed_kv_pointers(&bm, &seq);
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 2);
+  EXPECT(seq.kv[0].pageable && seq.kv[0].page_ctx != nullptr);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+
+  seq.n_tree_kv = 1;
+  ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  publish_decode(flyx::plan::Keep::resident, /*kv_pageable=*/false, flyx::plan::Keep::resident,
+                 flyx::plan::Keep::resident);
+  // Prefill unbinds SparseKvFetcher and restores kb.k/v to fixed device pointers before decode sync.
+  rebind_step_kv_pointers(&bm, &seq, 0);
+  restore_fixed_kv_pointers(&bm, &seq);
+  EXPECT(!seq.kv[0].pageable && seq.kv[0].page_ctx == nullptr);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 2);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+
+  // 5) ShortConv window transition (resident -> pinned host_read) across prefill restore must invalidate graphs.
+  seq.n_tree_kv = 1;
+  ep = bm.opened_epoch.load(std::memory_order_relaxed);
+  publish_decode(flyx::plan::Keep::resident, /*kv_pageable=*/false, flyx::plan::Keep::resident,
+                 flyx::plan::Keep::host_read);
+  rebind_step_kv_pointers(&bm, &seq, 0);
+  restore_fixed_kv_pointers(&bm, &seq);
+  EXPECT(seq.sconv[0].win == reinterpret_cast<float*>(rt.objects().get(tsc).host_ptr()));
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep);
+
+  sync_paged_kv_pointers(&bm, &seq, /*materialize_draft=*/false, 2);
+  EXPECT(bm.opened_epoch.load(std::memory_order_relaxed) == ep + 1);
+  EXPECT(seq.n_tree_kv == -1);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -9760,6 +10001,8 @@ int main() {
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
   run("test_paged_runtime_destructor_releases_warm_d2h_ring",
       test_paged_runtime_destructor_releases_warm_d2h_ring);
+  run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",
+      test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();
