@@ -2895,6 +2895,112 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_stage(FLYX_KV_FP8, ",qsa_host_store=exact", "fp8+exact");
   check_stage(FLYX_KV_FP8, "", "fp8+auto");
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
+
+  // Wave 106a Bug #1 regression: hosted-QSA prefill with 17 <= R <= 511 (R=17, 24) past (keep + 1) * group - 1 on a
+  // model with Q8-input attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from
+  // kQsaCacheTile=8 tiling, must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with
+  // default hc_wide16 must match qsa_host=0 bit-for-bit.
+  if (fused) {
+    const std::string q8_model = dir + "/qwen4_35b_q8.gguf";
+    for (int stage_flag : {0, 1}) {
+      auto mk_q8 = [&](bool is_fused, bool host_qsa, bool wide16) {
+        EngineOptions o;
+        o.backend = "cuda";
+        o.backend_options = std::string("index_prec=fp32,qsa_host=") + (host_qsa ? "1" : "0") +
+                            ",qsa_host_store=exact,qsa_window=4,qsa_stage=" + std::to_string(stage_flag) +
+                            (wide16 ? "" : ",hc_wide16=0") + (is_fused ? "" : ",fusion=0");
+        o.max_ctx = 256;
+        o.prefill_chunk = 64;
+        o.kv = FLYX_KV_FP8;
+        return o;
+      };
+      Engine ef, eu, edef, eres;
+      load_or_throw(ef, q8_model, mk_q8(true, true, false),
+                    "qwen4_35b_q8 hosted QSA qsa_stage=" + std::to_string(stage_flag));
+      load_or_throw(eu, q8_model, mk_q8(false, true, false),
+                    "qwen4_35b_q8 hosted QSA unfused qsa_stage=" + std::to_string(stage_flag));
+      load_or_throw(edef, q8_model, mk_q8(true, true, true),
+                    "qwen4_35b_q8 hosted QSA default qsa_stage=" + std::to_string(stage_flag));
+      load_or_throw(eres, q8_model, mk_q8(true, false, true),
+                    "qwen4_35b_q8 resident QSA qsa_stage=" + std::to_string(stage_flag));
+      const int v = ef.model().desc().vocab;
+      auto run_turns = [&](Engine& e, std::vector<float>* logits_out) {
+        Session s(&e);
+        std::string err;
+        require(s.init(&err), err);
+        std::vector<int32_t> p0(16);
+        for (int i = 0; i < 16; ++i) p0[size_t(i)] = (i * 31 + 5) % (v - 2);
+        // First 16 tokens move position past (keep + 1) * group - 1 = 11 so follow-up passes have dense == 0.
+        require(e.api()->prefill(e.prefill_plan(), s.seq(), p0.data(), int(p0.size()), &g) == 0, e.api()->last_error());
+        read(e, s);
+        std::vector<int32_t> toks;
+        for (int R : {17, 24}) {
+          std::vector<int32_t> turn(static_cast<size_t>(R));
+          for (int i = 0; i < R; ++i) turn[static_cast<size_t>(i)] = ((R * 17 + i * 29) + 3) % (v - 2);
+          require(e.api()->prefill(e.prefill_plan(), s.seq(), turn.data(), R, &g) == 0, e.api()->last_error());
+          read(e, s);
+          const size_t at = logits_out->size();
+          logits_out->resize(at + size_t(v));
+          require(e.api()->logits(s.seq(), 0, logits_out->data() + at) == 0, e.api()->last_error());
+          auto d = decode(e, s, 4);
+          toks.insert(toks.end(), d.begin(), d.end());
+        }
+        return toks;
+      };
+      std::vector<float> lf, lu, ldef, lres;
+      const auto tf = run_turns(ef, &lf);
+      const auto tu = run_turns(eu, &lu);
+      const auto tdef = run_turns(edef, &ldef);
+      const auto tres = run_turns(eres, &lres);
+      double max_diff = 0.0;
+      for (size_t i = 0; i < lf.size() && i < lu.size(); ++i)
+        max_diff = std::max(max_diff, std::abs(double(lf[i]) - double(lu[i])));
+      check(tf == tu && max_diff < 1e-4,
+            "hosted-QSA Q8 attn_output R=17,24 (qsa_stage=" + std::to_string(stage_flag) +
+                "): fusion=1 == fusion=0 (max_diff=" + std::to_string(max_diff) + ")");
+      check(tdef == tres && same_bits(ldef, lres),
+            "hosted-QSA Q8 attn_output R=17,24 (qsa_stage=" + std::to_string(stage_flag) +
+                "): qsa_host=1 == qsa_host=0 bit for bit");
+    }
+  }
+
+  // Wave 106a Bug #2 regression: hosted-QSA forward_layer_major (sub_rows=128, R=384 > exact_window=8, 3 sub-passes)
+  // must join s->qsa_side.st before sub-pass j+1 writes the ring or fetches host_k/host_v, matching forward_nodes
+  // (sub_rows=0) across both qsa_host_store=q4_0 and qsa_host_store=exact with qsa_window=4.
+  {
+    constexpr int kLblRows = 384, kLblSub = 128;
+    test::PlacementPlan lbl_qsa_plan(kLblRows, Json::array(), /*group=*/8, kLblSub);
+    std::vector<int32_t> lbl_prompt(kLblRows);
+    for (int i = 0; i < kLblRows; ++i) lbl_prompt[size_t(i)] = (i * 43 + 7) % 250;
+    auto check_lbl_qsa = [&](int kv_fmt, const std::string& store_opt, const std::string& tag) {
+      auto mk = [&](const std::string& plan_path) {
+        EngineOptions o = opts(",qsa_host=1,qsa_stage=0" + store_opt);
+        o.kv = kv_fmt;
+        o.prefill_chunk = kLblRows;
+        o.resource_plan_file = plan_path;
+        return o;
+      };
+      Engine pbp, lbl;
+      load_or_throw(pbp, moe, mk(""), "qwen4_moe hosted-QSA pbp " + tag);
+      load_or_throw(lbl, moe, mk(lbl_qsa_plan.path()), "qwen4_moe hosted-QSA lbl " + tag);
+      exec::PrefillPreview preview;
+      const exec::PreparedStep step = Generation::preview_prefill(lbl, kLblRows, preview);
+      require(step.ok, "hosted-QSA lbl preview (" + tag + "): " + step.error);
+      check(step.plan.shape.order == interfaces::ManifestOrder::layer_by_layer &&
+                step.plan.shape.sub_rows == kLblSub,
+            "hosted-QSA lbl (" + tag + "): plan runs layer_by_layer with sub_rows=128");
+      const auto pbp_greedy = fresh_generate(pbp, make_text_req(lbl_prompt, 24, false));
+      const auto lbl_greedy = fresh_generate(lbl, make_text_req(lbl_prompt, 24, false));
+      const auto pbp_sampled = fresh_generate(pbp, make_text_req(lbl_prompt, 24, true));
+      const auto lbl_sampled = fresh_generate(lbl, make_text_req(lbl_prompt, 24, true));
+      check(lbl_greedy == pbp_greedy && lbl_sampled == pbp_sampled,
+            "hosted-QSA forward_layer_major (" + tag + ") matches forward_nodes greedy and sampled");
+    };
+    check_lbl_qsa(FLYX_KV_16, ",qsa_host_store=q4_0", "bf16+q4_0");
+    check_lbl_qsa(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
+    check_lbl_qsa(FLYX_KV_16, ",qsa_host_store=exact,qsa_window=4", "bf16+exact+win4");
+    check_lbl_qsa(FLYX_KV_FP8, ",qsa_host_store=exact,qsa_window=4", "fp8+exact+win4");
+  }
 }
 
 // A conversation of one user message.
