@@ -106,6 +106,20 @@ class PagePool {
   void set_cap_bytes(size_t cap_bytes);
   void set_reclaim_callback(ReclaimCallback cb);
 
+  // A borrower may hold lent handles for the pool: still mapped where it had them, read by nothing, given back when
+  // the pool asks (ObjectTable's stream arena, past what the bound plan uses).  Held bytes count as idle (usage,
+  // free_bytes, lent_bytes): an acquire that finds too few idle handles (free or at rest), and a trim past those, have
+  // the holder give them back first, so a held handle costs what an idle one does, and the holder takes it back for
+  // its own use without a mapping call.  One holder a pool: set_holder refuses a second one (false), which then holds
+  // nothing.
+  using GiveBackHeld = std::function<void(size_t need_bytes, VmmStats* stats)>;
+  bool set_holder(const void* holder, GiveBackHeld give_back);
+  void drop_holder(const void* holder);
+  void hold(size_t bytes);       // of the holder's lent bytes, these are now held
+  void take_held(size_t bytes);  // held bytes the holder takes back for its own use
+  void unhold(size_t bytes);     // held bytes the holder gives back next
+  size_t held_bytes() const;
+
   bool is_host() const { return host_; }
   int device() const { return device_; }
   size_t granule() const { return granule_; }
@@ -116,25 +130,32 @@ class PagePool {
   };
   Usage usage() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return {lent_bytes_, free_bytes_};
+    return {lent_bytes_ - held_bytes_, free_bytes_ + held_bytes_};
   }
   size_t created_bytes() const;
   size_t lent_bytes() const;
   size_t free_bytes() const;
-  size_t peak_lent_bytes() const;
+  size_t peak_lent_bytes() const;  // the most lent_bytes() at once
 
  private:
   void notify_delta_locked(int64_t delta);
+  void note_peak_lent_locked();
   size_t release_idle_locked(size_t needed_bytes, VmmStats* stats);
   // One granule at rest out of its mapping and out of rest_: its handle, or 0 where the driver refused the unmap of
   // all of them.
   uint64_t unmap_one_at_rest_locked(VmmStats* stats) noexcept;
+  // Has the holder give back what `need_bytes` past the idle handles (free or at rest) asks for (none held, or none
+  // past them: no call).
+  void ask_holder(size_t need_bytes, VmmStats* stats);
 
   bool host_ = false;
   int device_ = 0;
   size_t granule_ = 0;
   BytesCallback on_bytes_changed_;
   ReclaimCallback on_reclaim_;
+  const void* holder_ = nullptr;
+  GiveBackHeld give_back_held_;
+  size_t held_bytes_ = 0;
   mutable std::mutex mu_;
   std::vector<uint64_t> free_;
   std::unordered_map<uint64_t, uintptr_t> rest_;  // idle and mapped: handle -> address; counted in free_bytes_

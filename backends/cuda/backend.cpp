@@ -2169,7 +2169,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
       throw std::logic_error(std::string(op) + ": fixed DevicePool VA unexpectedly relocated");
     }
-    const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
+    const paged::VmmStats vmm_load = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
     paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
     if (is_decode) paged::settle_paged_weights(m, *plan);
@@ -2183,7 +2183,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       paged::take_pageable_stage(m);
     } else if (!is_decode && plan->carried_prefill_bytes == 0 && m->paged &&
                m->paged->device_pool().free_bytes() > 0) {
-      m->paged->device_pool().trim(0);
+      m->paged->trim_device_pool(0);
     }
     // Reclaim single-copy host spans freed by bind_active_class_objects() outside Request 1's TTFT:
     // enter_decode()/enter_prefill() ran before bind populated newly-resident single-copy objects and
@@ -2214,17 +2214,20 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         }
       }
     }
+    const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose) {
       const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-      const uint64_t map_g = vmm_after.map_granules - vmm_before.map_granules;
-      const uint64_t unmap_g = vmm_after.unmap_granules - vmm_before.unmap_granules;
-      const uint64_t acc_g = vmm_after.access_granules - vmm_before.access_granules;
-      const double map_ms = vmm_after.map_ms - vmm_before.map_ms;
-      const double unmap_ms = vmm_after.unmap_ms - vmm_before.unmap_ms;
-      const double acc_ms = vmm_after.access_ms - vmm_before.access_ms;
-      const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
-      const double release_ms = vmm_after.release_ms - vmm_before.release_ms;
+      // The load's own driver calls (inside load=[...]); vmm_calls counts the whole publish's, the binds and the trim
+      // after the load included.
+      const uint64_t map_g = vmm_load.map_granules - vmm_before.map_granules;
+      const uint64_t unmap_g = vmm_load.unmap_granules - vmm_before.unmap_granules;
+      const uint64_t acc_g = vmm_load.access_granules - vmm_before.access_granules;
+      const double map_ms = vmm_load.map_ms - vmm_before.map_ms;
+      const double unmap_ms = vmm_load.unmap_ms - vmm_before.unmap_ms;
+      const double acc_ms = vmm_load.access_ms - vmm_before.access_ms;
+      const double create_ms = vmm_load.create_ms - vmm_before.create_ms;
+      const double release_ms = vmm_load.release_ms - vmm_before.release_ms;
       const auto& ld = m->paged->last_load_diag();
       const auto dev = m->paged->device_pool().usage();
       const auto pin = m->paged->host_pool().usage();
@@ -2243,20 +2246,21 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       std::fprintf(stderr,
                    "flyx-cuda: publish bytes device=%d epoch=%llu session=%llu phase=%u walk=%llu budget=%llu limit=%zu "
                    "required_arena=%zu outside=%zu mapped=%zu lent=%zu idle=%zu pinned_lent=%zu pinned_idle=%zu "
-                   "transfer=%zu stage=%zu evicting=%llu\n",
+                   "transfer=%zu stage=%zu evicting=%llu held=%zu\n",
                    m->paged->device_pool().device(), (unsigned long long)m->paged->backing_epoch(),
                    (unsigned long long)plan->session_id, phase,
                    (unsigned long long)plan->held_peak_bytes, (unsigned long long)plan->device_budget_bytes,
                    ld.device.limit, ld.device.required_arena, ld.device.outside_arena,
                    m->paged->stream_arena_mapped_bytes(),
                    dev.lent, dev.idle, pin.lent, pin.idle, m->paged->transfer_engine().total_accounted_pinned_bytes(),
-                   m->paged->executor().stage_ring_bytes(), (unsigned long long)ld.async_evict_bytes);
+                   m->paged->executor().stage_ring_bytes(), (unsigned long long)ld.async_evict_bytes,
+                   m->paged->objects().stream_arena_held_bytes());
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "
                    "lay=%.1f hz=%zu(%.0fM) ret=%zu/%.1f aev=%zu(%.0fM:pin=%.0fM,pg=%.0fM,seg=%zu)/%.2f "
                    "promo=%zu(%.0fM) reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f retier=%.1f swb=%.1f sring=%.1f] "
-                   "bind=%.2f trim=%.2f%s)\n",
+                   "bind=%.2f trim=%.2f%s) publish vmm_calls map/unmap/access=%llu/%llu/%llu\n",
                    phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
                    (unsigned long long)acc_g, acc_ms, create_ms, release_ms,
@@ -2271,7 +2275,10 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
                    ld.reloc_count, double(ld.reloc_bytes) / double(1ull << 20), ld.reloc_d2h_ms,
                    ld.stepc_count, double(ld.stepc_bytes) / double(1ull << 20), ld.stepc_h2d_ms,
                    ld.retier_ms, ld.scratch_wb_ms, ld.stage_ring_ms,
-                   ms(pub_t2, pub_t3), ms(pub_t3, pub_t4), ld.weights_stayed ? " weights=stay" : "");
+                   ms(pub_t2, pub_t3), ms(pub_t3, pub_t4), ld.weights_stayed ? " weights=stay" : "",
+                   (unsigned long long)(vmm_after.map_calls - vmm_before.map_calls),
+                   (unsigned long long)(vmm_after.unmap_calls - vmm_before.unmap_calls),
+                   (unsigned long long)(vmm_after.access_calls - vmm_before.access_calls));
     }
     return 0;
   } catch (const std::exception& e) {

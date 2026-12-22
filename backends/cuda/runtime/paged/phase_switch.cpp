@@ -1008,12 +1008,12 @@ void PhaseSwitch::reserve_and_evict() {
     if (!tp_.weights_stay) rt_.table_.clear_all_resident_pool_bindings();
     if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.arena_end == 0 &&
         tp_.prev_arena_mapped > 0) {
-      rt_.table_.unmap_stream_arena_tail(0, &rt_.load_vmm_stats_);
+      rt_.table_.shrink_stream_arena(0, &rt_.load_vmm_stats_);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     } else if (tp_.simulate_pools && tp_.arena_mapped_target > tp_.prev_arena_mapped) {
       rt_.table_.ensure_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
     } else if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped && !run_inplace_pool_ops) {
-      rt_.table_.unmap_stream_arena_tail(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+      rt_.table_.shrink_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     }
     for (const auto& acq : to_acquire) {
@@ -1524,7 +1524,7 @@ void PhaseSwitch::reserve_and_evict() {
       }
       rt_.last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
       if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped) {
-        rt_.table_.unmap_stream_arena_tail(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+        rt_.table_.shrink_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
         arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
       }
     }
@@ -1569,7 +1569,7 @@ void PhaseSwitch::reserve_and_evict() {
     rt_.drop_pool_validity_past(std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes()));
     try {
       if (rt_.table_.stream_arena_mapped_bytes() > tp_.prev_arena_mapped) {
-        rt_.table_.unmap_stream_arena_tail(tp_.prev_arena_mapped);
+        rt_.table_.shrink_stream_arena(tp_.prev_arena_mapped);
       } else if (rt_.table_.stream_arena_mapped_bytes() < tp_.prev_arena_mapped) {
         rt_.table_.ensure_stream_arena(tp_.prev_arena_mapped, nullptr);
       }
@@ -1813,7 +1813,7 @@ void PhaseSwitch::issue_post_commit_copies() {
       keep = std::min(keep, prefill_warm_trim_target(pool.created(), pool.lent, pool.idle, pool.lent + required,
                                                     gran, fr, wddm_budget_reserve(fr, pieces_floor())));
 #endif
-    if (keep < pool.idle) rt_.dev_pool_.trim(keep);
+    if (keep < pool.idle) rt_.dev_pool_.trim(keep, &rt_.load_vmm_stats_);
   }
   rt_.table_.free_transient_host_spans();
   // When entering decode (phase=1), the prior prefill stage_ring is no longer needed; release it before stepC

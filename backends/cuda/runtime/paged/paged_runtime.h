@@ -218,6 +218,8 @@ class PagedRuntime {
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
+  // The device pool's trim, counted in the publish's VMM calls (it may give back the stream arena's held granules).
+  void trim_device_pool(size_t target_free_bytes) { dev_pool_.trim(target_free_bytes, &load_vmm_stats_); }
   size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
   size_t reserved_host_pool_bytes() const { return reserved_host_pool_bytes_; }
   int plan_rows() const { return plan_rows_; }

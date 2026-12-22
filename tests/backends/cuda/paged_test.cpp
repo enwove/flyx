@@ -277,6 +277,86 @@ void test_pull_without_host_copy_throws() {
   EXPECT(table.stream_arena_live_bytes() == 0 && table.get(id).mapped_bytes == 0);
 }
 
+// The stream arena past what the plans use stays mapped, held for the device pool: counted idle, taken back by the next
+// publish without a mapping call, and given back (unmapped) only when the pool runs short of free handles or trims
+// past them.
+void test_stream_arena_holds_its_tail() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  VmmStats st;
+  table.ensure_stream_arena(6 * g, &st);
+  EXPECT(st.map_calls == 6 && st.access_calls == 1 && table.stream_arena_mapped_bytes() == 6 * g);
+
+  // A decode publish whose plans use 2 granules: no unmap, the pool counts the other 4 idle.
+  st = {};
+  table.shrink_stream_arena(2 * g, &st);
+  EXPECT(st.unmap_calls == 0 && table.stream_arena_mapped_bytes() == 2 * g && table.stream_arena_held_bytes() == 4 * g);
+  EXPECT(dev_pool.lent_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g && dev_pool.created_bytes() == 6 * g);
+  EXPECT(dev_pool.usage().lent == 2 * g && dev_pool.usage().idle == 4 * g);
+
+  // The next prompt's publish takes 3 back: no mapping call, and the arena writes them.
+  st = {};
+  table.ensure_stream_arena(5 * g, &st);
+  EXPECT(st.map_calls == 0 && st.access_calls == 0 && st.unmap_calls == 0);
+  EXPECT(table.stream_arena_mapped_bytes() == 5 * g && table.stream_arena_held_bytes() == g);
+  EXPECT(cudaMemset(table.stream_arena_ptr() + 4 * g, 0x5a, g) == cudaSuccess &&
+         cudaDeviceSynchronize() == cudaSuccess);
+
+  // An acquire short of free handles has the held one given back before the pool makes a new one.
+  st = {};
+  std::vector<uint64_t> loan;
+  dev_pool.acquire_granules(2, &loan, &st);
+  EXPECT(loan.size() == 2 && st.unmap_calls == 1 && st.create_calls == 1 && table.stream_arena_held_bytes() == 0);
+  EXPECT(dev_pool.created_bytes() == 7 * g && dev_pool.free_bytes() == 0);
+  dev_pool.give_back(loan);
+
+  // A trim gives the free handles back first, the held ones only past them.
+  table.shrink_stream_arena(3 * g, &st);
+  EXPECT(table.stream_arena_held_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g);
+  st = {};
+  dev_pool.trim(3 * g, &st);
+  EXPECT(st.unmap_calls == 0 && st.release_calls == 1 && table.stream_arena_held_bytes() == 2 * g &&
+         dev_pool.free_bytes() == 3 * g);
+  dev_pool.trim(0, &st);
+  EXPECT(st.unmap_calls == 1 && table.stream_arena_held_bytes() == 0 && dev_pool.free_bytes() == 0);
+  EXPECT(dev_pool.created_bytes() == 3 * g && table.stream_arena_mapped_bytes() == 3 * g);
+
+  // Part of the held run given back, then the rest taken back: the part given back is the run's last granule, so the
+  // ones taken back are still mapped, and the arena writes all of them.
+  const auto mapped = [&](size_t from, size_t to) {
+    bool all = true;
+    for (size_t at = from; at < to; at += g) {
+      int on = 0;
+      all &= vmm::driver().pointer_get_attr(&on, CU_POINTER_ATTRIBUTE_MAPPED,
+                                            reinterpret_cast<CUdeviceptr>(table.stream_arena_ptr() + at)) ==
+                 CUDA_SUCCESS &&
+             on != 0;
+    }
+    return all;
+  };
+  table.ensure_stream_arena(6 * g, &st);
+  table.shrink_stream_arena(2 * g, &st);
+  st = {};
+  dev_pool.acquire_granules(1, &loan, &st);
+  EXPECT(st.unmap_calls == 1 && st.create_calls == 0 && table.stream_arena_held_bytes() == 3 * g);
+  EXPECT(mapped(0, 5 * g) && !mapped(5 * g, 6 * g));
+  st = {};
+  table.ensure_stream_arena(5 * g, &st);
+  EXPECT(st.map_calls == 0 && st.access_calls == 0 && table.stream_arena_mapped_bytes() == 5 * g &&
+         table.stream_arena_held_bytes() == 0);
+  const bool whole = mapped(0, 5 * g);  // (a write to an unmapped granule would end the process's CUDA context)
+  EXPECT(whole);
+  if (whole) {
+    EXPECT(cudaMemset(table.stream_arena_ptr(), 0x3c, 5 * g) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+  }
+  dev_pool.give_back(loan);
+  table.release_all_device(&st);
+  EXPECT(table.stream_arena_mapped_bytes() == 0 &&
+         dev_pool.created_bytes() == dev_pool.lent_bytes() + dev_pool.free_bytes());
+}
+
 // Case 3 (F-01, F-05): Non-zero offsets, interleaved multi-slice live/release, sub-granule refcount, partial WB.
 void test_nonzero_offsets_slices_and_partial_writeback() {
   PagePool dev_pool(/*host=*/false);
@@ -11105,6 +11185,7 @@ int main() {
   run("test_page_pool_edge_cases", test_page_pool_edge_cases);
   run("test_delta_remap_and_shrink_preservation", test_delta_remap_and_shrink_preservation);
   run("test_pull_without_host_copy_throws", test_pull_without_host_copy_throws);
+  run("test_stream_arena_holds_its_tail", test_stream_arena_holds_its_tail);
   run("test_nonzero_offsets_slices_and_partial_writeback", test_nonzero_offsets_slices_and_partial_writeback);
   run("test_async_overlap_untimed_and_deferred_timing", test_async_overlap_untimed_and_deferred_timing);
   run("test_release_pull_overlap_rejected", test_release_pull_overlap_rejected);

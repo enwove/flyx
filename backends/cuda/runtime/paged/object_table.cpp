@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -466,12 +467,18 @@ ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool regist
   if (pageable_pool_->granule() != device_pool_.granule()) {
     throw std::invalid_argument("paged ObjectTable: pageable pool must share allocation granularity");
   }
+  holds_for_pool_ = device_pool_.set_holder(
+      this, [this](size_t need_bytes, VmmStats* stats) { give_back_stream_arena_held(need_bytes, stats); });
 }
 
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
   device_pool_.unmap_at_rest();  // the granules at rest are mapped in the objects' ranges freed below
   if (stream_arena_audit_token_) audit::dynamic_drop(stream_arena_audit_token_.get());
+  if (holds_for_pool_) {
+    give_back_stream_arena_held(std::numeric_limits<size_t>::max(), nullptr);
+    device_pool_.drop_holder(this);
+  }
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
     VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
                          /*cpu_access=*/false, nullptr, nullptr};
@@ -1932,6 +1939,11 @@ void ObjectTable::reserve_stream_arena_va(size_t va_bytes) {
         "paged ObjectTable::reserve_stream_arena_va: DevicePool VA is fixed once mapped (" +
         std::to_string(stream_arena_va_bytes_) + " B < requested " + std::to_string(rounded) + " B)");
   }
+  give_back_stream_arena_held(std::numeric_limits<size_t>::max(), nullptr);  // nothing stays mapped in the old VA
+  if (stream_arena_held_bytes() > 0) {
+    throw std::runtime_error(
+        "paged ObjectTable::reserve_stream_arena_va: the held streaming arena granules could not be unmapped");
+  }
   if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
     vmm::driver().free_va(stream_arena_va_, stream_arena_va_bytes_);
   }
@@ -1946,6 +1958,17 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   const size_t target = vmm::round_up(target_bytes, gran);
   ensure_stream_arena_audit();
   if (target <= stream_arena_mapped_bytes_) return;  // already mapped large enough: 0 VMM calls
+  {
+    // The held granules first: mapped already.
+    std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
+    const size_t take = std::min(target - stream_arena_mapped_bytes_, stream_arena_held_bytes_);
+    if (take > 0) {
+      device_pool_.take_held(take);
+      stream_arena_held_bytes_ -= take;
+      stream_arena_mapped_bytes_ += take;
+    }
+  }
+  if (target <= stream_arena_mapped_bytes_) return;
 
   if (!stream_arena_va_) {
     reserve_stream_arena_va(target);
@@ -1967,15 +1990,54 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   vmm_map_slots(sb, slots, stats, "mapping streaming arena");
 }
 
-void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
+void ObjectTable::shrink_stream_arena(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
   const size_t gran = device_pool_.granule();
   const size_t keep = vmm::round_up(keep_mapped_bytes, gran);
   if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
+  if (holds_for_pool_) {
+    std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
+    const size_t past = stream_arena_mapped_bytes_ - keep;
+    try {
+      device_pool_.hold(past);
+      stream_arena_mapped_bytes_ = keep;
+      stream_arena_held_bytes_ += past;  // [keep, the held granules' end)
+      return;
+    } catch (...) {
+    }
+  }
+  // Unmapped instead: the held granules past them go first, so that what stays mapped ends where the mapped bytes do.
+  // Where they could not be unmapped, the arena stays as it is: the held run starts where the mapped bytes end.
+  give_back_stream_arena_held(std::numeric_limits<size_t>::max(), stats);
+  if (stream_arena_held_bytes() > 0) return;
   const size_t keep_g = keep / gran;
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
                        /*cpu_access=*/false, nullptr, nullptr};
   (void)vmm_unmap_run(sb, keep_g, cur_g, stats, /*strict=*/false, "unmapping streaming arena tail");
+}
+
+size_t ObjectTable::stream_arena_held_bytes() const {
+  std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
+  return stream_arena_held_bytes_;
+}
+
+void ObjectTable::give_back_stream_arena_held(size_t need_bytes, VmmStats* stats) noexcept {
+  std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
+  if (stream_arena_held_bytes_ == 0 || need_bytes == 0) return;
+  const size_t gran = device_pool_.granule();
+  const size_t held_g = stream_arena_held_bytes_ / gran;
+  const size_t give_g = std::min(held_g, need_bytes / gran + (need_bytes % gran != 0 ? 1 : 0));
+  const size_t end_g = (stream_arena_mapped_bytes_ + stream_arena_held_bytes_) / gran;
+  device_pool_.unhold(give_g * gran);
+  // The last ones: the held granules stay one run after the mapped bytes.
+  VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_held_bytes_,
+                       /*cpu_access=*/false, nullptr, nullptr};
+  if (!vmm_unmap_run(sb, end_g - give_g, end_g, stats, /*strict=*/false, "giving back held streaming arena granules")) {
+    try {
+      device_pool_.hold(give_g * gran);  // still mapped, still held
+    } catch (...) {
+    }
+  }
 }
 
 void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset) {
@@ -2287,6 +2349,7 @@ bool ObjectTable::device_range_resident_or_bound(int id, size_t offset, size_t b
 void ObjectTable::release_all_device(VmmStats* stats) {
   clear_all_arena_bindings();
   clear_all_resident_pool_bindings();
+  give_back_stream_arena_held(std::numeric_limits<size_t>::max(), stats);
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
     const size_t cur_g = stream_arena_mapped_bytes_ / device_pool_.granule();
     VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,

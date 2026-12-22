@@ -54,6 +54,10 @@ PagePool::~PagePool() {
   lent_bytes_ = 0;
 }
 
+void PagePool::note_peak_lent_locked() {
+  peak_lent_bytes_ = std::max(peak_lent_bytes_, lent_bytes_ - held_bytes_);  // (held bytes are idle)
+}
+
 void PagePool::notify_delta_locked(int64_t delta) {
   if (on_bytes_changed_ && delta != 0) on_bytes_changed_(delta);
 }
@@ -107,11 +111,34 @@ uint64_t PagePool::unmap_one_at_rest_locked(VmmStats* stats) noexcept {
   return 0;
 }
 
+void PagePool::ask_holder(size_t need_bytes, VmmStats* stats) {
+  GiveBackHeld give;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (held_bytes_ == 0 || need_bytes <= free_bytes_) return;
+    give = give_back_held_;
+    need_bytes -= free_bytes_;
+  }
+  // Unlocked: the holder unmaps, then gives the handles back.
+  if (give) give(need_bytes, stats);
+}
+
 void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmStats* stats) {
   if (!out) throw std::invalid_argument("paged PagePool::acquire_granules: null output");
   if (count == 0) return;
 
-  std::lock_guard<std::mutex> lock(mu_);
+  // The holder gives back what the idle handles (free or at rest) lack, checked and taken under one lock: another
+  // acquire may take the handles it gave back first, and asking again then beats creating new ones while held
+  // granules stay mapped.
+  std::unique_lock<std::mutex> lock(mu_);
+  while (held_bytes_ > 0 && free_bytes_ < count * granule_ && give_back_held_) {
+    const GiveBackHeld give = give_back_held_;
+    const size_t need = count * granule_ - free_bytes_, held = held_bytes_;
+    lock.unlock();
+    give(need, stats);  // unlocked: the holder unmaps, then gives the handles back
+    lock.lock();
+    if (held_bytes_ >= held) break;  // it gave none back (an unmap failed)
+  }
   std::vector<uint64_t> taken;
   taken.reserve(count);
   size_t newly_created = 0;
@@ -162,7 +189,7 @@ void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmSta
   if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
   for (uint64_t h : taken) lent_handles_.insert(h);
   lent_bytes_ += count * granule_;
-  if (lent_bytes_ > peak_lent_bytes_) peak_lent_bytes_ = lent_bytes_;
+  note_peak_lent_locked();
   out->insert(out->end(), taken.begin(), taken.end());
 }
 
@@ -226,7 +253,7 @@ bool PagePool::take_at_rest(uint64_t handle, uintptr_t va) {
   lent_handles_.insert(handle);
   free_bytes_ -= granule_;
   lent_bytes_ += granule_;
-  if (lent_bytes_ > peak_lent_bytes_) peak_lent_bytes_ = lent_bytes_;
+  note_peak_lent_locked();
   return true;
 }
 
@@ -269,9 +296,17 @@ void PagePool::trim(size_t target_free_bytes, VmmStats* stats) {
     }
     if (cb) cb(std::numeric_limits<size_t>::max(), stats);
   }
+  size_t excess = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const size_t idle = free_bytes_ + held_bytes_;
+    excess = idle > target_free_bytes ? idle - target_free_bytes : 0;
+  }
+  ask_holder(excess, stats);  // the free handles and those at rest go first, the held ones only past them
   std::lock_guard<std::mutex> lock(mu_);
-  if (free_bytes_ <= target_free_bytes) return;
-  release_idle_locked(free_bytes_ - target_free_bytes, stats);
+  const size_t idle = free_bytes_ + held_bytes_;
+  if (idle <= target_free_bytes) return;
+  release_idle_locked(idle - target_free_bytes, stats);
 }
 
 void PagePool::set_cap_bytes(size_t cap_bytes) {
@@ -291,12 +326,56 @@ size_t PagePool::created_bytes() const {
 
 size_t PagePool::lent_bytes() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return lent_bytes_;
+  return lent_bytes_ - held_bytes_;
 }
 
 size_t PagePool::free_bytes() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return free_bytes_;
+  return free_bytes_ + held_bytes_;
+}
+
+bool PagePool::set_holder(const void* holder, GiveBackHeld give_back) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (holder_ && holder_ != holder) return false;
+  holder_ = holder;
+  give_back_held_ = std::move(give_back);
+  return true;
+}
+
+void PagePool::drop_holder(const void* holder) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (holder_ != holder) return;
+  if (held_bytes_ != 0) {
+    std::fprintf(stderr, "flyx-cuda: paged PagePool: a holder left with %zu B held\n", held_bytes_);
+    held_bytes_ = 0;
+  }
+  holder_ = nullptr;
+  give_back_held_ = {};
+}
+
+void PagePool::hold(size_t bytes) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (held_bytes_ + bytes > lent_bytes_) {
+    throw std::logic_error("paged PagePool::hold: holds more than is lent (" + std::to_string(held_bytes_ + bytes) +
+                           " B > " + std::to_string(lent_bytes_) + " B)");
+  }
+  held_bytes_ += bytes;
+}
+
+void PagePool::take_held(size_t bytes) {
+  std::lock_guard<std::mutex> lock(mu_);
+  held_bytes_ -= std::min(held_bytes_, bytes);
+  note_peak_lent_locked();
+}
+
+void PagePool::unhold(size_t bytes) {
+  std::lock_guard<std::mutex> lock(mu_);
+  held_bytes_ -= std::min(held_bytes_, bytes);
+}
+
+size_t PagePool::held_bytes() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return held_bytes_;
 }
 
 size_t PagePool::peak_lent_bytes() const {

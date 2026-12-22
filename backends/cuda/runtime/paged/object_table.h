@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -343,13 +344,20 @@ class ObjectTable {
   // perform zero VMM map/unmap/set-access calls. Reserved at load, mapped/grown only at plan publish, never unmapped
   // during a pass.
   void reserve_stream_arena_va(size_t va_bytes);
+  // Mapped bytes (stream_arena_mapped_bytes) up to `target_bytes`: the held granules first, none of them a mapping
+  // call, then new ones.
   void ensure_stream_arena(size_t target_bytes, VmmStats* stats = nullptr);
-  // Rollback helper used only if a later pin fails inside the same load_plan call (M-7 atomicity) or at decode publish.
-  void unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats = nullptr) noexcept;
+  // The plans use no more than `keep_mapped_bytes` of the arena: the granules past them leave the mapped bytes and are
+  // held for the device pool (PagePool::hold), still mapped, until the pool asks for them back or a publish's
+  // ensure_stream_arena takes them again (a prompt's arena between two decode layouts: no mapping calls either way).
+  // A table that is not its pool's holder unmaps them.
+  void shrink_stream_arena(size_t keep_mapped_bytes, VmmStats* stats = nullptr) noexcept;
 
   uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
   size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return stream_arena_mapped_bytes_; }
+  // The granules held past the mapped bytes, [mapped, mapped + held).
+  size_t stream_arena_held_bytes() const;
   size_t stream_arena_live_bytes() const { return stream_arena_live_bytes_; }
 
   // Bind/unbind a streamed object's logical range [piece_offset, piece_offset + bytes) at arena_offset inside the
@@ -465,6 +473,9 @@ class ObjectTable {
 
   void register_audit_for(int id);
   void ensure_stream_arena_audit();
+  // The device pool's ask (PagePool::GiveBackHeld): unmaps the last held granules, at least `need_bytes` of them (all
+  // there are, if fewer), and gives them back.
+  void give_back_stream_arena_held(size_t need_bytes, VmmStats* stats) noexcept;
   // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
   // (so a throwing unmap cannot strand handles), and zeroing their slots/refcounts. Updates mapped_bytes per run.
   void force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats);
@@ -486,6 +497,10 @@ class ObjectTable {
   size_t stream_arena_mapped_bytes_ = 0;
   size_t stream_arena_live_bytes_ = 0;
   std::vector<uint64_t> stream_arena_granules_;
+  // The held granules: a publish's (residency_mu exclusive) against an acquire's on a round's thread (shared).
+  bool holds_for_pool_ = false;
+  mutable std::mutex stream_arena_held_mu_;
+  size_t stream_arena_held_bytes_ = 0;
   std::unique_ptr<int> stream_arena_audit_token_;
   struct PoolSpanEntry {
     size_t end = 0;
