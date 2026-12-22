@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: which K/V formats a
-// level allows, the order they are tried in, and which one a machine's quotes take.
+// level allows, the order they are tried in, which one a machine's quotes take, and where block drafters nobody named
+// stay.
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ using flyx::test::check;
 namespace {
 
 constexpr int kFull = 262144;
+constexpr uint64_t kMiB = 1 << 20;
 constexpr ModelShape kModel{"arch", 5120}, kKin{"arch", 2560}, kOther{"other", 5120};
 
 // Measured and checked to the full context; the other model of the architecture not checked, and worse.
@@ -38,8 +40,10 @@ std::string names(const std::vector<SetupOption>& options) {
   return all;
 }
 
-SetupQuote quote(int ctx, double start_ms, double end_ms, bool all_on_gpu, bool weights_on_gpu = true) {
-  return {ctx, all_on_gpu ? ctx : 100000, start_ms, end_ms, weights_on_gpu, all_on_gpu};
+// off_start, off_end: what a round reads over the link where a conversation starts, and where the context ends.
+SetupQuote quote(int ctx, double start_ms, double end_ms, bool all_on_gpu, uint64_t off_start = 0,
+                 uint64_t off_end = 0) {
+  return {ctx, ctx, start_ms, end_ms, off_start, off_end, all_on_gpu};
 }
 
 void test_levels() {
@@ -130,6 +134,18 @@ void test_setups() {
   check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees | FP8 K/V", "trees by default may go");
   f.draft_trees_given = true;
   check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees", "trees asked for stay");
+
+  f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V | FP8 K/V, no block drafter",
+        "block drafters nobody named: each setup without them next");
+  f.draft_trees = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees | FP8 K/V | FP8 K/V, no block drafter",
+        "trees by default are their drafters'");
+  f.draft_trees_given = true;
+  check(names(load_setups(f, kBoth)) == "FP8 K/V with draft trees | FP8 K/V with draft trees, no block drafter",
+        "trees asked for: with the MTP layer too, and no copy");
 }
 
 // Opens every setup next() gives with its quote; the setup taken.
@@ -235,9 +251,72 @@ void test_search() {
   }
   {
     SetupSearch s = search(with_trees);
-    check(walk(s, {{trees, quote(kFull, 10, 12, false, false)}, {fp8, quote(kFull, 8, 9, true)}}) == fp8 &&
+    check(walk(s, {{trees, quote(kFull, 10, 12, false, 512 * kMiB)}, {fp8, quote(kFull, 8, 9, true)}}) == fp8 &&
               s.reason().find("draft trees left out") != std::string::npos,
           "weights off the GPU beside the trees: chains");
+  }
+}
+
+// Block drafters nobody named stay where they cost the model nothing on the GPU, against the same caches without them.
+void test_block_drafters() {
+  const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false};
+  SetupFacts f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  const auto search = [](const SetupFacts& facts) { return SetupSearch(load_setups(facts, kVerified), facts.ctx); };
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.opened() == 1 && s.reason().empty(),
+          "all on the GPU beside them: kept, one open");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.opened() == 2 &&
+              s.reason().find("block drafters left out: with them 800 MiB more read over the link a round where a "
+                              "conversation starts") != std::string::npos,
+          "weights pushed off the GPU: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 900 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8_mtp &&
+              s.reason().find("300 MiB more") != std::string::npos,
+          "more of the model off the GPU where the context ends: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8 &&
+              s.opened() == 3 && s.chosen(),
+          "K/V off the GPU with them or without: kept, opened again");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(200000, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.reason().find("a context of 200000 tokens, 262144 without them") != std::string::npos,
+          "a shorter context: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)}}) == fp8 && s.chosen(),
+          "the model without them does not open: they stay");
+  }
+  {
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    SetupSearch s = search(lossier);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == nvfp4 &&
+              s.opened() == 3,
+          "a lossier setup the level allows holds them: it drafts with them");
+  }
+  {
+    SetupSearch s = search(f);
+    check(*s.next() == fp8, "with them first");
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels for the drafter");
+    check(*s.next() == fp8_mtp && s.take(quote(kFull, 8, 9, true)), "a format refused with them: tried without");
   }
 }
 
@@ -247,5 +326,6 @@ int main() {
   test_levels();
   test_setups();
   test_search();
+  test_block_drafters();
   return flyx::test::finish("auto_config_test");
 }

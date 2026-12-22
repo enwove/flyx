@@ -318,7 +318,9 @@ uint64_t weight_bytes_off_gpu(const UnifiedPlan& plan);
 // by its layer summary where it carries no manifest).  A plan not solved holds none.
 bool holds_every_weight(const UnifiedPlan& plan);
 
-// ... and every K/V cache besides, read there exactly (no low-bit copy in its place).
+// Whether a solved layout's rounds read nothing over the link and leave nothing to the CPU (bytes_off_gpu: every weight
+// but the embedding table and every K/V cache on the device), its K/V read there exactly (no low-bit copy in its
+// place).  The plan carries its manifest.
 bool holds_weights_and_kv(const UnifiedPlan& plan);
 // Whether every layer's weights and the head are on the device: no room would make its rounds read less over the link.
 bool holds_every_layer(const UnifiedPlan& plan);
@@ -326,6 +328,10 @@ bool holds_every_layer(const UnifiedPlan& plan);
 // flyx_res_pass_plan::round_graphs.  A plan not solved shares none and captures none.
 bool rounds_share_launch(const UnifiedPlan& plan);
 uint32_t round_graph_bits(const UnifiedPlan& plan);
+// The bytes a plan's rounds read over the link or leave to the CPU: its layers' weights, the head and its drafters'
+// weights not resident on the device, and its K/V caches read exactly from host memory.  Not the embedding table: a
+// round reads a row of it a token, from host memory as fast.  The plan carries its manifest.
+uint64_t bytes_off_gpu(const UnifiedPlan& plan);
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;

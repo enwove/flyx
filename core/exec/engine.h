@@ -184,7 +184,7 @@ struct EngineOptions {
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
   // says too.  Not given: --auto's choice, on where the model's drafter takes them by default and no width is pinned
   // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
-  // delta net too) and the device holds every weight beside them (plan::SetupOption::needs_weights: else chains).  The
+  // delta net too) and the device holds every layer beside them (plan::SetupOption::needs_weights: else chains).  The
   // output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
@@ -909,6 +909,8 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
+  // The logits a grammar masks, read before the load builds the grammar beside --auto's setups, which swap model_.
+  int grammar_vocab_ = 0;
   std::unique_ptr<Grammar> grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;

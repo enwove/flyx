@@ -483,7 +483,7 @@ Grammar& Engine::grammar() {
     for (const std::string& text : chat_.reply_tokens())
       if (const int32_t id = tok_.added_id(text); tok_.special(id)) markers.push_back(id);
     auto grammar = std::make_unique<Grammar>();
-    grammar->init(tok_, model_->desc().vocab, eos_, markers);
+    grammar->init(tok_, grammar_vocab_, eos_, markers);
     grammar_ = std::move(grammar);
   }
   return *grammar_;
@@ -1135,8 +1135,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
   // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
   interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
-  if (unified_manifest_load_ && model_->drafters() > 0 && !model_->model_tree() &&
-      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto) {
+  const bool drafters_unnamed =
+      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto;
+  if (unified_manifest_load_ && model_->drafters() > 0 && !model_->model_tree() && drafters_unnamed) {
     const std::string why = model_->model_tree_refusal();
     interfaces::ModelOptions plain = mo;
     plain.drafter = "none";
@@ -1150,6 +1151,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       model_ = std::move(without);
     }
   }
+  // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
+  // they cost the model nothing on the GPU, against the model without them, which drafts with its MTP layer alone where
+  // it has one.  other_model: the one of the two not in model_.
+  const auto block_drafters_of = [](const interfaces::Model& m) {
+    std::string names;
+    for (int d = 0; d < m.drafters(); ++d)
+      if (std::string_view(m.drafter_name(d)) != interfaces::drafter_mode_word(interfaces::DrafterMode::kMtp))
+        names += (names.empty() ? "" : "+") + std::string(m.drafter_name(d));
+    return names;
+  };
+  std::unique_ptr<interfaces::Model> other_model;
+  if (unified_manifest_load_ && opt_.speculative && drafters_unnamed && !block_drafters_of(*model_).empty()) {
+    interfaces::ModelOptions without = mo;
+    without.block_drafters = false;
+    std::string why;
+    if (auto m = interfaces::open_model(file_, without, &why); m && m->model_tree()) other_model = std::move(m);
+  }
+  bool block_drafters_in = true;  // model_ has them
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   plan::SetupFacts facts;
@@ -1167,6 +1186,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   facts.draft_trees_given = opt_.draft_trees;
   facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
                                            model_->draft_trees_by_default() && !strata);
+  facts.block_drafters_offered = other_model != nullptr;
   plan::SetupSearch setups(plan::load_setups(facts), facts.ctx);
   // The K/V caches' method follows the setup: a tree round reads its context exactly, and 4-bit caches keep no copy.
   const auto configure_kv = [&](bool copy) {
@@ -1211,6 +1231,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (tok_.special(id) && std::find(eos_.begin(), eos_.end(), id) == eos_.end()) eos_.push_back(id);
   }
   model_max_new_ = file_.max_new_tokens();
+  grammar_vocab_ = model_->desc().vocab;
 
   // Token bytes, markers and stop ids are now fixed. Finish the CPU work before publishing the
   // engine, including on failed loads. An optional warm-up must not prevent serving plain text.
@@ -1221,6 +1242,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
+    if (setup->block_drafters != block_drafters_in) {
+      std::swap(model_, other_model);
+      block_drafters_in = setup->block_drafters;
+    }
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
     opt_ = opened_with;
     opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
@@ -1237,6 +1262,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!loaded) *err = setups.refusal();
   else if (const std::string reason = setups.reason(); !reason.empty())
     log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
+  if (loaded && !block_drafters_in)
+    log::info("flyx: drafter %s left out: it costs the model room on the GPU (naming it with --drafter keeps it)",
+              block_drafters_of(*other_model).c_str());
   if (vocab.valid()) {
     try {
       vocab.get();
@@ -2149,6 +2177,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
   // What the setup being opened does at the end of the context, for --auto (plan::SetupSearch::take).
   const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);
   load_quote_.end_ms = end.exec_ms;
+  load_quote_.end_off_gpu = plan::bytes_off_gpu(end);
   load_quote_.all_on_gpu = plan::holds_weights_and_kv(end) && on_gpu >= ctx;
   if (opt_.verbose) {
     const auto mib = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
@@ -3042,9 +3071,9 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     plan::WorkBatch work;
     pre_decode_plan = solve_load_decode(*out, /*weights_on_disk=*/true, &work);
-    if (pre_decode_plan.ok) {
+    if (pre_decode_plan.ok && pre_decode_plan.manifest) {
       load_quote_.start_ms = pre_decode_plan.exec_ms;
-      load_quote_.weights_on_gpu = plan::holds_every_weight(pre_decode_plan);
+      load_quote_.start_off_gpu = plan::bytes_off_gpu(pre_decode_plan);
     }
   }
   // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.

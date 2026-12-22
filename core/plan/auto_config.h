@@ -1,21 +1,23 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
-// through their low-bit copy, and the draft trees.  What the caller named is a condition, not a choice.  The rest is
-// computed from this machine and this model:
+// through their low-bit copy, the draft trees, and whether the block drafters nobody named are loaded.  What the
+// caller named is a condition, not a choice.  The rest is computed from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
 //      context it holds, what a round costs there, whether anything is left off the GPU);
-//   3. SetupSearch takes the first setup that leaves nothing off the GPU, else the best of all quoted.
+//   3. SetupSearch takes the first setup that leaves nothing off the GPU, else the best of all quoted.  A block drafter
+//      nobody named stays only where it costs the model nothing on the GPU: the same caches are quoted without it.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
 // A setup is fixed for the load and the same for every session and round, so speculation never changes the output
 // within it.  Two loads may take different setups (a drafter's bytes count in what fits): the log names the one taken,
-// and naming it (--kv, --kv-method) fixes it.
+// and naming it (--kv, --kv-method, --drafter) fixes it.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +84,7 @@ PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const Kv
 struct LoadSetup {
   KvSetup kv;
   bool draft_trees = false;
+  bool block_drafters = true;  // false: the model's block drafters (DFlash2, DSpark ...) left out
   bool operator==(const LoadSetup&) const = default;
 };
 std::string setup_name(const LoadSetup& setup);  // "FP8 K/V with draft trees"
@@ -99,24 +102,32 @@ struct SetupFacts {
   // Trees asked for, or on by default for the model's drafter (draft_trees_given: the caller said which).
   bool draft_trees = false;
   bool draft_trees_given = false;
+  // The model has block drafters nobody named (--drafter auto): every setup is also offered without them, which drafts
+  // with its MTP layer alone where it has one, and trees only where they were asked for.
+  bool block_drafters_offered = false;
 };
 struct SetupOption {
   LoadSetup setup;
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
-  bool needs_weights = false;  // taken only with every weight on the GPU: draft trees nobody asked for
-  std::string why;             // the measurement a lossier setup rests on; "" for the first
+  bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
+  bool drafters_offered = false;  // its block drafters stay only where they cost the model nothing (drafters_cost)
+  std::string why;                // the measurement a lossier setup rests on; "" for the first
 };
 std::vector<SetupOption> load_setups(const SetupFacts& facts,
                                      std::span<const PrecisionRecord> records = precision_records());
 
 // A setup opened and solved on this machine, no weight read.
 struct SetupQuote {
-  int ctx = 0;                 // the context it holds
-  int kv_on_gpu = 0;           // of them, the positions whose K/V is kept on the GPU where the setup splits it (copy)
-  double start_ms = 0;         // a decode round where a conversation starts, and
-  double end_ms = 0;           // where that context ends (0: not priced)
-  bool weights_on_gpu = true;  // where a conversation starts, every weight is on the GPU
-  bool all_on_gpu = true;      // where the context ends, every weight and all of the K/V is
+  int ctx = 0;          // the context it holds
+  int kv_on_gpu = 0;    // of them, the positions whose K/V is kept on the GPU where the setup splits it (copy)
+  double start_ms = 0;  // a decode round where a conversation starts, and
+  double end_ms = 0;    // where that context ends (0: not priced)
+  // What a round reads over the link or leaves to the CPU (plan::bytes_off_gpu) where a conversation starts, and
+  // where the context ends
+  uint64_t start_off_gpu = 0, end_off_gpu = 0;
+  // Where the context ends, every weight but the embedding table and all of the K/V are on the GPU
+  // (plan::holds_weights_and_kv)
+  bool all_on_gpu = true;
 };
 
 // The walk over a load's setups.  next() is the setup to open; the engine then says what came of it: take() with its
@@ -132,6 +143,9 @@ class SetupSearch {
 
   // ctx: the context asked for (SetupFacts::ctx).
   SetupSearch(std::vector<SetupOption> options, int ctx);
+  // What block drafters cost the model on the GPU: a setup `with` them against the same caches `without`, for the
+  // log; "" where nothing (a context as long, as many of its positions on the GPU, nothing more read over the link).
+  static std::string drafters_cost(const SetupQuote& with, const SetupQuote& without);
   const LoadSetup* next();  // null: none is left
   bool take(const SetupQuote& quote);
   void refuse(Refusal kind, std::string why);
@@ -149,9 +163,14 @@ class SetupSearch {
   struct Tried {
     size_t option = 0;
     SetupQuote quote;
+    std::string drafters_cost;  // where its block drafters were left out: what they would have cost
   };
   bool beats(const Tried& later, const Tried& best) const;
   bool more_to_try() const;
+  // Quoted: `tried`, or the setup with the block drafters (drafted_) where they cost the same caches nothing.
+  void enter(Tried tried);
+  // The same caches without the block drafters are not quoted: the setup with them stands.
+  void keep_drafted();
 
   std::vector<SetupOption> options_;
   int ctx_;
@@ -159,6 +178,8 @@ class SetupSearch {
   size_t at_ = 0;  // the option next() gives, options_.size() at the end
   std::vector<Tried> quoted_;
   size_t best_ = 0;  // of quoted_
+  // A setup whose block drafters leave something off the GPU, until the same caches are quoted without them.
+  std::optional<Tried> drafted_;
   bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered
   int opened_ = 0;
   std::string refusal_, left_out_;

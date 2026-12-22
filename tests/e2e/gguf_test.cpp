@@ -2689,6 +2689,14 @@ void dflash_file(const std::string& dir, const std::string& backend) {
     check(a == "mtp" && b == "mtp+dflash2" && c == "mtp+dflash2",
           "the drafters held unless named: the model file's MTP layer of its two (" + a + "), all (" + b +
               "), and with a drafter file beside it, its drafter too (" + c + ")");
+    // --auto's setups without the block drafters nobody named: the MTP layer drafts alone.
+    ModelFile both;
+    std::string err;
+    std::unique_ptr<interfaces::Model> without;
+    if (both.open(dir + "/tiny_gguf.gguf", &err) && both.add(drafter, &err, {}, ModelFile::CompanionRole::Drafter))
+      without = interfaces::open_model(both, {.drafter = "", .block_drafters = false}, &err);
+    const std::string held = without ? std::string(without->drafter()) : err;
+    check(held == "mtp", "without its block drafters, the MTP layer alone (" + held + ")");
   }
   std::string why = refusal(drafter, backend, {});
   check(why.find("a drafter alone, not a model") != std::string::npos, "a drafter file alone is no model (" + why + ")");

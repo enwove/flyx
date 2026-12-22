@@ -1048,14 +1048,21 @@ uint64_t RuntimeStateSnapshot::GraphRoom::lent(uint32_t round_graphs) const {
          ((round_graphs & FLYX_ROUND_GRAPHS_BATCH) ? 0 : left(batch, batch_taken));
 }
 
+uint64_t bytes_off_gpu(const UnifiedPlan& plan) {
+  uint64_t bytes = 0;
+  for (const ResourceObject& o : plan.manifest->objects) {
+    const Keep keep = o.id >= 0 && size_t(o.id) < plan.walk_plan.keep.size() ? plan.walk_plan.keep[size_t(o.id)]
+                                                                             : Keep::streamed;
+    const bool off = o.kind == ObjectKind::kv_exact ? keep == Keep::streamed || keep == Keep::host_read
+                     : is_weight_kind(o.kind) && o.kind != ObjectKind::embed_weights ? keep != Keep::resident
+                                                                                     : false;
+    if (off) bytes += o.bytes;
+  }
+  return bytes;
+}
+
 bool holds_weights_and_kv(const UnifiedPlan& plan) {
-  if (!holds_every_weight(plan) || plan.kv_indexed) return false;
-  if (!plan.manifest) return true;
-  return std::none_of(plan.manifest->objects.begin(), plan.manifest->objects.end(), [&](const ResourceObject& o) {
-    if (o.kind != ObjectKind::kv_exact || o.bytes == 0) return false;
-    const Keep keep = plan.walk_plan.keep[size_t(o.id)];
-    return keep == Keep::streamed || keep == Keep::host_read;
-  });
+  return plan.ok && plan.manifest && !plan.kv_indexed && bytes_off_gpu(plan) == 0;
 }
 
 UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanRequest& req, int64_t post_ctx,

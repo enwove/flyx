@@ -1726,8 +1726,8 @@ void test_drafter_experts_in_the_fallback() {
             std::to_string(held_share(zero, false)) + ")");
 }
 
-// What a layout says of the device to --auto (holds_every_weight, holds_weights_and_kv): the same model, its budget
-// room for all of it or for its dense weights and part of its experts.
+// What a layout says of the device (holds_every_weight; to --auto, holds_weights_and_kv and bytes_off_gpu): the same
+// model, its budget room for all of it or for its dense weights and part of its experts.
 void test_what_a_layout_holds() {
   MoeShape sh;
   sh.layers = 8;
@@ -1753,29 +1753,40 @@ void test_what_a_layout_holds() {
   const UnifiedPlan whole = solve(8 * kGiB);
   check(whole.ok && whole.manifest, "layout: the ample decode layout is solved: " + whole.error);
   check(holds_every_weight(whole), "layout: an ample budget holds every weight (embed and head included)");
-  check(holds_weights_and_kv(whole), "layout: and the K/V caches");
+  check(holds_weights_and_kv(whole), "layout: an ample budget holds every weight and the K/V caches");
+  check(whole.ok && whole.manifest && bytes_off_gpu(whole) == 0, "layout: a round reads nothing over the link");
 
   const UnifiedPlan part = solve(2200 * kMiB);
   check(part.ok && part.manifest, "layout: the tight decode layout is solved: " + part.error);
-  check(!holds_every_weight(part), "layout: a tight budget leaves weights off the device");
-  check(!holds_weights_and_kv(part), "layout: which is not all of it either");
+  check(!holds_every_weight(part) && !holds_weights_and_kv(part),
+        "layout: a tight budget leaves weights off the device");
+  check(part.ok && part.manifest && bytes_off_gpu(part) > 0, "layout: and its rounds read part over the link");
 
-  // A weight read in place leaves the weights in part; a K/V cache in host memory leaves them whole.
+  // A weight or a K/V cache read in place from host memory is off the device; the embedding table there costs nothing.
   if (whole.ok && whole.manifest) {
-    int dense = -1, kv = -1;
+    int dense = -1, kv = -1, embed = -1;
     for (const auto& o : whole.manifest->objects) {
       if (dense < 0 && o.kind == ObjectKind::dense_weights && o.bytes) dense = o.id;
       if (kv < 0 && o.kind == ObjectKind::kv_exact && o.bytes) kv = o.id;
+      if (embed < 0 && o.kind == ObjectKind::embed_weights && o.bytes) embed = o.id;
     }
-    check(dense >= 0 && kv >= 0, "layout: the manifest has a dense weight and a K/V cache");
-    if (dense >= 0 && kv >= 0) {
+    check(dense >= 0 && kv >= 0 && embed >= 0,
+          "layout: the manifest has a dense weight, a K/V cache and the embedding table");
+    if (dense >= 0 && kv >= 0 && embed >= 0) {
+      const auto bytes = [&](int id) { return whole.manifest->objects[size_t(id)].bytes; };
       UnifiedPlan host_dense = whole;
       host_dense.walk_plan.keep[size_t(dense)] = Keep::host_read;
-      check(!holds_every_weight(host_dense), "layout: a dense layer read from host memory is off the device");
+      check(!holds_every_weight(host_dense) && !holds_weights_and_kv(host_dense) &&
+                bytes_off_gpu(host_dense) == bytes(dense),
+            "layout: a dense layer read from host memory is off the device, read over the link");
       UnifiedPlan host_kv = whole;
       host_kv.walk_plan.keep[size_t(kv)] = Keep::host_read;
-      check(holds_every_weight(host_kv) && !holds_weights_and_kv(host_kv),
+      check(holds_every_weight(host_kv) && !holds_weights_and_kv(host_kv) && bytes_off_gpu(host_kv) == bytes(kv),
             "layout: a K/V cache read from host memory is no weight, and is off the device");
+      UnifiedPlan host_embed = whole;
+      host_embed.walk_plan.keep[size_t(embed)] = Keep::host_read;
+      check(holds_weights_and_kv(host_embed) && bytes_off_gpu(host_embed) == 0,
+            "layout: the embedding table in host memory costs a round nothing");
     }
     // Without a manifest, the layer summary: an expert of a layer off the device leaves the model in part.
     UnifiedPlan summary = whole;
@@ -1790,7 +1801,7 @@ void test_what_a_layout_holds() {
     check(holds_every_weight(indexed) && !holds_weights_and_kv(indexed), "layout: a low-bit copy is not the K/V");
     UnifiedPlan failed = whole;
     failed.ok = false;
-    check(!holds_every_weight(failed), "layout: a plan not solved holds no weight");
+    check(!holds_every_weight(failed) && !holds_weights_and_kv(failed), "layout: a plan not solved holds nothing");
   }
 }
 

@@ -216,8 +216,8 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       // choosing between them every round is measured there).
       const bool own_mtp = has.mtp && !has.mtp_beside, own_block = has_block && !has.block_beside;
       mtp = has.mtp_beside || own_mtp;
-      block = has.block_beside || (own_block && !own_mtp);
-      dspark_gguf = has.dspark_gguf;  // always a file of its own
+      block = o.block_drafters && (has.block_beside || (own_block && !own_mtp));
+      dspark_gguf = o.block_drafters && has.dspark_gguf;  // always a file of its own
       break;
     }
     case interfaces::DrafterMode::kNone: break;

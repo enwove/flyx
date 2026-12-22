@@ -83,9 +83,8 @@ struct DrafterSources {
 // named; "all": every one it has; none named: every drafter given in a file of
 // its own, and of the model file's own the MTP layer if it has one, else its
 // block drafter (a file with both keeps the one measured faster on it, until
-// choosing between them is measured there); none when the options say so.
-// EAGLE-4 and a DSpark GGUF both given
-// are refused unless one is named.
+// choosing between them is measured there), the MTP layer alone without block drafters (ModelOptions::block_drafters);
+// none when the options say so.  EAGLE-4 and a DSpark GGUF both given are refused unless one is named.
 bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
 
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().

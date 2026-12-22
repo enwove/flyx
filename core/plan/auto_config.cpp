@@ -77,16 +77,20 @@ PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const Kv
 }
 
 std::string setup_name(const LoadSetup& setup) {
-  return kv_name(setup.kv) + (setup.draft_trees ? " with draft trees" : "");
+  return kv_name(setup.kv) + (setup.draft_trees ? " with draft trees" : "") +
+         (setup.block_drafters ? "" : ", no block drafter");
 }
 
 std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const PrecisionRecord> records) {
   std::vector<SetupOption> out;
   const bool trees_optional = facts.draft_trees && !facts.draft_trees_given;
+  const bool offered = facts.block_drafters_offered;
   const auto add = [&](KvSetup kv, bool fallback, const std::string& why) {
     // A tree round reads its context exactly.
-    if (facts.draft_trees && !kv.copy) out.push_back({{kv, true}, fallback, trees_optional, why});
-    if (!facts.draft_trees || trees_optional) out.push_back({{kv, false}, fallback, false, why});
+    if (facts.draft_trees && !kv.copy) out.push_back({{kv, true}, fallback, trees_optional, offered, why});
+    if (!facts.draft_trees || trees_optional) out.push_back({{kv, false}, fallback, false, offered, why});
+    if (offered && !(facts.draft_trees_given && kv.copy))
+      out.push_back({{kv, facts.draft_trees_given, false}, fallback, false, false, why});
   };
   // Those that lose precision, allowed by their measured loss, in order of it, the least first: SetupSearch takes a
   // later setup over one before it only for a longer context or faster rounds, which pay for the precision it gives.
@@ -118,6 +122,7 @@ bool SetupSearch::more_to_try() const {
 
 const LoadSetup* SetupSearch::next() {
   if (state_ != State::kSearching) return nullptr;
+  if (at_ == options_.size()) keep_drafted();
   if (at_ == options_.size() && quoted_.empty()) return state_ = State::kFailed, nullptr;
   if (at_ == options_.size()) state_ = State::kReopening;
   open_ = true;
@@ -125,10 +130,29 @@ const LoadSetup* SetupSearch::next() {
   return &options_[state_ == State::kReopening ? quoted_[best_].option : at_].setup;
 }
 
+std::string SetupSearch::drafters_cost(const SetupQuote& with, const SetupQuote& without) {
+  const auto mib = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
+  if (with.ctx * (1 + kLongerCtx) < without.ctx)
+    return text("a context of %d tokens, %d without them", with.ctx, without.ctx);
+  if (with.kv_on_gpu * (1 + kLongerCtx) < without.kv_on_gpu)
+    return text("%d positions of the K/V on the GPU, %d without them", with.kv_on_gpu, without.kv_on_gpu);
+  if (with.start_off_gpu > without.start_off_gpu)
+    return text("%.0f MiB more read over the link a round where a conversation starts",
+                mib(with.start_off_gpu - without.start_off_gpu));
+  if (with.end_off_gpu > without.end_off_gpu)
+    return text("%.0f MiB more read over the link a round where the context ends",
+                mib(with.end_off_gpu - without.end_off_gpu));
+  return "";
+}
+
 bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const double ctx = later.quote.ctx, held = best.quote.ctx;
   if (ctx > held * (1 + kLongerCtx)) return true;
   if (held > ctx * (1 + kLongerCtx)) return false;
+  // Block drafters kept cost the model nothing (drafters_cost), and a round with them is no round without them: the
+  // one that drafts with them.
+  const bool drafts = options_[later.option].setup.block_drafters;
+  if (drafts != options_[best.option].setup.block_drafters) return drafts;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
   return ms > 0 && ms < least * (1 - kFasterRound);
 }
@@ -137,22 +161,52 @@ bool SetupSearch::take(const SetupQuote& quote) {
   open_ = false;
   if (state_ == State::kReopening) return state_ = State::kChosen, true;
   const SetupOption& option = options_[at_];
-  if (option.needs_weights && !quote.weights_on_gpu) {
-    left_out_ = "draft trees left out: beside them part of the weights is off the GPU";
+  if (option.needs_weights && quote.start_off_gpu) {
+    left_out_ = "draft trees left out: beside them part of the model is read over the link";
     ++at_;
     return false;
   }
-  quoted_.push_back({at_, quote});
-  if (beats(quoted_.back(), quoted_[best_])) best_ = quoted_.size() - 1;
-  // The same caches' other setups (no draft trees) give nothing this one has not.
+  // Block drafters that leave anything off the GPU: the same caches are quoted without them, the next of them.
+  if (option.drafters_offered && !(quote.all_on_gpu && quote.ctx >= ctx_)) {
+    drafted_ = Tried{at_, quote, ""};
+    do ++at_;
+    while (at_ < options_.size() && options_[at_].drafters_offered);
+    return false;
+  }
+  enter({at_, quote, ""});
+  const Tried& entry = quoted_.back();
+  // The same caches' other setups (no draft trees, no block drafters) give nothing this one has not.
   size_t rest = at_ + 1;
   while (rest < options_.size() && options_[rest].setup.kv == option.setup.kv) ++rest;
   options_.erase(options_.begin() + std::ptrdiff_t(at_ + 1), options_.begin() + std::ptrdiff_t(rest));
-  const bool nothing_to_gain = quote.all_on_gpu && quote.ctx >= ctx_;
-  if (best_ + 1 == quoted_.size() && (nothing_to_gain || !more_to_try())) return state_ = State::kChosen, true;
+  // Short of its block drafters, a lossier setup may hold them.
+  const bool nothing_to_gain =
+      entry.quote.all_on_gpu && entry.quote.ctx >= ctx_ && options_[entry.option].setup.block_drafters;
+  if (best_ + 1 == quoted_.size() && (nothing_to_gain || !more_to_try())) {
+    if (entry.option == at_) return state_ = State::kChosen, true;
+    at_ = options_.size();  // with its block drafters, opened before this one: next() opens it again
+    return false;
+  }
   do ++at_;
   while (at_ < options_.size() && options_[at_].fallback);
   return false;
+}
+
+void SetupSearch::enter(Tried tried) {
+  if (drafted_) {  // `tried` holds the same caches without the block drafters
+    tried.drafters_cost = drafters_cost(drafted_->quote, tried.quote);
+    if (tried.drafters_cost.empty()) tried = *drafted_;
+    drafted_.reset();
+  }
+  quoted_.push_back(std::move(tried));
+  if (beats(quoted_.back(), quoted_[best_])) best_ = quoted_.size() - 1;
+}
+
+void SetupSearch::keep_drafted() {
+  if (!drafted_) return;
+  quoted_.push_back(*drafted_);
+  drafted_.reset();
+  if (beats(quoted_.back(), quoted_[best_])) best_ = quoted_.size() - 1;
 }
 
 void SetupSearch::refuse(Refusal kind, std::string why) {
@@ -165,12 +219,17 @@ void SetupSearch::refuse(Refusal kind, std::string why) {
   }
   const LoadSetup setup = options_[at_].setup;
   left_out_ = (kind == Refusal::kFormat ? kv_name(setup.kv) : setup_name(setup)) + " left out: " + why;
+  keep_drafted();
   ++at_;
-  // A format refused takes all its setups with it, and its fallback comes next; else the fallback has nothing to add.
+  // A format refused takes all its setups with it (with block drafters: those that load them), and its fallback comes
+  // next; else the fallback has nothing to add.
   const auto left = options_.begin() + std::ptrdiff_t(at_);
   if (kind == Refusal::kFormat)
     options_.erase(std::remove_if(left, options_.end(),
-                                  [&](const SetupOption& o) { return o.setup.kv.format == setup.kv.format; }),
+                                  [&](const SetupOption& o) {
+                                    return o.setup.kv.format == setup.kv.format &&
+                                           (o.setup.block_drafters || !setup.block_drafters);
+                                  }),
                    options_.end());
   else
     while (at_ < options_.size() && options_[at_].fallback && options_[at_].setup.kv != setup.kv) ++at_;
@@ -186,6 +245,7 @@ std::string SetupSearch::reason() const {
   const Tried& best = quoted_[best_];
   std::string line = setup_name(options_[best.option].setup) + " (" + quote_text(best) + ")";
   if (!options_[best.option].why.empty()) line += ", " + options_[best.option].why;
+  if (!best.drafters_cost.empty()) line += ", block drafters left out: with them " + best.drafters_cost;
   for (size_t i = 0; i < quoted_.size(); ++i)
     if (i != best_) line += "; " + setup_name(options_[quoted_[i].option].setup) + ": " + quote_text(quoted_[i]);
   if (!left_out_.empty()) line += "; " + left_out_;
