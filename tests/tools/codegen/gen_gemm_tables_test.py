@@ -266,6 +266,11 @@ n = 10304
 k = 2688
 rows = [128, 1048576]
 
+[[q4_0_pass]]
+n = 15360
+k = 3840
+rows = [192, 1048576]
+
 [[iq4_nl_pass]]
 n = 10304
 k = 2688
@@ -278,11 +283,12 @@ check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024,
       and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
       and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"]
       and entries(text, "kQ5_0Pass") == ["{0, 10304, 2688, 128, 1048576}"]
+      and entries(text, "kQ4_0Pass") == ["{0, 15360, 3840, 192, 1048576}"]
       and entries(text, "kIq4NlPass") == ["{0, 10304, 2688, 96, 1048576}"],
       "a table's prompt-pass shapes, its own alone (none for the table that inherits it)", err)
 text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
 check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles",
-                                                          "Q5_0Pass", "Iq4NlPass")),
+                                                          "Q5_0Pass", "Q4_0Pass", "Iq4NlPass")),
       "no table's prompt-pass shapes: no rule", err)
 for before, after, error in [
     ("window = 0", "window = 1024", "overlapping rel_flash_heads range"),
@@ -303,6 +309,8 @@ for before, after, error in [
     ("n = 6528", "n = 512", "n >= 1024"),
     ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),
     ("n = 10304", "n = 1000", "q5_0_pass takes n >= 1024"),
+    ("n = 15360", "n = 1000", "q4_0_pass takes n >= 1024"),
+    ("k = 3840", "k = 3872", "q4_0_pass takes n >= 1024 and k % 64 == 0"),
     ("rows = [96, 1048576]", "rows = [16, 1048576]", "within 17.."),
     ("k = 2688", "k = 2752", "k % 128 == 0"),
     ("rows = [128, 1048576]", "rows = [16, 1048576]", "within 17.."),

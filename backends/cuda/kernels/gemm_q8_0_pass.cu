@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Prefill passes of many rows on Q8_0, Q5_0 and IQ4_NL weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit for bit, on
-// tiles that keep the tensor cores busier.  Every output takes, for each block of 32 values of K in order, the exact
-// integer sum of its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from zero again at
-// each run of K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0, + run 1,
-// ...): what k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of the two
-// kernels a pass takes (numerics.md C and K).  A linear's bias, where the caller gives one, is added onto y after the
-// last run in the same epilogue (BIAS, the kernel's instance of its own): y = (... + run n) + b, the float32 add
-// add_bias makes after the GEMM.
+// Prefill passes of many rows on Q8_0, Q5_0, Q4_0 and IQ4_NL weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit
+// for bit, on tiles that keep the tensor cores busier.  Every output takes, for each block of 32 values of K in order,
+// the exact integer sum of its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from
+// zero again at each run of K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0,
+// + run 1, ...): what k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of
+// the two kernels a pass takes (numerics.md C and K).  A linear's bias, where the caller gives one, is added onto y
+// after the last run in the same epilogue (BIAS, the kernel's instance of its own): y = (... + run n) + b, the float32
+// add add_bias makes after the GEMM.
 //
 // A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K in NS stages:
 // the rows (int8 [M][K]) and the weights' codes (int8 [N][K]) by cp.async, 16-byte chunks of a row swizzled by its
@@ -20,6 +20,13 @@
 // PRO 6000, gpt-oss-20b's QKV (N 5120, K 2880) and O (N 2880, K 4096) projections: at 8192 rows the pass reads L2 at
 // about 80% of its throughput, so the tile is the most the registers hold (512 threads, 124 registers; 256 x 128
 // spills); the mbarriers 5 to 12% faster than a barrier a span at 4096 to 16384 rows.
+//
+// The order of the tiles (pass_band; it moves no bit, every tile's sums are its own): the column tiles fastest, a
+// tile of rows against every weight before the next, while the weights stay in the L2 from one tile of rows to the
+// next; weights the L2 does not hold would come from memory again every 128 rows, so their pass goes by bands, as
+// many tiles of rows as the L2 keeps (gemm_blocks_q8_band_tiles) against every column tile, a column tile's rows of
+// the band in consecutive blocks: the weights from memory once a band.  The grid says it: x a band's tiles of rows, y
+// the column tiles, z the bands.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +34,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
@@ -43,17 +51,20 @@ namespace {
 
 constexpr int kQ8Window = 256;  // k_gemm_blocks_q8's window: runs start at multiples of it
 
-// B's 16-byte chunks of a column and a span: Q8_0's codes, or Q5_0's / IQ4_NL's packed blocks (20 / 16 bytes each,
-// whole spans only: K % 128 == 0), decoded by the lane that multiplies them.  Q5_0's 80-byte rows are 20 banks apart:
-// 8 columns' words of one block and quarter never share a bank; IQ4_NL's 64-byte rows swizzle chunk c to
-// c ^ (r & 3) ^ ((r >> 2) & 1), spreading all 8 columns x 4 word lanes across all 32 banks with zero conflicts.
+// B's 16-byte chunks of a column and a span: Q8_0's codes, or Q5_0's / Q4_0's / IQ4_NL's packed blocks (20 / 16 / 16
+// bytes each), decoded by the lane that multiplies them.  The packed types' spans are copied whole (K % 128 == 0),
+// but in the kernel's PART instances, Q4_0's: a block of 16 bytes is a chunk, so a last span of fewer than SU blocks
+// copies its own alone (K in whole blocks; the instance of its own, because the copies' test a span costs the whole
+// spans' passes 3 to 5%: RTX 5080, Gemma 4 12B's projections at 128 to 8192 rows).  Q5_0's 80-byte rows are 20 banks
+// apart: 8 columns' words of one block and quarter never share a bank; Q4_0's and IQ4_NL's 64-byte rows swizzle chunk
+// c to c ^ (r & 3) ^ ((r >> 2) & 1), spreading all 8 columns x 4 word lanes across all 32 banks with zero conflicts.
 template <class F, int SU>
 constexpr int kPassChunks = std::is_same_v<F, FQ8_0> ? SU * 2 : SU * F::kStride / 16;
 
 template <class F>
 __device__ __forceinline__ int b_chunk_swizzle(int r, int c) {
   if constexpr (std::is_same_v<F, FQ5_0>) return c;
-  else if constexpr (std::is_same_v<F, FIQ4_NL>) return c ^ (r & 3) ^ ((r >> 2) & 1);
+  else if constexpr (std::is_same_v<F, FIQ4_NL> || std::is_same_v<F, FQ4_0>) return c ^ (r & 3) ^ ((r >> 2) & 1);
   else return c ^ (r & 7);
 }
 
@@ -105,7 +116,7 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
   }
 }
 
-template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
                      int N, int K, float* y, int ldy, int M, int accumulate, int runs,
@@ -119,8 +130,10 @@ __global__ void __launch_bounds__(32 * WM * WN)
   static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
   static constexpr bool PACKED = !std::is_same_v<F, FQ8_0>;
   constexpr int CHB = kPassChunks<F, SU>, ROWB = 16 * CHB;
-  static_assert(!PACKED || ((std::is_same_v<F, FQ5_0> || std::is_same_v<F, FIQ4_NL>) && SU * F::kStride % 16 == 0),
+  static_assert(!PACKED || ((std::is_same_v<F, FQ5_0> || std::is_same_v<F, FQ4_0> || std::is_same_v<F, FIQ4_NL>) &&
+                            SU * F::kStride % 16 == 0),
                 "the weights' chunks");
+  static_assert(!PART || (PACKED && F::kStride == 16), "a last span's own blocks: a chunk a block");
   static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
   static_assert(SU >= 3 && kQ8Window / 32 % SU == 0, "three parts of staging; runs end with a span");
   using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
@@ -130,7 +143,10 @@ __global__ void __launch_bounds__(32 * WM * WN)
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WN, wn = warp % WN;
   const int g = lane >> 2, t = lane & 3;
-  const int m0 = int(blockIdx.y) * BM, n0 = int(blockIdx.x) * BN;  // the column tiles fastest
+  // Bands (z) of gridDim.x tiles of rows, each against every column tile (y) before the next band; in a band a column
+  // tile's rows (x) are consecutive blocks.  A band of one tile: the column tiles fastest.
+  const int m0 = (int(blockIdx.z) * int(gridDim.x) + int(blockIdx.x)) * BM, n0 = int(blockIdx.y) * BN;
+  if (m0 >= M) return;  // the last band's tiles past the rows
   const int units = K >> 5, spans = (units + SU - 1) / SU;
   float acc[MI][NI][4];
 #pragma unroll
@@ -192,7 +208,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
       for (int i = 0; i < RB; ++i)
         if (BN * CHB % NTH == 0 || b_c[i] < 2 * CHB)
-          cp_async16(&S.b[0][0] + b_dst[i], b_src[i] + size_t(ROWB) * j, b_c[i] < (PACKED ? CHB : 2 * n_s));
+          cp_async16(&S.b[0][0] + b_dst[i], b_src[i] + size_t(ROWB) * j,
+                     b_c[i] < (!PACKED ? 2 * n_s : PART ? n_s : CHB));
     }
   };
   auto store_fw = [&](int j) {  // the weight scales part 0 loaded, as float32
@@ -318,6 +335,9 @@ __global__ void __launch_bounds__(32 * WM * WN)
           if constexpr (std::is_same_v<F, FQ5_0>) {
             const int8_t* blk = &S.b[r][s * F::kStride];
             fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t, 0x10101010u, bf[ni]);
+          } else if constexpr (std::is_same_v<F, FQ4_0>) {
+            const int8_t* blk = &S.b[r][16 * b_chunk_swizzle<FQ4_0>(r, s)];
+            fragment_of_nibbles(reinterpret_cast<const uint8_t*>(blk), t, 0x08080808u, bf[ni]);
           } else {
             const int8_t* blk = &S.b[r][16 * b_chunk_swizzle<FIQ4_NL>(r, s)];
             fragment_of_iq4_nl(reinterpret_cast<const uint8_t*>(blk), t, bf[ni]);
@@ -382,16 +402,45 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #endif
 }
 
-template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
+// The share of the L2, in eighths, the weights and a wave's own may take for the weights to stay in it from one tile
+// of rows to the next: a cache's placement keeps less than its size.  RTX 5080 (L2 of 64 MiB), Q4_0 with K 3840 at
+// 8192 rows (cuda_bench passbands), the column tiles fastest against the bands: the two equal with 0.84 of the L2
+// taken (N 20480: 7431 and 7432 us), the bands 8% faster with 0.97 (N 24576: 9656 and 8889) and 16% with 1.17
+// (N 30720: 13193 and 11141).
+constexpr int kPassL2Eighths = 7;
+
+// The most tiles of rows a band of the pass (the header has the two orders).  The column tiles fastest (1), the
+// blocks read the whole of the weights between two reads of one of them, with a wave's outputs and tiles of rows: the
+// weights stay in the L2 where all of that is within kPassL2Eighths of it.  Otherwise gemm_blocks_q8_band_tiles' band,
+// the most rows the L2 keeps beside a wave's weights and outputs.
+inline int pass_band(int dtype, int N, int K, int rows, int bm, int bn, int slots) {
+  const int m_tiles = ceil_div(rows, bm), n_tiles = ceil_div(N, bn);
+  const size_t l2 = device_l2_cache_bytes();
+  if (m_tiles < 2 || n_tiles < 2 || l2 == 0) return 1;
+  const BlockLayout w = blocks_layout(dtype);
+  const size_t weights = size_t(N) * (K / w.values) * (w.stride + w.scales * sizeof(uint16_t));
+  const size_t rows_tile = bm * (size_t(K) + (K / 32) * sizeof(float));
+  const size_t wave =
+      size_t(1 + ceil_div(slots - 1, n_tiles)) * rows_tile + 2 * size_t(slots) * bm * bn * sizeof(float);
+  if (weights + wave <= l2 / 8 * kPassL2Eighths) return 1;
+  const int band = gemm_blocks_q8_band_tiles(dtype, n_tiles, K, bm, bn, slots, 0);
+  return band > 1 ? std::min(band, m_tiles) : 1;
+}
+
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART = false>
 void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const float* bias,
-                const Launch& L) {
+                int band, const Launch& L) {
   using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
-  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, BIAS>;
+  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, BIAS, PART>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
+  static const int slots = resident_blocks(kernel, 32 * WM * WN, sizeof(S_t));
   const Scratch& sc = scratch(L);
-  launch_dependent_smem(kernel, dim3(ceil_div(W.rows, BN), ceil_div(rows, BM)), dim3(32 * WM * WN), sizeof(S_t), L,
-                        static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
+  // the tiles of rows in bands of the same height, as few as hold `most` tiles each
+  const int m_tiles = ceil_div(rows, BM), most = band > 0 ? band : pass_band(F::kDtype, W.rows, K, rows, BM, BN, slots);
+  const int bands = ceil_div(m_tiles, most);
+  launch_dependent_smem(kernel, dim3(ceil_div(m_tiles, bands), ceil_div(W.rows, BN), bands), dim3(32 * WM * WN),
+                        sizeof(S_t), L, static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
                         reinterpret_cast<const int8_t*>(W.data), W.scales, W.rows, K, y, ldy, rows, int(accumulate),
                         runs, bias);
 }
@@ -415,29 +464,36 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows) {
   if (!W.q8 || W.rows < 1024) return false;
   if (W.dtype == FLYX_DT_GGML_Q5_0) return K % 128 == 0 && q5_0_pass(tuning, W.rows, K, rows);
+  if (W.dtype == FLYX_DT_GGML_Q4_0) return K % 64 == 0 && q4_0_pass(tuning, W.rows, K, rows);
   if (W.dtype == FLYX_DT_GGML_IQ4_NL) return K % 128 == 0 && iq4_nl_pass(tuning, W.rows, K, rows);
   return W.dtype == FLYX_DT_GGML_Q8_0 && rows >= gemm_tuning_q8_0_pass_rows(tuning) && K % 64 == 0;
 }
 
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L, int mbar,
-                    int runs, const float* bias) {
+                    int runs, const float* bias, int band) {
   const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
   if (mb && !sm90_or_newer()) throw std::runtime_error("gemm_q8_0_pass: stages handed over by mbarriers need sm_90");
-  if (W.dtype != FLYX_DT_GGML_Q8_0 &&
-      ((W.dtype != FLYX_DT_GGML_Q5_0 && W.dtype != FLYX_DT_GGML_IQ4_NL) || K % 128 != 0))
-    throw std::runtime_error("gemm_q8_0_pass: Q8_0 weights, or Q5_0/IQ4_NL with K a multiple of 128");
+  const bool spans = W.dtype == FLYX_DT_GGML_Q5_0 || W.dtype == FLYX_DT_GGML_IQ4_NL;  // whole ones: K % 128 == 0
+  if (W.dtype != FLYX_DT_GGML_Q8_0 && W.dtype != FLYX_DT_GGML_Q4_0 && !(spans && K % 128 == 0))
+    throw std::runtime_error("gemm_q8_0_pass: Q8_0 or Q4_0 weights, or Q5_0/IQ4_NL with K a multiple of 128");
   const int n_runs = runs > 0 ? std::min(runs, (K + kQ8Window - 1) / kQ8Window)
                               : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   auto go = [&](auto mbar_tag, auto bias_tag) {
     if (W.dtype == FLYX_DT_GGML_Q5_0)
       launch_cfg<FQ5_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
-                                                                              bias, L);
+                                                                              bias, band, L);
+    else if (W.dtype == FLYX_DT_GGML_Q4_0 && K % 128 == 0)
+      launch_cfg<FQ4_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
+                                                                              bias, band, L);
+    else if (W.dtype == FLYX_DT_GGML_Q4_0)
+      launch_cfg<FQ4_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value, true>(W, K, y, ldy, rows, accumulate,
+                                                                                    n_runs, bias, band, L);
     else if (W.dtype == FLYX_DT_GGML_IQ4_NL)
       launch_cfg<FIQ4_NL, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
-                                                                                bias, L);
+                                                                                bias, band, L);
     else
       launch_cfg<FQ8_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
-                                                                              bias, L);
+                                                                              bias, band, L);
   };
   if (mb && bias) go(std::true_type{}, std::true_type{});
   else if (mb) go(std::true_type{}, std::false_type{});

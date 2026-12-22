@@ -89,11 +89,13 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   return {dp, ds, dtype, rows};
 }
 
-// Q5_0 and IQ4_NL weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]] / [[iq4_nl_pass]]): the float64
-// reference, and k_gemm_blocks_q8's bits from every configuration at the shape's runs of K and at three, written and
-// onto y, with either hand-over of the stages, a bias in the epilogue or after it; a last tile of columns and of rows
-// part full, an odd count of columns into rows of an odd ldy from a y off 8 bytes, K of one span.  K past whole spans
-// is refused.
+// Q5_0, Q4_0 and IQ4_NL weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]] / [[q4_0_pass]] /
+// [[iq4_nl_pass]]): the float64 reference, and k_gemm_blocks_q8's bits from every configuration at the shape's runs of
+// K and at three, written and onto y, with either hand-over of the stages, a bias in the epilogue or after it, the
+// tiles in every order (the column tiles fastest, bands of 2 and of 3 tiles of rows: whole bands and a last one part
+// full); a last tile of columns and of rows part full, an odd count of columns into rows of an odd ldy from a y off 8
+// bytes, K of one span.  K past whole spans: Q4_0's last span of two blocks and of one (its 16-byte blocks are whole
+// chunks), refused for Q5_0 and IQ4_NL.
 void q5_0_pass_cases() {
   seed("q5_0_pass");
   std::vector<int> handovers{0};
@@ -101,9 +103,12 @@ void q5_0_pass_cases() {
   struct Case {
     int n, k, ldy, off, rows;
   };
-  for (const int dtype : {int(FLYX_DT_GGML_Q5_0), int(FLYX_DT_GGML_IQ4_NL)}) {
+  for (const int dtype : {int(FLYX_DT_GGML_Q5_0), int(FLYX_DT_GGML_Q4_0), int(FLYX_DT_GGML_IQ4_NL)}) {
     const BlockType& bt = block_type(dtype);
-    for (const Case& c : {Case{1320, 2688, 1320, 0, 600}, Case{1031, 128, 1033, 1, 300}}) {
+    const bool part_spans = dtype == FLYX_DT_GGML_Q4_0;
+    std::vector<Case> cases{{1320, 2688, 1320, 0, 600}, {1031, 128, 1033, 1, 300}};
+    if (part_spans) cases.insert(cases.end(), {{1160, 2112, 1160, 0, 300}, {1031, 416, 1033, 1, 200}});
+    for (const Case& c : cases) {
     const auto file = random_blocks(bt, size_t(c.n) * c.k / 32);
     flyx_tensor_view view{};
     view.dtype = bt.dtype;
@@ -130,10 +135,10 @@ void q5_0_pass_cases() {
     };
     const std::string tag = std::string(bt.name) + " pass tiles, " + std::to_string(c.rows) + " rows " +
                             std::to_string(c.n) + "x" + std::to_string(c.k);
-    bool bits = true, biased = true;
+    bool bits = true, biased = true, orders = true;
     for (const int runs : {0, 3})
       for (const bool acc : {false, true}) {
-        const Vec ref = after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, 0, runs); });
+        const Vec ref = after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, 0, runs, nullptr, 1); });
         if (!acc && !runs) {
           Vec got(want.size());
           for (int r = 0; r < c.rows; ++r)
@@ -152,20 +157,29 @@ void q5_0_pass_cases() {
         for (const int mbar : handovers) {
           bits = bits && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs); }) == ref;
           biased = biased && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, db); }) == ref_b;
+          for (const int band : {2, 3}) {
+            orders = orders &&
+                     after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, nullptr, band); }) == ref;
+            orders = orders &&
+                     after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, db, band); }) == ref_b;
+          }
         }
       }
     std::printf("  %-4s %s: k_gemm_blocks_q8's bits, either hand-over, onto y or not\n", bits ? "ok" : "FAIL",
                 tag.c_str());
     std::printf("  %-4s %s: a bias in the GEMM, the GEMM then add_bias's bits\n", biased ? "ok" : "FAIL", tag.c_str());
-    g_fail += !bits + !biased;
-    bool refused = false;
-    try {
-      gemm_q8_0_pass(W, c.k - 64, y, c.ldy, c.rows, false, TL);
-    } catch (const std::runtime_error&) {
-      refused = true;
+    std::printf("  %-4s %s: the same bits in bands of 2 and of 3 tiles of rows\n", orders ? "ok" : "FAIL", tag.c_str());
+    g_fail += !bits + !biased + !orders;
+    if (!part_spans) {
+      bool refused = false;
+      try {
+        gemm_q8_0_pass(W, c.k - 64, y, c.ldy, c.rows, false, TL);
+      } catch (const std::runtime_error&) {
+        refused = true;
+      }
+      std::printf("  %-4s %s: K past whole spans refused\n", refused ? "ok" : "FAIL", tag.c_str());
+      g_fail += !refused;
     }
-    std::printf("  %-4s %s: K past whole spans refused\n", refused ? "ok" : "FAIL", tag.c_str());
-    g_fail += !refused;
     for (void* p : {static_cast<void*>(dx), static_cast<void*>(db), static_cast<void*>(buf),
                     static_cast<void*>(const_cast<uint8_t*>(W.data)),
                     static_cast<void*>(const_cast<uint16_t*>(W.scales))})
@@ -364,7 +378,8 @@ void q8_0_tma_cases() {
   }
 }
 
-// Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
+// Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on), its tiles in either
+// order (the column tiles fastest, bands of tiles of rows); runs of K forced to 3
 // and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
 // added a column at a time); the passes either side of each tuning table's rows (q8_0_pass), under its options.
 void test_q8_0_pass() {
@@ -435,16 +450,18 @@ void test_q8_0_pass() {
     g_fail += !refused;
   }
   bool hands = true;
-  for (int mbar : handovers) {
-    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
-    gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar);
-    hands = hands && down(dy, want.size()) == got;
-    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
-                  cudaMemcpyHostToDevice));
-    gemm_q8_0_pass(W, K, dy, N, R, true, TL, mbar);
-    hands = hands && down(dy, want.size()) == got_acc;
-  }
-  std::printf("  %-4s Q8_0 600 rows: the stages handed over by a barrier a span%s, the same bits, onto y or not\n",
+  for (int mbar : handovers)
+    for (int band : {0, 1, 2, 3}) {  // the tiles in the launcher's order, the column tiles fastest, in bands
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar, 0, nullptr, band);
+      hands = hands && down(dy, want.size()) == got;
+      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                    cudaMemcpyHostToDevice));
+      gemm_q8_0_pass(W, K, dy, N, R, true, TL, mbar, 0, nullptr, band);
+      hands = hands && down(dy, want.size()) == got_acc;
+    }
+  std::printf("  %-4s Q8_0 600 rows: the stages handed over by a barrier a span%s, the tiles in bands of rows or the "
+              "columns fastest: the same bits, onto y or not\n",
               hands ? "ok" : "FAIL", handovers.size() > 1 ? " and by mbarriers" : "");
   g_fail += !hands;
   // runs of K forced to 3 and 5 (of K's 12 windows): k_gemm_blocks_q8's bits at those runs, every configuration's
