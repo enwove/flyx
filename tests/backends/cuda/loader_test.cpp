@@ -32,6 +32,7 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -4713,6 +4714,35 @@ void decode_once_quote_dry_sizing() {
           "the staging steps in at gate|up's 385 rows, once");
 }
 
+// The layers whose prompt passes copy their experts (paged_pass_gather_layer) are the ones the planner prices as copies
+// (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER), a sequence reserves the ring for whatever layout is bound as it is
+// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters, whose GEMMs run without the
+// group tables.
+void pass_gather_layer_rule() {
+  flyx_bmodel m;
+  m.paged_weights.reset(new paged::PagedWeightsState());
+  m.paged_weights->migrated = true;
+  m.paged_weights->gather_flags_published = true;  // a decode layout bound, every expert of the layer on the device
+  MoeBlock f;
+  f.hidden = 256;
+  f.inter = 256;
+  f.n_experts = 8;
+  f.top_k = 2;
+  f.described_experts = std::make_shared<PagedExpertLayer>();
+  static const uint8_t payload[1] = {};
+  for (ExpertMat* w : {&f.gate_up, &f.down}) {
+    w->blk.data = payload;
+    w->blk.dtype = FLYX_DT_GGML_Q4_K;
+    w->blk.q8 = true;
+  }
+  require(paged_pass_gather_layer(&m, f), "a paged layer of Q4_K experts: its prompt passes copy them");
+  require(paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true),
+          "a sequence reserves its ring, though no layout leaves its experts off the device");
+  f.lora.rank = 8;
+  require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
+  require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
+}
+
 // prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
 // models described on the host (no device memory, no kernel): decode-once weight staging from the width the
 // tuning table first takes it, and 8-bit inputs a drafter's linears were given at load beside a target without any.
@@ -7325,6 +7355,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "prefill-quote") {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
+      pass_gather_layer_rule();
       prefill_floor_staging();
       prefill_floor_nvfp4_pass_stage();
       stack_runs();
@@ -7398,6 +7429,7 @@ int main(int argc, char** argv) {
     staging_file_ranges();
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
+    pass_gather_layer_rule();
     prefill_floor_staging();
     prefill_floor_nvfp4_pass_stage();
     stack_runs();

@@ -588,7 +588,6 @@ int max_drafts(const Block& drafter) {
   return drafter_paradigm(drafter) == DrafterParadigm::kStep ? FLYX_MAX_ROWS - 1 : 0;  // a step a draft
 }
 
-namespace {
 // The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
 // as the most any expert kernel stages at once (exact layout in prefill_workspace_layout.h::compute_moe_stage_layout).
 void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, const flyx_bmodel* m, int R) {
@@ -608,6 +607,7 @@ void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, 
   sc.max_experts = m->need.moe_experts;
   sc.max_top_k = m->need.moe_topk;
 }
+namespace {
 // Whether a prompt pass of R rows stages its NVFP4 experts' inputs as bf16 rows of the whole pass: moe_nvfp4=1, or 2
 // where moe_w4a4 does not run (any GPU but sm_120a, or a build without its FP4 tensor cores).  On sm_120a mode 2 stages
 // FP4 planes beside 256-row chunks instead, and mode 0 the chunks alone.
@@ -633,10 +633,10 @@ MoeStageSpec moe_stage_spec(const flyx_bmodel* m, int R, bool prefill) {
   s.moe_mmq_inputs = n.moe_mmq_inputs;
   return s;
 }
+}  // namespace
 MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   return compute_moe_stage_layout(moe_stage_spec(m, R, prefill), R, prefill);
 }
-}  // namespace
 
 // Row buffers for R rows; `prefill`: ONLY the carried buffers that survive across layers (Class 5). All per-step
 // temporary buffers for prefill live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).

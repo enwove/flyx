@@ -529,6 +529,12 @@ void Engine::refresh_cold_layer_caps() {
         const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
         if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
       }
+      // The pass rate needs the bound experts (ABI 142): a load that probed before binding them had none.
+      const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
+      if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
+        hardware_speeds_.pass_host_read_bytes_per_ms = pass;
+        ++hardware_speeds_.version;
+      }
     }
   }
   rebuild_dense_cpu_fits();
@@ -2443,6 +2449,13 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
               "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
               int(work.allow_host_compute), int(work.force_host_compute), exact, whole, eligible,
               dense_exec, dense_exact, dense_cpu_fits_.size(), decode.host_compute_keys.size());
+    int pass_copies = 0;
+    for (const uint32_t caps : hardware_speeds_.cold_layer_caps)
+      pass_copies += (caps & FLYX_COLD_CAP_PASS_GATHER) != 0;
+    // (tests/e2e/pass_gather_test.cpp reads this line)
+    log::info("flyx: prompt passes copy the cold experts of %d layers; the others' read in place at %.1f GB/s "
+              "(0: unmeasured, priced as copies)",
+              pass_copies, hardware_speeds_.pass_host_read_bytes_per_ms / 1e6);
   }
   if (decode.ok) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
@@ -3168,43 +3181,49 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       return exec::refused_manifest(why + (detail && *detail ? std::string(": ") + detail : std::string()));
     }
   }
-  if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return m;
-  std::vector<uint64_t> old_bytes(m.objects.size(), 0);
-  bool any_changed = false;
-  for (size_t i = 0; i < m.objects.size(); ++i) {
-    auto& o = m.objects[i];
-    old_bytes[i] = o.bytes;
-    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-    auto it = backend_weight_bytes_by_key_.find(k);
-    const bool exact = (o.kind == interfaces::ObjectKind::drafter_weights);
-    if (it != backend_weight_bytes_by_key_.end() &&
-        (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
-      o.bytes = it->second;
-      any_changed = true;
-    }
-  }
-  if (!any_changed) return m;
-  for (auto& st : m.steps) {
-    for (auto& u : st.uses) {
-      if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-      const uint64_t ob = old_bytes[size_t(u.object)];
-      const uint64_t nb = m.objects[size_t(u.object)].bytes;
-      if (nb == ob) continue;
-      if (ob == 0 || u.bytes == ob) {
-        u.bytes = nb;
-      } else if (u.bytes > 0) {
-        u.bytes = std::min(nb, uint64_t(std::ceil(double(u.bytes) * double(nb) / double(ob))));
+  // The bytes the backend bound for an object where they exceed the model's (a weight's padded layout), its uses' read
+  // and in-place bytes scaled with them.
+  auto take_backend_bytes = [this](interfaces::ResourceManifest& m) {
+    if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return;
+    std::vector<uint64_t> old_bytes(m.objects.size(), 0);
+    bool any_changed = false;
+    for (size_t i = 0; i < m.objects.size(); ++i) {
+      auto& o = m.objects[i];
+      old_bytes[i] = o.bytes;
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      auto it = backend_weight_bytes_by_key_.find(k);
+      const bool exact = (o.kind == interfaces::ObjectKind::drafter_weights);
+      if (it != backend_weight_bytes_by_key_.end() &&
+          (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
+        o.bytes = it->second;
+        any_changed = true;
       }
-      if (ob > 0) {
-        if (u.read_in_place_bytes == ob) {
-          u.read_in_place_bytes = nb;
-        } else if (u.read_in_place_bytes > 0) {
-          u.read_in_place_bytes =
-              std::min(nb, uint64_t(std::ceil(double(u.read_in_place_bytes) * double(nb) / double(ob))));
+    }
+    if (!any_changed) return;
+    for (auto& st : m.steps) {
+      for (auto& u : st.uses) {
+        if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+        const uint64_t ob = old_bytes[size_t(u.object)];
+        const uint64_t nb = m.objects[size_t(u.object)].bytes;
+        if (nb == ob) continue;
+        if (ob == 0 || u.bytes == ob) {
+          u.bytes = nb;
+        } else if (u.bytes > 0) {
+          u.bytes = std::min(nb, uint64_t(std::ceil(double(u.bytes) * double(nb) / double(ob))));
+        }
+        if (ob > 0) {
+          if (u.read_in_place_bytes == ob) {
+            u.read_in_place_bytes = nb;
+          } else if (u.read_in_place_bytes > 0) {  // a sliced pass's experts may read more than the object once
+            u.read_in_place_bytes = uint64_t(std::ceil(double(u.read_in_place_bytes) * double(nb) / double(ob)));
+          }
         }
       }
     }
-  }
+  };
+  take_backend_bytes(m);
+  // A prompt pass's experts read in place where its layer does not copy them: at the rate such a pass reads them.
+  if (bound.phase == interfaces::ManifestPhase::prefill) plan::price_pass_in_place_reads(&m, hardware_speeds_);
   return m;
 }
 

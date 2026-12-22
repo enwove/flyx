@@ -4,9 +4,13 @@
 // read in place through the group tables, their prompt passes of more than 16 rows with the option pass_gather=1
 // against pass_gather=0.  Every token is the same, greedy and sampled, in prompts of one pass and of several, and the
 // backend's verbose report says the passes of the model whose experts a pass copies (one gate|up GEMM on GGML blocks
-// without biases) did copy them, none with 0.  A sequence reserves the copies' ring only where a pass can copy
-// (paged_pass_gathers, the report's ring of the last sequence built): none where the layout keeps every expert on the
-// device, nor for experts no pass copies (gate and up apart, NVFP4, biased).
+// without biases) did copy them, none with 0.  A sequence reserves the copies' ring wherever a layer's passes can copy
+// (paged_pass_gather_layer, the report's ring of the last sequence built), also where the decode layout keeps every
+// expert on the device, for a prompt's layout may move them off it; none for experts no pass copies (gate and up
+// apart, NVFP4, biased).  The planner is told the same at load
+// (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER, ABI 142): the layers whose passes copy, and the rate at which the others'
+// passes read their experts in place, measured where one runs the prompt MMQ kernel (gate and up apart; every layer
+// with pass_gather=0).
 //   pass_gather_test <qwen4exp dir> <gguf assets dir> <nemochonk dir>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +41,7 @@ struct Model {
   std::string file, name;
   int experts;  // the most of a layer's experts its decode layout keeps on the device in the cold case
   bool copies;  // its prompt passes copy their experts off the device (paged_pass_gathers)
+  bool mmq;     // its prompt passes run the prompt MMQ kernel (moe_pass_mmq_weights): their in-place read measured
 };
 
 EngineOptions options(bool gather, int experts) {
@@ -89,6 +94,8 @@ struct Run {
   uint64_t session_bytes = 0;
   long copied = -1;  // -1: the report has no pass gather line (no slice copied nor refused, no ring)
   long long ring = 0;
+  int copying_layers = -1;  // the load's report: layers whose prompt passes copy their experts (-1: no report)
+  double pass_rate = -1;    // the others' in-place read, GB/s (0: unmeasured)
 };
 
 Run run(const Model& m, bool gather, bool cold, const std::string& what) {
@@ -117,6 +124,13 @@ Run run(const Model& m, bool gather, bool cold, const std::string& what) {
         out.replies.push_back(reply(*e, request(p, 16, sampled)));
   }
   const std::string text = log.finish();
+  const std::string layers_key = "flyx: prompt passes copy the cold experts of ";
+  if (const size_t at = text.find(layers_key); at != std::string::npos) {
+    out.copying_layers = std::stoi(text.substr(at + layers_key.size()));
+    const std::string rate_key = "read in place at ";
+    if (const size_t r = text.find(rate_key, at); r != std::string::npos)
+      out.pass_rate = std::stod(text.substr(r + rate_key.size()));
+  }
   const std::string key = "flyx-cuda: paged pass gather: ";
   if (const size_t at = text.find(key); at != std::string::npos) {
     out.copied = std::stol(text.substr(at + key.size()));
@@ -141,13 +155,23 @@ void model_cases(const Model& m) {
                 what.c_str(), on.copied, on.ring, double(on.session_bytes) / double(1 << 20),
                 double(off.session_bytes) / double(1 << 20));
     check(off.ring == 0, what + ": no ring with pass_gather=0");
+    std::printf("%s: the passes of %d layers copy their experts, the others read in place at %.1f GB/s "
+                "(pass_gather=0: %d layers, %.1f GB/s)\n",
+                what.c_str(), on.copying_layers, on.pass_rate, off.copying_layers, off.pass_rate);
+    check(off.copying_layers == 0, what + ": pass_gather=0: the planner knows no layer's passes copy");
+    check(m.copies ? on.copying_layers > 0 : on.copying_layers == 0,
+          what + ": the planner knows which layers' passes copy (" + std::to_string(on.copying_layers) + ")");
+    if (m.mmq) {
+      check(off.pass_rate > 0, what + ": pass_gather=0: the in-place pass read is measured");
+      if (!m.copies) check(on.pass_rate > 0, what + ": the in-place pass read is measured");
+    }
     if (copies) {
       check(on.copied > 0, what + ": the prompt passes copied their experts (" + std::to_string(on.copied) + ")");
-      check(on.ring > 0, what + ": a sequence reserves the ring");
     } else {
       check(on.copied <= 0, what + ": no slice copied");
-      check(on.ring == 0, what + ": a sequence reserves no ring (" + std::to_string(on.ring) + " bytes)");
     }
+    if (m.copies) check(on.ring > 0, what + ": a sequence reserves the ring");
+    else check(on.ring == 0, what + ": a sequence reserves no ring (" + std::to_string(on.ring) + " bytes)");
   }
 }
 
@@ -162,10 +186,10 @@ int main(int argc, char** argv) {
   test::print_passes = true;
   try {
     const std::vector<Model> models = {
-        {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, false},          // gate and up apart: not one gate|up GEMM
-        {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true},  // MXFP4 up, squared ReLU, latent rows
-        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false},       // NVFP4: not the prompt MMQ kernel's
-        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false},           // expert biases
+        {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, false, true},          // gate and up apart
+        {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, true},  // MXFP4 up, squared ReLU, latent
+        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, false},      // NVFP4: not the prompt MMQ kernel
+        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, false},          // expert biases
     };
     for (const Model& m : models) model_cases(m);
   } catch (const std::exception& e) {

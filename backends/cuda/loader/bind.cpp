@@ -3418,21 +3418,12 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   return most;
 }
 
-bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing) {
+bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f) {
   const PagedExpertLayer* dl = f.described_experts.get();
-  if (!m || !m->opt.pass_gather || rows <= FLYX_MAX_ROWS || !dl || !paged::has_paged_weights(m)) return false;
-  if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b) return false;
+  if (!m || !m->opt.pass_gather || !dl || !paged::has_paged_weights(m)) return false;
+  // Adapters are a load's (bind's moe_lora): their layer's GEMMs run without the tables (MoeRun).
+  if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b || f.lora) return false;
   if (f.n_experts <= 0 || f.n_experts > kPassGatherExperts) return false;
-  // Experts off the device that the GPU reads in place through the group tables; a sizing before any decode layout
-  // was published takes every layer as one, as the decode layout may leave it.
-  const bool unpublished = sizing && !paged::paged_decode_published(m);
-  if (!unpublished && (f.paged_groups.empty() || f.paged_group_experts <= 0 || !f.paged_cold_in_place ||
-                       f.paged_cold_experts <= 0))
-    return false;
-  // A pass of no more pairs than one plan of the decode expert cache takes runs on its copies where the cache is bound
-  // (MoeRun's cache_runs).  It is bound with a decode layout only (bind_paged_weights' seed_cache): a sizing, under
-  // the decode layout, does not count it, for a prompt's passes run under the prompt's layout, which binds none.
-  if (!sizing && f.paged_cache && size_mul(size_t(rows), size_t(f.top_k)) <= size_t(kExpertCachePairs)) return false;
   // The prompt MMQ kernel for every bank, read through the tables, its down pairs in float32 (moe_pairs16_view).
   const KernelOptions& o = m->opt.kernels;
   const bool mxfp4_passes = m->need.moe_mxfp4;
@@ -3440,6 +3431,20 @@ bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool 
       !moe_pass_mmq_weights(f.down, mxfp4_passes, o))
     return false;
   return !(o.moe_pairs_f16 && f.latent == 0 && moe_blocks_pairs16(f.down.blk.dtype, f.down.blk.q8, f.inter, o));
+}
+
+bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing) {
+  if (rows <= FLYX_MAX_ROWS || !paged_pass_gather_layer(m, f)) return false;
+  // A sequence's ring serves every such layer, whatever layout is bound as it is built: a prompt's layout may leave
+  // experts off the device that the decode layout keeps, and the planner prices that prompt's passes as copies
+  // (FLYX_COLD_CAP_PASS_GATHER, paged_pass_gather_layer too).
+  if (sizing) return true;
+  // Experts off the device that the GPU reads in place through the group tables.
+  if (f.paged_groups.empty() || f.paged_group_experts <= 0 || !f.paged_cold_in_place || f.paged_cold_experts <= 0)
+    return false;
+  // A pass of no more pairs than one plan of the decode expert cache takes runs on its copies where the cache is bound
+  // (MoeRun's cache_runs).
+  return !f.paged_cache || size_mul(size_t(rows), size_t(f.top_k)) > size_t(kExpertCachePairs);
 }
 
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {

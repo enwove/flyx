@@ -236,6 +236,12 @@ constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);  // struct MoeTask { int
 constexpr int kMoeTaskClasses = 3;
 constexpr int kMoeDefaultChunkRows = 256;
 constexpr int kMoePrefillSliceRows = 16384;
+// The slices a prompt pass of `rows` rows runs its MoE in: kMoePrefillSliceRows rows each, but MXFP4 experts' passes
+// and rounds in one (the backend's prefill_moe_rows).
+constexpr int moe_prefill_slices(int rows, bool prefill, bool mxfp4) {
+  return prefill && !mxfp4 && rows > kMoePrefillSliceRows ? (rows + kMoePrefillSliceRows - 1) / kMoePrefillSliceRows
+                                                          : 1;
+}
 // Max rows for LoRA split-K down-projection partial sums (matches CUDA kLoraEarlyRows).
 constexpr int kLoraEarlyRows = 128;
 // Loop control Q/K/V controller count.

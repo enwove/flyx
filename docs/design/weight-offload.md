@@ -208,11 +208,21 @@ on the device already and gathers nothing. A layer whose prompt layout streams s
 runs, so the pass reads it there and copies only the pinned experts its router sends off the device
 (`bind_paged_weights` counts streamed experts as the device's).
 
-The ring is reserved only where a pass can gather (`paged_pass_gathers`): a layer whose experts lie in paged groups
-of GGML blocks without biases, which the prompt MMQ kernel reads through the tables with float32 down pairs, and
-which the bound decode layout leaves some experts of off the device (before the first decode layout is published,
+The ring is reserved where a pass can gather (`paged_pass_gather_layer`): a layer whose experts lie in paged groups
+of GGML blocks without biases or adapters, which the prompt MMQ kernel reads through the tables with float32 down
+pairs (whatever layout a sequence is built under, for a prompt's layout may move the decode's experts off the device:
 every such layer). Its halves hold the copies of what 32 MiB holds of the largest such layer's projections, at least
 one copy; a model with no such layer, or `pass_gather=0`, reserves none.
+
+The planner prices each layer's prompt passes as they run (ABI 142). `cold_layer_caps` marks the layers whose passes
+copy (`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the
+mapped rate. The other layers' passes read their experts in place, at the rate `expert_pass_read_rate` measures at load
+(the prompt MMQ kernel's down projection of a 32-row pass over experts in mapped host pages, kept in the disk cache;
+`flyx_plan_facts::pass_read_measured`, the registry's "pass" host read), and `price_pass_in_place_reads` states their
+prompt steps' expert reads at it. A pass of more rows than one MoE slice (`kMoePrefillSliceRows`, MXFP4 experts
+apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_bytes`). The marks, the ring and
+`moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters, whose
+GEMMs run without the tables, is priced as the in-place read it runs.
 
 ### Decode expert cache
 

@@ -4220,8 +4220,13 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       // price_walk_pass bills every Keep::host_read expert_group at 1.0 * bytes / pcie_mapped (as if each group
       // were swept once sequentially) and bills per-piece H2D copy+event dispatch on streamed groups at 0 ms.
       // On a multi-row pass (> FLYX_MAX_ROWS), adjust the two comparison keys symmetrically:
-      //  1) hr_cmp: coupon-collector sparsity p_touch (blending decode heat with uniform prompt routing) times
-      //     multi-row mapped-PCIe tile amplification (1 + max(0, E[rows | touched] - 2) / (FLYX_MAX_ROWS / 4)).
+      //  1) hr_cmp: coupon-collector sparsity p_touch (blending decode heat with uniform prompt routing) times what
+      //     the pass reads of a touched group.  The backend states that for each layer (cold_layer_caps): its passes
+      //     copy the routed experts onto the device once (FLYX_COLD_CAP_PASS_GATHER), or read them in place at the
+      //     measured pass rate that price_pass_in_place_reads already folded into the use's read_in_place_bytes;
+      //     either way the billed bytes once.  Only a layer without such a statement (no caps, or no gather and no
+      //     measured pass rate) is taken to read every touched expert once per tile of rows
+      //     (1 + max(0, E[rows | touched] - 2) / (FLYX_MAX_ROWS / 4)).
       //  2) st_cmp: per-piece async H2D + fence dispatch overhead (4 stream ops per pulled expert_group: wait-slot,
       //     async H2D copy, record-ready, compute-wait) so thousands of tiny cold slabs do not look artificially free.
       PrefillQuoteKeys hr_cmp = hr_quote.keys;
@@ -4252,9 +4257,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       double delta_bytes = 0.0;
       size_t hr_streamed_expert_pulls = 0;
       size_t st_streamed_expert_pulls = 0;
+      const std::vector<uint32_t>& cold_caps = req.speeds->cold_layer_caps;
+      const bool pass_rate_measured = req.speeds->pass_host_read_bytes_per_ms > 0.0;
       const auto accumulate_hr_pass = [&](int pass_r) {
         if (pass_r <= 0) return;
         for (const auto& st : sm.steps) {
+          const bool caps_stated =
+              st.physical_layer >= 0 && size_t(st.physical_layer) < cold_caps.size() &&
+              (pass_rate_measured || (cold_caps[size_t(st.physical_layer)] & FLYX_COLD_CAP_PASS_GATHER) != 0);
           for (const auto& u : st.uses) {
             if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
             const ResourceObject& o = sm.objects[size_t(u.object)];
@@ -4281,9 +4291,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             const double lambda = draws * p_single;
             const double p_touch = 1.0 - std::pow(1.0 - p_single, draws);
             const double rows_if_touched = std::min(double(pass_r), p_touch > 1e-12 ? (lambda / p_touch) : 1.0);
-            const double tile_amp = 1.0 + std::max(0.0, rows_if_touched - 2.0) / kMappedTileRows;
-            const double eff_b = double(u.bytes) * p_touch * tile_amp;
             const double billed_b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+            const double eff_b =
+                caps_stated ? billed_b * p_touch
+                            : double(u.bytes) * p_touch * (1.0 + std::max(0.0, rows_if_touched - 2.0) / kMappedTileRows);
             delta_bytes += eff_b - billed_b;
           }
         }

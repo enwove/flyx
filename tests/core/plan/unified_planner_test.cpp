@@ -2128,6 +2128,80 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
   }
 }
 
+// A wide stay-home prompt prices its host-read cold experts as the backend says its passes read them.  The backend
+// names the layers whose passes copy the routed experts onto the device once (FLYX_COLD_CAP_PASS_GATHER): there a
+// prompt reads each touched expert once, at the mapped rate, and with the link's copy and mapped rates alike that beats
+// streaming every cold expert through the arena, so the pass keeps reading them in place.  So does a layer that reads
+// them in place at a measured pass rate.  The same rig with no caps stated, or in-place reads at no measured rate,
+// takes the kernels to read every touched expert once per tile of rows, and streams them.
+void test_stay_home_prices_the_backends_cold_reads() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
+  rig.hw.host_read_bytes_per_ms = 24.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 300.0e9;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "stay-home cold reads: decode layout ok: " + dec.error);
+  check(!dec.host_read_keys.empty(), "stay-home cold reads: decode has cold host_read experts");
+
+  const auto expert_keeps = [&](const HardwareSpeeds& hw) {
+    UnifiedPlanner p;
+    PlanRequest pr = dr;
+    pr.speeds = &hw;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = p.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home cold reads: 154-row plan ok: " + pf.error);
+    std::pair<int, int> hr_st{0, 0};
+    if (!pf.manifest) return hr_st;
+    for (const auto& o : pf.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      hr_st.first += pf.walk_plan.keep[size_t(o.id)] == Keep::host_read;
+      hr_st.second += pf.walk_plan.keep[size_t(o.id)] == Keep::streamed;
+    }
+    return hr_st;
+  };
+  HardwareSpeeds gather = rig.hw;
+  gather.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
+  const auto [g_hr, g_st] = expert_keeps(gather);
+  check(g_hr > 0 && g_st == 0, "stay-home cold reads: passes that copy the routed experts once read them in place (hr=" +
+                                   std::to_string(g_hr) + ", st=" + std::to_string(g_st) + ")");
+  const auto [u_hr, u_st] = expert_keeps(rig.hw);
+  check(u_st > 0 && u_hr == 0, "stay-home cold reads: with no caps stated the tiled reads stream them (hr=" +
+                                   std::to_string(u_hr) + ", st=" + std::to_string(u_st) + ")");
+  // Layers whose passes read in place: stated only with the pass rate measured (price_pass_in_place_reads prices the
+  // reads at it; here it is the mapped rate, so the manifest's bytes stand).
+  HardwareSpeeds in_place = rig.hw;
+  in_place.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED);
+  const auto [n_hr, n_st] = expert_keeps(in_place);
+  check(n_st > 0 && n_hr == 0, "stay-home cold reads: in-place passes at no measured rate stream them (hr=" +
+                                   std::to_string(n_hr) + ", st=" + std::to_string(n_st) + ")");
+  in_place.pass_host_read_bytes_per_ms = in_place.pcie_mapped_bytes_per_ms;
+  const auto [m_hr, m_st] = expert_keeps(in_place);
+  check(m_hr > 0 && m_st == 0, "stay-home cold reads: in-place passes at a measured rate read them in place (hr=" +
+                                   std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2157,6 +2231,7 @@ int main(int argc, char** argv) {
   test_settled_decode_layout_guards();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
+  test_stay_home_prices_the_backends_cold_reads();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   if (dump) std::fclose(dump);

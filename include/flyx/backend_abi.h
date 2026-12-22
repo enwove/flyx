@@ -1190,6 +1190,10 @@ typedef struct {
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* worker count used to select a concurrent DDR measurement */
+  int32_t pad1;
+  double pass_read_measured; /* a prompt pass's expert GEMM reading the experts in place in host memory mapped as the
+                              * backend maps its weights (bytes/s of weights, 0 if unmeasured or every layer's passes
+                              * copy them: FLYX_COLD_CAP_PASS_GATHER) */
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
@@ -1597,7 +1601,7 @@ typedef enum {
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
 
-/* flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5)
+/* flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5 and 8)
  * and dense MLP (bits 6-7). A CPU bit is structure only (shapes, dtypes, activation, worker slot): it does not mean
  * workers or scratch exist yet; the backend prepares those when a plan first hands it the layer and refuses that plan,
  * changing nothing bound, if it cannot. The exact, mapped and gather bits are evidence, set only where the backend
@@ -1610,7 +1614,10 @@ enum {
   FLYX_COLD_CAP_GATHER_R1 = 1u << 4,       /* a measured side-stream gather serves one-row rounds */
   FLYX_COLD_CAP_GATHER_MULTI = 1u << 5,    /* a measured side-stream gather serves multi-row rounds */
   FLYX_COLD_CAP_DENSE_MLP_CPU = 1u << 6,   /* the CPU can run the layer's dense MLP (gate, up, act, down) */
-  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7  /* the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7, /* the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_PASS_GATHER = 1u << 8      /* a prompt pass (more than FLYX_MAX_ROWS rows) copies the cold experts it
+                                           * routes to onto the device beside its GEMMs; without it such a pass reads
+                                           * them in place (flyx_plan_facts::pass_read_measured) */
 };
 
 typedef enum {

@@ -1305,7 +1305,7 @@ struct flyx_bmodel : ModelAllocations {
   // close_model's verbose report.
   std::atomic<uint64_t> late_copies{0};
   // Prompt pass slices that copied their experts off the device into their sequence's ring (regions/paged_pass_gather.h)
-  // and those moe_layer admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
+  // and those MoeRun admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
   // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
@@ -2463,15 +2463,18 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);
 // Maximum gather bounce bytes across mapped or paged MoE layers (works with or without legacy MappedExperts).
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
+// Whether MoE block f's prompt passes copy the experts they route to off the device, as far as the model and the
+// options decide it (flyx_backend_api::cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER): option pass_gather, paged experts
+// in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for every bank with float32
+// down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).
+bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
-// (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it: option pass_gather,
-// more than FLYX_MAX_ROWS rows, paged experts in one gate|up matrix without biases, experts the layout leaves off the
-// device that the GPU reads in place through the group tables, not a pass the decode expert cache takes (no more pairs
-// than one of its plans, while a decode layout binds it), and GEMMs the prompt MMQ kernel runs for every bank with
-// float32 down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).  moe_layer adds what a pass decides (adapters, the
-// grouped kernels it takes, the ring's room: paged_pass_gather_refusal).  sizing, a sequence's: the layout bound as it
-// is built (a decode layout's experts off the device), or every paged layer before any decode layout is published
-// (paged_decode_published); the cache not counted (a prompt's layout binds none).
+// (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:
+// paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, experts the layout leaves off the device that the GPU reads
+// in place through the group tables, and not a pass the decode expert cache takes (no more pairs than one of its
+// plans, while a decode layout binds it).  MoeRun adds what a pass decides (the grouped kernels it takes, the ring's
+// room: paged_pass_gather_refusal).  sizing, a sequence's ring: every layer paged_pass_gather_layer admits, whatever
+// layout is bound, for a prompt's layout may move experts the decode layout keeps off the device.
 bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing = false);
 // The ring a sequence's prompt passes of up to `rows` rows gather their experts off the device into: the plan's ranks
 // and gathered ids, and two halves of a wave's copies, each about kPassGatherHalfBytes (at least one copy) of the
@@ -2614,6 +2617,9 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
+// The MoE stage buffer of a set of R rows (runtime/state.cpp): its layout, and the scratch's views of it at base.
+MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill);
+void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, const flyx_bmodel* m, int R);
 // Delta-maps the fixed-VA prefill workspace in m->paged to at least `bytes` (0 = unmap). Returns the fixed device VA.
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink = nullptr);
 void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream = nullptr, bool release_to_driver = false);

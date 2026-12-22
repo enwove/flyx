@@ -229,6 +229,24 @@ bool HardwareSpeeds::cold_cpu_auto_eligible(int physical_layer) const {
   return (cold_layer_caps[size_t(physical_layer)] & kNeed) == kNeed;
 }
 
+void price_pass_in_place_reads(interfaces::ResourceManifest* manifest, const HardwareSpeeds& speeds) {
+  const double mapped = speeds.mapped_read_bytes_per_ms(), pass = speeds.pass_host_read_bytes_per_ms;
+  if (!manifest || !(pass > 0.0) || !(mapped > pass)) return;
+  const auto& caps = speeds.cold_layer_caps;
+  for (auto& st : manifest->steps) {
+    if (st.kind != interfaces::StepKind::layer || st.rows <= FLYX_MAX_ROWS || st.physical_layer < 0 ||
+        size_t(st.physical_layer) >= caps.size() || (caps[size_t(st.physical_layer)] & FLYX_COLD_CAP_PASS_GATHER))
+      continue;
+    for (auto& u : st.uses) {
+      if (u.object < 0 || size_t(u.object) >= manifest->objects.size() ||
+          manifest->objects[size_t(u.object)].kind != interfaces::ObjectKind::expert_group)
+        continue;
+      const uint64_t read = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+      u.read_in_place_bytes = uint64_t(std::ceil(double(read) * mapped / pass));
+    }
+  }
+}
+
 HardwareSpeeds HardwareSpeeds::conservative_defaults() {
   HardwareSpeeds sp;
   sp.pcie_h2d_bytes_per_ms = 50.0e6;

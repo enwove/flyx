@@ -5391,9 +5391,8 @@ void MoeRun::reduce_shared(const Slice& x, bool share) {
 // layer's expert cache took has its experts on the device already; one of more pairs than the cache takes reads the
 // tables the cache left, as any other.
 bool MoeRun::pass_gathered(const Slice& x) {
-  if (ps.round || !paged_pass_gathers(s->m, f, R) || f.lora || gu_by != GroupedMoe::blocks ||
-      dn_by != GroupedMoe::blocks || !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() ||
-      st != s->st)
+  if (ps.round || !paged_pass_gathers(s->m, f, R) || gu_by != GroupedMoe::blocks || dn_by != GroupedMoe::blocks ||
+      !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() || st != s->st)
     return false;
   const PassGatherLayer layer{paged::paged_gather_layer(f), f.paged_cold_experts};
   PassGatherSlice slice;

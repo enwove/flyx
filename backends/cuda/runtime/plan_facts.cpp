@@ -90,6 +90,15 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   } catch (const std::exception&) {
     out->host_read_measured = 0;  // no rate: the generic mapped read prices the dense layers
   }
+  try {
+    // A prompt pass's experts read in place where its layer does not copy them (ABI 142): measured only where one
+    // layer's passes do not.
+    out->pass_read_measured = expert_pass_read_rate(m) * 1e9;
+  } catch (const CudaContextFatal& e) {
+    return fail_exception(e, "plan_facts: ");
+  } catch (const std::exception&) {
+    out->pass_read_measured = 0;  // no rate: such reads are priced as copies
+  }
   if (!has_paged_moe && !has_dense_q4k) return 0;  // nothing offloaded to CPU: no choice to report
   try {
     out->exact_situ = exact_situ;
