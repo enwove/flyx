@@ -602,7 +602,7 @@ moe_gate_up = [
 # - mlp down (5120 x 17408), from 513 rows: IQ3_XXS 1024 1468.3 / 1087.6, 8192 11634.1 / 7420.6; IQ3_S 1024 1547.0 /
 #   1104.6, 8192 12219.5 / 7505.9; IQ4_XS 1024 1551.7 / 1115.6, 8192 12275.1 / 7554.9; IQ1_S 1024 1399.6 / 1070.4,
 #   8192 11209.2 / 7455.5.
-# - mlp down (5120 x 17408), from 1025 rows: IQ2_S 1024 2007.9 / 1680.2, 8192 15907.6 / 12042.5; IQ2_XXS 1024 1339.1
+# - mlp down (5120 x 17408), from 1024 rows: IQ2_S 1024 2007.9 / 1680.2, 8192 15907.6 / 12042.5; IQ2_XXS 1024 1339.1
 #   / 1091.9, 8192 10645.5 / 7487.9; IQ2_XS 1024 1878.1 / 1677.1, 8192 14918.6 / 12026.2; IQ1_M 1024 1886.7 /
 #   1669.5, 8192 14968.1 / 11993.4.
 [[blocks_decode_once]]
@@ -687,4 +687,69 @@ min_rows = 513
 types = ["IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_M"]
 n = 5120
 k = 17408
+min_rows = 1024
+
+# Muse-Glimmer-1.5-30B UD-IQ3_XXS's matrices decoded once a pass, from the row counts each was ahead at every larger
+# width measured (`cuda_bench passtiles TYPE` on the shapes below, 2026-12-22, RTX 5080 16 GB (360 W), driver
+# 620.70.06, CUDA 13.5.79, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - mlp gate|up (39936 x 6656), from 385 rows: IQ3_S 1024 4205.4 / 2958.3, 8192 32632.0 / 20113.6; IQ2_S 1024
+#   5664.1 / 4889.6, 8192 44711.9 / 34581.6; IQ3_XXS 1024 3965.6 / 2970.8, 8192 30871.2 / 20182.8.
+# - mlp gate|up (39936 x 6656), from 2049 rows: Q4_K 2048 7705.7 / 7847.4, 4096 15350.7 / 15069.0, 8192 30800.2 /
+#   29581.0.
+# - mlp down (6656 x 19968), from 385 rows: IQ3_S 1024 2024.4 / 1488.6, 8192 16154.3 / 10266.3.
+# - mlp down (6656 x 19968), from 1025 rows: Q4_K 1024 2089.4 / 2186.6, 8192 17050.7 / 15075.7.
+# - attention out (6656 x 4096), from 193 rows: IQ3_S 1024 407.9 / 271.8, 8192 3303.4 / 2055.2.
+# - attention out (6656 x 4096), from 589 rows: Q4_K 1024 429.8 / 425.5, 8192 3495.8 / 3069.6; Q5_K 1024 449.4 /
+#   426.5, 8192 3668.5 / 3072.5.
+# - attention q, gate (4096 x 6656), from 129 rows: IQ3_S 1024 466.0 / 328.5, 8192 3363.4 / 2048.4; IQ3_XXS 1024
+#   443.7 / 326.6, 8192 3175.9 / 2038.2.
+# - attention q, gate (4096 x 6656), from 589 rows: Q4_K 1024 486.2 / 462.4, 8192 3472.9 / 2996.8; Q5_K 1024 510.8 /
+#   466.6, 8192 3646.2 / 3021.4.
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS"]
+n = 39936
+k = 6656
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 39936
+k = 6656
+min_rows = 2049
+
+[[blocks_decode_once]]
+types = ["IQ3_S"]
+n = 6656
+k = 19968
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 6656
+k = 19968
 min_rows = 1025
+
+[[blocks_decode_once]]
+types = ["IQ3_S"]
+n = 6656
+k = 4096
+min_rows = 193
+
+[[blocks_decode_once]]
+types = ["Q4_K", "Q5_K"]
+n = 6656
+k = 4096
+min_rows = 589
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ3_XXS"]
+n = 4096
+k = 6656
+min_rows = 129
+
+[[blocks_decode_once]]
+types = ["Q4_K", "Q5_K"]
+n = 4096
+k = 6656
+min_rows = 589
