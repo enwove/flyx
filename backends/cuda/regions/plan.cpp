@@ -547,12 +547,54 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 
 namespace {
 
-// A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
-// checkpoint (the drafter's context of the row before it is the residual of every block).
+// Whether a drafter's ring keeps the row before a checkpoint the pass keeps inside it (put_context_ring): that row's
+// context is the residual of every block.
+bool keeps_context_row(const flyx_seq* s) { return s->ring_snap && s->pass_snap > s->position; }
+
+// A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless a drafter's ring
+// keeps a row of it.
 bool skipped_node(const Pass& ps, size_t i) {
   const flyx_node& nd = ps.p->nodes[i];
   return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
-         ps.s->pass_snap < 0;
+         !keeps_context_row(ps.s);
+}
+
+// The rows a pass that samples runs those blocks on, its last: the fewest that compute as a pass and not as a round
+// (numerics.md: K), so the row it samples has the bits every row of the pass would give it.
+constexpr int kSampledRows = FLYX_MAX_ROWS + 1;
+
+// A pass that samples runs those blocks on its last kSampledRows rows alone, as a sub-pass of those rows at its
+// position: the head reads the last row of them and no other, and no cache holds any.  The nodes of [begin, end) it
+// runs so, marked (none: empty).  Where every block updates the one float32 residual in place and the blocks are
+// attentions over caches on the device and MLPs.  Elsewhere they run on every row, the same bits: option
+// sampled_last=0, residual banks, hyper-connection streams or a bf16 residual, K/V in host memory or an indexed
+// attention (the pass stages them for all its rows), and a row a drafter's ring keeps.
+std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
+  const flyx_seq* s = ps.s;
+  const flyx_bmodel* m = s->m;
+  if (ps.round || !ps.sample_last || ps.rows <= kSampledRows || ps.sub >= 0 || ps.batch || keeps_context_row(s) ||
+      !m->opt.sampled_last || m->need.max_bank > 0 || m->need.hc_streams > 0 || residual16_pass(ps))
+    return {};
+  std::vector<char> last(end - begin, 0);
+  bool any = false;
+  for (size_t i = begin; i < end; ++i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    const Block* blk = ps.p->block[i];
+    // past such a block, a drafter's features of every row or a head of every row
+    if (any && (nd.kind == FLYX_NODE_TAP || (nd.kind == FLYX_NODE_RUN && blk && !nd.arg0 &&
+                                             std::holds_alternative<HeadBlock>(*blk))))
+      return {};
+    if (nd.kind != FLYX_NODE_RUN || !(nd.arg1 & FLYX_RUN_SAMPLED) || !blk) continue;
+    if (const auto* a = std::get_if<AttnBlock>(blk)) {
+      const KvBuf& kb = s->kv[size_t(a->kv)];
+      if (a->index_state >= 0 || kb.vk || kb.pageable || kb.qsa_host()) return {};
+    } else if (!std::holds_alternative<MlpBlock>(*blk)) {
+      return {};
+    }
+    last[i - begin] = 1;
+    any = true;
+  }
+  return any ? last : std::vector<char>{};
 }
 
 bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
@@ -792,9 +834,10 @@ PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t
   return out;
 }
 
-// Pass by pass: each span once, as slice 0, at its nodes' widest carve (a node the pass skips carves nothing).
+// Pass by pass: each span once, as slice 0, at its nodes' widest carve (a node the pass skips carves nothing, one it
+// runs on its last rows alone, last_rows_nodes, those rows').
 PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const std::vector<char>& skipped,
-                                const PagedTapWindow& taps) {
+                                const std::vector<char>& last_rows, const PagedTapWindow& taps) {
   const flyx_bmodel* m = ps.s->m;
   PrefillSteps out = plan_prefill_steps(m, ps.p, begin, end);
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
@@ -806,7 +849,10 @@ PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const 
       idle = false;
       const flyx_node& nd = ps.p->nodes[begin + i];
       const Block* blk = ps.p->block[begin + i];
-      need = std::max(need, node_op(m, nd, blk, node_rows(taps, nd, blk, 0, ps.rows), ps.enclosing_rows).bytes);
+      const bool lasts = !last_rows.empty() && last_rows[i];
+      const NodeOp op = lasts ? node_op(m, nd, blk, kSampledRows, ps.rows)
+                              : node_op(m, nd, blk, node_rows(taps, nd, blk, 0, ps.rows), ps.enclosing_rows);
+      need = std::max(need, op.bytes);
     }
     out.idle[k] = idle;
     out.need_loop[k] = sp.kind == FLYX_RES_STEP_LAYER &&
@@ -988,13 +1034,15 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   std::vector<char> opens;  // per need: whether the traversal opens its step (an idle span's weights are not read)
   // The pass's feature taps and the rows they hold (its admission's plan's, decided the same way ahead of it).
   PagedTapWindow taps;
+  const std::vector<char> last_nodes = last_rows_nodes(ps, begin, end);
+  auto on_last_rows = [&](size_t i) { return i - begin < last_nodes.size() && last_nodes[i - begin] != 0; };  // node i
   if (!ps.round) {
     taps = paged_tap_window(s->m, s, ps.p, ps.rows,
                             paged::PagedPassScope::matching_plan_chunk(s->m, ps.rows, 0, /*layer_major=*/false,
                                                                        /*active=*/true, /*aligned_slices=*/true));
     std::vector<char> skips(end - begin, 0);
     for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped_node(ps, i);
-    steps = pass_prefill_steps(ps, begin, end, skips, taps);
+    steps = pass_prefill_steps(ps, begin, end, skips, last_nodes, taps);
     opens.assign(steps.needs.size(), 1);
     for (size_t k = 0; k < steps.idle.size(); ++k)
       if (steps.idle[k])
@@ -1075,6 +1123,36 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   }
   Pass cur = ps;
   cur.res = &res_state;
+  // The pass's last rows as a sub-pass (last_rows_nodes): rows with a state of their own, on the buffers that hold a
+  // row of the pass each from the first of them and a workspace carved for them, the attention's reduction the pass's
+  // (enclosing_rows) and the sequence at their first position while a node of theirs runs, as forward_layer_major's
+  // sub-passes.  Its nodes and the pass's others leave each other nothing to fuse with.  The position on the device
+  // is written ahead of the first of its nodes in a row, and that node's launches are no programmatic dependents: an
+  // attention kernel reads its rows' position before it waits for the kernel before.
+  const int last_first = ps.rows - kSampledRows;
+  ResState last_state{};
+  Pass last = ps;
+  last.rows = kSampledRows;
+  last.res = &last_state;
+  last.enclosing_rows = ps.rows;
+  last.enclosing_position = s->position;
+  last.n_embeds = 0;
+  last.embeds = nullptr;
+  last.embed_rows = nullptr;
+  if (ps.pos_3d) last.pos_3d = ps.pos_3d + size_t(last_first) * 3;
+  if (ps.mtp_pos_3d) last.mtp_pos_3d = ps.mtp_pos_3d + size_t(last_first) * 3;
+  KernelOptions in_order = opts(ps.v.L);
+  in_order.pdl = false;
+  bool was_last = false;
+  struct PassAt {
+    flyx_seq* s;
+    int position;
+    DevParams* P;
+    ~PassAt() {
+      s->position = position;
+      s->P = P;
+    }
+  } pass_at{s, s->position, s->P};
   const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
   auto next = visits.begin();
   bool skipped_any = false;
@@ -1136,8 +1214,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
       continue;
     }
+    const bool lasts = on_last_rows(i);
+    Pass& at = lasts ? last : cur;
     if (!ps.round) {
-      const NodeOp op = node_op(s->m, nd, blk, node_rows(taps, nd, blk, 0, ps.rows), ps.enclosing_rows);
+      const NodeOp op = lasts ? node_op(s->m, nd, blk, kSampledRows, ps.rows)
+                              : node_op(s->m, nd, blk, node_rows(taps, nd, blk, 0, ps.rows), ps.enclosing_rows);
       if (sp) {
         // In its step, which mapped what its widest node carves: a later node reads the rows the step bound.
         if (begin + sp->begin != i && row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
@@ -1146,19 +1227,34 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       } else if (row_scope.rows_active()) {
         cur.v.b.x = cur.res->x_cur;
       }
+      if (lasts) {
+        last.v = cur.v;
+        last.v.b = layer_major_slot(s->m, layer_major_of(ps.p), cur.v.b, 0, last_first);
+        last_state.x_cur = last.v.b.x;
+      }
       if (!op.leave)
-        paged_pass.bind_op(s->m, op.op_rows, ps.enclosing_rows, op.kind, op.is_global, op.has_loop, op.moe_experts,
-                           &cur);
+        paged_pass.bind_op(s->m, op.op_rows, lasts ? ps.rows : ps.enclosing_rows, op.kind, op.is_global, op.has_loop,
+                           op.moe_experts, &at);
+    }
+    if (lasts != was_last) {
+      at.res->x_staged = false;
+      at.res->x_staged_moe_q8 = false;
+      at.res->normed = nullptr;
+      if (lasts) {
+        params_at(pass_at.P, s->P_shift, last_first, cur.v.L.st);
+        last.v.L.opt = &in_order;
+      }
     }
     if (audit::on())
-      if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
+      if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, at.rows);
     // (when Class 5 paged rows are active, end_step may release or rebind x_cur, so nothing is left for a node past
     // a step that closes; the node after the last of a split round's part is the other part's: look_end)
-    const size_t ahead = closes_step && row_scope.rows_active() ? kNoNode : next_run(ps, i, look_end);
-    before_node(cur, i, ahead);
+    size_t ahead = closes_step && row_scope.rows_active() ? kNoNode : next_run(ps, i, look_end);
+    if (ahead != kNoNode && on_last_rows(ahead) != lasts) ahead = kNoNode;
+    before_node(at, i, ahead);
     // The next node in this node's step with no step boundary (and no paged rows' rebinding) between: what this node
     // leaves in the step's workspace is still bound when it runs (moe_layer's sum left for the HC SCATTER).
-    res_state.next_in_step = ahead != kNoNode && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
+    at.res->next_in_step = ahead != kNoNode && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
     // Before switching ring slots: join any side-stream reads and flush all deferred cross-layer work so every
     // kernel reading the previous layer's slot is submitted on cur.v.L.st ahead of its refill mark.
     if (dense_ring && nd.kind == FLYX_NODE_RUN && blk) {
@@ -1180,7 +1276,16 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       }
       paged::decode_dense_acquire(bm, nd.block, cur.v.L.st);
     }
-    ps.p->impl[i]->fn(cur, nd, blk);
+    if (lasts) {
+      s->position = pass_at.position + last_first;
+      s->P = s->P_shift;
+    }
+    ps.p->impl[i]->fn(at, nd, blk);
+    if (lasts) {
+      s->position = pass_at.position;
+      s->P = pass_at.P;
+    }
+    was_last = lasts;
     if (closes_step) {
       close_step();
     } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {

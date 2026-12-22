@@ -891,10 +891,11 @@ typedef enum {
 } flyx_node_kind;
 
 /* FLYX_NODE_RUN's arg1: a prefill pass that samples nothing skips the block, whose rows feed nothing but the head
- * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers).  The rows' residuals stay as the
- * block before left them, which is what a drafter's context of those rows reads (the sampled row's: every block's).
- * A backend may run it anyway (a pass that keeps a checkpoint inside it).  A pass that skips it saves no pre-head
- * vector for replay_head: its last row's residual is not the head's input. */
+ * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers), and one that samples may run it on
+ * its last rows alone.  The other rows' residuals stay as the block before left them, which is what a drafter's
+ * context of those rows reads (the sampled row's: every block's).  A backend may run it on every row anyway (a pass
+ * that keeps a checkpoint inside it).  A pass that skips it saves no pre-head vector for replay_head: its last row's
+ * residual is not the head's input. */
 #define FLYX_RUN_SAMPLED 1
 /* FLYX_NODE_TAP's arg1:
  *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
