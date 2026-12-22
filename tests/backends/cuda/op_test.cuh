@@ -201,9 +201,10 @@ struct SameBytes {
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
 
-// The kernels a call launches on `st`, as the kernel nodes of its graph name them (the call captured: nothing runs).
+// The kernel of every launch of a call on `st`, as the kernel nodes of its graph name them, in the graph's order of
+// its nodes (the call captured: nothing runs).
 template <class F>
-std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
+std::vector<void*> captured_kernels(cudaStream_t st, F&& call) {
   cudaGraph_t g;
   CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
   call();
@@ -212,17 +213,28 @@ std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
   CK(cudaGraphGetNodes(g, nullptr, &count));
   std::vector<cudaGraphNode_t> nodes(count);
   CK(cudaGraphGetNodes(g, nodes.data(), &count));
-  std::set<void*> kernels;
+  std::vector<void*> kernels;
   for (cudaGraphNode_t n : nodes) {
     cudaGraphNodeType type;
     CK(cudaGraphNodeGetType(n, &type));
     if (type != cudaGraphNodeTypeKernel) continue;
     cudaKernelNodeParams p{};
     CK(cudaGraphKernelNodeGetParams(n, &p));
-    kernels.insert(p.func);
+    kernels.push_back(p.func);
   }
   CK(cudaGraphDestroy(g));
   return kernels;
+}
+// The kernels a call launches on `st` (captured_kernels').
+template <class F>
+std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
+  const std::vector<void*> kernels = captured_kernels(st, call);
+  return {kernels.begin(), kernels.end()};
+}
+// The kernel launches of a call on `st`, each one counted (captured_kernels').
+template <class F>
+int kernel_launches(cudaStream_t st, F&& call) {
+  return int(captured_kernels(st, call).size());
 }
 // The kernels of a launch within the parameters a round graph's kernel node is priced with (backends/cuda/backend.h:
 // kGraphParamBytes, which the round graphs' device-memory tests hold every kernel of a round to), by the driver's own
@@ -506,6 +518,8 @@ void test_gemm_tc_units();
 void test_gemm_w4a4(int M, int N, int K);
 void test_draft_pick(int V, int K, bool plant, bool pick = true);
 void test_draft_pick_rough(int V, int K);
+void test_draft_pick_seqs();
+void test_draft_pick_seqs_shapes();
 void test_draft_pick_blocks();
 void test_draft_pick_fp4();
 void test_quantize_q8_0();

@@ -89,6 +89,27 @@ struct DSparkSeqs {
 // sequence's prob[at] and margin[at].  Each row what draft_pick_topk gives it as the one row of a launch.
 void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int pos_add, int at, int* idx,
                           cudaStream_t st);
+// draft_pick_rough of several sequences' rows in one launch of each kernel, a row a sequence (row r of x and rough:
+// seqs[r]; a draft step of sequences that draft in lockstep, regions/layers.cpp): an entry a sequence, which the
+// launch takes by value: where its k best candidates and their exact scores go (idx [k], val [k]) and where the best
+// one's probability and margin go.  kRoundSeqs sequences and a warp's top k (kDraftSeqsTopk) at most (more:
+// refused).  The rows' candidates are selected draft_select_rows rows a launch and scored in one.  A sequence's
+// candidates, their exact scores, its k best and its margin are the bits draft_pick_rough gives its row as the one
+// row of a launch; its probability is 1 over a sum over its candidates in the order the selector's threads listed
+// them, another order in every launch (a launch of its row alone too): the same bits where the order is the same,
+// else the sum's rounding apart.
+constexpr int kDraftSeqsTopk = 64;
+struct PickSeq {
+  int* idx;
+  float* val;
+  float* prob;
+  float* margin;
+};
+struct PickSeqs {
+  PickSeq e[kRoundSeqs];
+};
+void draft_pick_rough_seqs(const PickSeq* seqs, int n, const float* x, int ldx, const bf16* W, int V, int K, int want,
+                           int k, float* rough, const Launch& L);
 // k past kDraftCands (a wide walk's, up to kWalkMax): that many candidates scored exactly, as far as the rows' room
 // allows.
 void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V, int K, int rows, int k, int* idx,

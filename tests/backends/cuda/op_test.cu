@@ -112,14 +112,16 @@ void test_inkling2_rounds() {
 }
 
 // One launch for a round's sequences over its shapes, a long family as test_inkling2_rounds' (--filter round_seqs):
-// the attention's formats, row sets and forms, and the gated delta net's round at the models' heads.  The run's
-// attention part keeps a case a kernel (test_attention_seqs, and test_gdn_seqs at the tiny model's heads).
+// the attention's formats, row sets and forms, the gated delta net's round at the models' heads, and a draft step's
+// pick.  The run's parts keep a case a kernel (test_attention_seqs, test_gdn_seqs at the tiny model's heads,
+// test_draft_pick_seqs).
 void test_round_seqs() {
   test_attention_seqs_shapes();
   test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});           // Qwen3.5 head dims
   test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});  // Qwen4 sigmoid output gate
   test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});             // a partial block of state rows
   test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});             // ck 2
+  test_draft_pick_seqs_shapes();
 }
 
 void test_qsa_all() {
@@ -330,6 +332,7 @@ void run_shard_gemm() {
   for (int K : {4096, 5120, 8192}) test_draft_pick(2048, K, true);
   test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
+  test_draft_pick_seqs();                     // ... of a draft step's sequences (the shapes: test_round_seqs)
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
   test_quantize_q8_0();

@@ -895,8 +895,17 @@ __global__ void k_draft_topk_seqs(float* __restrict__ rough, int ld_rough, DSpar
                  q.margin ? q.margin + at : nullptr, q.P, pos_add, q.G, kCandCap);
 }
 
+// Row blockIdx.x is sequence t.e[blockIdx.x]'s: its k_out best candidates and their scores into the sequence's own,
+// the best one's probability and margin into its own (k_draft_topk's row, each output where its sequence keeps it).
+__global__ void k_draft_pick_seqs(float* rough, int ld_rough, const __grid_constant__ PickSeqs t, int k_out) {
+  const PickSeq& q = t.e[blockIdx.x];
+  draft_topk_row(rough + size_t(blockIdx.x) * ld_rough, k_out, q.idx, q.val, q.prob, q.margin, nullptr, 0, nullptr,
+                 kCandCap);
+}
+
 // The most candidates one warp's k_draft_topk takes (k passes over the candidates); past it k_draft_sort_topk.
 constexpr int kWarpTopkMax = 64;
+static_assert(kDraftSeqsTopk <= kWarpTopkMax, "draft_pick_rough_seqs: a warp's top k");
 
 // k_draft_topk for many candidates (a wide walk's): one block of kPickThreads a row sorts its candidates (at most
 // kSortMax) best first (block_sort_best_first) and writes the first k_out; prob_out and margin_out as k_draft_topk
@@ -1093,6 +1102,23 @@ void draft_pick_rough(const float* x, int ldx, const bf16* W, int V, int K, int 
   draft_select_cands(rough, ld, V, rows, L, want, kCandCap);
   draft_score_bf16(x, ldx, W, nullptr, K, rows, rough, ld, false, 0.f, L.st, kCandCap, &L);
   draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, kCandCap, &L);
+}
+
+void draft_pick_rough_seqs(const PickSeq* seqs, int n, const float* x, int ldx, const bf16* W, int V, int K, int want,
+                           int k, float* rough, const Launch& L) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("draft_pick_rough_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  if (want > kDraftCands || k > want || k > kDraftSeqsTopk)
+    throw std::invalid_argument("draft_pick_rough_seqs: more candidates than the rough pick of a warp's top k takes");
+  const int ld = std::max(V, kDraftPickFloats);
+  // (the selector that scans a row spread over the GPU takes the rows whose pools the launch's scratch holds)
+  for (int r0 = 0, take = draft_select_rows(L, V, n); r0 < n; r0 += take)
+    draft_select_cands(rough + size_t(r0) * ld, ld, V, std::min(take, n - r0), L, want, kCandCap);
+  draft_score_bf16(x, ldx, W, nullptr, K, n, rough, ld, false, 0.f, L.st, kCandCap, &L);
+  PickSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  launch_dependent(k_draft_pick_seqs, dim3(n), dim3(32), L, rough, ld, t, k);
 }
 
 void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMat& W, int V, int K, int rows, int k,
