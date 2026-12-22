@@ -1,11 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The unified path's session admission (Session::admit, ABI 113): an OWNER build quoted, leased at its exact bill and
-// made; one the paged K/V slots refuse busy gives its lease back and is quoted, leased and made once more as OFF; OFF
-// over the budget is refused (kOffBudget, at OFF's bill) with nothing leased, where an OWNER bill's refusal with no
-// smaller OFF bill stands as kBudget; other refusals are never retried; an owner's bill the budget refuses
-// is admitted as OFF where OFF asks less; a session that never takes the slots (OFF after a park) is quoted as OFF
-// alone; the geometry a build was quoted with is the one a binding's every manifest request carries, never asked again.
-// Pure CPU: the ports are a scripted backend over real ledgers (no engine, no model, no GPU).
+// The unified path's session admission (Session::admit): the build is quoted once, leased at its exact bill and made; a
+// bill over the budget is refused (kBudget) with nothing built, a refused build gives its lease back, and neither is
+// tried again; the geometry a build was quoted with is the one a binding's every manifest request carries, never asked
+// again.  Pure CPU: the ports are a scripted backend over real ledgers (no engine, no model, no GPU).
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -22,9 +19,6 @@ using flyx::test::check;
 
 namespace {
 
-constexpr int32_t kOwner = FLYX_PAGED_KV_OWNER;
-constexpr int32_t kOff = FLYX_PAGED_KV_OFF;
-
 flyx_seq_size bill_of(uint64_t device, uint64_t host, int32_t paged, int64_t kv_cap) {
   flyx_seq_size s{};
   s.device = s.unpaged_device = device;
@@ -37,25 +31,23 @@ flyx_seq_size bill_of(uint64_t device, uint64_t host, int32_t paged, int64_t kv_
   return s;
 }
 
-// A backend and a budget: each mode's bill and geometry, what each build returns, the device and host ledgers the
-// leases come from, and every call as it came (with whether the admission lock was held then).
+// A backend and a budget: the bill and geometry, what the build returns, the device and host ledgers the leases come
+// from, and every call as it came (with whether the admission lock was held then).
 struct Scripted final : Session::AdmissionPorts {
   std::unique_lock<std::recursive_mutex>* admission = nullptr;
   ResourceLedger device, host;
-  flyx_seq_size owner_size = bill_of(100, 10, 1, 4160);
-  flyx_seq_size off_size = bill_of(400, 10, 0, 4160);
-  bool owner_quote_ok = true, off_quote_ok = true;
-  std::vector<int> owner_rcs{0}, off_rcs{0};  // what each make of the mode returns, in turn (the last one repeats)
-  bool write_out_on_failure = false;          // a build that refuses yet writes *out (no such call should)
-  Session::KvGeometry owner_geometry, off_geometry;
+  flyx_seq_size size = bill_of(100, 10, 1, 4160);
+  bool quote_ok = true;
+  int rc = 0;                         // what the build returns
+  bool write_out_on_failure = false;  // a build that refuses yet writes *out (no such call should)
+  Session::KvGeometry geometry;
 
   struct Held {
     Lease device, host;
   };
   std::vector<Held> held;  // a lease per reservation not given back
-  int quotes[3] = {0, 0, 0}, reserves = 0, releases = 0;
-  std::vector<int32_t> makes;  // the mode of each make
-  bool lock_held_in_quote = true, lock_held_in_reserve = true, lock_free_in_make = true;
+  int quotes = 0, reserves = 0, releases = 0, makes = 0;
+  bool lock_held_in_quote = true, lock_held_in_reserve = true, lock_free_in_make = true, made_as_quoted = false;
   int reservation_id = 0;
   flyx_seq* const made = reinterpret_cast<flyx_seq*>(uintptr_t(0x1000));
   flyx_seq* const junk = reinterpret_cast<flyx_seq*>(uintptr_t(0x2000));
@@ -63,26 +55,23 @@ struct Scripted final : Session::AdmissionPorts {
   Scripted() {
     device.set_budget(1000);
     host.set_budget(1000);
-    auto geometry = [](int64_t kv_cap, interfaces::KvHome home) {
-      auto g = std::make_shared<interfaces::SessionKvGeometry>();
-      g->kv_cap = kv_cap;
-      g->rows_cap = 256;
-      g->wide_rows = 16;
-      g->cache_home = {home, home};
-      return Session::KvGeometry(std::move(g));
-    };
-    owner_geometry = geometry(4160, interfaces::KvHome::paged);
-    off_geometry = geometry(4160, interfaces::KvHome::arena);
+    auto g = std::make_shared<interfaces::SessionKvGeometry>();
+    g->kv_cap = 4160;
+    g->rows_cap = 256;
+    g->wide_rows = 16;
+    g->cache_home = {interfaces::KvHome::paged, interfaces::KvHome::paged};
+    geometry = std::move(g);
   }
-  bool quote(int32_t paged_kv, plan::SessionPlan* bill, Session::KvGeometry* geometry, std::string* err) override {
+  bool quote(plan::SessionPlan* bill, Session::KvGeometry* out, std::string* err) override {
     lock_held_in_quote = lock_held_in_quote && admission && admission->owns_lock();
-    ++quotes[paged_kv];
-    if (!(paged_kv == kOwner ? owner_quote_ok : off_quote_ok)) return *err = "dry build refused", false;
+    ++quotes;
+    if (!quote_ok) return *err = "dry build refused", false;
     *bill = {};
     bill->layout.max_ctx = 4096;
-    bill->layout.paged_kv = paged_kv;
-    bill->size = paged_kv == kOwner ? owner_size : off_size;
-    *geometry = paged_kv == kOwner ? owner_geometry : off_geometry;
+    bill->layout.paged_kv = FLYX_PAGED_KV_SESSION;
+    bill->layout.session_id = 7;
+    bill->size = size;
+    *out = geometry;
     return true;
   }
   bool reserve(const plan::SessionPlan& bill, std::string* err) override {
@@ -103,10 +92,8 @@ struct Scripted final : Session::AdmissionPorts {
   }
   int make(const plan::SessionPlan& bill, flyx_seq** out) override {
     lock_free_in_make = lock_free_in_make && admission && !admission->owns_lock();
-    makes.push_back(bill.layout.paged_kv);
-    std::vector<int>& rcs = bill.layout.paged_kv == kOwner ? owner_rcs : off_rcs;
-    const int rc = rcs.front();
-    if (rcs.size() > 1) rcs.erase(rcs.begin());
+    ++makes;
+    made_as_quoted = bill.layout.session_id == 7 && bill.size.device == size.device;
     *out = rc == 0 ? made : write_out_on_failure ? junk : nullptr;
     return rc;
   }
@@ -117,12 +104,12 @@ struct Run {
   bool lock_released = false;
 };
 
-Run admit(Scripted& b, bool owner_first) {
+Run admit(Scripted& b) {
   std::recursive_mutex mu;
   std::unique_lock<std::recursive_mutex> lock(mu);
   b.admission = &lock;
   Run r;
-  r.a = Session::admit(b, lock, owner_first);
+  r.a = Session::admit(b, lock);
   r.lock_released = !lock.owns_lock();
   b.admission = nullptr;
   return r;
@@ -130,50 +117,34 @@ Run admit(Scripted& b, bool owner_first) {
 
 void locks_kept(const Scripted& b, const Run& r, const std::string& what) {
   check(b.lock_held_in_quote && b.lock_held_in_reserve, what + ": quotes and reservations under the admission lock");
-  check(b.lock_free_in_make, what + ": every build outside the admission lock");
+  check(b.lock_free_in_make, what + ": the build outside the admission lock");
   check(r.lock_released, what + ": the admission lock released on return");
 }
 
-void owner_made() {
+void made() {
   Scripted b;
-  const Run r = admit(b, true);
-  check(r.a.seq == b.made && r.a.rc == 0, "an OWNER build the slots take is the session's sequence");
-  check(r.a.paged_kv == kOwner && r.a.plan.layout.paged_kv == kOwner, "its mode and layout are OWNER's");
-  check(r.a.plan.size.device == 100 && r.a.plan.size.paged == 1, "its bill is the OWNER quote's");
-  check(r.a.geometry == b.owner_geometry, "its geometry is the OWNER quote's, the object quoted");
-  check(b.quotes[kOwner] == 1 && b.quotes[kOff] == 0 && b.makes == std::vector<int32_t>{kOwner},
-        "one quote and one build, OWNER's");
-  check(b.device.used() == 100 && b.held.size() == 1, "its lease is held at OWNER's bill");
-  locks_kept(b, r, "owner made");
+  const Run r = admit(b);
+  check(r.a.seq == b.made && r.a.rc == 0, "a build the backend takes is the session's sequence");
+  check(r.a.plan.layout.paged_kv == FLYX_PAGED_KV_SESSION && r.a.plan.layout.session_id == 7 && b.made_as_quoted,
+        "its layout is the quoted one, the session's id in it");
+  check(r.a.plan.size.device == 100 && r.a.plan.size.paged == 1, "its bill is the quote's");
+  check(r.a.geometry == b.geometry, "its geometry is the quote's, the object quoted");
+  check(b.quotes == 1 && b.reserves == 1 && b.makes == 1, "one quote, one reservation and one build");
+  check(b.device.used() == 100 && b.held.size() == 1 && b.releases == 0, "its lease is held at its bill");
+  locks_kept(b, r, "made");
 }
 
-void owner_busy_retried_as_off() {
+void over_budget() {
   Scripted b;
-  b.owner_rcs = {FLYX_ERR_BUSY};
-  const Run r = admit(b, true);
-  check(r.a.seq == b.made && r.a.paged_kv == kOff && r.a.plan.layout.paged_kv == kOff,
-        "an OWNER build refused busy is made once more as OFF");
-  check(r.a.plan.size.device == 400 && r.a.plan.size.paged == 0, "leased at OFF's own bill, not the owner's");
-  check(r.a.geometry == b.off_geometry, "with OFF's geometry");
-  check(b.makes == std::vector<int32_t>{kOwner, kOff} && b.quotes[kOwner] == 1 && b.quotes[kOff] == 1,
-        "OWNER quoted and built, then OFF quoted and built, once each");
-  check(b.reserves == 2 && b.releases == 1 && b.held.size() == 1 && b.device.used() == 400,
-        "the owner's lease given back before OFF's, only OFF's held");
-  locks_kept(b, r, "busy retry");
-}
-
-void off_over_budget() {
-  Scripted b;
-  b.owner_rcs = {FLYX_ERR_BUSY};
-  b.device.set_budget(300);  // room for the owner's bill, not OFF's
-  const Run r = admit(b, true);
-  check(!r.a.seq && r.a.failure == Session::InitFailure::kOffBudget && !r.a.err.empty(),
-        "OFF over the budget after a busy OWNER build: refused at OFF's bill (kOffBudget), with why");
-  check(r.a.paged_kv == kOff && r.a.plan.size.device == 400, "the refused bill is OFF's");
-  check(b.makes == std::vector<int32_t>{kOwner}, "no OFF build without its lease");
+  b.device.set_budget(60);
+  const Run r = admit(b);
+  check(!r.a.seq && r.a.rc == 0 && r.a.failure == Session::InitFailure::kBudget && !r.a.err.empty(),
+        "a bill over the budget is refused (kBudget), with why");
+  check(r.a.plan.size.device == 100, "the refused bill is the quote's");
+  check(b.quotes == 1 && b.reserves == 1 && b.makes == 0, "quoted and tried once, nothing built without its lease");
   check(b.device.used() == 0 && b.host.used() == 0 && b.held.empty(), "nothing leased is left");
   check(!r.a.geometry, "no geometry without a sequence");
-  locks_kept(b, r, "off over budget");
+  locks_kept(b, r, "over budget");
 }
 
 void refusals_not_retried() {
@@ -186,163 +157,60 @@ void refusals_not_retried() {
                         Case{FLYX_ERR_HOST_OOM, Session::InitFailure::kHostOom, "page-locked host memory"},
                         Case{-1, Session::InitFailure::kError, "another error"}}) {
     Scripted b;
-    b.owner_rcs = {c.rc};
-    const Run r = admit(b, true);
-    const std::string what = std::string("an OWNER build refused for ") + c.what;
+    b.rc = c.rc;
+    const Run r = admit(b);
+    const std::string what = std::string("a build refused for ") + c.what;
     check(!r.a.seq && r.a.rc == c.rc && r.a.failure == c.failure, what + ": refused as it was");
-    check(b.makes.size() == 1 && b.quotes[kOff] == 0, what + ": never retried, nor OFF quoted");
+    check(b.makes == 1 && b.quotes == 1, what + ": never retried, nor quoted again");
     check(b.device.used() == 0 && b.held.empty() && b.releases == 1, what + ": its lease given back");
     locks_kept(b, r, what);
   }
   {
-    // Busy, yet *out written: not the side-effect-free refusal the retry is for.
     Scripted b;
-    b.owner_rcs = {FLYX_ERR_BUSY};
+    b.rc = -1;
     b.write_out_on_failure = true;
-    const Run r = admit(b, true);
-    check(!r.a.seq && r.a.rc == FLYX_ERR_BUSY && r.a.failure == Session::InitFailure::kError,
-          "a busy refusal that wrote a sequence is not retried, nor that sequence kept");
-    check(b.makes.size() == 1 && b.device.used() == 0, "one build, nothing leased left");
-  }
-  {
-    // OFF never finds the slots busy; a backend that says so is refused, not asked again.
-    Scripted b;
-    b.owner_rcs = {FLYX_ERR_BUSY};
-    b.off_rcs = {FLYX_ERR_BUSY};
-    const Run r = admit(b, true);
-    check(!r.a.seq && r.a.failure == Session::InitFailure::kError && b.makes.size() == 2,
-          "a busy OFF build after the retry is refused: one retry at most");
-    check(b.device.used() == 0 && b.held.empty() && b.reserves == 2 && b.releases == 2,
-          "both leases given back");
+    const Run r = admit(b);
+    check(!r.a.seq && r.a.rc == -1 && r.a.failure == Session::InitFailure::kError && b.makes == 1,
+          "a refusal that wrote a sequence does not keep it");
+    check(b.device.used() == 0, "nothing leased left");
   }
   {
     Scripted b;
-    b.owner_quote_ok = false;
-    const Run r = admit(b, true);
+    b.quote_ok = false;
+    const Run r = admit(b);
     check(!r.a.seq && r.a.failure == Session::InitFailure::kError && r.a.err == "dry build refused",
-          "a refused OWNER quote refuses the session with the backend's why");
-    check(b.reserves == 0 && b.makes.empty(), "nothing leased or built");
+          "a refused quote refuses the session with the backend's why");
+    check(b.reserves == 0 && b.makes == 0, "nothing leased or built");
     check(r.lock_released, "the lock released on an early refusal too");
   }
-  {
-    Scripted b;
-    b.owner_rcs = {FLYX_ERR_BUSY};
-    b.off_quote_ok = false;
-    const Run r = admit(b, true);
-    check(!r.a.seq && r.a.failure == Session::InitFailure::kError, "a refused OFF quote after a busy build refuses");
-    check(b.device.used() == 0 && b.held.empty() && b.makes.size() == 1, "the owner's lease given back, no OFF build");
-  }
-}
-
-void owner_bill_refused_off_smaller() {
-  // An owner holds the slots and the OWNER bill does not fit, yet OFF's does: admitted as OFF, built once, never busy.
-  Scripted b;
-  b.owner_size = bill_of(500, 10, 1, 4160);
-  b.off_size = bill_of(200, 10, 0, 4160);
-  b.device.set_budget(300);
-  b.owner_rcs = {FLYX_ERR_BUSY};  // what an OWNER build would get
-  const Run r = admit(b, true);
-  check(r.a.seq == b.made && r.a.paged_kv == kOff && r.a.plan.size.device == 200 && r.a.geometry == b.off_geometry,
-        "an owner's bill the budget refuses is admitted as OFF where OFF asks less");
-  check(b.makes == std::vector<int32_t>{kOff} && b.reserves == 2 && b.releases == 0,
-        "OWNER never built without its lease; OFF leased and built once");
-  check(b.device.used() == 200 && b.held.size() == 1, "only OFF's lease held");
-  locks_kept(b, r, "owner bill refused");
-}
-
-void owner_bill_refused_off_no_smaller() {
-  Scripted b;
-  b.owner_size = bill_of(500, 10, 1, 4160);
-  b.off_size = bill_of(800, 10, 0, 4160);
-  b.device.set_budget(300);
-  const Run r = admit(b, true);
-  check(!r.a.seq && r.a.failure == Session::InitFailure::kBudget && r.a.paged_kv == kOwner,
-        "where OFF asks no less of any memory, the owner's refusal stands");
-  check(b.reserves == 1 && b.makes.empty() && b.device.used() == 0, "OFF never reserved, nothing built or leased");
-  // The same OFF bill as the owner's (a backend without slots: OWNER builds as LIVE does): no second reservation.
-  Scripted same;
-  same.owner_size = same.off_size = bill_of(500, 10, 0, 4160);
-  same.device.set_budget(300);
-  const Run r2 = admit(same, true);
-  check(!r2.a.seq && r2.a.failure == Session::InitFailure::kBudget && same.reserves == 1,
-        "an OFF bill no smaller than the owner's is not reserved again");
-}
-
-void off_bill_refused() {
-  {
-    // OFF alone (owner_first false): its own bill over the budget is kOffBudget at OFF's bill, OWNER never quoted.
-    Scripted b;
-    b.device.set_budget(300);  // OFF's bill is 400
-    const Run r = admit(b, false);
-    check(!r.a.seq && r.a.failure == Session::InitFailure::kOffBudget && r.a.paged_kv == kOff &&
-              r.a.plan.size.device == 400 && !r.a.err.empty(),
-          "an OFF-alone bill over the budget: refused at OFF's bill (kOffBudget)");
-    check(b.quotes[kOwner] == 0 && b.reserves == 1 && b.makes.empty() && b.device.used() == 0 && b.held.empty(),
-          "OWNER never quoted, nothing built or leased");
-    locks_kept(b, r, "off alone over budget");
-  }
-  {
-    // The OWNER bill refused, OFF asks less, yet OFF's bill is still over the budget: kOffBudget at OFF's bill.
-    Scripted b;
-    b.owner_size = bill_of(500, 10, 1, 4160);
-    b.off_size = bill_of(400, 10, 0, 4160);
-    b.device.set_budget(300);
-    const Run r = admit(b, true);
-    check(!r.a.seq && r.a.failure == Session::InitFailure::kOffBudget && r.a.paged_kv == kOff &&
-              r.a.plan.size.device == 400,
-          "an OWNER bill refused and its smaller OFF bill over the budget too: kOffBudget at OFF's bill");
-    check(b.reserves == 2 && b.makes.empty() && b.device.used() == 0 && b.held.empty(),
-          "both bills tried by reservation only, nothing built or leased");
-    locks_kept(b, r, "owner then off over budget");
-  }
-}
-
-void never_promoted() {
-  // A session once OFF (parked and made again, or after its owner gave the slots back) asks for OFF alone.
-  Scripted b;
-  const Run r = admit(b, false);
-  check(r.a.seq == b.made && r.a.paged_kv == kOff && b.quotes[kOwner] == 0 && b.quotes[kOff] == 1 &&
-            b.makes == std::vector<int32_t>{kOff},
-        "an OFF session is quoted and built as OFF only, the slots free or not");
-  check(b.device.used() == 400, "at OFF's bill");
-  Scripted busy;
-  busy.off_rcs = {FLYX_ERR_BUSY};
-  const Run r2 = admit(busy, false);
-  check(!r2.a.seq && busy.makes.size() == 1 && busy.quotes[kOwner] == 0 && busy.device.used() == 0,
-        "an OFF session's refusal is never retried as OWNER");
 }
 
 void geometry_on_the_hot_path() {
   // The geometry is read once, at admission: a binding's every request (each round's, each pass's) carries that object.
   Scripted b;
-  const Run r = admit(b, true);
+  const Run r = admit(b);
   interfaces::SessionBinding sb;
   sb.kv_geometry = r.a.geometry;
   interfaces::BoundModelTree bound{nullptr, sb};
   bool same = true;
   for (int round = 0; round < 1000; ++round) {
     bound.session.pos_begin = round;
-    same = same && bound.make_request(1 + round % 8, round % 2 == 0).kv_geometry == b.owner_geometry;
+    same = same && bound.make_request(1 + round % 8, round % 2 == 0).kv_geometry == b.geometry;
   }
   check(same, "every request of the bound session carries the admitted geometry");
-  check(b.quotes[kOwner] + b.quotes[kOff] == 1, "and the backend was quoted once, at admission");
-  // A session without a sequence has no geometry, nor mode, nor owner (the engine is never asked).
+  check(b.quotes == 1, "and the backend was quoted once, at admission");
+  // A session without a sequence has no geometry, nor owner count (the engine is never asked).
   Session fresh(nullptr);
-  check(!fresh.kv_geometry() && fresh.paged_kv() == FLYX_PAGED_KV_LIVE && !fresh.paged_owner() && !fresh.seq(),
-        "a session never made has no geometry, mode or owner count");
+  check(!fresh.kv_geometry() && !fresh.paged_owner() && !fresh.seq(),
+        "a session never made has no geometry or owner count");
 }
 
 }  // namespace
 
 int main() {
-  owner_made();
-  owner_busy_retried_as_off();
-  off_over_budget();
+  made();
+  over_budget();
   refusals_not_retried();
-  owner_bill_refused_off_smaller();
-  owner_bill_refused_off_no_smaller();
-  off_bill_refused();
-  never_promoted();
   geometry_on_the_hot_path();
   return flyx::test::finish("paged_admission_test");
 }

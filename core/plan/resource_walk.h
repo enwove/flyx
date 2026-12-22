@@ -32,7 +32,7 @@ namespace flyx::plan {
 
 struct PoolLayout;
 struct StreamArenaPlan;
-class UseTimeline;
+class WalkIndex;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
 
@@ -60,9 +60,6 @@ struct WalkPlan {
   std::vector<int8_t> host_tier;               // per object id (empty: derive from keep/ownership/host_pageable): flyx_res_host_tier
   std::vector<flyx_cold_split> cold_splits;  // physical layer, independent of manifest object numbering
 };
-
-// Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
-WalkPlan keep_everything(const interfaces::ResourceManifest& m, Keep how = Keep::resident);
 
 // Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
 // device-only kinds (`graph` -> resident, `staging` -> lent) stay on device without host pulls.
@@ -153,7 +150,7 @@ struct WalkOptions {
   // A decode plan: objects lives_in_decode_seq_allocation() names (row_result, feature_tap, non-visit kv_exact and
   // recurrent_state) sit in the sequence's unpaged allocation (already deducted via seq_size.unpaged_device; fixed
   // addresses for CUDA graphs, never mapped through ObjectTable), so held_peak_bytes leaves them out whatever their
-  // Keep (resident spans and lent pieces alike), as simulate_flat_plan_held_peak and PagedRuntime::load_plan do.
+  // Keep (resident spans and lent pieces alike), as PagedRuntime::load_plan does.
   bool exclude_decode_lent_rows = false;
   // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
   // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
@@ -224,63 +221,15 @@ inline uint64_t walk_held_vram(const WalkResult& w) {
   return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
 }
 
-WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {},
-                const UseTimeline* timeline = nullptr);
+// Walks one placement of the indexed manifest.  The manifest overload indexes it for this walk only: a caller with
+// several placements of one manifest builds the index itself.
+WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options = {});
+WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
 // True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
 // row_result, feature_tap, and kv_exact / recurrent_state not owned by a visit (drafter K/V, session state).  The one
-// rule walk() (WalkOptions::exclude_decode_lent_rows), simulate_flat_plan_held_peak (phase 1) and the backend's
-// publish simulation share.
+// rule walk() (WalkOptions::exclude_decode_lent_rows) and the backend's publish simulation share.
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
-// The host tier an object's copy sits in under `plan` (flyx_res_host_tier, never UNSPECIFIED): the plan's explicit
-// host_tier when it names one, else none for a single_copy Keep::resident object (its host copy is released after
-// H2D), else pageable or pinned from host_pageable.  flatten_resource_plan derives the same tier.
-int8_t resolved_host_tier(const WalkPlan& plan, int object_id);
-
-// Weight host bytes that move between pinned and pageable RAM when the backend swaps the outgoing plan for the
-// incoming one (PagedRuntime::load_plan Phase 4a, before the new plan's host scratch is sized).  Mirrors the
-// backend's terms so core can hand it a transition-aware pinned / pageable peak:
-//   releasing_*  weights resident in `incoming` with single_copy ownership whose host copy exists under `outgoing`
-//                (in the outgoing tier): freed after their H2D.
-//   demoting_weight_pinned  weights not resident in `incoming`, pinned under `outgoing`, pageable under `incoming`.
-//   retiring_*   weights resident single_copy under `outgoing` (no host copy) and not resident in `incoming`: a new
-//                host copy in the incoming tier.
-// File-backed host copies (WalkPlan::host_file_backed under `outgoing`) never move and are left out.
-struct TransitionHostDeltas {
-  uint64_t releasing_weight_pinned = 0;
-  uint64_t releasing_weight_pageable = 0;
-  uint64_t demoting_weight_pinned = 0;
-  uint64_t retiring_weight_pinned = 0;
-  uint64_t retiring_weight_pageable = 0;
-
-  // The backend's post-transition weight host bytes from the pre-transition ones (saturating at zero).
-  uint64_t weight_pinned_after(uint64_t pinned_before) const {
-    const uint64_t out = releasing_weight_pinned + demoting_weight_pinned;
-    return (pinned_before > out ? pinned_before - out : 0) + retiring_weight_pinned;
-  }
-  uint64_t weight_pageable_after(uint64_t pageable_before) const {
-    return (pageable_before > releasing_weight_pageable ? pageable_before - releasing_weight_pageable : 0) +
-           demoting_weight_pinned + retiring_weight_pageable;
-  }
-};
-
-// Refuses (std::invalid_argument) plans whose per-object vectors do not match the manifest's objects.
-TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& manifest, const WalkPlan& outgoing,
-                                            const WalkPlan& incoming);
-
-// Sorted, merged union of read/write byte intervals touched by manifest.steps for object `obj_id` (clamped to
-// [0, o.bytes)). Empty when the object is not persistent non-weight state or has no uses in manifest.steps.
-std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const interfaces::ResourceManifest& manifest,
-                                                                  int obj_id);
-
-// Granule-rounded physical byte footprint of a persistent state object's active step-use intervals (clamped to
-// o.bytes); returns o.bytes when the object is a weight, non-persistent, or has no step uses.
-uint64_t active_state_committed_bytes(const interfaces::ResourceManifest& manifest, int obj_id, uint64_t granule_bytes);
-
-// active_state_committed_bytes for every object (indexed by object id) in one pass over manifest.steps.
-std::vector<uint64_t> active_state_committed_bytes_all(const interfaces::ResourceManifest& manifest,
-                                                       uint64_t granule_bytes);
 
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
@@ -424,12 +373,5 @@ FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manif
                                        const PoolLayout* active_layout = nullptr,
                                        const PoolLayout* decode_layout = nullptr,
                                        bool emit_promotions = false);
-
-// Pure-CPU mirror of device-pool peak simulation: returns the exact granule-rounded device VRAM peak
-// (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).
-// A decode plan leaves out every piece of an object lives_in_decode_seq_allocation() names.
-uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_decode, uint32_t active_classes_mask,
-                                      uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes = 0,
-                                      int* peak_step_out = nullptr);
 
 }  // namespace flyx::plan

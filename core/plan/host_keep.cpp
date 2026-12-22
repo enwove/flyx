@@ -2,18 +2,7 @@
 #include "core/plan/host_keep.h"
 
 #include <algorithm>
-#include <cerrno>
-#include <charconv>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <limits>
-#include <sstream>
-#include <string_view>
-
-#include "core/interfaces/atomic_file.h"
-#include "core/interfaces/options.h"
-#include "core/os/path.h"
 
 namespace flyx::plan {
 namespace {
@@ -23,17 +12,15 @@ constexpr uint64_t kOneMillion = 1'000'000ull;
 // gigabytes on a shared host during a single session cannot corrupt pin_overhead_ppm. Real Linux/CUDA pinning
 // overhead (page tables + driver tracking + allocator rounding) is ~1.0-1.8%.
 constexpr uint64_t kMaxPinOverheadPpm = 50'000ull;
-// Absolute sanity ceiling on persisted measured_extra (16 GiB; callers also clamp to host_total / 2).
+// Absolute sanity ceiling on measured_extra (16 GiB; callers also clamp to host_total / 2).
 constexpr uint64_t kMaxMeasuredExtra = 16ull << 30;
 // Minimum pinned allocation required before inferring cgroup v2 kernel accounting or proportional pin overhead.
 constexpr uint64_t kKernelDetectMinBytes = 16ull << 20;
 constexpr uint64_t kOverheadMinBytes = 256ull << 20;
-// Disk-write-reduction heuristics (not physical floor parameters): on warm loads with an existing record, suppress
-// redundant atomic rewrites of host-keep-*.txt when run-to-run allocator jitter is below 16 MiB (smaller than a
-// typical 1024-token host K/V alignment step) or 2,000 ppm (0.2%); in-memory values still update and cold loads always
-// persist after the first completed host-K/V request.
-constexpr uint64_t kPersistExtraDelta = 16ull << 20;
-constexpr uint64_t kPersistPpmDelta = 2'000ull;
+// Change thresholds for reporting updates once a measurement exists (suppresses noisy logs when run-to-run
+// allocator jitter is below 16 MiB or 2,000 ppm (0.2%); in-memory values still update).
+constexpr uint64_t kReportExtraDelta = 16ull << 20;
+constexpr uint64_t kReportPpmDelta = 2'000ull;
 
 uint64_t sat_add(uint64_t a, uint64_t b) {
   return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -51,31 +38,6 @@ uint64_t scale_down(uint64_t value, uint64_t num, uint64_t den) {
   const uint64_t q = value / den;
   const uint64_t r = value % den;
   return q * num + (r * num) / den;
-}
-
-uint64_t fnv1a_64(std::string_view s) {
-  uint64_t h = 14695981039346656037ull;
-  for (unsigned char c : s) {
-    h ^= c;
-    h *= 1099511628211ull;
-  }
-  return h;
-}
-
-std::string sanitize_field(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) out.push_back(c == '\n' || c == '\r' || c == '|' ? ' ' : char(c));
-  return out;
-}
-
-bool parse_u64(std::string_view s, uint64_t* out) {
-  if (s.empty()) return false;
-  uint64_t v = 0;
-  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-  if (ec != std::errc() || ptr != s.data() + s.size()) return false;
-  *out = v;
-  return true;
 }
 
 uint64_t cgroup_live_kernel(const os::HostMemory& mem) {
@@ -228,7 +190,7 @@ bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, c
     const uint64_t accounted = sat_add(sat_add(offloaded_pinned_bytes, offloaded_pageable_bytes), open_runtime);
     const uint64_t ppm = measure_pin_ppm(avail_drop, accounted, offloaded_pinned_bytes);
     if (ppm > profile->pin_overhead_ppm) {
-      if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta || !profile->has_measurement) persisted_changed = true;
+      if (ppm - profile->pin_overhead_ppm >= kReportPpmDelta || !profile->has_measurement) persisted_changed = true;
       profile->pin_overhead_ppm = ppm;
     }
   }
@@ -331,10 +293,10 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
       obs_out->pin_overhead_measured = true;
     }
     if (ppm > profile->pin_overhead_ppm) {
-      if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta) changed = true;
+      if (ppm - profile->pin_overhead_ppm >= kReportPpmDelta) changed = true;
       profile->pin_overhead_ppm = ppm;
     } else if (allow_decrease && profile->pin_overhead_ppm > ppm) {
-      if (profile->pin_overhead_ppm - ppm >= kPersistPpmDelta) changed = true;
+      if (profile->pin_overhead_ppm - ppm >= kReportPpmDelta) changed = true;
       profile->pin_overhead_ppm = ppm;
     }
   }
@@ -344,88 +306,13 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
     profile->measured_extra = extra;
     changed = true;
   } else if (extra > profile->measured_extra) {
-    if (extra - profile->measured_extra >= kPersistExtraDelta) changed = true;
+    if (extra - profile->measured_extra >= kReportExtraDelta) changed = true;
     profile->measured_extra = extra;
   } else if (allow_decrease && profile->measured_extra > extra) {
-    if (profile->measured_extra - extra >= kPersistExtraDelta) changed = true;
+    if (profile->measured_extra - extra >= kReportExtraDelta) changed = true;
     profile->measured_extra = extra;
   }
   return changed;
-}
-
-std::string host_keep_key(const std::string& os_release, const std::string& driver_version, const std::string& backend,
-                          const std::string& backend_build, const std::string& device, const os::HostMemory& mem) {
-  std::string cg = "nocg";
-  if (mem.cgroup_v2) cg = mem.cgroup_limited() ? "cg2:lim" : "cg2:unlim";
-  else if (mem.cgroup_limited()) cg = "cg1:lim";
-  return "v2|" + sanitize_field(os_release) + "|" + sanitize_field(driver_version) + "|" + sanitize_field(backend) +
-         "|" + sanitize_field(backend_build) + "|" + sanitize_field(device) + "|" + cg;
-}
-
-bool host_keep_cache_enabled(const std::string& dir, const std::string& backend_opts) {
-  return interfaces::strata_cache_enabled(dir, backend_opts);
-}
-
-std::string host_keep_path(const std::string& dir, const std::string& key) {
-  char hex[17];
-  std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(fnv1a_64(key)));
-  return dir + "/host-keep-" + hex + ".txt";
-}
-
-std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key,
-                                              uint64_t max_measured_extra) {
-  if (dir.empty() || key.empty()) return std::nullopt;
-  constexpr size_t kMaxHostKeepFileBytes = 64u << 10;
-  const auto text = interfaces::read_small_file(os::to_path(host_keep_path(dir, key)), kMaxHostKeepFileBytes);
-  if (!text) return std::nullopt;
-  std::istringstream in(*text);
-  std::string line;
-  if (!std::getline(in, line)) return std::nullopt;
-  if (!line.empty() && line.back() == '\r') line.pop_back();
-  if (line != key) return std::nullopt;
-
-  const uint64_t extra_cap = effective_extra_cap(max_measured_extra);
-  HostKeepProfile p;
-  bool got_extra = false, got_ppm = false, got_cg = false;
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty()) continue;
-    const size_t eq = line.find('=');
-    if (eq == std::string::npos) return std::nullopt;
-    const std::string_view k(line.data(), eq);
-    const std::string_view v(line.data() + eq + 1, line.size() - eq - 1);
-    uint64_t n = 0;
-    if (!parse_u64(v, &n)) return std::nullopt;
-    if (k == "measured_extra") {
-      if (got_extra || n > extra_cap) return std::nullopt;
-      p.measured_extra = n;
-      got_extra = true;
-    } else if (k == "pin_overhead_ppm") {
-      if (got_ppm || n > kMaxPinOverheadPpm) return std::nullopt;
-      p.pin_overhead_ppm = n;
-      got_ppm = true;
-    } else if (k == "cgroup_kernel_accounted") {
-      if (got_cg || n > 1) return std::nullopt;
-      p.cgroup_kernel_accounted = (n == 1);
-      got_cg = true;
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (!got_extra || !got_ppm || !got_cg) return std::nullopt;
-  p.has_measurement = true;
-  return p;
-}
-
-bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& profile,
-                     uint64_t max_measured_extra) {
-  if (dir.empty() || key.empty() || !profile.has_measurement) return false;
-  const uint64_t extra_cap = effective_extra_cap(max_measured_extra);
-  if (profile.measured_extra > extra_cap || profile.pin_overhead_ppm > kMaxPinOverheadPpm) return false;
-  const std::string text = key + "\nmeasured_extra=" + std::to_string(profile.measured_extra) +
-                           "\npin_overhead_ppm=" + std::to_string(profile.pin_overhead_ppm) +
-                           "\ncgroup_kernel_accounted=" + (profile.cgroup_kernel_accounted ? "1" : "0") + "\n";
-  return interfaces::write_file_atomic(os::to_path(host_keep_path(dir, key)), text);
 }
 
 }  // namespace flyx::plan

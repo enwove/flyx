@@ -40,21 +40,15 @@ bool gdn_conv_prep_out16(const bf16* mixed, int ld_mixed, const bf16* b, const b
                          const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
                          GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
                          int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1, int r_step = 0);
-// Whether gdn_chunk (and gdn_chunk_in16, gdn_chunk_in16_out16, gdn_chunk_all16) take this pass: gdn_chunk's every
-// condition, checked before anything is written, so a caller that writes bf16 q and k (or v) only where this holds
-// never needs the float32 recurrence on them.
+// Whether gdn_chunk (and gdn_chunk_in16, gdn_chunk_all16) take this pass: gdn_chunk's every condition, checked before
+// anything is written, so a caller that writes bf16 q and k (or v) only where this holds never needs the float32
+// recurrence on them.
 bool gdn_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows);
 // gdn_chunk on gdn_conv_prep_out16's bf16 q and k: the same bits as gdn_chunk on gdn_conv_prep's float32 ones (both
 // round q and k to bf16 before every product).  false (nothing launched) where gdn_chunk_fits says no.
 bool gdn_chunk_in16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out,
                     int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
 
-// ---- O in bf16 between the chunked recurrence and the gated norm ----
-// gdn_chunk_in16 writing O as bf16 [rows][nv dv] into the first half of out16's float32 buffer (the one gdn_chunk_in16
-// would write): each value gdn_chunk_in16 writes, rounded once to nearest; the state and the snapshot are its bits.
-// false (nothing launched) where gdn_chunk_fits says no.
-bool gdn_chunk_in16_out16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, bf16* out16,
-                          int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
 // ---- q, k, v and O in bf16, the scan's state a warp's alone ----
 // gdn_conv_prep_out16 (bf16 rows) writing v as bf16 [rows][nv dv] into the first half of its float32 region too
 // (bufs.o_v(): the same offset, half the bytes), each value the float32 one rounded once to nearest.  Read only by
@@ -63,17 +57,18 @@ bool gdn_conv_prep_all16(const bf16* mixed, int ld_mixed, const bf16* b, const b
                          const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
                          GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
                          int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1, int r_step = 0);
-// gdn_chunk_in16_out16 on gdn_conv_prep_all16's rows (bf16 q, k and v), its scan warp by warp: each warp holds the
+// gdn_chunk_in16 on gdn_conv_prep_all16's rows (bf16 q, k and v), its scan warp by warp: each warp holds the
 // float32 state of 8 value columns over all 128 key dims in registers and computes every product of those columns
 // itself (K S^T, Q S^T, T Y, A U, K^T (f U)), so a chunk takes one barrier (its inputs staged, double-buffered).  The
-// products' operands are rounded to bf16 as gdn_chunk_in16_out16 rounds them and summed over k in the same order;
-// the differences are v's rounding (once, before the scan) and the zero blocks of T and A left out.  O, the state
-// and the snapshot as gdn_chunk_in16_out16 writes them.  false (nothing launched) where gdn_chunk_fits says no.
+// products' operands are rounded to bf16 as gdn_chunk_in16 rounds them and summed over k in the same order; the
+// differences are v's rounding (once, before the scan) and the zero blocks of T and A left out.  O as bf16
+// [rows][nv dv] in the first half of out16's float32 buffer, each float32 value rounded once to nearest; the state
+// and the snapshot in float32.  false (nothing launched) where gdn_chunk_fits says no.
 bool gdn_chunk_all16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, bf16* out16,
                      int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
 // Whether gdn_gated_norm_split_o16 takes these dims (dv a multiple of 32 up to 128: one warp a row's head).
 bool gdn_gated_norm_o16_takes(const GdnDims& d);
-// gdn_gated_norm_split (bf16 z) on gdn_chunk_in16_out16's bf16 O: one warp a (row, head), no barrier; on the converted
+// gdn_gated_norm_split (bf16 z) on gdn_chunk_all16's bf16 O: one warp a (row, head), no barrier; on the converted
 // O values, the bits gdn_gated_norm_split writes from float32 O holding them (the same sums in the same order).
 void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                               const Launch& L, bool q8 = false);

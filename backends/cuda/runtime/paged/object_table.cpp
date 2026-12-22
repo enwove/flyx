@@ -880,24 +880,16 @@ void ObjectTable::ensure_span_arena_initialized(HostTier tier, size_t min_bytes)
   backing.granule_bytes = gran;
   backing.va_capacity_bytes = va_cap;
   backing.budget_bytes = va_cap;
-  backing.map_chunk = [this, tier](size_t offset, size_t bytes) -> bool {
+  backing.map_chunk = [this, tier](size_t offset, size_t /*bytes*/) -> bool {
     HostSpanArena& a = span_arena_for(tier);
     const size_t g = offset / a.granule;
     if (tier == HostTier::pinned) {
       // A chunk whose unmap failed is still mapped with its handle recorded: it is backed as it stands.
       if (g < a.pinned_handles.size() && a.pinned_handles[g]) return true;
-      const size_t cap = host_pool_.cap_bytes();
-      if (cap < std::numeric_limits<size_t>::max() && host_pool_.lent_bytes() + bytes > cap) {
-        (void)reclaim_interior_free_granules(a, (host_pool_.lent_bytes() + bytes) - cap, a.active_stats);
-      }
       VmmGranuleBacking vb{&host_pool_, a.va_base, &a.pinned_handles, &a.backed_bytes, /*cpu_access=*/true, nullptr,
                            &a.pending_access_granules};
       vmm_map_slots(vb, {g}, a.active_stats, "mapping pinned host span pool");
       return true;
-    }
-    const size_t pcap = pageable_pool_->cap_bytes();
-    if (pcap < std::numeric_limits<size_t>::max() && pageable_pool_->created_bytes() + bytes > pcap) {
-      (void)reclaim_interior_free_granules(a, (pageable_pool_->created_bytes() + bytes) - pcap, nullptr);
     }
     PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(a.va_base), &a.pageable_committed,
                               &a.pageable_ws_locked, &a.backed_bytes};
@@ -941,22 +933,12 @@ void ObjectTable::ensure_span_granules_backed(HostSpanArena& arena, const std::v
   missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
 
   if (arena.tier == HostTier::pinned) {
-    const size_t need_bytes = missing.size() * gran;
-    const size_t cap = host_pool_.cap_bytes();
-    if (cap < std::numeric_limits<size_t>::max() && host_pool_.lent_bytes() + need_bytes > cap) {
-      (void)reclaim_interior_free_granules(arena, (host_pool_.lent_bytes() + need_bytes) - cap, stats);
-    }
     VmmGranuleBacking vb{&host_pool_, arena.va_base, &arena.pinned_handles, &arena.backed_bytes, /*cpu_access=*/true,
                          nullptr, &arena.pending_access_granules};
     vmm_map_slots(vb, missing, stats, "remapping pinned host span granule");
     return;
   }
 
-  const size_t pneed = missing.size() * gran;
-  const size_t pcap = pageable_pool_->cap_bytes();
-  if (pcap < std::numeric_limits<size_t>::max() && pageable_pool_->created_bytes() + pneed > pcap) {
-    (void)reclaim_interior_free_granules(arena, (pageable_pool_->created_bytes() + pneed) - pcap, nullptr);
-  }
   PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(arena.va_base), &arena.pageable_committed,
                             &arena.pageable_ws_locked, &arena.backed_bytes};
   pageable_commit_slots(pb, missing);
@@ -1043,7 +1025,7 @@ size_t ObjectTable::trim_host_span_pool(HostTier tier, size_t target_backed_byte
       const size_t need_drop = arena.backed_bytes - target_backed_bytes;
       const size_t trim_target = mapped > need_drop ? (mapped - need_drop) : 0;
       (void)arena.pool->trim_to(trim_target);
-      // Restore soft budget cap to va_bytes; physical caps are enforced by host_pool_ / pageable_pool_.
+      // Restore the soft budget to va_bytes: the driver and the OS bound what is backed.
       (void)arena.pool->trim_to(arena.va_bytes);
     } catch (...) {
     }
@@ -1183,12 +1165,6 @@ void ObjectTable::ensure_pageable_backing_range(ObjectRecord& rec, size_t offset
     rec.pageable_va = PageablePool::reserve_va(rec.va_bytes);
     rec.pageable_va_bytes = rec.va_bytes;
   }
-  const size_t cap = pageable_pool_->cap_bytes();
-  const size_t created = pageable_pool_->created_bytes();
-  const size_t need_bytes = missing.size() * gran;
-  if (cap < std::numeric_limits<size_t>::max() && created + need_bytes > cap) {
-    reclaim_host_span_pool(HostTier::pageable, (created + need_bytes) - cap);
-  }
   PageableGranuleBacking pb{pageable_pool_, rec.pageable_va, &rec.pageable_granules, &rec.pageable_ws_locked,
                             &rec.pageable_committed_bytes};
   pageable_commit_slots(pb, missing);
@@ -1276,12 +1252,7 @@ void ObjectTable::map_host_granule_slots(ObjectRecord& rec, const std::vector<si
   const size_t created = host_pool_.created_bytes();
   const size_t lent = host_pool_.lent_bytes();
   const size_t avail_idle = created > lent ? (created - lent) : 0;
-  const size_t cap = host_pool_.cap_bytes();
-  const bool hits_cap = (cap < std::numeric_limits<size_t>::max()) && (lent + need_bytes > cap);
-  if (hits_cap || avail_idle < need_bytes) {
-    const size_t want = hits_cap ? std::max(need_bytes, (lent + need_bytes) - cap) : (need_bytes - avail_idle);
-    (void)reclaim_host_span_pool(HostTier::pinned, want, stats);
-  }
+  if (avail_idle < need_bytes) (void)reclaim_host_span_pool(HostTier::pinned, need_bytes - avail_idle, stats);
   VmmGranuleBacking hb{&host_pool_, rec.host_va, &rec.host_granules, &rec.host_mapped_bytes, /*cpu_access=*/true,
                        nullptr, nullptr};
   vmm_map_slots(hb, slots, stats, "mapping pinned host backing");
@@ -1487,12 +1458,10 @@ void ObjectTable::retier_host_backing_batch(const std::vector<int>& ids, HostTie
     }
     if (!copy_spans.empty()) batch_copy(copy_spans.data(), copy_spans.size());
     size_t freed_pg = 0;
-    size_t freed_pin = 0;
     for (size_t i = 0; i < wave.size(); ++i) {
       const auto& item = wave[i];
       free_host_span(item.old_tier, item.old_span);
       if (item.old_tier == HostTier::pageable) freed_pg += item.old_span.bytes;
-      else if (item.old_tier == HostTier::pinned) freed_pin += item.old_span.bytes;
       auto& rec = get(item.id);
       rec.host_span = new_spans[i];
       rec.host_span_ptr = reinterpret_cast<uint8_t*>(dst_arena.va_base + new_spans[i].offset);
@@ -1501,9 +1470,6 @@ void ObjectTable::retier_host_backing_batch(const std::vector<int>& ids, HostTie
       rec.host_valid = item.saved_valid;
     }
     if (freed_pg > 0) (void)reclaim_host_span_pool(HostTier::pageable, freed_pg);
-    if (freed_pin > 0 && host_pool_.cap_bytes() < std::numeric_limits<size_t>::max()) {
-      (void)reclaim_host_span_pool(HostTier::pinned, freed_pin, stats);
-    }
     wave.clear();
     wave_bytes = 0;
   };
@@ -1864,11 +1830,9 @@ void ObjectTable::reserve_stream_arena_va(size_t va_bytes) {
     (void)cudaGetLastError();
     tot = 0;
   }
-  const size_t cap = device_pool_.cap_bytes();
-  const size_t cap_hint = (cap < std::numeric_limits<size_t>::max()) ? cap : size_t(0);
   // Virtual address space costs zero physical VRAM; reserving at least the full device VRAM once fixes the
   // DevicePool base VA permanently so pools grow/shrink in place without ever relocating live pointers.
-  const size_t rounded = vmm::round_up(std::max<size_t>({va_bytes, cap_hint, tot, size_t(4) << 30}), gran);
+  const size_t rounded = vmm::round_up(std::max<size_t>({va_bytes, tot, size_t(4) << 30}), gran);
   if (rounded <= stream_arena_va_bytes_) return;
   if (stream_arena_mapped_bytes_ > 0) {
     throw std::out_of_range(

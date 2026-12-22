@@ -11,22 +11,26 @@
 //     check_hand_plan_fit) to the bit, all five keys, with the caller's walk reused under the same options only;
 //   * the same decisions from a streaming plan (by key), a manual plan (rules) and stay key sets: same plan, same price;
 //   * a pass over its own budget refuses the quote (which pass, which budget, need, budget) with every pass's peaks
-//     kept; a shape without a budget, a throwing input, a nullopt or throwing quote callback are refusals; without a
-//     budget callback the static budgets serve;
+//     kept; a shape without a budget and a throwing input are refusals; without a budget callback the static budgets
+//     serve;
 //   * pull_ahead depth is bounded per segment ([1, max(1, steps)] of the source and of each actual pass): a
 //     2-step source and a 2-step tail against 4-step long passes refuse depths over their bound naming the
 //     segment, a depth at the bound prices, max_pull_ahead() is the passes' minimum, and every quote carries
 //     the common bound (source and passes) as pull_ahead_limit;
 //   * a refused manifest prices nothing, data or none (a pass manifest carrying objects/steps under a refusal,
 //     an only-refusal empty pass, a refused narrowed tail, and a refused source manifest): the pricing/quote
-//     refuses naming the pass/segment and the reason verbatim, walks nothing, and publishes no feasible quote.
+//     refuses naming the pass/segment and the reason verbatim, walks nothing, and publishes no feasible quote;
+//   * concurrent quote() calls from multiple threads on the same const PrefillPricing (and across copies made before
+//     the first quote) lazily build each pass's WalkIndex safely and return identical feasible quotes.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -630,27 +634,6 @@ void test_budgets_and_refusals() {
     PrefillPricing pricing(h.in);
     check(!pricing.ok(), "move-in codes sized for another manifest refuse");
   }
-  {
-    Harness h(split);
-    PrefillPricing pricing(h.in);
-    const PrefillQuoteFn none = [](const WalkSource&, const WalkResult*, const WalkOptions*) {
-      return std::optional<PrefillQuote>();
-    };
-    const PrefillQuoteFn throws = [](const WalkSource&, const WalkResult*, const WalkOptions*) -> std::optional<PrefillQuote> {
-      throw std::runtime_error("boom");
-    };
-    const PrefillQuoteFn real = [&](const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
-      return std::optional<PrefillQuote>(pricing.quote(s, w, o));
-    };
-    const PrefillQuote q0 = quote_or_refuse(none, src);
-    const PrefillQuote q1 = quote_or_refuse(throws, src);
-    const PrefillQuote q2 = quote_or_refuse(PrefillQuoteFn{}, src);
-    check(!q0.valid && !q0.feasible && q0.fail_kind == ResidencyFailKind::other, "a nullopt quote is a refusal");
-    check(!q1.valid && q1.error.find("boom") != std::string::npos, "a throwing quote is a refusal");
-    check(!q2.valid, "no callback is a refusal here (the caller keeps its static path)");
-    const PrefillQuote q3 = quote_or_refuse(real, src);
-    check(q3.feasible && q3.keys.total_ms == pricing.quote(src).keys.total_ms, "a real quote passes through");
-  }
 }
 
 // The five keys in better_plan's order: time (1e-9 ms ties), traffic, private RAM, held VRAM, pinned peak.
@@ -830,6 +813,86 @@ void test_manifest_refusals() {
   }
 }
 
+// Concurrent quote() calls on the same const PrefillPricing (and copies made before the first quote) lazily build each
+// pass's WalkIndex under std::call_once and produce identical feasible quotes.
+void test_concurrent_quote() {
+  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
+  Ids ids;
+  const ResourceManifest src_m = pass_manifest(0, 3000, false, &ids);
+  const WalkPlan wp_stream = candidate(src_m, ids, 1, Keep::lent);
+  const WalkPlan wp_res = candidate(src_m, ids, 2, Keep::lent);
+  const WalkSource s_stream = source_of(src_m, wp_stream);
+  const WalkSource s_res = source_of(src_m, wp_res);
+
+  Harness ref_h(split);
+  ref_h.resume_decode();
+  ref_h.move_in_from_nothing();
+  const PrefillPricing ref_pricing(ref_h.in);
+  const PrefillQuote ref_stream = ref_pricing.quote(s_stream);
+  const PrefillQuote ref_res = ref_pricing.quote(s_res);
+  check(ref_stream.valid && ref_stream.feasible && ref_res.valid && ref_res.feasible,
+        "concurrent quote reference quotes are feasible");
+
+  const auto same_quote = [](const PrefillQuote& a, const PrefillQuote& b) {
+    if (!a.valid || !a.feasible || a.passes.size() != b.passes.size()) return false;
+    if (a.keys.total_ms != b.keys.total_ms || a.keys.traffic_bytes != b.keys.traffic_bytes ||
+        a.keys.private_ram_bytes != b.keys.private_ram_bytes || a.keys.held_vram_bytes != b.keys.held_vram_bytes ||
+        a.keys.pinned_peak_bytes != b.keys.pinned_peak_bytes) {
+      return false;
+    }
+    for (size_t k = 0; k < a.passes.size(); ++k) {
+      if (a.passes[k].pass_ms != b.passes[k].pass_ms ||
+          a.passes[k].held_vram_bytes != b.passes[k].held_vram_bytes) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 16;
+  bool all_ok = true;
+  for (int round = 0; round < kRounds; ++round) {
+    Harness h(split);
+    h.resume_decode();
+    h.move_in_from_nothing();
+    const PrefillPricing pricing(h.in);
+    check(pricing.ok(), "fresh pricing builds for concurrent quote round");
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<uint8_t> ok(size_t(kThreads), 0);
+    std::vector<std::thread> workers;
+    workers.reserve(size_t(kThreads));
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t] {
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+        const PrefillQuote q1 = pricing.quote((t & 1) ? s_res : s_stream);
+        const PrefillQuote q2 = pricing.quote((t & 1) ? s_stream : s_res);
+        ok[size_t(t)] = uint8_t(same_quote(q1, (t & 1) ? ref_res : ref_stream) &&
+                                same_quote(q2, (t & 1) ? ref_stream : ref_res));
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    for (std::thread& w : workers) w.join();
+    for (uint8_t b : ok) all_ok = all_ok && (b != 0);
+  }
+  check(all_ok, "4 concurrent threads quoting a fresh const PrefillPricing match the reference across 16 rounds");
+
+  // Copying a PrefillPricing before its first quote shares the lazy-init cell safely across both instances.
+  {
+    Harness h(split);
+    h.resume_decode();
+    h.move_in_from_nothing();
+    const PrefillPricing orig(h.in);
+    const PrefillPricing copy = orig;
+    check(same_quote(orig.quote(s_stream), ref_stream) && same_quote(copy.quote(s_stream), ref_stream),
+          "copying a fresh PrefillPricing before first quote keeps both instances valid");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -842,5 +905,6 @@ int main() {
   test_budgets_and_refusals();
   test_pull_ahead_limits();
   test_manifest_refusals();
+  test_concurrent_quote();
   return flyx::test::finish("prefill_pricing_test");
 }

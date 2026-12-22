@@ -425,12 +425,10 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
   else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
 }
 
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions& ko, const float* in) {
+void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
   const int H = h.hidden, V = h.vocab;
   const float* x = in ? in : v.b.h;
-  if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
-    gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-  } else if (h.wb.data) {
+  if (h.wb.data) {
     blocks_stage(x, H, H, n, v.L, h.wb.q8);
     gemm_blocks_staged(h.wb, H, v.logits, V, n, false, v.L);
   } else if (h.wn.q) {  // the file's NVFP4 planes: a round's rows each the 1..16-row bits (gemm, linear.cpp)
@@ -438,7 +436,7 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions&
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
-  if (h.lora) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone (no e4m3 copy)
+  if (h.lora) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone
     const int r = h.lora.rank;
     lora_down_round(x, H, h.lora.a_out, r, H, v.b.lora, r, n, v.L.st);
     LoraUp up;
@@ -449,12 +447,12 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions&
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16, bool fused) {
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16, bool fused) {
   if (!h.norm.w && !x16) {
-    head_gemm(h, v, n, ko, v.b.x + size_t(r0) * h.hidden);
+    head_gemm(h, v, n, v.b.x + size_t(r0) * h.hidden);
     return;
   }
-  if (fused && h.norm.w && !x16 && !h.lora && !(h.w8 && n <= 16 && ko.head_fp8) && h.wb.data && h.wb.q8 &&
+  if (fused && h.norm.w && !x16 && !h.lora && h.wb.data && h.wb.q8 &&
       n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && opts(v.L).act_group <= 32 && opts(v.L).act_fp4 == 0 &&
       v.L.scratch && size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
     rmsnorm_split(v.b.x + size_t(r0) * h.hidden, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
@@ -462,7 +460,7 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const Kern
     return;
   }
   head_norm(h, v, r0, n, v.b.h, x16);
-  head_gemm(h, v, n, ko, nullptr);
+  head_gemm(h, v, n, nullptr);
 }
 
 // B rows of tokens (tok) embedded from E's table, then through its norm where it has one and the caller takes it
@@ -5026,7 +5024,7 @@ void MoeRun::direct_experts() {
 bool MoeRun::act16_pass(int rows) const {
   const auto& o = s->m->opt;
   return dn_by == GroupedMoe::nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && o.moe_act16 &&
-         f.gate_up.N == (f.separate_gate_up ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
+         f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
          (!f.separate_gate_up || (f.up.N == I && gt_up.group_base)) &&
          moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, H, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
 }
@@ -5526,14 +5524,14 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     const TreeRows* tree = tree_of(ps);
     const bool once = n <= s->m->head_once_rows;
     if (once) {
-      head_logits(h, rv, 0, n, s->m->opt.kernels);
+      head_logits(h, rv, 0, n);
       if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);
     }
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
       float* lg = rv.logits + (once ? size_t(a) * V : 0);
       if (!once) {
-        head_logits(h, rv, a, k, s->m->opt.kernels, false, s->m->opt.fusion);
+        head_logits(h, rv, a, k, false, s->m->opt.fusion);
         if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(lg, V, V, k, h.softcap, st, h.logit_scale);
       }
       if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
@@ -5548,7 +5546,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   }
   // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
   // non-fused head_norm -> rv.b.h path there; decode rounds (last_only=false) take the fused Q8 head path.
-  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps), s->m->opt.fusion && !last_only);
+  head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion && !last_only);
   if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.

@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The compute of cuda_transfer_backend_test.cpp's passes: each step checks the bytes it reads against the pattern the
-// plan's sequential meaning puts there, and writes the bytes it produces.  A block waits `delay_cycles` before it
-// touches memory, so a copy that is not ordered after the step (a missing fence) lands while the step still runs.
+// The kernel of cuda_transfer_backend_test.cpp and step_executor_poison_test.cpp: it checks the bytes it reads against
+// the pattern its caller's order puts there, or writes that pattern.  A block waits `delay_cycles` before it touches
+// memory, so a copy that is not ordered after it (a missing fence) lands while it still runs.
 #include <cuda_runtime.h>
 
 #include <cstddef>

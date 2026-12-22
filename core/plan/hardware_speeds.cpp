@@ -64,30 +64,6 @@ bool solve_dense(std::array<std::array<double, N>, N> a, std::array<double, N> b
   return true;
 }
 
-}  // namespace
-
-bool PredictionReconciler::observe(double predicted_ms, double actual_ms) {
-  if (!(predicted_ms > 0.0) || !(actual_ms > 0.0) || !std::isfinite(predicted_ms) || !std::isfinite(actual_ms)) {
-    return false;
-  }
-  constexpr double kMaxLogRatio = 1.3862943611198906;  // log 4: one stall moves the mean a bounded step
-  const double r = std::clamp(std::log(actual_ms / predicted_ms), -kMaxLogRatio, kMaxLogRatio);
-  ewma_log_ratio_ = since_reset_ == 0 ? r : ewma_log_ratio_ + kAlpha * (r - ewma_log_ratio_);
-  ++since_reset_;
-  ++reconciled_;
-  return true;
-}
-
-double PredictionReconciler::ewma_rel_error() const {
-  return since_reset_ == 0 ? 0.0 : std::expm1(ewma_log_ratio_);
-}
-
-bool PredictionReconciler::drift_detected() const {
-  return since_reset_ >= kMinSamples && std::fabs(ewma_rel_error()) >= kDriftRelError;
-}
-
-namespace {
-
 // One decode round's terms: the rates' bytes in GB (coefficients in ms per GB), then the constant.
 constexpr double kBytesPerGb = 1.0e9;
 
@@ -217,12 +193,6 @@ double HardwareSpeeds::param_value(SpeedParam p) const {
   return 0.0;
 }
 
-double HardwareSpeeds::param_estimate(SpeedParam p) const {
-  if (p == SpeedParam::host_read && fitted_host_read_bytes_per_ms > 0.0) return fitted_host_read_bytes_per_ms;
-  if (p == SpeedParam::cpu_cold && fitted_cpu_cold_bytes_per_ms > 0.0) return fitted_cpu_cold_bytes_per_ms;
-  return param_value(p);
-}
-
 double HardwareSpeeds::param_anchor(SpeedParam p) const {
   const double a = param_stamps[size_t(p)].anchor;
   return a > 0.0 ? a : param_value(p);
@@ -231,35 +201,19 @@ double HardwareSpeeds::param_anchor(SpeedParam p) const {
 void HardwareSpeeds::stamp_probe(SpeedParam p) {
   ParamStamp& s = param_stamps[size_t(p)];
   s.source = ParamProvenance::kProbe;
-  s.samples = 0;
   s.anchor = param_value(p);
-  ++param_version;
 }
 
 void HardwareSpeeds::stamp_prior(SpeedParam p) {
   ParamStamp& s = param_stamps[size_t(p)];
   s.source = ParamProvenance::kPrior;
-  s.samples = 0;
   s.anchor = param_value(p);
-  ++param_version;
 }
 
 void HardwareSpeeds::stamp_observed(SpeedParam p) {
   ParamStamp& s = param_stamps[size_t(p)];
   if (!(s.anchor > 0.0)) s.anchor = param_value(p);  // a rate never stamped keeps its first value as its centre
   s.source = ParamProvenance::kObserved;
-  ++s.samples;
-  ++param_version;
-}
-
-ParamSnapshot HardwareSpeeds::snapshot() const {
-  ParamSnapshot out;
-  out.version = param_version;
-  for (size_t i = 0; i < kSpeedParamCount; ++i) {
-    const SpeedParam p = SpeedParam(i);
-    out.params[i] = {param_estimate(p), param_stamps[i].source, param_stamps[i].samples};
-  }
-  return out;
 }
 
 bool HardwareSpeeds::cold_cpu_executable(int physical_layer) const {
@@ -315,31 +269,6 @@ double HardwareSpeeds::effective_host_ddr_bytes_per_ms() const {
   consider(stage_bytes_per_ms, 2.0);
   consider(decode_copy_bytes_per_ms, 2.0);
   return peak;
-}
-
-double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
-  using interfaces::MetricId;
-  switch (id) {
-    case MetricId::kPcieH2dBpms: return pcie_h2d_bytes_per_ms;
-    case MetricId::kPcieD2hBpms: return pcie_d2h_bytes_per_ms;
-    case MetricId::kHostStage1tBpms: return stage_bytes_per_ms;
-    case MetricId::kHostCopyMtBpms: return decode_copy_bytes_per_ms;
-    case MetricId::kGpuHbmBpms: return gpu_hbm_bytes_per_ms;
-    case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
-    case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
-    case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
-    case MetricId::kPcieMappedReadBpms: return host_read_bytes_per_ms > 0.0 ? host_read_bytes_per_ms : pcie_mapped_bytes_per_ms;
-    case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
-    case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
-    case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
-    case MetricId::kCpuColdFlopsPms: return cpu_cold_flops_per_ms;
-    case MetricId::kDdrContentionCurve: return double(ddr_contention_curve.size());
-    case MetricId::kVmmGranuleCost: return vmm ? vmm->map_ms_per_granule : 0.0;
-    case MetricId::kKvIndexScanOvhMs: return kv_index_scan_overhead_ms;
-    case MetricId::kHostPinAllocBpms: return host_pin_alloc_bytes_per_ms;
-    case MetricId::kCount: return 0.0;
-  }
-  return 0.0;
 }
 
 double HardwareSpeeds::effective_flops_per_ms(int rows) const {
@@ -639,9 +568,9 @@ double HardwareSpeeds::price_transition_ms(const TransitionBytes& tr) const {
 namespace {
 
 constexpr int kWideCalibrationRows = 512;  // a pass this wide rescales the GEMM curve; a narrower one refines an anchor
-// The most of a compute window held at current rates (attention at its rate, memory-bound bytes at HBM) when GEMM is
-// fitted from the rest.  Past it the held parts' own errors would dominate: GEMM and attention are not separable from
-// that window, and it fits neither.
+// The most of a compute window held at current rates (attention at its rate, memory-bound bytes at HBM, in-place reads
+// at theirs) when GEMM is fitted from the rest.  Past it the held parts' own errors would dominate: GEMM and attention
+// are not separable from that window, and it fits neither.
 constexpr double kMaxHeldShare = 0.25;
 constexpr double kVersionDrift = 0.15;
 constexpr size_t kMaxGemmAnchors = 16;
@@ -680,11 +609,6 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
   seed(gpu_hbm_bytes_per_ms, &version_anchor_hbm);
   seed(gpu_compute_flops_per_ms, &version_anchor_compute);
   for (const auto& a : gemm_anchors) note_version_price(&version_anchor_gemm, a.rows, a.flops_per_ms);
-
-  // The plan's price against the measured time: reconciled whatever else the window identifies (it moves no price).
-  if (m.predicted_ms > 0.0 && m.actual_ms > 0.0) {
-    (m.is_decode_round ? decode_reconciler : prefill_reconciler).observe(m.predicted_ms, m.actual_ms);
-  }
 
   // A sample revises prices only where a fit moved what pricing reads (a blend landing where it started moved
   // nothing), and once per window however many of its fits did.
@@ -757,50 +681,47 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
         refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha), SpeedParam::hbm);
       }
     }
-  } else if (m.compute_events && m.host_in_kernels && !m.cpu_in_kernels && m.host_read_bytes >= double(1ull << 20) &&
-             m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 && std::isfinite(m.total_flops) &&
-             std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
-    // Mapped reads inside the window and nothing on the CPU: the reads' rate from what is left once the window's GEMM,
-    // attention and memory-bound bytes are held at their current prices, fitted only where the held part is at most
-    // kMaxHeldShare of the window.  A kernel's reads overlap its arithmetic, so the serial split understates the reads'
-    // time by at most the held part: the fit is at most 1 / (1 - kMaxHeldShare) of the window's whole-window rate.
-    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
-    const double gemm = m.total_flops - attn;
-    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
-    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
-    const double gemm_rate = std::max(effective_flops_per_ms(m.rows), kMinRate);
-    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;
-    const double held_ms = (gemm - tail) / gemm_rate +
-                           (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0) +
-                           attn / std::max(attn_rate, kMinRate) +
-                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
-    if (held_ms <= kMaxHeldShare * m.compute_ms) {
-      const double obs = safe_rate(m.host_read_bytes, m.compute_ms - held_ms);
-      if (obs > 0.0) {
-        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
-                     SpeedParam::host_read);
-      }
-    }
-  } else if (m.compute_events && !m.host_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops > 0.0 &&
-             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms)) {
-    // GEMM is fitted from what is left of the window once its other work is held at its current price: attention
-    // (never rescaled by a GEMM sample) and memory-bound reads.  A narrower last slice is priced at its own width.
+  } else if (m.compute_events && !m.cpu_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 &&
+             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
+    // A prompt pass's window: its GEMMs, its attention, its memory-bound reads and what its kernels read in place from
+    // host memory.  The rate of the larger of its GEMMs and its in-place reads, as priced, is fitted from what is left
+    // of the window once the rest is held at its current price (attention is never rescaled by such a sample), only
+    // where that rest is at most kMaxHeldShare of it.  A narrower last slice is priced at its own width.
     const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
     const double gemm = m.total_flops - attn;
     const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
     const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
     const double gemm_rate = effective_flops_per_ms(m.rows);
     const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;  // as priced
-    const double held_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
-                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
-    const double gemm_ms = m.compute_ms - held_ms;
     const double priced_gemm_ms =
         (gemm - tail) / std::max(gemm_rate, kMinRate) +
         (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0);
+    const double device_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
+                             std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    const double reads = m.host_in_kernels ? std::max(0.0, m.host_read_bytes) : 0.0;
+    const double priced_reads_ms = reads / std::max(host_read_bytes_per_ms, kMinRate);
+    const bool reads_lead = priced_reads_ms > priced_gemm_ms;
+    if (reads_lead && reads >= double(1ull << 20) && priced_gemm_ms + device_ms <= kMaxHeldShare * m.compute_ms) {
+      // A kernel's reads overlap its arithmetic, so the serial split understates the reads' time by at most the held
+      // part: the fit is at most 1 / (1 - kMaxHeldShare) of the window's whole-window rate.
+      const double obs = safe_rate(reads, m.compute_ms - priced_gemm_ms - device_ms);
+      if (obs > 0.0) {
+        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
+                     SpeedParam::host_read);
+      }
+    }
+    // The GEMMs beside in-place reads only where the reads' price holds: their bytes known (host_read_bytes 0 beside
+    // host_in_kernels: not known) and the link theirs alone, no copy or staging in the window to slow them or to keep
+    // the kernels waiting on it.
+    const bool reads_priced =
+        !m.host_in_kernels || (reads > 0.0 && m.h2d_bytes == 0 && m.d2h_bytes == 0 && m.stage_bytes == 0);
+    const double held_ms = device_ms + priced_reads_ms;
+    const double gemm_ms = m.compute_ms - held_ms;
     // > 1: the GEMM curve is faster than it is priced.
-    const double scale = (gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
-                             ? priced_gemm_ms / gemm_ms
-                             : 0.0;
+    const double scale =
+        (!reads_lead && reads_priced && gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
+            ? priced_gemm_ms / gemm_ms
+            : 0.0;
     if (scale > 0.0 && std::isfinite(scale)) {
       if (m.rows >= kWideCalibrationRows) {
         // Converge briskly on the first real wide pass (replacing the heuristic seed), then gentle Huber-bounded EWMA
@@ -895,9 +816,6 @@ bool HardwareSpeeds::commit_version_if_drifted() {
   version_anchor_compute = gpu_compute_flops_per_ms;
   version_anchor_gemm = gemm_anchors;
   ++version;
-  // Plans are re-priced at the new rates: their predictions start over against measurement.
-  decode_reconciler.reset();
-  prefill_reconciler.reset();
   return true;
 }
 

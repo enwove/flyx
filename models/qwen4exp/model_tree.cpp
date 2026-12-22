@@ -187,6 +187,9 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
   return g;
 }
 
+// The model-global generic workspace (WorkspaceOpKind::generic) of one pass of `rows`, as an estimate: scratch, PLE
+// rows, index projection, post_raw, MoE buffers and the three slots (backends/cuda/runtime/state.cpp:
+// carve_prefill_workspace).  Items name each piece.
 WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std::string& name) {
   WorkspaceOp op;
   op.name = name;
@@ -730,10 +733,6 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     }
   }
   return root;
-}
-
-WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int rows, bool prefill) {
-  return generic_workspace(needs_of(trunk), rows, prefill, "generic workspace (estimate)");
 }
 
 bool read_qwen4_round(const flyx_model_desc& d, std::span<const flyx_node> program, Qwen4Trunk* t, std::string* err) {

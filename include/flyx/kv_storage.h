@@ -62,11 +62,9 @@ inline int tiered_device_positions(int positions, const size_t* rows, size_t n, 
 // apart from the pass (`drafter_reads`): a kv-shared MTP drafter (FLYX_BLOCK_KV_SHARED_MTP, Gemma 4's assistant) reads
 // its target's caches in its draft steps a row at a time, at a position that is not the pass's, which a cache in
 // tiers does not serve (stage-ahead, the default, stages a pass's own rows and refuses others; without it each step
-// restages the host part).  The backend gives drafter_reads from the drafter's layers it binds, the core from the
-// description's blocks.  The head dim is no input: a cache in tiers is read through one view of all its positions,
+// restages the host part).  The head dim is no input: a cache in tiers is read through one view of all its positions,
 // rows of any width staged whole, which the attention kernels read as they read a cache on the device (512 too: the
-// per-head kernel, attention_rows_mma and k_flash_prefill512, binary16 caches alone).  The backend places a cache by
-// this and the core prices it by this: one rule, so neither counts a cache in tiers that the other keeps on the device.
+// per-head kernel, attention_rows_mma and k_flash_prefill512, binary16 caches alone).
 constexpr bool tier_candidate(int layers, bool draft, int window, bool indexed, bool drafter_reads) {
   return layers == 1 && !draft && window == 0 && !indexed && !drafter_reads;
 }

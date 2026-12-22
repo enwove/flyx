@@ -161,11 +161,6 @@ struct Qwen4Manifest {
   const std::string& reason() const { return gen.manifest.refusal; }
 };
 
-// The model-global generic workspace (WorkspaceOpKind::generic) of one pass of `rows`, as an estimate: scratch,
-// PLE rows, index projection, post_raw, MoE buffers and the three slots (backends/cuda/runtime/state.cpp:
-// carve_prefill_workspace).  Items name each piece; `exact` lists nothing (every piece is an estimate).
-interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int rows, bool prefill);
-
 // The floor, in bytes, of the session state `st` as a fixed object (ResourceObject::fixed): the committed content its
 // ABI layout names, in float32 as both backends keep it (CUDA alloc_state and checkpoint_slot_bytes, cpu_ref's
 // recurrent state): a gated delta net's state [nv][dv][dk] and convolution window [conv - 1][2 nk dk + nv dv], a PLE

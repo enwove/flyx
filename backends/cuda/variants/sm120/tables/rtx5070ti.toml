@@ -461,6 +461,94 @@ n = 1024
 k = 5120
 min_rows = 513
 
+# Muse-Glimmer-1.5-30B dense shapes (`cuda_bench decode_once`, 2026-12-22, RTX 5070 Ti 16 GB, driver 610.88,
+# CUDA 13.0.88, median of 7 interleaved samples, 0 bit diffs at every row count):
+# - 39936 x 6656 (gate|up, 285-317 MiB ws): r512 1.019-1.075x, r1024 1.192-1.243x, r2048 1.275-1.349x.
+# - 6656 x 19968 (down, 143-158 MiB ws): IQ3_S r384 1.030x..r2048 1.316x; IQ2_S/IQ3_XXS r512 1.035-1.094x..r2048 1.251-1.274x.
+# - 4096 x 6656 (attn_q, 29-33 MiB ws): IQ3_S/IQ3_XXS r384 1.032-1.087x..r2048 1.287-1.362x; IQ2_S r512 1.130x..r2048 1.218x.
+# - 6656 x 4096 (attn_o, 29-33 MiB ws): r384 1.047-1.272x..r2048 1.334-1.427x (min_rows=384 keeps short <=274-row prompts at 0 ws so 16 GB Muse+DFlash2 keeps 49/52 dense layers).
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS"]
+n = 39936
+k = 6656
+min_rows = 512
+
+[[blocks_decode_once]]
+types = ["IQ3_S"]
+n = 6656
+k = 19968
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ2_S", "IQ3_XXS"]
+n = 6656
+k = 19968
+min_rows = 512
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ3_XXS"]
+n = 4096
+k = 6656
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+n = 4096
+k = 6656
+min_rows = 512
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS"]
+n = 6656
+k = 4096
+min_rows = 384
+
+# Qwen4-35B-A3B dense shapes (`cuda_bench decode_once`, 2026-12-22, RTX 5070 Ti 16 GB, driver 610.88, CUDA 13.0.88,
+# median of 7 interleaved samples, 0 bit diffs at every row count, 4.5-30 MiB ws):
+# - 12288/10240/8192/6144/4096 x 2048: r256 1.003-1.274x, r512 1.101-1.337x, r1024 1.228-1.483x, r2048 1.285-1.491x.
+# - 2048 x 4096 and 2048 x 2048: r384 1.112-1.243x, r512 1.129-1.334x, r1024 1.252-1.499x, r2048 1.261-1.610x.
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 12288
+k = 2048
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 10240
+k = 2048
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 8192
+k = 2048
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 6144
+k = 2048
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 4096
+k = 2048
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 2048
+k = 4096
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS", "IQ4_XS"]
+n = 2048
+k = 2048
+min_rows = 384
+
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240
@@ -622,8 +710,8 @@ rules = [
 # (14336 x 5120), 11..16 on 27B down (5120 x 17408, up to +20.7% sustained), 8 and 12..16 on Qwen4 DFlash2 fc
 # (2048 x 10240, up to +33.5% sustained), and 15..16 on 4B gate|up (18432 x 2560) and down (2560 x 9216).  Whole-tile
 # TMA wins across r1..16 on Muse DFlash2 fc (6656 x 33280) and 27B gate|up (34816 x 5120); WA (wa = 1) wins at 1..8
-# rows on 27B q|k|v, Qwen4 DFlash2 out/qkv/conv, and Muse DFlash2 q|k|v, context k|v, and attn out.  Multi-tile TMA
-# (#550) never cleared the bar over (128, 8, 3), so no rule names it.
+# rows on 27B q|k|v, Qwen4 DFlash2 out/qkv/conv, and Muse DFlash2 q|k|v, context k|v, and attn out.  TMA tiles of
+# 2 or 4 MMA tiles a consumer warp never cleared the bar over (128, 8, 3) and are no candidates.
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336
@@ -981,6 +1069,35 @@ blocks_q8 = [
 # blocks_q8, passes of 32, 64 and 128 rows: 4112974 us with these rules, 4371706 with the defaults (-5.9%), 4097290 with the best for each
 # blocks_q8, passes of 512 rows: 5793894 us with these rules, 5918807 with the defaults (-2.1%), 5769499 with the best for each
 blocks_round = [
+  # Measured RTX 5070 Ti (SM120) Qwen4-35B-A3B GSQ-RCO-IQ3_XXS and Nemotron-3-Nano-30B-A3B IQ4_NL exact-width rules
+  # (`cuda_bench tune blocks_round`, 2026-12-22, driver 610.88, CUDA 13.0.88; verified non-regressing on 27B/4B):
+  # Qwen4 r1 dense GEMMs: Q8_0 N=64 (-13.3%), N=260 (-3.0%), N=1024 (-7.2%), N=2048 (-7.4%); Q4_K N=12288 (-4.2%,
+  # also -3.7% on 27B); IQ4_XS N=2048 (-12.0%, also -3.7% on 27B), N=8192 (-8.3%), N=12288 (-3.3%); Q5_K r3..8
+  # N=2048/12288 warps8 (-4.2% to -5.8% at r4). Nemotron exact widths r7..16: r8 -5.7%, r12 -19.7%, r16 -14.9%.
+  { types = ["Q8_0"], rows = [1, 1], n_min = 63, n_max = 64, columns = 1, ahead = 2 },
+  { types = ["Q8_0"], rows = [1, 1], n_min = 259, n_max = 260, kernel = 2, columns = 1, ahead = 0 },
+  { types = ["Q8_0"], rows = [1, 1], n_min = 1023, n_max = 1024, columns = 2, ahead = 0 },
+  { types = ["Q8_0"], rows = [1, 1], n_min = 2047, n_max = 2048, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 12287, n_max = 12288, kernel = 2, columns = 4, ahead = 0 },
+  { types = ["IQ4_XS"], rows = [1, 1], n_min = 2047, n_max = 2048, tensor_cores = "warps" },
+  { types = ["IQ4_XS"], rows = [1, 1], n_min = 8191, n_max = 8192, tensor_cores = "warps8" },
+  { types = ["IQ4_XS"], rows = [1, 1], n_min = 12287, n_max = 12288, tensor_cores = "warps8" },
+  { types = ["Q5_K"], rows = [3, 4], n_min = 2047, n_max = 2048, tensor_cores = "warps8" },
+  { types = ["Q5_K"], rows = [5, 8], n_min = 2047, n_max = 2048, tensor_cores = "warps8" },
+  { types = ["Q5_K"], rows = [3, 4], n_min = 12287, n_max = 12288, tensor_cores = "warps8" },
+  { types = ["Q5_K"], rows = [5, 8], n_min = 12287, n_max = 12288, tensor_cores = "warps8" },
+  { types = ["IQ4_NL"], rows = [7, 8], n_min = 2687, n_max = 2688, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["IQ4_NL"], rows = [7, 8], n_min = 4607, n_max = 4608, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["IQ4_NL"], rows = [7, 8], n_min = 10303, n_max = 10304, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["IQ4_NL"], rows = [9, 12], n_min = 2687, n_max = 2688, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ4_NL"], rows = [9, 12], n_min = 4607, n_max = 4608, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ4_NL"], rows = [9, 12], n_min = 10303, n_max = 10304, kernel = 16, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ4_NL"], rows = [13, 16], n_min = 2687, n_max = 2688, tensor_cores = "split1" },
+  { types = ["IQ4_NL"], rows = [13, 16], n_min = 4607, n_max = 4608, tensor_cores = "split1" },
+  { types = ["IQ4_NL"], rows = [13, 16], n_min = 10303, n_max = 10304, tensor_cores = "split1" },
+  { types = ["Q8_0"], rows = [9, 12], n_min = 2687, n_max = 2688, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [9, 12], n_min = 131071, n_max = 131072, kernel = 16, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [13, 16], n_min = 131071, n_max = 131072, columns = 2, ahead = 0, warps = 16, staged = 1 },
   # Measured RTX 5070 Ti (SM120) Muse-Glimmer-1.5-30B exact-width rules (UD-IQ2_M, UD-IQ3_XXS, INT4-Q4_K;
   # `cuda_bench tune blocks_round` with PR #523 IQ2/IQ3 warps/warps8 and split 9-12/13-16 classes, CUDA 13.0.88):
   # r1 -1.8%, r2 -5.0%, r4 -5.7%, r6 -11.6%, r8 -15.3%, r12 -24.9%, r16 -24.3% vs defaults.
@@ -1241,14 +1358,19 @@ blocks_round = [
 # blocks_round, rounds of 6 rows: 458090 us with these rules, 520719 with the defaults (-12.0%), 450536 with the best for each
 # blocks_round, rounds of 8 rows: 475668 us with these rules, 567748 with the defaults (-16.2%), 466953 with the best for each
 # blocks_round, rounds of 16 rows: 594352 us with these rules, 843593 with the defaults (-29.5%), 591329 with the best for each
-# `cuda_bench moe` on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5070 Ti, against the original tiles:
-# from 2 rows the 2-bit IQ types take two gate/up pairs a warp (9 to 25% faster at 2 to 16 rows) and IQ4_NL one pair up
-# to 4 rows, two above; IQ3_XXS one pair up to 6 rows (1x1, decoded from global signed rows, 8 to 11% faster) and 1x2
-# above (141.5 us vs 150.0 us at 8 rows, 276.3 us vs 286.9 us at 16 rows); NVFP4 takes 1x1 at 1 row (28.6 us vs 30.5 us,
-# -6.2%), original at 2..8 rows (869 GB/s at 8 rows), and 2x1 from 16 rows (226.5 us vs 234.6 us, -3.5%).
+# `cuda_bench moe` on Inkling-2-Mini (E 128, top 8, H 2304, I 1152), Qwen4-35B-A3B (E 256, top 8, H 2048, I 512), and
+# Nemotron-3-Nano (E 128, top 6, H 2688, I 1856), 2026-12-22, RTX 5070 Ti 16 GB, driver 610.88, CUDA 13.0.88 (FNV-1a
+# bit-identical across every dp4a variant):
+# - IQ2_XXS / IQ2_S: 1x1 at 1 row (-7.4% to -9.9% on Qwen4, -0.9% to -3.0% on Inkling), 2x1 from 2 rows (-9% to -28%).
+# - IQ2_XS: original at 1 row, 1x1 from 2 rows (-6.9% to -9.8% vs 2x1 on Qwen4, -5.5% to -9.1% vs 2x1 on Inkling).
+# - IQ3_S: 1x1 across 1..16 rows (-7.5% to -10.6% on Qwen4 r1..16; -7.6% to -10.4% on Inkling r2..16, tie at r1).
+# - IQ3_XXS: 1x1 up to 6 rows, 1x2 above; IQ4_NL / NVFP4 keep their Inkling-verified rules.
 moe_gate_up = [
-  { types = ["IQ2_XXS", "IQ2_XS", "IQ2_S"], rows = [1, 1], columns = 0, units = 0 },
-  { types = ["IQ2_XXS", "IQ2_XS", "IQ2_S"], columns = 2, units = 1 },
+  { types = ["IQ2_XXS", "IQ2_S"], rows = [1, 1], columns = 1, units = 1 },
+  { types = ["IQ2_XXS", "IQ2_S"], columns = 2, units = 1 },
+  { types = ["IQ2_XS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_XS"], columns = 1, units = 1 },
+  { types = ["IQ3_S"], columns = 1, units = 1 },
   { types = ["IQ3_XXS"], rows = [1, 6], columns = 1, units = 1 },
   { types = ["IQ3_XXS"], columns = 1, units = 2 },
   { types = ["IQ4_NL"], rows = [1, 1], columns = 0, units = 0 },
@@ -1259,14 +1381,24 @@ moe_gate_up = [
   { types = ["NVFP4"], columns = 2, units = 1 },
   { columns = 0, units = 0 },
 ]
-# `cuda_bench moe` down projection on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5070 Ti:
-# Q4_K 4x1 leads original from 2 rows (558..622 GB/s, -10% to -15% at 6..16 rows with coalesced 20 B unit loads);
-# IQ3_XXS (1 KB shared UnitLocal) takes 1x2 at 1 row (441 GB/s, -16% vs original) and 4x1 from 2 rows (382..425 GB/s,
-# -10% vs original at 8..16 rows); NVFP4 and Q8_0 keep original (1x2 at 1 row, 2x2 from 2 rows; 641..728 GB/s).
+# `cuda_bench moe` down projection across Qwen4-35B-A3B, Inkling-2-Mini, and Nemotron-3-Nano, 2026-12-22, RTX 5070 Ti
+# 16 GB, driver 610.88, CUDA 13.0.88 (FNV-1a bit-identical across every dp4a variant):
+# - IQ3_S: original at 1 row (avoids +10..14% Inkling r1 regression), 4x1 from 2 rows (-8.6% to -13.1% Qwen4, -5.3% to -12.2% Inkling).
+# - IQ3_XXS: 2x2 at 1 row (-11.7% vs 1x2 on Qwen4, -8.5% vs 1x2 and -1.3% vs original on Inkling), 4x1 from 2 rows.
+# - IQ2_XXS: 4x1 everywhere (-13.5% to -28.1% Qwen4, -2.8% to -24.5% Inkling).
+# - IQ2_XS: 4x2 at 1 row (-6.8% Qwen4, -1.9% Inkling), 4x1 from 2 rows (-22.4% to -29.4% Qwen4, -17.3% to -24.7% Inkling).
+# - IQ2_S: 4x2 everywhere (-12.3% to -16.7% Qwen4, -0.8% to -19.2% Inkling).
+# - IQ4_NL keeps original (1x1/2x1 only gain 1.2..3.4% on Nemotron while regressing Qwen4 by +15..42%); Q8_0/NVFP4 keep original.
 moe_down = [
   { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },
   { types = ["Q4_K"], columns = 4, units = 1 },
-  { types = ["IQ3_XXS"], rows = [1, 1], columns = 1, units = 2 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 2, units = 2 },
   { types = ["IQ3_XXS"], columns = 4, units = 1 },
+  { types = ["IQ3_S"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ3_S"], columns = 4, units = 1 },
+  { types = ["IQ2_XXS"], columns = 4, units = 1 },
+  { types = ["IQ2_XS"], rows = [1, 1], columns = 4, units = 2 },
+  { types = ["IQ2_XS"], columns = 4, units = 1 },
+  { types = ["IQ2_S"], columns = 4, units = 2 },
   { columns = 0, units = 0 },
 ]

@@ -648,13 +648,13 @@ void test_bound_geometry_refusals(const ModuleNode& tree) {
 
 // Inkling-2 (its own manifest hooks over the shared generator): 9 visits each owning a cache, windows of 8, rebuildable
 // drafts on the global visits, a DSpark drafter with a global and a 16-window cache.
-models::inkling2::Layout inkling_layout() {
-  return flyx::test::small_inkling_layout(/*drafter=*/true, /*push_every_pass=*/true, /*all_parts_context=*/true);
+test::InklingLayout inkling_layout() {
+  return test::small_inkling_layout(/*drafter=*/true, /*push_every_pass=*/true, /*all_parts_context=*/true);
 }
 
 void test_inkling_bound_geometry() {
-  const models::inkling2::Layout L = inkling_layout();
-  const ModuleNode tree = models::inkling2::build_inkling_model_tree(models::inkling2::spec_from_layout(L));
+  const test::InklingLayout L = inkling_layout();
+  const ModuleNode tree = test::inkling_tree(L);
   ManifestGenOptions mode_a;
   mode_a.expert_group_size = 8;
   constexpr int64_t ctx = 33280;

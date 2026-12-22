@@ -7,8 +7,6 @@
 #include <limits>
 #include <utility>
 
-#include "core/plan/unified_planner.h"
-#include "core/session/session.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
@@ -44,6 +42,60 @@ bool keepable(const PrefillPassInputs& in, int ci, int64_t end) {
 
 }  // namespace
 
+int first_long_pass(int64_t rows, int width) {
+  // k passes of least to width rows each hold k * least to k * width rows.  The fewest that can hold `rows`,
+  // k = ceil(rows / width), hold them where k * least <= rows (more passes need more rows); the first then takes all
+  // but the least the other k - 1 need, up to a width.
+  const int64_t least = FLYX_MAX_ROWS + 1, k = width > 0 ? (rows + width - 1) / width : 0;
+  if (rows < least || width < least || k * least > rows) return 0;
+  return static_cast<int>(std::min<int64_t>(width, rows - (k - 1) * least));
+}
+
+bool FreshPasses::add_restart(int64_t at) {
+  if (restarts >= kMaxRestarts || at <= 0 || at >= n || (restarts > 0 && at <= restart[size_t(restarts - 1)]))
+    return false;
+  restart[size_t(restarts++)] = at;
+  return true;
+}
+
+int64_t FreshPasses::stretch_start(int64_t pos) const {
+  int64_t start = 0;
+  for (int i = 0; i < restarts && restart[size_t(i)] <= pos; ++i) start = restart[size_t(i)];
+  return start;
+}
+
+int64_t FreshPasses::stretch_end(int64_t pos) const {
+  for (int i = 0; i < restarts; ++i)
+    if (restart[size_t(i)] > pos) return restart[size_t(i)];
+  return n;
+}
+
+int64_t FreshPasses::long_end(int64_t pos) const {
+  const int64_t start = stretch_start(pos), end = stretch_end(pos);
+  if (width <= FLYX_MAX_ROWS || first_long_pass(end - start, width) > 0) return end;
+  // The width's grid: where its rows do not split into longer passes, its last pass has a round's rows or fewer.
+  return start + (end - start - 1) / width * width;
+}
+
+int64_t FreshPasses::first_round(int64_t from) const {
+  for (int64_t at = std::max<int64_t>(from, 0); at < n; at = stretch_end(at))
+    if (const int64_t round = std::max(at, long_end(at)); round < stretch_end(at)) return round;
+  return n;
+}
+
+int64_t FreshPasses::round_tail() const {
+  const int64_t last = n > 0 ? long_end(n - 1) : n;
+  return last < n ? last : -1;
+}
+
+bool FreshPasses::runs_from(int64_t pos) const {
+  if (width <= FLYX_MAX_ROWS || pos <= 0 || pos >= n) return true;
+  // From a stretch's start its passes are the fresh prefill's own; inside its last pass of a round's rows, one pass of
+  // fewer rows.  Between, the rows up to that pass need passes longer than a round's rows of their own.
+  const int64_t long_rows_end = long_end(pos);
+  return pos == stretch_start(pos) || pos >= long_rows_end || first_long_pass(long_rows_end - pos, width) > 0;
+}
+
 bool PrefillPassInputs::add_cut(int64_t at) {
   if (cut_count >= kMaxCuts || at <= begin || at >= end) return false;
   if (cut_count > 0 && at <= cuts[size_t(cut_count - 1)]) return false;
@@ -54,10 +106,11 @@ bool PrefillPassInputs::add_cut(int64_t at) {
 PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, int width, int64_t* end,
                                     PrefillCuts* crossed) {
   int64_t to = *end;
-  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do these passes, every one.
-  const bool long_passes = in.fresh_last >= 0 && in.end - in.fresh_last > FLYX_MAX_ROWS && pos >= in.fresh_cut;
+  // As far as a fresh prefill of the prompt runs in passes longer than a round's rows, so do these passes, every one.
+  const int64_t long_end = in.fresh.long_end(pos);
+  const bool long_passes = in.fresh.width > FLYX_MAX_ROWS && pos < long_end;
   if (long_passes)
-    if (const int rows = Session::first_long_pass(in.end - pos, width)) to = pos + rows;
+    if (const int rows = first_long_pass(long_end - pos, width)) to = pos + rows;
   int first = 0;
   while (first < in.cut_count && in.cuts[size_t(first)] <= pos) ++first;
   // A cut the pass would cross ends it there, unless the backend keeps the state at the cut.
@@ -67,7 +120,7 @@ PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, in
       if (!in.limits) return PrefillSplitStatus::needs_limits;
       if (to - c <= in.limits->max_snap_lag) continue;
     }
-    if (long_passes && (c - pos <= FLYX_MAX_ROWS || Session::first_long_pass(in.end - c, width) == 0)) continue;
+    if (long_passes && (c - pos <= FLYX_MAX_ROWS || first_long_pass(long_end - c, width) == 0)) continue;
     to = c;
     break;
   }
@@ -205,13 +258,6 @@ HandPlanShape prefill_pass_shape(const PrefillPass& pass) {
   s.order = pass.order;
   s.sub_rows = pass.sub_rows;
   return s;
-}
-
-UnifiedPlan project_prefill_pass(const UnifiedPlan& solved, const PrefillPass& pass) {
-  UnifiedPlan cp = solved;
-  cp.cache_hit = false;
-  cp.shape = prefill_pass_shape(pass);
-  return cp;
 }
 
 }  // namespace flyx::plan

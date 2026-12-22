@@ -9,7 +9,6 @@
 #include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
-#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 
@@ -49,11 +48,6 @@ uint64_t device_reserve(uint64_t total_vram, bool gpu_paged, uint64_t live_floor
 // backend's live floor (which device_reserve reads too, as the mark of native WDDM memory).
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
                                   uint64_t min_floor = 0);
-// Device bytes a new allocation may take now: free memory less the live reserve. Negative where the reserve exceeds
-// free memory (an overcommitted system budget, or a reserve larger than what is free): a residency change must
-// release that many backed bytes before any of its releases is room, as each released byte adds one to free memory.
-int64_t signed_device_room(uint64_t free, uint64_t reserve);
-
 // Whether the device's memory is Windows' WDDM: under WSL2 (gpu_paged: os::gpu_memory_paged) or natively, where the
 // backend reports a live allocator floor (flyx_memory_info::reserve_floor, the probe's flyx_device_info one) and
 // gpu_paged is false.  Both page an allocation past the floor to host memory instead of refusing it, so every session
@@ -86,6 +80,11 @@ uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wd
 // sequence whose K/V lives in PagedRuntime's pool takes only what it allocates outside that pool (unpaged_device,
 // ABI 106); before, or where the backend reports no such part, its whole device bill.
 uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready);
+
+// Unspent decode pool fragmentation room the pool may still grow into past `live_paged_device`.
+// Bytes `live_paged_device` already holds past `decode_budget` have already reduced `live.free`.
+uint64_t remaining_decode_pool_fragment_room(uint64_t frag_room, uint64_t live_paged_device,
+                                             uint64_t decode_budget);
 
 // Saturating bytes still pending for `committed` sessions, reusable per tier (device, pinned, host) with that tier's
 // `first_bytes` and `additional_bytes`: only the first session can be paged, a later one may cost far more than the
@@ -126,16 +125,5 @@ SessionRoom session_room(const SessionRoomInputs& in);
 GpuHeld held_of(const flyx_memory_info& mi);
 std::string held_note(const GpuHeld& h);
 bool closable(const GpuHeld& h);
-
-int copy_words(int head_dim, int bits);
-// Whether a drafter reads K/V state `state` apart from the pass: an attention layer of a kv-shared MTP drafter
-// (FLYX_BLOCK_KV_SHARED_MTP's blocks first_layer + 2 i) reads it, at the anchor's position in every draft step.
-bool drafter_reads_state(const flyx_model_desc& model, int state);
-// Whether state `state` is a candidate for tiers (kv_storage::tier_candidate) by the description's blocks: a single-layer
-// target K/V cache without a window or an indexer that no drafter reads apart from the pass (drafter_reads_state).
-bool tier_candidate_state(const flyx_model_desc& model, int state);
-// A low-bit copy's bytes a position for one layer: the first candidate for tiers whose heads the copy lays out.
-uint64_t copy_position_bytes(const flyx_model_desc& model, int bits,
-                             kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8);
 
 }  // namespace flyx::plan

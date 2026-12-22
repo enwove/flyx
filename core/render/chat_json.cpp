@@ -148,7 +148,7 @@ void append_doc_parts(std::vector<ContentPart>& doc, std::string* text, std::vec
   for (auto& p : doc) {
     if (p.kind == ContentPart::kImage) *has_image = true;
     else *text += p.text;
-    if (parts) parts->push_back(std::move(p));
+    parts->push_back(std::move(p));
   }
 }
 
@@ -236,7 +236,7 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
   if (part.is_string()) {
     const std::string& s = part.get_ref<const std::string&>();
     *text_out += s;
-    if (parts) parts->push_back(ContentPart::make_text(s));
+    parts->push_back(ContentPart::make_text(s));
     return true;
   }
   if (!part.is_object()) {
@@ -247,7 +247,7 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
   if (type == "text" || type == "input_text" || type == "output_text") {
     const std::string_view s = str_view_or(part, "text");
     *text_out += s;
-    if (parts) parts->push_back(ContentPart::make_text(std::string(s)));
+    parts->push_back(ContentPart::make_text(std::string(s)));
   } else if (type == "image" || type == "image_url" || type == "input_image") {
     if (!allow_images) {
       *err = "content of type '" + std::string(type) + "' is not supported here";
@@ -256,7 +256,7 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
     std::shared_ptr<const ImageInput> img;
     if (!parse_image_part(part, type, &img, err)) return false;
     *has_image = true;
-    if (parts) parts->push_back(ContentPart::make_image(std::move(img)));
+    parts->push_back(ContentPart::make_image(std::move(img)));
   } else if (type == "file" || type == "input_file" || type == "document") {
     if (!allow_images || !docs) {
       *err = "content of type '" + std::string(type) + "' is not supported here";
@@ -276,9 +276,9 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
 }
 
 bool parse_content_parts(const ojson& content, std::string* text_out, std::vector<ContentPart>* parts_out,
-                         bool allow_images, std::string* err, const document::Options* docs = nullptr) {
+                         bool allow_images, std::string* err, const document::Options* docs) {
   text_out->clear();
-  if (parts_out) parts_out->clear();
+  parts_out->clear();
   if (content.is_null()) return true;
   if (content.is_string()) {
     *text_out = content.get<std::string>();
@@ -290,20 +290,11 @@ bool parse_content_parts(const ojson& content, std::string* text_out, std::vecto
   }
   bool has_image = false;
   std::vector<ContentPart> parts;
-  std::vector<ContentPart>* dst = parts_out ? &parts : nullptr;
   for (const auto& part : content)
-    if (!parse_one_content_part(part, text_out, dst, &has_image, allow_images, err, docs)) return false;
-  if (has_image && parts_out) *parts_out = std::move(parts);
+    if (!parse_one_content_part(part, text_out, &parts, &has_image, allow_images, err, docs)) return false;
+  if (has_image) *parts_out = std::move(parts);
   return true;
 }
-
-}  // namespace
-
-bool content_text(const ojson& content, std::string* out, std::string* err) {
-  return parse_content_parts(content, out, nullptr, false, err);
-}
-
-namespace {
 
 // The options a request's documents are read with: the caller's, the request's quota theirs or this one.
 document::Options with_quota(const document::Options& docs, document::Quota* quota) {

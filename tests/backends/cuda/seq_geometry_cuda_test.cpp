@@ -4,10 +4,9 @@
 // where alloc_state put it; OWNER sizes the same bytes, binds nothing (paged 0), and reports FLYX_KV_HOME_PAGED for each
 // cache alloc_state would bind to the slots (one layer, all on the device, VMM present); kv_cap, rows_cap, wide_rows and
 // the homes are the real build's (flyx_seq::cap, rows_cap, kv_home; flyx_bmodel::wide_rows).  Every position in host
-// memory: a cache in tiers is TIERED in every mode, never PAGED.  With a paged runtime and the slots held (a build in
-// flight, then an owner): OWNER's seq_new_in is FLYX_ERR_BUSY with nothing made, LIVE and OFF build in their own
-// memory, an OWNER dry sizing still prices the slots free; given back, OWNER builds, binds nothing (no objects) and
-// leaves them free.  Needs a GPU.
+// memory: a cache in tiers is TIERED in every mode, never PAGED.  With a paged runtime that has no K/V objects: OWNER
+// without a session id is refused with nothing made, LIVE and OFF build in their own memory, every mode is quoted as
+// before the runtime, and two OWNER sessions live side by side bind nothing.  Needs a GPU.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/modelfile/modelfile.h"
@@ -18,7 +17,6 @@
 
 #include <cstdio>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -316,49 +314,37 @@ int main(int argc, char** argv) {
   }
   std::printf("tiny, every position in host memory: %d target caches in tiers\n", tiered);
 
-  // A paged runtime with no KV objects (weights-only manifest above), and the slots held as a build in flight holds
-  // them, then as an owner does.
-  flyx_seq stand_in;
-  for (int held = 0; held < 2; ++held) {
-    const std::string as = held == 0 ? "beside a build in flight" : "beside an owner";
-    {
-      std::lock_guard<std::mutex> lock(m->active_seqs_mu);
-      m->paged_kv_owner.claim();
-      if (held == 1) m->paged_kv_owner.settle(&stand_in, true);
-    }
+  // A paged runtime with no KV objects (weights-only manifest above).
+  {
     flyx_seq_layout layout = device;
     layout.paged_kv = FLYX_PAGED_KV_OWNER;
     flyx_seq* s = nullptr;
-    check(api->seq_new_in(m, &layout, &s) == FLYX_ERR_BUSY && !s, as + ": OWNER is FLYX_ERR_BUSY, nothing made");
-    check(std::string(api->last_error()).find("FLYX_PAGED_KV_OWNER") != std::string::npos, as + ": it says why");
+    check(api->seq_new_in(m, &layout, &s) == -1 && !s, "OWNER without a session id is refused, nothing made");
+    check(std::string(api->last_error()).find("session id") != std::string::npos, "it says why");
     for (int mode : {FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_OFF}) {
       layout.paged_kv = mode;
       check(api->seq_new_in(m, &layout, &s) == 0 && s && !s->allow_paged_kv && !s->binds_paged_slots(),
-            as + ": " + (mode ? "OFF" : "LIVE") + " builds in its own memory");
+            std::string(mode ? "OFF" : "LIVE") + " builds in its own memory");
       if (s) api->seq_free(s), s = nullptr;
     }
     const Geometry dry_own = geometry(api, m, device, FLYX_PAGED_KV_OWNER);
     const Geometry dry_live = geometry(api, m, device, FLYX_PAGED_KV_LIVE);
     check(dry_own.homes == own.homes && dry_live.homes == live.homes,
-          as + ": OWNER still prices the slots free, LIVE the non-owner's");
-    {
-      std::lock_guard<std::mutex> lock(m->active_seqs_mu);
-      if (held == 1) m->paged_kv_owner.release(&stand_in);
-      else m->paged_kv_owner.settle(nullptr, false);
-      check(!m->paged_kv_owner.claimed(), as + ": then given back");
-    }
+          "OWNER still prices the slots before their objects exist, LIVE none");
   }
   {
     flyx_seq_layout layout = device;
     layout.paged_kv = FLYX_PAGED_KV_OWNER;
-    flyx_seq* s = nullptr;
-    check(api->seq_new_in(m, &layout, &s) == 0 && s && s->allow_paged_kv && !s->binds_paged_slots(),
-          "OWNER with the slots free: claims them, binds nothing (no objects)");
-    {
-      std::lock_guard<std::mutex> lock(m->active_seqs_mu);
-      check(!m->paged_kv_owner.claimed(), "a build that bound nothing gives the slots back");
+    flyx_seq* pair[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      layout.session_id = uint64_t(i) + 1;
+      flyx_seq*& s = pair[i];
+      check(api->seq_new_in(m, &layout, &s) == 0 && s && s->allow_paged_kv && s->session_id == layout.session_id &&
+                !s->binds_paged_slots(),
+            "OWNER session " + std::to_string(i + 1) + ": made, binds nothing (no objects)");
     }
-    if (s) api->seq_free(s);
+    for (flyx_seq* s : pair)
+      if (s) api->seq_free(s);
   }
   flyx_seq_layout bad = device;
   bad.paged_kv = 3;

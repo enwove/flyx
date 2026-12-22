@@ -290,8 +290,9 @@ void a_slow_tree_gives_way() {
       captured.assign(widths.size(), false);
       after_change = true;
     }
-    const int r = spec.choose(ctx);
+    const int r = spec.preview(ctx);
     const size_t i = size_t(r);
+    spec.commit(i, ctx);
     int got = 1;
     if (r == 1) {
       spec.observe(i, 3);

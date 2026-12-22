@@ -3,7 +3,6 @@
 #include "core/os/cgroup_memory.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -59,14 +58,6 @@ int unique_cores(std::vector<std::pair<int, int>> package_core) {
 
 double job_rate_cpus(unsigned rate, int processors) {
   return rate ? double(rate) / 10000.0 * double(std::max(1, processors)) : 0;
-}
-
-int pool_threads(const CpuBudget& b, int cap) {
-  const int logical = std::max(1, b.logical);
-  int usable = logical;
-  if (b.quota > 0) usable = std::min(usable, std::max(1, int(std::floor(b.quota + 1e-9))));
-  const int cores = b.cores > 0 ? std::min(b.cores, logical) : std::max(1, logical / 2);
-  return std::clamp(std::min(cores, usable) - 1, 1, std::max(1, cap));
 }
 
 std::string cpu_brand() {

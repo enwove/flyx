@@ -179,8 +179,9 @@ class SnapshotStore {
   // conversation `opts.history`.  A snapshot of the same tokens is replaced (one kept inside a longer pass, either of
   // them, stays marked so: kept_state_serves); the least recently used go while the budget is short.  False (and
   // *why) when it cannot be kept; *opts.on_disk: it went straight to disk (larger than the budget).
-  // A session passes its last disk capture in opts.disk_tip. After a rewind it must truncate that lineage to the
-  // position it actually retained. Identical tokens in another execution do not establish identical KV bytes.
+  // A session passes its furthest disk capture in opts.disk_tip, which is the new one's after the call unless that is
+  // behind it. After a rewind it must truncate that lineage to the position it actually retained. Identical tokens in
+  // another execution do not establish identical KV bytes.
   uint64_t ancestor(uint64_t tip, size_t retained) const;
   bool put(const flyx_backend_api* api, flyx_seq* seq, int slot, const std::vector<int32_t>& prefix,
            std::string* why, const PutOptions& opts);

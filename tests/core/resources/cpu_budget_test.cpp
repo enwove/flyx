@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPUs a process's busy threads may take (core/resources/cpu_budget.h): the quota parsers, the cgroup tree from
-// /proc/self/cgroup, physical cores, a Windows job's rate, the default worker count, and this process's own budget
-// read on this system.
+// /proc/self/cgroup, physical cores, a Windows job's rate, and this process's own budget read on this system.
 #include "core/resources/cpu_budget.h"
 
 #include <algorithm>
@@ -41,22 +40,14 @@ int main() {
   // A Windows job's hard cap: hundredths of a percent of every processor.
   check(job_rate_cpus(5000, 16) == 8 && job_rate_cpus(10000, 12) == 12 && job_rate_cpus(0, 8) == 0,
         "job_rate_cpus: a CPU rate cap as CPUs");
-  // The default workers: the physical cores but one, within a quota, at most the cap; half the threads where the
-  // cores are not known.  A 16-core 32-thread machine takes 15; a 20-core one without SMT 16 (the cap), not 9; a
-  // container's 11.5 CPUs 10; systemd's CPUQuota=400% 3.
-  check(pool_threads({32, 16, 0}, 16) == 15 && pool_threads({20, 20, 0}, 16) == 16 && pool_threads({20, 20, 0}, 8) == 8 &&
-            pool_threads({96, 48, 11.52}, 16) == 10 && pool_threads({32, 16, 4}, 16) == 3 &&
-            pool_threads({32, 0, 0}, 16) == 15 && pool_threads({1, 1, 0}, 16) == 1 && pool_threads({8, 8, 0.5}, 16) == 1,
-        "pool_threads: physical cores but one, within the quota and the cap");
   // This process on this system: at least one thread, cores among them, a quota if any.
   const CpuBudget here = cpu_budget();
-  const int threads = pool_threads(here, 16);
   const unsigned system = std::thread::hardware_concurrency();
   check(here.logical >= 1 && (system == 0 || here.logical <= int(system)) && here.cores >= 0 &&
-            here.cores <= here.logical && here.quota >= 0 && threads >= 1 && threads <= 16,
-        "cpu_budget: this process's threads, cores and quota, and a pool size from them");
-  std::printf("cpu_budget here: %d threads, %d cores, quota %.2f CPUs: %d workers; CPU \"%s\"\n", here.logical,
-              here.cores, here.quota, threads, cpu_brand().c_str());
+            here.cores <= here.logical && here.quota >= 0,
+        "cpu_budget: this process's threads, cores and quota");
+  std::printf("cpu_budget here: %d threads, %d cores, quota %.2f CPUs; CPU \"%s\"\n", here.logical, here.cores,
+              here.quota, cpu_brand().c_str());
 
   return flyx::test::finish("cpu_budget_test");
 }

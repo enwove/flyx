@@ -256,7 +256,7 @@ std::vector<PrefillPass> passes_of(const PrefillPassSplit& s) {
 
 // A pass's manifest as the bind builds it: the first pass, unless narrowed, is bound with the whole work (the plan's
 // order and sub-batch, context to the work's end: UnifiedExecutionLoop::prepare_step, PlanAllocator's request), any
-// other as its own work (project_prefill_pass + prepare_with_plan: its own shape, context to its own end).
+// other as its own work (prefill_pass_shape + prepare_with_plan: its own shape, context to its own end).
 ManifestRequest bind_request(const PlanRequest& req, const HandPlanShape& shape, const PrefillPass& p) {
   const int64_t work_end = std::max<int64_t>(req.work.pos_begin, 0) + req.work.rows;
   const bool whole_first = p.index == 0 && !p.narrowed;
@@ -834,7 +834,7 @@ void test_short_active_layout() {
   interfaces::SessionBinding session;
   session.session_id = kSession;
   session.context_cap = kMaxCtx;
-  auto bound = interfaces::bind_model_tree(tree, session);
+  interfaces::BoundModelTree bound{&tree, session};
   req.bound_model = &bound;
   req.reusable_tree_manifest = true;
   UnifiedPlanner planner;
@@ -900,7 +900,7 @@ void test_noncanonical_session_key_rebuilt() {
   interfaces::SessionBinding session;
   session.session_id = kSession;
   session.context_cap = kMaxCtx;
-  auto bound = interfaces::bind_model_tree(tree, session);
+  interfaces::BoundModelTree bound{&tree, session};
   req.bound_model = &bound;
   req.reusable_tree_manifest = true;
   req.build_manifest = [](const ManifestRequest& mr) {

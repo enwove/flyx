@@ -112,11 +112,9 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   uint32_t mask = m->paged->active_classes_mask();
   if (seq && seq->binds_paged_slots() && seq->session_id != m->paged->active_session())
     throw std::logic_error("paged pass does not belong to the selected session");
-  bool map_state = seq && seq->binds_paged_slots();
-  if (!seq || !seq->session_id) {
-    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    map_state = m->paged->active_session() == 0 && m->paged_kv_owner.pass_maps(seq, map_state);
-  }
+  // A sequence built in its own memory must not pull, write back, zero or rebind the objects; a pass of no sequence
+  // sees the load template's.
+  const bool map_state = seq ? seq->binds_paged_slots() : m->paged->active_session() == 0;
   if (!map_state)
     mask &= ~(object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft) |
               object_class_bit(ObjectClass::recurrent_state));

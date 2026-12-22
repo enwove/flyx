@@ -18,7 +18,10 @@
 Context length is known at each pass. Put it directly into the attention work and KV byte counts.
 [Online measurements](../../core/plan/hardware_speeds.cpp) update the effective rates from completed work.
 Isolated copies update link and staging bandwidth. Decode samples update HBM bandwidth.
-Eligible prefill samples update the GEMM curve after subtracting modeled attention and held HBM time.
+Eligible prefill samples update the GEMM curve after subtracting modeled attention, held HBM time and the time of what
+their kernels read in place from host memory, where those reads have the link to themselves (no copy or staging in the
+window). A sample whose in-place reads, as priced, take longer than its GEMMs updates the mapped-read rate in their
+place.
 The attention coefficient remains an input to this fit. A missing sample leaves the previous rate in place.
 
 ## Width

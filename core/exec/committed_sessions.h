@@ -18,7 +18,6 @@ namespace flyx::exec {
 // positions from one dry build. Separate first/additional prices remain for legacy layouts.
 struct CommittedSessionBills {
   bool known = false;        // the backend sized both (else nothing is pending: no bill is read as 0 bytes taken)
-  bool from_live = false;    // OWNER or OFF refused: both from the layout as given (FLYX_PAGED_KV_LIVE, as before)
   uint64_t first_device = 0, additional_device = 0;
   uint64_t first_pinned = 0, additional_pinned = 0;        // page-locked host bytes (flyx_seq_size::pinned)
   uint64_t first_host = 0, additional_host = 0;            // all host bytes (flyx_seq_size::host)

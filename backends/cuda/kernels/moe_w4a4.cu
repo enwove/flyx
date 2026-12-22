@@ -118,9 +118,6 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() { return 0ull; }
 __device__ __forceinline__ void cp_async16_evict_first(void* smem, const void* gmem, bool pred, uint64_t) {
   cp_async16_l2(smem, gmem, pred);
 }
-__device__ __forceinline__ void cp_async8_evict_first(void* smem, const void* gmem, bool pred, uint64_t) {
-  cp_async8(smem, gmem, pred);
-}
 __device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
   asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
@@ -171,89 +168,14 @@ __device__ __forceinline__ void with_slices(int live, F&& f) {
 // The 16-byte chunk c of tile row r at chunk c ^ ((r >> 1) & 3): the 8 rows an ldmatrix phase reads hit 8 bank groups.
 __device__ __forceinline__ int swz(int r, int c) { return (c ^ ((r >> 1) & 3)) << 4; }
 
-__device__ __forceinline__ float e2m1_value(uint8_t c) {
-  constexpr float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-  const float m = kMag[c & 7];
-  return (c & 8) ? -m : m;
-}
-
-// One row a warp: the row scale gs = 6 * 448 / max|x|, then per 16 values the e4m3 scale and the
-// nearest e2m1 codes of x gs / scale (quantize_rows_nvfp4's first term, bit for bit); TERMS 2: the rest x gs - c scale
-// in float32, its own e4m3 scale (largest |rest| / 6) and nearest codes.  Planes: codes [TERMS][rows][K/2], scales
-// [TERMS][rows][K/16], inv [rows] = 1 / gs.
-template <int TERMS>
-__global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* __restrict__ q,
-                                                     uint8_t* __restrict__ s, float* __restrict__ inv) {
-  pdl_trigger();
-  pdl_wait();  // x: the kernel before
-  const int lane = threadIdx.x & 31, r = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);  // a warp a row
-  if (r >= rows) return;
-  const float* xr = x + size_t(r) * ldx;
-  const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;
-  float amax = 0.f;
-  if (vec) {
-    for (int i = lane; i < K / 4; i += 32) {
-      const float4 f = reinterpret_cast<const float4*>(xr)[i];
-      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
-    }
-  } else {
-    for (int i = lane; i < K; i += 32) amax = fmaxf(amax, fabsf(xr[i]));
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (lane == 0) inv[r] = __fdiv_rn(1.f, gs);
-  for (int b = lane; b < K / 16; b += 32) {
-    float v[16], bmax = 0.f;
-    if (vec) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float4 f = *reinterpret_cast<const float4*>(xr + 16 * b + 4 * c);
-        v[4 * c] = f.x, v[4 * c + 1] = f.y, v[4 * c + 2] = f.z, v[4 * c + 3] = f.w;
-      }
-    } else {
-#pragma unroll
-      for (int e = 0; e < 16; ++e) v[e] = xr[16 * b + e];
-    }
-#pragma unroll
-    for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const uint8_t sc = nvfp4_block_scale(bmax, gs);
-    const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-    uint8_t c1[16];
-#pragma unroll
-    for (int e = 0; e < 16; ++e) c1[e] = e2m1_nearest(__fmul_rn(v[e], f));
-    uint32_t lo = 0, hi = 0;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) lo |= uint32_t(c1[e]) << (4 * e), hi |= uint32_t(c1[8 + e]) << (4 * e);
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
-    if constexpr (TERMS == 2) {
-      float rest[16], rmax = 0.f;
-#pragma unroll
-      for (int e = 0; e < 16; ++e) {
-        rest[e] = __fsub_rn(__fmul_rn(v[e], gs), __fmul_rn(e2m1_value(c1[e]), sv));
-        rmax = fmaxf(rmax, fabsf(rest[e]));
-      }
-      const uint8_t sc2 = nvfp4_block_scale(rmax, 1.f);
-      const float sv2 = e4m3_to_float(sc2), f2 = sv2 > 0.f ? __fdiv_rn(1.f, sv2) : 0.f;
-      uint32_t lo2 = 0, hi2 = 0;
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        lo2 |= uint32_t(e2m1_nearest(__fmul_rn(rest[e], f2))) << (4 * e);
-        hi2 |= uint32_t(e2m1_nearest(__fmul_rn(rest[8 + e], f2))) << (4 * e);
-      }
-      *reinterpret_cast<uint2*>(q + (size_t(rows) + r) * (K / 2) + 8 * b) = make_uint2(lo2, hi2);
-      s[(size_t(rows) + r) * (K / 16) + b] = sc2;
-    }
-  }
-}
-
 // A task's up to 64 (M_ROWS 128: 128) routed rows of one expert against 256 weight rows (8 warps of 32 or 2x4 warps
 // of 64; PAIRED: the block's 128 gate rows and the same 128 up rows, so 128 outputs), K in stages of 128 values.
 // Every output adds its 64-value steps in ascending K, each step the first term's product then the second's, into one
 // float32 sum; then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only
 // (numerics classes R and K): not on the block that computes it, nor on the tiles before it in that block.  Rows: the
-// planes' row of a pair (gate|up: its token row, down: the pair).  K % 128 == 0.
+// planes' row of a pair (gate|up: its token row, down: the pair).  K % 128 == 0, or HALF_K (one projection, not PAIRED):
+// K % 128 == 64, its last stage's second 64 values zeros under zero scales (nothing read for them: the next row's
+// begin there), which add nothing to the sums; a row of scales (K / 16 bytes) is then 4-byte aligned alone.
 //
 // Persistent: a grid of at most one block an SM walks the live (task, column tile) pairs, tile t = task * n_tiles +
 // column tile (a task's column tiles run side by side, its A rows hot in L2), block x taking t = x first, then, with
@@ -268,7 +190,8 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // nothing of a tile still waits on and releases its every stage and its meta slot.
 //
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once and
-// streamed in 128-bit bursts (st.global.cs.v4.u32) through the warp's own epilogue staging, 8 rows at a time.
+// streamed in 128-bit bursts (st.global.cs.v4.u32) through the warp's own epilogue staging, 8 rows at a time.  RELU2
+// (a gateless expert's up, FLYX_MOE_RELU2): relu^2 of each in bf16 instead, rounded once, for the down GEMM after it.
 // FUSE (PAIRED): apply activation in registers instead of writing raw gate|up, staged the same way (float32 or, with
 // ACT_BF16, bf16 [pairs][ld_out] at half the bytes) and written in 128-bit bursts.  MACT: the fused activation mact's
 // (moe_act_of: gpt-oss's or GELU's).  Unused optional arguments (mact, gt, gt_up) collapse to EmptyArg so they cost
@@ -277,7 +200,8 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // 128 gate rows from gt's planes and its 128 up rows from gt_up's, each with its own expert scale, so an output's bits
 // are those of the gate and up GEMMs run apart (non-paired instances) then moe_act_rows.
 template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false,
-          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED, bool ACT_BF16 = false>
+          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED, bool ACT_BF16 = false, bool HALF_K = false,
+          bool RELU2 = false>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
@@ -291,6 +215,8 @@ __global__ void __launch_bounds__(kThreads, 1)
   static_assert(!OUT16 || !PAIRED);
   static_assert(!ACT_BF16 || (PAIRED && FUSE && !OUT16));
   static_assert(M_ROWS == 64 || M_ROWS == 128);
+  static_assert(!HALF_K || !PAIRED);
+  static_assert(!RELU2 || OUT16);
   using SmemT = Smem<TERMS, M_ROWS>;
   using Meta = TileMeta<M_ROWS>;
   constexpr int kStages = SmemT::kStages;
@@ -339,7 +265,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   if (tid_x() < kProducerThreads) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(kProducerRegs) : "memory");
     const int N_work = PAIRED ? I_or_H : N_exp;
-    const int RB = K / 2, KS = K / 16, ktiles = K / (2 * kKB);
+    const int RB = K / 2, KS = K / 16, ktiles = (K + (HALF_K ? kKB : 0)) / (2 * kKB);
     const uint64_t b_pol = l2_evict_first_policy();
     constexpr int kRowStep = kProducerThreads / 4;  // 32 rows x 4 coalesced 16-byte chunks a pass
     // Every row r0 + k * kRowStep shares the same swizzle offset because ((k * kRowStep) >> 1) & 3 == 0.
@@ -432,14 +358,26 @@ __global__ void __launch_bounds__(kThreads, 1)
         };
         const size_t k_off = size_t(kt) * kKB + size_t(16 * c);
         const size_t ks_off = size_t(kt) * (kKB / 8);
+        const bool whole = !HALF_K || kt + 1 < ktiles;  // the stage's second 64 values are the row's
+        const bool live = whole || c < 2;               // ... and this thread's 16-byte chunk of codes
+        // A row's 8 scales of the stage (HALF_K: 4 and 4, a row of them being 4-byte aligned).
+        auto copy_scales = [&](uint8_t* dst, const uint8_t* src, bool pred) {
+          if constexpr (HALF_K) {
+            cp_async4(dst, src, pred);
+            cp_async4(dst + 4, (pred && whole) ? src + 4 : src, pred && whole);
+          } else {
+            cp_async8(dst, src, pred);
+          }
+        };
 #pragma unroll
         for (int j = 0; j < M_ROWS / kRowStep; ++j) {
           const int r = r0 + j * kRowStep;
           const int ar = mt.row[r];
-          const uint8_t* a_base = ar >= 0 ? (Aq + size_t(ar) * RB + k_off) : Aq;
+          const bool a_live = ar >= 0 && live;
+          const uint8_t* a_base = a_live ? (Aq + size_t(ar) * RB + k_off) : Aq;
 #pragma unroll
           for (int t = 0; t < TERMS; ++t) {
-            cp_async16_l2(&sm.a[st][t][r][sw], ar >= 0 ? a_base + size_t(t) * size_t(a_rows) * RB : Aq, ar >= 0);
+            cp_async16_l2(&sm.a[st][t][r][sw], a_live ? a_base + size_t(t) * size_t(a_rows) * RB : Aq, a_live);
           }
         }
 #pragma unroll
@@ -447,7 +385,8 @@ __global__ void __launch_bounds__(kThreads, 1)
           const int br = r0 + i * kRowStep;
           const int col = b_col(br);
           const uint8_t* qb = PAIRED && br >= kBN / 2 ? mt.q_up : mt.q_exp;
-          cp_async16_evict_first(&sm.b[st][br][sw], col >= 0 ? qb + size_t(col) * RB + k_off : qb, col >= 0, b_pol);
+          const bool b_live = col >= 0 && live;
+          cp_async16_evict_first(&sm.b[st][br][sw], b_live ? qb + size_t(col) * RB + k_off : qb, b_live, b_pol);
         }
 #pragma unroll
         for (int r = tid; r < M_ROWS; r += kProducerThreads) {
@@ -455,14 +394,14 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
           for (int t = 0; t < TERMS; ++t) {
             const uint8_t* src = ar >= 0 ? As + (size_t(t) * a_rows + size_t(ar)) * KS + ks_off : As;
-            cp_async8(&sm.sa[st][t][r][0], src, ar >= 0);
+            copy_scales(&sm.sa[st][t][r][0], src, ar >= 0);
           }
         }
 #pragma unroll
         for (int br = tid; br < kBN; br += kProducerThreads) {
           const int col = b_col(br);
           const uint8_t* sb = PAIRED && br >= kBN / 2 ? mt.s_up : mt.s_exp;
-          cp_async8_evict_first(&sm.sb[st][br][0], col >= 0 ? sb + size_t(col) * KS + ks_off : sb, col >= 0, b_pol);
+          copy_scales(&sm.sb[st][br][0], col >= 0 ? sb + size_t(col) * KS + ks_off : sb, col >= 0);
         }
 
         mbar_arrive_copies(&sm.full[st]);
@@ -475,7 +414,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   // epilogue.
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(kConsumerRegs) : "memory");
   const int N_work = PAIRED ? I_or_H : N_exp;
-  const int ktiles = K / (2 * kKB);
+  const int ktiles = (K + (HALF_K ? kKB : 0)) / (2 * kKB);
   const int ctid = tid_x() - kProducerThreads;
   const int lane = ctid & 31, warp = ctid >> 5, g = lane >> 2;
   const int wm = warp / kWN, wn = warp - wm * kWN;
@@ -600,7 +539,8 @@ __global__ void __launch_bounds__(kThreads, 1)
       if constexpr (OUT16) {
         // Rounded binary16 outputs staged 8 rows at a time in the warp's own buffer, then streamed: kChunks lanes a
         // row, 16 B each, so kRowsPass rows of 64 or 128 contiguous bytes a store.
-        __half (*ep)[SmemT::kEpiH] = reinterpret_cast<__half (*)[SmemT::kEpiH]>(sm.epi[warp]);
+        using Out16 = std::conditional_t<RELU2, bf16, __half>;
+        Out16 (*ep)[SmemT::kEpiH] = reinterpret_cast<Out16 (*)[SmemT::kEpiH]>(sm.epi[warp]);
         const bool vec16 = ((ld_out & 7) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
         constexpr int kChunks = kWarpN / 8;      // a staged row's 16-byte chunks: 8 (128x256) or 4 (64x256)
         constexpr int kRowsPass = 32 / kChunks;  // rows a warp writes at once: 4 or 8
@@ -624,9 +564,12 @@ __global__ void __launch_bounds__(kThreads, 1)
                 const float v0 = acc[mi][i][2 * hr] * rs * ar;
                 if (col0 + 1 < N_work) {
                   const float v1 = acc[mi][i][2 * hr + 1] * rs * ar;
-                  *reinterpret_cast<__half2*>(&ep[g][lc]) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
+                  if constexpr (RELU2)
+                    *reinterpret_cast<__nv_bfloat162*>(&ep[g][lc]) = __floats2bfloat162_rn(relu2(v0), relu2(v1));
+                  else *reinterpret_cast<__half2*>(&ep[g][lc]) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
                 } else {
-                  ep[g][lc] = __float2half_rn(clamp_f16(v0));
+                  if constexpr (RELU2) ep[g][lc] = __float2bfloat16_rn(relu2(v0));
+                  else ep[g][lc] = __float2half_rn(clamp_f16(v0));
                 }
               }
             }
@@ -636,7 +579,7 @@ __global__ void __launch_bounds__(kThreads, 1)
               const int rr = p + ep_rr, rw = rb + rr;
               const int col = n0 + w0 + 8 * ep_ch;
               if (rw < nb && col < N_work) {
-                __half* dst = reinterpret_cast<__half*>(out) + size_t(mt.pid[rw]) * ld_out + col;
+                Out16* dst = reinterpret_cast<Out16*>(out) + size_t(mt.pid[rw]) * ld_out + col;
                 if (vec16 && col + 7 < N_work) {
                   st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&ep[rr][8 * ep_ch]));
                 } else {
@@ -773,61 +716,6 @@ __global__ void __launch_bounds__(kThreads, 1)
 }
 
 
-// Generic bf16 rows -> two-term planes (any K % 16 == 0, any alignment): the same arithmetic as k_moe_quant_a4 on the
-// float32 values each bf16 holds.
-template <int TERMS>
-__global__ void __launch_bounds__(128)
-    k_moe_quant_a4_bf16_generic(const bf16* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,
-                                uint8_t* __restrict__ s, float* __restrict__ inv) {
-  pdl_trigger();
-  pdl_wait();
-  const int lane = threadIdx.x & 31, r = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
-  if (r >= rows) return;
-  const bf16* xr = x + size_t(r) * ldx;
-  float amax = 0.f;
-  for (int i = lane; i < K; i += 32) amax = fmaxf(amax, fabsf(__bfloat162float(xr[i])));
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (lane == 0) inv[r] = __fdiv_rn(1.f, gs);
-  for (int b = lane; b < K / 16; b += 32) {
-    float v[16], bmax = 0.f;
-#pragma unroll
-    for (int e = 0; e < 16; ++e) {
-      v[e] = __bfloat162float(xr[16 * b + e]);
-      bmax = fmaxf(bmax, fabsf(v[e]));
-    }
-    const uint8_t sc = nvfp4_block_scale(bmax, gs);
-    const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-    uint8_t c1[16];
-#pragma unroll
-    for (int e = 0; e < 16; ++e) c1[e] = e2m1_nearest(__fmul_rn(v[e], f));
-    uint32_t lo = 0, hi = 0;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) lo |= uint32_t(c1[e]) << (4 * e), hi |= uint32_t(c1[8 + e]) << (4 * e);
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
-    if constexpr (TERMS == 2) {
-      float rest[16], rmax = 0.f;
-#pragma unroll
-      for (int e = 0; e < 16; ++e) {
-        rest[e] = __fsub_rn(__fmul_rn(v[e], gs), __fmul_rn(e2m1_value(c1[e]), sv));
-        rmax = fmaxf(rmax, fabsf(rest[e]));
-      }
-      const uint8_t sc2 = nvfp4_block_scale(rmax, 1.f);
-      const float sv2 = e4m3_to_float(sc2), f2 = sv2 > 0.f ? __fdiv_rn(1.f, sv2) : 0.f;
-      uint32_t lo2 = 0, hi2 = 0;
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        lo2 |= uint32_t(e2m1_nearest(__fmul_rn(rest[e], f2))) << (4 * e);
-        hi2 |= uint32_t(e2m1_nearest(__fmul_rn(rest[8 + e], f2))) << (4 * e);
-      }
-      *reinterpret_cast<uint2*>(q + (size_t(rows) + r) * (K / 2) + 8 * b) = make_uint2(lo2, hi2);
-      s[(size_t(rows) + r) * (K / 16) + b] = sc2;
-    }
-  }
-}
-
 // One lane's four values of a 16-value block under candidate e4m3 scale sc: scale value, e2m1 codes, and the lane's
 // squared reconstruction error in the row's scaled units (x * gs vs code * sv).
 __device__ __forceinline__ float quant46_eval4(const float4 f, const float4 xg, float gs, uint8_t sc, uint16_t& c) {
@@ -867,7 +755,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   const int w = warp_in_cta - local_r * WPR;
   const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
   const int g = lane >> 2, t = lane & 3;
-  const int chunks = K >> 7;
+  const int chunks = (K + 127) >> 7;
+  const int k_vecs = K >> 2;
 
   float4 vals[MAX_ITERS];
   float bmax[MAX_ITERS];
@@ -877,7 +766,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   for (int it = 0; it < MAX_ITERS; ++it) {
     const int ch = w + it * WPR;
     if (r < rows && ch < chunks) {
-      const float4 f = load_quant4<InT>(xr, ch * 32 + lane);
+      const int vec = ch * 32 + lane;
+      const float4 f = (vec < k_vecs) ? load_quant4<InT>(xr, vec) : make_float4(0.f, 0.f, 0.f, 0.f);
       vals[it] = f;
       float bm = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
       bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
@@ -910,6 +800,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   for (int it = 0; it < MAX_ITERS; ++it) {
     const int ch = w + it * WPR;
     if (ch >= chunks) break;
+    const int vec = ch * 32 + lane;
+    const bool live = vec < k_vecs;
     const float4 f = vals[it];
     const float4 xg = make_float4(__fmul_rn(f.x, gs), __fmul_rn(f.y, gs), __fmul_rn(f.z, gs), __fmul_rn(f.w, gs));
     const uint8_t sc6 = nvfp4_block_scale(bmax[it], gs);
@@ -920,157 +812,24 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     e6 = block4_sum(e6);
     e4 = block4_sum(e4);
     const bool pick4 = e4 < e6;
-    q_out[ch * 32 + lane] = pick4 ? c4 : c6;
-    if (t == 0) s_out[ch * 8 + g] = pick4 ? sc4 : sc6;
-  }
-}
-
-// 4over6 generic fallback (any K % 16 == 0, any alignment): the per-block choice and error order match the coalesced
-// kernel's 4-lane reduction, so both write the same planes for the same input values.
-template <typename InT>
-__global__ void __launch_bounds__(128)
-    k_moe_quant_a4_4over6_generic(const InT* x, int ldx, int rows, int K, uint8_t* __restrict__ q,
-                                  uint8_t* __restrict__ s, float* __restrict__ inv) {
-  pdl_trigger();
-  pdl_wait();
-  const int lane = threadIdx.x & 31, r = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
-  if (r >= rows) return;
-  const InT* xr = x + size_t(r) * ldx;
-  float amax = 0.f;
-  for (int i = lane; i < K; i += 32) amax = fmaxf(amax, fabsf(in_value(xr + i)));
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange46, amax) : 1.f;
-  if (lane == 0) inv[r] = __fdiv_rn(1.f, gs);
-  for (int b = lane; b < K / 16; b += 32) {
-    float f[16], bm = 0.f;
-#pragma unroll
-    for (int e = 0; e < 16; ++e) {
-      f[e] = in_value(xr + 16 * b + e);
-      bm = fmaxf(bm, fabsf(f[e]));
+    if (live) {
+      q_out[vec] = pick4 ? c4 : c6;
+      if (t == 0) s_out[ch * 8 + g] = pick4 ? sc4 : sc6;
     }
-    auto pack4 = [&](int e) { return make_float4(f[e], f[e + 1], f[e + 2], f[e + 3]); };
-    auto scale4 = [&](float4 v) {
-      return make_float4(__fmul_rn(v.x, gs), __fmul_rn(v.y, gs), __fmul_rn(v.z, gs), __fmul_rn(v.w, gs));
-    };
-    const float4 f0 = pack4(0), f1 = pack4(4), f2 = pack4(8), f3 = pack4(12);
-    const float4 x0 = scale4(f0), x1 = scale4(f1), x2 = scale4(f2), x3 = scale4(f3);
-    const uint8_t sc6 = nvfp4_block_scale(bm, gs);
-    const uint8_t sc4 = nvfp4_block_scale(__fmul_rn(bm, 1.5f), gs);
-    uint16_t c6[4], c4[4];
-    const float e6 = __fadd_rn(
-        __fadd_rn(quant46_eval4(f0, x0, gs, sc6, c6[0]), quant46_eval4(f1, x1, gs, sc6, c6[1])),
-        __fadd_rn(quant46_eval4(f2, x2, gs, sc6, c6[2]), quant46_eval4(f3, x3, gs, sc6, c6[3])));
-    const float e4 = __fadd_rn(
-        __fadd_rn(quant46_eval4(f0, x0, gs, sc4, c4[0]), quant46_eval4(f1, x1, gs, sc4, c4[1])),
-        __fadd_rn(quant46_eval4(f2, x2, gs, sc4, c4[2]), quant46_eval4(f3, x3, gs, sc4, c4[3])));
-    const bool pick4 = e4 < e6;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(q + size_t(r) * (K / 2) + 8 * b);
-#pragma unroll
-    for (int g4 = 0; g4 < 4; ++g4) dst[g4] = pick4 ? c4[g4] : c6[g4];
-    s[size_t(r) * (K / 16) + b] = pick4 ? sc4 : sc6;
-  }
-}
-
-template <int TERMS, int THREADS, int ROWS_PER_CTA>
-__global__ void __launch_bounds__(THREADS)
-    k_moe_quant_a4_fast(const float* x, int ldx, int rows, int K, uint8_t* __restrict__ q, uint8_t* __restrict__ s,
-                        float* __restrict__ inv) {
-  pdl_trigger();
-  pdl_wait();
-  constexpr int TPR = THREADS / ROWS_PER_CTA;  // threads per row (32, 64, 128, or 256)
-  constexpr int WPR = TPR / 32;                // warps per row (1, 2, 4, or 8)
-  const int tid = int(threadIdx.x);
-  const int local_r = tid / TPR;
-  const int b = tid - local_r * TPR;
-  const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
-  const int nb = K >> 4;
-
-  float v[16];
-  float bmax = 0.f;
-  const bool active = r < rows && b < nb;
-  if (active) {
-    const float* xr = x + size_t(r) * ldx + 16 * b;
-    if ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float4 f = reinterpret_cast<const float4*>(xr)[c];
-        v[4 * c] = f.x, v[4 * c + 1] = f.y, v[4 * c + 2] = f.z, v[4 * c + 3] = f.w;
-        bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
-      }
-    } else {
-#pragma unroll
-      for (int e = 0; e < 16; ++e) {
-        v[e] = xr[e];
-        bmax = fmaxf(bmax, fabsf(v[e]));
-      }
-    }
-  }
-  float amax = bmax;
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-  if constexpr (WPR > 1) {
-    __shared__ float sm_max[ROWS_PER_CTA][WPR];
-    const int w = b >> 5;
-    if ((b & 31) == 0) sm_max[local_r][w] = amax;
-    __syncthreads();
-    amax = sm_max[local_r][0];
-#pragma unroll
-    for (int i = 1; i < WPR; ++i) amax = fmaxf(amax, sm_max[local_r][i]);
-  }
-  if (!active) return;
-
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (b == 0) inv[r] = __fdiv_rn(1.f, gs);
-
-  const uint8_t sc = nvfp4_block_scale(bmax, gs);
-  const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-  const uint32_t lo = f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
-                                         __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
-                                         __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-  const uint32_t hi = f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
-                                         __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
-                                         __fmul_rn(v[14], f), __fmul_rn(v[15], f));
-  *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-  s[size_t(r) * (K / 16) + b] = sc;
-
-  if constexpr (TERMS == 2) {
-    float c1_lo[8], c1_hi[8];
-    e2m1x8_to_f32x8_hw(lo, c1_lo);
-    e2m1x8_to_f32x8_hw(hi, c1_hi);
-    float rest[16], rmax = 0.f;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      rest[e] = __fsub_rn(__fmul_rn(v[e], gs), __fmul_rn(c1_lo[e], sv));
-      rmax = fmaxf(rmax, fabsf(rest[e]));
-      rest[8 + e] = __fsub_rn(__fmul_rn(v[8 + e], gs), __fmul_rn(c1_hi[e], sv));
-      rmax = fmaxf(rmax, fabsf(rest[8 + e]));
-    }
-    const uint8_t sc2 = nvfp4_block_scale(rmax, 1.f);
-    const float sv2 = e4m3_to_float(sc2), f2 = sv2 > 0.f ? __fdiv_rn(1.f, sv2) : 0.f;
-    const uint32_t lo2 = f32x8_to_e2m1x8_hw(__fmul_rn(rest[0], f2), __fmul_rn(rest[1], f2), __fmul_rn(rest[2], f2),
-                                            __fmul_rn(rest[3], f2), __fmul_rn(rest[4], f2), __fmul_rn(rest[5], f2),
-                                            __fmul_rn(rest[6], f2), __fmul_rn(rest[7], f2));
-    const uint32_t hi2 = f32x8_to_e2m1x8_hw(__fmul_rn(rest[8], f2), __fmul_rn(rest[9], f2), __fmul_rn(rest[10], f2),
-                                            __fmul_rn(rest[11], f2), __fmul_rn(rest[12], f2), __fmul_rn(rest[13], f2),
-                                            __fmul_rn(rest[14], f2), __fmul_rn(rest[15], f2));
-    *reinterpret_cast<uint2*>(q + (size_t(rows) + r) * (K / 2) + 8 * b) = make_uint2(lo2, hi2);
-    s[(size_t(rows) + r) * (K / 16) + b] = sc2;
   }
 }
 
 template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false,
-          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED, bool ACT_BF16 = false>
+          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED, bool ACT_BF16 = false, bool HALF_K = false,
+          bool RELU2 = false>
 bool prepare_one() {
+  constexpr auto kernel =
+      k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP, FUSE, ACT_BF16, HALF_K, RELU2>;
   cudaFuncAttributes a{};
-  const bool image =
-      cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP, FUSE, ACT_BF16>) ==
-      cudaSuccess;
+  const bool image = cudaFuncGetAttributes(&a, kernel) == cudaSuccess;
   cudaGetLastError();
-  return image &&
-         cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP, FUSE, ACT_BF16>,
-                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                              int(sizeof(Smem<TERMS, M_ROWS>))) == cudaSuccess;
+  return image && cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       int(sizeof(Smem<TERMS, M_ROWS>))) == cudaSuccess;
 }
 
 template <int TERMS, int M_ROWS>
@@ -1092,7 +851,12 @@ bool prepare_all_rows() {
          prepare_one<TERMS, true, false, false, true, M_ROWS, false, true, true>() &&
          prepare_one<TERMS, true, false, true, true, M_ROWS, false, true, true>() &&
          prepare_one<TERMS, true, false, false, true, M_ROWS, true, true, true>() &&
-         prepare_one<TERMS, true, false, true, true, M_ROWS, true, true, true>();
+         prepare_one<TERMS, true, false, true, true, M_ROWS, true, true, true>() &&
+         prepare_one<TERMS, false, false, false, false, M_ROWS, false, false, false, true>() &&
+         prepare_one<TERMS, false, true, false, false, M_ROWS, false, false, false, true>() &&
+         prepare_one<TERMS, false, false, false, true, M_ROWS, false, false, false, true>() &&
+         prepare_one<TERMS, false, true, false, true, M_ROWS, false, false, false, true>() &&
+         prepare_one<TERMS, false, true, false, true, M_ROWS, false, false, false, false, true>();
 }
 
 // mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta) where the fused one is not gpt-oss's
@@ -1115,7 +879,12 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
   const ExpertGroupTable tbl_up = gt_up ? *gt_up : ExpertGroupTable{};
-  auto go = [&](auto p_tag, auto o16_tag, auto ma_tag, auto g_tag, auto su_tag, auto f_tag, auto ab_tag) {
+  const bool half_k = K % 128 != 0;  // the last stage holds 64 values
+  if (K <= 0 || K % 64 != 0 || (half_k && paired))
+    throw std::logic_error(
+        "moe_w4a4: K must be positive and a multiple of 128, or of 64 where one projection is multiplied");
+  auto go = [&](auto p_tag, auto o16_tag, auto ma_tag, auto g_tag, auto su_tag, auto f_tag, auto ab_tag,
+                auto hk_tag, auto r2_tag) {
     constexpr bool P = decltype(p_tag)::value;
     constexpr bool O16 = decltype(o16_tag)::value;
     constexpr bool MA = decltype(ma_tag)::value;
@@ -1123,8 +892,10 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     constexpr bool SU = decltype(su_tag)::value;
     constexpr bool F = decltype(f_tag)::value;
     constexpr bool AB = decltype(ab_tag)::value;
-    launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F, AB>, grid, dim3(kThreads), smem, L, q,
-                          s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, max_tasks,
+    constexpr bool HK = decltype(hk_tag)::value;
+    constexpr bool R2 = decltype(r2_tag)::value;
+    launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F, AB, HK, R2>, grid, dim3(kThreads),
+                          smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, max_tasks,
                           sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
                           opt_arg<SU>(tbl_up), queue);
   };
@@ -1133,25 +904,76 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     constexpr std::false_type F0{};
     constexpr std::true_type T1{};
     if constexpr (G) {
-      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_grouped checked: paired && fuse)
-        if (!moe_act_base(mact)) go(T1, F0, T1, T1, T1, T1, ab_tag);
-        else go(T1, F0, F0, T1, T1, T1, ab_tag);
+      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_fast_grouped checked: paired && fuse)
+        if (!moe_act_base(mact)) go(T1, F0, T1, T1, T1, T1, ab_tag, F0, F0);
+        else go(T1, F0, F0, T1, T1, T1, ab_tag, F0, F0);
         return;
       }
     }
-    if (paired && fuse && !moe_act_base(mact)) go(T1, F0, T1, grp, F0, T1, ab_tag);
-    else if (paired && fuse) go(T1, F0, F0, grp, F0, T1, ab_tag);
-    else if (paired) go(T1, F0, F0, grp, F0, F0, F0);
-    else if (out16) go(F0, T1, F0, grp, F0, F0, F0);
-    else go(F0, F0, F0, grp, F0, F0, F0);
+    if (paired && fuse && !moe_act_base(mact)) go(T1, F0, T1, grp, F0, T1, ab_tag, F0, F0);
+    else if (paired && fuse) go(T1, F0, F0, grp, F0, T1, ab_tag, F0, F0);
+    else if (paired) go(T1, F0, F0, grp, F0, F0, F0, F0, F0);
+    else if (out16 && half_k) go(F0, T1, F0, grp, F0, F0, F0, T1, F0);
+    else if (out16) go(F0, T1, F0, grp, F0, F0, F0, F0, F0);
+    else if (half_k) go(F0, F0, F0, grp, F0, F0, F0, T1, F0);
+    else go(F0, F0, F0, grp, F0, F0, F0, F0, F0);
   };
-  if (act16) {
+  if (act16 && !paired) {  // gateless experts' up, its relu^2 in bf16 (moe_w4a4_fast_grouped checked)
+    constexpr std::false_type F0{};
+    constexpr std::true_type T1{};
+    go(F0, T1, F0, T1, F0, F0, F0, F0, T1);
+  } else if (act16) {
     if (tbl.group_base) dispatch(std::true_type{}, std::true_type{});
     else dispatch(std::false_type{}, std::true_type{});
   } else {
     if (tbl.group_base) dispatch(std::true_type{}, std::false_type{});
     else dispatch(std::false_type{}, std::false_type{});
   }
+}
+
+template <int N>
+using Int = std::integral_constant<int, N>;
+
+// The block that takes a row of K values: run(iterations a warp, warps a row, rows a block), enough warps a row to
+// hold its chunks of 128 values in their registers.  Throws where the quantizers' contract does not hold
+// (launchers/moe.cuh, kMoeA4MaxK): they have no other form.
+template <typename InT, class Run>
+void quant_a4_block(const InT* x, int ldx, int K, Run&& run) {
+  if (K <= 0 || K % 64 || K > kMoeA4MaxK || ldx % 4 || reinterpret_cast<uintptr_t>(x) % (4 * sizeof(InT)))
+    throw std::logic_error(
+        "moe_quant_a4: rows of K > 0 and K % 64 == 0 values, at most 18,432, on boundaries of four values");
+  if (K <= 512) run(Int<4>{}, Int<1>{}, Int<4>{});
+  else if (K <= 1152) run(Int<9>{}, Int<1>{}, Int<4>{});
+  else if (K <= 1536) run(Int<12>{}, Int<1>{}, Int<4>{});
+  else if (K <= 2560) run(Int<10>{}, Int<2>{}, Int<2>{});
+  else if (K <= 4096) run(Int<8>{}, Int<4>{}, Int<1>{});
+  else run(Int<9>{}, Int<16>{}, Int<1>{});
+}
+
+template <typename InT>
+void quant_a4_terms(const InT* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
+  if (rows <= 0) return;
+  quant_a4_block(x, ldx, K, [&](auto iters, auto warps, auto block_rows) {
+    constexpr int IT = decltype(iters)::value, W = decltype(warps)::value, B = decltype(block_rows)::value;
+    const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
+    uint8_t* s = planes + (codes + 255) / 256 * 256;
+    float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
+    launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, IT, W, B, InT>, dim3(ceil_div(rows, B)), dim3(32 * W * B), L,
+                     x, ldx, rows, K, planes, s, inv);
+  });
+}
+
+template <typename InT>
+void quant_a4_4over6(const InT* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
+  if (rows <= 0) return;
+  quant_a4_block(x, ldx, K, [&](auto iters, auto warps, auto block_rows) {
+    constexpr int IT = decltype(iters)::value, W = decltype(warps)::value, B = decltype(block_rows)::value;
+    const size_t codes = size_t(rows) * (K / 2), scales = size_t(rows) * (K / 16);
+    uint8_t* s = planes + (codes + 255) / 256 * 256;
+    float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
+    launch_dependent(k_moe_quant_a4_4over6<IT, W, B, InT>, dim3(ceil_div(rows, B)), dim3(32 * W * B), L, x, ldx, rows,
+                     K, planes, s, inv);
+  });
 }
 
 }  // namespace
@@ -1180,62 +1002,14 @@ size_t moe_a4_bytes(int rows, int K) {
 }
 
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
-  const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
-  uint8_t* s = planes + (codes + 255) / 256 * 256;
-  float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
-  if (opts(L).moe_w4a4_fast && K % 16 == 0 && K <= 4096) {
-    const bool aligned16 = (K % 128 == 0) && ((ldx & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
-    if (aligned16) {
-      if (K <= 512) {
-        launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 4, 1, 4>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx,
-                         rows, K, planes, s, inv);
-        return;
-      }
-      if (K <= 1152) {
-        launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 9, 1, 4>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx,
-                         rows, K, planes, s, inv);
-        return;
-      }
-      if (K <= 1536) {
-        launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 12, 1, 4>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx,
-                         rows, K, planes, s, inv);
-        return;
-      }
-      if (K <= 2560) {
-        launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 10, 2, 2>, dim3(ceil_div(rows, 2)), dim3(128), L, x, ldx,
-                         rows, K, planes, s, inv);
-        return;
-      }
-      launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 8, 4, 1>, dim3(rows), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 512) {
-      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 4>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 1024) {
-      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 2>, dim3(ceil_div(rows, 2)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 2048) {
-      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 1>, dim3(rows), dim3(128), L, x, ldx, rows, K, planes, s,
-                       inv);
-      return;
-    }
-    launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 256, 1>, dim3(rows), dim3(256), L, x, ldx, rows, K, planes, s,
-                     inv);
-    return;
-  }
-  launch_dependent(k_moe_quant_a4<kMoeA4Terms>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K, planes, s,
-                   inv);
+  quant_a4_terms(x, ldx, rows, K, planes, L);
 }
 
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
               const Launch& L, bool out16, int tile_rows) {
+  if (K <= 0 || K % 64 != 0)
+    throw std::logic_error("moe_w4a4: K must be positive and a multiple of 64");
   const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
@@ -1249,29 +1023,6 @@ void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, cons
                                           ld_out, sc, max_tiles, L, out16 && is_down && !paired);
 }
 
-void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
-                      const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16,
-                      int tile_rows, const ExpertGroupTable* gt_up) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_w4a4_grouped: missing ExpertGroupTable");
-  if (gt_up && (!paired || !fuse || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
-                W.N != I_or_H))
-    throw std::logic_error("moe_w4a4_grouped: gt_up requires fused paired gate|up rows, a matching ExpertGroupTable "
-                           "and N == I");
-  const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
-  const uint8_t* s = planes + (codes + 255) / 256 * 256;
-  const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
-  if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
-    throw std::logic_error("moe_w4a4_grouped: binary16 pairs need an even row stride and 4-byte aligned rows");
-  if (tile_rows == kMoeA4RowsWide)
-    launch_terms<kMoeA4Terms, kMoeA4RowsWide>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse,
-                                              out, ld_out, sc, max_tiles, L, out16 && is_down && !paired, &gt, gt_up);
-  else
-    launch_terms<kMoeA4Terms, kMoeA4Rows>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
-                                          ld_out, sc, max_tiles, L, out16 && is_down && !paired, &gt, gt_up);
-}
-
 void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
                            const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
                            float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, int terms,
@@ -1280,16 +1031,19 @@ void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int
     throw std::logic_error("moe_w4a4_fast_grouped: missing ExpertGroupTable");
   if (terms != 1 && terms != 2)
     throw std::logic_error("moe_w4a4_fast_grouped: terms must be 1 or 2");
-  if (K % 128 != 0) throw std::runtime_error("moe_w4a4_fast_grouped: K must be multiple of 128");
   if (tile_rows != kMoeA4Rows && tile_rows != kMoeA4RowsWide)
     throw std::logic_error("moe_w4a4_fast_grouped: tile_rows must be 64 or 128");
-  if (act16 && (!paired || !fuse || is_down))
-    throw std::logic_error("moe_w4a4_fast_grouped: bf16 activations need a fused paired gate|up GEMM");
+  const bool relu2 = mact.kind == FLYX_MOE_RELU2 && W.N == I_or_H && K % 128 == 0;  // gateless: up alone
+  if (act16 && (is_down || !fuse || paired == relu2))
+    throw std::logic_error("moe_w4a4_fast_grouped: bf16 activations need a fused paired gate|up GEMM, or gateless "
+                           "experts' up of K % 128 == 0");
   const bool o16 = out16 && is_down && !paired;
   if (gt_up && (!paired || !fuse || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
                 W.N != I_or_H))
     throw std::logic_error("moe_w4a4_fast_grouped: gt_up requires fused paired gate|up rows, a matching "
                            "ExpertGroupTable and N == I");
+  if (K <= 0 || K % 64 != 0)
+    throw std::logic_error("moe_w4a4_fast_grouped: K must be positive and a multiple of 64");
   const size_t codes = size_t(terms) * a_rows * (K / 2), scales = size_t(terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
@@ -1309,109 +1063,15 @@ void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int
 }
 
 void moe_quant_a4_bf16(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
-  if (K % 16 != 0) throw std::logic_error("moe_quant_a4_bf16: K must be a multiple of 16");
-  if (rows <= 0) return;
-  const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
-  uint8_t* s = planes + (codes + 255) / 256 * 256;
-  float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
-  if (opts(L).moe_w4a4_fast && K % 128 == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
-      K <= 4096) {
-    if (K <= 512) {
-      launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 4, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L,
-                       x, ldx, rows, K, planes, s, inv);
-      return;
-    }
-    if (K <= 1152) {
-      launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 9, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L,
-                       x, ldx, rows, K, planes, s, inv);
-      return;
-    }
-    if (K <= 1536) {
-      launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 12, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L,
-                       x, ldx, rows, K, planes, s, inv);
-      return;
-    }
-    if (K <= 2560) {
-      launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 10, 2, 2, bf16>, dim3(ceil_div(rows, 2)), dim3(128), L,
-                       x, ldx, rows, K, planes, s, inv);
-      return;
-    }
-    launch_dependent(k_nvfp4_rows_coalesced<kMoeA4Terms, 8, 4, 1, bf16>, dim3(rows), dim3(128), L, x, ldx, rows, K,
-                     planes, s, inv);
-    return;
-  }
-  launch_dependent(k_moe_quant_a4_bf16_generic<kMoeA4Terms>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                   planes, s, inv);
+  quant_a4_terms(x, ldx, rows, K, planes, L);
 }
 
 void moe_quant_a4_4over6(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
-  if (K % 16 != 0) throw std::logic_error("moe_quant_a4_4over6: K must be a multiple of 16");
-  if (rows <= 0) return;
-  const size_t codes = size_t(rows) * (K / 2), scales = size_t(rows) * (K / 16);
-  uint8_t* s = planes + (codes + 255) / 256 * 256;
-  float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
-  if (opts(L).moe_w4a4_fast && K % 128 == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
-      K <= 4096) {
-    if (K <= 512) {
-      launch_dependent(k_moe_quant_a4_4over6<4, 1, 4, float>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 1152) {
-      launch_dependent(k_moe_quant_a4_4over6<9, 1, 4, float>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 1536) {
-      launch_dependent(k_moe_quant_a4_4over6<12, 1, 4, float>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 2560) {
-      launch_dependent(k_moe_quant_a4_4over6<10, 2, 2, float>, dim3(ceil_div(rows, 2)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    launch_dependent(k_moe_quant_a4_4over6<8, 4, 1, float>, dim3(rows), dim3(128), L, x, ldx, rows, K, planes, s, inv);
-    return;
-  }
-  launch_dependent(k_moe_quant_a4_4over6_generic<float>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                   planes, s, inv);
+  quant_a4_4over6(x, ldx, rows, K, planes, L);
 }
 
 void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
-  if (K % 16 != 0) throw std::logic_error("moe_quant_a4_4over6: K must be a multiple of 16");
-  if (rows <= 0) return;
-  const size_t codes = size_t(rows) * (K / 2), scales = size_t(rows) * (K / 16);
-  uint8_t* s = planes + (codes + 255) / 256 * 256;
-  float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
-  if (opts(L).moe_w4a4_fast && K % 128 == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
-      K <= 4096) {
-    if (K <= 512) {
-      launch_dependent(k_moe_quant_a4_4over6<4, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 1152) {
-      launch_dependent(k_moe_quant_a4_4over6<9, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 1536) {
-      launch_dependent(k_moe_quant_a4_4over6<12, 1, 4, bf16>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    if (K <= 2560) {
-      launch_dependent(k_moe_quant_a4_4over6<10, 2, 2, bf16>, dim3(ceil_div(rows, 2)), dim3(128), L, x, ldx, rows, K,
-                       planes, s, inv);
-      return;
-    }
-    launch_dependent(k_moe_quant_a4_4over6<8, 4, 1, bf16>, dim3(rows), dim3(128), L, x, ldx, rows, K, planes, s, inv);
-    return;
-  }
-  launch_dependent(k_moe_quant_a4_4over6_generic<bf16>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
-                   planes, s, inv);
+  quant_a4_4over6(x, ldx, rows, K, planes, L);
 }
 
 }  // namespace flyx::cuda

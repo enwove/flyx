@@ -18,8 +18,8 @@
 namespace flyx::exec {
 
 // One measurement a load, over the first session that keeps K/V in host memory, while it is the only one with a host
-// lease: begin() before its caches are made, allocated() after, first_request_done() after its first request.  Any
-// thread.
+// lease: begin() before its caches are made, allocated() after, first_request_done() after its first request; nothing
+// is made beside it till then (Scheduler::prepare_next waits while pending()).  Any thread.
 class HostKeepMonitor {
  public:
   // host: the ledger the sessions' host leases are taken from.
@@ -31,10 +31,13 @@ class HostKeepMonitor {
   plan::HostKeepProfile profile() const;
   // The memory before the session of `plan` (its leases taken) is made; nothing where it is not the one to measure.
   std::optional<os::HostMemory> begin(const plan::SessionPlan& plan) const;
-  void allocated(const plan::SessionPlan& plan, const os::HostMemory& before);
-  // snapshots: the host bytes parked conversations hold.  Only the load's first completed request counts, so a
-  // long-lived server's later requests never raise the measurement.
+  // snapshots: the host bytes the snapshot store holds (parked conversations, memory made ready for the next).
+  void allocated(const plan::SessionPlan& plan, const os::HostMemory& before, uint64_t snapshots);
+  // Only the load's first completed request counts, so a long-lived server's later requests never raise the
+  // measurement; nor does one in which the snapshot store's bytes changed.
   void first_request_done(uint64_t snapshots);
+  // A session is measured and its first request has not ended.
+  bool pending() const;
 
  private:
   void say(const char* what) const;
@@ -48,6 +51,7 @@ class HostKeepMonitor {
   struct Session {
     os::HostMemory before;
     uint64_t host = 0, host_mapped = 0;  // its planned bytes
+    uint64_t snapshots = 0;              // the snapshot store's at allocated()
     plan::SessionObservation at_alloc;
   };
   std::optional<Session> session_;

@@ -470,12 +470,6 @@ std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, siz
   return by_object;
 }
 
-const PoolSlotLayout* PoolLayout::find(int object_id) const {
-  for (const PoolSlotLayout& s : slots)
-    if (s.object_id == object_id) return &s;
-  return nullptr;
-}
-
 bool pool_layout_fixed_kind(ObjectKind kind) {
   return kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft || kind == ObjectKind::recurrent_state;
 }

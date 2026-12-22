@@ -51,6 +51,7 @@
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -468,76 +469,6 @@ bool Engine::round_refused(int rc, std::string* err) {
   return false;
 }
 
-// The rounds' costs the speculation chooser starts from, timed on this load's lowered plans:
-// never a placeholder, so a chooser never compares widths it has no cost for.
-// The timing sequence owns its caches (paged_kv OFF). Bind that layout for every pass, including
-// the timed replay. Only the measured backend call belongs in the prefill time. The normal load
-// solve follows this scratch run and selects the initial layout for user requests.
-bool Engine::time_bound_load_rounds(std::string* err) {
-  std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
-  if (!unified_loop_available()) {
-    if (err) *err = "timing packed experts requires the unified execution loop";
-    return false;
-  }
-
-  std::string why;
-  interfaces::SessionBinding scratch;
-  int64_t end = 0;
-  auto prepare = [&](int64_t at, int rows, bool decode, exec::PreparedStep& step) {
-    if (!why.empty()) return false;
-    auto work = make_unified_work_batch(rows, at, decode);
-    work.max_ctx = scratch.context_cap;
-    scratch.pos_begin = at;
-    scratch.kv_format = work.kv_format;
-    scratch.kv_draft = work.kv_draft;
-    scratch.speculation = work.speculation;
-    scratch.expert_group_size = work.expert_group_size;
-    exec::UnifiedExecutionLoop loop;
-    loop.bind(make_unified_loop_context(), scratch);
-    step = loop.prepare_step(work);
-    if (!step.ok || step.allocated.phase != (decode ? 1 : 0)) {
-      why = step.error.empty() ? "could not bind a matching calibration plan" : step.error;
-      return false;
-    }
-    note_resource_phase(step.allocated.phase);
-    return true;
-  };
-
-  spec::CalibrationBindings bindings;
-  bindings.prefill = [&](const flyx_seq_layout& layout, int at, int rows) -> flyx_plan* {
-    if (!why.empty()) return nullptr;
-    if (at == 0) {
-      flyx_seq_size size{};
-      if (!query_seq_geometry(api_, bm_, layout, &size, &scratch.kv_geometry, &why)) return nullptr;
-      if (!scratch.kv_geometry || !scratch.kv_geometry->paged_kv_off()) {
-        why = "the timing sequence did not report its private K/V layout";
-        return nullptr;
-      }
-      scratch.context_cap = layout.max_ctx;
-    }
-    exec::PreparedStep step;
-    if (!prepare(at, rows, false, step)) return nullptr;
-    const auto& shape = step.bound_shape;
-    if (shape.rows != rows || (shape.pass_rows > 0 && shape.pass_rows < rows)) {
-      why = "the timing prompt was split after its pass size was fixed";
-      return nullptr;
-    }
-    end = int64_t(at) + rows;
-    return acquire_unified_prefill_plan(shape, &why);
-  };
-  bindings.decode = [&] {
-    exec::PreparedStep step;
-    return prepare(end, 1, true, step);
-  };
-  std::string timing_error;
-  if (!time_load_rounds(&timing_error, &bindings) || !why.empty()) {
-    if (err) *err = why.empty() ? timing_error : "binding calibration after expert packing: " + why;
-    return false;
-  }
-  if (opt_.verbose) log::info("flyx: timed rounds after publishing packed expert objects");
-  return true;
-}
-
 void Engine::refresh_cold_layer_caps() {
   if (!api_ || !bm_) return;
   if (api_->cold_layer_caps) {
@@ -746,7 +677,10 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   return true;
 }
 
-bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings) {
+// The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (a host backend's; CUDA
+// seeds them from its measured rates, seed_unified_round_costs): never a placeholder, so a chooser never compares
+// widths it has no cost for.
+bool Engine::time_load_rounds(std::string* err) {
   // Reserve ObjectTable fixed VAs (phase 3: no weight migration, no KV pins) BEFORE calibration prefill/round
   // passes if reserve_load_resource_vas has not already done so for this bmodel.
   if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
@@ -765,21 +699,18 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   // the first request of a process waited for that (the 27B's 2-bit file, plain decoding: 200 to 350 ms of its first
   // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
   // modules and the driver's other allocations need room.
-  double prefill_ms = 0;  // Request the timed prefill so calibration also exercises its bindings.
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Every round timed once at the prompt's context, the costs their choice was measured with (timed twice and again
     // after a longer context, Qwen3.5-4B NVFP4's rounds, plain decoding and MTP 1 to 7, took 3.8 s of a 5.6 s load
     // instead of 1.2 of 3.1, the costs at 1024 tokens within 0.4 ms of those at 64).
-    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &prices_.ms, 1, &prices_.timed}};
+    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &prices_.ms, &prices_.timed}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &prices_.lookup_ms});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
-                                         plain_round(), scratch_keep_, &scratch_short_, &prefill_ms, nullptr,
-                                         nullptr, bindings))
+                                         plain_round(), scratch_keep_, &scratch_short_))
       return round_refused(rc, err);
     prices_.at = static_cast<int>(prompt.size());
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
-                                              plain_round(), scratch_keep_, &scratch_short_, &prefill_ms,
-                                              nullptr, nullptr, bindings)) {
+                                              plain_round(), scratch_keep_, &scratch_short_)) {
     return round_refused(rc, err);
   }
   // A round can find the device's context failed with no status saying so here: a round whose failure keeps its
@@ -1250,11 +1181,12 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   }
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
+  const plan::WalkIndex index(*candidate.manifest);
   for (const auto& obj : candidate.manifest->objects) {
     if (obj.scope != interfaces::ObjectScope::session || !obj.persistent) continue;
     const auto keep = layout.keep[obj.id];
     if (keep != plan::Keep::resident && keep != plan::Keep::host_read) continue;
-    const uint64_t bytes = plan::active_state_committed_bytes(*candidate.manifest, obj.id, gran);
+    const uint64_t bytes = index.committed_bytes(size_t(obj.id), gran);
     const uint64_t mapped = ((bytes + gran - 1) / gran) * gran;
     if (keep == plan::Keep::resident) {
       incoming->pages.device_bytes += mapped;
@@ -1654,7 +1586,9 @@ void Engine::initialize_load_prices() {
   hpr.step_work = step_work_model_.get();
   hpr.vmm_cost = resource_vmm_cost_;
   hpr.plain_round_ms = prices_.first_timed_ms();
-  hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
+  const std::string profile_dir = os::strata_profile_dir();
+  if (interfaces::strata_cache_enabled(profile_dir, opt_.backend_options))
+    hpr.cache_dir = profile_dir + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
   rebuild_dense_cpu_fits();
 }
@@ -1943,6 +1877,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
         interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
       open_text += ",expert_path=mapped,expert_hybrid=0";
+    // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
+    if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
+      open_text += ",qsa_rows_cap=0";
   }
   flyx_open_options open_oo{};
   open_oo.options = open_text.c_str();
@@ -2028,7 +1965,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (opt_.prefill_chunk > 0) {
     std::string width_why;
-    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, /*allow_layered=*/true, &width_why)) {
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, &width_why)) {
       return fail_load(width_why);
     }
     prefill_chunk_ = std::max(actual_align, opt_.prefill_chunk / actual_align * actual_align);
@@ -2188,7 +2125,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   std::string pub_err;
   const bool published = publish_load_resource_manifest(
       &pub_err, /*publish_initial_decode=*/opt_.resource_plan_file.empty(),
-      /*calibrate_after_pack=*/cuda, pack_reads ? pack_reads->abi() : nullptr);
+      /*packs_experts=*/cuda, pack_reads ? pack_reads->abi() : nullptr);
   if (pack_reads) {
     load_reads_ = pack_reads->record();
     const LoadReads::Report& r = load_reads_.report;
@@ -2385,7 +2322,7 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   auto& shapes = out.shapes;
   shapes = exec::build_load_manifests(
       req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
-      width > 8192 ? 8192 : 0, capacity_rows,
+      exec::load_lbl_sub_rows(width, req.context), capacity_rows,
       [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
   if (!shapes.error.empty()) return refuse(shapes.error);
   if (!shapes.stated) return true;
@@ -2491,8 +2428,12 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
                                               const exec::SessionCounts& counts) const {
   plan::SessionRoomInputs base;
   base.total = live.total;
-  // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a session's.
-  base.free = live.free - std::min(live.free, decode_pool_fragment_room());
+  // Less the unspent room the decode pool may still grow into past `live.paged_device` (bytes already held past
+  // `decode_budget` have already reduced `live.free`): an expert swap's, not a session's.
+  const uint64_t decode_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  const uint64_t rem_frag =
+      plan::remaining_decode_pool_fragment_room(decode_pool_fragment_room(), live.paged_device, decode_budget);
+  base.free = live.free - std::min(live.free, rem_frag);
   base.reserve =
       session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity).session;
   base.leased = ledger_.used();
@@ -2500,7 +2441,7 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
 }
 
 bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode,
-                                            bool calibrate_after_pack, const flyx_file_reads* pack_reads) {
+                                            bool packs_experts, const flyx_file_reads* pack_reads) {
   resource_plan_error_.clear();
   hand_plan_.reset();
   session_pinned_keys_.clear();
@@ -2592,7 +2533,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   bool pre_decode_layout_solved = false;
   uint64_t pre_decode_held_peak = 0;
   plan::UnifiedPlan pre_decode_plan;
-  if (calibrate_after_pack && hardware_speeds_.valid()) {
+  if (packs_experts && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     const plan::WorkBatch pre_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
@@ -2730,7 +2671,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     return unified_planner_.plan(pf_req);
   };
 
-  const bool can_seed_rounds = calibrate_after_pack && unified_manifest_load_ &&
+  const bool can_seed_rounds = packs_experts && unified_manifest_load_ &&
                                hardware_speeds_.valid() && step_work_model_ && step_work_model_->valid();
 
   plan::LoadPlacementInput load{manifest, resources.max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,
@@ -2754,7 +2695,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       hr_req.order = interfaces::ManifestOrder::layer_by_layer;
       hr_req.rows = hr_rows;
       hr_req.pass_rows = hr_rows;
-      hr_req.sub_rows = std::min(8192, hr_rows);
+      const int sub_cap = shapes.lbl_sub_rows > 0 ? shapes.lbl_sub_rows : std::max(primary_req.rows, 1);
+      hr_req.sub_rows = std::min(sub_cap, hr_rows);
       lbl_headroom_manifest = build_adjusted_manifest(hr_req);
       if (exec::manifest_stated(lbl_headroom_manifest) && !lbl_headroom_manifest.steps.empty()) {
         load.lbl_manifest = &lbl_headroom_manifest;
@@ -2795,7 +2737,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   layout.out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
   layout.out_object_host_tier = actual_host_pageable.empty() ? nullptr : actual_host_pageable.data();
   // ABI 114: the reads the open was given, for this call's packing of the experts it deferred alone.
-  layout.file_reads = calibrate_after_pack ? pack_reads : nullptr;
+  layout.file_reads = packs_experts ? pack_reads : nullptr;
   plan_allocator_.invalidate();
   const int published = api_->place_weights(bm_, &layout);
   layout.file_reads = nullptr;
@@ -2835,26 +2777,21 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   unified_planner_.clear_cache();
   plan_allocator_.clear();
   session_pinned_keys_ = std::move(placement.pinned);
-  plan_allocator_.seed_host_pageable_keys(placement.pageable, calibrate_after_pack && placement.single_copy_experts);
-  if (calibrate_after_pack) {
+  plan_allocator_.seed_host_pageable_keys(placement.pageable, packs_experts && placement.single_copy_experts);
+  if (packs_experts) {
     plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &actual_obj_bytes);
     plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &actual_obj_bytes);
   }
   unified_manifest_ready_ = true;
-  // The published plan made the paged K/V slots an OWNER build binds: B1 is priced again (before it, OWNER built as
-  // LIVE does where there are no slots, at Bn).
+  // The published plan made the paged K/V slots an OWNER quote binds: the bills are priced again (before it, the quote
+  // found none).
   invalidate_session_bills();
 
-  if (!calibrate_after_pack) {
+  if (!packs_experts) {
     initialize_load_prices();
   } else {
     // Phase-2 publish just bound paged_weights: refresh ABI-112 cold_layer_caps before solving decode layout.
     refresh_cold_layer_caps();
-  }
-
-  if (calibrate_after_pack && !can_seed_rounds) {
-    if (!time_bound_load_rounds(err)) return false;
-    has_full_width_sample_ = true;
   }
 
   // Solve canonical steady-state decode layout directly from the manifest walk (Lane A2) whenever the backend
@@ -2933,7 +2870,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                     double(1ull << 20));
     }
   }
-  if (calibrate_after_pack && (!unified_loop_available() || !load_decode_plan.ok)) {
+  if (packs_experts && (!unified_loop_available() || !load_decode_plan.ok)) {
     if (err) *err = load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
     return false;
   }
@@ -3053,7 +2990,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           return false;
         }
         if (!sync_post_decode_solve()) return false;
-        if (!publish_load_decode()) return false;
+        {
+          // Compact the post-gather retry decode layout strictly within its new budget (<= B2 - P_stage)
+          // without retaining stale pass-1 holes in swap fragment headroom; restore on scope exit so
+          // steady-state expert swaps keep their headroom and request 0 still hits matches_active.
+          struct RestoreDecodePoolFragment {
+            exec::PlanAllocator& alloc;
+            uint64_t bytes;
+            ~RestoreDecodePoolFragment() { alloc.set_decode_pool_fragment_bytes(bytes); }
+          } restore_frag{plan_allocator_, decode_pool_fragment_room()};
+          plan_allocator_.set_decode_pool_fragment_bytes(0);
+          if (!publish_load_decode()) return false;
+        }
         invalidate_session_bills();
       }
     }
@@ -3573,22 +3521,26 @@ int Engine::compute_unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
-int Engine::unified_decode_round_width() const { return decode_shape_.round_width; }
-
-uint64_t Engine::compute_decode_pool_fragment_room() const {
-  if (!model_) return 0;
-  const flyx_model_desc& d = model_->desc();
-  std::vector<uint64_t> largest;  // per routed block: an expert's bytes (its share of each expert tensor)
+uint64_t Engine::compute_decode_pool_fragment_room(const flyx_model_desc& d) {
+  if (!d.blocks || d.n_blocks <= 0 || !d.weights || d.n_weights <= 0) return 0;
+  std::vector<uint64_t> largest;  // per physical routed bank: an expert's bytes (its share of each expert tensor)
+  std::unordered_set<int> seen_weights;
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 1) continue;
     uint64_t bytes = 0;
-    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
-      if (w >= 0 && w < d.n_weights && d.weights[w].t)
+    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down}) {
+      if (w >= 0 && w < d.n_weights && d.weights[w].t && seen_weights.insert(w).second)
         bytes += (uint64_t(d.weights[w].t->nbytes) + uint64_t(b.moe.n_experts) - 1) / uint64_t(b.moe.n_experts);
-    largest.push_back(bytes);
+    }
+    if (bytes > 0) largest.push_back(bytes);
   }
   return plan::decode_pool_fragment_bytes(largest);
+}
+
+uint64_t Engine::compute_decode_pool_fragment_room() const {
+  if (decode_pool_fragment_room_override_) return *decode_pool_fragment_room_override_;
+  return model_ ? compute_decode_pool_fragment_room(model_->desc()) : 0;
 }
 
 uint64_t Engine::decode_pool_fragment_room() const { return decode_shape_.pool_fragment_room; }

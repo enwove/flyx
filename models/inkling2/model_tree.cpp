@@ -5,17 +5,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/interfaces/op_sizing.h"
-#include "core/modelfile/modelfile.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
-#include "models/gguf.h"
 
 namespace flyx::models::inkling2 {
 namespace {
@@ -167,7 +164,6 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& layer, const ModuleNod
   s.n_kv = attn.dims.n_kv;
   s.head_dim = attn.dims.head_dim;
   s.window = attn.dims.sliding_window;
-  s.is_swa = s.window > 0;
   s.d_rel = attn.dims.gdn_dk;   // stored on LayerDims when building Inkling Attention
   s.conv = attn.dims.gdn_conv;  // ShortConv tap count
   s.res_push = attn.dims.residual_bank_depth != 0;
@@ -230,137 +226,13 @@ void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t b
   }
 }
 
-bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::string* err) {
-  if (!out) return false;
-  *out = {};
-  try {
-    if (!GgufMeta::is(file)) throw std::runtime_error("inkling2_loop requires a GGUF file");
-    const GgufMeta m(file);
-    const int n_phys = m.count("block_count");
-    out->hidden = m.count("embedding_length");
-    const auto* embed = file.tensor("token_embd.weight");
-    if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF missing token_embd.weight");
-    out->vocab_padded = m.count_or("vocab_size", int(embed->shape[0]));
-    out->vocab_unpadded = m.count_or("vocab_size_unpadded", out->vocab_padded);
-    out->embed_bytes = embed->nbytes;
-    const auto* head_w = file.tensor("output.weight");
-    out->head_tied = (head_w == nullptr);
-    out->head_bytes = head_w ? head_w->nbytes : 0;
-
-    const int n_heads = m.count_or_uniform("attention.head_count", n_phys);
-    const int n_kv = m.count_or_uniform("attention.head_count_kv", n_phys);
-    const int head_dim = m.count_or("attention.key_length", out->hidden / n_heads);
-    const int inter = m.count_or_uniform("expert_feed_forward_length", n_phys);
-    const int n_experts = m.count("expert_count");
-    const int top_k = m.count("expert_used_count");
-    const int d_rel = m.count("attention.relative_length");
-    const int window = m.count("attention.sliding_window");
-    const int conv = m.count("shortconv.l_cache", 2);
-    out->attn_res_block = m.count("attn_res.block_size");
-    out->core_start = m.count("loop.start");
-    out->core_end = m.count("loop.end");
-    out->n_passes = m.count("loop.count");
-    out->gate_rank = m.count("loop.gate_rank");
-
-    const auto& pat = m.at("attention.sliding_window_pattern");
-    if (!pat.is_array() || pat.size() != size_t(n_phys))
-      throw std::runtime_error("sliding_window_pattern length mismatch");
-
-    out->layers.resize(size_t(n_phys));
-    for (int p = 0; p < n_phys; ++p) {
-      PhysicalLayerSpec& ls = out->layers[size_t(p)];
-      ls.physical_layer = p;
-      ls.is_swa = pat[size_t(p)].get<bool>();
-      ls.window = ls.is_swa ? window : 0;
-      ls.res_push = (p % out->attn_res_block == 0);
-      ls.n_heads = n_heads;
-      ls.n_kv = n_kv;
-      ls.head_dim = head_dim;
-      ls.d_rel = d_rel;
-      ls.conv = conv;
-      ls.n_experts = n_experts;
-      ls.top_k = top_k;
-      ls.inter = inter;
-      ls.has_q8_dense = false;
-    }
-
-    for (const std::string& name : file.tensor_names()) {
-      LayerTensorInfo info;
-      if (!classify_layer_tensor(name.c_str(), n_phys, &info)) continue;
-      const auto* tv = file.tensor(name);
-      if (!tv) continue;
-      PhysicalLayerSpec& ls = out->layers[size_t(info.layer)];
-      account_layer_tensor(info, tv->dtype, tv->nbytes, &ls);
-      // Any GGML block-quantized tensor (dense or expert, e.g. Q8_0 down alongside NVFP4 gate_up) makes
-      // backend RowNeeds::q8 true, adding 24 MiB kQ8PrefillPartsFloats to GEMM scratch.
-      if (common::is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
-    }
-    if (common::is_q8_block_dtype(embed->dtype) || (head_w && common::is_q8_block_dtype(head_w->dtype))) {
-      for (auto& ls : out->layers) ls.has_q8_dense = true;
-    }
-    return true;
-  } catch (const std::exception& e) {
-    if (err) *err = e.what();
-    return false;
-  }
-}
-
-InklingTreeSpec spec_from_layout(const Layout& L) {
-  InklingTreeSpec spec;
-  spec.hidden = L.hidden;
-  spec.vocab_padded = L.vocab;
-  spec.vocab_unpadded = L.vocab;
-  spec.core_start = L.core_start;
-  spec.core_end = L.core_end;
-  spec.n_passes = L.n_passes;
-  spec.embed_bytes = L.embed_bytes;
-  spec.head_bytes = L.head_bytes;
-  spec.head_tied = (L.head_bytes == 0);
-  spec.taps = L.taps;
-  spec.drafter = L.drafter;
-
-  const int n_phys = int(L.dense_bytes.size());
-  spec.layers.resize(size_t(n_phys));
-  std::vector<bool> seen(size_t(n_phys), false);
-  for (const VisitShape& v : L.visits) {
-    if (v.loop_rank > spec.gate_rank) spec.gate_rank = v.loop_rank;
-    const int p = v.physical_layer;
-    if (p < 0 || p >= n_phys) continue;
-    PhysicalLayerSpec& ls = spec.layers[size_t(p)];
-    if (!seen[size_t(p)]) {
-      seen[size_t(p)] = true;
-      ls.physical_layer = p;
-      ls.is_swa = v.window > 0;
-      ls.window = v.window;
-      ls.res_push = v.res_push;
-      ls.n_heads = v.n_heads;
-      ls.n_kv = v.n_kv;
-      ls.head_dim = v.head_dim;
-      ls.d_rel = v.d_rel;
-      ls.conv = v.conv;
-      ls.n_experts = v.n_experts;
-      ls.top_k = v.top_k;
-      ls.inter = v.inter;
-      // Synthetic Layout combines dense bytes; attribute to attention dense when unsplit.
-      ls.attn_dense_bytes = L.dense_bytes[size_t(p)];
-      ls.moe_dense_bytes = 0;
-      ls.expert_bytes = L.expert_bytes[size_t(p)];
-      ls.expert_dtype = FLYX_DT_GGML_Q8_0;
-      ls.has_q8_dense = true;
-    } else if (v.res_push) {
-      ls.res_push = true;
-    }
-  }
-  return spec;
-}
-
-ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc* desc) {
+ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc& desc) {
   common::ModelTreeBuilder tb;
   const int H = spec.hidden;
 
   op_sizing::GenericWorkspaceDims draft_ws{};
   draft_ws.hidden = H;
-  if (desc) drafters::widen_workspace(*desc, &draft_ws);
+  drafters::widen_workspace(desc, &draft_ws);
 
   bool model_has_q8_experts = false;
   bool model_has_q8_gemm = draft_ws.q8_parts;
@@ -368,10 +240,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     if (ls.expert_dtype != FLYX_DT_NVFP4 && ls.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
     if (ls.has_q8_dense || common::is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
   }
-  if (desc) {
-    for (int w = 0; w < desc->n_weights; ++w) {
-      if (desc->weights[w].t && common::is_q8_block_dtype(desc->weights[w].t->dtype)) model_has_q8_gemm = true;
-    }
+  for (int w = 0; w < desc.n_weights; ++w) {
+    if (desc.weights[w].t && common::is_q8_block_dtype(desc.weights[w].t->dtype)) model_has_q8_gemm = true;
   }
   draft_ws.q8_parts = model_has_q8_gemm;
 
@@ -492,29 +362,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
 
   // 5. Optional drafter leaf
   ModuleNode dr;
-  bool has_drafter = false;
-  if (desc) {
-    has_drafter = drafters::paged_drafter_node(*desc, draft_ws, spec.vocab_unpadded, FLYX_DT_GGML_Q8_0, tb, &dr);
-  } else if (spec.drafter.present) {
-    const DrafterShape& d = spec.drafter;
-    dr = tb.make_node("drafter", ModuleKind::drafter);
-    dr.dims.hidden = d.hidden;
-    dr.dims.n_heads = d.n_heads;
-    dr.dims.n_kv = d.n_kv;
-    dr.dims.head_dim = d.head_dim;
-    dr.dims.inter = d.inter;
-    dr.dims.n_experts = d.layers;
-    dr.dims.top_k = d.block;
-    dr.dims.shared_inter = d.vocab_out;
-    dr.dims.loop_rank = d.markov_rank;
-    dr.dims.lora_rank = d.stage_taps;
-    common::ModelTreeBuilder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
-    for (int i = 0; i < d.layers; ++i)
-      common::ModelTreeBuilder::add_drafter_kv_state(dr, d.n_kv, d.head_dim,
-                                                     i < int(d.window.size()) ? d.window[size_t(i)] : 0);
-    has_drafter = true;
-  }
-  if (has_drafter) {
+  if (drafters::paged_drafter_node(desc, draft_ws, spec.vocab_unpadded, FLYX_DT_GGML_Q8_0, tb, &dr)) {
     for (size_t t = 0; t < spec.taps.size(); ++t)
       common::ModelTreeBuilder::add_feature_tap_input(dr, "tap_" + std::to_string(t), H, spec.taps[t].after_visits,
                                                       spec.taps[t].normed);

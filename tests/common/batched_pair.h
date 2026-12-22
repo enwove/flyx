@@ -5,33 +5,41 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "core/exec/generation.h"
 #include "core/session/session.h"
 
 namespace flyx::test {
 
-// Drive two real generations without a scheduler thread. Count only rounds in which both were submitted.
+// Drive two real generations without a scheduler thread, each round of each its chooser's own pick whether or not the
+// scheduler would run the two together. Count only rounds in which both were submitted.
 inline int run_batched_pair(Engine& engine, Generation& a, Generation& b) {
   a.set_batched(true);
   b.set_batched(true);
   int paired = 0;
+  std::vector<RoundCandidate> cands;
   while (!a.done() || !b.done()) {
     if (!a.done()) a.advance(false);
     if (!b.done()) b.advance(false);
     Generation* ready[2];
     Generation::NextRound rounds[2];
-    Session* members[2];
     flyx_plan* plans[2];
     flyx_seq* seqs[2];
     const flyx_gen_params* gens[2];
     int32_t n = 0;
     for (Generation* g : {&a, &b}) {
-      if (g->done() || !g->next_round(&rounds[n])) continue;
+      if (g->done() || !g->round_candidates(&cands)) continue;
+      RoundChoice pick = cands.front().choice;
+      for (const RoundCandidate& c : cands)
+        if (c.preferred) {
+          pick = c.choice;
+          break;
+        }
+      g->commit_round(pick, &rounds[n], RoundChooser::kAnyRoom);
       ready[n] = g;
-      members[n] = g->session();
       plans[n] = rounds[n].plan;
-      seqs[n] = members[n]->seq();
+      seqs[n] = g->session()->seq();
       gens[n] = &rounds[n].g;
       ++n;
     }
@@ -41,10 +49,16 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b) {
       continue;
     }
     {
-      // An OFF session may have prefilled last. Publish the batch owner's layout under the scheduler's lock.
+      // An OFF session may have prefilled last, and the second member's publication may have evicted the first's: every
+      // member's decode home is active before the launch, under one lock, as in Scheduler::launch_rounds.
       std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
       std::string err;
-      if (!publish_batch_decode_home(members, n, &err)) throw std::runtime_error("batch publish: " + err);
+      for (int32_t i = 0; i < n; ++i)
+        if (!ready[i]->ensure_batch_decode_home(&err)) throw std::runtime_error("batch publish: " + err);
+      if (n == 2 && ready[0]->unified_active() &&
+          !engine.plan_allocator().has_active_decode_session(ready[0]->session()->plan_session_id()) &&
+          !ready[0]->ensure_decode_home(&err))
+        throw std::runtime_error("batch publish: " + err);
       if (engine.api()->launch_batch(plans, seqs, gens, n) != 0)
         throw std::runtime_error(std::string("launch_batch: ") + engine.api()->last_error());
     }

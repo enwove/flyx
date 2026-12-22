@@ -19,9 +19,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
-#include <optional>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -163,14 +161,13 @@ inline std::vector<EvictSegment> build_evict_segments(const std::vector<EvictClo
   return out;
 }
 
-// The segments' runs and objects, for the overlap queries a pass's translation and its preloads make.
+// The segments' runs, for the overlap queries a pass's translation and its preloads make.
 class EvictFenceIndex {
  public:
   EvictFenceIndex() = default;
   explicit EvictFenceIndex(const std::vector<EvictSegment>& segments) {
     for (size_t s = 0; s < segments.size(); ++s) {
       for (const EvictRun& r : segments[s].runs) runs_.push_back({r.lo, r.hi, s});
-      for (const EvictClobber& c : segments[s].items) object_segment_.emplace(c.object_id, s);
     }
     std::sort(runs_.begin(), runs_.end(), [](const Run& a, const Run& b) { return a.lo < b.lo; });
     max_hi_.resize(runs_.size());
@@ -193,20 +190,12 @@ class EvictFenceIndex {
     return out;
   }
 
-  // The segment evicting `object_id` (the first when a pass lists it more than once).
-  std::optional<size_t> segment_of(int object_id) const {
-    const auto it = object_segment_.find(object_id);
-    if (it == object_segment_.end()) return std::nullopt;
-    return it->second;
-  }
-
  private:
   struct Run {
     size_t lo, hi, segment;
   };
   std::vector<Run> runs_;
   std::vector<size_t> max_hi_;  // the largest hi of runs_[0..i]
-  std::unordered_map<int, size_t> object_segment_;  // emplace keeps the first
 };
 
 enum class EvictAccessKind : uint8_t {
@@ -364,7 +353,6 @@ class EvictFenceTracker {
     for (const Armed& a : armed_) n += a.pending;
     return n;
   }
-  size_t armed_passes() const { return armed_.size(); }
 
  private:
   struct Armed {

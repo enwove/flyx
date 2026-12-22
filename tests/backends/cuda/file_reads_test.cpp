@@ -185,10 +185,9 @@ void test_over_load_reads(const std::filesystem::path& path) {
   check(rep.repeated == 1 && rep.repeated_bytes == 4096, "and counted the bytes it read twice");
 }
 
-// One LoadReads kept across two load phases: given to the first (its loader's FileReads, gone when it returns), kept
-// with its idle buffers released, and given again, the same object, to the phase-2 publish whose packer (a
-// FileReads of its own) reads the rest.  Each phase's bytes are the file's, a buffer a ticket
-// holds outlives a release, the one record has both phases' bytes with none read twice, and a packer unwound by an
+// One LoadReads kept across two load phases: given to the first (its loader's FileReads, gone when it returns) and
+// again, the same object, to the phase-2 publish whose packer (a FileReads of its own) reads the rest.  Each phase's
+// bytes are the file's, the one record has both phases' bytes with none read twice, and a packer unwound by an
 // exception mid-layer ends every ticket it began (the queued ones untaken, the one in hand served).
 void test_kept_from_open_to_publish(const std::filesystem::path& path) {
   const size_t region = size_t(2) << 20, size = 3 * region + 4097;  // open's, the publish's, the throwing packer's
@@ -229,17 +228,12 @@ void test_kept_from_open_to_publish(const std::filesystem::path& path) {
     open.reset(given);
     check(take_all(open, 0, region), "the open's ranges are the file's bytes");
   }
-  core.release_idle_buffers();  // kept between the open and the publish
   const auto after_open = core.record();
   check(core.abi() == given, "the publish is given the open's reader itself");
   {  // the publish's packer
     FileReads pack;
     pack.reset(core.abi());
-    check(take_all(pack, region, region), "the publish's ranges, after the release, are the file's bytes");
-    auto held = pack.get(file + 13, 4096);
-    const uint8_t* const p = held.data();
-    core.release_idle_buffers();  // a buffer a ticket holds is not idle
-    check(p == held.data() && std::memcmp(p, data.data() + 13, 4096) == 0, "a held range survives a release");
+    check(take_all(pack, region, region), "the publish's ranges are the file's bytes");
   }
   int queued = 0;
   bool thrown = false;
@@ -271,8 +265,7 @@ void test_kept_from_open_to_publish(const std::filesystem::path& path) {
         "the load's record: the open's bytes and the publish's, one reader's");
   check(rec.served_within(file + 2 * region, region) == std::min(chunk, region),
         "of the thrown layer, the chunk in hand alone was served");
-  // 4096 bytes taken again by the held range (inside the open's first chunk): the only repeat.
-  check(rec.report.repeated == 1 && rec.report.repeated_bytes == 4096 && rec.report.failed == 0,
+  check(rec.report.repeated == 0 && rec.report.repeated_bytes == 0 && rec.report.failed == 0,
         "no byte of the open's read again by the publish (" + std::to_string(rec.report.repeated_bytes) + ")");
 }
 

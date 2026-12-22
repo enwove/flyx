@@ -12,9 +12,9 @@
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/kept_state.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
-#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -601,6 +601,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("fusion", &BackendOptions::fusion),
+      flag_opt("sampled_last", &BackendOptions::sampled_last),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
@@ -686,7 +687,6 @@ const std::vector<OptionSpec>& option_specs() {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
       kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
-      kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       {"wait",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"poll", "spin", "auto"}, err)) return false;
@@ -956,7 +956,6 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
-      kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
       kernel_flag_opt("norm_a4", &KernelOptions::norm_a4),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
@@ -1034,6 +1033,15 @@ const std::vector<OptionSpec>& option_specs() {
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.qsa_host == def.qsa_host ? "" : std::string("qsa_host=") + (o.qsa_host < 0 ? "auto" : o.qsa_host ? "1" : "0");
+       }},
+      {"qsa_rows_cap",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0"}, err)) return false;
+         o->qsa_rows_cap = val == "auto" ? -1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_rows_cap == def.qsa_rows_cap ? "" : std::string("qsa_rows_cap=") + (o.qsa_rows_cap < 0 ? "auto" : "0");
        }},
       {"qsa_stage",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -1215,36 +1223,6 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
   };
   return packed_blocks && f.act == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up &&
          (f.gate_up >= 0 ? mxfp4(f.gate_up) : mxfp4(f.gate) && mxfp4(f.up)) && mxfp4(f.down);
-}
-
-bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks) {
-  bool any = false;
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    if (desc.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-    if (!mxfp4_pass_moe(desc, desc.blocks[i].moe, packed_blocks)) return false;
-    any = true;
-  }
-  return any;
-}
-
-bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes) {
-  *rows = 0;
-  *free_bytes = 0;
-  if (!mxfp4_pass_model(desc, o.packed_blocks)) return false;
-  int top_k = 0, experts = 0;  // the MoE blocks' one shape
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    const flyx_block& b = desc.blocks[i];
-    if (b.kind != FLYX_BLOCK_MOE) continue;
-    if (top_k && (b.moe.top_k != top_k || b.moe.n_experts != experts)) return false;
-    top_k = b.moe.top_k;
-    experts = b.moe.n_experts;
-  }
-  int wide = 0;
-  uint64_t free = 0;
-  if (!gemm_tuning_wide_prefill(o.kernels.tuning, top_k, experts, &wide, &free)) return false;
-  *rows = wide;
-  *free_bytes = free;
-  return true;
 }
 
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
@@ -2087,13 +2065,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     bool preserve_resident_kv = false;
     {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-      for (const auto* seq : m->active_seqs) {
-        if (!seq || !seq->kept_state) continue;
-        if (seq->session_id != plan->session_id && m->paged->direct_seq() != seq) continue;
-        for (cudaStream_t st : {seq->st, seq->side.st, seq->expert_side.st, seq->ahead_side.st, seq->gather_side.st})
-          if (st) CK(cudaStreamSynchronize(st));
-        preserve_resident_kv = true;
-      }
+      preserve_resident_kv = paged::publish_keeps_state(
+          m->active_seqs, plan->session_id, m->paged->direct_seq(), [](const flyx_seq& seq) {
+            for (cudaStream_t st : {seq.st, seq.side.st, seq.expert_side.st, seq.ahead_side.st, seq.gather_side.st})
+              if (st) CK(cudaStreamSynchronize(st));
+          });
     }
     if (m->batch) m->batch->drain_seq_sides();
     try {
@@ -2167,6 +2143,35 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     } else if (!is_decode && plan->carried_prefill_bytes == 0 && m->paged &&
                m->paged->device_pool().free_bytes() > 0) {
       m->paged->device_pool().trim(0);
+    }
+    // Reclaim single-copy host spans freed by bind_active_class_objects() outside Request 1's TTFT:
+    // enter_decode()/enter_prefill() ran before bind populated newly-resident single-copy objects and
+    // released their host backing into HostSpanPool. On load (session_id == 0) return those one-time
+    // load-staging granules immediately; on live sessions trim only when created bytes exceed the live
+    // pinned ceiling / warm pool cap so warm phase-switch handles are retained.
+    if (m->paged && m->paged->objects().pinned_span_idle_bytes() > 0) {
+      if (plan->session_id == 0) {
+        m->paged->trim_host_pool_reclaiming(0);
+      } else {
+        const size_t cur_outside_pin = m->paged->transfer_engine().total_accounted_pinned_bytes();
+        const size_t plan_pin_cap = (plan->pinned_peak_bytes > 0) ? size_t(plan->pinned_peak_bytes)
+                                                                  : std::numeric_limits<size_t>::max();
+        const size_t warm_pin_cap =
+            (plan_pin_cap < std::numeric_limits<size_t>::max())
+                ? std::max(plan_pin_cap, m->paged->reserved_host_pool_bytes())
+                : std::numeric_limits<size_t>::max();
+        const size_t tight_pin_cap = std::min(live_pinned_ceiling, warm_pin_cap);
+        const size_t tight_pool_cap =
+            (tight_pin_cap < std::numeric_limits<size_t>::max())
+                ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
+                : std::numeric_limits<size_t>::max();
+        if (tight_pool_cap < std::numeric_limits<size_t>::max() &&
+            m->paged->host_pool().created_bytes() > tight_pool_cap) {
+          const size_t active_lent = m->paged->active_host_lent_bytes();
+          const size_t keep_idle = tight_pool_cap > active_lent ? (tight_pool_cap - active_lent) : 0;
+          m->paged->trim_host_pool_reclaiming(keep_idle);
+        }
+      }
     }
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose) {

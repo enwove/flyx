@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,10 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/use_timeline.h"
+#include "core/plan/walk_index.h"
 #include "tests/common/check.h"
+#include "tests/common/held_peak_sim.h"
+#include "tests/common/keep_everything.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -118,7 +122,7 @@ void whole_weight_runs_match_intervals() {
 
 void resident_is_the_sum() {
   const auto m = three_layers();
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::resident));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::resident));
   check(r.valid, "a valid walk");
   check(r.resident_bytes == 300, "resident objects add up");
   check(r.steps[0].live_bytes == 310 && r.steps[1].live_bytes == 320 && r.steps[2].live_bytes == 330,
@@ -129,7 +133,7 @@ void resident_is_the_sum() {
 
 void streamed_holds_this_and_the_next() {
   const auto m = three_layers();
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   // step 0: its weights, the next layer's prefetch, its workspace
   check(r.steps[0].live_bytes == 100 + 100 + 10, "step 0: own weights + next layer's prefetch + workspace");
   check(r.steps[1].live_bytes == 100 + 100 + 20, "step 1: own + next prefetch + workspace");
@@ -152,7 +156,7 @@ void sub_batches_share_the_weights() {
   const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 100);
   for (int k = 0; k < 2; ++k) m.steps.push_back(step("l0", 5, {{w0, 0, 100, Access::read}}));
   for (int k = 0; k < 2; ++k) m.steps.push_back(step("l1", 5, {{w1, 0, 100, Access::read}}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.steps[0].live_bytes == 105 && r.steps[1].live_bytes == 100 + 100 + 5,
         "layer 1's weights arrive during layer 0's last sub-batch");
   check(r.h2d_total == 200, "each layer's weights cross once for all its sub-batches");
@@ -168,7 +172,7 @@ void lent_rows_live_between_producer_and_last_reader() {
   m.steps.push_back(step("s2", 0, {}));
   m.steps.push_back(step("s3", 0, {{rows, 0, 40, Access::read}}));
   m.steps.push_back(step("s4", 0, {}));
-  auto p = plan::keep_everything(m, plan::Keep::lent);
+  auto p = test::keep_everything(m, plan::Keep::lent);
   auto r = plan::walk(m, p);
   check(r.steps[0].live_bytes == 40 && r.steps[2].live_bytes == 40 && r.steps[3].live_bytes == 40 &&
             r.steps[4].live_bytes == 0,
@@ -178,7 +182,7 @@ void lent_rows_live_between_producer_and_last_reader() {
 
   // streamed, released between uses: steps 0 and 1 are one run (written, then read in place), released after step 1
   // and written back for the reader at step 3, which pulls it again
-  p = plan::keep_everything(m, plan::Keep::streamed);
+  p = test::keep_everything(m, plan::Keep::streamed);
   r = plan::walk(m, p);
   check(r.steps[0].h2d_before == 0 && r.steps[1].h2d_before == 0, "an output step 0 produces is not pulled for step 1");
   check(r.steps[1].d2h_after == 40 && r.steps[1].write_back.size() == 1,
@@ -202,7 +206,7 @@ void persistent_kv_is_written_back() {
   // host-valid before the run — it is allocated whole, and only the written pages are written back.
   StepUse u{kv, 0, 600, Access::read_write, 200};
   m.steps.push_back(step("s0", 0, {u}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.steps[0].h2d_before == 0 && r.h2d_total == 0,
         "a read-after-write run pulls nothing it writes itself from byte 0");
   check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 600 &&
@@ -215,7 +219,7 @@ void write_only_row_results_need_no_pull() {
   ResourceManifest m;
   const int out = add(m, "out", ObjectKind::row_result, OwnerKind::visit, 0, 50);
   m.steps.push_back(step("s0", 0, {{out, 0, 50, Access::write}}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.h2d_total == 0 && r.pull_before_first.empty(), "an output nothing has produced yet is not pulled");
   check(r.d2h_total == 0, "and with no later reader it is not written back either");
 }
@@ -226,7 +230,7 @@ void host_read_never_lives_on_the_card() {
   StepUse u{e, 0, 1000, Access::read, 0, 300};
   m.steps.push_back(step("s0", 7, {u}));
   m.steps.push_back(step("s1", 7, {u}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::host_read));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::host_read));
   check(r.steps[0].live_bytes == 7, "only the workspace is on the card");
   check(r.steps[0].host_read_bytes == 300 && r.host_read_total == 600, "each step reads its routed bytes in place");
 }
@@ -238,10 +242,10 @@ void slices_are_separate_pieces() {
   m.steps.push_back(step("sb1", 0, {{rows, 1, 40, Access::write}}));
   m.steps.push_back(step("sb0", 0, {{rows, 0, 40, Access::read}}));
   m.steps.push_back(step("sb1", 0, {{rows, 1, 40, Access::read}}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::lent));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::lent));
   check(r.steps[1].live_bytes == 80, "both sub-batches' rows are live while the second is produced");
   check(r.steps[3].live_bytes == 40, "slice 0 is gone after its last reader");
-  const auto res = plan::walk(m, plan::keep_everything(m, plan::Keep::resident));
+  const auto res = plan::walk(m, test::keep_everything(m, plan::Keep::resident));
   check(res.steps[0].live_bytes == 80, "resident: the whole object once, not per slice");
 }
 
@@ -249,7 +253,7 @@ void peak_detail_names_owners() {
   const auto m = three_layers();
   plan::WalkOptions o;
   o.detail = true;
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed), o);
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed), o);
   const auto& live = r.steps[1].live;
   uint64_t sum = 0;
   int prefetch = 0, workspace = 0;
@@ -285,7 +289,7 @@ void read_after_write_kv_layer_by_layer_slices() {
     StepUse u{kv, 0, seen, Access::read_write, 1000, 0, 0, seen - 1000};
     m.steps.push_back(step("slice", 0, {u}));
   }
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.valid, "the 4-slice KV walk is valid");
   check(r.h2d_total == 0 && r.pull_before_first.empty(),
         "fresh KV over 4 slices: nothing is pulled, every slice's rows are produced during the run");
@@ -313,7 +317,7 @@ void read_after_write_kv_single_step_32768() {
   const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, kBytes, 1, true);
   StepUse u{kv, 0, kBytes, Access::read_write, kBytes, 0, 0, 0};
   m.steps.push_back(step("visit", 0, {u}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.valid && r.h2d_total == 0 && r.pull_before_first.empty(),
         "one 32768-row step: the KV it reads is the KV it writes, so nothing is pulled");
   check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == kBytes &&
@@ -329,7 +333,7 @@ void read_after_write_kv_existing_context() {
     const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1500, 1, true);
     StepUse u{kv, 0, 1500, Access::read_write, 500, 0, 0, 1000};  // context 1000, then 500 new rows
     m.steps.push_back(step("second pass", 0, {u}));
-    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
     check(r.pull_before_first.size() == 1 && r.pull_before_first[0].bytes == 1000 &&
               r.pull_before_first[0].offset == 0,
         "existing context: the 1000-byte prefix is pulled before the step");
@@ -345,7 +349,7 @@ void read_after_write_kv_existing_context() {
     m.steps.push_back(step("chunk 0", 0, {StepUse{kv, 0, 1000, Access::read_write, 1000, 0, 0, 0}}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("chunk 1", 0, {StepUse{kv, 0, 1500, Access::read_write, 500, 0, 0, 1000}}));
-    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
     check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 1000 &&
               r.steps[0].h2d_before == 0,
         "chunk 0 (fresh) allocates its KV whole, pulls nothing");
@@ -370,7 +374,7 @@ void read_after_write_shortconv_state() {
   m.steps.push_back(step("s1", 0, {u}));
   m.steps.push_back(step("gap", 0, {}));
   m.steps.push_back(step("s3", 0, {u}));
-  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
   check(r.valid, "the ShortConv walk is valid");
   check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 400 && r.steps[0].h2d_before == 0,
         "first run: state allocated whole at s0, nothing pulled");
@@ -386,10 +390,33 @@ void invalid_manifests_are_refused() {
   plan::WalkPlan p;
   check(!plan::walk(m, p).valid, "a plan without placements is refused");
   m.steps[0].uses.push_back({99, 0, 1, Access::read});
-  check(!plan::walk(m, plan::keep_everything(m)).valid, "a use of a missing object is refused");
+  check(!plan::walk(m, test::keep_everything(m)).valid, "a use of a missing object is refused");
   m = three_layers();
   m.steps[0].uses.push_back({0, 3, 1, Access::read});
-  check(!plan::walk(m, plan::keep_everything(m)).valid, "a use of a slice the object lacks is refused");
+  check(!plan::walk(m, test::keep_everything(m)).valid, "a use of a slice the object lacks is refused");
+
+  // The index finds the fault once, and every walk of it, detailed or not, is refused with the same reason.
+  const auto refused_with = [](const ResourceManifest& bad, const char* why, const char* msg) {
+    const plan::WalkIndex index(bad);
+    check(index.error() && !std::strcmp(index.error(), why), msg);
+    for (const bool detail : {false, true}) {
+      plan::WalkOptions o;
+      o.detail = detail;
+      const auto r = plan::walk(index, test::keep_everything(bad), o);
+      check(!r.valid && r.error && !std::strcmp(r.error, why), msg);
+    }
+  };
+  refused_with(m, "a use names a slice the object lacks", "the reason: a missing slice");
+  m.steps[2].uses.push_back({99, 0, 1, Access::read});
+  refused_with(m, "a use names no object", "a missing object is named before an earlier use's bad slice");
+  m.objects[1].key = m.objects[0].key;
+  refused_with(m, "two objects share the same identity key", "a shared key is named before any use");
+  m = three_layers();
+  m.steps[1].uses.push_back({1, 0, 60, Access::read, 0, 0, 50});
+  refused_with(m, "a use range exceeds the object's bytes", "the reason: a read past the end");
+  m = three_layers();
+  m.steps[1].uses.push_back({1, 0, 10, Access::write, 60, 0, 0, 50});
+  refused_with(m, "a use write range exceeds the object's bytes", "the reason: a write past the end");
 }
 
 // walk() sizes the transient arena with plan_stream_arena and refuses the walk when that fails, instead of going on
@@ -401,18 +428,18 @@ void invalid_manifests_are_refused() {
 void arena_failures_refuse_the_walk() {
   {
     ResourceManifest empty;
-    const auto r = plan::walk(empty, plan::keep_everything(empty));
+    const auto r = plan::walk(empty, test::keep_everything(empty));
     check(r.valid && r.stream_arena_bytes == 0 && r.held_peak_bytes == 0, "an empty manifest walks with a 0-byte arena");
   }
   {
     const auto m = three_layers();
     plan::WalkOptions o;
     o.include_workspace_in_arena = false;
-    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::resident), o);
+    const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::resident), o);
     check(r.valid && r.stream_arena_bytes == 0 && r.resident_bytes == 300,
           "an all-resident walk without workspace packing has a 0-byte arena");
     o.stream_arena_kind_mask = 0;
-    const auto f = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed), o);
+    const auto f = plan::walk(m, test::keep_everything(m, plan::Keep::streamed), o);
     check(f.valid && f.stream_arena_bytes == 0 && f.peak_streamed_bytes == 0 && f.peak_bytes == 220,
           "streamed kinds filtered out of the arena leave a 0-byte arena and the logical peak");
   }
@@ -420,7 +447,7 @@ void arena_failures_refuse_the_walk() {
     ResourceManifest m;
     const int z = add(m, "z", ObjectKind::dense_weights, OwnerKind::layer, 0, 0);
     m.steps.push_back(step("s0", 0, {{z, 0, 0, Access::read}}));
-    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::streamed));
     check(r.valid && r.stream_arena_bytes == 0, "a 0-byte streamed piece opens no arena lifetime");
   }
   {
@@ -430,10 +457,10 @@ void arena_failures_refuse_the_walk() {
     m.steps.push_back(step("s1", 0, {{rows, 0, 40, Access::read}}));
     plan::WalkOptions o;
     o.include_workspace_in_arena = false;
-    const auto outside = plan::walk(m, plan::keep_everything(m, plan::Keep::lent), o);
+    const auto outside = plan::walk(m, test::keep_everything(m, plan::Keep::lent), o);
     check(outside.valid && outside.stream_arena_bytes == 0, "lent rows outside the arena leave it 0 bytes");
     o.include_lent_in_arena = true;
-    const auto packed = plan::walk(m, plan::keep_everything(m, plan::Keep::lent), o);
+    const auto packed = plan::walk(m, test::keep_everything(m, plan::Keep::lent), o);
     check(packed.valid && packed.stream_arena_bytes >= 40,
           "lent rows packed into the arena pair their allocate and release");
   }
@@ -452,7 +479,7 @@ void arena_failures_refuse_the_walk() {
     m.steps.push_back(step("s3", 0, {{st, 0, 512, Access::read}}));
     m.steps.push_back(step("s4", 0, {}));
     m.steps.push_back(step("s5", 0, {{st, 0, 512, Access::read_write}}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 3;
     const auto r = plan::walk(m, wp);
     check(r.valid && r.steps[0].pull_for_next.empty() && r.pull_before_first.empty(),
@@ -466,7 +493,7 @@ void arena_failures_refuse_the_walk() {
   }
   {
     const auto m = three_layers();
-    const auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    const auto wp = test::keep_everything(m, plan::Keep::streamed);
     const auto r = plan::walk(m, wp);
     check(r.valid && plan::plan_stream_arena(m, wp, r).valid, "the walk's own pieces pair into the arena");
     plan::WalkResult unreleased = r;
@@ -539,7 +566,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = pa;
     const auto r = plan::walk(m, wp);
     const std::string tag = "recurrent pull_ahead=" + std::to_string(pa) + " (gap 2): ";
@@ -560,7 +587,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 1;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o) == 2 && count_in(r.steps[1].pull_for_next, o, -1) == 1 &&
@@ -579,7 +606,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 1;
     wp.stage_ahead = sa;
     wp.host_pageable.assign(m.objects.size(), 0);
@@ -600,7 +627,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::read}}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o) == 0 && total_wb(r, o) == 0 && total_allocs(r, o) == 1 &&
@@ -616,7 +643,7 @@ void reload_pull_never_crosses_previous_run() {
       m.steps.push_back(step("gap", 0, {}));
       m.steps.push_back(step("s2", 0, {{o, 0, 512, Access::read}}));
       m.steps.push_back(step("end", 0, {}));
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = pa;
       const auto r = plan::walk(m, wp);
       check(r.valid && total_pulls(r, o) == 1 && r.h2d_total == 512 && r.steps[1].live_bytes == 512 &&
@@ -635,13 +662,13 @@ void reload_pull_never_crosses_previous_run() {
       m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
       m.steps.push_back(step("s3", 0, {{o, 0, 512, Access::read}}));
       m.steps.push_back(step("end", 0, {}));
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = pa;
       return std::pair<ResourceManifest, int>{std::move(m), o};
     };
     {
       auto [m, o] = build(2);
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = 2;
       const auto r = plan::walk(m, wp);
       check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
@@ -651,7 +678,7 @@ void reload_pull_never_crosses_previous_run() {
     }
     {
       auto [m, o] = build(1);
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = 1;
       const auto r = plan::walk(m, wp);
       check(r.valid && total_pulls(r, o) == 1 && count_in(r.steps[1].pull_for_next, o, -1) == 1 &&
@@ -669,7 +696,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s4", 0, {rw512(o)}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 3;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o) == 1 && total_wb(r, o) == 1 &&
@@ -688,7 +715,7 @@ void reload_pull_never_crosses_previous_run() {
       m.steps.push_back(step("gap", 0, {}));
       m.steps.push_back(step("s2", 0, rw));
       m.steps.push_back(step("end", 0, {}));
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = pa;
       const auto r = plan::walk(m, wp);
       return std::pair<plan::WalkResult, int>{r, o};
@@ -717,7 +744,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("s1", 0, {{o, 1, 512, Access::read, 0, 0, 512, 0}}));
     m.steps.push_back(step("s2", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}, {w, 0, 256, Access::read}}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o, 0) == 1 && total_wb(r, o, 0) == 1 &&
@@ -754,7 +781,7 @@ void reload_pull_never_crosses_previous_run() {
     };
     for (int sa : {-1, 0, 2}) {  // -1: pinned host copy; 0 and 2: pageable
       auto [m, o] = build(0);
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = 2;
       if (sa >= 0) {
         wp.stage_ahead = sa;
@@ -777,7 +804,7 @@ void reload_pull_never_crosses_previous_run() {
     }
     {
       auto [m, o] = build(256);
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = 2;
       const auto r = plan::walk(m, wp);
       check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 1 &&
@@ -787,7 +814,7 @@ void reload_pull_never_crosses_previous_run() {
     }
     for (int sa : {0, 2}) {
       auto [m, o] = build(0);
-      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      auto wp = test::keep_everything(m, plan::Keep::streamed);
       wp.pull_ahead = 1;
       wp.stage_ahead = sa;
       wp.host_pageable.assign(m.objects.size(), 0);
@@ -817,7 +844,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s4", 0, {whole(0), whole(512)}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o) == 0 && r.h2d_total == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
@@ -841,7 +868,7 @@ void reload_pull_never_crosses_previous_run() {
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s4", 0, {{o, 0, 768, Access::read}}));
     m.steps.push_back(step("end", 0, {}));
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
     const auto r = plan::walk(m, wp);
     check(r.valid && total_pulls(r, o) == 1 && count_in(r.pull_before_first, o, -1) == 1 &&
@@ -873,7 +900,7 @@ void deep_depths_stay_defined() {
   m.steps.push_back(step("s5", 0, {}));
   const int n = int(m.steps.size());
   const auto walk_at = [&](int pull, int stage) {
-    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    auto wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = pull;
     wp.stage_ahead = stage;
     wp.host_pageable.assign(m.objects.size(), 1);
@@ -965,8 +992,6 @@ void use_timeline_follows_repeated_and_shared_uses() {
   check(!tb.valid_references() && t.valid_references(), "index preserves invalid object references for validation");
   check(!t[size_t(w)].whole_reads && !t[size_t(kv1)].whole_reads && !t[size_t(rows)].whole_reads,
         "duplicate, mutable and sliced uses retain their exact intervals");
-  check(!plan::walk(bad, plan::floor_plan(bad), {}, &t).valid,
-        "a projected pass cannot hide malformed uses behind the source index");
   auto steps_of = [&](int id) { const auto u = t.uses(id); return std::vector<int>(u.begin(), u.end()); };
   check(m.objects[size_t(kv1)].key != m.objects[size_t(kv2)].key && steps_of(kv2).empty(),
         "two sessions' K/V of one visit are two objects: one session's uses never stand for the other's");
@@ -1001,7 +1026,8 @@ void next_use_predicts_streamed_weight_liveness() {
     if (std::find(used.begin(), used.end(), s) != used.end()) st.uses.push_back({w, 0, 100});
     m.steps.push_back(std::move(st));
   }
-  const plan::UseTimeline t(m);
+  const plan::WalkIndex index(m);
+  const plan::UseTimeline& t = index.timeline();
   for (int hold = 0; hold < 2; ++hold) {
     for (int ahead = 1; ahead <= 4; ++ahead) {
       auto wp = plan::floor_plan(m);
@@ -1010,9 +1036,9 @@ void next_use_predicts_streamed_weight_liveness() {
       wp.hold_between_uses.assign(m.objects.size(), uint8_t(hold));
       const auto r = plan::walk(m, wp);
       check(r.valid, "the liveness walk is valid");
-      const auto reused = plan::walk(m, wp, {}, &t);
+      const auto reused = plan::walk(index, wp);
       check(reused.valid && r.held_peak_bytes == reused.held_peak_bytes && r.h2d_total == reused.h2d_total,
-            "cached visits and a new index emit the same transfers and peak");
+            "an index shared by every placement and one built for this walk emit the same transfers and peak");
       for (size_t i = 0; i < m.steps.size(); ++i) {
         const bool ends = i == 9 || (!hold && ((i == 0 || i == 5) && ahead < 4));
         const auto& release = reused.steps[i].release;
@@ -1126,7 +1152,7 @@ int main() {
               cp->steps[1].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET &&
               cp->steps[2].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET,
           "flat resource plan stamps workspace_arena_offset onto every workspace step");
-    check(r.held_peak_bytes == plan::simulate_flat_plan_held_peak(*cp, flat.is_decode, ~0u, vm.granule_bytes),
+    check(r.held_peak_bytes == test::simulate_flat_plan_held_peak(*cp, flat.is_decode, ~0u, vm.granule_bytes),
           "walk held_peak_bytes matches backend publish sim byte-for-byte");
 
     // Decode / non-arena workspace mode: workspace stays outside the arena and delta-resizes (10->20->30->0 = 2g).
@@ -1200,7 +1226,7 @@ int main() {
   {
     // pull_ahead > 1: the earlier pull stays live for the extra steps (the executor event ring serves it).
     ResourceManifest m = three_layers();
-    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
     const auto wr = plan::walk(m, wp);
     check(wr.valid, "walk with pull_ahead=2 succeeds");
@@ -1226,7 +1252,7 @@ int main() {
                            {{resident_obj, 0, 100, Access::read, 0, 0, 0, 0},
                             {streamed_obj, 0, 200, Access::read, 0, 0, 0, 0}}));
     m.steps.push_back(step("s1", 0, {{resident_obj, 0, 100, Access::read, 0, 0, 0, 0}}));
-    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::streamed);
     wp.keep[size_t(resident_obj)] = plan::Keep::resident;
     wp.pull_ahead = 2;
     plan::WalkOptions o;
@@ -1610,7 +1636,7 @@ int main() {
                                      {r0, 0, 9216, Access::read, 0, 0, 0, 0},
                                      {r1, 0, 9216, Access::read, 0, 0, 0, 0},
                                      {r2, 0, 9216, Access::write, 9216, 0, 0, 0}}));
-    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::resident);
     wp.keep[size_t(r0)] = plan::Keep::lent;
     wp.keep[size_t(r1)] = plan::Keep::lent;
     wp.keep[size_t(r2)] = plan::Keep::lent;
@@ -1627,7 +1653,7 @@ int main() {
     const auto ap = plan::plan_stream_arena(m, wp, wr, aopt);
     const auto flat = plan::flatten_resource_plan(m, wr, dreq, 0, nullptr, &wp, &ap);
     const uint64_t sim_peak =
-        plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+        test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
     check(wr.valid && wr.held_peak_bytes == plan::kLegacyVmmGranuleBytes && sim_peak == wr.held_peak_bytes,
           "S2: decode held_peak_bytes and publish sim count only resident weights (0 phantom lent row granules)");
   }
@@ -1767,7 +1793,7 @@ int main() {
     m.steps.push_back(step("s0", 0, {rd(w0, 300)}));
     m.steps.push_back(step("s1", 0, {rd(w1, 500)}));
 
-    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::resident);
     const auto single = plan::walk(m, wp);
     check(single.valid && single.resident_bytes == 800 && single.host_bytes_ever_needed == 0 &&
               single.host_peak_bytes == 0 && single.pageable_bytes == 0 && single.other_phase_host_bytes == 0,
@@ -1816,7 +1842,7 @@ int main() {
     const int dec_dkv = add(dm, "drafter K/V 0", ObjectKind::kv_exact, OwnerKind::model, 0, 64ull * g, 1, true);
     dm.steps.push_back(step("drafter_round", 0,
                             {StepUse{dec_dkv, 0, 64ull * g, Access::read_write, g, 0, 0, 63ull * g}}));
-    plan::WalkPlan dwp = plan::keep_everything(dm, plan::Keep::lent);
+    plan::WalkPlan dwp = test::keep_everything(dm, plan::Keep::lent);
     plan::WalkOptions dopt;
     dopt.held_granule_bytes = g;
     dopt.exclude_decode_lent_rows = true;
@@ -1835,7 +1861,7 @@ int main() {
                             {kv, 0, 2816, Access::read_write, 2816, 0, 0, 0},
                             {kv, 0, 56, Access::read, 0, 0, 9160, 0},
                             {kv, 0, 352, Access::read_write, 352, 0, 8192, 8192}}));
-    const auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    const auto wp = test::keep_everything(m, plan::Keep::streamed);
     const auto wr = plan::walk(m, wp);
     check(wr.valid && wr.h2d_total == 504 && wr.d2h_total == 3168, "wrap transfers only prior and new slots");
     if (wr.valid) {
@@ -1874,7 +1900,7 @@ int main() {
     plan::WalkOptions opt;
     opt.held_granule_bytes = g;
 
-    plan::WalkPlan wp_res = plan::keep_everything(m, plan::Keep::resident);
+    plan::WalkPlan wp_res = test::keep_everything(m, plan::Keep::resident);
     const auto wr_res = plan::walk(m, wp_res, opt);
     check(wr_res.valid && wr_res.resident_bytes == data_act + scale_act && wr_res.held_peak_bytes == 18ull << 20 &&
               wr_res.resident_spans.size() == 2 && wr_res.resident_spans[0].offset == 0 &&
@@ -1885,11 +1911,11 @@ int main() {
     req.rows = 1;
     req.phase = interfaces::ManifestPhase::decode;
     const auto flat = plan::flatten_resource_plan(m, wr_res, req, 1, nullptr, &wp_res);
-    const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g);
+    const uint64_t sim_peak = test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g);
     check(flat.header.n_resident_spans == 2 && sim_peak == 18ull << 20,
           "flattened ABI 115 plan carries 2 resident_spans and simulates exact 18 MiB held peak");
 
-    plan::WalkPlan wp_hr = plan::keep_everything(m, plan::Keep::host_read);
+    plan::WalkPlan wp_hr = test::keep_everything(m, plan::Keep::host_read);
     const auto wr_hr = plan::walk(m, wp_hr, opt);
     check(wr_hr.valid && wr_hr.resident_bytes == 0 && wr_hr.host_peak_bytes == 18ull << 20 &&
               wr_hr.resident_spans.size() == 2,
@@ -1916,7 +1942,7 @@ int main() {
     m.steps.push_back(step("drafter", 1ull << 20,
                            {{w0, 0, 3ull << 20, Access::read}, rw(kv, 5ull << 20), rw(mst, 1ull << 20),
                             {row, 0, 1ull << 20, Access::write, 1ull << 20}, {tap, 0, 1ull << 20, Access::read}}));
-    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::resident);
     wp.keep[size_t(vst)] = plan::Keep::lent;
     wp.keep[size_t(mst)] = plan::Keep::lent;
     wp.keep[size_t(row)] = plan::Keep::lent;
@@ -1933,7 +1959,7 @@ int main() {
     req.phase = interfaces::ManifestPhase::decode;
     const auto flat = plan::flatten_resource_plan(m, wr, req, 1ull << 20, nullptr, &wp);
     int sim_step = -1;
-    const uint64_t sim = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g, 0, &sim_step);
+    const uint64_t sim = test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g, 0, &sim_step);
     check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
           "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
 
@@ -1945,7 +1971,7 @@ int main() {
     req.phase = interfaces::ManifestPhase::prefill;
     const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);
     check(pwr.valid && pwr.held_peak_bytes > wr.held_peak_bytes &&
-              plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, g) == pwr.held_peak_bytes,
+              test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, g) == pwr.held_peak_bytes,
           "a prefill plan holds the drafter K/V, state, rows and tap and still matches its sim");
     check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
               plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
@@ -1953,70 +1979,6 @@ int main() {
               !plan::lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
           "the decode sequence allocation holds rows, taps and non-visit K/V and state only");
-  }
-  {
-    // Transition host deltas between an outgoing and an incoming plan, term by term (PagedRuntime::load_plan Phase 4a).
-    ResourceManifest m;
-    const int a = add(m, "a", ObjectKind::expert_group, OwnerKind::layer, 0, 100);    // pinned -> resident single
-    const int b = add(m, "b", ObjectKind::expert_group, OwnerKind::layer, 0, 200);    // pageable -> resident single
-    const int c = add(m, "c", ObjectKind::dense_weights, OwnerKind::layer, 1, 400);   // resident single -> pinned
-    const int d = add(m, "d", ObjectKind::dense_weights, OwnerKind::layer, 2, 800);   // resident single -> pageable
-    const int e = add(m, "e", ObjectKind::expert_group, OwnerKind::layer, 3, 1600);   // pinned -> pageable
-    const int f = add(m, "f", ObjectKind::head_weights, OwnerKind::model, 0, 3200);   // pinned -> resident keep_host
-    const int fb = add(m, "fb", ObjectKind::expert_group, OwnerKind::layer, 4, 6400);  // file-backed: never moves
-    const int h = add(m, "h", ObjectKind::drafter_weights, OwnerKind::model, 0, 12800);  // resident single both
-    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 25600, 1, true);  // not a weight
-    const size_t n = m.objects.size();
-    plan::WalkPlan out, in;
-    out.keep.assign(n, plan::Keep::streamed);
-    in.keep.assign(n, plan::Keep::streamed);
-    out.ownership.assign(n, plan::OwnershipPolicy::keep_host_for_streaming);
-    in.ownership.assign(n, plan::OwnershipPolicy::keep_host_for_streaming);
-    out.host_pageable.assign(n, 0);
-    in.host_pageable.assign(n, 0);
-    out.host_file_backed.assign(n, 0);
-    out.host_pageable[size_t(b)] = 1;
-    for (int id : {c, d, h}) {
-      out.keep[size_t(id)] = plan::Keep::resident;
-      out.ownership[size_t(id)] = plan::OwnershipPolicy::single_copy;
-    }
-    for (int id : {a, b, fb, h, kv}) {
-      in.keep[size_t(id)] = plan::Keep::resident;
-      in.ownership[size_t(id)] = plan::OwnershipPolicy::single_copy;
-    }
-    in.keep[size_t(f)] = plan::Keep::resident;
-    in.host_pageable[size_t(d)] = 1;
-    in.host_pageable[size_t(e)] = 1;
-    out.host_pageable[size_t(fb)] = 1;
-    out.host_file_backed[size_t(fb)] = 1;
-    check(plan::resolved_host_tier(out, c) == FLYX_RES_HOST_NONE &&
-              plan::resolved_host_tier(out, b) == FLYX_RES_HOST_PAGEABLE &&
-              plan::resolved_host_tier(in, f) == FLYX_RES_HOST_PINNED,
-          "resolved host tiers: single-copy resident none, else pageable or pinned");
-    const auto td = plan::transition_host_deltas(m, out, in);
-    check(td.releasing_weight_pinned == 100 && td.releasing_weight_pageable == 200 &&
-              td.retiring_weight_pinned == 400 && td.retiring_weight_pageable == 800 &&
-              td.demoting_weight_pinned == 1600,
-          "each weight lands in exactly its transition term; keep_host, file-backed, unchanged and K/V add nothing");
-    // Before: pinned holds a, e, f (4900); pageable holds b (200).
-    check(td.weight_pinned_after(4900) == 4900 - 100 - 1600 + 400 &&
-              td.weight_pageable_after(200) == 0 + 1600 + 800 && td.weight_pinned_after(0) == 400,
-          "post-transition weight host bytes follow the backend's formula, saturating at zero");
-    auto in_explicit = in;
-    in_explicit.host_tier.assign(n, int8_t(FLYX_RES_HOST_UNSPECIFIED));
-    in_explicit.host_tier[size_t(c)] = int8_t(FLYX_RES_HOST_PAGEABLE);
-    const auto td2 = plan::transition_host_deltas(m, out, in_explicit);
-    check(td2.retiring_weight_pinned == 0 && td2.retiring_weight_pageable == 1200,
-          "an explicit incoming host tier decides where a retiring weight's copy goes");
-    bool refused = false;
-    try {
-      auto bad = in;
-      bad.host_pageable.pop_back();
-      (void)plan::transition_host_deltas(m, out, bad);
-    } catch (const std::invalid_argument&) {
-      refused = true;
-    }
-    check(refused, "mis-sized per-object vectors are refused");
   }
   {
     // stage_ring_bytes rides on WalkResult and is charged in the pinned host peak under staging.

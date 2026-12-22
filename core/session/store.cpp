@@ -568,6 +568,12 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
   if (staging_only && (!disk_enabled() || !disk_tip))
     return *why = "staging decoded rows requires a disk lineage", false;
   Entry* parent = disk_tip ? by_id(ancestor(*disk_tip, prefix.size())) : nullptr;
+  // The lineage goes on from its furthest capture: one behind that (a state kept inside a pass that ran on past it) is
+  // a branch of it.
+  auto lineage_at = [&, tip = disk_tip ? *disk_tip : 0](uint64_t captured) {
+    const Entry* const furthest = by_id(tip);
+    *disk_tip = furthest && furthest->prefix.size() > prefix.size() ? tip : captured;
+  };
   while (parent && (!vision::media_prefix_equal(parent->prefix, parent->media, prefix, media) ||
                     !available(*parent))) {
     if (!disk_enabled()) return *why = kDiskFailed, false;
@@ -580,7 +586,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     parent->in_pass = parent->in_pass || opts.in_pass;
     parent->used = ++clock_;
     ++mutation_epoch_;
-    *disk_tip = parent->disk_id;
+    lineage_at(parent->disk_id);
     if (on_disk) *on_disk = true;
     return true;
   }
@@ -636,7 +642,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
       e->parent = parent ? parent->disk_id : 0;
       if (parent) ++parent->children;
       e->disk_id = ++clock_;
-      *disk_tip = e->disk_id;
+      lineage_at(e->disk_id);
     }
   } else {
     std::vector<HostBuffer> pieces;

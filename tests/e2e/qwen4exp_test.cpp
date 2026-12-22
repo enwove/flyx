@@ -35,6 +35,7 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 #include "tests/common/shared_rounds.h"
 #include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
@@ -88,7 +89,7 @@ void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampl
   auto round = [&](Session& s, flyx_plan* plan, const flyx_gen_params& gen) {
     std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
     std::string pub_err;
-    require(publish_session_decode_home(s, &pub_err), pub_err);
+    require(test::publish_session_decode_home(s, &pub_err), pub_err);
     const int rc = api->launch(plan, s.seq(), &gen);
     require(rc == 0, api->last_error());
     return read(s);
@@ -100,7 +101,7 @@ void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampl
     {
       std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
       std::string pub_err;
-      require(publish_session_decode_home(*s, &pub_err), pub_err);
+      require(test::publish_session_decode_home(*s, &pub_err), pub_err);
       const int rc = api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g);
       require(rc == 0, api->last_error());
     }
@@ -858,7 +859,7 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                 api->last_error());
         flyx_round_result r0{}, r1{};
         require(api->read(s_src.seq(), &r0) == 0, api->last_error());
-        require(publish_session_decode_home(s_src, &serr), serr);
+        require(test::publish_session_decode_home(s_src, &serr), serr);
         require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
         require(api->read(s_src.seq(), &r1) == 0, api->last_error());
         require(r1.n_accepted == 7 && r1.n_tokens == 8, mname + " oracle round accepted 7 drafts");
@@ -876,10 +877,10 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         require(api->snapshot_load(s_dst.seq(), &hp, snap_n, r1.tokens[r1.n_tokens - 1]) == snap_pos, api->last_error());
 
         flyx_round_result rs{}, rd{};
-        require(publish_session_decode_home(s_src, &serr), serr);
+        require(test::publish_session_decode_home(s_src, &serr), serr);
         require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
         require(api->read(s_src.seq(), &rs) == 0, api->last_error());
-        require(publish_session_decode_home(s_dst, &serr), serr);
+        require(test::publish_session_decode_home(s_dst, &serr), serr);
         require(api->launch(eng.round_plan(0), s_dst.seq(), &g) == 0, api->last_error());
         require(api->read(s_dst.seq(), &rd) == 0, api->last_error());
         check(rs.n_tokens == rd.n_tokens && std::equal(rs.tokens, rs.tokens + rs.n_tokens, rd.tokens) &&
@@ -2201,6 +2202,73 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   check(full.layout.max_ctx == max_ctx && split_at_kv_gpu(full.layout) && full.size.qsa_prompt_bytes > 0,
         "the full QSA session holds 8192 positions and reads those past --kv-gpu 6144 from host memory (capacity " +
             std::to_string(full.layout.max_ctx) + ", device " + std::to_string(least_device(full.layout)) + ")");
+  check(full.size.rows_cap == opt.prefill_chunk,
+        "explicit --prefill-chunk keeps its rows_cap on hosted QSA (got " + std::to_string(full.size.rows_cap) + ")");
+  {
+    // Explicit --prefill-chunk 256 must NEVER be overridden to 2048 even when --kv-gpu is generous.
+    auto explicit_256_opt = opt;
+    explicit_256_opt.prefill_chunk = 256;
+    Engine explicit_256_eng;
+    load_or_throw(explicit_256_eng, moe, explicit_256_opt, "QSA: explicit --prefill-chunk 256 with --kv-gpu 6144");
+    const auto explicit_256_full = explicit_256_eng.full_session();
+    check(explicit_256_full.size.qsa_prompt_bytes > 0 && explicit_256_full.size.rows_cap == 256,
+          "explicit --prefill-chunk 256 preserves rows_cap=256 on hosted QSA (got " +
+              std::to_string(explicit_256_full.size.rows_cap) + ")");
+
+    // Default prefill_chunk == 0 derives rows_cap from remaining cache_dp headroom past sink+exact_window+min_slots
+    // while reserving at least half of that headroom for decode LRU slots (no cache_dp overflow, no slot starvation).
+    auto auto_opt = opt;
+    auto_opt.prefill_chunk = 0;
+    Engine auto_eng;
+    load_or_throw(auto_eng, moe, auto_opt, "QSA: default prefill_chunk with --kv-gpu 6144");
+    const auto auto_full = auto_eng.full_session();
+    check(auto_full.size.qsa_prompt_bytes > 0 && auto_full.size.rows_cap == 2048,
+          "hosted QSA without explicit --prefill-chunk derives rows_cap=2048 from --kv-gpu 6144 (got " +
+              std::to_string(auto_full.size.rows_cap) + ")");
+    // Non-starved LRU slots at --kv-gpu 6144 must fetch strictly fewer bytes/round than a starved qsa_slots=2 cache.
+    auto starved_opt = auto_opt;
+    starved_opt.backend_options += ",qsa_slots=2";
+    Engine starved_eng;
+    load_or_throw(starved_eng, moe, starved_opt, "QSA: starved qsa_slots=2 reference");
+    check(auto_full.size.qsa_round_bytes < starved_eng.full_session().size.qsa_round_bytes,
+          "hosted QSA --kv-gpu 6144 preserves non-starved decode LRU slots (round bytes " +
+              std::to_string(auto_full.size.qsa_round_bytes) + " < starved " +
+              std::to_string(starved_eng.full_session().size.qsa_round_bytes) + ")");
+
+    // Medium --kv-gpu 2048 reserves half of remaining headroom for LRU slots (rows_cap=512, not 2048).
+    auto mid_kv_opt = auto_opt;
+    mid_kv_opt.kv_gpu = 2048;
+    Engine mid_kv_eng;
+    load_or_throw(mid_kv_eng, moe, mid_kv_opt, "QSA: default prefill_chunk with --kv-gpu 2048");
+    const auto mid_kv_full = mid_kv_eng.full_session();
+    auto mid_starved_opt = mid_kv_opt;
+    mid_starved_opt.backend_options += ",qsa_slots=2";
+    Engine mid_starved_eng;
+    load_or_throw(mid_starved_eng, moe, mid_starved_opt, "QSA: starved qsa_slots=2 at --kv-gpu 2048");
+    check(mid_kv_full.size.qsa_prompt_bytes > 0 && mid_kv_full.size.rows_cap == 512,
+          "hosted QSA with --kv-gpu 2048 derives rows_cap=512 leaving decode slot headroom (got " +
+              std::to_string(mid_kv_full.size.rows_cap) + ")");
+    check(mid_kv_full.size.qsa_round_bytes < mid_starved_eng.full_session().size.qsa_round_bytes,
+          "hosted QSA --kv-gpu 2048 preserves non-starved decode LRU slots (round bytes " +
+              std::to_string(mid_kv_full.size.qsa_round_bytes) + " < starved " +
+              std::to_string(mid_starved_eng.full_session().size.qsa_round_bytes) + ")");
+
+    // Small --kv-gpu 512 cannot widen past 256 without overflowing cache_dp or starving slots: keeps 256 and
+    // matches explicit --prefill-chunk 256 device footprint identically (b.qsa_cells() <= 512).
+    auto small_kv_opt = auto_opt;
+    small_kv_opt.kv_gpu = 512;
+    Engine small_kv_eng;
+    load_or_throw(small_kv_eng, moe, small_kv_opt, "QSA: default prefill_chunk with --kv-gpu 512");
+    const auto small_kv_full = small_kv_eng.full_session();
+    auto small_exp256_opt = small_kv_opt;
+    small_exp256_opt.prefill_chunk = 256;
+    Engine small_exp256_eng;
+    load_or_throw(small_exp256_eng, moe, small_exp256_opt, "QSA: explicit 256 with --kv-gpu 512");
+    check(small_kv_full.size.qsa_prompt_bytes > 0 && small_kv_full.size.rows_cap == 256 &&
+              small_kv_full.size.device == small_exp256_eng.full_session().size.device,
+          "hosted QSA with --kv-gpu 512 stays at rows_cap=256 without overflowing cache_dp (got rows_cap=" +
+              std::to_string(small_kv_full.size.rows_cap) + ")");
+  }
   // 5120 lies within the device split: a shorter layout would drop the host QSA rounding, so the full plan returns.
   const auto small = plain.plan_for_capacity(within_split);
   check(small.layout.max_ctx == max_ctx && split_at_kv_gpu(small.layout) && small.size.qsa_prompt_bytes > 0,
@@ -2516,7 +2584,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
   auto decode = [&](Engine& e, Session& s, int n) {
     std::vector<int32_t> out;
     std::string error;
-    require(publish_session_decode_home(s, &error), error);
+    require(test::publish_session_decode_home(s, &error), error);
     auto plan = e.round_plan(0);
     for (int i = 0; i < n; ++i) {
       require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
@@ -2584,7 +2652,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       given.drafts = ta.data();
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
-      { std::string why; require(publish_session_decode_home(s, &why), why); }
+      { std::string why; require(test::publish_session_decode_home(s, &why), why); }
       require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
       const auto r = read(e, s);
       require(r.n_accepted == width && r.n_tokens == width + 1, "every given draft accepted");
@@ -2712,7 +2780,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       given.drafts = plain_toks.data();
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
-      { std::string why; require(publish_session_decode_home(s_w, &why), why); }
+      { std::string why; require(test::publish_session_decode_home(s_w, &why), why); }
       require(st_wide.api()->launch(st_wide.lookup_plan(widest), s_w.seq(), &given) == 0,
               st_wide.api()->last_error());
       const auto r = read(st_wide, s_w);
@@ -2804,9 +2872,9 @@ void test_qsa_host(const std::string& dir, bool fused) {
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
     start(aliased, sa);
-    { std::string why; require(publish_session_decode_home(sr, &why), why); }
+    { std::string why; require(test::publish_session_decode_home(sr, &why), why); }
     require(ref_logits.api()->launch(ref_logits.round_plan(0), sr.seq(), &g) == 0, ref_logits.api()->last_error());
-    { std::string why; require(publish_session_decode_home(sa, &why), why); }
+    { std::string why; require(test::publish_session_decode_home(sa, &why), why); }
     require(aliased.api()->launch(aliased.round_plan(0), sa.seq(), &g) == 0, aliased.api()->last_error());
     read(ref_logits, sr);
     read(aliased, sa);
@@ -3558,7 +3626,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
       Trace trace;
       trace.tokens.push_back(result.tokens[0]);
-      require(publish_session_decode_home(session, &error), error);
+      require(test::publish_session_decode_home(session, &error), error);
       for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
         require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
         require(api->read(session.seq(), &result) == 0, api->last_error());
@@ -4396,7 +4464,7 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
   auto decode = [&](Engine& e, Session& s, int n) {
     std::vector<int32_t> out;
     std::string error;
-    require(publish_session_decode_home(s, &error), error);
+    require(test::publish_session_decode_home(s, &error), error);
     auto plan = e.round_plan(0);
     for (int i = 0; i < n; ++i) {
       require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
@@ -4478,7 +4546,7 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
       given.drafts = want.data() + 1;
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
-      { std::string why; require(publish_session_decode_home(s, &why), why); }
+      { std::string why; require(test::publish_session_decode_home(s, &why), why); }
       require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
       const auto r = read(e, s);
       require(r.n_accepted == width && r.n_tokens == width + 1, "nvfp4 wide given drafts accepted");

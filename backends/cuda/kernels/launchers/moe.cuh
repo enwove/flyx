@@ -16,15 +16,16 @@ namespace flyx::cuda {
 // The block types the staged packed expert dp4a GEMMs compile every configuration for (variants/candidates.toml,
 // moe_dp4a; tools/codegen/gen_gemm_tables.py's MOE_DP4A_TYPES says the same): the other types the original tiles
 // alone.  Also those cuda_bench and cuda_op_test exercise.
-inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
-                                        FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
-                                        FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
+inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ2_S,
+                                        FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL,
+                                        FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
 constexpr bool has_moe_dp4a_variants(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ3_XXS:
+    case FLYX_DT_GGML_IQ3_S:
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ2_XXS:
     case FLYX_DT_GGML_IQ2_XS:
@@ -136,6 +137,8 @@ struct MoeScratch {
 // ---- NVFP4 experts with NVFP4 inputs in prompt passes (sm_120a block-scaled FP4 tensor cores; moe_nvfp4=2) ----
 // FP4 terms an input value takes: its NVFP4 rounding, then the rounding of what that leaves under the same row scale.
 constexpr int kMoeA4Terms = 2;
+// The longest row its quantizers take (k_nvfp4_rows_coalesced: 16 warps of nine chunks of 128 values).
+constexpr int kMoeA4MaxK = 18432;
 // The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
 constexpr int kMoeA4Rows = 64;
 constexpr int kMoeA4RowsWide = 128;
@@ -144,13 +147,15 @@ bool moe_w4a4_supported();
 // The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
 // [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
 size_t moe_a4_bytes(int rows, int K);
-// float32 rows x [rows][ldx] (K % 16 == 0) -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3
-// scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
+// float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
+// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a
+// multiple of 64 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
 // mact's activation (fuse; MoeAct, its biases by the tasks' experts) or both raw columns of each output; else
-// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
+// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0, or
+// K % 64 == 0 where it is not paired.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,

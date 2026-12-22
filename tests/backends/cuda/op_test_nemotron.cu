@@ -484,6 +484,78 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
     if (p) CK(cudaFree(const_cast<void*>(p)));
 }
 
+// Experts with no gate on NVFP4 planes, a prompt pass of R rows: up, relu^2 and down's weighted sum against float64
+// with each GEMM's inputs rounded as its kernel takes them: NVFP4's two terms (option moe_nvfp4=2 on sm_120a's FP4
+// tensor cores, K % 64 == 0: Nemotron-3-Nano's down experts are 1,856 wide, 14.5 stages of the kernel), else bf16.
+void test_relu2_nvfp4(int R, int H, int I) {
+  const int E = 8, top_k = 2, M = R * top_k;
+  seed("relu2_nvfp4", R, E, top_k, H, I);
+  Vec ups, dns;
+  const ExpertMat w_up = nvfp4_experts(E, I, H, &ups), w_dn = nvfp4_experts(E, H, I, &dns);
+  const Vec x = randv(size_t(R) * H, 1.0);
+  Vec ew = randv(size_t(M), 0.2);
+  for (double& v : ew) v = float(v + 1.0);
+  std::vector<int> eidx(static_cast<size_t>(M));
+  for (int r = 0; r < R; ++r) {
+    eidx[size_t(r) * top_k] = int(rng() % E);
+    eidx[size_t(r) * top_k + 1] = (eidx[size_t(r) * top_k] + 1 + int(rng() % (E - 1))) % E;
+  }
+  float *d_x = up(x), *d_ew = up(ew), *d_raw = dev<float>(size_t(M) * 2 * I), *d_act = dev<float>(size_t(M) * I),
+        *d_y = dev<float>(size_t(R) * H);
+  int* d_e = dev<int>(eidx.size());
+  CK(cudaMemcpy(d_e, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
+  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  msc.a4_bytes = std::max(moe_a4_bytes(R, H), moe_a4_bytes(M, I));
+  msc.a4 = moe_w4a4_supported() ? dev<uint8_t>(msc.a4_bytes) : nullptr;
+  for (const bool fp4 : {false, true}) {
+    if (fp4 && !msc.a4) continue;
+    KernelOptions ko = opts(TL);
+    ko.moe_nvfp4 = fp4 ? 2 : 1;
+    ko.moe_a4_half = true;
+    Launch L = TL;
+    L.opt = &ko;
+    auto rounded = [&](const Vec& v, size_t at, int K) {
+      Vec row = part(v, at, size_t(K));
+      if (fp4) ops::round_nvfp4_terms(row.data(), K, kMoeA4Terms);
+      else
+        for (double& a : row) a = ops::round_bf16(a);
+      return row;
+    };
+    CK(cudaMemset(d_raw, 0xff, size_t(M) * 2 * I * sizeof(float)));  // NaN: up's rows alone are written
+    const int grouped = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, false, d_raw, 2 * I, &msc, L);
+    moe_act_rows(d_raw, 2 * I, I, act, d_e, d_act, I, M, 0);
+    moe_down(d_act, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y, H, false, &msc, L, nullptr, grouped);
+    const Vec raw = down(d_raw, size_t(M) * 2 * I), got_act = down(d_act, size_t(M) * I),
+              got_y = down(d_y, size_t(R) * H);
+    Vec got_up(size_t(M) * I), want_up(size_t(M) * I), want_act(size_t(M) * I), want_y(size_t(R) * H, 0.0);
+    Vec yr(static_cast<size_t>(H));
+    bool apart = true;
+    for (int p = 0; p < M; ++p) {
+      const Vec xr = rounded(x, size_t(p / top_k) * H, H), a = rounded(got_act, size_t(p) * I, I);
+      ops::linear_expert_f64(xr.data(), H, ups.data(), eidx[size_t(p)], I, &want_up[size_t(p) * I]);
+      ops::linear_expert_f64(a.data(), I, dns.data(), eidx[size_t(p)], H, yr.data());
+      for (int c = 0; c < H; ++c) want_y[size_t(p / top_k) * H + c] += ew[size_t(p)] * yr[size_t(c)];
+      for (int i = 0; i < I; ++i) {
+        got_up[size_t(p) * I + i] = raw[size_t(p) * 2 * I + i];
+        want_act[size_t(p) * I + i] = float(ops::relu2(float(raw[size_t(p) * 2 * I + i])));
+        apart = apart && std::isnan(raw[size_t(p) * 2 * I + I + i]);
+      }
+    }
+    const std::string tag = std::string(fp4 ? "NVFP4 on NVFP4 inputs " : "NVFP4 ") + std::to_string(H) + "x" +
+                            std::to_string(I) + " R=" + std::to_string(R);
+    expect("gateless experts' up " + tag, got_up, want_up, 5e-5);
+    flag(apart, "gateless experts' up " + tag + ": nothing past its I columns");
+    expect("gateless experts' relu^2 " + tag, got_act, want_act, 0);
+    expect("gateless experts' output " + tag, got_y, want_y, 5e-5);
+  }
+  if (msc.a4) CK(cudaFree(msc.a4));
+  free_scratch(msc);
+  for (const void* p : std::initializer_list<const void*>{w_up.q, w_up.s, w_up.rs, w_dn.q, w_dn.s, w_dn.rs, d_x, d_ew,
+                                                          d_raw, d_act, d_y, d_e})
+    CK(cudaFree(const_cast<void*>(p)));
+}
+
 // Gateless NVFP4 experts under moe_nvfp4_rounds=q8: moe_bank_gate_up_q8out matches unfused moe_gate_up +
 // moe_act_rows(FLYX_MOE_RELU2) + moe_stage_q8 bit-for-bit across R=1, 4, 16 with and without minima.
 void test_relu2_nvfp4_q8out(int R, int H, int I) {
@@ -782,9 +854,11 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
       DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
       CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
       float *dS1 = up(S4), *dW1 = up(W4), *do1 = dev<float>(size_t(rows) * vd);
-      for (int r = 0; r < rows; ++r)
+      for (int r = 0; r < rows; ++r) {
         ssm_round_recur(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, bf, dpr + r,
                         do1 + size_t(r) * vd, 1, TL);
+        CK(cudaDeviceSynchronize());  // the kernel reads the state before pdl_wait: the row before must be written
+      }
       const size_t fslot = size_t(flyx_round_slot(1 + rows));
       expect("Tier A Gate 4: R=1 vs R outputs", down(do1, size_t(rows) * vd), o4, 0);
       expect("Tier A Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss), 0);
@@ -875,9 +949,11 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
         DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
         CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
         float *dS1 = up(S4), *dW1 = up(W4), *dy1 = dev<float>(size_t(rows) * vd);
-        for (int r = 0; r < rows; ++r)
+        for (int r = 0; r < rows; ++r) {
           gdn_round(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, dw, eps, bf, dpr + r, 1,
                     dy1 + size_t(r) * vd, TL);
+          CK(cudaDeviceSynchronize());  // the kernel reads the state before pdl_wait: the row before must be written
+        }
         const size_t fslot = size_t(flyx_round_slot(1 + rows));
         expect("Tier B Gate 4: R=1 vs R outputs", down(dy1, size_t(rows) * vd), y4, 0);
         expect("Tier B Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss),
@@ -1156,8 +1232,6 @@ void test_ssm_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     DevParams* P = params(pos0, 1);
     flag(!gdn_chunk_in16(one.S, s_stride, kSlotCur, one.bf, P, pos0, one.out, rows, 0),
          "gdn_chunk_in16 rejects Mamba-2 SSM");
-    flag(!gdn_chunk_in16_out16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
-         "gdn_chunk_in16_out16 rejects Mamba-2 SSM");
     flag(!gdn_chunk_all16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
          "gdn_chunk_all16 rejects Mamba-2 SSM");
     CK(cudaFree(P));
@@ -1276,6 +1350,12 @@ void test_nemotron_h() {
     test_relu2_nvfp4_q8out(R, 256, 224);
     test_relu2_nvfp4_q8out(R, 256, 256);
   }
+  // NVFP4: 64- and 128-row tasks (25 and 100 rows an expert), K ending inside a stage in down, in up and in neither
+  for (const int R : {100, 400}) {
+    test_relu2_nvfp4(R, 384, 320);
+    test_relu2_nvfp4(R, 320, 256);
+  }
+  test_relu2_nvfp4(100, 384, 1856);
   test_relu2_shared();
 }
 

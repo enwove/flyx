@@ -3525,12 +3525,11 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
   return 0;
 }
 
-// Whether the state after any token is all by position here (K and V, the hidden ring): no gated delta net, ShortConv,
-// PLE or index state a later row replaces.
+// Whether the state after any token is all K and V, by position: no gated delta net, ShortConv, PLE or index state a
+// later row replaces, and no hidden ring, of which a snapshot holds the row before its position alone.
 bool positional(const RefSeq* s) {
-  return std::all_of(s->m->states.begin(), s->m->states.end(), [](const flyx_state& st) {
-    return st.kind == FLYX_STATE_KV || st.kind == FLYX_STATE_RING;
-  });
+  return std::all_of(s->m->states.begin(), s->m->states.end(),
+                     [](const flyx_state& st) { return st.kind == FLYX_STATE_KV; });
 }
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
@@ -3652,8 +3651,8 @@ bool per_cache_matches_scalar(const int32_t* arr, int32_t n, int32_t scalar) {
     if (arr[i] != scalar) return false;
   return true;
 }
-// ABI 113: a FLYX_PAGED_KV_* it defines.  It keeps no paged slots, so each is the sequence's own memory here: OWNER
-// has nothing to claim or be busy over, as a CUDA model without a resource plan's slots.
+// ABI 113: a FLYX_PAGED_KV_* it defines.  It keeps no paged slots, so each is the sequence's own memory here, as on a
+// CUDA model without a resource plan's slots.
 bool paged_kv_known(const flyx_seq_layout* layout) {
   return !layout || layout->paged_kv == FLYX_PAGED_KV_LIVE || layout->paged_kv == FLYX_PAGED_KV_OFF ||
          layout->paged_kv == FLYX_PAGED_KV_OWNER;

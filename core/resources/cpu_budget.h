@@ -23,9 +23,6 @@ CpuBudget cpu_budget();
 // The CPU's brand string (x86 CPUID; elsewhere /proc/cpuinfo's model name), "" where there is none: part of a
 // machine's identity for what is measured on it.
 std::string cpu_brand();
-// A pool's workers by default: the physical cores but one (the engine's own thread keeps a core; half the hardware
-// threads where the cores are not known), within a quota (rounded down), at least 1 and at most `cap`.
-int pool_threads(const CpuBudget& budget, int cap);
 
 // The parts, for the tests.
 // A cgroup v2 cpu.max ("quota period"), or cgroup v1's quota and period ("quota period", -1 for none): the CPUs it

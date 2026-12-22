@@ -10,9 +10,17 @@
 // 6. A conversation given up takes a snapshot for its last message boundary and one for its prompt's end, so that both
 //    a next message and the same prompt again go on from it.
 // 7. What the template opens every conversation with is kept, and a new session starts from it.
+// 8. A client's cache mark inside a pass is kept on disk.
+// 9. A conversation given up takes no room of the snapshot the incoming prompt starts from.
+// 10. Passes too narrow to split every prompt into longer ones than a round's rows: a restart ends them where a fresh
+//    prefill does.
+// 11. Where the session keeps no state inside a pass, a rewind's passes run each row as a fresh prefill does past every
+//    cut, the last one's or an earlier one's, and it takes none of a fresh prefill's round rows from a longer pass; a
+//    round tail prefilled again restarts only where passes can do so too.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -22,6 +30,8 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/os/os.h"
+#include "core/os/path.h"
+#include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
@@ -129,7 +139,7 @@ struct Run {
 };
 
 Run run(Session& s, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t> boundaries, int keep = -1,
-        int system_end = 0) {
+        int system_end = 0, std::vector<int32_t> marks = {}) {
   GenerateRequest rq;
   rq.prompt = prompt;
   rq.max_new_tokens = max_new;
@@ -137,6 +147,7 @@ Run run(Session& s, const std::vector<int32_t>& prompt, int max_new, std::vector
   rq.checkpoints = std::move(boundaries);
   rq.keep_checkpoint = keep;
   rq.system_end = system_end;
+  rq.cache_prefixes = std::move(marks);
   Run r;
   std::string err;
   g.passes.clear();
@@ -351,8 +362,8 @@ int main(int argc, char** argv) {
           "its state is kept, with a fresh session's tokens");
   }
 
-  // A short prompt (<= FLYX_MAX_ROWS) after a long Class K prompt (> FLYX_MAX_ROWS) computes [fresh.last, n) in round
-  // class and must not reuse Class K rows inside it.
+  // A prompt of a round's rows or fewer computes them all as a round: it reuses none that the session has from a longer
+  // pass (FreshPasses::first_round).
   {
     Session t(&engine);
     check(t.init(&err), "session init: " + err);
@@ -360,26 +371,129 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> short_p(a.begin(), a.begin() + 12);
     r = run(t, short_p, 8, {});
     check(r.result.usage.reused_tokens == 0 && r.passes == Passes{{0, 12}},
-          "a 12-token prompt after a 60-token Class K prompt reuses no Class K rows: " + said(r));
+          "a 12-token prompt after a 60-token one reuses none of its rows: " + said(r));
     check(r.tokens == fresh(short_p, {}).tokens, "with a fresh session's tokens");
+  }
+
+  // A client's cache mark inside a pass: the state there goes to the disk, as one at a pass's start does.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / ("flyx-rewind-test-" + std::to_string(os::process_id()));
+    SnapshotStore store(64ull << 20);
+    std::string why;
+    check(store.set_disk(os::from_path(dir), 64ull << 20, &why), "a disk store: " + why);
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    t.set_store(&store);
+    r = run(t, a, 8, {30, 57}, 57, 0, {30});
+    const auto* got = store.find(a, a.size() - 1, 0);
+    check(r.passes == Passes{{0, 60}} && got && got->disk_id && got->prefix.size() == 30 && store.size() == 1,
+          "the marked boundary's state is on disk, the other's is not: " + said(r));
+    t.set_store(nullptr);
+    store.clear();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // A conversation that leaves takes no room of the snapshot the incoming prompt starts from.
+  {
+    const std::vector<int32_t> p = prompt_of(320, 0, 11, vocab), q = prompt_of(320, 0, 12, vocab);
+    SnapshotStore store(64ull << 20, 4096);
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    run(t, p, 8, {});
+    std::string why;
+    check(t.save_to(store, &why) == 320 && store.size() == 1, "a parked conversation: " + why);
+    store.set_budget(store.reserved());
+    for (const bool released : {false, true}) {
+      PrefixCache pool(&engine, 2, &store);
+      PrefixCache::Choice stays, leaves, none;
+      const auto& plan = engine.full_session();
+      Session* const keep = pool.acquire(plan, {}, {}, &stays, &err);
+      Session* const rest = pool.acquire(plan, {}, {}, &leaves, &err);
+      check(keep && rest && keep != rest, "two conversations: " + err);
+      if (!keep || !rest) break;
+      run(*rest, q, 8, {});
+      const auto* const restore = pool.stored(p, {});
+      check(restore && restore->prefix.size() == 320, "the snapshot a prompt starts from");
+      if (released) pool.release_idle_prefix(keep, restore);
+      else pool.make_way(1, keep, plan.layout.max_ctx, &none, restore);
+      check(pool.size() == 1 && store.find(p, 320, 0) == restore && !store.find(q, 320, 0),
+            released ? "one released for shared pages leaves it there" : "one that makes way leaves it there");
+    }
+  }
+
+  // Passes too narrow to split every prompt into ones longer than a round's rows: a fresh prefill of 50 rows by 20
+  // ends in a round's, and a restart runs the rows before that one's in longer passes too.
+  {
+    EngineOptions narrow = eo;
+    narrow.prefill_chunk = 20;
+    Engine by20;
+    check(by20.load(argv[1], narrow, &err), "passes of 20 rows: " + err);
+    Session t(&by20);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(50, 35, 14, vocab), q = prompt_of(50, 35, 15, vocab);
+    r = run(t, p, 8, {});
+    check(r.passes == Passes{{0, 20}, {20, 20}, {40, 10}}, "50 rows by 20: " + said(r));
+    r = run(t, q, 8, {});
+    check(r.result.usage.reused_tokens == 23 && r.passes == Passes{{23, 17}, {40, 10}},
+          "one that parts at 35 goes back to where 17 rows lead up to the last pass: " + said(r));
+    Session u(&by20);
+    check(u.init(&err) && r.tokens == run(u, q, 8, {}).tokens, "with a fresh session's tokens");
   }
 
   g.lag = 0;
   r = fresh(a, {57});
   check(r.passes == Passes{{0, 57}, {57, 3}}, "a session that keeps none inside a pass ends it there: " + said(r));
-  // With lag == 0 and chunk == 64, a 68-token prompt has fresh.last == 64 and computes [64, 68) in round class:
-  // after a 100-token Class K prompt sharing its first 67 tokens, rewind stops at 64 rather than reusing Class K rows
-  // in [64, 67).
+  // Without a cut, a 68-token prompt runs in passes longer than a round's rows, 51 and 17: after a 100-token prompt
+  // that shares its first 67 tokens, the rewind goes to 17 rows before its end.
+  const std::vector<int32_t> long_p = prompt_of(100, 67, 9, vocab), tail_p = prompt_of(68, 67, 10, vocab);
+  check(fresh(tail_p, {}).passes == Passes{{0, 51}, {51, 17}}, "68 rows by 64 in passes longer than a round's");
   {
     Session t(&engine);
     check(t.init(&err), "session init: " + err);
-    const std::vector<int32_t> long_p = prompt_of(100, 67, 9, vocab);
-    const std::vector<int32_t> tail_p = prompt_of(68, 67, 10, vocab);
     run(t, long_p, 8, {});
     r = run(t, tail_p, 8, {});
-    check(r.result.usage.reused_tokens == 64 && r.passes == Passes{{64, 4}},
-          "a 68-token prompt after a 100-token Class K prompt rewinds to fresh.last (64): " + said(r));
+    check(r.result.usage.reused_tokens == 51 && r.passes == Passes{{51, 17}},
+          "a 68-token prompt after a 100-token one goes back to 17 rows before its end: " + said(r));
     check(r.tokens == fresh(tail_p, {}).tokens, "with a fresh session's tokens");
+  }
+  // A cut 4 tokens before its end: those rows a round's pass, which the rewind takes none of from the longer pass.
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    run(t, long_p, 8, {});
+    r = run(t, tail_p, 8, {64});
+    check(r.result.usage.reused_tokens == 64 && r.passes == Passes{{64, 4}},
+          "after a 100-token prompt, a 68-token one with a cut at 64 rewinds to it: " + said(r));
+    check(r.tokens == fresh(tail_p, {64}).tokens, "with a fresh session's tokens");
+  }
+  // Before the prompt's last cut: a rewind 10 rows before a cut whose fresh pass runs from the one before it would
+  // run those rows as a round; it goes back to 17 rows before the cut.
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(160, 130, 16, vocab), q = prompt_of(145, 130, 17, vocab);
+    check(fresh(q, {100, 140}).passes == Passes{{0, 64}, {64, 36}, {100, 40}, {140, 5}}, "145 rows by 64, cut twice");
+    run(t, p, 8, {100, 150});
+    r = run(t, q, 8, {100, 140});
+    check(r.result.usage.reused_tokens == 123 && r.passes == Passes{{123, 17}, {140, 5}},
+          "one that parts 10 rows before its last cut goes back to 17 rows before it: " + said(r));
+    check(r.tokens == fresh(q, {100, 140}).tokens, "with a fresh session's tokens");
+  }
+  // A round tail prefilled again where the K/V before it is gone: only from a checkpoint from which passes compute the
+  // rest as a fresh prefill does.  The cut's, 11 rows before the next prompt's cut, would run them as a round.
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> longer = prompt_of(80, 66, 18, vocab);
+    check(fresh(longer, {75}).passes == Passes{{0, 58}, {58, 17}, {75, 5}}, "80 rows by 64, cut at 75");
+    run(t, tail_p, 8, {64});
+    g.floor = 70;
+    r = run(t, longer, 8, {75});
+    g.floor = 0;
+    check(r.result.usage.reused_tokens == 0 && r.passes == Passes{{0, 58}, {58, 17}, {75, 5}},
+          "a longer prompt after one that ended in a round's pass prefills again from the start: " + said(r));
+    check(r.tokens == fresh(longer, {75}).tokens, "with a fresh session's tokens");
   }
   flyx_test_delegate(nullptr);
   return flyx::test::finish("positional_rewind_test");

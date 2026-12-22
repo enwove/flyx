@@ -156,13 +156,6 @@ bool dspark_gguf_name(const std::string& path);
 // Rank complete candidates (file.size is the total for split files). Prefer conventional names and an unqualified
 // quantization over its suffixed variants, keeping the smaller download first within each group.
 std::vector<std::string> ranked_dspark_paths(const std::vector<RepoFile>& files);
-// A companion GGUF in a repository (vision projector or drafter) listed alongside its main models.
-struct CompanionFile {
-  RepoFile file;
-  std::string kind;      // "mmproj", "mtp" or "dspark"
-  bool is_default = false;
-};
-std::vector<CompanionFile> companion_files(const Repo& r);
 // The quantization a file's name carries ("UD-IQ3_XXS" for Qwen3.8-27B-UD-IQ3_XXS.gguf), or "" when no word of it
 // names one.
 std::string quant_in_name(const std::string& file_name);
@@ -282,7 +275,6 @@ bool normalize_endpoint(const std::string& raw, std::string* normalized, std::st
 bool set_endpoint(const std::string& url, std::string* err = nullptr);
 ResolvedSetting resolve_endpoint();  // source: "setting" | "HF_ENDPOINT" | "default"
 std::string endpoint();
-std::string endpoint_source();
 bool offline();
 
 }  // namespace flyx::hub

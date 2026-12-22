@@ -30,16 +30,4 @@ void DecodeCadenceController::observe_round_ms(double round_ms) {
   }
 }
 
-bool DecodeCadenceController::should_sample(uint64_t round_index) const {
-  const int s = stride_.load(std::memory_order_relaxed);
-  if (s <= 1) return true;
-  return (round_index % static_cast<uint64_t>(s)) == 0;
-}
-
-double DecodeCadenceController::estimated_overhead_fraction() const {
-  if (!(event_overhead_ms_ > 0.0) || !(ewma_round_ms_ > 0.0)) return 0.0;
-  const int s = std::max(1, stride_.load(std::memory_order_relaxed));
-  return event_overhead_ms_ / (static_cast<double>(s) * ewma_round_ms_);
-}
-
 }  // namespace flyx::exec

@@ -1085,6 +1085,7 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
     return false;
   }
   _close(fd);
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
   // Libraries loaded after this (the backends, each with a C runtime of its own) take standard error from here.
   SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(2)));
   g_original_stderr = original ? original : INVALID_HANDLE_VALUE;

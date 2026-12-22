@@ -167,10 +167,10 @@ inline KvDraftFit fit_kv_draft(const KvDraftObject& obj, int64_t cap, int nkv, i
 
 // ---- A session's own layout (ABI 113 FLYX_PAGED_KV_OWNER) ----
 // An OWNER session's manifests lay its copy out for its own kv_cap (kv_plane_fit.h, the same section): the record's
-// logical bytes when the session is built are another cache's (the load's phase-3 reservation, or the previous owner's
-// last manifest), and one laid out for fewer positions refused a longer owner the VA holds.  So the binding is the
-// session's own kv_draft_layout(cap), bound when the shape has one and the VA its key reserved holds it; its activation
-// waits for a manifest whose whole hold contains it (kv_draft_live).
+// logical bytes when the session is built are another cache's (the load's phase-3 reservation, or the last plan
+// published without a session), and one laid out for fewer positions refused a longer session the VA holds.  So the
+// binding is the session's own kv_draft_layout(cap), bound when the shape has one and the VA its key reserved holds it;
+// its activation waits for a manifest whose whole hold contains it (kv_draft_live).
 inline KvDraftFit fit_kv_draft_own(const KvDraftObject& obj, int64_t cap, int nkv, int hd, int bits) {
   // fit_kv_draft's checks up to the VA's are the record-free ones: run it on a record laying out exactly cap's bytes.
   namespace os = flyx::interfaces::op_sizing;
