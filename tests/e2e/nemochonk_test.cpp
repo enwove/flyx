@@ -39,7 +39,8 @@
 //                  engine copy's), and the MTP's sampled ones plain decoding's; a prompt that spells [IMG] with no
 //                  image takes none of its rows; a chat's images, a user turn's beside text that spells [IMG] and
 //                  those of parallel calls' results in any order, each where its own message is written;
-//   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
+//   test_refusals  --lora and --drafter dflash2 through Engine, and on CUDA the expert paths that hand experts to
+//                  the CPU; binary16 K/V by default.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
 //   nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]
@@ -1597,6 +1598,14 @@ void test_refusals(const std::vector<FileSet>& sets, const std::string& backend,
     EngineOptions o = options(set, backend, fused, Mode::kMtp);
     o.drafter = "dflash2";
     refused(o, "no weights for drafter dflash2", "--drafter dflash2");
+  }
+  // The expert paths that hand experts to the CPU, which has none for NemoChonk's: each refused, naming the one that
+  // runs them.
+  for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
+    if (backend != "cuda") break;
+    EngineOptions o = options(set, backend, fused, Mode::kPlain);
+    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
+    refused(o, std::string("Use expert_path=mapped instead of ") + given + ".", given);
   }
 }
 
