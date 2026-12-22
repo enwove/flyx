@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill candidate pricing over a work's passes: definitions. See prefill_pricing.h.
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/walk_index.h"
 
 #include <algorithm>
 #include <cmath>
@@ -393,7 +394,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      own = walk(m, proj.wp, pass_wopt);
+      if (!pf.index) pf.index = std::make_shared<const WalkIndex>(m);
+      own = walk(*pf.index, proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {

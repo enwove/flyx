@@ -8,6 +8,7 @@
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
 
 #include <algorithm>
@@ -1013,6 +1014,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // are identical across placements and staging corrections for the same index mode.
   struct DecodeInputs {
     std::shared_ptr<const ResourceManifest> manifest;
+    std::optional<WalkIndex> index;
     std::vector<int> dense, head, drafter, embed;
     std::map<int, std::vector<int>> experts;
     std::map<int, int> totals;
@@ -1041,6 +1043,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                             : "UnifiedPlanner::solve_decode_layout: model refused the manifest: " + m.refusal;
       return cand;
     }
+    if (!data.index) data.index.emplace(m);
+    const WalkIndex& index = *data.index;
 
     // Identify global visits that declare a KV indexer purely from the manifest:
     //  - Strata low-bit draft indexer (`ObjectKind::kv_draft` objects, switched by `use_indexed`)
@@ -1126,7 +1130,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const bool is_strata_visit = indexed_visits.count(o.owner.index) != 0;
         const bool is_native_visit = native_visits.count(o.owner.index) != 0;
         const bool is_indexed_visit = is_strata_visit || is_native_visit;
-        if (is_indexed_visit) cand.global_kv_bytes += active_state_committed_bytes(m, o.id, kv_gran);
+        if (is_indexed_visit) cand.global_kv_bytes += index.committed_bytes(id, kv_gran);
         if (is_native_visit && req.state.prev_decode_resident_keys.count(object_key_of(o)) != 0) {
           saw_prev_native_res = true;
         }
@@ -1144,7 +1148,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (is_indexed_visit) exact_global_kv_by_visit[o.owner.index].push_back(o.id);
         }
       } else if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit) {
-        cand.global_draft_bytes += active_state_committed_bytes(m, o.id, kv_gran);
+        cand.global_draft_bytes += index.committed_bytes(id, kv_gran);
         if (use_indexed) {
           wp.keep[id] = Keep::resident;
           locs[id] = ObjectLocation::resident;
@@ -1187,7 +1191,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     }
 
     auto check_fit = [&](const WalkPlan& cand_wp, WalkResult* wr_out) -> bool {
-      WalkResult wr = walk(m, cand_wp, wopt);
+      WalkResult wr = walk(index, cand_wp, wopt);
       if (!wr.valid) {
         if (wr_out) *wr_out = std::move(wr);
         return false;
@@ -1212,7 +1216,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       const auto demote = [&](int id) {
         wp.keep[size_t(id)] = Keep::host_read;
         locs[size_t(id)] = ObjectLocation::host_read;
-        deficit -= std::min(deficit, active_state_committed_bytes(m, id, held_granule_of(req.state)));
+        deficit -= std::min(deficit, index.committed_bytes(size_t(id), held_granule_of(req.state)));
       };
       if (use_indexed) {
         if (draft == draft_ids.rend()) break;
@@ -1798,7 +1802,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
         const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
         const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
-        const uint64_t kv_active_bytes = active_state_committed_bytes(m, o.id, gran_host);
+        const uint64_t kv_active_bytes = index.committed_bytes(id, gran_host);
         const double granules = double(HostTierAllocator::round_up_granule(kv_active_bytes, gran_host) / gran_host);
         const double pin_amort_ms = (granules * vmm_cycle_ms_per_g) / kv_pin_rounds;
         if (raw_benefit_ms <= pin_amort_ms) {
@@ -1846,7 +1850,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     };
 
     if (home_b.pinned_bytes > 0) {
-      WalkResult pin_check = walk(m, wp, wopt);
+      WalkResult pin_check = walk(index, wp, wopt);
       if (pin_check.valid && pin_check.host_peak_bytes > home_b.pinned_bytes) {
         DecodeTierRequest dreq;
         dreq.num_objects = m.objects.size();
@@ -1898,7 +1902,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             dreq.candidates.push_back(c);
           } else if (use_indexed && o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
                      indexed_visits.count(o.owner.index) != 0) {
-            const uint64_t kv_active_bytes = active_state_committed_bytes(m, o.id, dreq.granule_bytes);
+            const uint64_t kv_active_bytes = index.committed_bytes(id, dreq.granule_bytes);
             candidate_host_logical += kv_active_bytes;
             const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
             const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
@@ -2102,7 +2106,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
         // The exact walk, with the decode dense ring in place of its arena share, fits the device.
         const auto ring_fit = [&](WalkResult* out) {
-          *out = walk(m, wp, wopt);
+          *out = walk(index, wp, wopt);
           return out->valid && (home_b.device_bytes == 0 || ring_device_need(wp, *out) <= home_b.device_bytes);
         };
         if (cand.dense.any_streamed || cand.dense.any_cpu) {
@@ -2154,7 +2158,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           // overflow dense copies still pinned move to pageable memory (and so stream), the last layers first, until
           // the walk's pinned peak fits.
           for (;;) {
-            const WalkResult hw = walk(m, wp, wopt);
+            const WalkResult hw = walk(index, wp, wopt);
             if (!hw.valid || hw.host_peak_bytes <= home_b.pinned_bytes) break;
             int pick = -1;
             int pick_cpu = -1;
@@ -2399,7 +2403,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         any_flipped = true;
       }
       if (any_flipped) {
-        WalkResult wr_keep = walk(m, wp_keep, wopt);
+        WalkResult wr_keep = walk(index, wp_keep, wopt);
         const uint64_t keep_ram = wr_keep.host_peak_bytes + wr_keep.pageable_bytes;
         const bool pinned_ok = wr_keep.host_peak_bytes <= home_b.pinned_bytes;
         const bool ram_ok = (home_b.ram_bytes == 0) || (keep_ram <= home_b.ram_bytes);
@@ -2410,7 +2414,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
       }
     }
-    if (!have_wr) wr = walk(m, wp, wopt);
+    if (!have_wr) wr = walk(index, wp, wopt);
     if (!wr.valid) {
       cand.plan.error = wr.error ? wr.error : "UnifiedPlanner::solve_decode_layout: decode walk invalid";
       return cand;
@@ -3447,7 +3451,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     };
 
     WalkPlan swp = base_swp;
-    WalkResult swr = walk(sm, swp, swopt);
+    const WalkIndex stay_index(sm);
+    WalkResult swr = walk(stay_index, swp, swopt);
     bool stay_fits = fits_stay(swr);
 
     // The decode pool (pool_layout.h) holds the drafter and the head lowest, then the layers from the highest down, the
@@ -3607,7 +3612,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           }
           // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
           // residual, never undo a trim.
-          swr = walk(sm, swp, swopt);
+          swr = walk(stay_index, swp, swopt);
           if (!swr.valid) return false;
         }
       }
@@ -3618,7 +3623,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
              fits_stay(swr) && arena_moves_home()) {
         const WalkPlan untrimmed = swp;
         trim_coldest();
-        WalkResult trimmed = walk(sm, swp, swopt);
+        WalkResult trimmed = walk(stay_index, swp, swopt);
         if (!fits_stay(trimmed)) {
           swp = untrimmed;
           break;
@@ -3649,7 +3654,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           swp.ownership[sid] =
               use_host_read ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
           if (pageable) swp.stage_ahead = 2;
-          WalkResult trimmed = walk(sm, swp, swopt);
+          WalkResult trimmed = walk(stay_index, swp, swopt);
           if (!fits_stay(trimmed)) break;
           swr = std::move(trimmed);
           if (!arena_moves_home()) {
@@ -3828,12 +3833,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       g_act_base = std::max(0.0, act_lo - g_act_slope * double(r_lo));
 
       const uint64_t rank_gran = held_granule_of(req.state);
-      const std::vector<uint64_t> committed_hi = active_state_committed_bytes_all(m_hi, rank_gran);
+      const WalkIndex index_hi(m_hi);
       for (const auto& o : m_hi.objects) {
         const uint64_t k = object_key_of(o);
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          const uint64_t kv_b =
-              o.id >= 0 && size_t(o.id) < committed_hi.size() ? committed_hi[size_t(o.id)] : uint64_t(0);
+          const uint64_t kv_b = index_hi.committed_bytes(size_t(o.id), rank_gran);
           g_kv_all_bytes += kv_b;
           if (decode_plan.resident_keys.count(k) == 0) g_kv_non_res_bytes += kv_b;
           continue;
@@ -4446,6 +4450,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       uint64_t next_probe_bytes = uint64_t{128} << 20;
       uint64_t evicted_bytes = 0;
       int trials = 0;
+      const WalkIndex index(wm);
       for (size_t idx = 0; idx < evict_order.size() && trials < 3; ++idx) {
         const size_t id = evict_order[idx];
         rep_wp.keep[id] = Keep::streamed;
@@ -4459,7 +4464,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         if (evicted_bytes < next_probe_bytes && idx + 1 < evict_order.size()) continue;
         next_probe_bytes = std::max(evicted_bytes * 3u, next_probe_bytes * 3u);
         ++trials;
-        WalkResult rwr = walk(wm, rep_wp, rwopt);
+        WalkResult rwr = walk(index, rep_wp, rwopt);
         if (!rwr.valid) break;
         const double r_repack = pool_repack_round_trip_ms(wm, rep_wp, rwr, sb_rep);
         if (r_repack + 4.0 < cand_repack) {

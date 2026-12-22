@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/use_timeline.h"
+#include "core/plan/walk_index.h"
 #include "tests/common/check.h"
 #include "tests/common/held_peak_sim.h"
 #include "tests/common/keep_everything.h"
@@ -392,6 +394,29 @@ void invalid_manifests_are_refused() {
   m = three_layers();
   m.steps[0].uses.push_back({0, 3, 1, Access::read});
   check(!plan::walk(m, test::keep_everything(m)).valid, "a use of a slice the object lacks is refused");
+
+  // The index finds the fault once, and every walk of it, detailed or not, is refused with the same reason.
+  const auto refused_with = [](const ResourceManifest& bad, const char* why, const char* msg) {
+    const plan::WalkIndex index(bad);
+    check(index.error() && !std::strcmp(index.error(), why), msg);
+    for (const bool detail : {false, true}) {
+      plan::WalkOptions o;
+      o.detail = detail;
+      const auto r = plan::walk(index, test::keep_everything(bad), o);
+      check(!r.valid && r.error && !std::strcmp(r.error, why), msg);
+    }
+  };
+  refused_with(m, "a use names a slice the object lacks", "the reason: a missing slice");
+  m.steps[2].uses.push_back({99, 0, 1, Access::read});
+  refused_with(m, "a use names no object", "a missing object is named before an earlier use's bad slice");
+  m.objects[1].key = m.objects[0].key;
+  refused_with(m, "two objects share the same identity key", "a shared key is named before any use");
+  m = three_layers();
+  m.steps[1].uses.push_back({1, 0, 60, Access::read, 0, 0, 50});
+  refused_with(m, "a use range exceeds the object's bytes", "the reason: a read past the end");
+  m = three_layers();
+  m.steps[1].uses.push_back({1, 0, 10, Access::write, 60, 0, 0, 50});
+  refused_with(m, "a use write range exceeds the object's bytes", "the reason: a write past the end");
 }
 
 // walk() sizes the transient arena with plan_stream_arena and refuses the walk when that fails, instead of going on
@@ -967,8 +992,6 @@ void use_timeline_follows_repeated_and_shared_uses() {
   check(!tb.valid_references() && t.valid_references(), "index preserves invalid object references for validation");
   check(!t[size_t(w)].whole_reads && !t[size_t(kv1)].whole_reads && !t[size_t(rows)].whole_reads,
         "duplicate, mutable and sliced uses retain their exact intervals");
-  check(!plan::walk(bad, plan::floor_plan(bad), {}, &t).valid,
-        "a projected pass cannot hide malformed uses behind the source index");
   auto steps_of = [&](int id) { const auto u = t.uses(id); return std::vector<int>(u.begin(), u.end()); };
   check(m.objects[size_t(kv1)].key != m.objects[size_t(kv2)].key && steps_of(kv2).empty(),
         "two sessions' K/V of one visit are two objects: one session's uses never stand for the other's");
@@ -1003,7 +1026,8 @@ void next_use_predicts_streamed_weight_liveness() {
     if (std::find(used.begin(), used.end(), s) != used.end()) st.uses.push_back({w, 0, 100});
     m.steps.push_back(std::move(st));
   }
-  const plan::UseTimeline t(m);
+  const plan::WalkIndex index(m);
+  const plan::UseTimeline& t = index.timeline();
   for (int hold = 0; hold < 2; ++hold) {
     for (int ahead = 1; ahead <= 4; ++ahead) {
       auto wp = plan::floor_plan(m);
@@ -1012,9 +1036,9 @@ void next_use_predicts_streamed_weight_liveness() {
       wp.hold_between_uses.assign(m.objects.size(), uint8_t(hold));
       const auto r = plan::walk(m, wp);
       check(r.valid, "the liveness walk is valid");
-      const auto reused = plan::walk(m, wp, {}, &t);
+      const auto reused = plan::walk(index, wp);
       check(reused.valid && r.held_peak_bytes == reused.held_peak_bytes && r.h2d_total == reused.h2d_total,
-            "cached visits and a new index emit the same transfers and peak");
+            "an index shared by every placement and one built for this walk emit the same transfers and peak");
       for (size_t i = 0; i < m.steps.size(); ++i) {
         const bool ends = i == 9 || (!hold && ((i == 0 || i == 5) && ahead < 4));
         const auto& release = reused.steps[i].release;

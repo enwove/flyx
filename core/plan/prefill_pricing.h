@@ -318,6 +318,7 @@ class PrefillPricing {
     // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
     HostedFetchAttribution hosted;
     double hosted_serial_ms = 0.0;
+    mutable std::shared_ptr<const WalkIndex> index;  // of `manifest`, built by the first quote that walks this pass
     ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
   void build(const PrefillPricingInputs& in);

@@ -51,6 +51,7 @@
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -1180,11 +1181,12 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   }
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
+  const plan::WalkIndex index(*candidate.manifest);
   for (const auto& obj : candidate.manifest->objects) {
     if (obj.scope != interfaces::ObjectScope::session || !obj.persistent) continue;
     const auto keep = layout.keep[obj.id];
     if (keep != plan::Keep::resident && keep != plan::Keep::host_read) continue;
-    const uint64_t bytes = plan::active_state_committed_bytes(*candidate.manifest, obj.id, gran);
+    const uint64_t bytes = index.committed_bytes(size_t(obj.id), gran);
     const uint64_t mapped = ((bytes + gran - 1) / gran) * gran;
     if (keep == plan::Keep::resident) {
       incoming->pages.device_bytes += mapped;

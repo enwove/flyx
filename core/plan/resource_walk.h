@@ -32,7 +32,7 @@ namespace flyx::plan {
 
 struct PoolLayout;
 struct StreamArenaPlan;
-class UseTimeline;
+class WalkIndex;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
 
@@ -221,26 +221,15 @@ inline uint64_t walk_held_vram(const WalkResult& w) {
   return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
 }
 
-WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {},
-                const UseTimeline* timeline = nullptr);
+// Walks one placement of the indexed manifest.  The manifest overload indexes it for this walk only: a caller with
+// several placements of one manifest builds the index itself.
+WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options = {});
+WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
 // True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
 // row_result, feature_tap, and kv_exact / recurrent_state not owned by a visit (drafter K/V, session state).  The one
 // rule walk() (WalkOptions::exclude_decode_lent_rows) and the backend's publish simulation share.
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
-// Sorted, merged union of read/write byte intervals touched by manifest.steps for object `obj_id` (clamped to
-// [0, o.bytes)). Empty when the object is not persistent non-weight state or has no uses in manifest.steps.
-std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const interfaces::ResourceManifest& manifest,
-                                                                  int obj_id);
-
-// Granule-rounded physical byte footprint of a persistent state object's active step-use intervals (clamped to
-// o.bytes); returns o.bytes when the object is a weight, non-persistent, or has no step uses.
-uint64_t active_state_committed_bytes(const interfaces::ResourceManifest& manifest, int obj_id, uint64_t granule_bytes);
-
-// active_state_committed_bytes for every object (indexed by object id) in one pass over manifest.steps.
-std::vector<uint64_t> active_state_committed_bytes_all(const interfaces::ResourceManifest& manifest,
-                                                       uint64_t granule_bytes);
 
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
