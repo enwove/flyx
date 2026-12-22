@@ -588,6 +588,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      flag_opt("pass_gather", &BackendOptions::pass_gather),
       {"expert_cache_mb",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;
@@ -1925,6 +1926,7 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
       if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
       if (seq->ahead_side.st) CK(cudaStreamSynchronize(seq->ahead_side.st));
       if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
+      if (seq->pass_lane.stream()) CK(cudaStreamSynchronize(seq->pass_lane.stream()));
     }
   }
   paged::sync_expert_cache(m);  // the rounds are done: the object table names the experts they left on the device
@@ -2107,7 +2109,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
       preserve_resident_kv = paged::publish_keeps_state(
           m->active_seqs, plan->session_id, m->paged->direct_seq(), [](const flyx_seq& seq) {
-            for (cudaStream_t st : {seq.st, seq.side.st, seq.expert_side.st, seq.ahead_side.st, seq.gather_side.st})
+            for (cudaStream_t st : {seq.st, seq.side.st, seq.expert_side.st, seq.ahead_side.st, seq.gather_side.st,
+                                    seq.pass_lane.stream()})
               if (st) CK(cudaStreamSynchronize(st));
           });
     }

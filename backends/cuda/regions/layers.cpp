@@ -20,6 +20,7 @@
 #include "backends/cuda/runtime/moe_pairs16.h"
 #include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/regions/paged_gather.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
@@ -4722,6 +4723,8 @@ struct MoeRun {
   bool takes_hybrid() const;
   void hybrid_experts();
   void direct_experts();
+  bool pass_gathered(const Slice& x);
+  void reduce_shared(const Slice& x, bool share);
   void direct_gate_up(const Slice& x, Activations& a);
   void direct_gate_and_up(const Slice& x, Activations& a);
   void direct_down(const Slice& x, const Activations& a);
@@ -5362,12 +5365,68 @@ void MoeRun::direct_experts() {
   const int most = all_dp4a() ? R : slice_rows();  // (those kernels chunk a pass themselves)
   for (int r0 = 0; r0 < R; r0 += most) {
     const Slice x = slice(r0, most);
+    if (pass_gathered(x)) continue;
     Activations a;
     if (f.separate_gate_up) direct_gate_and_up(x, a);
     else direct_gate_up(x, a);
     direct_down(x, a);
     lora_down(x);
   }
+}
+
+// A slice's down pairs left in the scratch for the shared expert's product to go in with their weighted sum (share): a
+// slice of the pass sums them here, the whole pass with the layer's sum (leave).
+void MoeRun::reduce_shared(const Slice& x, bool share) {
+  if (share && !x.whole) {
+    moe_sum_slots_shared(msc->down_buf, x.w, x.rows, K, H, rv.b.x + x.at, x.in, f.shared_router, rv.b.post_raw + x.at,
+                         L, msc->down16, moe_sum_adds(f));
+    shared_pass = {rv.b.x, moe_in, f.shared_router, rv.b.post_raw};
+  } else {
+    shared_sum_deferred = share;
+  }
+}
+
+// A prompt pass's experts off the device, each read in place from its pinned pages through the group table: copied to
+// the device in waves beside the GEMMs instead (paged_pass_gather.h), where its refusal admits the slice.  A pass the
+// layer's expert cache took has its experts on the device already; one of more pairs than the cache takes reads the
+// tables the cache left, as any other.
+bool MoeRun::pass_gathered(const Slice& x) {
+  if (ps.round || !s->m->opt.pass_gather || !f.paged_cold_in_place || f.paged_cold_experts <= 0 || cache_runs ||
+      f.separate_gate_up || f.lora || biased || gu_by != GroupedMoe::blocks || dn_by != GroupedMoe::blocks ||
+      !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() || st != s->st)
+    return false;
+  const PassGatherLayer layer{paged::paged_gather_layer(f), f.paged_cold_experts};
+  PassGatherSlice slice;
+  slice.x = x.in;
+  slice.ids = x.idx;
+  slice.weights = x.w;
+  slice.rows = x.rows;
+  slice.fuse_act = fuse_act;
+  slice.gu = rv.b.moe_gu;
+  slice.ld_gu = 2 * I;
+  slice.act = rv.b.moe_act;
+  slice.out = x.out;
+  slice.accumulate = moe_sum_adds(f);
+  slice.defer_reduce = sum_takes_shared();
+  slice.sc = msc;
+  slice.L = L;
+  slice.exact_situ = moe_situ_exact(L, R, f.gate_up);
+  slice.ring = s->own.gathered;
+  slice.ring_bytes = s->pass_gathered_bytes;
+  slice.lane = &s->pass_lane;
+  const char* why = paged_pass_gather_refusal(layer, slice);
+  // Evidence (verbose, once a process each): the first slice that gathers, and the first one refused.
+  static std::atomic<bool> told_pass{false}, told_pass_refused{false};
+  if (s->m->verbose && !why && !told_pass.exchange(true))
+    std::fprintf(stderr, "flyx-cuda: paged pass gather runs (rows=%d, waves of %d copies, %zu ring bytes)\n", x.rows,
+                 pass_gather_slots(layer, x.rows * K, slice.ring_bytes), slice.ring_bytes);
+  if (s->m->verbose && why && !told_pass_refused.exchange(true))
+    std::fprintf(stderr, "flyx-cuda: paged pass gather refused for a pass of %d rows (%s): read in place\n", x.rows,
+                 why);
+  if (why) return false;
+  run_paged_pass_gather(layer, slice);
+  reduce_shared(x, slice.defer_reduce);
+  return true;
 }
 
 // Whether an NVFP4 pass's activations go to down in bf16, with moe_a4_gu_terms and moe_a4_dn_terms (option moe_act16).
@@ -5544,13 +5603,7 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
       const bool share = sum_takes_shared();
       moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, a.scratch(msc), L, nullptr,
                     a.grouped, {BankRange{}, share}, nullptr, a.q8_ready, &gt_dn);
-      if (share && !x.whole) {
-        moe_sum_slots_shared(msc->down_buf, x.w, x.rows, K, H, rv.b.x + x.at, x.in, f.shared_router,
-                             rv.b.post_raw + x.at, L, msc->down16, adds);
-        shared_pass = {rv.b.x, moe_in, f.shared_router, rv.b.post_raw};
-      } else {
-        shared_sum_deferred = share;
-      }
+      reduce_shared(x, share);
       return;
     }
     case GroupedMoe::none: break;

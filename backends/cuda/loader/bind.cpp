@@ -3411,6 +3411,24 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   return most;
 }
 
+size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {
+  if (!m || !m->opt.pass_gather || rows <= 0) return 0;
+  int experts = 0, top_k = 0;
+  for (const Block& blk : m->blocks) {
+    const auto* moe = std::get_if<MoeBlock>(&blk);
+    if (!moe || !moe->described_experts || moe->described_experts->biased || moe->described_experts->separate)
+      continue;
+    experts = std::max(experts, moe->n_experts);
+    top_k = std::max(top_k, moe->top_k);
+  }
+  const size_t per_copy = paged_gather_bytes(m, 1);
+  if (!experts || !per_copy) return 0;
+  const int slots = int(std::min<size_t>(size_t(experts), std::max<size_t>(1, kPassGatherHalfBytes / per_copy)));
+  const size_t pairs = size_mul(size_t(std::min(rows, kMaxPrefillRows)), size_t(top_k));
+  return checkpoint_align(sizeof(int)) + checkpoint_align(size_mul(sizeof(int), size_t(experts))) +
+         checkpoint_align(size_mul(sizeof(int), pairs)) + 2 * paged_gather_bytes(m, slots);
+}
+
 // This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):
 // described as a mapped load describes its layers (bind_mapped_moe: the same views, keys and order, so the same file
 // where it maps them all), read for the planner's seed (expert_prior_scores) and merged at the paged runtime's request

@@ -27,6 +27,12 @@ struct GroupedGatherPlanes {
 // Copies cold experts (copy_slot[p] >= 0) from their per-group pinned host buffers into contiguous gather scratch.
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
 
+// A prompt pass's copies of the experts pass_gather_plan ranked (regions/paged_pass_gather.h): ranks first ..
+// first + slots - 1 (those under *count) into planes' targets, rank first + j at slot j.  A plane's group_base names
+// each group's pinned host pages.
+void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
+                      cudaStream_t st);
+
 // Whether moe_bank_gate_up_grouped / moe_bank_down_grouped handle this layer & row count in a single dp4a launch.
 bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 

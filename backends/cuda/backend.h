@@ -286,6 +286,7 @@ struct BackendOptions {
   // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
   // copies beside its projections (else right before its experts' GEMMs).
   bool expert_overlap = true;
+  bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
   // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
   // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
@@ -1545,6 +1546,10 @@ struct flyx_seq {
   // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
   cudaEvent_t gather_gate = nullptr;
+  // Gathered prompt passes (regions/paged_pass_gather.h): the lane their copies run on, into the halves of the ring in
+  // own.gathered (pass_gathered_bytes of it), a pair of the lane's events a half.
+  flyx::cuda::StageLane pass_lane;
+  size_t pass_gathered_bytes = 0;
   cudaEvent_t expert_read = nullptr;  // last read of mutable residuals, before the immutable weight prefetch
   std::vector<void*> allocs;
   flyx::cuda::DevicePieces arena_pieces;  // the device arena (dev_arena), where the driver maps memory
@@ -1784,6 +1789,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_lane.stream()) cudaStreamSynchronize(qsa_lane.stream());
+    if (pass_lane.stream()) cudaStreamSynchronize(pass_lane.stream());
     if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -2451,6 +2457,12 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);
 // Maximum gather bounce bytes across mapped or paged MoE layers (works with or without legacy MappedExperts).
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
+// The ring a sequence's prompt passes of up to `rows` rows gather their experts off the device into
+// (regions/paged_pass_gather.h): the plan's ranks and gathered ids, and two halves of a wave's copies, each about
+// kPassGatherHalfBytes (at least one copy); 0 where no layer's passes gather (option pass_gather=0, or none but
+// separately stored or biased experts).
+constexpr size_t kPassGatherHalfBytes = size_t(32) << 20;
+size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows);
 // Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);

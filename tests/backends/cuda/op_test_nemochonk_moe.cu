@@ -16,6 +16,7 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/regions/paged_gather.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "ops/dtype/ggml.h"
 
 namespace flyx::optest {
@@ -1130,6 +1131,94 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     expect_bits("RELU2 experts in paged groups, a pass: up = resident" + rt, p.u, res[size_t(rows)].u);
     expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, res[size_t(rows)].y);
   }
+  {  // a pass gathered (paged_pass_gather.h): the cold experts it routes to copied in waves of every one, 3 and 1
+    const int rows = kRows, M = rows * top_k, dev_experts = kDevGroups * G;
+    std::vector<uint8_t> resident(size_t(E), 0);
+    std::fill_n(resident.begin(), dev_experts, uint8_t(1));
+    uint8_t* d_res = dev<uint8_t>(size_t(E));
+    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    PassGatherLayer l;
+    l.layer.gate = wu.w;
+    l.layer.down = wd.w;
+    l.layer.gate_planes = {pg.up_data, pg.up_scales, 0, pg.up_ds, pg.up_ss};
+    l.layer.down_planes = {pg.dn_data, pg.dn_scales, 0, pg.dn_ds, pg.dn_ss};
+    l.layer.group_bases = pg.bases;
+    l.layer.resident = d_res;
+    l.layer.group_experts = G;
+    l.layer.hidden = H, l.layer.inter = I, l.layer.n_experts = E, l.layer.top_k = top_k;
+    l.layer.act = act;
+    l.cold_experts = E - dev_experts;
+    StageLane lane;
+    lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
+    PassGatherSlice r;
+    r.x = d_x, r.ids = d_eidx, r.weights = d_ew, r.rows = rows;
+    r.gu = raw, r.ld_gu = I, r.act = av, r.out = y;
+    r.sc = &msc;
+    r.L = TL;
+    r.lane = &lane;
+    std::vector<int> cold;  // the cold experts the rows route to, in expert order: the plan's copies
+    for (int p = 0; p < M; ++p)
+      if (!resident[size_t(eidx[size_t(p)])]) cold.push_back(eidx[size_t(p)]);
+    std::sort(cold.begin(), cold.end());
+    cold.erase(std::unique(cold.begin(), cold.end()), cold.end());
+    auto ring_for = [&](int slots) {
+      return pass_gather_header_bytes(E, M) + 2 * std::max(pass_gather_half_bytes(l.layer.gate_planes, false, slots),
+                                                           pass_gather_half_bytes(l.layer.down_planes, false, slots));
+    };
+    for (const int slots : {l.cold_experts, 3, 1}) {
+      r.ring_bytes = ring_for(slots);
+      r.ring = dev<uint8_t>(r.ring_bytes);
+      const std::string rt = tag + " rows " + std::to_string(rows) + ", waves of " + std::to_string(slots);
+      const char* why = paged_pass_gather_refusal(l, r);
+      expect_true("RELU2 experts in paged groups, a pass gathered: taken" + rt +
+                      (why ? std::string(" (") + why + ")" : ""),
+                  !why);
+      expect_true("RELU2 experts in paged groups, a pass gathered: its ring holds the waves" + rt,
+                  pass_gather_slots(l, M, r.ring_bytes) == slots);
+      if (!why) {
+        poison_all();
+        run_paged_pass_gather(l, r);
+        const ExpertRun p = result(rows);
+        expect_bits("RELU2 experts in paged groups, a pass gathered: up = resident" + rt, p.u, res[size_t(rows)].u);
+        expect_bits("RELU2 experts in paged groups, a pass gathered: relu2 = resident" + rt, p.a, res[size_t(rows)].a);
+        expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y,
+                    res[size_t(rows)].y);
+        // the plan in the ring's header: the copies, their experts in expert order, each pair's id (a copy's from E on)
+        int count = -1;
+        std::vector<int> order(static_cast<size_t>(E)), gids(static_cast<size_t>(M));
+        const uint8_t* at = r.ring;
+        CK(cudaMemcpy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
+        at += checkpoint_align(sizeof(int));
+        CK(cudaMemcpy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        at += checkpoint_align(order.size() * sizeof(int));
+        CK(cudaMemcpy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        bool plan = count == int(cold.size());
+        for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
+        for (int q = 0; plan && q < M; ++q) {
+          const int e = eidx[size_t(q)], gid = gids[size_t(q)];
+          plan = resident[size_t(e)] ? gid == e : gid >= E && gid - E < count && order[size_t(gid - E)] == e;
+        }
+        expect_true("pass_gather_plan: " + std::to_string(count) + " copies of " + std::to_string(cold.size()) +
+                        " cold experts routed to" + rt,
+                    plan && count > 0);
+      }
+      CK(cudaFree(r.ring));
+    }
+    // refused: a ring of no whole copy; a round's rows (not the prompt MMQ kernel's); every expert on the device
+    r.ring_bytes = ring_for(1) - 1;
+    r.ring = dev<uint8_t>(r.ring_bytes);
+    bool refusals = paged_pass_gather_refusal(l, r) != nullptr;
+    r.ring_bytes = ring_for(1);
+    PassGatherSlice round = r;
+    round.rows = FLYX_MAX_ROWS;
+    refusals &= paged_pass_gather_refusal(l, round) != nullptr;
+    PassGatherLayer warm = l;
+    warm.cold_experts = 0;
+    refusals &= paged_pass_gather_refusal(warm, r) != nullptr;
+    expect_true("paged_pass_gather_refusal: a ring of no copy, a round, every expert on the device" + tag, refusals);
+    CK(cudaFree(r.ring));
+    free_all({d_res});
+  }
   {  // gathered rounds (P2): every cold expert of the round copied, then one alone (the others read in place)
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
@@ -1382,10 +1471,12 @@ void relu2_bf16_experts_case(int H, int I) {
 // mapped (the whole matrices in mapped host memory) in 4, 16 and 40 rows; paged groups (of 4, two in device memory and
 // two read in place from mapped host memory, through ExpertGroupTable): the grouped dp4a GEMMs' rounds of 1, 4 and 16
 // rows (and swiglu_moe_q8 into the grouped down GEMM's rows), a pass of 40 on the group tables where
-// moe_grouped_blocks_takes (MXFP4 too), else a bank a group and moe_sum_slots; gathered rounds (P2, the 5090's decode:
-// gather_plan, gather_copy_grouped's copies in one buffer, gate|up's then down's, the grouped GEMMs in place over every
-// expert and a bank on the copies, moe_sum_slots) of 1, 4 and 8 rows, every cold expert of the round copied, then one
-// alone (the others read in place from host memory).  Then bf16 rows (bind's bf16 experts).
+// moe_grouped_blocks_takes (MXFP4 too), else a bank a group and moe_sum_slots; the pass gathered (paged_pass_gather.h:
+// the cold experts it routes to copied in waves of all of them, of 3 and of 1, the device's experts read through the
+// tables, its plan checked; refused for a ring of no copy, a round's rows and no cold expert); gathered rounds (P2, the
+// 5090's decode: gather_plan, gather_copy_grouped's copies in one buffer, gate|up's then down's, the grouped GEMMs in
+// place over every expert and a bank on the copies, moe_sum_slots) of 1, 4 and 8 rows, every cold expert of the round
+// copied, then one alone (the others read in place from host memory).  Then bf16 rows (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
   struct Types {

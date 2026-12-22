@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Copies made beside a pass, on a stream of their own: K/V in host memory to the stagings the pass's attentions read it
-// through, each started while the layers before its attention run.
+// through, each started while the layers before its attention run; a prompt pass's experts off the device to the
+// halves of its ring, each wave while the GEMMs before it run (regions/paged_pass_gather.h).
 //
 // A pass's round graph is captured with these copies in it (their waits and records its edges), so what orders them is
 // events recorded on the two streams and nothing on the host: the paged runtime's TransferEngine
@@ -20,8 +21,9 @@ namespace flyx::cuda {
 
 class StageLane {
  public:
-  // An item of a pass's order, which is the order the attentions read them in: the pair of events it takes (its own, or
-  // its staging's, which the staging's next item takes once this one is given back) and what it reads and writes.
+  // An item of a pass's order, which is the order its readers (the attentions, a gathered pass's GEMMs) read them in:
+  // the pair of events it takes (its own, or its staging's, which the staging's next item takes once this one is given
+  // back) and what it reads and writes.
   struct Item {
     size_t events = 0;
     calendar::Use use;

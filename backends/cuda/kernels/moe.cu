@@ -3865,6 +3865,94 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
   k_gather_plan<<<1, 256, 0, st>>>(ids, pairs, resident, split, copies, out_ids, copy_slot);
 }
 
+// pass_gather_plan's block: the experts' marks in shared memory (1 where a pair routes to it and it is off the device),
+// then each thread's run of experts ranked by a block scan, then every pair's gathered id.
+constexpr int kPassGatherThreads = 1024;
+__global__ void __launch_bounds__(kPassGatherThreads)
+    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                       int* count) {
+  extern __shared__ int s_rank[];  // [experts]
+  __shared__ int s_warp[kPassGatherThreads / 32];
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) s_rank[e] = 0;
+  __syncthreads();
+  for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+    const int id = ids[p];
+    if (unsigned(id) < unsigned(experts) && !resident[id]) s_rank[id] = 1;
+  }
+  __syncthreads();
+  const int per = (experts + int(blockDim.x) - 1) / int(blockDim.x);
+  const int lo = min(experts, int(threadIdx.x) * per), hi = min(experts, lo + per);
+  int mine = 0;
+  for (int e = lo; e < hi; ++e) mine += s_rank[e];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int incl = mine;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += v;
+  }
+  if (lane == 31) s_warp[warp] = incl;
+  __syncthreads();
+  if (warp == 0) {
+    int w = lane < int(blockDim.x >> 5) ? s_warp[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, w, o);
+      if (lane >= o) w += v;
+    }
+    s_warp[lane] = w;
+  }
+  __syncthreads();
+  int rank = incl - mine + (warp ? s_warp[warp - 1] : 0);
+  for (int e = lo; e < hi; ++e) {
+    const int takes = s_rank[e];
+    s_rank[e] = takes ? rank : -1;
+    if (takes) order[rank++] = e;
+  }
+  if (threadIdx.x == blockDim.x - 1) *count = rank;
+  __syncthreads();
+  for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+    const int id = ids[p];
+    out_ids[p] = unsigned(id) < unsigned(experts) && s_rank[id] >= 0 ? experts + s_rank[id] : id;
+  }
+}
+
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                      int* count, cudaStream_t st) {
+  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || !resident || !out_ids || !order || !count)
+    throw std::logic_error("pass_gather_plan: invalid pairs, experts or buffers");
+  k_pass_gather_plan<<<1, kPassGatherThreads, size_t(experts) * sizeof(int), st>>>(ids, pairs, resident, experts,
+                                                                                   out_ids, order, count);
+}
+
+__global__ void k_pass_gather_copy(GroupedGatherPlanes planes, const int* order, const int* count, int first) {
+  const int slot = blockIdx.y, rank = first + slot;
+  if (rank >= *count) return;
+  const int e = order[rank];
+  const int g = e / planes.group_experts;
+  const int le = e - g * planes.group_experts;
+  int block = blockIdx.x, which = 0;
+  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
+  const GroupedGatherPlane& plane = planes.plane[which];
+  const uint8_t* src = plane.group_base[g] + plane.group_off + size_t(le) * plane.stride;
+  uint8_t* dst = plane.target + size_t(slot) * plane.stride;
+  size_t i = size_t(block) * blockDim.x + threadIdx.x;
+  const size_t step = size_t(plane.blocks) * blockDim.x;
+  if (!(plane.stride % 16) && !(reinterpret_cast<uintptr_t>(src) % 16) && !(reinterpret_cast<uintptr_t>(dst) % 16)) {
+    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+  } else {
+    for (; i < plane.stride; i += step) dst[i] = src[i];
+  }
+}
+
+void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
+                      cudaStream_t st) {
+  if (!planes.blocks || slots < 1) return;
+  if (planes.group_experts <= 0 || planes.count < 0 || planes.count > 6 || first < 0)
+    throw std::logic_error("pass_gather_copy: invalid planes or ranks");
+  k_pass_gather_copy<<<dim3(planes.blocks, slots), 128, 0, st>>>(planes, order, count, first);
+}
+
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
   if (dtype == FLYX_DT_NVFP4) {
     if (a.act_bf16 || !a.xf || (!a.gt.group_base && (!a.W || !a.S)))
@@ -4181,6 +4269,18 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
     kernel<<<dim3(count, relu ? ceil_div(I, 1024) : 1), 256, 0, st>>>(g, ld_gu, I, a, d, s, relu ? limit : 0.f);
     at += count;
   }
+}
+
+// moe_bank_gate_up's and moe_down_rows's packed path, ahead of which no other path takes W in a pass (NVFP4's 8-bit
+// view, MXFP8, bf16 or the MXFP4 pass kernels'): there the prompt MMQ kernel's choice reads no count of experts.
+bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L) {
+  if (rows <= 0 || !W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.bf16) return false;
+  if (W.blk.dtype == FLYX_DT_GGML_MXFP4 && moe_mxfp4_q8_passes(L, sc)) return false;
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  if (!ops || ops->rounds_only || !sc || !sc->q8_a || !sc->tasks || !sc->pairs || !sc->down_buf) return false;
+  const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
+  return moe_prompt_mmq(L, L.pass_rows ? L.pass_rows : rows, mmq);
 }
 
 // RELU2 experts have no gate: their up GEMM is I rows an expert (N = I), and moe_layer takes their activation after it

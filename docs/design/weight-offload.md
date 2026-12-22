@@ -191,6 +191,22 @@ python tests/e2e/check_paged_experts.py --flyx build/bin/flyx \
   --reserve 6 --out-dir runs/paged-experts --long
 ```
 
+### Prompt passes over cold experts
+
+A prompt pass whose layer reads cold experts in place through its address table (GGML blocks) copies the ones its
+router sends off the device instead (`regions/paged_pass_gather.h`). `pass_gather_plan` lists the distinct cold
+experts of the pass's routes and gives each a rank; `pass_gather_copy` copies them a wave at a time on the session's
+pass lane (a stage lane, `runtime/stage_lane.h`) into one half of a ring in the session's gather buffer (a wave is
+what about 32 MiB holds), while the MMQ kernel runs the pairs of the experts on the device and then those of each wave
+copied. A half is copied into again once the GEMMs that read it are done. A copy crosses the link at its rate where the kernel's tiles reading mapped
+pages do not, so the pass costs about one copy of the experts it touches. Each pair's sum is the same kernel's over
+the same rows, and the down pairs are reduced once in the order of the in-place pass, so the result is the in-place
+read's bit for bit (op test "a pass gathered"). `pass_gather=0` keeps the in-place read. A pass the decode expert
+cache takes (as many pairs as one plan holds) has its experts on the device already and gathers nothing. A layer whose
+prompt layout streams some of its groups through the arena (experts in pageable host memory) gathers the rest: the steps
+pull a streamed group onto the device before its layer runs, so the pass reads it there and copies only the pinned
+experts its router sends off the device (`bind_paged_weights` counts streamed experts as the device's).
+
 ### Decode expert cache
 
 Where a decode layout leaves some of a layer's experts in pinned host memory, the experts it keeps on the

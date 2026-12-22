@@ -1392,13 +1392,14 @@ if(TARGET flyx-cuda)
                   backends/cuda/op_test_host.cpp
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
-                 backends/cuda/op_test_expert_cache.cu)
+                 backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   endif()
-  # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp)
-  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_core)
+  # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp).  flyx_cuda_host and the backend's
+  # objects: the stage lane a gathered prompt pass copies on (runtime/stage_lane.cpp, op_test_nemochonk_moe.cu).
+  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_cuda_host flyx_core)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid nemochonk)

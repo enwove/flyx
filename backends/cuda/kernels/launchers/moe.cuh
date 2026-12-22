@@ -469,6 +469,14 @@ struct ResidentRoutes {
 constexpr int kGatherPlanPairs = 1024;
 void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, int copies, int* out_ids,
                  int* copy_slot, cudaStream_t st);
+// A prompt pass's plan for copying the experts it routes to that are off the device (regions/paged_pass_gather.h,
+// pass_gather_copy).  ids: the pass's `pairs` routed experts of `experts`; an expert that resident[] marks absent and
+// some pair routes to is a copy, ranked in expert order: order[rank] = expert, *count = the copies, and each of its
+// pairs' gathered id (out_ids) is experts + rank.  Every other pair's out_id is its id (a router's invalid one too).
+// One block; experts at most kPassGatherExperts.
+constexpr int kPassGatherExperts = 8192;
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                      int* count, cudaStream_t st);
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
@@ -606,6 +614,10 @@ struct BankDispatch {
 // the gated activations' MXFP4 layers, gpt-oss's, keep their own paths, moe_grouped_mxfp4_takes).
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                               const Launch& L, bool mxfp4 = false);
+// Whether moe_bank_gate_up (fuse_act; inter I) and moe_bank_down over W in a prompt pass of `rows` rows take the 64-row
+// MMQ prompt kernel whatever a bank's count of experts (moe_mma_rows): a row's bits the same in a bank of copies as
+// through the group table (regions/paged_pass_gather.h).
+bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,

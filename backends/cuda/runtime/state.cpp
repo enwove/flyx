@@ -11,6 +11,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
@@ -4160,6 +4161,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
+      s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
     }
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
@@ -4256,7 +4258,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //   2. QSA indexer: index_scores + index_select_scratch (live only in qsa_score_and_select)
   //   3. attention: qsa_spill + own.part (live together inside qsa_selected_attention; own.part stays outside the pool
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
-  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
+  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds and prompt passes:
+  //      the larger of the rounds' copies and the passes' ring, paged_pass_gather_bytes)
   //   5. NVFP4 split-K TMA partial sums: own.scratch.fp4_parts (live only during a single main-stream gemm_fp4_tma
   //      launch; side_scratch clears it). Aliases cz+ci (always disjoint from logits) at 0 extra VRAM whenever
   //      cz+ci >= fp4_parts_b and MoE gather cannot overlap an NVFP4 shared expert (gather_b == 0 || !n.moe_shared_fp4);
@@ -4268,7 +4271,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
-  const size_t gather_b = align256(s->own.gather_buf_bytes);
+  const size_t pass_ring_b =
+      paged::has_paged_weights(m) ? paged_pass_gather_bytes(m, std::max(s->pass_cap, s->rows_cap)) : 0;
+  const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));
   const size_t head_b = logits_b + head_tail_b;
@@ -4344,6 +4349,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
   if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
+  s->pass_gathered_bytes = pass_ring_b > 0 ? gather_b : 0;
   auto floats = [s](size_t count) { return s->alloc<float>(count); };
   BlockDrafterScratch& blk = s->drafter.block;
   if (d) {
@@ -4543,7 +4549,8 @@ void seq_free(flyx_seq* s) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
         for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
-                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->ple_prefetch.side()})
+                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->pass_lane.stream(),
+                                s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);

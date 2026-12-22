@@ -558,6 +558,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     std::vector<uint8_t> cur_cpu_ok(size_t(el.n_experts), 0);
     std::vector<PagedExpertGroup> new_groups(static_cast<size_t>(n_groups));
     int res_experts = 0;
+    int streamed_experts = 0;  // in groups the steps pull into the arena (on the device while the layer runs)
     bool any_cpu_in_layer = false;
     bool any_pageable_cold_in_layer = false;
     bool cold_in_place = true;  // every expert off the device is one the GPU reads from its pinned pages
@@ -609,12 +610,20 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         res_experts += ge.count;
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_resident[size_t(e)] = 1;
-      } else if (!streamed && ge.host_ptr && ge.gpu_accessible && rec.compute_target == FLYX_RES_COMPUTE_CPU) {
+      } else if (streamed) {
+        // The steps pull a streamed group into the arena before its layer runs, so its experts are on the device
+        // whenever a pass's GEMMs read them through the table: a pass gathers the layer's other cold experts and
+        // never these (a prompt layout streaming pageable experts beside pinned ones read in place).
+        streamed_experts += ge.count;
+        for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
+          cur_resident[size_t(e)] = 1;
+      } else if (ge.host_ptr && ge.gpu_accessible && rec.compute_target == FLYX_RES_COMPUTE_CPU) {
         any_cpu_in_layer = true;
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_cpu_ok[size_t(e)] = 1;
       }
-      if (!resident && (!host_read || !ge.gpu_accessible || rec.compute_target == FLYX_RES_COMPUTE_CPU))
+      if (!resident && !streamed &&
+          (!host_read || !ge.gpu_accessible || rec.compute_target == FLYX_RES_COMPUTE_CPU))
         cold_in_place = false;
     }
     const size_t li = size_t(&el - st.expert_layers.data());
@@ -668,6 +677,13 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       }
       if (moe.paged_all_resident != want_all_res) {
         moe.paged_all_resident = want_all_res;
+        any_ptr_changed = true;
+      }
+      const int cold_experts = want_all_res ? 0 : std::max(0, el.n_experts - res_experts - streamed_experts);
+      const bool cold_read_in_place = !want_all_res && cold_in_place;
+      if (moe.paged_cold_experts != cold_experts || moe.paged_cold_in_place != cold_read_in_place) {
+        moe.paged_cold_experts = cold_experts;
+        moe.paged_cold_in_place = cold_read_in_place;
         any_ptr_changed = true;
       }
       if (moe.paged_any_cpu_compute != effective_cpu) {
