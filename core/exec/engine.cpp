@@ -1306,19 +1306,11 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     return fail_short(plan::CtxLimit::kHost, "decode RAM", held.ram_bytes, budget.ram_bytes);
 
   // The same sparse spans and placement choices as decode, including FP8 scales and draft copies.
-  auto loop = make_unified_loop_context();
-  plan::PlanRequest request;
-  request.work = work;
-  request.state = exec::snapshot_runtime_state(loop, request.work);
+  const auto loop = make_unified_loop_context();
+  plan::PlanRequest request = exec::make_plan_request(loop, &bound, work);
+  request.state = exec::snapshot_runtime_state(loop, work);
   request.state.budgets = budget;
   request.state.decode_budgets = budget;
-  request.bound_model = &bound;
-  request.speeds = &hardware_speeds_;
-  request.expert_heat = &expert_heat_;
-  request.dense_cpu_fits = cached_dense_cpu_fits_;
-  request.build_manifest = loop.build_manifest;
-  request.estimate_step_work = loop.estimate_step_work;
-  request.model_name = model_file().arch();
   const auto candidate = unified_planner_.solve_decode_layout(request, end, /*use_cache=*/false);
   const auto& walk = candidate.walk_result;
   if (!candidate.manifest || !walk.valid)
@@ -2014,19 +2006,11 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     bound.session.kv_geometry = load_kv_geometry_.get();
     bound.session.context_cap = ctx;
     const auto loop = make_unified_loop_context();
-    plan::PlanRequest request;
     // The solver places the full speculative round at the supplied end position. Starting
     // it at ctx - 1 here would count the extra rows again in the manifest's context.
-    request.work = make_unified_work_batch(1, 0, true);
+    plan::PlanRequest request = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
     request.state = exec::snapshot_runtime_state(loop, request.work);
     request.state.weights_on_disk = true;
-    request.bound_model = &bound;
-    request.speeds = &hardware_speeds_;
-    request.expert_heat = &expert_heat_;
-    request.dense_cpu_fits = cached_dense_cpu_fits_;
-    request.build_manifest = loop.build_manifest;
-    request.estimate_step_work = loop.estimate_step_work;
-    request.model_name = model_file().arch();
     const auto& b = request.state.budgets;
     if (!b.device_bytes) {
       plan::PrefillBudgets checked;
@@ -2908,17 +2892,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     const plan::WorkBatch pre_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext pre_lctx = make_unified_loop_context();
-    plan::PlanRequest pre_hreq;
-    pre_hreq.bound_model = load_bound_model_ptr;
+    plan::PlanRequest pre_hreq = exec::make_plan_request(pre_lctx, load_bound_model_ptr, pre_dec_work);
     pre_hreq.state = exec::snapshot_runtime_state(pre_lctx, pre_dec_work);
     pre_hreq.state.weights_on_disk = true;
-    pre_hreq.speeds = &hardware_speeds_;
-    pre_hreq.expert_heat = &expert_heat_;
-    pre_hreq.work = pre_dec_work;
-    pre_hreq.dense_cpu_fits = cached_dense_cpu_fits_;
-    pre_hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    pre_hreq.estimate_step_work = pre_lctx.estimate_step_work;
-    pre_hreq.model_name = model_file().arch();
     pre_decode_plan = unified_planner_.solve_decode_layout(pre_hreq, /*post_ctx=*/load_home_ctx);
     if (pre_decode_plan.ok) {
       pre_decode_layout_solved = true;
@@ -3044,18 +3020,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // snapshot is reused as-is: no further backend ask.
   auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
                                 const interfaces::BoundModelTree* binding) {
-    plan::PlanRequest pf_req;
-    pf_req.bound_model = binding;
+    plan::PlanRequest pf_req = exec::make_plan_request(lctx, binding, pf_work);
     pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
-    pf_req.budget_for_shape = lctx.budget_for_shape;
-    pf_req.speeds = &hardware_speeds_;
-    pf_req.expert_heat = &expert_heat_;
-    pf_req.work = pf_work;
-    pf_req.dense_cpu_fits = lctx.dense_cpu_fits;
-    pf_req.build_manifest = lctx.build_manifest;
-    pf_req.estimate_step_work = lctx.estimate_step_work;
-    pf_req.hand_plan_override = lctx.hand_plan_override;
-    pf_req.model_name = model_file().arch();
     return unified_planner_.plan(pf_req);
   };
 
@@ -3199,8 +3165,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     bump_decode_state_epoch();
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();
-    plan::PlanRequest hreq;
-    hreq.bound_model = load_bound_model_ptr;
+    plan::PlanRequest hreq = exec::make_plan_request(lctx, load_bound_model_ptr, load_dec_work);
     hreq.state = exec::snapshot_runtime_state(lctx, load_dec_work);
     // Preserve experts already packed into GPU shared_pool during phase=2 via physics-derived swap hysteresis,
     // avoiding gratuitous load-time D2H retire + H2D churn between pre_decode_plan and load_decode_plan.
@@ -3211,13 +3176,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     steady_decode_budgets_ = hreq.state.budgets;
     bump_decode_state_epoch();
-    hreq.speeds = &hardware_speeds_;
-    hreq.expert_heat = &expert_heat_;
-    hreq.work = load_dec_work;
-    hreq.dense_cpu_fits = cached_dense_cpu_fits_;
-    hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    hreq.estimate_step_work = lctx.estimate_step_work;
-    hreq.model_name = model_file().arch();
     load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
     if (load_decode_plan.ok) {
       if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
