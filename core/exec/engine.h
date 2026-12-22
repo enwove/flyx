@@ -692,22 +692,26 @@ class Engine {
   bool load_backend(std::string* err);
   // The round prices of the lowered plans (prices_), timed on a host backend (spec::time_rounds).
   bool time_load_rounds(std::string* err);
-  // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
+  // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass), the
+  // layers of the published layout's expert cache priced as plan::price_decode_round prices them (cache_layers);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
   void seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest);
   // A decode layout's round prices at a context of `context` tokens (seed_unified_round_costs'): plans_.rounds' in
-  // order, then each lookup width's.
+  // order, then each lookup width's.  `cache_layers`: the layers whose rounds bring the experts they miss to the device
+  // (plan::DecodeRoundModel::cache_layers).
   struct LayoutRoundPrices {
     std::vector<double> ms, lookup_ms;
   };
   LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                        const interfaces::ResourceManifest& manifest, int context) const;
+                                        const interfaces::ResourceManifest& manifest, int context,
+                                        const std::vector<int>& cache_layers) const;
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
   void install_round_prices(const LayoutRoundPrices& p);
   // The tokens a millisecond the best of plans_' rounds gives at round prices `ms`: plain decoding's one token, a
   // drafter's chain SpecController::layout_tokens (a tree is rated as none).
   double layout_rate(const std::vector<double>& ms) const;
   void refresh_cold_layer_caps();
+  void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
   // sequence must leave the device.
@@ -750,10 +754,12 @@ class Engine {
   // at load and by choose_draft_layout under resource_plan_mu(), read by any work batch), whether the two layouts
   // differ (else the share stays 1) and each one's round prices and move to the other (plan::layout_move_ms), [0] in
   // host memory and [1] held, what the load's decode solve took (a move solves the other layout), the rental between
-  // them and the decoded tokens it last weighed.
+  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as,
+  // priced again beside the one entered once that one is published (seed_unified_round_costs).
   struct DraftLayout {
     LayoutRoundPrices prices;
     double move_ms = 0.0;
+    plan::UnifiedPlan plan;  // (the layout not entered's)
   };
   std::atomic<double> draft_share_{1.0};
   bool draft_layouts_apart_ = false;
@@ -766,7 +772,10 @@ class Engine {
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   exec::PlacementOptions placement_;        // the backend options the planner follows
-  bool expert_cache_ = false;  // the backend's flyx_expert_cache_stats::enabled (RuntimeStateSnapshot::expert_cache)
+  // RuntimeStateSnapshot::expert_cache: the backend's flyx_expert_cache_stats::enabled, and once the experts are packed,
+  // whether it names a layer (expert_cache_layers_).
+  bool expert_cache_ = false;
+  std::vector<plan::RuntimeStateSnapshot::ExpertCacheLayer> expert_cache_layers_;
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {

@@ -2956,6 +2956,13 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
       cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
   CHECK(ev_go.worth_swapping);
+  // Its only layer has a live expert cache: nothing to move.  Another layer's does not change the price.
+  const RebalanceEval ev_cached = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, 100.0, 200.0, 0.0, 0.0, /*cache_layers=*/{0});
+  CHECK(ev_cached.added_experts == 0 && !ev_cached.worth_swapping);
+  const RebalanceEval ev_other = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, 100.0, 200.0, 0.0, 0.0, /*cache_layers=*/{1});
+  CHECK(ev_other.worth_swapping && ev_other.saving_per_round_ms == ev_go.saving_per_round_ms);
 
   // The engine supplies budgets only. A preview must read resident experts from the allocator,
   // even immediately after a launch that needed only its identity.
@@ -4378,17 +4385,18 @@ int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t cap
   return st->moves.empty() ? 0 : 1;
 }
 
-int mock_expert_cache_stats(flyx_bmodel* bm, flyx_expert_cache_stats* out) {
-  *out = {};
-  out->enabled = 1;
-  out->layers = reinterpret_cast<MockBackendState*>(bm)->cache_layers;
+// Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
+int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
+  *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 0, 1};
   return 0;
 }
 
 // Rounds that replace a layer's experts (flyx_backend_api::expert_cache_moves): a steady round asks nothing, nor does
 // one whose solve gives the bound layout again (a server's sessions, more host memory); the round that publishes a
 // layout anew learns every move first and keeps the experts the device holds, also once the allocator forgot what it
-// bound.  A decode plan the backend gave no live cache layer asks nothing at all.
+// bound.  A mid-decode rebalance leaves the live layers out, and where every layer with experts off the device is live,
+// the check reads no routes.  A decode plan the backend gave no live cache layer asks nothing at all.
 void test_expert_moves_learnt_before_a_solve() {
   auto model = make_synthetic_model();
   HardwareSpeeds speeds = make_test_speeds();
@@ -4400,7 +4408,7 @@ void test_expert_moves_learnt_before_a_solve() {
   MockBackendState mock_bm{};
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
   mock_api.expert_cache_moves = mock_expert_cache_moves;
-  mock_api.expert_cache_stats = mock_expert_cache_stats;
+  mock_api.expert_cache_layers = mock_expert_cache_layers;
   mock_bm.cache_layers = 1;
 
   LoopContext lctx;
@@ -4510,6 +4518,24 @@ void test_expert_moves_learnt_before_a_solve() {
   const plan::KeySet& kept = allocator.last_decode_resident_keys();
   CHECK(kept.count(again.in_key) == 1 && kept.count(again.out_key) == 0);
 
+  // A mid-decode rebalance leaves out the layer whose rounds bring in what they route to (layer 0 here): its routes
+  // alone solve nothing; another layer's are priced.
+  CHECK(allocator.expert_cache_live_layers() == std::vector<int>{0} && !loop.expert_cache_takes_every_miss());
+  DecodeRoutes routed, later;
+  routed.rounds = 16;
+  routed.hits[0] = {64, 64, 0, 0, 0, 0, 0, 0};  // (a skew the heat takes in)
+  later = routed;
+  later.rounds = 80;
+  for (uint64_t& c : later.hits[0]) c += 8;
+  CHECK(later.since(routed).size() == 1);
+  const int quoted = snapshots;
+  CHECK(!loop.evaluate_mid_decode_rebalance(decode_at(4098), routed, later, 200.0).worth_swapping);
+  CHECK(snapshots == quoted);
+  routed.hits[1] = routed.hits[0];
+  later.hits[1] = {64, 64, 64, 64, 0, 0, 0, 0};
+  (void)loop.evaluate_mid_decode_rebalance(decode_at(4098), routed, later, 200.0);
+  CHECK(snapshots == quoted + 1);
+
   // A decode plan with no live layer (every expert on the device, or none the backend may replace): its rounds move
   // nothing, and the core does not ask.
   mock_bm.cache_layers = 0;
@@ -4518,6 +4544,13 @@ void test_expert_moves_learnt_before_a_solve() {
   const int before = mock_bm.moves_calls;
   CHECK(loop.prepare_decode_launch(decode_at(12288)).ok && mock_bm.moves_calls == before);
   mock_bm.moves.clear();
+
+  // Every layer whose experts the plan leaves off the device with a live cache: a rebalance check reads no routes
+  // (Generation::unified_check_mid_decode_heat_rebalance).
+  CHECK(!loop.expert_cache_takes_every_miss());
+  mock_bm.cache_layers = 64;  // (every layer the model has)
+  allocator.invalidate();
+  CHECK(loop.prepare_decode_launch(decode_at(12289)).ok && loop.expert_cache_takes_every_miss());
 }
 
 // Solo and multi-session batched steady decode fast path: skips snapshot_state() and full re-plan on steady rounds

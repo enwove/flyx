@@ -672,6 +672,34 @@ int main(int argc, char** argv) {
     probe.enter_decode = orig_enter_decode;
   }
 
+  // A backend that gives the load's decode layout an expert cache (flyx_backend_api::expert_cache_layers): the load's
+  // publish learns its live layers, as a session's does, so the rounds' priors (seed_unified_round_costs) and the
+  // first rounds price and learn the cache before any session publishes.
+  {
+    reject_phase = -2;
+    const auto orig_stats = probe.expert_cache_stats;
+    const auto orig_layers = probe.expert_cache_layers;
+    probe.expert_cache_stats = [](flyx_bmodel*, flyx_expert_cache_stats* out) {
+      *out = {};
+      out->enabled = 1;
+      return 0;
+    };
+    probe.expert_cache_layers = [](flyx_bmodel*, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
+      *n = 1;
+      if (capacity > 0) out[0] = {0, INT32_MAX, 0, 1};
+      return 0;
+    };
+    auto e = std::make_unique<Engine>();
+    err.clear();
+    const bool ok = e->load(argv[1], o, &err);
+    check(ok, "load with a live expert cache: " + err);
+    if (ok)
+      check(e->plan_allocator().expert_cache_live_layers() == std::vector<int>{0},
+            "the load's decode publish learns the layers its expert cache is live on");
+    probe.expert_cache_stats = orig_stats;
+    probe.expert_cache_layers = orig_layers;
+  }
+
   // Drafter "none" string-comparison fix (not pointer equality) and cached WorkBatch flags:
   // Even when model_->drafters() > 0 and drafter round plans exist, drafter() == "none" / opt.drafter == "none"
   // must yield speculation == false and round_width == 0.

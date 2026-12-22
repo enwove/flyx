@@ -28,7 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -876,8 +878,9 @@ void test_long_prompt_layer_major() {
 
 // Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
 // same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
-// already stay; no layer of them computes its misses on the CPU; a layer whose host copies the GPU cannot read keeps
-// the planner's own split, and where no layer takes the cache the layout is the one without it.
+// already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
+// leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
+// read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
 void test_expert_cache_layout() {
   MoeShape sh;
   sh.layers = 12;
@@ -941,6 +944,10 @@ void test_expert_cache_layout() {
   check(b.n[0] >= sh.top_k && b.n[0] < sh.experts,
         "expert cache: some of the experts, no fewer than a round routes to");
   check(b.hottest, "expert cache: a layer's hottest experts");
+  std::vector<int> every_layer(size_t(sh.layers));
+  std::iota(every_layer.begin(), every_layer.end(), 0);
+  check(fixed.expert_cache_layers.empty() && cached.expert_cache_layers == every_layer,
+        "expert cache: the plan names the layers it gave the cache");
 
   // What the device holds stays, whatever the priors say: here each layer's hottest resident was replaced by its coldest
   // expert.  And with no priors at all, where the layout would else be the first experts of each layer.
@@ -990,6 +997,34 @@ void test_expert_cache_layout() {
   for (int n : held(few_fixed).n) check(n <= sh.top_k + 3, "decode_experts bounds a fixed set of residents");
   check(!few_fixed.host_compute_keys.empty(), "a fixed set of few residents leaves its misses to the CPU here");
   rig.req.state.expert_cache = true;
+  // The layers the backend names once it packed the experts, and the slots their options leave each: a layer it does
+  // not name, or whose options leave it fewer slots than a round routes to, is a fixed set's (here: its misses go to
+  // the CPU), and the others keep the cache.
+  auto cpu_layers = [&](const UnifiedPlan& p) {
+    std::set<int> out;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::expert_group && p.host_compute_keys.count(o.key)) out.insert(o.owner.index);
+    return out;
+  };
+  const auto bounded = [&](int odd, int most_slots, int fixed_percent) {
+    rig.req.state.expert_cache_layers.clear();
+    for (int l = 0; l < sh.layers; ++l)
+      if (l != odd || most_slots > 0)
+        rig.req.state.expert_cache_layers.push_back(
+            {l, l == odd ? most_slots : 0x7fffffff, l == odd ? fixed_percent : 0});
+    const std::set<int> cpu = cpu_layers(solve(planner));
+    rig.req.state.expert_cache_layers.clear();
+    return cpu;
+  };
+  check(bounded(-1, 0, 0).empty(), "expert cache: every layer the backend names takes it");
+  check(bounded(3, 0, 0) == std::set<int>{3}, "expert cache: a layer the backend does not name is a fixed set's");
+  check(bounded(5, sh.top_k - 1, 0) == std::set<int>{5},
+        "expert cache: expert_cache_mb leaving fewer than top_k slots");
+  check(bounded(5, sh.top_k, 0).empty(), "expert cache: expert_cache_mb leaving top_k slots");
+  check(bounded(7, 0x7fffffff, 50) == std::set<int>{7},
+        "expert cache: expert_cache_static leaving fewer than top_k slots (11 residents, 5 fixed)");
+  check(bounded(7, 0x7fffffff, 20).empty(),
+        "expert cache: expert_cache_static leaving top_k slots (11 residents, 2 fixed)");
   rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
   check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
   rig.req.state.decode_experts = -1;
@@ -1023,6 +1058,156 @@ void test_expert_cache_layout() {
   check(none_cached.resident_keys == none.resident_keys && none_cached.host_compute_keys == none.host_compute_keys &&
             none.resident_keys != rig.req.state.prev_decode_resident_keys,
         "expert cache: where no layer takes it, the layout it has without it");
+}
+
+// A layer is planned as the cache's only where the backend seeds one (paged/expert_cache.cpp): its cold experts read in
+// place from pinned pages, fewer residents than experts, and at least a round's worth of them keeping a pinned host copy
+// to read again once another expert took their place.  Once the host tiers are fixed, the cached layers' residents keep
+// those copies where the pinned budget holds them beside the cold experts it keeps pinned (all of them where nothing
+// caps pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In the load's plan (tiers not fixed), a layer the tier solve
+// left a pageable cold expert has no cache either: its pinned ones go to the CPU.
+void test_expert_cache_slot_copies() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;  // a CPU that beats the bus where misses are not rare
+  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
+  rig.hw.cpu_cold_bit_exact_with_gpu = true;
+  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
+                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.work.allow_host_compute = true;
+  rig.req.state.expert_cache = true;
+  rig.req.state.decode_experts = sh.top_k + 3;  // (few residents: a fixed set's misses go to the CPU here)
+  struct Layer {
+    int residents = 0, copies = 0, cold = 0, cold_pinned = 0, cpu = 0;
+    bool cold_in_place() const { return cold_pinned == cold && cpu == 0; }
+  };
+  UnifiedPlanner planner;
+  std::vector<int> named;  // the last plan's expert_cache_layers
+  auto layers = [&](uint64_t pinned_bytes) {
+    rig.req.state.budgets.pinned_bytes = pinned_bytes;
+    const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+    check(p.ok, "slot copies: plan ok: " + p.error);
+    named = p.expert_cache_layers;
+    std::vector<Layer> out(size_t(sh.layers));
+    const WalkPlan& wp = p.walk_plan;
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      Layer& l = out[size_t(o.owner.index)];
+      const size_t id = size_t(o.id);
+      // The tier the plan publishes: its explicit host tier where it has one, else its host_pageable flag.
+      const bool pinned = id < wp.host_tier.size() && wp.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED)
+                              ? wp.host_tier[id] == int8_t(FLYX_RES_HOST_PINNED)
+                              : !(id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+      if (wp.keep[id] == Keep::resident) {
+        ++l.residents;
+        l.copies += pinned && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming;
+      } else {
+        ++l.cold;
+        l.cold_pinned += pinned && wp.keep[id] == Keep::host_read;
+        l.cpu += p.host_compute_keys.count(o.key) != 0;
+      }
+    }
+    return out;
+  };
+  // The tiers fixed: every layer the planner keeps as the cache's (here: one whose pinned misses no CPU job reads) is
+  // one the backend seeds, and the other way round; the plan names those (UnifiedPlan::expert_cache_layers).
+  rig.req.state.host_tiers_fixed = true;
+  int partly = 0;
+  for (const uint64_t pinned_mib : {0, 10240, 3584, 2560, 2048, 1536, 1024}) {
+    int cached = 0, seeded = 0, agree = 0;
+    std::vector<int> seeding;
+    const std::vector<Layer> planned_layers = layers(pinned_mib * kMiB);
+    for (size_t i = 0; i < planned_layers.size(); ++i) {
+      const Layer& l = planned_layers[i];
+      const bool planned = l.cold_in_place();
+      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.copies >= sh.top_k;
+      cached += planned;
+      seeded += seeds;
+      agree += planned == seeds;
+      if (seeds) seeding.push_back(int(i));
+    }
+    check(named == seeding, "slot copies: the plan names the layers the backend seeds (pinned " +
+                                std::to_string(pinned_mib) + " MiB)");
+    std::printf("  slot copies, pinned %" PRIu64 " MiB: %d layers cached, %d seeded\n", pinned_mib, cached, seeded);
+    check(agree == sh.layers, "slot copies: the planner's cached layers are the ones the backend seeds (pinned " +
+                                  std::to_string(pinned_mib) + " MiB)");
+    if (pinned_mib == 10240) check(cached == sh.layers, "slot copies: a pinned budget that holds every copy");
+    if (pinned_mib == 0) check(cached == sh.layers, "slot copies: no cap on pinned memory (budget 0) holds every copy");
+    partly += cached > 0 && cached < sh.layers;
+  }
+  check(partly > 0, "slot copies: a pinned budget that holds some layers' copies caches those");
+
+  // The load's plan: a layer whose cold experts the tier solve spilled in part to pageable memory has no cache, and the
+  // CPU computes its pinned ones where it beats the bus.
+  rig.req.state.host_tiers_fixed = false;
+  int spilled = 0, on_cpu = 0;
+  for (const Layer& l : layers(2816 * kMiB)) {
+    if (l.cold_pinned == 0 || l.cold_pinned == l.cold) continue;
+    ++spilled;
+    on_cpu += l.cpu > 0;
+  }
+  std::printf("  slot copies, the load's plan: %d layers with pageable cold experts, %d of them on the CPU\n", spilled,
+              on_cpu);
+  check(spilled > 0 && on_cpu > 0, "slot copies: a layer the tier solve left pageable cold experts has no cache");
+}
+
+// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first: a layer it
+// leaves fewer residents than a round routes to has no cache (the backend seeds none on it), and its misses are priced as
+// a fixed set's (here the CPU computes them); the layers it leaves enough keep the cache.
+void test_expert_cache_beside_the_dense_ring() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh);
+  WeightBlock& big = rig.tree.children[1].children[0].children[0].weights[0];  // layer 0's mixer
+  check(big.name == "L0 mixer dense", "dense ring: layer 0's mixer weights");
+  big.bytes = 512 * kMiB;  // a ring of two such slots
+  rig.req.state.budgets.device_bytes = 1950 * kMiB;
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.state.decode_stream_all = true;
+  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;
+  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
+  rig.hw.cpu_cold_bit_exact_with_gpu = true;
+  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
+                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.work.allow_host_compute = true;
+  rig.req.state.expert_cache = true;
+  UnifiedPlanner planner;
+  const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), true);
+  check(p.ok && p.manifest, "dense ring: plan ok: " + p.error);
+  if (!p.ok || !p.manifest) return;
+  std::vector<int> residents(size_t(sh.layers), 0), cpu(size_t(sh.layers), 0);
+  for (const auto& o : p.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    residents[size_t(o.owner.index)] += p.resident_keys.count(o.key) != 0;
+    cpu[size_t(o.owner.index)] += p.host_compute_keys.count(o.key) != 0;
+  }
+  int few = 0, enough = 0;
+  bool priced = true;
+  for (int l = 0; l < sh.layers; ++l) {
+    if (residents[size_t(l)] < sh.top_k) {
+      ++few;
+      priced &= cpu[size_t(l)] == sh.experts - residents[size_t(l)];
+    } else {
+      ++enough;
+      priced &= cpu[size_t(l)] == 0;
+    }
+  }
+  std::printf("  expert cache beside the dense ring: %d layers left fewer residents than top_k, %d enough\n", few,
+              enough);
+  check(few > 0 && enough > 0, "dense ring: it leaves some cached layers fewer residents than a round routes to");
+  check(priced, "dense ring: those compute their misses on the CPU, the layers that keep the cache none");
 }
 
 void test_dflash2_host_codebooks_placement() {
@@ -1962,6 +2147,8 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_expert_cache_layout();
+  test_expert_cache_slot_copies();
+  test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
   test_drafter_weights_by_draft_share();

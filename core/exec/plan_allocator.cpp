@@ -477,7 +477,7 @@ void PlanAllocator::clear() {
   invalidate();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
-  expert_cache_live_ = false;
+  expert_cache_live_layers_.clear();
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -1175,10 +1175,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
     return out;
   }
-  expert_cache_live_ = false;
-  if (p.phase == 1 && req.expert_cache && req.api->expert_cache_stats) {
-    flyx_expert_cache_stats cache{};
-    expert_cache_live_ = req.api->expert_cache_stats(req.bmodel, &cache) == 0 && cache.layers > 0;
+  expert_cache_live_layers_.clear();
+  if (p.phase == 1 && req.expert_cache && req.api->expert_cache_layers) {
+    std::vector<flyx_expert_cache_layer> layers;
+    uint32_t n = 0;
+    if (req.api->expert_cache_layers(req.bmodel, nullptr, 0, &n) == 0 && n > 0) {
+      layers.resize(n);
+      if (req.api->expert_cache_layers(req.bmodel, layers.data(), n, &n) != 0) n = 0;
+      layers.resize(std::min<size_t>(n, layers.size()));
+    }
+    for (const flyx_expert_cache_layer& l : layers)
+      if (l.live) expert_cache_live_layers_.push_back(l.layer);
   }
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)

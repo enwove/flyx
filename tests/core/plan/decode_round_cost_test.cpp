@@ -8,6 +8,8 @@
 //   * cold experts on the CPU (ObjectLocation::host_compute) cost what the CPU/GPU split adds past the hot GPU work:
 //     more than every expert resident, less than the hot work plus the cold experts read serially on the CPU;
 //     pinned host reads cost more than resident ones;
+//   * a layer whose rounds bring in the experts they route to (an expert cache) reads them from the device where
+//     neither heat nor a prior names them, else as the placement keeps them;
 //   * dense layers whose MLP the CPU runs cost what the CPU takes for the round's rows (flat while its memory rate
 //     bounds it, then a step up a row), streamed ones what their copies add past the round's other work;
 //   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
@@ -188,6 +190,38 @@ void cold_experts_where_they_live() {
                                                       ms(pinned.ms) + ")");
 }
 
+// A layer whose rounds bring in the experts they route to (an expert cache): with neither heat nor a prior, its cold
+// experts priced as the device's; with either, as the placement keeps them.
+void cache_layers_read_the_device() {
+  const HardwareSpeeds sp = speeds();
+  const Model x = make(), prior = make(95.0, 5.0);
+  const WalkPlan res = resident(x);
+  WalkPlan cold = res;
+  cold.keep[size_t(x.g1)] = Keep::host_read;
+  const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
+  const auto price = [&](const Model& m, const WalkPlan& wp, const ExpertHeatTable* heat, const std::vector<int>* c) {
+    DecodeRoundModel model{&m.m, &wp, nullptr, estimate(), heat, &sp};
+    model.cache_layers = c;
+    return price_decode_round(model, 4, 64);
+  };
+  const DecodeRoundPrice all = price(x, res, nullptr, nullptr), pinned = price(x, cold, nullptr, nullptr);
+  const DecodeRoundPrice served = price(x, cold, nullptr, &cached);
+  check(served.ok && served.ms == all.ms && served.cold_expert_bytes == 0 && pinned.ms > served.ms,
+        "uniform shares on a cached layer: its experts read from the device (" + ms(served.ms) + ", every expert "
+            "resident " + ms(all.ms) + ", without the cache " + ms(pinned.ms) + ")");
+  check(price(x, cold, nullptr, &other).ms == pinned.ms, "another layer's cache: priced as without it");
+  ExpertHeatTable heat;
+  heat.observe_decode(kLayer, std::vector<uint64_t>(kExperts, 50));
+  const DecodeRoundPrice hot = price(x, cold, &heat, &cached);
+  check(heat.has_signal(kLayer) && hot.ms == price(x, cold, &heat, nullptr).ms && hot.cold_expert_bytes > 0,
+        "measured heat on a cached layer: priced as the placement keeps its experts (" + ms(hot.ms) + ")");
+  const WalkPlan prior_res = resident(prior);
+  WalkPlan prior_cold = prior_res;
+  prior_cold.keep[size_t(prior.g1)] = Keep::host_read;
+  check(price(prior, prior_cold, nullptr, &cached).ms == price(prior, prior_cold, nullptr, nullptr).ms,
+        "the model's prior on a cached layer: priced as the placement keeps its experts");
+}
+
 // Eight dense layers of 64 MiB, `off` of them off the device.
 void dense_layers_where_they_run() {
   constexpr int kLayers = 8;
@@ -332,6 +366,7 @@ int main() {
   flyx::test::print_passes = true;
   skewed_experts_read_less();
   cold_experts_where_they_live();
+  cache_layers_read_the_device();
   dense_layers_where_they_run();
   kv_follows_the_step_work();
   drafter_reads_where_they_live();

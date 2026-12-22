@@ -167,6 +167,16 @@ struct RuntimeStateSnapshot {
   // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
+  // With expert_cache, the layers the backend can give it and the room its options leave each
+  // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
+  // not packed yet).
+  struct ExpertCacheLayer {
+    int layer = -1;               // physical
+    int most_slots = 0x7fffffff;  // the most of its residents rounds may replace
+    int fixed_percent = 0;        // the part of its residents, the hottest, that keeps its place
+    bool operator==(const ExpertCacheLayer&) const = default;
+  };
+  std::vector<ExpertCacheLayer> expert_cache_layers;
   // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
   int decode_experts = -1;
   // Concurrent decode sessions the scheduler may batch over a single host_read sweep (1: single-session CLI/bench;
@@ -230,6 +240,10 @@ struct UnifiedPlan {
   // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
   // does not map; 0 without one.
   uint64_t decode_ring_bytes = 0;
+  // A decode plan's physical layers the solve gave the expert cache, ascending: once the plan is published, the
+  // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they
+  // miss to the device.  None for a prefill plan.
+  std::vector<int> expert_cache_layers;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any
   // comparison and the same in every entry (solver, stay, hand plan, first decode round); move_in_ms = move_in.ms.
@@ -380,7 +394,9 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0);
+    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0,
+    // Physical layers whose rounds bring in the experts they route to (a live expert cache): not priced.
+    const std::vector<int>& cache_layers = {});
 
 class UnifiedPlanner {
  public:
@@ -479,6 +495,7 @@ class UnifiedPlanner {
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
     bool expert_cache = false;
+    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers, every field
     int decode_experts = -1;
     int decode_sessions = 1;
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field

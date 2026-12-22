@@ -145,6 +145,9 @@ class UnifiedExecutionLoop {
   // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
   plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work, const DecodeRoutes& prefix,
                                                     const DecodeRoutes& current, double remaining_rounds_cap) const;
+  // Whether the bound decode plan leaves experts off the device only in layers with a live expert cache, whose rounds
+  // bring in the experts they route to: a rebalance has nothing to move, and its routes nothing to tell.
+  bool expert_cache_takes_every_miss() const;
 
   // Stage 5 of the unified loop: push observed ExecutionMetrics asynchronously (rate-limited on decode rounds).
   // A decode round counts as one round here and is pushed only if sample_decode_round grants it.  A caller that asks

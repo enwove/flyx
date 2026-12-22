@@ -2342,6 +2342,16 @@ static int expert_cache_moves(flyx_bmodel* m, flyx_expert_move* moves, uint32_t 
                              [&] { return paged::take_expert_moves(m, moves, capacity, n); });
 }
 
+// The layers that may take the cache, and those the bound decode plan gives it: set by binds, under residency_mu
+// exclusive, read under it shared.
+static int expert_cache_layers(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n) {
+  if (!m) return fail("expert_cache_layers: null model");
+  if (!n || (capacity && !layers)) return fail("expert_cache_layers: missing output");
+  std::shared_lock<std::shared_mutex> residency(m->residency_mu);
+  paged::read_expert_cache_layers(m, layers, capacity, n);
+  return 0;
+}
+
 static int expert_cache_stats(flyx_bmodel* m, flyx_expert_cache_stats* out) {
   if (!out) return fail("expert_cache_stats: missing output");
   return after_expert_rounds(m, "expert_cache_stats", [&] {
@@ -2469,6 +2479,7 @@ const flyx_backend_api kApi = {
     checkpoint_drop,
     expert_cache_moves,   // ABI 142
     expert_cache_stats,
+    expert_cache_layers,
 };
 
 }  // namespace flyx::cuda

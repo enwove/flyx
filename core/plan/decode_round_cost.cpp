@@ -57,6 +57,15 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     if (it != layers.end() && it->second.prior_sum > 0.0) return std::max(0.0, o.prior_heat) / it->second.prior_sum;
     return double(cnt) / double(tot);
   };
+  // A layer whose rounds bring the experts they route to onto the device (cache_layers), with neither heat nor a prior
+  // to say which: its routed experts read from device memory.
+  const auto cache_serves = [&](const ResourceObject& o) {
+    const int p = o.owner.index;
+    const auto it = layers.find(p);
+    return model.cache_layers && !(model.heat && model.heat->has_signal(p)) &&
+           !(it != layers.end() && it->second.prior_sum > 0.0) &&
+           std::find(model.cache_layers->begin(), model.cache_layers->end(), p) != model.cache_layers->end();
+  };
   const auto keep_of = [&](size_t id) { return wp && id < wp->keep.size() ? wp->keep[id] : Keep::resident; };
   const auto on_cpu = [&](size_t id) {
     return model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
@@ -115,7 +124,9 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         const double distinct = full_b * q;
         share_sum += sh;
         out.expert_bytes += distinct;
-        if (on_cpu(id)) {
+        if (cache_serves(o)) {
+          hot_b += distinct;
+        } else if (on_cpu(id)) {
           cold_cpu_b += distinct;
           cold_cpu_experts += double(ec) * q;
           cold_cpu_share += sh;

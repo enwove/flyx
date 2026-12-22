@@ -100,12 +100,15 @@ reads its drafter's parts in place. Where the held layout keeps on the device al
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by its best round's tokens a millisecond (`Engine::layout_rate`): its
 rounds priced on that placement (`plan::price_drafter_reads` beside `plan::price_decode_round`), the tokens a chain
-gives by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). The load weighs the two where it
-decides where the weights go and again once they lie there (the backend says which dense layers its CPU runs only of
-weights it holds: `refresh_cold_layer_caps`), decodes in the better by the guess a session starts from, and keeps the
-other one reachable: every weight either layout leaves off the device gets its host copy, pinned where either reads it
-in place. In the host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their
-acceptance keeps being measured.
+gives by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). Before the load publishes either,
+each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
+(`UnifiedPlan::expert_cache_layers`); once it publishes one, both are priced again on the layers whose caches went live,
+so what the two differ by is where the drafter's weights are. The load weighs the two where it decides where the weights
+go and again once they lie there (the backend says which dense layers its CPU runs only of weights it holds:
+`refresh_cold_layer_caps`), decodes in the better by the guess a session starts from, and keeps the other one reachable:
+every weight either layout leaves off the device gets its host copy, pinned where either reads it in place. In the
+host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps
+being measured.
 
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
@@ -226,12 +229,18 @@ each round). Only a layout to publish learns the exchanges first. A layout solve
 and copies the experts it names back in.
 
 **The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
-bytes the fixed split would have used. It keeps the experts the device holds, so a new reply waits for no copies but
-of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes, of the
-[learned profile](#per-request-plans) or of the model's own priors. The order in which a reply's first rounds give
-slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every other layer is planned
-as it is without the cache. While the bound layout has a cache, a reply makes no mid-decode rebalance: its rounds
-bring in what they route to.
+bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
+(`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` and `expert_cache_static` leave each;
+before, every layer whose experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the
+fixed split, and the others share the rest. It keeps the experts the device holds, so a new reply waits for no
+copies but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
+of the [learned profile](#per-request-plans) or of the model's own priors. The order in which a reply's first rounds
+give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every other layer is
+planned as it is without the cache. A mid-decode rebalance leaves out the layers the bound layout gives a cache:
+their rounds bring in what they route to. The round prices the load seeds once its decode layout is published
+(`plan::price_decode_round`) read a cache layer's routed experts from the device where neither expert heat nor the
+model's priors say which experts its slots will hold: priced on the layout's residents alone, a drafter's wider rounds
+would cost more than plain ones and never run, and the clock corrects only rounds that run.
 
 The backend options `expert_cache_mb`, `expert_cache_static` and `expert_cache_prior`
 ([server options](../server.md#execution-fusion-and-profiling)) size the cache and its policy.

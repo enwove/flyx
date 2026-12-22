@@ -9,6 +9,7 @@
 // (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
 // rounds run from their graph, and so do an MTP reply's with the cache live.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -408,6 +409,14 @@ void graphed(const Model& m, const std::string& what, bool mtp = false) {
                              " without (" + std::to_string(g.held) + " of " + std::to_string(g.room) + " bytes held)";
   std::printf("%s: a reply's rounds: %s\n", what.c_str(), rounds.c_str());
   check(g.from_graph > 0 && g.without_graph == 0, what + ": a reply's rounds from their graph: " + rounds);
+  if (!mtp) return;
+  flyx_expert_cache_layer layers[512];
+  uint32_t n = 0;
+  require(e.api()->expert_cache_layers && e.api()->expert_cache_layers(e.bmodel(), layers, 512, &n) == 0 && n <= 512,
+          what + ": expert_cache_layers");
+  const auto live = std::count_if(layers, layers + n, [](const flyx_expert_cache_layer& l) { return l.live != 0; });
+  check(live > 0, what + ": the reply's layout ran the cache on " + std::to_string(live) + " of " + std::to_string(n) +
+                      " layers");
 }
 
 struct Case {

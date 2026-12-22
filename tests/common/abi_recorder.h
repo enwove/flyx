@@ -714,6 +714,11 @@ inline int expert_cache_stats(flyx_bmodel* m, flyx_expert_cache_stats* out) {
   push("expert_cache_stats", handle("bm", m) + rc(r));
   return r;
 }
+inline int expert_cache_layers(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n) {
+  const int r = real().expert_cache_layers(m, layers, capacity, n);
+  push("expert_cache_layers", handle("bm", m) + rc(r));
+  return r;
+}
 inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   std::string a = handle("bm", m);
   if (req)
@@ -802,6 +807,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(checkpoint_drop);
     FLYX_ABI_RECORD(expert_cache_moves);
     FLYX_ABI_RECORD(expert_cache_stats);
+    FLYX_ABI_RECORD(expert_cache_layers);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

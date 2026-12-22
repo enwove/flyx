@@ -7,6 +7,12 @@
 //     share of the layer's routes is `share` is touched by a row with p = top_k * share / experts and by a round of R
 //     rows with 1 - (1 - p)^R, so only its distinct touched bytes are read (a skewed router reads far fewer distinct
 //     bytes than the uniform touch share a hand-rolled roofline assumes);
+//   * a layer whose rounds bring the experts they route to onto the device (DecodeRoundModel::cache_layers, the
+//     backend's expert cache) without heat or a prior: its routed experts read from device memory.  Uniform shares say
+//     nothing of which experts its slots come to hold, and priced on them its rounds read half their experts over the
+//     bus where the cache finds nine in ten on the device (NemoChonk Nano on an RTX 5090); a round priced above its
+//     cost is not chosen, so the clock never corrects it (RoundCosts), and one priced below is chosen and corrected in
+//     its first rounds;
 //   * cold experts where the placement put them: run on the CPU (ObjectLocation::host_compute) at the CPU/GPU split's
 //     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
 //     not their serial sum), read in place over PCIe from pinned RAM (price_cold_moe_ms: the faster of mapped reads
@@ -47,6 +53,10 @@ struct DecodeRoundModel {
   const ExpertHeatTable* heat = nullptr;     // null or no signal at a layer: the manifest's prior, else uniform
   const HardwareSpeeds* speeds = nullptr;    // must be valid()
   const std::vector<DenseCpuFit>* dense_cpu = nullptr;  // the MLPs the CPU can run (PlanRequest::dense_cpu_fits)
+  // Physical layers whose rounds replace their resident experts by the ones they route to (a live expert cache,
+  // PlanAllocator::expert_cache_live_layers; before a publish, those the solve gave it,
+  // UnifiedPlan::expert_cache_layers); null: none.
+  const std::vector<int>* cache_layers = nullptr;
 };
 
 struct DecodeRoundPrice {

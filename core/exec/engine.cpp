@@ -534,6 +534,22 @@ void Engine::refresh_cold_layer_caps() {
   rebuild_dense_cpu_fits();
 }
 
+// The layers the backend can give the expert cache (flyx_backend_api::expert_cache_layers), once it packed the experts.
+void Engine::refresh_expert_cache_layers() {
+  expert_cache_layers_.clear();
+  if (!expert_cache_) return;
+  std::vector<flyx_expert_cache_layer> layers;
+  uint32_t n = 0;
+  if (api_->expert_cache_layers && api_->expert_cache_layers(bm_, nullptr, 0, &n) == 0 && n > 0) {
+    layers.resize(n);
+    if (api_->expert_cache_layers(bm_, layers.data(), n, &n) != 0) n = 0;
+    layers.resize(std::min<size_t>(n, layers.size()));
+  }
+  for (const flyx_expert_cache_layer& l : layers)
+    expert_cache_layers_.push_back({l.layer, l.most_slots, l.fixed_percent});
+  expert_cache_ = !expert_cache_layers_.empty();
+}
+
 void Engine::rebuild_dense_cpu_fits() {
   dense_cpu_fits_.clear();
   if (placement_.disable_dense_cpu || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
@@ -634,9 +650,17 @@ void Engine::begin_round_prices(int context) {
 void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
                                       const interfaces::ResourceManifest& manifest) {
   begin_round_prices(/*context=*/64);
-  const LayoutRoundPrices seeded = price_layout_rounds(decode_plan, manifest, prices_.at);
+  // The drafter layout entered and the other one both on the layers the published cache serves, so that what
+  // choose_draft_layout weighs between them is where the drafter's weights are, not two sets of cache layers.
+  const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
+  const LayoutRoundPrices seeded = price_layout_rounds(decode_plan, manifest, prices_.at, cache_layers);
   install_round_prices(seeded);
-  if (draft_layouts_apart_) draft_layouts_[draft_share_ > 0.0 ? 1 : 0].prices = seeded;
+  if (draft_layouts_apart_) {
+    const int here = draft_share_ > 0.0 ? 1 : 0;
+    draft_layouts_[here].prices = seeded;
+    if (const plan::UnifiedPlan& other = draft_layouts_[1 - here].plan; other.ok && other.manifest)
+      draft_layouts_[1 - here].prices = price_layout_rounds(other, *other.manifest, prices_.at, cache_layers);
+  }
   if (opt_.verbose) {
     const size_t plain = plain_round();
     const std::vector<double>& ms = prices_.ms;
@@ -647,8 +671,8 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
 }
 
 Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                                      const interfaces::ResourceManifest& manifest,
-                                                      int context) const {
+                                                      const interfaces::ResourceManifest& manifest, int context,
+                                                      const std::vector<int>& cache_layers) const {
   // The target's share of a round: the decode placement's layers priced as the planner prices them
   // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
   // RoundCosts::observe() learns any context growth online.
@@ -664,6 +688,7 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
   round_model.dense_cpu = &dense_cpu_fits_;
+  round_model.cache_layers = &cache_layers;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
@@ -2490,6 +2515,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
 
 plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& request, plan::UnifiedPlan* decode) {
   draft_layouts_apart_ = false;
+  draft_layouts_[0].plan = draft_layouts_[1].plan = {};
   if (!decode->ok || !has_drafter()) return {};
   const int here = request.work.draft_share > 0.0 ? 1 : 0;
   plan::PlanRequest there = request;
@@ -2505,8 +2531,12 @@ plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& requ
     draft_layouts_apart_ = true;
     DraftLayout& held = draft_layouts_[1];
     DraftLayout& in_host = draft_layouts_[0];
-    held.prices = price_layout_rounds(held_plan, *held_plan.manifest, /*context=*/64);
-    in_host.prices = price_layout_rounds(in_host_plan, *in_host_plan.manifest, /*context=*/64);
+    // No layout is published yet: each on the layers its solve gave the expert cache.  Priced without them, a fresh
+    // load's rounds read every cold expert they route to over the bus, a cost both layouts share that hides what the
+    // drafter's place makes them differ by.
+    held.prices = price_layout_rounds(held_plan, *held_plan.manifest, /*context=*/64, held_plan.expert_cache_layers);
+    in_host.prices =
+        price_layout_rounds(in_host_plan, *in_host_plan.manifest, /*context=*/64, in_host_plan.expert_cache_layers);
     held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_);
     in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_);
     const double held_rate = layout_rate(held.prices.ms), read_rate = layout_rate(in_host.prices.ms);
@@ -2521,7 +2551,9 @@ plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& requ
     draft_share_ = double(best);
     std::swap(*decode, other);
   }
-  return draft_layouts_apart_ ? other : plan::UnifiedPlan{};
+  if (!draft_layouts_apart_) return {};
+  draft_layouts_[1 - best].plan = other;  // priced again once a layout is published (seed_unified_round_costs)
+  return other;
 }
 
 bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err) {
@@ -2551,9 +2583,12 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights
   //    session (`session_pinned_keys_`) so prefill/decode transitions never re-tier.
   decode_layout_published_ = false;
   active_resource_phase_ = -1;
-  // Whether the decode rounds may replace the experts a layout keeps on the device (RuntimeStateSnapshot::expert_cache).
+  // Whether the decode rounds may replace the experts a layout keeps on the device (RuntimeStateSnapshot::expert_cache):
+  // a backend that runs the cache answers both of its callbacks.
   flyx_expert_cache_stats cache{};
-  expert_cache_ = api_->expert_cache_stats && api_->expert_cache_stats(bm_, &cache) == 0 && cache.enabled;
+  expert_cache_ = api_->expert_cache_stats && api_->expert_cache_layers &&
+                  api_->expert_cache_stats(bm_, &cache) == 0 && cache.enabled;
+  expert_cache_layers_.clear();  // (any layer whose experts qualify, until they are packed)
   plan::UnifiedPlan pre_decode_plan;
   if (unified_manifest_load_ && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
@@ -2646,6 +2681,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights
     return false;
   }
   take_layout_report(flat, report, /*phase=*/2);
+  refresh_expert_cache_layers();
   for (size_t i = 0; i < flat.objects.size(); ++i) {
     const uint8_t live = actual_host_pageable[i];
     if (live > 1u) continue;
@@ -2705,7 +2741,6 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
       return *err = decode.error.empty() ? "unified decode layout unavailable" : decode.error, false;
     if (!step_work_model_ || !step_work_model_->valid())
       return *err = "unified load did not initialize round costs", false;
-    seed_unified_round_costs(decode, load.resources.shapes.prefill);
   }
   plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
@@ -2715,7 +2750,11 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
   if (opt_.verbose && swap_room > 0)
     log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB",
               double(swap_room) / double(1ull << 20));
-  if (hand_plan_) return enter_hand_prefill(decode, load.binding(), err);
+  if (hand_plan_) {
+    // Priced as solved: the hand plan's prefill pass is entered, no decode layout published.
+    if (unified_manifest_load_) seed_unified_round_costs(decode, load.resources.shapes.prefill);
+    return enter_hand_prefill(decode, load.binding(), err);
+  }
   if (!decode.ok) return true;  // a host backend's rounds were timed: it needs no layout
 
   const auto& placement = load.placement;
@@ -2732,10 +2771,14 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
       ~RestoreDecodePoolFragment() { alloc.set_decode_pool_fragment_bytes(bytes); }
     } restore_frag{plan_allocator_, swap_room};
     if (compact) plan_allocator_.set_decode_pool_fragment_bytes(0);
-    entered = plan_allocator_.prepare(load_allocate_request(decode, work, load.binding()));
+    exec::AllocateRequest request = load_allocate_request(decode, work, load.binding());
+    request.expert_cache = expert_cache_;  // (the publish learns which layers' caches it made live)
+    entered = plan_allocator_.prepare(request);
   }
   if (!entered.ok) return *err = "initial unified decode layout failed: " + entered.error, false;
   active_resource_phase_ = 1;
+  // Priced once published, on the layers its expert cache serves (seed_unified_round_costs).
+  if (unified_manifest_load_) seed_unified_round_costs(decode, load.resources.shapes.prefill);
   return true;
 }
 
@@ -3291,6 +3334,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
     st.expert_cache = expert_cache_;
+    st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
     st.decode_sessions = sessions_.limit() == 0 ? 2 : std::max(1, sessions_.limit());
     st.min_shape_rows = 512;

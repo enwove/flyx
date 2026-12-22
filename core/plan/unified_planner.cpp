@@ -703,6 +703,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
                        (uint64_t(k.single_copy_experts) << 9) | (uint64_t(k.pageable_weights_only) << 10) |
                        (uint64_t(k.decode_streamed_weights) << 11) | (uint64_t(k.decode_stream_all) << 12) |
                        (uint64_t(k.expert_cache) << 13));
+  h = fnv1a_mix(h, k.expert_cache_layers_hash);
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_experts)));
   h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
@@ -879,6 +880,12 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.decode_streamed_weights = req.state.decode_streamed_weights;
   ckey.decode_stream_all = req.state.decode_stream_all;
   ckey.expert_cache = req.state.expert_cache;
+  for (const RuntimeStateSnapshot::ExpertCacheLayer& l : req.state.expert_cache_layers) {
+    if (!ckey.expert_cache_layers_hash) ckey.expert_cache_layers_hash = 14695981039346656037ull;
+    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.layer)));
+    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.most_slots)));
+    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.fixed_percent)));
+  }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
   {
@@ -1254,10 +1261,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // The layers whose residents the rounds may replace by the experts they route to: every expert an object of its own,
-    // all of one size, with its host copy in pinned memory.
-    const auto takes_expert_cache = [&](const std::vector<int>& ids) {
-      if (!req.state.expert_cache || req.work.force_host_compute || req.state.pageable_weights_only || ids.size() < 2)
+    // The layers whose residents the rounds may replace by the experts they route to: one the backend names (any, before
+    // it packed the experts), every expert an object of its own, all of one size, with its host copy in pinned memory.
+    const auto cache_layer = [&](int layer) -> const RuntimeStateSnapshot::ExpertCacheLayer* {
+      static const RuntimeStateSnapshot::ExpertCacheLayer unbounded{};
+      if (req.state.expert_cache_layers.empty()) return &unbounded;
+      for (const auto& l : req.state.expert_cache_layers)
+        if (l.layer == layer) return &l;
+      return nullptr;
+    };
+    const auto takes_expert_cache = [&](int layer, const std::vector<int>& ids) {
+      if (!req.state.expert_cache || req.work.force_host_compute || req.state.pageable_weights_only || ids.size() < 2 ||
+          !cache_layer(layer))
         return false;
       const uint64_t bytes = m.objects[size_t(ids.front())].bytes;
       return std::all_of(ids.begin(), ids.end(), [&](int id) {
@@ -1329,7 +1344,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       // are priced and ranked as without the cache.
       std::unordered_set<int> cache_capable;
       for (const auto& [p, ids] : layer_expert_groups)
-        if (takes_expert_cache(ids)) cache_capable.insert(p);
+        if (takes_expert_cache(p, ids)) cache_capable.insert(p);
       const auto expert_swap_rounds = [&](int layer) {
         return cache_capable.count(layer) != 0 ? 1.0 : double(amort.expert_swap_rounds);
       };
@@ -1424,7 +1439,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       return d;
     };
 
-    std::unordered_set<int> cached_layers;  // of them, those this residency leaves enough experts to replace
+    // Of them, those this residency leaves enough experts to replace, each with the experts a token routes to there.
+    std::unordered_map<int, int> cached_layers;
 
     // The weights the residency placed on the device and what each saves a round per byte held: the order the dense
     // offload below gives them up in when a streaming arena needs their room (least valuable first).
@@ -1783,32 +1799,50 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
         // The gain curves price a fixed set of residents, and may give one layer all of its experts and another none.
         // Where the rounds replace them, a layer's hits follow from how many it holds: the layers share the room the
-        // curves gave them, each the same part of its experts, hottest first.
+        // curves gave them, each the same part of its experts, hottest first.  A layer whose share leaves it fewer
+        // slots than the experts a token routes to (its options' bounds, as the backend seeds them) has no cache: it
+        // keeps what the curves gave it, and the others share the rest.
         {
           struct Share {
             int layer = -1;
+            const RuntimeStateSnapshot::ExpertCacheLayer* cache = nullptr;
             std::vector<int> ids;  // hottest first
             size_t n = 0;
+            int64_t kept = 0;    // residents without a host copy: no slot's
             uint64_t bytes = 0;  // an expert's
           };
           std::vector<Share> shares;
           std::vector<uint8_t> housed(N, 0);
           for (const auto& pi : promoted) housed[size_t(pi.obj_id)] = 1;
-          uint64_t room = 0, all = 0;
           for (const auto& [p, ids] : layer_expert_groups) {
-            if (!takes_expert_cache(ids)) continue;
+            if (!takes_expert_cache(p, ids)) continue;
             Share s;
             s.layer = p;
+            s.cache = cache_layer(p);
             s.bytes = m.objects[size_t(ids.front())].bytes;
             for (int id : ids) {
-              if (wp.keep[size_t(id)] == Keep::resident) continue;
-              s.ids.push_back(id);
-              all += s.bytes;
-              if (housed[size_t(id)]) room += s.bytes;
+              if (wp.keep[size_t(id)] == Keep::resident) ++s.kept;
+              else s.ids.push_back(id);
             }
             shares.push_back(std::move(s));
           }
-          if (room > 0 && room < all) {
+          const auto slots = [](const Share& s) {
+            const int64_t residents = s.kept + int64_t(s.n);
+            return std::min<int64_t>(std::max<int64_t>(0, int64_t(s.n) - residents * s.cache->fixed_percent / 100),
+                                     s.cache->most_slots);
+          };
+          for (size_t layers = 0; layers != shares.size();) {
+            layers = shares.size();
+            uint64_t room = 0, all = 0;
+            for (const Share& s : shares)
+              for (int id : s.ids) {
+                all += s.bytes;
+                if (housed[size_t(id)]) room += s.bytes;
+              }
+            if (room == 0 || room >= all) {
+              shares.clear();
+              break;
+            }
             uint64_t left = room;
             for (Share& s : shares) {
               s.n = size_t(double(room) / double(all) * double(s.ids.size()));
@@ -1819,21 +1853,20 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               ++s.n;
               left -= s.bytes;
             }
-            const bool serves = std::all_of(shares.begin(), shares.end(),
-                                            [&](const Share& s) { return s.n >= size_t(layer_top_k(s.layer)); });
-            if (serves) {
-              double least = std::numeric_limits<double>::infinity();
-              for (const Share& s : shares)
-                for (int id : s.ids) housed[size_t(id)] = 2;  // (the shares')
-              for (const auto& pi : promoted)
-                if (housed[size_t(pi.obj_id)] == 2) least = std::min(least, pi.marginal_density);
-              std::erase_if(promoted, [&](const PromotedItem& pi) { return housed[size_t(pi.obj_id)] == 2; });
-              for (const Share& s : shares) {
-                cached_layers.insert(s.layer);
-                // (Room taken back comes off every layer's coldest experts alike.)
-                for (size_t i = 0; i < s.n; ++i)
-                  promoted.push_back({s.ids[i], least * (1.0 - 0.5 * double(i) / double(s.ids.size()))});
-              }
+            std::erase_if(shares, [&](const Share& s) { return slots(s) < int64_t(layer_top_k(s.layer)); });
+          }
+          if (!shares.empty()) {
+            double least = std::numeric_limits<double>::infinity();
+            for (const Share& s : shares)
+              for (int id : s.ids) housed[size_t(id)] = 2;  // (the shares')
+            for (const auto& pi : promoted)
+              if (housed[size_t(pi.obj_id)] == 2) least = std::min(least, pi.marginal_density);
+            std::erase_if(promoted, [&](const PromotedItem& pi) { return housed[size_t(pi.obj_id)] == 2; });
+            for (const Share& s : shares) {
+              cached_layers.emplace(s.layer, layer_top_k(s.layer));
+              // (Room taken back comes off every layer's coldest experts alike.)
+              for (size_t i = 0; i < s.n; ++i)
+                promoted.push_back({s.ids[i], least * (1.0 - 0.5 * double(i) / double(s.ids.size()))});
             }
           }
         }
@@ -1984,6 +2017,89 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
              req.state.session_resident_keys.count(object_key_of(o)) == 0;
     };
 
+    // A cached layer's residents are its slots only with the pinned host copies they keep, and its cold experts must stay
+    // where the GPU reads them in place (the backend seeds a layer on those alone, paged/expert_cache.cpp).  Once the
+    // host tiers are fixed, the cached layers take that pinned room first, the ones needing the least first, as far as
+    // the pinned budget holds it beside what the tier solve cannot spill to pageable memory (every layer where nothing
+    // caps pinned memory: a budget of 0): their residents keep their copies (keep_host_for_streaming, as the flip below
+    // gives every resident where the budgets hold it), and the tier solve leaves their cold experts pinned.  A layer
+    // left out has no slots and is planned without the cache.  Before (the load's plan), the pack decides which
+    // residents keep a copy, and every one counts.
+    const bool slot_copies_known = req.state.host_tiers_fixed;
+    std::vector<int> slot_copies;
+    std::unordered_set<int> pinned_cold_layers;  // the layers whose cold experts the tier solve keeps pinned
+    const auto keeps_slot_copy = [&](int id) {
+      return !slot_copies_known || (wp.ownership[size_t(id)] == OwnershipPolicy::keep_host_for_streaming &&
+                                    wp.host_tier[size_t(id)] == int8_t(FLYX_RES_HOST_PINNED));
+    };
+    const auto drop_slot_copies = [&](const auto& which) {
+      std::erase_if(slot_copies, [&](int id) {
+        if (!which(id)) return false;
+        wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+        wp.moves_off_device_in_other_phase[size_t(id)] = 0;
+        if (wp.keep[size_t(id)] == Keep::resident) wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+        return true;
+      });
+    };
+    if (slot_copies_known && !cached_layers.empty() && !req.state.single_copy_experts) {
+      const WalkResult base = walk(index, wp, wopt);
+      uint64_t spillable = 0;  // the cold experts' pinned copies, which the tier solve may move to pageable memory
+      for (const ResourceObject& o : m.objects)
+        if (o.kind == ObjectKind::expert_group && wp.keep[size_t(o.id)] == Keep::host_read &&
+            wp.host_tier[size_t(o.id)] == int8_t(FLYX_RES_HOST_PINNED))
+          spillable += HostTierAllocator::round_up_granule(o.bytes, gran_host);
+      struct Need {
+        int layer;
+        uint64_t copies, cold;
+        std::vector<int> ids;  // the residents that take a copy
+      };
+      std::vector<Need> needs;
+      for (const auto& cached : cached_layers) {
+        const int layer = cached.first;
+        const auto git = layer_expert_groups.find(layer);
+        if (git == layer_expert_groups.end()) continue;
+        Need need{layer, 0, 0, {}};
+        bool cold_in_place = true;
+        for (int id : git->second) {
+          const size_t i = size_t(id);
+          const uint64_t bytes = HostTierAllocator::round_up_granule(m.objects[i].bytes, gran_host);
+          if (wp.keep[i] != Keep::resident) {
+            cold_in_place &= wp.keep[i] == Keep::host_read && wp.host_tier[i] == int8_t(FLYX_RES_HOST_PINNED) &&
+                             wp.compute_target[i] != FLYX_RES_COMPUTE_CPU;
+            need.cold += bytes;
+            continue;
+          }
+          const uint64_t key = object_key_of(m.objects[i]);
+          if (req.state.session_resident_keys.count(key) != 0 || req.state.pageable_weight(key) || keeps_slot_copy(id))
+            continue;
+          need.copies += bytes;
+          need.ids.push_back(id);
+        }
+        if (cold_in_place) needs.push_back(std::move(need));
+      }
+      std::sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
+        return a.copies + a.cold != b.copies + b.cold ? a.copies + a.cold < b.copies + b.cold : a.layer < b.layer;
+      });
+      uint64_t pinned = base.host_peak_bytes > spillable ? base.host_peak_bytes - spillable : 0;
+      uint64_t ram = base.host_peak_bytes + base.pageable_bytes;
+      if (wp.moves_off_device_in_other_phase.size() != N) wp.moves_off_device_in_other_phase.assign(N, 0);
+      for (const Need& need : needs) {
+        if (!base.valid || (home_b.pinned_bytes != 0 && pinned + need.copies + need.cold > home_b.pinned_bytes) ||
+            (home_b.ram_bytes != 0 && ram + need.copies > home_b.ram_bytes))
+          break;
+        pinned += need.copies + need.cold;
+        ram += need.copies;
+        pinned_cold_layers.insert(need.layer);
+        for (int id : need.ids) {
+          wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+          wp.moves_off_device_in_other_phase[size_t(id)] = 1;
+          wp.host_pageable[size_t(id)] = 0;
+          wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_PINNED);
+          slot_copies.push_back(id);
+        }
+      }
+    }
+
     if (home_b.pinned_bytes > 0) {
       WalkResult pin_check = walk(index, wp, wopt);
       if (pin_check.valid && pin_check.host_peak_bytes > home_b.pinned_bytes) {
@@ -2021,6 +2137,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (o.bytes == 0 || wp.keep[id] != Keep::host_read || wp.host_pageable[id] != 0) continue;
 
           if (o.kind == ObjectKind::expert_group) {
+            if (pinned_cold_layers.count(o.owner.index) != 0) continue;  // a cached layer's: it stays pinned
             candidate_host_logical += o.bytes;
             const int visits = std::max(1, phys_visit_count[o.owner.index]);
             const double share = expert_obj_share(o);
@@ -2390,6 +2507,42 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
       }
     }
+
+    // The passes after the residency (the decode host split, the dense ring and its pinned fix-up) may take a cached
+    // layer's residents, or leave one of its cold experts where the GPU does not read it in place, or the slots' copies
+    // may not fit the pinned budget after all: the backend seeds no cache on such a layer (paged/expert_cache.cpp), and
+    // its misses are priced as any layer's.  Its residents keep no copy for the cache's sake.
+    if (!slot_copies.empty()) {
+      const WalkResult w = walk(index, wp, wopt);
+      if (!w.valid || (home_b.pinned_bytes != 0 && w.host_peak_bytes > home_b.pinned_bytes))
+        drop_slot_copies([](int) { return true; });
+    }
+    std::erase_if(cached_layers, [&](const std::pair<const int, int>& cached) {
+      const auto& [layer, top_k] = cached;
+      const RuntimeStateSnapshot::ExpertCacheLayer* cache = cache_layer(layer);
+      const auto git = layer_expert_groups.find(layer);
+      if (!cache || git == layer_expert_groups.end()) return true;
+      int64_t residents = 0, candidates = 0;  // (a session's own residents keep no host copy: no slot's)
+      for (int id : git->second) {
+        if (wp.keep[size_t(id)] != Keep::resident) {
+          if (wp.keep[size_t(id)] != Keep::host_read || wp.host_tier[size_t(id)] != int8_t(FLYX_RES_HOST_PINNED) ||
+              wp.compute_target[size_t(id)] == FLYX_RES_COMPUTE_CPU)
+            return true;
+          continue;
+        }
+        ++residents;
+        if (req.state.session_resident_keys.count(object_key_of(m.objects[size_t(id)])) == 0 && keeps_slot_copy(id))
+          ++candidates;
+      }
+      const int64_t slots = std::min<int64_t>(
+          std::max<int64_t>(0, candidates - residents * cache->fixed_percent / 100), cache->most_slots);
+      return residents >= int64_t(git->second.size()) || slots < int64_t(top_k);
+    });
+    drop_slot_copies([&](int id) {
+      return wp.keep[size_t(id)] != Keep::resident || cached_layers.count(m.objects[size_t(id)].owner.index) == 0;
+    });
+    for (const auto& cached : cached_layers) cand.plan.expert_cache_layers.push_back(cached.first);
+    std::sort(cand.plan.expert_cache_layers.begin(), cand.plan.expert_cache_layers.end());
 
     // Only the final pinned groups are eligible. A tier spill can remove every CPU job in a layer.
     const auto cpu_candidate = [&](size_t id) {
@@ -5042,7 +5195,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms, double previous_savings_ms) {
+    double publish_overhead_ms, double previous_savings_ms, const std::vector<int>& cache_layers) {
   RebalanceEval ev;
   if (!cand_plan.ok || !cand_plan.manifest || cur_layers.empty() || cand_plan.layers.empty()) return ev;
   const auto& manifest = *cand_plan.manifest;
@@ -5114,6 +5267,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
   for (const auto& lr : cand_plan.layers) {
     const int p = lr.physical_layer;
     if (p < 0 || lr.total_experts <= 0) continue;
+    if (std::find(cache_layers.begin(), cache_layers.end(), p) != cache_layers.end()) continue;
     auto& layer = layers[p];
     if (!layer.current || layer.groups.empty()) continue;
 

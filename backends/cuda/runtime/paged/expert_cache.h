@@ -78,6 +78,9 @@ bool expert_cache_dirty(const flyx_bmodel* m);
 // flyx_backend_api::expert_cache_moves' and ::expert_cache_stats' second halves, after a sync.
 int take_expert_moves(flyx_bmodel* m, flyx_expert_move* out, uint32_t capacity, uint32_t* n);
 void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out);
+// flyx_backend_api::expert_cache_layers' second half: the layers that take the cache whose options leave them top-k
+// slots (their seeding's refusals but a plan's), in expert layer order.
+void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n);
 
 // Held around the launches of one round, batched round or pass that reads the expert tables while the cache is live:
 // they follow the last other stream's turn on the GPU, whose end that turn recorded on its own stream; this one's end

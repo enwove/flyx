@@ -4593,6 +4593,7 @@ const flyx_backend_api kApi = {
     nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
     nullptr,  // expert_cache_moves: no expert leaves its place
     nullptr,  // expert_cache_stats
+    nullptr,  // expert_cache_layers
 };
 
 }  // namespace

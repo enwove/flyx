@@ -132,10 +132,11 @@ class PlanAllocator {
   // decode residents the next solve keeps are renamed (the backend still holds what it bound); under a prompt pass's
   // plan nothing is.  Returns whether any fact changed.
   bool exchange_residents(const flyx_expert_move* moves, size_t n);
-  // Whether the last decode plan published has a layer whose rounds replace its experts (flyx_expert_cache_stats::
-  // layers, asked after the publish where AllocateRequest::expert_cache): its rounds may move experts, which the core
-  // learns before it plans again.  A prompt pass's plan has none; invalidate() leaves it, as the backend does.
-  bool expert_cache_live() const noexcept { return expert_cache_live_; }
+  // The layers of the last decode plan published whose rounds replace their experts (flyx_expert_cache_layer::live,
+  // asked after the publish where AllocateRequest::expert_cache), physical: their rounds may move experts, which the
+  // core learns before it plans again.  A prompt pass's plan has none; invalidate() leaves them, as the backend does.
+  const std::vector<int>& expert_cache_live_layers() const noexcept { return expert_cache_live_layers_; }
+  bool expert_cache_live() const noexcept { return !expert_cache_live_layers_.empty(); }
 
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes), which the caller's
   // steady decode budget leaves out: prepare() adds it to a decode pass's device budget, both for the layout's hard
@@ -317,7 +318,7 @@ class PlanAllocator {
   // the shared decode weights layout is unchanged; cleared on invalidate(), phase=0, or any decode weight/tier change).
   std::vector<ActiveEntry> active_decode_keys_;
   int active_phase_ = -1;
-  bool expert_cache_live_ = false;  // expert_cache_live()
+  std::vector<int> expert_cache_live_layers_;  // expert_cache_live_layers()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks

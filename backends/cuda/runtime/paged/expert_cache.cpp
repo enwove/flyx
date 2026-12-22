@@ -348,6 +348,20 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->route_reads = c.route_reads;
 }
 
+void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
+  *n = 0;
+  if (!m->paged_weights) return;
+  const PagedWeightsState& st = *m->paged_weights;
+  const ExpertCacheState& c = st.expert_cache;
+  for (size_t li = 0; li < c.layers.size() && li < st.expert_layers.size(); ++li) {
+    const ExpertCacheLayer& l = c.layers[li];
+    const ExpertLayer& el = st.expert_layers[li];
+    if (!l.tables.head || !layer_takes_cache(m, el) || !slots_can_serve(m, c, l, el)) continue;
+    if (*n < capacity) out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), fixed_percent(m), l.live ? 1 : 0};
+    ++*n;
+  }
+}
+
 ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
   ExpertCacheBlocks n;
   if (!m || !m->paged_weights) return n;

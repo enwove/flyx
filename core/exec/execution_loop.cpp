@@ -81,6 +81,7 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.decode_streamed_weights = src.decode_streamed_weights;
   dst.decode_stream_all = src.decode_stream_all;
   dst.expert_cache = src.expert_cache;
+  dst.expert_cache_layers = src.expert_cache_layers;  // (a few entries: the decode layout key's)
   dst.decode_experts = src.decode_experts;
   dst.decode_sessions = src.decode_sessions;
   return dst;
@@ -569,7 +570,12 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   if (!bound() || !ctx_.speeds || !ctx_.expert_heat || ctx_.allocator->active_phase() != 1 ||
       ctx_.allocator->active_layers().empty()) return {};
   const auto held_out = current.since(prefix);
-  if (held_out.empty()) return {};
+  // A layer with a live expert cache: its rounds bring in the experts they route to.
+  const std::vector<int>& cache_layers = ctx_.allocator->expert_cache_live_layers();
+  if (std::all_of(held_out.begin(), held_out.end(), [&](const auto& hits) {
+        return std::find(cache_layers.begin(), cache_layers.end(), hits.first) != cache_layers.end();
+      }))
+    return {};
   plan::ExpertHeatTable preview_heat = *ctx_.expert_heat;
   const auto version = preview_heat.version();
   for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
@@ -589,7 +595,17 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
                                              ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead_ms_, prefix.validated_ms);
+                                             remaining_rounds_cap, publish_overhead_ms_, prefix.validated_ms,
+                                             cache_layers);
+}
+
+bool UnifiedExecutionLoop::expert_cache_takes_every_miss() const {
+  if (!bound() || ctx_.allocator->active_phase() != 1 || !ctx_.allocator->expert_cache_live()) return false;
+  const std::vector<int>& live = ctx_.allocator->expert_cache_live_layers();
+  const std::vector<plan::LayerResidency2D>& layers = ctx_.allocator->active_layers();
+  return !layers.empty() && std::all_of(layers.begin(), layers.end(), [&](const plan::LayerResidency2D& l) {
+    return l.resident_experts >= l.total_experts || std::find(live.begin(), live.end(), l.physical_layer) != live.end();
+  });
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {

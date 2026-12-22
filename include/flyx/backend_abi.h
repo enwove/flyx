@@ -1835,6 +1835,14 @@ typedef struct flyx_expert_cache_stats {
   uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
 } flyx_expert_cache_stats;
 
+/* expert_cache_layers: a MoE layer whose decode rounds may replace the experts a plan keeps on the device. */
+typedef struct flyx_expert_cache_layer {
+  int32_t layer;          /* physical layer: its expert groups' flyx_res_object::owner_index */
+  int32_t most_slots;     /* the most of its residents rounds may replace (INT32_MAX: no bound but the plan's) */
+  int32_t fixed_percent;  /* the percent of its residents, the hottest, that no round replaces */
+  int32_t live;           /* 1: the bound decode plan gives it the cache */
+} flyx_expert_cache_layer;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2122,6 +2130,14 @@ typedef struct flyx_backend_api {
   /* optional (NULL: no expert cache).  The cache's size under the bound decode plan and what its rounds found
    * in it since the model opened.  Waits for the model's rounds.  0 with *out set, negative on error. */
   int (*expert_cache_stats)(flyx_bmodel* m, flyx_expert_cache_stats* out);
+  /* optional (NULL: no layer takes a cache).  The layers whose decode rounds may replace their residents:
+   * those whose experts are an object each, of one size, read through tables its rounds can rewrite, with no adapter,
+   * and whose options leave a slot for each expert a token routes to.  A decode plan gives such a layer the cache where
+   * every expert it leaves off the device is read in place by the GPU from pinned memory and its residents with a
+   * pinned host copy, less fixed_percent of them and at most most_slots, are at least the experts a token routes to.
+   * At most `capacity` into `layers` (NULL with 0), their number in *n; known once the experts are packed (before:
+   * none).  Does not wait for rounds.  0, negative on error. */
+  int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
