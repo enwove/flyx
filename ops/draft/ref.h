@@ -38,7 +38,7 @@
 #include <limits>
 #include <vector>
 
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::ops {

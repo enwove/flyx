@@ -11,7 +11,7 @@
 #include <cstdint>
 
 #include "core/interfaces/hybrid_limits.h"
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 
 #if defined(__CUDACC__)
 #define FLYX_HYBRID_HD __host__ __device__

@@ -57,7 +57,7 @@
 #include <cmath>
 #include <cstdint>
 
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 
 #if defined(__CUDACC__)
 #define FLYX_HD __host__ __device__ __forceinline__
