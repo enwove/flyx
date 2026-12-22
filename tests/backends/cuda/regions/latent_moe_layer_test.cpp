@@ -46,6 +46,7 @@ constexpr int kEveryRow = 12, kLastRow = 40, kRoundRows = 3, kContext = 64;
 struct FfnModel : flyx::test::cpu_ref::OneBlock {
   std::vector<flyx_block> blocks;
   int embed = 0, ffn = 1, head = -1, mlp = -1;
+  int n_experts = 0;  // the FFN block's routed experts: none where it is the MLP alone
 
   flyx_norm none() { return flyx_norm{-1, 0, 0.0, 1e-6}; }
   flyx_norm rms(int n) { return flyx_norm{tensor(n), 0, 0.0, 1e-6}; }
@@ -109,6 +110,7 @@ struct FfnModel : flyx::test::cpu_ref::OneBlock {
 
   FfnModel(bool moe, bool moe_body, bool mlp_body, uint64_t seed, bool mlp_down_zero = false) {
     blocks.resize(moe ? 4 : 3);
+    n_experts = moe ? kExperts : 0;
     head = moe ? 3 : 2;
     mlp = moe ? 2 : 1;
     blocks[size_t(embed)].kind = FLYX_BLOCK_EMBED;
@@ -159,7 +161,7 @@ class Run {
       return;
     }
     if (place_) {
-      error = flyx::test::cpu_ref::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, kExperts},
+      error = flyx::test::cpu_ref::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts},
                                                   &placed_);
       if (!error.empty()) return;
     }
