@@ -4,6 +4,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/residency_solver.h"
+#include "core/plan/sort_value.h"
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 
@@ -70,6 +71,95 @@ void test_prefill_tier_priority_and_ring_selection() {
   CHECK(req.base_pinned_bytes + (8ull << 20) + res.estimated_ring_bytes + res.pinned_assigned_bytes <=
         req.pinned_budget_bytes);
   CHECK(res.pageable_assigned_bytes > 0);
+}
+
+// Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  Neither split may spill an object
+// while it pins a less dense one of the same size, nor depend on the order its candidates come in.
+void test_close_densities_keep_the_densest_pinned() {
+  constexpr int kObjects = 400;
+  constexpr uint64_t kBytes = 4ull << 20;
+  std::vector<HostTierCandidate> cands;
+  for (int id = 0; id < kObjects; ++id) {
+    HostTierCandidate c;
+    c.id = id;
+    c.logical_bytes = kBytes;
+    c.access_bytes_per_pass = kBytes;
+    c.pinned_benefit_ms = (1.0e-9 + 0.3e-12 * double((id * 149) % kObjects)) * double(kBytes);
+    c.first_use_step = id % 7;
+    c.tie_key = id;
+    cands.push_back(c);
+  }
+  const auto density_of = [&](int id) { return (id * 149) % kObjects; };
+  std::mt19937 rng(5);
+  std::vector<uint8_t> decode_first, prefill_first;
+  std::vector<int> order_first;
+  for (int trial = 0; trial < 8; ++trial) {
+    DecodeTierRequest dreq;
+    dreq.num_objects = kObjects;
+    dreq.candidates = cands;
+    dreq.pinned_budget_bytes = kBytes * kObjects / 2;
+    const DecodeTierResult d = HostTierAllocator::solve_decode(dreq);
+    CHECK(d.spilled_count == kObjects / 2);
+    for (int id = 0; id < kObjects; ++id) CHECK((d.is_pageable[size_t(id)] == 0) == (density_of(id) >= kObjects / 2));
+
+    PrefillTierRequest preq;
+    preq.num_objects = kObjects;
+    preq.candidates = cands;
+    preq.pinned_budget_bytes = kBytes * kObjects / 2;
+    const PrefillTierResult p = HostTierAllocator::solve_prefill(preq);
+    CHECK(p.feasible && p.priority_order.size() == size_t(kObjects));
+    for (size_t i = 0; i < p.priority_order.size(); ++i)
+      CHECK(density_of(p.priority_order[i]) == kObjects - 1 - int(i));
+
+    if (trial == 0) {
+      decode_first = d.is_pageable;
+      prefill_first = p.is_pageable;
+      order_first = p.priority_order;
+    }
+    CHECK(d.is_pageable == decode_first);
+    CHECK(p.is_pageable == prefill_first && p.priority_order == order_first);
+    for (size_t i = cands.size(); i > 1; --i) std::swap(cands[i - 1], cands[rng() % i]);
+  }
+}
+
+// Objects one pass pulls equally often save the same a byte, whatever their size, but bytes x rate / bytes rounds
+// differently for each: they still tie, and the larger goes first.
+void test_rounding_does_not_break_a_density_tie() {
+  PrefillTierRequest req;
+  const double ms_per_byte = 1.0 / 12.1e6;
+  double lowest = 1.0, highest = 0.0;
+  for (int id = 0; id < 300; ++id) {
+    HostTierCandidate c;
+    c.id = id;
+    c.logical_bytes = (1ull << 20) + uint64_t((id * 7919) % 300) * 4099;
+    c.access_bytes_per_pass = c.logical_bytes;
+    c.pinned_benefit_ms = double(c.access_bytes_per_pass) * ms_per_byte;
+    c.first_use_step = id;
+    c.tie_key = id;
+    const double density = c.pinned_benefit_ms / double(c.logical_bytes);
+    lowest = std::min(lowest, density);
+    highest = std::max(highest, density);
+    req.candidates.push_back(c);
+  }
+  CHECK(lowest < highest);  // the case is real: the quotients are not all one double
+  req.num_objects = req.candidates.size();
+  req.pinned_budget_bytes = 100ull << 20;
+  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
+  CHECK(res.feasible && res.priority_order.size() == req.candidates.size());
+  for (size_t i = 1; i < res.priority_order.size(); ++i)
+    CHECK(req.candidates[size_t(res.priority_order[i - 1])].logical_bytes >
+          req.candidates[size_t(res.priority_order[i])].logical_bytes);
+}
+
+void test_sort_value() {
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const double v : {1.0e-12, 3.7e-9, 0.004, 1.0, 5.0e8}) {
+    CHECK(sort_value(v) == sort_value(std::nextafter(v, inf)));
+    CHECK(sort_value(v) < sort_value(v * (1.0 + 1e-6)));
+  }
+  CHECK(sort_value(0.0) < sort_value(1.0e-12));
+  CHECK(sort_value(std::numeric_limits<double>::quiet_NaN()) < sort_value(-1.0e30));
+  CHECK(sort_value(1.0e30) < sort_value(inf));
 }
 
 void test_decode_granule_ledger_no_magic_ratios() {
@@ -1255,6 +1345,9 @@ void test_decode_pageable_expert_stage() {
 
 int main() {
   test_prefill_tier_priority_and_ring_selection();
+  test_close_densities_keep_the_densest_pinned();
+  test_rounding_does_not_break_a_density_tie();
+  test_sort_value();
   test_decode_granule_ledger_no_magic_ratios();
   test_ddr5_conservation_roofline_in_price_walk_pass();
   test_native_grouped_indexer_spec();
