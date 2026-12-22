@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 
 namespace flyx::cold_split {
 

@@ -6,10 +6,11 @@ System architecture, repository layout, execution pipeline, memory hierarchy, an
 
 ## 1. Repository Layout and Layer Boundaries
 
-Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together.
+Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together. The CUDA kernels (`backends/cuda/kernels/`) and what they include take the ABI's limits, enums and plain structs from `include/flyx/backend_types.h`, never `backend_abi.h`: a change to the callbacks or the model description recompiles no kernel.
 
 ```text
 include/flyx/         Public C API (flyx.h, version 5) and engine <-> backend ABI (backend_abi.h, version 138)
+                      and the part of it device code shares (backend_types.h)
 core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)

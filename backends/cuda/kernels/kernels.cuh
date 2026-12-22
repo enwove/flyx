@@ -22,7 +22,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/hybrid_mailbox.h"
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 #include "flyx/kv_storage.h"
 
 namespace flyx::cuda {
