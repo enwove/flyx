@@ -166,6 +166,24 @@ void test_main_file(const std::filesystem::path& path) {
     for (size_t i = tail_valid; i < align; ++i)
       if (mf_batch[2 * align + i] != 0) mf_batch_ok = false;
     check(mf_batch_ok, "MappedFile::read_direct_batch matches bytes and zero-fills tail page");
+    // Multi-page coalesced run + invalid argument rejection (null dst, zero length, past EOF).
+    const DirectFile::PageRead mf_coalesced[3] = {
+        {align, mf_batch, align},
+        {2 * align, mf_batch + align, align},
+        {3 * align, mf_batch + 2 * align, align},
+    };
+    check(mf.read_direct_batch(mf_coalesced, 3) &&
+              std::memcmp(mf_batch, data.data() + align, 3 * align) == 0,
+          "MappedFile::read_direct_batch coalesces adjacent pages accurately");
+    const DirectFile::PageRead bad_eof{((kSize / align) + 1) * align, mf_batch, align};
+    const DirectFile::PageRead bad_null{0, nullptr, align};
+    const DirectFile::PageRead bad_zero{0, mf_batch, 0};
+    check(!mf.read_direct_batch(&bad_eof, 1) && !mf.read_direct_batch(&bad_null, 1) &&
+              !mf.read_direct_batch(&bad_zero, 1) && !mf.read_direct_batch(nullptr, 1) &&
+              mf.read_direct_batch(nullptr, 0),
+          "MappedFile::read_direct_batch rejects invalid arguments cleanly");
+    check(!df.read_pages_batch(nullptr, 1, &err) && df.read_pages_batch(nullptr, 0, &err),
+          "DirectFile::read_pages_batch rejects null reqs cleanly and accepts zero count");
     DirectFile::free_aligned(mf_batch);
   }
 

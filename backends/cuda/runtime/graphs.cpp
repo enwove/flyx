@@ -433,6 +433,17 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     if (m->opt.kernels.stage_ahead) forks += 2 * hosted * chunks;
   }
   const size_t gatherable_moe = s.own.gather_rows > 0 ? count_gatherable_moe(m) : 0;
+  // QSA blocks: count_round_graphs captures at kGraphCountCtx (device-resident K/V, 1-stage group select).
+  // Long-context sessions with split-select add 1 kernel per QSA attention block (for rows <= FLYX_MAX_ROWS);
+  // hosted-QSA sessions tile attention at kQsaCacheTile rows and add qsa_flush (+1), qsa_prepare (+4 per tile),
+  // and extra tiled attention+combine (+2 per tile past the first) per hosted QSA attention block.
+  size_t qsa_blocks = 0, qsa_hosted_blocks = 0;
+  for (const Block& blk : m->blocks) {
+    const auto* a = std::get_if<AttnBlock>(&blk);
+    if (!a || a->index_state < 0) continue;
+    ++qsa_blocks;
+    if (a->kv >= 0 && size_t(a->kv) < s.kv.size() && s.kv[size_t(a->kv)].qsa_host()) ++qsa_hosted_blocks;
+  }
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
@@ -487,7 +498,12 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     const bool plan_can_gather = gatherable_moe > 0 && g.counted && (plan->width == 0 || s.own.gather_rows > 1);
     const size_t ungathered =
         plan_can_gather && gatherable_moe > g.gathered_at_count ? gatherable_moe - g.gathered_at_count : 0;
-    const size_t plan_kernels = kernels + ungathered * 10;
+    const int plan_rows = std::max(1, plan->width + 1);
+    const size_t qsa_split_k =
+        (s.index_select_scratch_bytes > 0 && plan_rows <= FLYX_MAX_ROWS) ? qsa_blocks : 0;
+    const size_t qsa_tiles = size_t((plan_rows + kQsaCacheTile - 1) / kQsaCacheTile);
+    const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
+    const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k;
     const size_t plan_forks = forks + ungathered * 3;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;

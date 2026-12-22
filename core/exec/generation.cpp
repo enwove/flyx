@@ -298,6 +298,31 @@ bool Generation::admit(bool wait) {
   s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
+  if (api_->prefetch_inputs && s_->seq() && reused < n_) {
+    // Start Beat 2 token-table read-ahead immediately after request admission (once request_started_ guarantees
+    // request_boundary(0) cleanup on every exit path and the request owns an admitted slot) so disk PLE/embed reads
+    // overlap unified_bind_session(), checkpoint/divergence cut discovery, and UnifiedPlanner::plan().
+    const bool use_unified = e_->unified_loop_available();
+    const int explicit_chunk =
+        req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
+    const std::vector<int> start_cuts =
+        (use_unified && explicit_chunk <= 0) ? std::vector<int>{} : message_cuts(reused);
+    input_prep::PassWindow w;
+    w.pos = reused;
+    w.n = n_;
+    w.align = e_->prefill_align();
+    w.explicit_chunk = explicit_chunk;
+    w.unified = use_unified;
+    if (!use_unified) w.active_chunk = e_->active_prefill_chunk(*s_);
+    w.cuts = start_cuts;
+    w.cut = 0;
+    const int lookahead = input_prep::lookahead_rows(w);
+    if (lookahead > 0) {
+      input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, reused, lookahead);
+      early_prefetched_pos_ = reused;
+      early_prefetched_rows_ = lookahead;
+    }
+  }
   if (e_->unified_loop_available()) unified_bind_session(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
@@ -525,7 +550,13 @@ bool Generation::prefill(bool wait) {
     }
     w.cuts = cuts_;
     w.cut = cut_;
-    input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, pos_, input_prep::lookahead_rows(w));
+    const int lookahead = input_prep::lookahead_rows(w);
+    const bool already_issued = pos_ == early_prefetched_pos_ && lookahead <= early_prefetched_rows_;
+    early_prefetched_pos_ = -1;
+    early_prefetched_rows_ = 0;
+    if (!already_issued) {
+      input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), prompt, pos_, lookahead);
+    }
   }
   flyx_plan* unified_handle = nullptr;
   std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);

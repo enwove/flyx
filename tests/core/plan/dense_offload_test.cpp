@@ -1114,6 +1114,100 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
   }
 }
 
+void test_graph_loss_and_pure_stream_sweep() {
+  // (a) Graph-loss pricing: 1 overflow layer saves ~9 ms on CPU, but losing CUDA graphs costs 12 ms -> graphed
+  // all-host_read wins; 8 overflow layers save ~72 ms >> 12 ms -> CPU still wins; force_cpu still forces CPU.
+  const HardwareSpeeds pcie4 = machine(25.0, 20.0, 60.0, 400.0, /*bit_exact=*/true);
+  {
+    DenseChoiceRequest req;
+    req.objects = {layer_object(0, 0)};
+    req.rows = 1;
+    req.base_serial_ms = 10.0;
+    req.streaming_allowed = true;
+    req.arena_cost_ms = 1.0;
+    req.rest_ring_cost_ms = 0.5;
+    req.graph_loss_ms = 12.0;
+    req.allow_auto_cpu = true;
+    const DenseChoice c = choose_dense_paths(req, pcie4);
+    check(!c.any_cpu && !c.any_streamed && count_path(c, DensePath::host_read) == 1 &&
+              near(c.round_ms, c.host_read_round_ms),
+          "graph_loss_ms: graphed all-host_read beats ungraphed 1-layer CPU when graph_loss outweighs savings");
+
+    DenseChoiceRequest forced = req;
+    forced.force_cpu = true;
+    check(choose_dense_paths(forced, pcie4).path[0] == DensePath::cpu,
+          "graph_loss_ms: force_cpu still forces CPU MLP");
+
+    DenseChoiceRequest many = req;
+    for (int i = 1; i < 8; ++i) many.objects.push_back(layer_object(i, i));
+    const DenseChoice cm = choose_dense_paths(many, pcie4);
+    check(count_path(cm, DensePath::cpu) == 8 && cm.round_ms < cm.host_read_round_ms,
+          "graph_loss_ms: 8 overflow layers amortize graph_loss and still choose CPU");
+  }
+
+  // (b) Pure host_read + streamed sweep beats CPU-poisoned sweep at wide drafted dec_rows = 8:
+  // object 0 has a modest MLP share (so cpu_ms slightly beats host_read_ms, yet rest_dma_ms is heavy), while
+  // object 1 is pageable (must stream) with serial_before_ms hiding its copy when object 0 stays host_read rather
+  // than occupying the ring with its rest copy.
+  {
+    const HardwareSpeeds hw = machine(20.0, 22.0, 60.0, 600.0, /*bit_exact=*/true);
+    DenseChoiceRequest req;
+    DenseOffloadObject o0 = layer_object(0, 0);
+    o0.bytes = 200 * kMiB;
+    o0.cpu.mlp_bytes = 50 * kMiB;
+    o0.serial_before_ms = 0.5;
+    DenseOffloadObject o1 = layer_object(1, 1);
+    o1.pageable = true;
+    o1.serial_before_ms = 25.0;
+    req.objects = {o0, o1};
+    req.rows = 8;
+    req.base_serial_ms = 26.0;
+    req.streaming_allowed = true;
+    req.arena_cost_ms = 0.5;
+    req.graph_loss_ms = 5.0;
+    req.allow_auto_cpu = true;
+    const DenseRates rates = DenseRates::of(hw);
+    const DensePathPrice p0 = price_dense_paths(o0, 8, hw, rates);
+    check(p0.cpu_ms < p0.host_read_ms, "pure stream sweep precondition: o0 cpu_ms < host_read_ms at R=8");
+    const DenseChoice c = choose_dense_paths(req, hw);
+    check(c.path[0] == DensePath::host_read && c.path[1] == DensePath::streamed && !c.any_cpu,
+          "pure host_read+streamed sweep beats CPU-poisoned sweep at wide drafted R=8");
+  }
+
+  // End-to-end UnifiedPlanner: 30B dense model with 3 overflow layers at R=8 on PCIe 5.0 + cold-DRAM CPU picks
+  // graphed all-host_read over ungraphed CPU/streaming once graph_loss_ms is priced.
+  {
+    DenseModel muse = shape30b(uint64_t(255.0 * double(kMiB)));
+    muse.mlp_num = 864;
+    muse.mlp_den = 1000;
+    const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+    const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+    HardwareSpeeds rtx = machine(52.0, 49.7, 60.4, 700.0, /*bit_exact=*/true);
+    rtx.dense_host_read_bytes_per_ms = 34.7e6;
+    DenseRig rig(muse, rtx);
+    // ~13.0 GiB device budget fits ~49/52 dense layers + head, leaving ~3 overflow layers.
+    rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    rig.req.work.allow_host_compute = true;
+    rig.req.work.round_width = 7;
+    rig.req.work.speculation = true;
+    for (int l = 0; l < muse.layers; ++l)
+      rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+    const UnifiedPlan p = rig.solve();
+    check(p.ok, "30B 3-overflow R=8 solves: " + p.error);
+    const Census c = census(p);
+    std::printf("30B 3-overflow R=8: resident %d host_read %d streamed %d cpu %d, %.2f ms\n", c.resident, c.host_read,
+                c.streamed, c.cpu, p.exec_ms);
+    check(c.host_read > 0 && c.cpu == 0 && c.streamed == 0,
+          "30B 3-overflow R=8 keeps graphed all-host_read instead of ungraphed CPU/streaming");
+    rig.req.work.force_host_compute = true;
+    const UnifiedPlan p_forced = rig.solve();
+    check(p_forced.ok, "30B 3-overflow R=8 force_host_compute solves: " + p_forced.error);
+    const Census cf = census(p_forced);
+    check(cf.cpu > 0, "30B 3-overflow R=8 force_host_compute honors forced CPU MLP despite graph_loss_ms");
+  }
+}
+
 int main() {
   test_prices_follow_formulas();
   test_ring_round();
@@ -1133,5 +1227,6 @@ int main() {
   test_head_embed_tight_pinned();
   test_multi_session_keeps_batched_host_read();
   test_muse_30b_mixed_cpu_streamed_overlap();
+  test_graph_loss_and_pure_stream_sweep();
   return flyx::test::finish("dense_offload_test");
 }

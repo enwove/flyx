@@ -5,6 +5,9 @@
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -242,6 +245,103 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
   } else {
     project(down, 1, I, act_ptrs, act_t, rows, out, size_t(ld_out), pool, resolved);
   }
+}
+
+Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stream_bytes) {
+  Q4KPanelRates out{};
+  threads = std::max(1, threads);
+  const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
+  const DenseCpuMlpLayout layout = dense_cpu_mlp_layout(isa);
+  constexpr int kHidden = 4096;
+  constexpr int kBatch = 8;
+  // Raw Q4_K bytes of stacked gate|up [2*I, H] + down [H, I] = 3 * H * I * (144 / 256).
+  const size_t bytes_per_i = 3u * size_t(kHidden / 256) * sizeof(ops::ggml::block_q4_K);
+  const int raw_i = int((stream_bytes + bytes_per_i - 1) / bytes_per_i);
+  const int inter = std::max(1024, ((raw_i + 255) / 256) * 256);
+  const size_t gu_row_bytes = size_t(kHidden / 256) * sizeof(ops::ggml::block_q4_K);
+  const size_t dn_row_bytes = size_t(inter / 256) * sizeof(ops::ggml::block_q4_K);
+  const size_t gu_bytes = size_t(2 * inter) * gu_row_bytes;
+  const size_t dn_bytes = size_t(kHidden) * dn_row_bytes;
+
+  std::vector<uint8_t> raw_gu, raw_down;
+  try {
+    raw_gu.resize(gu_bytes);
+    raw_down.resize(dn_bytes);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
+  ColdPool pool(threads, 200);
+  auto fill_q4k = [&](uint8_t* dst, int rows, int n_sb) {
+    const size_t rb = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
+    const int tasks = std::min(rows, threads * 4);
+    auto range = [&](int t) {
+      const int r0 = int(size_t(rows) * size_t(t) / size_t(tasks));
+      const int r1 = int(size_t(rows) * size_t(t + 1) / size_t(tasks));
+      for (int r = r0; r < r1; ++r) {
+        for (int sb = 0; sb < n_sb; ++sb) {
+          ops::ggml::block_q4_K b{};
+          b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
+          b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
+          std::memset(b.scales, 17, sizeof(b.scales));
+          std::memset(b.qs, 0x5a, sizeof(b.qs));
+          std::memcpy(dst + size_t(r) * rb + size_t(sb) * sizeof(b), &b, sizeof(b));
+        }
+      }
+    };
+    if (threads > 1 && tasks > 1) pool.run(tasks, range);
+    else range(0);
+  };
+  fill_q4k(raw_gu.data(), 2 * inter, kHidden / 256);
+  fill_q4k(raw_down.data(), kHidden, inter / 256);
+
+  DenseCpuMlpLayer layer;
+  try {
+    layer = dense_cpu_mlp_layer(kHidden, inter, raw_gu.data(), nullptr, raw_down.data(), layout, &pool);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
+  if (layout == DenseCpuMlpLayout::panels) {
+    // Free raw weights before timing so resident RAM stays bounded to the repacked panels.
+    std::vector<uint8_t>().swap(raw_gu);
+    std::vector<uint8_t>().swap(raw_down);
+    layer.gate_up = nullptr;
+    layer.down = nullptr;
+  }
+
+  std::vector<float> x, y;
+  DenseCpuMlpScratch scratch;
+  try {
+    x.resize(size_t(kBatch) * size_t(kHidden));
+    y.assign(size_t(kBatch) * size_t(kHidden), 0.f);
+    scratch.ensure(kBatch, kHidden, inter);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
+  for (int m = 0; m < kBatch; ++m)
+    for (int k = 0; k < kHidden; ++k) x[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
+
+  const double raw_bytes = double(gu_bytes + dn_bytes);
+  double best_bw_s = 0.0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto t0 = std::chrono::steady_clock::now();
+    dense_cpu_mlp_run(layer, x.data(), kHidden, 1, y.data(), kHidden, scratch, &pool, isa);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (pass > 0 && (best_bw_s == 0.0 || s < best_bw_s)) best_bw_s = s;
+  }
+  if (best_bw_s > 0.0) out.bw_gbs = raw_bytes / best_bw_s / 1e9;
+
+  double best_comp_s = 0.0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto t0 = std::chrono::steady_clock::now();
+    dense_cpu_mlp_run(layer, x.data(), kHidden, kBatch, y.data(), kHidden, scratch, &pool, isa);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
+  }
+  const double total_flops = 6.0 * double(kHidden) * double(inter) * double(kBatch);
+  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
+  volatile float keep = y[0];
+  (void)keep;
+  return out;
 }
 
 }  // namespace flyx::cuda

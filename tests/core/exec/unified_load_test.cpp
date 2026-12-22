@@ -13,6 +13,7 @@
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/plans.h"
 #include "core/plan/pool_layout.h"
 #include "core/resources/core_ledger.h"
 #include "core/session/session.h"
@@ -706,6 +707,58 @@ int main(int argc, char** argv) {
       const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
       check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,
             "drafter==none yields speculation==false and round_width==0 despite model_->drafters() > 0");
+    }
+
+    // Auto width (-1) uses expected_round_rows - 1 (never hardcoded <= 4): check both Engine auto width and a
+    // DFlash2-shaped drafter ({3, 7, 15} widths / {3, 7, 11, 15} adaptive checkpoints -> round_width 7 > 4).
+    {
+      auto e_auto = std::make_unique<Engine>();
+      EngineOptions auto_opts = o;
+      auto_opts.backend = "cpu_ref";
+      auto_opts.speculative = true;
+      auto_opts.drafter = "mtp";
+      auto_opts.width = -1;
+      auto_opts.backend_options.clear();
+      err.clear();
+      check(e_auto->load(argv[1], auto_opts, &err), "load tiny model with auto width: " + err);
+      const int exp_w = std::max(
+          0, plan::expected_round_rows(e_auto->model(), true, -1, auto_opts.adaptive, auto_opts.draft_trees) - 1);
+      const plan::WorkBatch wb_auto = e_auto->make_unified_work_batch(1, 0, true, 0);
+      check(wb_auto.speculation && wb_auto.round_width == exp_w,
+            "auto decode round_width matches expected_round_rows - 1");
+
+      struct DFlash2StubModel final : interfaces::Model {
+        flyx_model_desc d{};
+        bool seq = false;
+        std::vector<int> cps;
+        const flyx_model_desc& desc() const override { return d; }
+        int drafters() const override { return 1; }
+        const char* drafter_name(int) const override { return seq ? "mtp" : "dflash2"; }
+        const char* drafter() const override { return seq ? "mtp" : "dflash2"; }
+        std::vector<int> draft_widths(int) const override { return {3, 7, 15}; }
+        std::vector<int> adaptive_checkpoints(int) const override { return cps; }
+        bool drafts_sequentially(int) const override { return seq; }
+        int block_drafts(int) const override { return 15; }
+        int trained_ctx() const override { return 16384; }
+        kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::fp8; }
+        std::vector<flyx_node> prefill_program() const override { return {}; }
+        std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+      } dense_df, moe_df, seq_stub;
+      // Dense model + DFlash2: empty adaptive_checkpoints() -> full block width 15 under both adaptive=true and false.
+      // Sparse MoE + adaptive DFlash2: adaptive_checkpoints()={0,1,2,3,5,7,15} -> median checkpoint 3 when
+      // adaptive=true, full block width 15 when adaptive=false.
+      moe_df.cps = {0, 1, 2, 3, 5, 7, 15};
+      seq_stub.seq = true;
+      seq_stub.cps = {3, 7, 11, 15};
+      const int dense_ad = plan::expected_round_rows(dense_df, true, -1, true, false) - 1;
+      const int dense_no_ad = plan::expected_round_rows(dense_df, true, -1, false, false) - 1;
+      const int dense_plain = plan::expected_round_rows(dense_df, false, -1, true, false) - 1;
+      const int moe_ad = plan::expected_round_rows(moe_df, true, -1, true, false) - 1;
+      const int moe_no_ad = plan::expected_round_rows(moe_df, true, -1, false, false) - 1;
+      const int seq_ad = plan::expected_round_rows(seq_stub, true, -1, true, false) - 1;
+      check(dense_ad == 15 && dense_no_ad == 15 && dense_plain == 0 && moe_ad == 3 && moe_no_ad == 15 && seq_ad == 7,
+            "DFlash2 dense yields full block width 15, adaptive sparse MoE yields median checkpoint 3 (15 non-adaptive), "
+            "sequential yields median 7, plain 0");
     }
 
     // Real load with opt.drafter = "none" and cached expert_hybrid option parsing on unified-probe.

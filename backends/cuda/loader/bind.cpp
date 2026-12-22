@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace flyx::cuda {
@@ -72,6 +73,11 @@ backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t s
                                              const BackendOptions& opt) {
   backends::PackedRows::Options io;
   io.io_depth = ple_io_depth(ple, stride, has_read_batch, opt);
+  if (has_read_batch && opt.ple_io_depth <= 0) {
+    // Parallel PrefetchVirtualMemory + mapped page copies scale to ~8 readers on NVMe; small decode rounds still
+    // wake only one reader per kBatchPages pages.
+    io.io_threads = std::clamp<size_t>(std::thread::hardware_concurrency(), 4, 8);
+  }
   if (io.io_depth > 0) io.io_threads = std::min(io.io_threads, io.io_depth);
   return io;
 }
