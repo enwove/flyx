@@ -121,7 +121,8 @@ void layout_and_patches() {
   img.width = 60;
   img.height = 30;
   img.rgb = lcg_image(7, 60, 30);
-  check(a.preprocess(img, 0, &pm, &err), "60 x 30 prepared: " + err);
+  const bool prepared = a.preprocess(img, 0, &pm, &err);
+  check(prepared, "60 x 30 prepared: " + err);
   check(pm.tokens == std::vector<int32_t>{10, 10, 10, 12, 10, 10, 10, 13}, "two rows of three, a break, then the end");
   check(pm.embed_offsets == std::vector<int32_t>{0, 1, 2, 4, 5, 6} && pm.n_embeds == 6, "the [IMG] tokens embed");
   check(pm.n_patches == 24 && pm.patch_dim == 588 && pm.patches.size() == 24u * 588u, "24 patches of 3 x 14 x 14");
@@ -133,7 +134,8 @@ void layout_and_patches() {
   img.width = 84;
   img.height = 56;
   img.rgb = lcg_image(11, 84, 56);
-  check(a.preprocess(img, 0, &pm, &err), "84 x 56 prepared: " + err);
+  const bool tiled = a.preprocess(img, 0, &pm, &err);
+  check(tiled, "84 x 56 prepared: " + err);
   bool same = pm.n_patches == 24;
   for (int n = 0; same && n < pm.n_patches; ++n) {
     const int block = n / 4, by = block / 3, bx = block % 3, my = (n / 2) % 2, mx = n % 2;

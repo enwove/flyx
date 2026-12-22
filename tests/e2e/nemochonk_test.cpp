@@ -190,7 +190,14 @@ Out gen(Session& s, const std::vector<int32_t>& prompt, int n, const SamplingPar
 
 void init(Session& s) {
   std::string err;
-  require(s.init(&err), "a session: " + err);
+  const bool made = s.init(&err);
+  require(made, "a session: " + err);
+}
+
+// A backend call that returns 0, held to it with the error the call left: read after it returns, which a require()
+// whose message calls last_error() does not promise (MSVC builds its arguments right to left, the message first).
+void succeeded(const flyx_backend_api* api, int rc) {
+  if (rc != 0) require(false, api->last_error());
 }
 
 Out fresh(Engine* e, const std::vector<int32_t>& prompt, int n, const SamplingParams& sp = {},
@@ -310,12 +317,12 @@ std::vector<std::vector<float>> pass_ends(Engine* e, const std::vector<int32_t>&
   std::vector<std::vector<float>> ends;
   for (int i = 0; i < T; i += rows) {
     const int n = std::min(rows, T - i);
-    require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, n, &g) == 0, api->last_error());
+    succeeded(api, api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, n, &g));
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
     std::vector<float> logits(size_t(e->model().desc().vocab));
     // CUDA gives a pass's last row alone, cpu_ref every row
-    require(api->logits(s.seq(), e->options().backend == "cuda" ? 0 : n - 1, logits.data()) == 0, api->last_error());
+    succeeded(api, api->logits(s.seq(), e->options().backend == "cuda" ? 0 : n - 1, logits.data()));
     ends.push_back(std::move(logits));
   }
   return ends;
@@ -358,10 +365,11 @@ std::vector<float> round_rows(Engine* e, const std::vector<int32_t>& prompt) {
   for (size_t t = 0; t < prompt.size(); ++t) {
     require(api->rewind(s.seq(), int32_t(t), prompt[t]) == 1, "the prompt's token as a round's input");
     std::string err;
-    require(launch_on(e, plain, s, &g, &err), err);
+    const bool launched = launch_on(e, plain, s, &g, &err);
+    require(launched, err);
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
-    require(api->logits(s.seq(), 0, rows.data() + t * V) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
+    succeeded(api, api->logits(s.seq(), 0, rows.data() + t * V));
   }
   return rows;
 }
@@ -525,11 +533,11 @@ std::vector<float> given_rows(Engine* cpu, const std::vector<int32_t>& sequence,
     in.embeds = given.rows.data() + first * D;
     in.embed_rows = rows.data();
     in.n_embeds = int32_t(rows.size());
-    require(api->prefill_ex(cpu->prefill_plan(), s.seq(), &in, &g) == 0, api->last_error());
+    succeeded(api, api->prefill_ex(cpu->prefill_plan(), s.seq(), &in, &g));
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
     for (int j = 0; j < in.n; ++j)
-      require(api->logits(s.seq(), j, logits.data() + size_t(i + j) * V) == 0, api->last_error());
+      succeeded(api, api->logits(s.seq(), j, logits.data() + size_t(i + j) * V));
   }
   return logits;
 }
@@ -843,13 +851,14 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
   g.top_p = 1;
   auto read = [&]() {
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
     return r;
   };
   {
     std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
     std::string err;
-    require(publish_session_decode_home(s, &err), err);
+    const bool home = publish_session_decode_home(s, &err);
+    require(home, err);
   }
   // Passes of the load's prefill chunk from position `from` to the prompt's end, the last one's token the prefill's.
   auto prefill = [&](int from) {
@@ -857,8 +866,7 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
     for (int i = from; i < at; i += 32) {
       {
         std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-        require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, at - i), &g) == 0,
-                api->last_error());
+        succeeded(api, api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, at - i), &g));
       }
       last = read();
     }
@@ -878,7 +886,8 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
   flyx_plan* plain = plain_round(e);
   auto round = [&](flyx_plan* plan, const flyx_gen_params& gp) {
     std::string err;
-    require(launch_on(e, plan, s, &gp, &err), err);
+    const bool launched = launch_on(e, plan, s, &gp, &err);
+    require(launched, err);
     return read();
   };
   flyx_plan* const mtp = mtp_round(e);
@@ -1028,29 +1037,30 @@ Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds) {
   Trail t;
   auto keep = [&]() {
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
     t.tokens.insert(t.tokens.end(), r.tokens, r.tokens + r.n_tokens);
     const size_t at = t.logits.size();
     t.logits.resize(at + size_t(V));
-    require(api->logits(s.seq(), 0, t.logits.data() + at) == 0, api->last_error());
+    succeeded(api, api->logits(s.seq(), 0, t.logits.data() + at));
   };
   {
     std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
     std::string err;
-    require(publish_session_decode_home(s, &err), err);
+    const bool home = publish_session_decode_home(s, &err);
+    require(home, err);
   }
   for (int i = 0; i < T; i += 32) {
     {
       std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-      require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, T - i), &g) == 0,
-              api->last_error());
+      succeeded(api, api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, T - i), &g));
     }
     keep();
   }
   flyx_plan* plain = plain_round(e);
   for (int r = 0; r < rounds; ++r) {
     std::string err;
-    require(launch_on(e, plain, s, &g, &err), err);
+    const bool launched = launch_on(e, plain, s, &g, &err);
+    require(launched, err);
     keep();
   }
   return t;
@@ -1161,12 +1171,12 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
   g.top_p = 1;
   auto read = [&](int logit_rows) {
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    succeeded(api, api->read(s.seq(), &r));
     out.tokens.insert(out.tokens.end(), r.tokens, r.tokens + r.n_tokens);
     for (int row = 0; row < logit_rows; ++row) {
       const size_t at = out.logits.size();
       out.logits.resize(at + size_t(V));
-      require(api->logits(s.seq(), row, out.logits.data() + at) == 0, api->last_error());
+      succeeded(api, api->logits(s.seq(), row, out.logits.data() + at));
     }
     return r;
   };
@@ -1175,7 +1185,7 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
       std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
       flyx_plan* pass = test::publish_unified_pass(*e, s, at, passes.rows, what);
       out.cold_in_passes = std::min(out.cold_in_passes, cold_layers(e->plan_allocator().active_layers()));
-      require(api->prefill(pass, s.seq(), prompt.data() + at, passes.rows, &g) == 0, api->last_error());
+      succeeded(api, api->prefill(pass, s.seq(), prompt.data() + at, passes.rows, &g));
     }
     read(1);
   }
@@ -1192,7 +1202,7 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
           out.home += " " + std::to_string(l.resident_experts) + "/" + std::to_string(l.total_experts) +
                       (l.dense_on_device ? "" : "*");
       }
-      require(api->launch(plan, s.seq(), &gen) == 0, api->last_error());
+      succeeded(api, api->launch(plan, s.seq(), &gen));
     }
     return read(logit_rows);
   };
@@ -1327,9 +1337,11 @@ GenerateRequest image_request(const FileSet& set, Engine* e, const std::string& 
   interfaces::ImageInput img;
   std::shared_ptr<const vision::CachedVision> cv;
   std::string err;
-  require(vision::load_image_file(set.image, &img, &err), err);
+  const bool read = vision::load_image_file(set.image, &img, &err);
+  require(read, err);
   require(e->has_vision(), what + ": no vision tower");
-  require(e->encode_image(img, e->image_token_budget(img.detail, 1), &cv, &err), what + ": the image: " + err);
+  const bool encoded = e->encode_image(img, e->image_token_budget(img.detail, 1), &cv, &err);
+  require(encoded, what + ": the image: " + err);
   const auto want = c.at("embeds64").get<std::vector<std::vector<double>>>();
   const size_t D = size_t(e->model().desc().hidden);
   require(cv->tokens == ints(c.at("image_tokens")) && cv->embed_offsets == ints(c.at("embed_offsets")) &&
@@ -1373,9 +1385,9 @@ void image_spelled(const FileSet& set, Engine* e, const std::string& what) {
   std::string err;
   Session s(e);
   init(s);
-  require(render_request(e->chat(), e->tokenizer(), text, &rendered, &err) &&
-              prepare_request(*e, s, text, rendered, &prepared, &err),
-          what + ": a raw prompt that spells [IMG]: " + err);
+  const bool prepared_ok = render_request(e->chat(), e->tokenizer(), text, &rendered, &err) &&
+                           prepare_request(*e, s, text, rendered, &prepared, &err);
+  require(prepared_ok, what + ": a raw prompt that spells [IMG]: " + err);
   const int32_t img = e->model().vision()->placeholder_token();
   const auto& p = prepared.gen;
   check(std::count(p.prompt.begin(), p.prompt.end(), img) == 1 && p.media_spans.empty() && p.prompt_embeds.empty() &&
@@ -1398,9 +1410,10 @@ Encoded encoded(Engine* e, int w, int h, const std::string& what) {
   for (int i = 0; i < 3 * w * h; ++i) bytes.push_back(uint8_t(i * 7 + w));
   Encoded out;
   std::string err;
-  require(vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", out.image.get(), &err) &&
-              e->encode_image(*out.image, e->image_token_budget(out.image->detail, 3), &out.rows, &err),
-          what + ": an image of " + std::to_string(w) + " x " + std::to_string(h) + ": " + err);
+  const bool encoded =
+      vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", out.image.get(), &err) &&
+      e->encode_image(*out.image, e->image_token_budget(out.image->detail, 3), &out.rows, &err);
+  require(encoded, what + ": an image of " + std::to_string(w) + " x " + std::to_string(h) + ": " + err);
   return out;
 }
 
@@ -1435,9 +1448,9 @@ void image_chat(const FileSet& set, Engine* e, const std::string& what) {
     std::string err;
     Session s(e);
     init(s);
-    require(render_request(e->chat(), e->tokenizer(), rq, &rendered, &err) &&
-                prepare_request(*e, s, rq, rendered, &prepared, &err),
-            how + ": " + err);
+    const bool prepared_ok = render_request(e->chat(), e->tokenizer(), rq, &rendered, &err) &&
+                             prepare_request(*e, s, rq, rendered, &prepared, &err);
+    require(prepared_ok, how + ": " + err);
     const auto& p = prepared.gen;
     const std::vector<Place> places = {{&user, "[INST]a[IMG]b", "[/INST]"},
                                        {&wide, "[TOOL_RESULTS]W", "[/TOOL_RESULTS]"},

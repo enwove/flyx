@@ -258,7 +258,8 @@ std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t visio
   eo.backend_options = options;
   flyx_device_info info{};
   std::string err;
-  require(open_backend(eo, &r->lib, &r->api, &info, &err), r->name + ": " + err);
+  const bool opened = open_backend(eo, &r->lib, &r->api, &info, &err);
+  require(opened, r->name + ": " + err);
   flyx_open_options oo{};
   oo.max_ctx = 256;
   oo.options = r->options.c_str();
@@ -530,9 +531,12 @@ void tower() {
   check(ad.max_tokens() == 72, "an image at the long edge, 64: 8 x 8 merged tokens and their markers, 72");
   Images im;
   std::string err;
-  require(ad.preprocess(picture(40, 24, 1), 0, &im.a, &err), err);
-  require(ad.preprocess(picture(20, 30, 2), 0, &im.b, &err), err);
-  require(ad.preprocess(picture(100, 60, 3), 30, &im.c, &err), err);
+  const bool whole = ad.preprocess(picture(40, 24, 1), 0, &im.a, &err);
+  require(whole, err);
+  const bool resized = ad.preprocess(picture(20, 30, 2), 0, &im.b, &err);
+  require(resized, err);
+  const bool budgeted = ad.preprocess(picture(100, 60, 3), 30, &im.c, &err);
+  require(budgeted, err);
   check(laid_out(im.a, 5, 3), "40 x 24: 5 x 3 tiles whole, 18 tokens, 15 embeddings at their [IMG] tokens");
   check(laid_out(im.b, 3, 4), "20 x 30: resized up to 3 x 4 tiles (24 x 32), 16 tokens, 12 embeddings");
   const vision::MistralGrid native = ad.grid(100, 60, 0);
@@ -660,9 +664,9 @@ int oracle(const std::string& dir) {
   const std::vector<uint8_t> file = read_bytes(root / "mmproj.gguf");
   ModelFile::Contents contents;
   std::string err;
-  require(modelfile::read_gguf(file.data(), file.size(), (root / "mmproj.gguf").string(), &contents, &err,
-                              false),
-          "mmproj.gguf: " + err);
+  const bool read = modelfile::read_gguf(file.data(), file.size(), (root / "mmproj.gguf").string(), &contents, &err,
+                                         false);
+  require(read, "mmproj.gguf: " + err);
   require(vision::is_pixtral_mmproj(contents.header), "mmproj.gguf: not a Pixtral mmproj");
   std::map<std::string, flyx_tensor_view> views;
   for (const auto& [name, i] : contents.index) views[name] = contents.tensors[i];
@@ -678,7 +682,8 @@ int oracle(const std::string& dir) {
     img.rgb = read_bytes(root / entry.at("rgb").get<std::string>());
     require(img.rgb.size() == size_t(img.width) * size_t(img.height) * 3, "an image's bytes are not its size's");
     PreparedMedia& pm = images.emplace_back();
-    require(m.adapter().preprocess(img, 0, &pm, &err), err);
+    const bool prepared = m.adapter().preprocess(img, 0, &pm, &err);
+    require(prepared, err);
     write_floats(root / ("patches_" + std::to_string(images.size() - 1) + ".f32"), pm.patches);
     out["images"].push_back({{"tokens", pm.tokens},
                              {"embed_offsets", pm.embed_offsets},
