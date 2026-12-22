@@ -23,7 +23,9 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/gemm.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_mxfp4.cuh"
 
 namespace flyx::cuda {

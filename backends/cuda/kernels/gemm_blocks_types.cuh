@@ -39,7 +39,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

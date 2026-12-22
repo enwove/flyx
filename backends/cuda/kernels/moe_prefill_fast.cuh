@@ -1,14 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NVFP4 MoE prefill fast paths (sm_120a, option moe_nvfp4=2): the one-term 4over6 dynamic per-row quantizer, bf16
 // activation rows between a fused gate|up GEMM and the down GEMM, and the explicit one/two-term grouped W4A4 GEMM.
-// Kept apart from kernels.cuh so its callers alone rebuild.
+// Kept apart from launchers/moe.cuh so its callers alone rebuild.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #include "backends/cuda/kernels/expert_groups.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

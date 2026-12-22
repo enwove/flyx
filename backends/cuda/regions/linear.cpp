@@ -6,7 +6,7 @@
 
 namespace flyx::cuda {
 
-// A linear layer's weight [N, K]: bf16, NVFP4 or packed blocks (see kernels/kernels.cuh).
+// A linear layer's weight [N, K]: bf16, NVFP4 or packed blocks (see kernels/launchers/gemm.cuh).
 
 // Packed blocks on the rows staged for them: each run of one block type in the stack computes its columns (two runs
 // in one launch where the kernels have that pair), and adds its columns' bias where there is one.

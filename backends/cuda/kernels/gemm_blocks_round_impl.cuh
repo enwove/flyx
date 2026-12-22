@@ -48,6 +48,9 @@
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
+#include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/gemm_tables.inc"
 
 #ifndef FLYX_TUNE_CANDIDATES

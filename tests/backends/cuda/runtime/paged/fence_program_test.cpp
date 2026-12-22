@@ -2424,9 +2424,9 @@ void background_lane() {
     {
       auto hold = std::make_unique<BackgroundLane::CriticalHold>(&lane);
       lane.submit(jobs.jobs);
-      // Job 0 (high zone) waits behind the hold; the stop arrives meanwhile.
+      // Job 0 (high zone) waits behind the hold until the stop has reached the lane, however late the thread starts.
       std::thread drainer([&] { err = lane.drain(true, &done); });
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      while (!lane.low_zone_stopped()) std::this_thread::yield();
       hold.reset();
       drainer.join();
     }
@@ -2462,7 +2462,7 @@ void background_lane() {
         if (fired.exchange(true)) return;
         drainer = std::thread([&] { e2 = lane.drain(true, &got); });  // the stop, mid-job
         started = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        while (!lane.low_zone_stopped()) std::this_thread::yield();  // the first copy ends once the stop is in
       };
       lane.submit(begun.jobs);
       while (!started.load()) std::this_thread::yield();

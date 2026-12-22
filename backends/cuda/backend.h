@@ -10,7 +10,7 @@
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
 //                       plans: which blocks the kernels take, lower() and running a plan (plan.cpp)
-// The kernels they launch are declared in kernels/kernels.cuh (built by nvcc into a static library).
+// The kernels they launch are declared in kernels/launchers/ (built by nvcc into a static library).
 #pragma once
 
 #include <algorithm>

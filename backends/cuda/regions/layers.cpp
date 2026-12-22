@@ -2456,7 +2456,7 @@ bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cu
          loop_ctrl_up_apply_takes(ctrl_gate, u.w, cur, msg, out, rank, rows, H, L);
 }
 
-// Option loop_ctrl_stack: a prompt pass's controllers of one block together (kernels.cuh LoopPlanes, LoopDown): their
+// Option loop_ctrl_stack: a prompt pass's controllers of one block together (LoopPlanes, LoopDown): their
 // distinct inputs normed once into bf16 planes and their down projections in one launch, then each controller's up
 // projection and apply in a launch of its own (loop_ctrl_up_apply), each controller the bits of its own launches
 // (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat and the scratch's bf16 rows

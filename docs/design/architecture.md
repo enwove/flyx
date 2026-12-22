@@ -6,10 +6,11 @@ System architecture, repository layout, execution pipeline, memory hierarchy, an
 
 ## 1. Repository Layout and Layer Boundaries
 
-Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together.
+Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together. The CUDA kernels (`backends/cuda/kernels/`) and what they include take the ABI's limits, enums and plain structs from `include/flyx/backend_types.h`, never `backend_abi.h`: a change to the callbacks or the model description recompiles no kernel.
 
 ```text
-include/flyx/         Public C API (flyx.h, version 5) and engine <-> backend ABI (backend_abi.h, version 138)
+include/flyx/         Public C API (flyx.h, version 6) and engine <-> backend ABI (backend_abi.h, version 138)
+                      and the part of it device code shares (backend_types.h)
 core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
@@ -47,7 +48,8 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
                       drafters by paradigm: step MTP / KV-shared MTP / EAGLE-4, block DFlash2 / DSpark /
                       DSpine; the model's table of their blocks and a sequence's scratch for them)
   kernels/            CUDA kernels by op family (gemm*, attention*, gdn*, rows, sampling, draft, tree, vision);
-                      kernels.cuh declares all public launchers; common/ holds device.cuh and launch.h
+                      launchers/ declares the public launchers, a header a family, which its kernels include
+                      (kernels.cuh: all of them, for the runtime and the tests); common/ holds device.cuh, launch.h
   regions/            Generic and fused region implementations (layers.cpp, linear.cpp, plan.cpp)
   runtime/            Sequence buffers & VMM KV mapping (state.cpp), CUDA-graph rounds & rollback (runner.cpp),
                       round-graph memory and each session's room for it (graphs.cpp), disk-offloaded vision
@@ -113,7 +115,7 @@ Model execution is cleanly separated into four abstractions:
 1. **Blocks (`flyx_model_desc`, backend ABI `138u`, up from `43u` in v0.2.0):** `models/<arch>/` describes the model purely as data—weight table, per-sequence state table (KV caches, GDN states, ShortConv states, MTP/DSpark hidden rings), and typed blocks (`flyx_block_kind`: `embed`, `attn`, `gdn`, `mlp`, `head`, `mtp`, `dflash2`, `dflash2_layer`, `rel_attn`, `moe`, `dspark`, `dspark_layer`, `dspine`, `dspine_layer`, `eagle4`, `hc`, `ple`, `kv_shared_mtp`, `per_layer_input`, plus `vision_stem`, `vit_attn`, `vit_mlp`, `vision_merge` for `FLYX_PHASE_VISION` multimodal encoders) carrying dimensions, layout flags, and indices. Backends implement block kinds without knowing model names and refuse unsupported blocks at load time. Vision models also expose a model-owned `VisionAdapter` (`core/interfaces/vision.h`, implemented in `models/vision/`) for image preprocessing and 3D MRoPE position generation, while `backends/cuda/` encodes images via `encode_vision` and splices embeddings into prefill via `prefill_ex`. [Unified CUDA loading](weight-offload.md#output-head-memory) budgets the output head at its planned size.
 2. **Program:** `models/<arch>/` emits a flat, backend-neutral node list for prefill and for each drafter/width round (`run block`, `tap residual`, `draft`, `take context`, `accept`, `commit`). `core/plan` lowers the base programs at load. It may lower new prefill plans when a request changes the base width or takes a loan.
 3. **Regions (`backends/cuda/regions/`):** `lower()` maps every node to either a generic op sequence or a registered fused override matching the block shape and row count (e.g., fused producer-to-GEMM staging, 1-kernel GDN rounds for ≤ 8 rows, SwiGLU epilogues). `--backend-opt fusion=0` forces generic implementations; golden tests verify fused == generic. Lowered decode plans are captured once per session as CUDA graphs.
-4. **Ops (`ops/<op>/ref.h` & `backends/cuda/kernels/`):** Every CUDA kernel launcher declared in `kernels/kernels.cuh` has a float64 reference in `ops/<op>/ref.h`, unit tests in `tests/backends/cuda/op_test_*.cu`, and a machine-checked contract row in [docs/design/numerics.md](numerics.md).
+4. **Ops (`ops/<op>/ref.h` & `backends/cuda/kernels/`):** Every CUDA kernel launcher declared in `kernels/launchers/` has a float64 reference in `ops/<op>/ref.h`, unit tests in `tests/backends/cuda/op_test_*.cu`, and a machine-checked contract row in [docs/design/numerics.md](numerics.md).
 
 ---
 

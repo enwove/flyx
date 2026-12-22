@@ -11,7 +11,7 @@
 #include <cuda_fp8.h>
 
 #include "backends/cuda/kernels/common/situ_exact.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
@@ -139,10 +139,6 @@ __device__ __forceinline__ int replay_slot_of(const DevParams* P, int sel) {
     case kSlotLast: return P->last_round % kGdnReplaySlots;
     default: return sel - kSlotExplicit;
   }
-}
-
-__device__ __forceinline__ float* slot_base(const GdnBufs& b, const DevParams* P, int sel) {
-  return b.slot_stride ? b.base + size_t(replay_slot_of(P, sel)) * b.slot_stride : b.base;
 }
 
 __device__ __forceinline__ void unpack8(uint4 raw, float* w) {

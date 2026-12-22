@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstdint>
 
-#include "flyx/backend_abi.h"
+#include "flyx/backend_types.h"
 #include "ops/activation/ref.h"
 
 namespace flyx::ops {

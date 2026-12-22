@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -237,6 +239,63 @@ void test_scope_and_session_binding() {
   CHECK(mr.context == 131072);
   CHECK(mr.session_id == 42);
   CHECK(mr.kv_draft);
+}
+
+// The request every solve starts from takes each of the loop context's inputs, sizes manifests on the bound session's
+// K/V geometry (a manifest request that carries its own keeps it) and gives a hand plan to prompt passes alone.
+void test_plan_request_from_loop_context() {
+  HardwareSpeeds sp;
+  ExpertHeatTable heat;
+  HandPlan hand;
+  std::vector<std::shared_ptr<const SessionKvGeometry>> built;
+  LoopContext ctx;
+  ctx.speeds = &sp;
+  ctx.expert_heat = &heat;
+  ctx.hand_plan_override = &hand;
+  ctx.model_name = "synthetic";
+  ctx.dense_cpu_fits.resize(3);
+  ctx.reusable_tree_manifest = true;
+  ctx.estimate_step_work = [](const ResourceManifest&, int, int, int64_t) {
+    StepWorkEstimate w;
+    w.launch_count = 7;
+    return w;
+  };
+  ctx.budget_for_shape = [](const HandPlanShape& sh) -> std::optional<PrefillBudgets> {
+    return PrefillBudgets{uint64_t(sh.rows), 2, 3};
+  };
+  ctx.build_manifest = [&](const ManifestRequest& mr) {
+    built.push_back(mr.kv_geometry);
+    return ResourceManifest{};
+  };
+
+  auto geometry = std::make_shared<SessionKvGeometry>();
+  geometry->kv_cap = 4096;
+  BoundModelTree bound;
+  bound.session.kv_geometry = geometry;
+  WorkBatch prompt;
+  prompt.rows = 512;
+  prompt.session_id = 9;
+  WorkBatch round = prompt;
+  round.rows = 1;
+  round.is_decode_round = true;
+
+  const PlanRequest pf = make_plan_request(ctx, &bound, prompt), dec = make_plan_request(ctx, &bound, round);
+  for (const PlanRequest* r : {&pf, &dec}) {
+    CHECK(r->bound_model == &bound && r->speeds == &sp && r->expert_heat == &heat);
+    CHECK(r->dense_cpu_fits.size() == 3 && r->model_name == "synthetic" && r->reusable_tree_manifest);
+    CHECK(r->work.session_id == 9);
+    CHECK(r->estimate_step_work(ResourceManifest{}, 0, 1, 1).launch_count == 7);
+    CHECK(r->budget_for_shape(HandPlanShape{64})->device_bytes == 64);
+  }
+  CHECK(pf.work.rows == 512 && !pf.work.is_decode_round && pf.hand_plan_override == &hand);
+  CHECK(dec.work.rows == 1 && dec.work.is_decode_round && !dec.hand_plan_override);
+
+  ManifestRequest own;
+  own.kv_geometry = std::make_shared<SessionKvGeometry>();
+  pf.build_manifest(ManifestRequest{});
+  pf.build_manifest(own);
+  make_plan_request(ctx, nullptr, prompt).build_manifest(ManifestRequest{});
+  CHECK(built.size() == 3 && built[0] == geometry && built[1] == own.kv_geometry && !built[2]);
 }
 
 void test_2d_decode_layout_prioritizes_high_density_layers() {
@@ -4465,6 +4524,7 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
 int main() {
   test_decode_bucket_transitions();
   test_scope_and_session_binding();
+  test_plan_request_from_loop_context();
   test_2d_decode_layout_prioritizes_high_density_layers();
   test_unified_loop_prefill_to_steady_decode_no_horizon();
   test_feedback_queue_bounded_and_ewma();
