@@ -272,6 +272,8 @@ int main(int argc, char** argv) {
     o.dtype = FLYX_DT_GGML_Q8_0;
     o.data = q8.data();
     o.nbytes = q8.size();
+    // its inputs in 8 bits, as a model asks of a GGML block (the default, FLYX_ACT_FORMAT, takes binary16 ones)
+    model.weights[size_t(a.o)].activations = FLYX_ACT_Q8;
     test_model(model, long_tokens, std::string("the out projection in Q8_0") + (bias ? ", an output bias" : ""), false,
                true, {{kLong}, {DsaModel::kBudget, kLong - DsaModel::kBudget}});
   }
