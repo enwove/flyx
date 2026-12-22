@@ -6,8 +6,11 @@
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
 //      context it holds, what a round costs there, whether anything is left off the GPU);
-//   3. SetupSearch takes the first setup that leaves nothing off the GPU, else the best of all quoted.  A block drafter
-//      nobody named stays only where it costs the model nothing on the GPU: the same caches are quoted without it.
+//   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context or
+//      faster rounds) and stops at one that is the best so far, holds the whole context with its block drafters and
+//      leaves nothing off the GPU but the embedding table; else it takes the best of all quoted.  A block drafter
+//      nobody named stays where it costs the model nothing on the GPU (the same caches are quoted without it), or
+//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
@@ -70,6 +73,26 @@ struct PrecisionRecord {
 };
 std::span<const PrecisionRecord> precision_records();
 
+// Drafters' rounds on a model and a text: the tokens a round gives (the drafts accepted and the target's own), as
+// `flyx bench` reports them (tokens_per_round), a round chosen among the drafters and plain decoding every time.
+struct DraftRecord {
+  ModelShape model;
+  std::string_view drafters;  // the drafters loaded, as Model::drafter names them ("dflash2", "mtp+dflash2")
+  double tokens_per_round = 0;
+  std::string_view text;  // what it was measured on ("code", "prose")
+};
+std::span<const DraftRecord> draft_records();
+// The tokens a round of these drafters gives on the model: the least of its records, 0 where none was measured ("":
+// no drafter, a token a round).
+double draft_tokens(const ModelShape& model, std::string_view drafters,
+                    std::span<const DraftRecord> records = draft_records());
+
+// The tokens a round gives with the block drafters offered, and without them (draft_tokens): with 0, the rounds of one
+// of the two were not measured on the model, and the drafters stay only where they cost it nothing.
+struct DraftTokens {
+  double with = 0, without = 1;
+};
+
 struct PrecisionVerdict {
   bool allowed = false;
   bool verified = false;  // on this model at this context
@@ -110,7 +133,8 @@ struct SetupOption {
   LoadSetup setup;
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
   bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
-  bool drafters_offered = false;  // its block drafters stay only where they cost the model nothing (drafters_cost)
+  // its block drafters stay where they cost the model nothing (drafters_cost), or where their measured rounds pay
+  bool drafters_offered = false;
   std::string why;                // the measurement a lossier setup rests on; "" for the first
 };
 std::vector<SetupOption> load_setups(const SetupFacts& facts,
@@ -141,8 +165,8 @@ class SetupSearch {
     kLoad,    // anything else: it does not fit, a wrong option ...
   };
 
-  // ctx: the context asked for (SetupFacts::ctx).
-  SetupSearch(std::vector<SetupOption> options, int ctx);
+  // ctx: the context asked for (SetupFacts::ctx); tokens: a round's with the block drafters offered and without.
+  SetupSearch(std::vector<SetupOption> options, int ctx, DraftTokens tokens = {});
   // What block drafters cost the model on the GPU: a setup `with` them against the same caches `without`, for the
   // log; "" where nothing (a context as long, as many of its positions on the GPU, nothing more read over the link).
   static std::string drafters_cost(const SetupQuote& with, const SetupQuote& without);
@@ -163,9 +187,10 @@ class SetupSearch {
   struct Tried {
     size_t option = 0;
     SetupQuote quote;
-    std::string drafters_cost;  // where its block drafters were left out: what they would have cost
+    std::string drafters;  // where the same caches were quoted without the block drafters: which was taken, and why
   };
   bool beats(const Tried& later, const Tried& best) const;
+  double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
   bool more_to_try() const;
   // Quoted: `tried`, or the setup with the block drafters (drafted_) where they cost the same caches nothing.
   void enter(Tried tried);
@@ -174,6 +199,7 @@ class SetupSearch {
 
   std::vector<SetupOption> options_;
   int ctx_;
+  DraftTokens tokens_;
   State state_ = State::kSearching;
   size_t at_ = 0;  // the option next() gives, options_.size() at the end
   std::vector<Tried> quoted_;

@@ -1152,8 +1152,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     }
   }
   // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
-  // they cost the model nothing on the GPU, against the model without them, which drafts with its MTP layer alone where
-  // it has one.  other_model: the one of the two not in model_.
+  // they cost the model nothing on the GPU, or where their rounds as measured on the model (plan::draft_records) give
+  // more tokens a second, against the model without them, which drafts with its MTP layer alone where it has one.
+  // other_model: the one of the two not in model_.
   const auto block_drafters_of = [](const interfaces::Model& m) {
     std::string names;
     for (int d = 0; d < m.drafters(); ++d)
@@ -1187,7 +1188,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
                                            model_->draft_trees_by_default() && !strata);
   facts.block_drafters_offered = other_model != nullptr;
-  plan::SetupSearch setups(plan::load_setups(facts), facts.ctx);
+  plan::DraftTokens draft_tokens;  // both measured, or neither counts
+  if (other_model) {
+    const double with = plan::draft_tokens(facts.model, model_->drafter());
+    const double without = plan::draft_tokens(facts.model, other_model->drafters() > 0 ? other_model->drafter() : "");
+    if (with > 0 && without > 0) draft_tokens = {with, without};
+  }
+  plan::SetupSearch setups(plan::load_setups(facts), facts.ctx, draft_tokens);
   // The K/V caches' method follows the setup: a tree round reads its context exactly, and 4-bit caches keep no copy.
   const auto configure_kv = [&](bool copy) {
     kv_config_ = {};

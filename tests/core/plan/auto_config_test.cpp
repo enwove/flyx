@@ -257,8 +257,14 @@ void test_search() {
   }
 }
 
-// Block drafters nobody named stay where they cost the model nothing on the GPU, against the same caches without them.
+// Block drafters nobody named stay where they cost the model nothing on the GPU, against the same caches without them,
+// or where their rounds, measured on the model, give more tokens a second.
 void test_block_drafters() {
+  const std::vector<DraftRecord> rounds = {
+      {kModel, "dflash2", 3.6, "code"}, {kModel, "dflash2", 2.9, "prose"}, {kKin, "dflash2", 5, "code"}};
+  check(draft_tokens(kModel, "dflash2", rounds) == 2.9 && draft_tokens(kModel, "mtp+dflash2", rounds) == 0 &&
+            draft_tokens(kOther, "dflash2", rounds) == 0 && draft_tokens(kModel, "", rounds) == 1,
+        "a round's tokens: the least measured on the model with those drafters, a token without one");
   const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false};
   SetupFacts f = facts();
   f.kv_given = true;
@@ -311,6 +317,35 @@ void test_block_drafters() {
                    {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == nvfp4 &&
               s.opened() == 3,
           "a lossier setup the level allows holds them: it drafts with them");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {3.5, 1});
+    check(walk(s, {{fp8, quote(kFull, 20, 40, false, 0, 600 * kMiB)}, {fp8_mtp, quote(kFull, 8, 12, true)}}) == fp8 &&
+              s.opened() == 3 &&
+              s.reason().find("block drafters kept: with them 600 MiB more read over the link a round where the "
+                              "context ends, 3.50 tokens a round in 30.0 ms against 1.00 in 10.0") != std::string::npos,
+          "rounds measured that pay for what they cost the model: kept");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {2, 1});
+    check(walk(s, {{fp8, quote(kFull, 20, 40, false, 0, 600 * kMiB)}, {fp8_mtp, quote(kFull, 8, 12, true)}}) ==
+                  fp8_mtp &&
+              s.reason().find("block drafters left out: with them 600 MiB more") != std::string::npos &&
+              s.reason().find("2.00 tokens a round in 30.0 ms against 1.00 in 10.0") != std::string::npos,
+          "rounds measured that do not pay: left out");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {3.5, 1});
+    check(walk(s, {{fp8, quote(200000, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp,
+          "a shorter context: left out whatever their rounds give");
+  }
+  {
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {1.2, 1});
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == fp8_mtp,
+          "a lossier setup that holds them, its rounds slower in tokens a second: not taken");
   }
   {
     SetupSearch s = search(f);

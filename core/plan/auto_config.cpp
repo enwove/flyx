@@ -21,6 +21,13 @@ constexpr PrecisionRecord kRecords[] = {
     {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},  // Muse-Glimmer-1.5-30B
 };
 
+// Muse-Glimmer-1.5-30B with its DFlash2 drafter: the 256K coding prompt, 512 tokens, the least of the runs (UD-IQ3_XXS
+// with the Q4_K_M drafter on an RTX 5080: 3.28 to 3.57 a round; INT4-Q4_K with its own drafter: RTX 3090 3.68, RTX 4090
+// 5.06, RTX 5090 4.06; NVFP4 on the RTX 5090 3.90).
+constexpr DraftRecord kDraftRecords[] = {
+    {{"muse-glimmer", 6656}, "dflash2", 3.28, "code"},
+};
+
 std::string kv_name(const KvSetup& kv) {
   const char* format = kv.format == KvFormat::nvfp4 ? "NVFP4" : kv.format == KvFormat::fp8 ? "FP8" : "binary16";
   return std::string(format) + " K/V" + (kv.copy ? " in host memory read through a 2-bit copy" : "");
@@ -47,6 +54,17 @@ bool parse_auto_level(std::string_view word, AutoLevel* out) {
 const char* auto_level_name(AutoLevel level) { return level == AutoLevel::kAggressive ? "aggressive" : "default"; }
 
 std::span<const PrecisionRecord> precision_records() { return kRecords; }
+
+std::span<const DraftRecord> draft_records() { return kDraftRecords; }
+
+double draft_tokens(const ModelShape& model, std::string_view drafters, std::span<const DraftRecord> records) {
+  if (drafters.empty()) return 1;
+  double least = 0;
+  for (const DraftRecord& r : records)
+    if (r.model == model && r.drafters == drafters && (least == 0 || r.tokens_per_round < least))
+      least = r.tokens_per_round;
+  return least;
+}
 
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records) {
@@ -113,7 +131,8 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
   return out;
 }
 
-SetupSearch::SetupSearch(std::vector<SetupOption> options, int ctx) : options_(std::move(options)), ctx_(ctx) {}
+SetupSearch::SetupSearch(std::vector<SetupOption> options, int ctx, DraftTokens tokens)
+    : options_(std::move(options)), ctx_(ctx), tokens_(tokens) {}
 
 bool SetupSearch::more_to_try() const {
   return std::any_of(options_.begin() + std::ptrdiff_t(std::min(at_ + 1, options_.size())), options_.end(),
@@ -145,14 +164,20 @@ std::string SetupSearch::drafters_cost(const SetupQuote& with, const SetupQuote&
   return "";
 }
 
+double SetupSearch::tokens_a_ms(const Tried& t) const {
+  const double ms = mean_ms(t.quote);
+  return ms > 0 ? (options_[t.option].setup.block_drafters ? tokens_.with : tokens_.without) / ms : 0;
+}
+
 bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const double ctx = later.quote.ctx, held = best.quote.ctx;
   if (ctx > held * (1 + kLongerCtx)) return true;
   if (held > ctx * (1 + kLongerCtx)) return false;
-  // Block drafters kept cost the model nothing (drafters_cost), and a round with them is no round without them: the
-  // one that drafts with them.
+  // A round with the block drafters is no round without them: the one that gives more tokens a second, and where their
+  // rounds were not measured, the one that drafts with them (kept, they cost the model nothing).
   const bool drafts = options_[later.option].setup.block_drafters;
-  if (drafts != options_[best.option].setup.block_drafters) return drafts;
+  if (drafts != options_[best.option].setup.block_drafters)
+    return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : drafts;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
   return ms > 0 && ms < least * (1 - kFasterRound);
 }
@@ -194,8 +219,20 @@ bool SetupSearch::take(const SetupQuote& quote) {
 
 void SetupSearch::enter(Tried tried) {
   if (drafted_) {  // `tried` holds the same caches without the block drafters
-    tried.drafters_cost = drafters_cost(drafted_->quote, tried.quote);
-    if (tried.drafters_cost.empty()) tried = *drafted_;
+    const std::string cost = drafters_cost(drafted_->quote, tried.quote);
+    const bool shorter = drafted_->quote.ctx * (1 + kLongerCtx) < tried.quote.ctx;
+    const std::string rates = text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens_.with,
+                                   mean_ms(drafted_->quote), tokens_.without, mean_ms(tried.quote));
+    if (cost.empty()) {
+      tried = *drafted_;
+    } else if (!shorter && tokens_.with > 0 && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound)) {
+      const std::string why = "block drafters kept: with them " + cost + rates;
+      tried = *drafted_;
+      tried.drafters = why;
+    } else {
+      tried.drafters = "block drafters left out: with them " + cost +
+                       (tokens_.with > 0 ? rates : std::string(", their rounds not measured on the model"));
+    }
     drafted_.reset();
   }
   quoted_.push_back(std::move(tried));
@@ -245,7 +282,7 @@ std::string SetupSearch::reason() const {
   const Tried& best = quoted_[best_];
   std::string line = setup_name(options_[best.option].setup) + " (" + quote_text(best) + ")";
   if (!options_[best.option].why.empty()) line += ", " + options_[best.option].why;
-  if (!best.drafters_cost.empty()) line += ", block drafters left out: with them " + best.drafters_cost;
+  if (!best.drafters.empty()) line += ", " + best.drafters;
   for (size_t i = 0; i < quoted_.size(); ++i)
     if (i != best_) line += "; " + setup_name(options_[quoted_[i].option].setup) + ": " + quote_text(quoted_[i]);
   if (!left_out_.empty()) line += "; " + left_out_;
