@@ -67,6 +67,12 @@ inline int window_ring_room(int ring, int sink, int64_t window) {
 // Whether rings of that room still hold what a checkpoint at `pos` keeps of them once the rows up to `end` (one past
 // the last) are written.
 inline bool window_ring_keeps(int64_t pos, int room, int64_t end) { return end <= pos + room; }
+// How many of the `left` page-locked blocks that such a copy, and those due before it, still need are made beside a
+// round, where a round keeps `kept` rows and `rows_left` more may be written before the copy is due: the round's share
+// of them, so none until it takes one a round to have them all by then, for the reply may end before.
+inline int late_blocks_due(int left, double kept, int64_t rows_left) {
+  return double(rows_left) <= kept ? left : int(left * kept / double(rows_left));
+}
 
 // The slots of a ring that hold positions [lo, lo + n) past its sink (KvRef::slot_of), n no more than the ring's
 // slots past the sink: one run of slots, or two where the positions wrap.

@@ -1274,9 +1274,9 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> gather_flips{0};
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
-  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
-  // close_model's verbose report.
-  std::atomic<uint64_t> late_copies{0};
+  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy, late_ahead), and the rings
+  // of them copied beside a round (late_ahead), counted for close_model's verbose report.
+  std::atomic<uint64_t> late_copies{0}, late_beside{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Submissions keep this shared until every reader has been enqueued. The
@@ -1566,7 +1566,7 @@ struct flyx_seq {
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
   float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
-  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c][0])
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_blocks[c][0])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
@@ -1692,6 +1692,7 @@ struct flyx_seq {
   // hidden ring (the MTP and DSpark drafters' input, its last kHring rows).
   bool holds_position(int pos) const;
   double round_wait_us = 0;            // moving average of the waits for round results
+  double round_kept = 1;               // moving average of the rows a round committed
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -1746,6 +1747,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
+    if (late_st) cudaStreamSynchronize(late_st);
     if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1791,6 +1793,7 @@ struct flyx_seq {
     for (auto& e : qsa_stage_free)
       if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(qsa_stage_side);
+    if (late_st) cudaStreamDestroy(late_st);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -1833,21 +1836,24 @@ struct flyx_seq {
   // upfront for budgeting, allocated on first checkpoint(c) so sessions that never fill all slots avoid
   // pinning hundreds of MB of host RAM at session creation.
   size_t ckp_slot_bytes = 0;  // a slot's most (checkpoint_slot_bytes)
-  struct CkpArena {
+  struct CkpBlock {
     unsigned char* at = nullptr;
     int positions = -1;  // the furthest checkpoint it has room for; -1: not laid out yet
   };
-  CkpArena ckp_arena[FLYX_CHECKPOINTS][2]{};  // CkpPart::now's, CkpPart::late's (ensure_checkpoint_slot)
+  std::vector<CkpBlock> ckp_blocks[FLYX_CHECKPOINTS];  // runtime/runner.cpp: checkpoint_blocks
   // A checkpoint whose rings' sinks and windows are still the rings' alone (runtime/runner.cpp: late_*): checkpoint()
   // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
   // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +
   // ckp_room is written (window_ring_keeps: the rounds and passes from pos write the slots past the window) or one
-  // before pos, and no launch writes there while it is still to copy (late_before).
+  // before pos, and no launch writes there while it is still to copy (late_before).  The rings before `next` (kv's
+  // index) are in the slot already: copied beside the last rounds (late_ahead), on late_st.
   struct LateCopy {
     bool on = false;
     int pos = 0;
+    int next = 0;
   };
   LateCopy ckp_late[FLYX_CHECKPOINTS]{};
+  cudaStream_t late_st = nullptr;  // late_ahead's copies: beside the round on `st`, waited for where they are made
   // The rows every ring a checkpoint copies late holds beside its sink and its window (the fewest of them); -1: no
   // such ring.  Without one, or with a ring that has no room (0), every checkpoint is copied whole at once.
   int ckp_room = -1;
