@@ -32,8 +32,9 @@
 //   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
 //                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too;
 //   test_offload   CUDA, gate 4 across residency, in a run of its own: the experts read in place from host memory
-//                  (expert_path=mapped) and in paged groups, in prompt passes and in rounds, give the resident ones'
-//                  tokens, logits and MTP rounds bit for bit;
+//                  (expert_path=mapped) and in paged groups, and the dense and head weights streamed, in prompt passes
+//                  and in rounds, give the resident ones' tokens, the logits of each pass's last row and of the rounds,
+//                  and the MTP rounds bit for bit, each pass placed as its rules ask;
 //   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
@@ -1141,13 +1142,29 @@ int cold_layers(const std::vector<plan::LayerResidency2D>& layers) {
   return cold;
 }
 
+// Whether a placement's rules put experts off the device.
+bool cold_layers_asked(const Json& rules) {
+  for (const Json& r : rules)
+    if (r.at("kind") == "expert_group" && r.at("keep") != "resident") return true;
+  return false;
+}
+
 constexpr uint64_t kGranule = 2u << 20;   // the pages the device's pool maps
 constexpr uint64_t kRoomy = 1u << 30;     // holds the tiny model whole, whatever else is on the device
 
-// publish_session_decode_home for rounds of session s up to position `at`, the decode layout solved for `*device_bytes`
-// of device memory: raised, a granule at a time, to the least above it that a layout fits in.
-exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes) {
+// The budgets home_within raised past: those the planner fit no decode layout in, and those whose layout it fit but
+// the backend's enter_decode refused (the planner's peak below the device pool's).
+struct Refused {
+  int planner = 0, backend = 0;
+};
+
+// publish_session_decode_home for rounds of session s up to position `at`, as a request's decode home is published
+// (Generation::ensure_decode_home: the prompt's prefill plans released first), the decode layout solved for
+// `*device_bytes` of device memory: raised, a granule at a time, to the least above it that a layout fits in, each
+// budget refused on the way counted in `refused`.
+exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes, Refused* refused) {
   Engine& e = *s.engine();
+  if (e.generations() <= 1) e.release_unified_prefill_plans();
   exec::LoopContext ctx = e.make_unified_loop_context(s.plan_session_id());
   ctx.snapshot_state = [live = ctx.snapshot_state, device_bytes](const plan::WorkBatch& work) {
     plan::RuntimeStateSnapshot state = live(work);
@@ -1161,7 +1178,10 @@ exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes) {
       unified_session_work_batch(e.make_unified_work_batch(1, at, /*is_decode_round=*/true, s.plan_session_id()),
                                  loop.bound_model().session.kv_geometry.get(), s.capacity());
   exec::PreparedStep step = loop.prepare_step(work);
-  for (; !step.ok && *device_bytes < kRoomy; step = loop.prepare_step(work)) *device_bytes += kGranule;
+  for (; !step.ok && *device_bytes < kRoomy; step = loop.prepare_step(work)) {
+    ++(step.failure == exec::PrepareFailure::rejected ? refused->planner : refused->backend);
+    *device_bytes += kGranule;
+  }
   if (step.ok) e.note_resource_phase(step.allocated.phase);
   return step;
 }
@@ -1175,6 +1195,8 @@ struct Placed {
   int cold_in_passes = std::numeric_limits<int>::max(), cold_in_rounds = 0;  // layers with experts off the device
   uint64_t held = 0;                                                         // what the rounds' layout holds on it
   std::string home;  // the rounds' layout for the messages: the experts resident a layer, * its dense weights are not
+  plan::UnifiedPlan first_pass;  // the plan the first pass ran under
+  Refused refused;               // the budgets the rounds' layout was raised past
 };
 
 // The passes under the engine's hand plan, then the rounds under the first decode layout from `device_bytes` up
@@ -1202,7 +1224,9 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
   for (int at = 0; at < T; at += passes.rows) {
     {
       std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-      flyx_plan* pass = test::publish_unified_pass(*e, s, at, passes.rows, what);
+      exec::PreparedStep published;
+      flyx_plan* pass = test::publish_unified_pass(*e, s, at, passes.rows, what, -1, &published);
+      if (at == 0) out.first_pass = published.plan;
       out.cold_in_passes = std::min(out.cold_in_passes, cold_layers(e->plan_allocator().active_layers()));
       succeeded(api, api->prefill(pass, s.seq(), prompt.data() + at, passes.rows, &g));
     }
@@ -1212,7 +1236,7 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
   auto round = [&](flyx_plan* plan, const flyx_gen_params& gen, int logit_rows) {
     {
       std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-      const exec::PreparedStep home = home_within(s, T + 64, &device_bytes);
+      const exec::PreparedStep home = home_within(s, T + 64, &device_bytes, &out.refused);
       require(home.ok, "the rounds' home: " + home.error);
       if (out.home.empty()) {
         out.cold_in_rounds = cold_layers(home.plan.layers);
@@ -1255,22 +1279,64 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
   return out;
 }
 
+// What a placement's rules (test::PlacementPlan's: experts in groups of 8, a later rule over an earlier one) make of
+// the plan its first pass runs under, empty where it holds: the hand plan, layer by layer where asked; each MoE
+// layer's experts all resident, none, or the one group kept; each layer's dense weights and the head's on the device
+// or streamed; experts off the device read in place from host memory (mapped: host_read) or streamed (paged).
+std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, bool layer_by_layer) {
+  constexpr int kGroup = 8;
+  bool experts_off = false, one_group = false, mapped = false, dense = false, head = false;
+  for (const Json& r : rules) {
+    const std::string kind = r.at("kind"), keep = r.at("keep");
+    if (kind == "expert_group" && keep == "resident") {
+      one_group = true;
+    } else if (kind == "expert_group") {
+      experts_off = true;
+      mapped = keep == "host_read";
+    }
+    dense = dense || kind == "dense_weights";
+    head = head || kind == "head_weights";
+  }
+  if (!p.manual_origin) return "not the hand plan";
+  if ((p.shape.order == interfaces::ManifestOrder::layer_by_layer) != layer_by_layer)
+    return layer_by_layer ? "pass by pass" : "layer by layer";
+  if (p.layers.size() < 3) return "no layers";
+  if (p.layers.back().dense_on_device == head) return head ? "the head on the device" : "the head streamed";
+  for (size_t i = 1; i + 1 < p.layers.size(); ++i) {  // layers[0]: the embedding; the last: the head
+    const plan::LayerResidency2D& l = p.layers[i];
+    const std::string layer = "layer " + std::to_string(i - 1) + ": ";
+    if (l.dense_on_device == dense) return layer + "its dense weights " + (dense ? "on the device" : "streamed");
+    const int want = l.total_experts == 0 || !experts_off ? l.total_experts : one_group ? kGroup : 0;
+    if (l.resident_experts != want)
+      return layer + std::to_string(l.resident_experts) + " of " + std::to_string(l.total_experts) +
+             " experts resident, not " + std::to_string(want);
+  }
+  if (mapped == p.host_read_keys.empty()) return mapped ? "no object read in place" : "objects read in place";
+  return {};
+}
+
 // Gate 4 across residency: with the routed experts mapped (expert_path=mapped: read in place from host memory) and in
-// paged groups that the prompt's passes stream, the tokens and one chunking's logits are the resident experts' bit for
-// bit, in passes and in rounds, and so are the MTP's rounds.  Pass by pass beside the MTP, and layer by layer without
-// it (a pass the MTP takes whole); the rounds under decode layouts that hold every expert, about half of the device
-// memory those take, and as little as a layout can.  Experts in pageable memory (the plan's host tier for the passes,
-// as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a layout little
-// to save beside the stage its rounds copy them through: their rounds find experts off the device in some of the
-// set's layouts, not in each.
+// paged groups that the prompt's passes stream, and with the dense and head weights streamed beside resident experts,
+// the tokens and one chunking's logits (each pass's last row, every round's rows) are the resident experts' bit for
+// bit, in passes and in rounds, and so are the MTP's rounds.  Each first pass runs under its hand plan, placed as its
+// rules ask (placement_refusal).  Pass by pass beside the MTP, and layer by layer without it (a pass the MTP takes
+// whole); the rounds under the decode layouts found from budgets that hold every expert (whose rounds then keep every
+// expert on the device), from about half of the device memory those take (the bits alone), and from as little as a
+// layout can (experts off the device where the passes put them off).  Experts in pageable memory (the plan's host tier
+// for the passes, as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a
+// layout little to save beside the stage its rounds copy them through: their rounds find experts off the device in
+// some of the set's layouts, not in each.  The budgets each layout was raised past are printed: those the planner
+// found no layout in, and those whose layout the backend's enter_decode refused.
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
   const Json pageable = {{"kind", "expert_group"}, {"keep", "streamed"}, {"host", "pageable"}};
   const Json one = {{"kind", "expert_group"}, {"parts", {0}}, {"keep", "resident"}};
   const Json dense = {{"kind", "dense_weights"}, {"keep", "streamed"}};
+  const Json head = {{"kind", "head_weights"}, {"keep", "streamed"}};
   const Residency placements[] = {
       {"resident", ""},
+      {"resident, the dense and head weights streamed", "", Json::array({dense, head})},
       {"mapped", "expert_path=mapped", Json::array({host})},
       {"mapped but for a group a layer, the dense weights streamed", "expert_path=mapped",
        Json::array({dense, host, one})},
@@ -1312,20 +1378,31 @@ void test_offload(const FileSet& set) {
           continue;
         }
         check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
+        const bool experts_off = cold_layers_asked(r.rules);
         std::string homes;
         for (const uint64_t from : {kRoomy, want.held / 2, kGranule}) {
           const Placed got = placed(e.get(), prompt, passes, from, what);
           const std::string home = what + ", rounds on" + got.home;
           homes += " [" + got.home.substr(1) + "]";
+          if (got.refused.planner + got.refused.backend > 0)
+            std::printf("%s: from %llu bytes, %d budgets without a layout, %d layouts enter_decode refused\n",
+                        home.c_str(), static_cast<unsigned long long>(from), got.refused.planner,
+                        got.refused.backend);
+          const std::string placement = placement_refusal(r.rules, got.first_pass, passes.sub_rows > 0);
+          check(placement.empty(), home + ": its passes placed as its rules ask" +
+                                       (placement.empty() ? "" : " (" + placement + ")"));
           size_t differ = got.logits.size() != want.logits.size(), rounds = 0;
           for (size_t i = 0; i < got.logits.size() && i < want.logits.size(); ++i)
             differ += std::memcmp(&got.logits[i], &want.logits[i], sizeof(float)) != 0;
           for (size_t i = 0; i < got.drafted.size() && i < want.drafted.size(); ++i)
             rounds += same_round(got.drafted[i], want.drafted[i]);
           pageable_cold += from_pageable && got.cold_in_rounds > 0;
-          check(got.cold_in_passes > 0 && (from == kRoomy   ? got.cold_in_rounds == 0
-                                           : from == kGranule ? got.cold_in_rounds > 0 || from_pageable
-                                                              : true),
+          // Its rounds: every expert on the device given room for them; from a granule, some off it (but where they
+          // are pageable: see above); from half the room, wherever the layout found puts them.
+          check((got.cold_in_passes > 0) == experts_off &&
+                    (from == kRoomy     ? got.cold_in_rounds == 0
+                     : from == kGranule ? got.cold_in_rounds > 0 || from_pageable || !experts_off
+                                        : true),
                 home + ": placed as asked (" + std::to_string(got.cold_in_passes) +
                     " layers with experts off the device in its passes, " + std::to_string(got.cold_in_rounds) +
                     " in its rounds)");
