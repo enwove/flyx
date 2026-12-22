@@ -15,7 +15,9 @@ __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
 }
 // The inits before it are seen by the block's other threads and by the copies' proxies.
 __device__ __forceinline__ void mbar_init_fence() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
 }
 // One arrival (release).
 __device__ __forceinline__ void mbar_arrive(uint32_t bar) {
@@ -23,7 +25,12 @@ __device__ __forceinline__ void mbar_arrive(uint32_t bar) {
 }
 // One arrival that also has the phase wait for `bytes` of TMA copies.
 __device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
+#else
+  (void)bar;
+  (void)bytes;
+#endif
 }
 // The thread's earlier cp.async copies' completion as one arrival, without stalling the thread.
 __device__ __forceinline__ void mbar_arrive_copies(uint32_t bar) {
@@ -60,11 +67,19 @@ __device__ __forceinline__ void mbar_wait_suspended(uint32_t bar, uint32_t parit
 // The box of `map` (a tensor map in device-readable memory) at (x, y) into shared memory at dst; its bytes complete a
 // transaction on bar.  x times the element's bytes must be a multiple of 16.
 __device__ __forceinline__ void tma_load_2d(uint32_t dst, const void* map, int x, int y, uint32_t bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
           dst),
       "l"(map), "r"(x), "r"(y), "r"(bar)
       : "memory");
+#else
+  (void)dst;
+  (void)map;
+  (void)x;
+  (void)y;
+  (void)bar;
+#endif
 }
 
 template <class T>
