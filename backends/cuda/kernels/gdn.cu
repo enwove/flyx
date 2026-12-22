@@ -1084,11 +1084,13 @@ __global__ void k_gdn_gated_norm(const TO* o, const TZ* z, int ld_z, const float
 
 // Mamba-2's output: t = o silu(z), y = w rmsnorm(t), the norm over each of nk groups of glen = nv dv / nk channels.
 // grid (nk, ceil(rows / r_step)), one group a block; block glen rounded up to 32, at most 512: a thread holds every
-// blockDim-th channel (at most kSsmNormHold), a warp 32 consecutive ones (put_q8).
+// blockDim-th channel (at most kSsmNormHold), a warp 32 consecutive ones (put_q8).  The bound keeps a thread's
+// registers to what a block of 512 has (CUDA 13.5 gives the kernel 140 without it, and the launch then fails).
 constexpr int kSsmNormHold = 4, kSsmNormThreads = 512;
 template <class TZ>
-__global__ void k_ssm_gated_norm(const float* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int vd,
-                                 int glen, int rows, int r_step) {
+__global__ void __launch_bounds__(kSsmNormThreads)
+    k_ssm_gated_norm(const float* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int vd, int glen,
+                     int rows, int r_step) {
   pdl_trigger();
   const int g0 = int(blockIdx.x) * glen, r0 = int(blockIdx.y) * r_step, r1 = min(rows, r0 + r_step);
   const int T = blockDim.x, tid = threadIdx.x;
