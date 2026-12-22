@@ -22,7 +22,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/prefill_pricing.h"
-#include "core/plan/use_timeline.h"
+#include "core/plan/walk_index.h"
 
 namespace flyx::plan {
 namespace {
@@ -295,11 +295,13 @@ struct CandidatePricer {
 };
 
 // Materialize one placement. Host tiers, ownership, KV and every actual pass must still be checked.
-EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<int>& weights,
-                                 const UseTimeline& meta, const std::vector<uint8_t>& resident,
+EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>& weights,
+                                 const std::vector<uint8_t>& resident,
                                  const std::vector<uint8_t>& hold_flags, int pull_ahead, int stage_ahead,
                                  const ResidencySolverInput& input, const CandidatePricer& pricer,
                                  bool allow_fixed_demote = false) {
+  const ResourceManifest& m = index.manifest();
+  const UseTimeline& meta = index.timeline();
   const WalkOptions& base_wopt = pricer.wopt;
   WalkPlan wp = floor_plan(m);
   wp.pull_ahead = pull_ahead;
@@ -326,18 +328,12 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
   // and VRAM comfortably fits their active demand-paged footprint (eliminates phantom host pinned/RAM charges
   // and avoids redundant KV D2H/H2D round-trips).
   const uint64_t kv_gran = base_wopt.vmm ? base_wopt.vmm->granule_bytes : base_wopt.held_granule_bytes;
-  // Every state object's committed bytes, read from one pass over the steps when first needed.
-  std::vector<uint64_t> kv_committed;
-  auto committed_bytes = [&](int id) {
-    if (kv_committed.empty()) kv_committed = active_state_committed_bytes_all(m, kv_gran);
-    return id >= 0 && size_t(id) < kv_committed.size() ? kv_committed[size_t(id)] : uint64_t(0);
-  };
   if (input.decode_resident_in_other_phase.size() == m.objects.size()) {
     uint64_t kv_res_bytes = 0;
     for (const auto& o : m.objects) {
       if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
           input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
-        kv_res_bytes += committed_bytes(o.id);
+        kv_res_bytes += index.committed_bytes(size_t(o.id), kv_gran);
       }
     }
     if (kv_res_bytes > 0 && kv_res_bytes <= pricer.kv_limit) {
@@ -370,20 +366,11 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       bool use_host_read_embed = false;
       if (object.kind == ObjectKind::embed_weights && input.fixed_host_pageable.size() == m.objects.size() &&
           input.fixed_host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes > 0) {
-        uint64_t ip_bytes = 0;
-        bool has_ip = false;
-        for (const auto& st : m.steps) {
-          for (const auto& u : st.uses) {
-            if (u.object == id && u.read_in_place_bytes > 0) {
-              ip_bytes += u.read_in_place_bytes;
-              has_ip = true;
-            }
-          }
-        }
+        const uint64_t ip_bytes = index.in_place_bytes(size_t(id));
         const auto& rates = input.speeds;
         const double h2d = rates.pcie_h2d_bytes_per_ms;
         const double mapped = rates.pcie_mapped_bytes_per_ms > 0 ? rates.pcie_mapped_bytes_per_ms : h2d;
-        use_host_read_embed = has_ip && mapped > 0 && h2d > 0 &&
+        use_host_read_embed = ip_bytes > 0 && mapped > 0 && h2d > 0 &&
                               double(ip_bytes) / mapped < double(object.bytes) / h2d;
       }
       if (use_host_read_embed) {
@@ -412,7 +399,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       ev.budget_truncated = true;
       return ev;
     }
-    ev.wr = walk(m, cand_wp, base_wopt, &meta);
+    ev.wr = walk(index, cand_wp, base_wopt);
     if (ev.wr.valid && pricer.source_timing) {
       DecodeTransitionContext trans;
       trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
@@ -520,7 +507,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       bool all_kv_decode_resident = !input.decode_resident_in_other_phase.empty();
       for (const auto& o : m.objects) {
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          all_kv_bytes += committed_bytes(o.id);
+          all_kv_bytes += index.committed_bytes(size_t(o.id), kv_gran);
           if (wp.keep[size_t(o.id)] != Keep::resident && o.bytes > 0) any_non_res_kv = true;
           if (o.kind == ObjectKind::kv_exact && o.bytes > 0 && !input.decode_resident_in_other_phase.empty() &&
               (size_t(o.id) >= input.decode_resident_in_other_phase.size() ||
@@ -2179,7 +2166,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     }
   }
 
-  const UseTimeline meta(m);
+  const WalkIndex index(m);
+  const UseTimeline& meta = index.timeline();
   std::vector<int> weights;
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0 || meta[size_t(o.id)].pulls.empty()) continue;
@@ -2349,7 +2337,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     for (int stage_ahead : stage_depths) {
       std::vector<uint8_t> resident(m.objects.size()), hold(m.objects.size());
       auto evaluate = [&](bool allow_fixed_demote = false) {
-        return evaluate_residency(m, weights, meta, resident, hold, pull_ahead, stage_ahead, input, pricer,
+        return evaluate_residency(index, weights, resident, hold, pull_ahead, stage_ahead, input, pricer,
                                   allow_fixed_demote);
       };
       auto accept = [&](EvaluatedPlan&& ev) {

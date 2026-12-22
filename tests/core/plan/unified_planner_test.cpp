@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The planner's CPU fast paths (pure CPU):
-//   - active_state_committed_bytes_all and active_state_committed_bytes against the one-object scan they replace;
+//   - WalkIndex's state spans and committed bytes against a scan of the steps for one object;
 //   - walk(), price_walk_pass() and project_pass_walk_plan() over seeded random manifests (partial and growing K/V,
 //     data + scale planes in one step, sliced rows, write-backs, pageable staging, refusals: a duplicate key, a use
 //     naming no object, a range past its object, a slice the object lacks), against a digest of their results
@@ -37,6 +37,7 @@
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
+#include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
@@ -424,19 +425,17 @@ void test_active_state_bytes_match_reference() {
       }
       m.steps.push_back(std::move(st));
     }
-    for (const uint64_t gran : {uint64_t(0), uint64_t(1), uint64_t(4096), uint64_t(65536), uint64_t(2) * kMiB}) {
-      const std::vector<uint64_t> all = active_state_committed_bytes_all(m, gran);
-      if (all.size() != m.objects.size()) ++mismatches;
-      for (int id = -1; id <= n_obj; ++id) {
-        const uint64_t want = ref_active_state_committed_bytes(m, id, gran);
-        if (active_state_committed_bytes(m, id, gran) != want) ++mismatches;
-        if (id >= 0 && id < n_obj && all[size_t(id)] != want) ++mismatches;
-        if (active_state_intervals(m, id) != ref_active_state_intervals(m, id)) ++mismatches;
+    const WalkIndex index(m);
+    for (int id = 0; id < n_obj; ++id) {
+      const auto spans = index.state_spans(size_t(id));
+      if (std::vector<ByteSpan>(spans.begin(), spans.end()) != ref_active_state_intervals(m, id)) ++mismatches;
+      for (const uint64_t gran : {uint64_t(0), uint64_t(1), uint64_t(4096), uint64_t(65536), uint64_t(2) * kMiB}) {
+        if (index.committed_bytes(size_t(id), gran) != ref_active_state_committed_bytes(m, id, gran)) ++mismatches;
         ++compared;
       }
     }
   }
-  check(mismatches == 0, "active state intervals and committed bytes match the one-object scan (" +
+  check(mismatches == 0, "a WalkIndex's state spans and committed bytes match the one-object scan (" +
                              std::to_string(mismatches) + " mismatches in " + std::to_string(compared) + ")");
 }
 
@@ -444,8 +443,9 @@ void test_active_state_bytes_match_reference() {
 
 // The digest of test_walk_digest's results as walk(), price_walk_pass() and project_pass_walk_plan() returned them
 // before their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim, staged-piece
-// chains); any change to what they return changes it.
-constexpr uint64_t kWalkDigest = 0x19080c5c1327e2c4ull;
+// chains); any change to what they return changes it.  Recorded again since for one change: a detailed walk of a
+// manifest broken in two ways names a missing object before a bad range, as any other walk always did.
+constexpr uint64_t kWalkDigest = 0xfbeb7a8a1e56ee78ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest

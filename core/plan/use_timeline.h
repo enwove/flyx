@@ -26,7 +26,7 @@ class UseTimeline {
   // one visit and one new pull per use. Duplicate reads in one step share a visit, but still
   // take the interval walk (as do partial, sliced and mutable uses).
   explicit UseTimeline(const interfaces::ResourceManifest& m)
-      : manifest_(&m), by_id_(m.objects.size()), count_(int(m.steps.size())) {
+      : by_id_(m.objects.size()), count_(int(m.steps.size())) {
     for (const auto& step : m.steps) {
       for (const auto& u : step.uses) {
         if (u.object < 0 || u.object >= objects()) valid_references_ = false;
@@ -43,7 +43,7 @@ class UseTimeline {
     pulls_.resize(size);
     for (int step = 0; step < count_; ++step) {
       for (const auto& u : m.steps[size_t(step)].uses) {
-        if (u.object < 0 || u.object >= objects()) continue;  // walk validates references
+        if (u.object < 0 || u.object >= objects()) continue;  // WalkIndex reports it
         auto& h = by_id_[size_t(u.object)];
         const int last = h.n ? visits_[h.offset + h.n - 1] : -1;
         h.written |= (uint8_t(u.access) & uint8_t(interfaces::Access::write)) != 0;
@@ -56,7 +56,6 @@ class UseTimeline {
     }
   }
 
-  bool indexes(const interfaces::ResourceManifest& m) const { return manifest_ == &m; }
   bool valid_references() const { return valid_references_; }
   int objects() const { return int(by_id_.size()); }
   History operator[](size_t id) const {
@@ -93,7 +92,6 @@ class UseTimeline {
     int n = 0, runs = 0;
     bool written = false, whole_reads = true;
   };
-  const interfaces::ResourceManifest* manifest_;
   std::vector<Range> by_id_;
   std::vector<int> visits_, pulls_;
   int count_;
