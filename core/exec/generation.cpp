@@ -1332,7 +1332,7 @@ bool Generation::finish_up() {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
     unified_loop_.reply_ended();
   }
-  e_->observe_first_request(s_->snapshot_store_reserved());
+  e_->host_keep().first_request_done(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
