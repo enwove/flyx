@@ -4743,6 +4743,18 @@ void pass_gather_layer_rule() {
   require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
 }
 
+// A gathered slice's host waits for its count of copies (paged_pass_gather.h) only where no other stream waits for
+// the pass: not while the decode expert cache is live, whose turn (ExpertCacheTurn) the pass then holds.
+void pass_count_wait_rule() {
+  flyx_bmodel m;
+  m.paged_weights.reset(new paged::PagedWeightsState());
+  m.paged_weights->migrated = true;
+  require(paged::pass_waits_for_counts(&m), "no expert cache live: a gathered slice's host may wait for its count");
+  m.paged_weights->expert_cache.live_layers = 1;
+  require(!paged::pass_waits_for_counts(&m), "the expert cache live: the pass holds its turn, so it never waits");
+  m.paged_weights->expert_cache.live_layers = 0;
+}
+
 // prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
 // models described on the host (no device memory, no kernel): decode-once weight staging from the width the
 // tuning table first takes it, and 8-bit inputs a drafter's linears were given at load beside a target without any.
@@ -7356,6 +7368,7 @@ int main(int argc, char** argv) {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
       pass_gather_layer_rule();
+      pass_count_wait_rule();
       prefill_floor_staging();
       prefill_floor_nvfp4_pass_stage();
       stack_runs();
@@ -7430,6 +7443,7 @@ int main(int argc, char** argv) {
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
     pass_gather_layer_rule();
+    pass_count_wait_rule();
     prefill_floor_staging();
     prefill_floor_nvfp4_pass_stage();
     stack_runs();

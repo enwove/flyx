@@ -40,6 +40,11 @@ void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan);
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
 
+// Whether a prompt pass's gathered slices may hold the host until the device has counted their copies
+// (regions/paged_pass_gather.h, PassGatherSlice::count_host): not while the decode expert cache is live, for the pass
+// then holds the cache's turn (ExpertCacheTurn), which every other stream's round waits for.
+bool pass_waits_for_counts(const flyx_bmodel* m);
+
 // Maximum round row count that any migrated paged MoE layer wants to gather on a side stream (0: none, 1: single-row
 // only, planned_rows: multi-row). Avoids reserving hundreds of MiB of unused gather scratch when no layer gathers.
 int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows);

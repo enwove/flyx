@@ -4162,6 +4162,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
       s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
+      CK(create_event_flags(&s->pass_counted, cudaEventDisableTiming));
     }
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
@@ -4275,6 +4276,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->own.pass_ring_bytes = int64_t(paged_pass_gather_bytes(m, std::max(s->pass_cap, s->rows_cap)));
   m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
   const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
+  if (pass_ring_b > 0) s->pass_count_host = s->pinned_alloc<int>(1);
   const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));

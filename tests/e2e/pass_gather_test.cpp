@@ -4,10 +4,12 @@
 // read in place through the group tables, their prompt passes of more than 16 rows with the option pass_gather=1
 // against pass_gather=0.  Every token is the same, greedy and sampled, in prompts of one pass and of several, and the
 // backend's verbose report says the passes of the model whose experts a pass copies (one gate|up GEMM on GGML blocks
-// without biases) did copy them, none with 0.  A sequence reserves the copies' ring wherever a layer's passes can copy
-// (paged_pass_gather_layer, the report's ring of the last sequence built), also where the decode layout keeps every
-// expert on the device, for a prompt's layout may move them off it; none for experts no pass copies (gate and up
-// apart, NVFP4, biased).  The planner is told the same at load
+// without biases) did copy them, none with 0, the host never waiting for a slice's count of copies where one wave holds
+// every expert off the device (the fixture's ring holds all 16 of a layer).  A layout that streams some of a layer's
+// experts through the arena and reads the others in place copies the others.  A sequence reserves the copies' ring
+// wherever a layer's passes can copy (paged_pass_gather_layer, the report's ring of the last sequence built), also
+// where the decode layout keeps every expert on the device, for a prompt's layout may move them off it; none for
+// experts no pass copies (gate and up apart, NVFP4, biased).  The planner is told the same at load
 // (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER, ABI 142): the layers whose passes copy, and the rate at which the others'
 // passes read their experts in place, measured where one runs the prompt MMQ kernel (gate and up apart; every layer
 // with pass_gather=0).
@@ -93,22 +95,27 @@ struct Run {
   std::vector<std::vector<int32_t>> replies;
   uint64_t session_bytes = 0;
   long copied = -1;  // -1: the report has no pass gather line (no slice copied nor refused, no ring)
+  long waited = -1;  // of those, the slices whose host waited for their count of copies
   long long ring = 0;
   int copying_layers = -1;  // the load's report: layers whose prompt passes copy their experts (-1: no report)
   double pass_rate = -1;    // the others' in-place read, GB/s (0: unmeasured)
 };
 
-Run run(const Model& m, bool gather, bool cold, const std::string& what) {
-  const std::filesystem::path log_file = std::filesystem::temp_directory_path() /
-                                         ("pass_gather_test_" + m.name + (cold ? "_cold_" : "_resident_") +
-                                          (gather ? "1" : "0") + ".log");
+// mixed: the prompt passes' layout streams two of a layer's experts through the arena and reads the others in place.
+Run run(const Model& m, bool gather, bool cold, const std::string& what, bool mixed = false) {
+  const std::filesystem::path log_file =
+      std::filesystem::temp_directory_path() /
+      ("pass_gather_test_" + m.name + (mixed ? "_mixed_" : cold ? "_cold_" : "_resident_") + (gather ? "1" : "0") +
+       ".log");
   Run out;
   test::StderrCapture log(log_file);
   {
     EngineOptions o = options(gather, cold ? m.experts : -1);
     // Cold: the prompt passes' layout leaves every expert in host memory, read in place (a pass of prefill_chunk rows).
     using Json = test::PlacementPlan::Json;
-    const test::PlacementPlan plan(o.prefill_chunk, Json::array({{{"kind", "expert_group"}, {"keep", "host_read"}}}), 1);
+    Json rules = Json::array({{{"kind", "expert_group"}, {"keep", "host_read"}}});
+    if (mixed) rules.push_back({{"kind", "expert_group"}, {"parts", {0, 1}}, {"keep", "streamed"}});
+    const test::PlacementPlan plan(o.prefill_chunk, rules, 1);
     if (cold) o.resource_plan_file = plan.path();
     auto e = std::make_unique<Engine>();
     std::string err;
@@ -134,6 +141,9 @@ Run run(const Model& m, bool gather, bool cold, const std::string& what) {
   const std::string key = "flyx-cuda: paged pass gather: ";
   if (const size_t at = text.find(key); at != std::string::npos) {
     out.copied = std::stol(text.substr(at + key.size()));
+    const std::string waited_key = "the host waited for ";
+    if (const size_t w = text.find(waited_key, at); w != std::string::npos)
+      out.waited = std::stol(text.substr(w + waited_key.size()));
     const std::string ring_key = "ring ";
     if (const size_t r = text.find(ring_key, at); r != std::string::npos)
       out.ring = std::stoll(text.substr(r + ring_key.size()));
@@ -167,12 +177,31 @@ void model_cases(const Model& m) {
     }
     if (copies) {
       check(on.copied > 0, what + ": the prompt passes copied their experts (" + std::to_string(on.copied) + ")");
+      check(on.waited == 0, what + ": one wave holds every expert off the device, so the host waited for no count (" +
+                                std::to_string(on.waited) + ")");
     } else {
       check(on.copied <= 0, what + ": no slice copied");
     }
     if (m.copies) check(on.ring > 0, what + ": a sequence reserves the ring");
     else check(on.ring == 0, what + ": a sequence reserves no ring (" + std::to_string(on.ring) + " bytes)");
   }
+}
+
+// A layer whose prompt layout streams some of its experts and reads the others in place: the steps put the streamed
+// ones on the device before the layer runs, so its passes copy the others (bind_paged_weights counts the streamed
+// experts as the device's), with pass_gather=0's tokens.
+void mixed_case(const Model& m) {
+  if (!m.copies) return;
+  const std::string what = m.name + ", two experts a layer streamed, the others in host memory";
+  const Run off = run(m, false, true, what + ", pass_gather=0", /*mixed=*/true);
+  const Run on = run(m, true, true, what + ", pass_gather=1", /*mixed=*/true);
+  bool same = on.replies.size() == off.replies.size();
+  for (size_t i = 0; same && i < on.replies.size(); ++i) same = same_tokens(on.replies[i], off.replies[i]);
+  check(same, what + ": pass_gather=1 gives pass_gather=0's tokens");
+  std::printf("%s: %ld slices copied (pass_gather=0: %ld)\n", what.c_str(), on.copied, off.copied);
+  check(off.copied <= 0, what + ": no slice copied with pass_gather=0");
+  check(on.copied > 0, what + ": the prompt passes copied the experts they read in place (" +
+                           std::to_string(on.copied) + ")");
 }
 
 }  // namespace
@@ -192,6 +221,7 @@ int main(int argc, char** argv) {
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, false},          // expert biases
     };
     for (const Model& m : models) model_cases(m);
+    for (const Model& m : models) mixed_case(m);
   } catch (const std::exception& e) {
     check(false, e.what());
   }

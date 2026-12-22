@@ -44,6 +44,12 @@ class StageLane {
 
   // Forks the lane from `pass` and starts what may start at once (calendar::Walk).
   void begin(cudaStream_t pass, const std::vector<Item>& items, bool read_order, const Copy& copy);
+  // begin in two steps, for a pass that learns its items after the point its copies may start from (a gathered prompt
+  // pass, regions/paged_pass_gather.h: after its plan, before its count of copies comes back): fork there, walk once
+  // the items are known.  The copies follow the fork, not what `pass` ran between; end joins a lane forked and never
+  // walked as well.
+  void fork(cudaStream_t pass);
+  void walk(cudaStream_t pass, const std::vector<Item>& items, bool read_order, const Copy& copy);
   void idle() { on_ = false; }  // a pass that stages nothing
   bool on() const { return on_; }
   bool reading() const { return on_ && walk_.reading(); }  // an item is left to read: next()

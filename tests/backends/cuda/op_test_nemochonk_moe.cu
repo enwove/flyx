@@ -1403,7 +1403,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
 // run_paged_pass_gather's test hooks (PassGatherProbe): each half of the ring poisoned (0xFF bytes: NaN scales) as
 // soon as a copy into it may start, and the GEMMs or the copies then held back about a tenth of a millisecond before
 // each one, so that a GEMM that does not wait for its copies, or a copy that does not wait for the GEMMs reading its
-// half, reads poison or another wave's experts and changes the output.
+// half, reads poison or another wave's experts and changes the output.  The waves' GEMMs are counted.
 __global__ void k_spin(long long cycles) {
   const long long t0 = clock64();
   while (clock64() - t0 < cycles) {
@@ -1411,9 +1411,12 @@ __global__ void k_spin(long long cycles) {
 }
 struct PassHolds {
   bool gemms = false, copies = false;
+  int gemms_seen = 0;
 };
 void hold_gemms(cudaStream_t st, void* ctx) {
-  if (static_cast<const PassHolds*>(ctx)->gemms) k_spin<<<1, 1, 0, st>>>(300000);
+  auto* h = static_cast<PassHolds*>(ctx);
+  ++h->gemms_seen;
+  if (h->gemms) k_spin<<<1, 1, 0, st>>>(300000);
 }
 void poison_half(cudaStream_t side, uint8_t* half, size_t bytes, void* ctx) {
   CK(cudaMemsetAsync(half, 0xFF, bytes, side));
@@ -1424,8 +1427,12 @@ void poison_half(cudaStream_t side, uint8_t* half, size_t bytes, void* ctx) {
 // of them in device memory, the others read in place from mapped host memory), bit for bit the pass over the whole
 // matrices in device memory: the activation in the gate|up GEMM (fuse_act) or after it (moe_act_rows); with per-expert
 // gains where `gains`; the down sum added to what out holds (accumulate); in slices, the second's rows from r0 > 0
-// (MoeRun's slices); two layers back to back on one ring and one lane with no host sync between them;
-// and every half poisoned before a copy into it while the GEMMs or the copies are held back.
+// (MoeRun's slices); two layers back to back on one ring and one lane, the host waiting between them for each one's
+// count of copies alone; every half poisoned before a copy into it while the GEMMs or the copies are held back; and a
+// router that sends one pair off the device, whose pass launches one wave of each projection.  The host waits for the
+// count only where more than one wave could run; without the count (count_host null) every wave the layer's experts
+// off the device could fill runs, those past the copies over nothing, for the same bits, as where the router sends no
+// pair off the device; a stream being captured is refused a slice that would wait.
 void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   constexpr int E = 16, top_k = 2, kRows = 48, G = 4, kDevGroups = 2, kSlice = 24;
   seed("pass_gather", up_dtype, dn_dtype, int(gains), H, I);
@@ -1518,6 +1525,8 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   StageLane lane;
   lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
   r.lane = &lane;
+  CK(cudaEventCreateWithFlags(&r.counted, cudaEventDisableTiming));
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&r.count_host), sizeof(int), cudaHostAllocDefault));
   // the slice of rows r0 .. r0 + rows of a layer's pass, into out
   auto slice_of = [&](bool fuse, bool accumulate, int r0, int rows, float* out) {
     PassGatherSlice s = r;
@@ -1561,8 +1570,10 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
         poison(raw, pairs * 2 * I);
         poison(av, pairs * I);
         prime(y, false, 0, kRows);
-        run_paged_pass_gather(layers[0], whole);
+        const bool waited = run_paged_pass_gather(layers[0], whole);
         expect_bits("pass gather: output = resident" + ht, down(y, size_t(kRows) * H), want);
+        expect_true("pass gather: the host waits for the count only where more than one wave could run" + ht,
+                    waited == (slots < layers[0].cold_experts));
         // accumulate: the sum added to out's rows
         prime(y, true, 0, kRows);
         run_paged_pass_gather(layers[0], slice_of(fuse, true, 0, kRows, y));
@@ -1587,10 +1598,81 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
         expect_bits("pass gather, two layers back to back: the second's output = resident" + ht,
                     down(y2, size_t(kRows) * H), want2);
       }
+      // one pair routed off the device, every other to the experts on the device: one wave of each projection
+      // launched, however many the ring's waves of the layer's experts off the device would take
+      std::vector<int> few(pairs);
+      for (size_t p = 0; p < pairs; ++p) few[p] = int(p % size_t(kDevGroups * G));
+      few[pairs / 2] = kDevGroups * G;
+      CK(cudaMemcpy(d_eidx, few.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      const Vec want_few = resident(0, fuse, false, 0, kRows);
+      holds = {};
+      prime(y, false, 0, kRows);
+      run_paged_pass_gather(layers[0], whole);
+      expect_bits("pass gather, one pair off the device: output = resident" + rt, down(y, size_t(kRows) * H),
+                  want_few);
+      expect_true("pass gather, one pair off the device: one wave of each projection launched" + rt + " (" +
+                      std::to_string(holds.gemms_seen) + " GEMMs)",
+                  holds.gemms_seen == 2);
+      // without the count: every wave the layer's experts off the device could fill, the host never waiting
+      const int fill = (layers[0].cold_experts + slots - 1) / slots;
+      PassGatherSlice blind = whole;
+      blind.count_host = nullptr;
+      blind.counted = nullptr;
+      holds = {};
+      prime(y, false, 0, kRows);
+      const bool blind_waited = run_paged_pass_gather(layers[0], blind);
+      expect_bits("pass gather without the count, one pair off the device: output = resident" + rt,
+                  down(y, size_t(kRows) * H), want_few);
+      expect_true("pass gather without the count: every wave the experts off the device fill launched, no wait" + rt +
+                      " (" + std::to_string(holds.gemms_seen) + " GEMMs)",
+                  !blind_waited && holds.gemms_seen == 2 * fill);
+      // no pair off the device: no wave where the host read the count, one of each projection where it did not
+      std::vector<int> none(pairs);
+      for (size_t p = 0; p < pairs; ++p) none[p] = int((p * 5) % size_t(kDevGroups * G));
+      CK(cudaMemcpy(d_eidx, none.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      const Vec want_none = resident(0, fuse, false, 0, kRows);
+      holds = {};
+      prime(y, false, 0, kRows);
+      const bool none_waited = run_paged_pass_gather(layers[0], whole);
+      expect_bits("pass gather, no pair off the device: output = resident" + rt, down(y, size_t(kRows) * H),
+                  want_none);
+      expect_true("pass gather, no pair off the device: the waves the count leaves launched" + rt + " (" +
+                      std::to_string(holds.gemms_seen) + " GEMMs)",
+                  none_waited == (slots < layers[0].cold_experts) && holds.gemms_seen == (none_waited ? 0 : 2));
+      if (slots < layers[0].cold_experts) {
+        // a slice that would wait for its count, on a stream being captured: refused before it queues anything
+        cudaStream_t cap = nullptr;
+        CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+        PassGatherSlice captured = whole;
+        captured.L.st = cap;
+        CK(cudaStreamBeginCapture(cap, cudaStreamCaptureModeThreadLocal));
+        bool logic = false;
+        try {
+          (void)run_paged_pass_gather(layers[0], captured);
+        } catch (const std::logic_error&) {
+          logic = true;
+        } catch (const std::exception&) {
+        }
+        cudaGraph_t g = nullptr;
+        (void)cudaStreamEndCapture(cap, &g);
+        size_t nodes = 0;
+        if (g) {
+          CK(cudaGraphGetNodes(g, nullptr, &nodes));
+          CK(cudaGraphDestroy(g));
+        }
+        (void)cudaGetLastError();
+        CK(cudaStreamDestroy(cap));
+        expect_true("pass gather: a captured slice that would wait for its count refused, nothing queued" + rt +
+                        " (" + std::to_string(nodes) + " nodes)",
+                    logic && g && nodes == 0);
+      }
+      CK(cudaMemcpy(d_eidx, eidx.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       holds = {};
       CK(cudaFree(r.ring));
     }
   }
+  CK(cudaEventDestroy(r.counted));
+  CK(cudaFreeHost(r.count_host));
   for (const PagedExperts& p : pg) free_paged(p);
   free_all({d_x, d_base, d_ew, d_eidx, raw, av, y, y2, d_res});
   free_scratch(msc);

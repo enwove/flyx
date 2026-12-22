@@ -1304,6 +1304,9 @@ struct flyx_bmodel : ModelAllocations {
   // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
   // close_model's verbose report.
   std::atomic<uint64_t> late_copies{0};
+  // Of the prompt pass slices that copied their experts (pass_gathers), those whose host waited for their count of
+  // copies (run_paged_pass_gather), for close_model's verbose report.
+  std::atomic<uint64_t> pass_count_waits{0};
   // Prompt pass slices that copied their experts off the device into their sequence's ring (regions/paged_pass_gather.h)
   // and those MoeRun admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
   // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
@@ -1553,9 +1556,12 @@ struct flyx_seq {
   flyx::cuda::SideStream gather_side{};
   cudaEvent_t gather_gate = nullptr;
   // Gathered prompt passes (regions/paged_pass_gather.h): the lane their copies run on, into the halves of the ring in
-  // own.gathered (pass_gathered_bytes of it), a pair of the lane's events a half.
+  // own.gathered (pass_gathered_bytes of it), a pair of the lane's events a half; the plan's count of copies read back
+  // (pass_count_host, pinned, where a ring is reserved) and the event after its copy.
   flyx::cuda::StageLane pass_lane;
   size_t pass_gathered_bytes = 0;
+  cudaEvent_t pass_counted = nullptr;
+  int* pass_count_host = nullptr;
   cudaEvent_t expert_read = nullptr;  // last read of mutable residuals, before the immutable weight prefetch
   std::vector<void*> allocs;
   flyx::cuda::DevicePieces arena_pieces;  // the device arena (dev_arena), where the driver maps memory
@@ -1829,6 +1835,7 @@ struct flyx_seq {
     flyx::cuda::destroy_side(expert_side);
     flyx::cuda::destroy_side(ahead_side);
     if (gather_gate) cudaEventDestroy(gather_gate);
+    if (pass_counted) cudaEventDestroy(pass_counted);
     flyx::cuda::destroy_side(gather_side);
     flyx::cuda::destroy_side(qsa_side);
     if (st) cudaStreamDestroy(st);

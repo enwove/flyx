@@ -1789,9 +1789,10 @@ void close_model(flyx_bmodel* m) {
   // (tests/e2e/pass_gather_test.cpp reads this line: the prompt pass slices that copied their cold experts)
   if (m->verbose && (m->pass_gathers.load() || m->pass_gather_refusals.load() || m->pass_ring_bytes.load()))
     std::fprintf(stderr,
-                 "flyx-cuda: paged pass gather: %llu slices copied their experts, %llu refused; the last sequence's "
-                 "ring %llu bytes\n",
+                 "flyx-cuda: paged pass gather: %llu slices copied their experts (the host waited for %llu counts), "
+                 "%llu refused; the last sequence's ring %llu bytes\n",
                  static_cast<unsigned long long>(m->pass_gathers.load()),
+                 static_cast<unsigned long long>(m->pass_count_waits.load()),
                  static_cast<unsigned long long>(m->pass_gather_refusals.load()),
                  static_cast<unsigned long long>(m->pass_ring_bytes.load()));
   if (m->opt.bus_bill) forget_bus_bill(m);

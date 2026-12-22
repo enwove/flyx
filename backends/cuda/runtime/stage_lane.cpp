@@ -38,6 +38,19 @@ void StageLane::add_events(size_t events) {
 }
 
 void StageLane::begin(cudaStream_t pass, const std::vector<Item>& items, bool read_order, const Copy& copy) {
+  fork(pass);
+  walk(pass, items, read_order, copy);
+}
+
+void StageLane::fork(cudaStream_t pass) {
+  walk_ = calendar::Walk();
+  events_.clear();
+  on_ = true;
+  CK(cudaEventRecord(side_.fork, pass));
+  CK(cudaStreamWaitEvent(side_.st, side_.fork, 0));
+}
+
+void StageLane::walk(cudaStream_t pass, const std::vector<Item>& items, bool read_order, const Copy& copy) {
   size_t events = 0;
   std::vector<calendar::Use> uses;
   events_.clear();
@@ -55,9 +68,6 @@ void StageLane::begin(cudaStream_t pass, const std::vector<Item>& items, bool re
     add_events(events);
   }
   walk_ = calendar::Walk(calendar::waits(uses), read_order);
-  on_ = true;
-  CK(cudaEventRecord(side_.fork, pass));
-  CK(cudaStreamWaitEvent(side_.st, side_.fork, 0));
   start(copy);
 }
 

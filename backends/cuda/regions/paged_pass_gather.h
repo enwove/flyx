@@ -51,7 +51,10 @@ constexpr size_t kPassGatherLaneEvents = 2;
 // fuse_act: the gate|up GEMM writes the activations into act (else its raw rows into gu, ld_gu wide, and moe_act_rows
 // takes them to act); out [rows, hidden] (accumulate: moe_sum_adds), or the down pairs left in sc->down_buf for the
 // caller's sum (defer_reduce: the shared expert's product goes in with it).  ring (ring_bytes): the copies' scratch;
-// lane: the stage lane the copies run on (kPassGatherLaneEvents pairs of events, one a half of the ring).
+// lane: the stage lane the copies run on (kPassGatherLaneEvents pairs of events, one a half of the ring).  count_host
+// (pinned) and counted: where the plan's count of copies comes back to the host and the event after its copy, so that
+// the pass launches the waves its router asked for; null where the host must not wait for the device (MoeRun:
+// paged::pass_waits_for_counts), and then as many as the layer's experts off the device could fill.
 struct PassGatherSlice {
   const float* x = nullptr;
   const int* ids = nullptr;
@@ -69,6 +72,8 @@ struct PassGatherSlice {
   uint8_t* ring = nullptr;
   size_t ring_bytes = 0;
   StageLane* lane = nullptr;
+  int* count_host = nullptr;
+  cudaEvent_t counted = nullptr;
   const PassGatherProbe* probe = nullptr;
 };
 
@@ -142,19 +147,32 @@ inline void check(cudaError_t e, const char* what) {
 // not as a silent fallback.  The copies run in waves of S experts (pass_gather_slots) into the ring's halves in turn,
 // the gate|up planes of every wave then the down planes: a walk of the lane (StageLane) whose items are those copies
 // in the order the GEMMs read them, item c taking half c % 2 (its pair of events), so a wave's GEMM waits for its
-// copies and the copy two items later for that GEMM (the half it overwrites).  The lane starts right after the plan,
-// so the first copies run beside the GEMM of the experts on the device.  As many waves as the layer's experts off the
-// device could fill run, those past the plan's count copying and computing nothing.
-inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSlice& r) {
+// copies and the copy two items later for that GEMM (the half it overwrites).  The lane forks right after the plan, so
+// the first copies run beside the GEMM of the experts on the device.  How many experts the router sent off the device
+// comes back to the host (count_host) while that GEMM runs, and only the waves that hold copies are launched: a short
+// prompt touches a few of a layer's experts off the device, and every wave launched past them would still run its
+// copy, its task list and its GEMM over nothing.  The host waits there for the plan alone, never for a GEMM or a copy,
+// and only where the slice could launch more than one wave: one wave copies whatever the plan counted.  Without the
+// count, the waves the layer's experts off the device could fill, those past the plan's count copying and computing
+// nothing.  Returns whether the host waited for the count; a stream being captured cannot be waited for, so a captured
+// slice that would read it is refused.
+inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSlice& r) {
   using namespace pass_gather_detail;
   if (const char* why = paged_pass_gather_refusal(pl, r))
     throw std::logic_error(std::string("paged pass gather: a slice it refuses (") + why + ")");
   const PagedGatherLayer& l = pl.layer;
   const int H = l.hidden, I = l.inter, E = l.n_experts, K = l.top_k, R = r.rows, M = R * K;
   const int S = pass_gather_slots(pl, M, r.ring_bytes);
-  const int waves = (std::min({pl.cold_experts, E, M}) + S - 1) / S;
+  const int most = std::min({pl.cold_experts, E, M});  // the copies a slice can ask for
   const cudaStream_t st = r.L.st;
   StageLane& lane = *r.lane;
+  const bool read_count = r.count_host && r.counted && (most + S - 1) / S > 1;
+  if (read_count) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    check(cudaStreamIsCapturing(st, &capture), "capture status");
+    if (capture != cudaStreamCaptureStatusNone)
+      throw std::logic_error("paged pass gather: a captured slice that waits for its count of copies");
+  }
   uint8_t* at = r.ring;
   int* count = reinterpret_cast<int*>(at);
   at += checkpoint_align(sizeof(int));
@@ -165,6 +183,11 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   const size_t half_bytes = (r.ring_bytes - pass_gather_header_bytes(E, M)) / 2;
   uint8_t* half[2] = {at, at + half_bytes};
   pass_gather_plan(r.ids, M, l.resident, E, gids, order, count, st);
+  lane.fork(st);
+  if (read_count) {
+    check(cudaMemcpyAsync(r.count_host, count, sizeof(int), cudaMemcpyDeviceToHost, st), "count");
+    check(cudaEventRecord(r.counted, st), "counted");
+  }
 
   // A projection's copies in half h: the matrix of S experts its bank reads, and the planes the copy writes.
   auto copies = [&](const ExpertMat& tmpl, const PagedProjectionPlanes& p, int h, GroupedGatherPlanes* out) {
@@ -194,6 +217,19 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   const ExpertMat dn_copies[2] = {copies(l.down, l.down_planes, 0, &dn_planes[0]),
                                   copies(l.down, l.down_planes, 1, &dn_planes[1])};
 
+  const ExpertGroupTable gt_gu = paged_gather_detail::table(l, l.gate, l.gate_planes),
+                         gt_dn = paged_gather_detail::table(l, l.down, l.down_planes);
+  float* gu_out = r.fuse_act ? r.act : r.gu;
+  const int gu_ld = r.fuse_act ? I : r.ld_gu;
+  MoeStaged x_staged = MoeStaged::none, act_staged = MoeStaged::none;
+  moe_bank_gate_up(r.x, H, l.gate, gids, R, K, I, H, l.act, r.fuse_act, gu_out, gu_ld, r.sc, r.L,
+                   /*q8_ready=*/false, nullptr, BankRange{0, E, &x_staged}, nullptr, nullptr, &gt_gu);
+  int waves = (most + S - 1) / S;
+  if (read_count) {
+    check(cudaEventSynchronize(r.counted), "count wait");
+    waves = (std::clamp(*r.count_host, 0, most) + S - 1) / S;
+  }
+
   // Item c: the gate|up planes of wave c, then (c >= waves) the down planes of wave c - waves, into half c % 2.
   std::vector<StageLane::Item> items(size_t(2 * waves));
   for (size_t c = 0; c < items.size(); ++c) items[c] = {c & 1, calendar::staging_use(int(c & 1))};
@@ -203,15 +239,7 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
     if (r.probe && r.probe->before_copy) r.probe->before_copy(lane.stream(), half[h], half_bytes, r.probe->ctx);
     pass_gather_copy(down ? dn_planes[h] : gu_planes[h], order, count, (down ? c - waves : c) * S, S, lane.stream());
   };
-  lane.begin(st, items, /*read_order=*/true, copy);
-
-  const ExpertGroupTable gt_gu = paged_gather_detail::table(l, l.gate, l.gate_planes),
-                         gt_dn = paged_gather_detail::table(l, l.down, l.down_planes);
-  float* gu_out = r.fuse_act ? r.act : r.gu;
-  const int gu_ld = r.fuse_act ? I : r.ld_gu;
-  MoeStaged x_staged = MoeStaged::none, act_staged = MoeStaged::none;
-  moe_bank_gate_up(r.x, H, l.gate, gids, R, K, I, H, l.act, r.fuse_act, gu_out, gu_ld, r.sc, r.L,
-                   /*q8_ready=*/false, nullptr, BankRange{0, E, &x_staged}, nullptr, nullptr, &gt_gu);
+  lane.walk(st, items, /*read_order=*/true, copy);
   // A wave's GEMM on the half its copies are in (item next() takes half next() % 2), the half given back after it.
   auto wave = [&](auto&& gemm) {
     lane.wait(st);
@@ -234,6 +262,7 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
     });
   check(lane.end(st), "join");
   if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st, /*fast=*/true);
+  return read_count;
 }
 
 }  // namespace flyx::cuda

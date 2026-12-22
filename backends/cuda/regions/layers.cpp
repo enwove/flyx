@@ -5413,6 +5413,10 @@ bool MoeRun::pass_gathered(const Slice& x) {
   slice.ring = s->own.gathered;
   slice.ring_bytes = s->pass_gathered_bytes;
   slice.lane = &s->pass_lane;
+  if (paged::pass_waits_for_counts(s->m)) {
+    slice.count_host = s->pass_count_host;
+    slice.counted = s->pass_counted;
+  }
   const char* why = paged_pass_gather_refusal(layer, slice);
   // Counted for close_model's verbose report; the model's first slice that gathers and first one refused told.
   const uint64_t told = (why ? s->m->pass_gather_refusals : s->m->pass_gathers).fetch_add(1);
@@ -5423,7 +5427,7 @@ bool MoeRun::pass_gathered(const Slice& x) {
     std::fprintf(stderr, "flyx-cuda: paged pass gather refused for a pass of %d rows (%s): read in place\n", x.rows,
                  why);
   if (why) return false;
-  run_paged_pass_gather(layer, slice);
+  if (run_paged_pass_gather(layer, slice)) s->m->pass_count_waits.fetch_add(1);
   reduce_shared(x, slice.defer_reduce);
   return true;
 }
