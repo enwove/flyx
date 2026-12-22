@@ -3519,13 +3519,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             pool += (o.bytes + 255u) & ~uint64_t(255);
         return (pool + g - 1) / g * g + left / g * g;
       };
-      const auto arena_moves_home = [&] {
+      const auto arena_moves_home_at = [&](uint64_t ceiling) {
         if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
         std::vector<uint8_t> kept(home_to_stay.size(), 0);
         for (const PoolSlotLayout& s : home_pool.slots)
           if (s.object_id >= 0) kept[size_t(s.object_id)] = swp.keep[home_to_stay[size_t(s.object_id)]] == Keep::resident;
-        return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, pool_ceiling());
+        return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, ceiling);
       };
+      const auto arena_moves_home = [&] { return arena_moves_home_at(pool_ceiling()); };
 
       // decode layout typically packs resident weights right up to decode_budgets.device_bytes; trim only the minimum
       // lowest-priority resident weight objects needed to make room for prefill workspace + row activations, and the
@@ -3664,6 +3665,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           size_t slot_idx = 0;
           while (slot_idx < home_pool.slots.size() && home_pool.slots[slot_idx].offset < swr.stream_arena_bytes) {
             const uint64_t arena_target = swr.stream_arena_bytes;
+            const uint64_t ceil_before = pool_ceiling();
             const uint64_t check_step = std::max<uint64_t>(gran, arena_target / 16u);
             uint64_t evicted_since_check = 0;
             bool changed = false;
@@ -3690,7 +3692,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
               evicted_since_check += s.bytes;
               if (evicted_since_check >= check_step) {
                 evicted_since_check = 0;
-                if (!arena_moves_home()) break;
+                if (!arena_moves_home_at(ceil_before)) break;
               }
             }
             if (!changed) break;
@@ -3752,7 +3754,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         }
         if (any_kept) {
           WalkResult keep_wr = walk(sm, keep_wp, swopt);
-          if (fits_stay(keep_wr)) {
+          const uint64_t keep_ram = keep_wr.host_peak_bytes + keep_wr.private_pageable_bytes;
+          const bool ram_ok = (sb.ram_bytes == 0) || (keep_ram <= sb.ram_bytes);
+          if (fits_stay(keep_wr) && ram_ok) {
             swp = std::move(keep_wp);
             swr = std::move(keep_wr);
           }
@@ -3852,21 +3856,21 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
       constexpr double kMappedTileRows = double(FLYX_MAX_ROWS) / 4.0;
       double delta_bytes = 0.0;
-      size_t streamed_expert_pulls = 0;
-      const auto accumulate_pass = [&](int pass_r) {
+      size_t hr_streamed_expert_pulls = 0;
+      size_t st_streamed_expert_pulls = 0;
+      const auto accumulate_hr_pass = [&](int pass_r) {
         if (pass_r <= 0) return;
         for (const auto& st : sm.steps) {
           for (const auto& u : st.uses) {
             if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
             const ResourceObject& o = sm.objects[size_t(u.object)];
             if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || u.bytes == 0) continue;
-            if (size_t(u.object) < st_cand.walk_plan.keep.size() &&
-                st_cand.walk_plan.keep[size_t(u.object)] == Keep::streamed) {
-              ++streamed_expert_pulls;
-            }
-            if (size_t(u.object) >= hr_cand.walk_plan.keep.size() ||
-                hr_cand.walk_plan.keep[size_t(u.object)] != Keep::host_read)
+            if (size_t(u.object) >= hr_cand.walk_plan.keep.size()) continue;
+            if (hr_cand.walk_plan.keep[size_t(u.object)] == Keep::streamed) {
+              ++hr_streamed_expert_pulls;
               continue;
+            }
+            if (hr_cand.walk_plan.keep[size_t(u.object)] != Keep::host_read) continue;
             const auto it_lm = layer_moe.find(o.owner.index);
             if (it_lm == layer_moe.end() || it_lm->second.second <= 0) continue;
             const int tk = it_lm->second.first;
@@ -3882,7 +3886,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             const double p_single = std::clamp(share / double(cnt), 0.0, 1.0);
             const double lambda = draws * p_single;
             const double p_touch = 1.0 - std::pow(1.0 - p_single, draws);
-            const double rows_if_touched = p_touch > 1e-12 ? (lambda / p_touch) : 1.0;
+            const double rows_if_touched = std::min(double(pass_r), p_touch > 1e-12 ? (lambda / p_touch) : 1.0);
             const double tile_amp = 1.0 + std::max(0.0, rows_if_touched - 2.0) / kMappedTileRows;
             const double eff_b = double(u.bytes) * p_touch * tile_amp;
             const double billed_b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
@@ -3890,15 +3894,35 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           }
         }
       };
+      const auto accumulate_st_pass = [&](int pass_r) {
+        if (pass_r <= 0) return;
+        for (const auto& st : sm.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+            const ResourceObject& o = sm.objects[size_t(u.object)];
+            if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || u.bytes == 0) continue;
+            if (size_t(u.object) < st_cand.walk_plan.keep.size() &&
+                st_cand.walk_plan.keep[size_t(u.object)] == Keep::streamed) {
+              ++st_streamed_expert_pulls;
+            }
+          }
+        }
+      };
       if (!hr_quote.passes.empty()) {
-        for (const PrefillPassPrice& pp : hr_quote.passes) accumulate_pass(pp.pass.rows);
+        for (const PrefillPassPrice& pp : hr_quote.passes) accumulate_hr_pass(pp.pass.rows);
       } else {
-        accumulate_pass(stay_pass);
+        accumulate_hr_pass(stay_pass);
+      }
+      if (!st_quote.passes.empty()) {
+        for (const PrefillPassPrice& pp : st_quote.passes) accumulate_st_pass(pp.pass.rows);
+      } else {
+        accumulate_st_pass(stay_pass);
       }
       constexpr double kStreamPullOps = 4.0;
-      hr_cmp.total_ms = std::max(0.0, hr_cmp.total_ms + delta_bytes / r_mapped);
-      st_cmp.total_ms +=
-          double(streamed_expert_pulls) * kStreamPullOps * std::max(0.0, req.speeds->gpu_launch_overhead_ms);
+      const double pull_dispatch_ms = kStreamPullOps * std::max(0.0, req.speeds->gpu_launch_overhead_ms);
+      hr_cmp.total_ms =
+          std::max(0.0, hr_cmp.total_ms + delta_bytes / r_mapped) + double(hr_streamed_expert_pulls) * pull_dispatch_ms;
+      st_cmp.total_ms += double(st_streamed_expert_pulls) * pull_dispatch_ms;
       pick_streamed = better_keys(st_cmp, hr_cmp);
     }
     if (pick_streamed) {

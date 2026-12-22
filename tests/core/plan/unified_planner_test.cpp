@@ -1308,6 +1308,19 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     check(pf_dual_res == dec_dual_res && pf_single_res == 0,
           "stay-home dual-copy preserve: prefill retains decode dual-copy ownership (dual=" +
               std::to_string(pf_dual_res) + ", single=" + std::to_string(pf_single_res) + ")");
+
+    // 5. Under tight prefill ram_bytes (pinned_bytes generous, but ram_bytes fits single_copy and NOT dual-copy),
+    //    eval_stay_home must keep the feasible single_copy plan rather than flipping to dual-copy and failing RAM.
+    const uint64_t dual_ram = kpf.walk_result.host_peak_bytes + kpf.walk_result.private_pageable_bytes;
+    PlanRequest tight_pr = kpr;
+    tight_pr.state.budgets.ram_bytes = dual_ram > 512 * kMiB ? (dual_ram - 512 * kMiB) : (dual_ram / 2);
+    const UnifiedPlan tight_pf = keep_planner.plan(tight_pr);
+    check(tight_pf.ok && tight_pf.manifest,
+          "stay-home dual-copy preserve: tight ram_bytes stays feasible via single_copy: " + tight_pf.error);
+    const uint64_t tight_ram = tight_pf.walk_result.host_peak_bytes + tight_pf.walk_result.private_pageable_bytes;
+    check(tight_ram <= tight_pr.state.budgets.ram_bytes,
+          "stay-home dual-copy preserve: tight ram_bytes respected (" + std::to_string(tight_ram) + " <= " +
+              std::to_string(tight_pr.state.budgets.ram_bytes) + ")");
   }
 }
 
