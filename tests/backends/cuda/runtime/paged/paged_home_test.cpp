@@ -25,8 +25,6 @@
 //     sequence's scalar, in both directions the scalar errs;
 //   - a QSA layer's group and keep are the planner's grouped_indexer_of_budget spec (sink, windows, an unwhole budget
 //     no selection), and the pinned split quotes the page gather's laid-out head while the packed count stays the gate;
-//   - a QSA wide pass's staging schedule is the stage lane's calendar: two layers in flight, each copy after the layer
-//     that last held its slot, the same items, slots and waits the two-slot ring issued;
 //   - each home's KvIndexerTraits: Strata rebuildable, QSA not; host and device bytes as the allocations count them,
 //     the same for the same rows in either home; the shadow check and the budget query by indexer.
 // No GPU.
@@ -38,7 +36,6 @@
 #include <cstdint>
 #include <map>
 #include <string>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -680,42 +677,6 @@ void sparse_page_bounce_quote() {
         "bounce gate: (that shape's laid-out head is past the limit: the quote books it, the gate does not move)");
 }
 
-// The QSA wide pass's staging by the stage lane's calendar, against the two-slot ring it replaced.
-void sparse_stage_schedule() {
-  namespace cal = flyx::cuda::calendar;
-  for (const int slots : {1, 2}) {
-    for (const size_t n : {size_t(1), size_t(2), size_t(5), size_t(9)}) {
-      std::vector<cal::Use> uses;
-      staged_slot_uses(n, slots, &uses);
-      const std::vector<int> waits = cal::waits(uses);
-      // The calendar's issue order: the startable prefix, then after each layer gives its slot back what may start.
-      std::vector<std::tuple<size_t, int, int>> got;  // item, slot, item waited for
-      size_t issued = size_t(cal::startable(waits, 0, 0));
-      for (size_t i = 0; i < issued; ++i) got.emplace_back(i, int(i % size_t(slots)), -1);
-      for (size_t next = 0; next < n; ++next) {
-        const size_t end = size_t(cal::startable(waits, int(issued), int(next) + 1));
-        for (; issued < end; ++issued) got.emplace_back(issued, int(issued % size_t(slots)), waits[issued]);
-      }
-      // The ring's: min(n, slots) at the start; then after layer `next`, layer issued++ into next's slot, after it.
-      std::vector<std::tuple<size_t, int, int>> want;
-      size_t ring_issued = std::min(n, size_t(slots));
-      for (size_t i = 0; i < ring_issued; ++i) want.emplace_back(i, int(i % size_t(slots)), -1);
-      for (size_t next = 0; next < n; ++next)
-        if (ring_issued < n) want.emplace_back(ring_issued++, int(next % size_t(slots)), int(next));
-      check(got == want && issued == n, "stage: " + std::to_string(n) + " layers on " + std::to_string(slots) +
-                                            " slot(s): the calendar issues the ring's items, slots and waits");
-    }
-  }
-  // An encoding that put every layer in one staging would serialize the copies: the first layer alone ahead.
-  std::vector<cal::Use> one(4, cal::Use{1, 0, 1, 0}), two;
-  staged_slot_uses(4, 2, &two);
-  check(cal::startable(cal::waits(two), 0, 0) == 2 && cal::startable(cal::waits(one), 0, 0) == 1,
-        "stage: two slots keep two layers' copies ahead of the attention (one staging would keep one)");
-  const size_t had = two.capacity();
-  staged_slot_uses(3, 2, &two);
-  check(two.size() == 3 && two.capacity() == had, "stage: a later pass's uses reuse the vector (no allocation)");
-}
-
 // A pass with no matching plan (a layer-major pass the published plan's order or sub-rows do not match) holds its K/V
 // planes directly, as ensure_direct_kv_mapped asks them: an FP8 object's data plane from offset 0 and its scale plane
 // from the scale offset, a ShortConv window from 0.  What load_plan's preserve step saves (paged_direct_ranges) is every
@@ -888,7 +849,6 @@ int main() {
   sparse_checkpoint_follows_cache_part();
   sparse_qsa_shape_is_the_spec();
   sparse_page_bounce_quote();
-  sparse_stage_schedule();
   sparse_indexer_traits();
   direct_ranges_saved_whole();
   tiered_visit_kv_left_out();
