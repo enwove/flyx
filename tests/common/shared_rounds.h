@@ -30,6 +30,7 @@
 #include "core/exec/generation.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 
 namespace flyx::test {
 
@@ -119,7 +120,7 @@ inline int saved_state(const flyx_backend_api* api, flyx_seq* s, std::vector<uin
 }
 
 // The decode home of the sessions a launch reads, published as a Generation publishes its own before each of its
-// rounds (core/exec/generation.h: publish_session_decode_home for one session, publish_batch_decode_home for a
+// rounds (tests/common/decode_home.h: publish_session_decode_home for one session, publish_batch_decode_home for a
 // batch's members, in the call's order), and the engine's resource_plan_mu held from the publication on while the
 // guard lives: a prompt pass, a replayed head or a round launched through the backend ABI goes out inside one.  A
 // home that the allocator holds active (the plan of its last bind, not invalidated since, and the decode homes of

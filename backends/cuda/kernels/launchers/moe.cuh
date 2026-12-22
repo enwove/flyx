@@ -52,9 +52,8 @@ void moe_lora_down(const float* x, int ldx, const int* ids, const float* ew, int
                    int rank, float* v, int ldv, cudaStream_t st);
 
 // The kernels' hard limits, which a load checks before it allocates (kernel_limits): the experts a MoE row routes to
-// (moe_route's top list) and those it chooses among (their scores in its shared memory), and the states an AttnRes
-// mix reads, the bank's blocks and the current one (attn_res_mix, shortconv_res_mix_norm).
-constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096, kAttnResMaxStates = 64;
+// (moe_route's top list) and those it chooses among (their scores in its shared memory).
+constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096;
 
 // Sparse MoE routing, SiTU activation, and row-independent expert GEMMs (ops/moe/ref.h, ops/activation/ref.h).
 struct ExpertMat {
@@ -137,6 +136,8 @@ struct MoeScratch {
 // ---- NVFP4 experts with NVFP4 inputs in prompt passes (sm_120a block-scaled FP4 tensor cores; moe_nvfp4=2) ----
 // FP4 terms an input value takes: its NVFP4 rounding, then the rounding of what that leaves under the same row scale.
 constexpr int kMoeA4Terms = 2;
+// The longest row its quantizers take (k_nvfp4_rows_coalesced: 16 warps of nine chunks of 128 values).
+constexpr int kMoeA4MaxK = 18432;
 // The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
 constexpr int kMoeA4Rows = 64;
 constexpr int kMoeA4RowsWide = 128;
@@ -145,8 +146,9 @@ bool moe_w4a4_supported();
 // The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
 // [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
 size_t moe_a4_bytes(int rows, int K);
-// float32 rows x [rows][ldx] (K % 16 == 0) -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3
-// scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
+// float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
+// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a
+// multiple of 64 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
@@ -522,6 +524,16 @@ struct ExpertGroupTable {
   int group_experts = 0;
   int has_rs = 0;
 };
+// One projection's planes inside each group's object (PagedGroupLayout's offsets and strides), and the table of `w`'s
+// groups with them.
+struct PagedProjectionPlanes {
+  size_t data_off = 0, scales_off = 0, rs_off = 0;
+  size_t data_stride = 0, scales_stride = 0;
+};
+inline ExpertGroupTable expert_group_table(const uint8_t* const* group_base, int group_experts, bool has_rs,
+                                           const ExpertMat& w, const PagedProjectionPlanes& p) {
+  return {group_base, p.data_off, p.scales_off, p.rs_off, group_experts, int(has_rs && w.rs != nullptr)};
+}
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;
@@ -567,7 +579,7 @@ enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
-  // Option moe_stage_once: the caller's record of what the stage buffer holds of this projection's inputs, shared by
+  // The caller's record of what the stage buffer holds of this projection's inputs, shared by
   // the bank calls of one projection of one layer, which all read the same rows (gate|up the normed rows, down the
   // activations).  A call that takes its rows in one chunk stages nothing when an earlier call left them whole in the
   // form it reads; every staging updates the record.  null: each call stages its own (the same values either way).

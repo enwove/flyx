@@ -214,11 +214,6 @@ std::vector<HostSpan> HostSpanPool::alloc_batch(const std::vector<HostSpanReques
   return taken;
 }
 
-HostSpan HostSpanPool::alloc(size_t bytes, uint32_t tag, HostSpanLifetime lifetime, HostSpanStatus* status) {
-  std::vector<HostSpan> spans = alloc_batch({HostSpanRequest{bytes, lifetime, tag}}, status);
-  return spans.empty() ? HostSpan{} : spans.front();
-}
-
 bool HostSpanPool::free(const HostSpan& span) {
   if (!span.valid()) return false;
   const auto it = live_.find(span.offset);
@@ -246,12 +241,6 @@ HostSpanTrim HostSpanPool::trim_to(size_t new_budget_bytes) {
   trim.mapped_bytes = mapped_end_;
   trim.over_budget = mapped_end_ > budget_cap_;
   return trim;
-}
-
-std::optional<HostSpan> HostSpanPool::lookup(size_t offset) const {
-  const auto it = live_.find(offset);
-  if (it == live_.end()) return std::nullopt;
-  return it->second;
 }
 
 HostSpanStats HostSpanPool::stats() const {

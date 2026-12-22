@@ -278,16 +278,6 @@ struct PrefillQuote {
   int pull_ahead_limit = 0;
 };
 
-// What a solver calls for a candidate before comparing it: `walked` / `walked_with` optionally name a walk of
-// src.walk_plan over *src.manifest the caller already made (reused only as PrefillPricing::quote says).
-using PrefillQuoteFn = std::function<std::optional<PrefillQuote>(const WalkSource& src, const WalkResult* walked,
-                                                                 const WalkOptions* walked_with)>;
-
-// Calls `fn` once: a throw, nullopt or no callback is an explicit refusal (valid false, fail_kind other, error naming
-// which), never a price.  A caller without a callback keeps its static budgets and its own one-walk pricing.
-PrefillQuote quote_or_refuse(const PrefillQuoteFn& fn, const WalkSource& src, const WalkResult* walked = nullptr,
-                             const WalkOptions* walked_with = nullptr);
-
 class PrefillPricing {
  public:
   // Reads everything a quote needs; any refusal or throw leaves ok() false and every quote refused.

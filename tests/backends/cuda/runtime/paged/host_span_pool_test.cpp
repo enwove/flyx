@@ -75,19 +75,26 @@ struct MockBacking {
   }
 };
 
+// A batch of one: the span, or an invalid one (and *status) where it cannot be had.
+HostSpan take(HostSpanPool& pool, size_t bytes, uint32_t tag = 0,
+              HostSpanLifetime lifetime = HostSpanLifetime::persistent, HostSpanStatus* status = nullptr) {
+  const std::vector<HostSpan> spans = pool.alloc_batch({HostSpanRequest{bytes, lifetime, tag}}, status);
+  return spans.empty() ? HostSpan{} : spans.front();
+}
+
 void test_basic_alignment_and_coalescing() {
   MockBacking m;
   {
     HostSpanPool pool(m.backing(64 * MiB, 64 * MiB));
     check(pool.mapped_bytes() == 0 && m.mapped.empty(), "a new pool maps nothing");
     HostSpanStatus st = HostSpanStatus::over_budget;
-    const HostSpan a = pool.alloc(1, 7, HostSpanLifetime::persistent, &st);
+    const HostSpan a = take(pool, 1, 7, HostSpanLifetime::persistent, &st);
     check(st == HostSpanStatus::ok && a.valid(), "a 1-byte span");
     check(a.offset == 0 && a.bytes == 256 && a.requested == 1 && a.tag == 7, "it takes 256 bytes at offset 0");
     check(pool.mapped_bytes() == kGranule && m.prefix(kGranule), "one chunk mapped for it");
-    const HostSpan b = pool.alloc(300);
-    const HostSpan c = pool.alloc(256);
-    const HostSpan d = pool.alloc(1000);
+    const HostSpan b = take(pool, 300);
+    const HostSpan c = take(pool, 256);
+    const HostSpan d = take(pool, 1000);
     check(b.offset == 256 && b.bytes == 512, "the next span right after, 256-aligned");
     check(c.offset == 768 && d.offset == 1024 && d.bytes == 1024, "first fit packs persistent spans low");
     check(pool.check_invariants(), "invariants after four spans");
@@ -95,16 +102,14 @@ void test_basic_alignment_and_coalescing() {
     check(pool.free(b) && pool.free(c), "free two neighbours");
     auto s = pool.stats();
     check(s.free_spans == 2, "the two freed neighbours coalesce into one hole (plus the top)");
-    check(pool.alloc(768).offset == 256, "the coalesced 768-byte hole is reused exactly");
+    check(take(pool, 768).offset == 256, "the coalesced 768-byte hole is reused exactly");
     check(!pool.free(b), "a span freed twice is refused");
     HostSpan forged = a;
     forged.bytes = 512;
     check(!pool.free(forged), "a span whose size does not match is refused");
     check(!pool.free(HostSpan{}), "an invalid span is refused");
-    check(pool.alloc(0, 0, HostSpanLifetime::persistent, &st).valid() == false && st == HostSpanStatus::invalid_request,
+    check(take(pool, 0, 0, HostSpanLifetime::persistent, &st).valid() == false && st == HostSpanStatus::invalid_request,
           "zero bytes is an invalid request");
-    check(pool.lookup(1024).has_value() && pool.lookup(1024)->bytes == 1024, "lookup by offset");
-    check(!pool.lookup(5).has_value(), "lookup of a non-span offset");
     check(pool.check_invariants(), "invariants after frees");
     check(!m.bad_call, "every backing call well-formed");
   }
@@ -115,7 +120,7 @@ void test_fragmentation_telemetry() {
   MockBacking m;
   HostSpanPool pool(m.backing(64 * MiB, 64 * MiB));
   std::vector<HostSpan> spans;
-  for (int i = 0; i < 16; ++i) spans.push_back(pool.alloc(64 * KiB));
+  for (int i = 0; i < 16; ++i) spans.push_back(take(pool, 64 * KiB));
   for (int i = 0; i < 16; i += 2) pool.free(spans[i]);  // every other one: 8 holes of 64 KiB
   auto s = pool.stats();
   check(s.live_spans == 8 && s.live_bytes == 8 * 64 * KiB, "8 live spans");
@@ -126,7 +131,7 @@ void test_fragmentation_telemetry() {
   check(s.high_watermark_live_bytes == 16 * 64 * KiB, "the live high watermark is the peak");
   check(s.trimmable_bytes == 0, "no whole empty chunk at the top");
   // A span larger than any hole skips them.
-  const HostSpan big = pool.alloc(128 * KiB);
+  const HostSpan big = take(pool, 128 * KiB);
   check(big.offset == 16 * 64 * KiB, "a span that fits no hole goes above them");
   for (int i = 1; i < 16; i += 2) pool.free(spans[i]);
   pool.free(big);
@@ -140,23 +145,23 @@ void test_growth_and_budget() {
   MockBacking m;
   HostSpanPool pool(m.backing(64 * MiB, 9 * MiB));  // budget rounds down to 8 MiB
   check(pool.budget_bytes() == 8 * MiB, "the budget rounds down to a granule");
-  const HostSpan a = pool.alloc(3 * MiB);
+  const HostSpan a = take(pool, 3 * MiB);
   check(a.valid() && pool.mapped_bytes() == 4 * MiB && m.maps == 2, "3 MiB maps two chunks");
-  const HostSpan b = pool.alloc(1 * MiB);
+  const HostSpan b = take(pool, 1 * MiB);
   check(b.offset == 3 * MiB && pool.mapped_bytes() == 4 * MiB, "1 MiB fits the top free span without growing");
-  const HostSpan c = pool.alloc(3 * MiB);
+  const HostSpan c = take(pool, 3 * MiB);
   check(c.offset == 4 * MiB && pool.mapped_bytes() == 8 * MiB, "the next span grows the top to the budget");
   HostSpanStatus st = HostSpanStatus::ok;
-  check(!pool.alloc(2 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_budget,
+  check(!take(pool, 2 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_budget,
         "past the budget is refused");
   check(pool.mapped_bytes() == 8 * MiB && m.prefix(8 * MiB), "a refusal maps nothing");
   check(pool.stats().failed_allocs == 1, "the refusal is counted");
   // The free tail (1 MiB) is used before growing: a span straddling the tail and new chunks.
   check(pool.trim_to(16 * MiB).unmapped_bytes == 0, "raising the budget unmaps nothing");
-  const HostSpan d = pool.alloc(2 * MiB);
+  const HostSpan d = take(pool, 2 * MiB);
   check(d.offset == 7 * MiB && pool.mapped_bytes() == 10 * MiB && m.prefix(10 * MiB),
         "a span starts in the top free bytes and grows only the missing chunk");
-  check(!pool.alloc(64 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_capacity,
+  check(!take(pool, 64 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_capacity,
         "a span past the reservation is over capacity");
   check(pool.check_invariants() && !m.bad_call, "invariants");
 }
@@ -164,9 +169,9 @@ void test_growth_and_budget() {
 void test_batch_rollback() {
   MockBacking m;
   HostSpanPool pool(m.backing(64 * MiB, 8 * MiB));
-  const HostSpan keep = pool.alloc(1 * MiB);
-  const HostSpan hole = pool.alloc(256 * KiB);
-  const HostSpan keep2 = pool.alloc(256 * KiB);
+  const HostSpan keep = take(pool, 1 * MiB);
+  const HostSpan hole = take(pool, 256 * KiB);
+  const HostSpan keep2 = take(pool, 256 * KiB);
   pool.free(hole);  // a hole a batch span will take
   const auto before = pool.stats();
   const std::set<size_t> mapped_before = m.mapped;
@@ -216,20 +221,20 @@ void test_batch_rollback() {
   check(st == HostSpanStatus::ok && spans.size() == 2, "a batch that fits succeeds");
   check(spans[0].offset == hole.offset && spans[1].tag == 2, "in the requests' order, the hole reused");
   check(pool.alloc_batch({}, &st).empty() && st == HostSpanStatus::invalid_request, "an empty batch is invalid");
-  check(pool.lookup(keep.offset).has_value() && pool.lookup(keep2.offset).has_value(), "earlier spans untouched");
+  check(pool.free(keep) && pool.free(keep2), "earlier spans still live as they were given");
   check(pool.check_invariants() && !m.bad_call, "invariants");
 }
 
 void test_transient_and_persistent() {
   MockBacking m;
   HostSpanPool pool(m.backing(64 * MiB, 64 * MiB));
-  const HostSpan p1 = pool.alloc(1 * MiB, 1, HostSpanLifetime::persistent);
-  const HostSpan t1 = pool.alloc(256 * KiB, 2, HostSpanLifetime::transient);
-  const HostSpan p2 = pool.alloc(256 * KiB, 3, HostSpanLifetime::persistent);
+  const HostSpan p1 = take(pool, 1 * MiB, 1, HostSpanLifetime::persistent);
+  const HostSpan t1 = take(pool, 256 * KiB, 2, HostSpanLifetime::transient);
+  const HostSpan p2 = take(pool, 256 * KiB, 3, HostSpanLifetime::persistent);
   check(p1.offset == 0, "persistent from the bottom");
   check(t1.end() == pool.mapped_bytes(), "transient carved from the top");
   check(p2.offset == 1 * MiB, "the next persistent packs below the transient");
-  const HostSpan t2 = pool.alloc(3 * MiB, 4, HostSpanLifetime::transient);
+  const HostSpan t2 = take(pool, 3 * MiB, 4, HostSpanLifetime::transient);
   check(t2.end() == pool.mapped_bytes() && pool.mapped_bytes() == 6 * MiB, "a transient that grows sits at the top");
   auto s = pool.stats();
   check(s.transient_live_spans == 2 && s.transient_live_bytes == 256 * KiB + 3 * MiB, "transient telemetry");
@@ -247,9 +252,9 @@ void test_transient_and_persistent() {
 void test_trim_busy_vs_idle() {
   MockBacking m;
   HostSpanPool pool(m.backing(64 * MiB, 32 * MiB));
-  const HostSpan low = pool.alloc(2 * MiB);
-  const HostSpan mid = pool.alloc(6 * MiB);
-  const HostSpan top = pool.alloc(2 * MiB);  // chunk 4
+  const HostSpan low = take(pool, 2 * MiB);
+  const HostSpan mid = take(pool, 6 * MiB);
+  const HostSpan top = take(pool, 2 * MiB);  // chunk 4
   check(pool.mapped_bytes() == 10 * MiB, "five chunks mapped");
   pool.free(mid);
   // The top chunk is busy: nothing below it can go even though chunks 1-3 are empty.
@@ -257,10 +262,11 @@ void test_trim_busy_vs_idle() {
   check(trim.unmapped_bytes == 0 && trim.over_budget && pool.mapped_bytes() == 10 * MiB,
         "a busy top chunk keeps the empty chunks below it mapped");
   HostSpanStatus st = HostSpanStatus::ok;
-  check(!pool.alloc(8 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_budget,
+  check(!take(pool, 8 * MiB, 0, HostSpanLifetime::persistent, &st).valid() && st == HostSpanStatus::over_budget,
         "over the lowered budget nothing grows");
-  check(pool.alloc(4 * MiB).offset == 2 * MiB, "the mapped hole is still usable over budget");
-  pool.free(*pool.lookup(2 * MiB));
+  const HostSpan reused = take(pool, 4 * MiB);
+  check(reused.offset == 2 * MiB, "the mapped hole is still usable over budget");
+  pool.free(reused);
   pool.free(top);
   trim = pool.trim_to(4 * MiB);
   check(trim.unmapped_bytes == 6 * MiB && pool.mapped_bytes() == 4 * MiB && !trim.over_budget,
@@ -296,7 +302,7 @@ void test_random() {
     if (r < 5) {
       const size_t bytes = 1 + size_t(rnd() % (3 * MiB));
       const auto lifetime = rnd() % 2 ? HostSpanLifetime::transient : HostSpanLifetime::persistent;
-      const HostSpan s = pool.alloc(bytes, 0, lifetime);
+      const HostSpan s = take(pool, bytes, 0, lifetime);
       if (s.valid()) live.push_back(s);
     } else if (r < 7 && !live.empty()) {
       std::vector<HostSpanRequest> batch;

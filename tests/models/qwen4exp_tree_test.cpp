@@ -1608,27 +1608,32 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   return off;
 }
 
+// The generic workspace the tree prices a pass of `rows` with: the embedding step's, which runs the HC expand in it.
+interfaces::WorkspaceOp generic_workspace(const ModuleNode& tree, int rows, bool prefill) {
+  return tree.children.front().scratch_fn(rows, prefill).front();
+}
+
 // The model's generic workspace against the backend carve above: exact where no split-KV bound is in play
 // (short passes, a 45-row prompt pass - the shape that first failed a real prefill - and one decode row; the
 // bound only widens the model past it), never below the backend at any width, and the 45-row manifest's
 // embed and first layer steps holding the backend's bytes (the arena the preflight checks them against).
 void check_workspace_backend(const std::string& m, const Qwen4Trunk& t, const ModuleNode& tree, int64_t ctx) {
   for (int rows : {1, 17, 45}) {
-    const uint64_t model = models::qwen4exp::qwen4_generic_workspace(t, rows, true).bytes;
+    const uint64_t model = generic_workspace(tree, rows, true).bytes;
     const uint64_t backend = backend_generic_need(t, rows, true);
     check(model == backend, m + ": generic prefill workspace at " + std::to_string(rows) +
                                 " rows is the backend carve (" + std::to_string(backend) + " B), model holds " +
                                 std::to_string(model));
   }
   for (int rows : {256, 8192}) {
-    const uint64_t model = models::qwen4exp::qwen4_generic_workspace(t, rows, true).bytes;
+    const uint64_t model = generic_workspace(tree, rows, true).bytes;
     const uint64_t backend = backend_generic_need(t, rows, true);
     check(model >= backend, m + ": generic prefill workspace at " + std::to_string(rows) +
                                 " rows holds the backend carve (" + std::to_string(backend) + " B), model holds " +
                                 std::to_string(model));
   }
   {
-    const uint64_t model = models::qwen4exp::qwen4_generic_workspace(t, 1, false).bytes;
+    const uint64_t model = generic_workspace(tree, 1, false).bytes;
     const uint64_t backend = backend_generic_need(t, 1, false);
     check(model == backend, m + ": generic decode workspace at 1 row is the backend carve (" +
                                 std::to_string(backend) + " B), model holds " + std::to_string(model));
@@ -1904,8 +1909,9 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     double attn = 0.0;
     for (size_t s = 0; s < p.gen.manifest.steps.size(); ++s)
       attn += sw->estimate_step(p.gen.manifest, int(s), 37, late - 37).attn_flops;
-    check(!q.refused() && kv > 0.0 && close_to(sw->decode_kv_read_bytes(late), kv),
-          at + ": calibration's decode K/V read (decode_kv_read_bytes) is the manifest steps' priced read");
+    const double round_kv = sw->decode_round_reads(1, late, {}, nullptr, /*kv_device_positions=*/0).host_read_bytes;
+    check(!q.refused() && kv > 0.0 && close_to(round_kv, kv),
+          at + ": calibration's decode K/V read (decode_round_reads) is the manifest steps' priced read");
     check(!p.refused() && attn > 0.0 && close_to(sw->prefill_pass_work(37, late - 37, 37).attn_flops, attn),
           at + ": calibration's prompt-pass SDPA (prefill_pass_work) is the manifest steps' priced SDPA");
   }
@@ -1962,7 +1968,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     sb.context_cap = cap;
     sb.kv_format = kv_storage::KvFormat::fp8;
     sb.kv_geometry = g;
-    const interfaces::BoundModelTree bm = interfaces::bind_model_tree(tree, sb);
+    const interfaces::BoundModelTree bm{&tree, sb};
     plan::PlanRequest r;
     r.bound_model = &bm;
     r.speeds = &speeds;
@@ -2392,8 +2398,9 @@ void run_model(const std::string& path, const std::string& name, bool real) {
               (unsigned long long)t.ple_table_bytes, (unsigned long long)t.embed_bytes,
               (unsigned long long)t.head_object_bytes(), (unsigned long long)t.output_hc_bytes,
               t.head_tied ? " (tied)" : "");
+  const ModuleNode tree = models::qwen4exp::build_qwen4_model_tree(t);
   for (int rows : {512, 2048, 4096}) {
-    const auto ws = models::qwen4exp::qwen4_generic_workspace(t, rows, true);
+    const auto ws = generic_workspace(tree, rows, true);
     std::printf("  %s: generic workspace estimate at %d rows: %llu bytes (", name.c_str(), rows,
                 (unsigned long long)ws.bytes);
     for (const auto& item : ws.items) std::printf(" %s %llu;", item.name.c_str(), (unsigned long long)item.bytes);
@@ -2406,7 +2413,6 @@ void run_model(const std::string& path, const std::string& name, bool real) {
   check_claims(name, d, t);
   check_file_coverage(name, file, d, t.layers.size());
   check_cache_ordinals(name, d, t);
-  const ModuleNode tree = models::qwen4exp::build_qwen4_model_tree(t);
   check_tree(name, d, t, tree);
   check_manifest(name, d, t, tree);
   check_refusals(name, t, tree);

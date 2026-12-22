@@ -52,9 +52,9 @@ void replace_object_holds(std::vector<StepPiece>& fixed, std::vector<StepPiece>&
 PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::BytesCallback on_dev_bytes,
                            PagePool::BytesCallback on_host_bytes, bool register_audit,
                            PageablePool::BytesCallback on_pageable_bytes)
-    : dev_pool_(/*host=*/false, device, std::numeric_limits<size_t>::max(), std::move(on_dev_bytes)),
-      host_pool_(/*host=*/true, dev_pool_.device(), std::numeric_limits<size_t>::max(), on_host_bytes),
-      pageable_pool_(dev_pool_.granule(), std::numeric_limits<size_t>::max(), std::move(on_pageable_bytes)),
+    : dev_pool_(/*host=*/false, device, std::move(on_dev_bytes)),
+      host_pool_(/*host=*/true, dev_pool_.device(), on_host_bytes),
+      pageable_pool_(dev_pool_.granule(), std::move(on_pageable_bytes)),
       table_(dev_pool_, host_pool_, register_audit, &pageable_pool_),
       transfer_engine_(std::move(on_host_bytes)),
       lanes_(CudaTransferBackend::BackgroundHooks{
@@ -72,9 +72,6 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
   host_pool_.set_reclaim_callback([this](size_t need_bytes, VmmStats* stats) {
     table_.reclaim_host_span_pool(HostTier::pinned, need_bytes, stats);
   });
-  pageable_pool_.set_reclaim_callback([this](size_t need_bytes) {
-    table_.reclaim_host_span_pool(HostTier::pageable, need_bytes);
-  });
   probe_vmm_cost();
 }
 
@@ -83,7 +80,6 @@ PagedRuntime::~PagedRuntime() {
   // issued lands before any VA range is unmapped.
   lanes_.engine.background().cancel_and_sync();
   host_pool_.set_reclaim_callback({});
-  pageable_pool_.set_reclaim_callback({});
   // Drain every stream owned by the executor and any in-flight async evictions BEFORE unmapping any VMM VA ranges.
   executor_.drain();
   try {
@@ -141,12 +137,8 @@ void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* s
 }
 
 void PagedRuntime::note_pinned_oom(size_t reserve_margin) noexcept {
-  // Only tighten the live OS ceiling when the refusal came from the OS/driver rather than a synthetic PagePool cap.
   const size_t gran = std::max<size_t>(host_pool_.granule(), size_t(1));
-  const size_t pool_created = host_pool_.created_bytes();
-  const size_t pool_cap = host_pool_.cap_bytes();
-  if (pool_cap < std::numeric_limits<size_t>::max() && pool_created + gran > pool_cap) return;
-  const size_t cur_total = pool_created + transfer_engine_.total_accounted_pinned_bytes();
+  const size_t cur_total = host_pool_.created_bytes() + transfer_engine_.total_accounted_pinned_bytes();
   const size_t safe = cur_total > reserve_margin ? ((cur_total - reserve_margin) / gran) * gran : 0;
   if (safe > 0 && safe < observed_pinned_ceiling_) observed_pinned_ceiling_ = safe;
 }
@@ -385,15 +377,6 @@ int PagedRuntime::ensure_workspace_va(size_t va_bytes) {
   return workspace_id_;
 }
 
-void PagedRuntime::prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev_cap, size_t host_cap,
-                                 VmmStats* stats, size_t pageable_cap) {
-  if (dev_cap < std::numeric_limits<size_t>::max()) dev_pool_.set_cap_bytes(dev_cap);
-  if (host_cap < std::numeric_limits<size_t>::max()) host_pool_.set_cap_bytes(host_cap);
-  if (pageable_cap < std::numeric_limits<size_t>::max()) pageable_pool_.set_cap_bytes(pageable_cap);
-  if (dev_bytes > 0) dev_pool_.prewarm(dev_bytes, stats);
-  if (host_bytes > 0) host_pool_.prewarm(host_bytes, stats);
-}
-
 int PagedRuntime::find_object_by_key(uint64_t key) const { return table_.find_by_key(key); }
 
 bool PagedRuntime::is_resident_object(int tid) const { return resident_bytes_for_object(tid) > 0; }
@@ -616,10 +599,6 @@ const uint8_t* PagedRuntime::resident_device_ptr(int tid) const {
   return table_.current_device_base_ptr(tid);
 }
 
-bool PagedRuntime::is_pool_resident_object(int tid) const {
-  return tid >= 0 && size_t(tid) < table_.size() && table_.get(tid).is_pool_resident();
-}
-
 bool PagedRuntime::is_pool_contents_valid(int tid, size_t bytes) const {
   if (!table_.stream_arena_ptr() || uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_) return false;
   const auto it = pool_valid_contents_.find(tid);
@@ -754,29 +733,20 @@ uint8_t* PagedRuntime::decode_pool_ptr(int tid) const {
 uint8_t* PagedRuntime::resident_load_target(int tid, const uint8_t* host_src, size_t bytes) const {
   const size_t held = resident_bytes_for_object(tid);
   if (held == 0) {
-    throw std::logic_error("paged PagedRuntime::load_resident_contents: object " + std::to_string(tid) +
+    throw std::logic_error("paged PagedRuntime::resident_load_target: object " + std::to_string(tid) +
                            " is not pinned resident (load a plan marking it resident first)");
   }
   if (bytes == 0) return nullptr;
   if (!host_src) {
-    throw std::invalid_argument("paged PagedRuntime::load_resident_contents: null host source for object " +
+    throw std::invalid_argument("paged PagedRuntime::resident_load_target: null host source for object " +
                                 std::to_string(tid));
   }
   if (bytes > held) {
-    throw std::out_of_range("paged PagedRuntime::load_resident_contents: " + std::to_string(bytes) +
+    throw std::out_of_range("paged PagedRuntime::resident_load_target: " + std::to_string(bytes) +
                             " B exceeds the pinned range (" + std::to_string(held) + " B) for object " +
                             std::to_string(tid));
   }
   return const_cast<uint8_t*>(resident_device_ptr(tid));
-}
-
-void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
-  // The caller (class wiring) owns filling resident contents; the runtime only maps/pins the VA range.
-  uint8_t* const dst = resident_load_target(tid, host_src, bytes);
-  if (!dst) return;
-  (void)lanes_.h2d([&](cudaStream_t lane) { CK(cudaMemcpyAsync(dst, host_src, bytes, cudaMemcpyHostToDevice, lane)); },
-                   stream);
-  if (!stream) lanes_.sync(FenceStream::kH2DCritical);  // no caller stream to order: landed on return
 }
 
 // The load template describes maximum VA sizes. Clone only mutable state, never weights or

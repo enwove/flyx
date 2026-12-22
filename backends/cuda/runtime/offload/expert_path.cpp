@@ -143,22 +143,8 @@ const char* expert_path_name(ExpertPath path) {
   switch (path) {
     case ExpertPath::mapped: return "mapped";
     case ExpertPath::hybrid: return "hybrid";
-    case ExpertPath::cpu: return "cpu";
     default: return "auto";
   }
-}
-
-// What of an MoE layer no cold-expert path takes (expert_path.h says why): by what the block is, never by its model.
-std::string cold_refusal(const flyx_moe_block& f) {
-  std::string why;
-  auto add = [&](const char* what) { why += (why.empty() ? "" : ", ") + std::string(what); };
-  if (f.act == FLYX_MOE_GELU_TANH) add("GELU experts");
-  if (f.has_expert_scale) add("a per-expert route scale");
-  if (f.has_router_norm) add("a router norm of its own");
-  if (f.has_mlp) add("an MLP beside the experts");
-  if (f.has_post_norm) add("a norm after the experts");
-  if (f.has_out_norm) add("a norm after their sum");
-  return why;
 }
 
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {

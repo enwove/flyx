@@ -49,14 +49,17 @@ set(FLYX_CUDA_TABLE_SOURCES
     kernels/gemm.cu kernels/gemm_decode.cu kernels/attention_flash.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe.cu kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
-    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu kernels/inkling2.cu)
+    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
+    kernels/rel_attention_pass.cu)
 set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu kernels/gemm_q8_0_pass.cu
     kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/probe_gate.cu
+    kernels/rel_attn_prep.cu kernels/rel_attention.cu kernels/rel_attention_pass.cu kernels/shortconv.cu
+    kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
-    kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
+    kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
     kernels/dspark.cu kernels/dspine.cu)
 
@@ -138,8 +141,8 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/ddr_envelope.cpp
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp
-  runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/host_link.cpp runtime/ple_prefetch.cpp
+  runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
+  runtime/vision_disk.cpp runtime/ple_prefetch.cpp
   regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
   regions/paged_row_banks.cpp regions/plan.cpp)
 set(FLYX_CUDA_BIND_SOURCES
@@ -149,7 +152,7 @@ set(FLYX_CUDA_BIND_SOURCES
   runtime/paged/weight_rebind.cpp runtime/paged/weight_profile.cpp runtime/paged/decode_dense_ring.cpp)
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOURCES})
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
-# The pass transfer engine (fence program, lane arbiter) and its CUDA streams and events.
+# The paged runtime's transfer engine and its CUDA streams and events.
 target_sources(flyx_cuda_host PRIVATE runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 target_precompile_headers(flyx_cuda_host PRIVATE
     <cuda.h> <cuda_runtime.h>

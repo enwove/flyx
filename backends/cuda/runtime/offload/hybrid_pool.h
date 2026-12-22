@@ -105,7 +105,6 @@ class HybridPool {
     int cols = 0;
     uint64_t tag = 0;
   };
-  bool register_q4k_panel(const Q4KPanelDesc& desc) noexcept;
   bool sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcept;
   // Drop only cached panels whose source slabs are no longer readable (preserves decode panels
   // across temporary prefill phase transitions where compute_target switches away from CPU without moving slabs).

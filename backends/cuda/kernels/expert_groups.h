@@ -44,14 +44,6 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
                            int grouped = 0, BankDispatch dispatch = {}, bool q8_ready = false,
                            const float* bias = nullptr);
 
-// Single-launch grouped-expert W4A4 prefill GEMM (sm_120a, moe_nvfp4=2; bit-identical to unified moe_w4a4).  gt_up
-// (paired, W.N == I_or_H): separately stored up experts, read beside W's gate ones in one launch (bit-identical to
-// the gate and up GEMMs run apart, then moe_act_rows when fused).
-void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
-                      const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false,
-                      int tile_rows = kMoeA4Rows, const ExpertGroupTable* gt_up = nullptr);
-
 // Whether single-launch grouped NVFP4 prefill (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA) handles this pass
 // (all E experts in one launch, bit-identical to unified moe_gate_up / moe_down).
 bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
@@ -99,6 +91,27 @@ bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
 bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
                             const MoeScratch* sc, const Launch& L);
 
+// The grouped kernel (one launch over every expert group, through the groups' table) that multiplies a projection of the
+// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.
+enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks };
+inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
+                                     const Launch& L, bool biased) {
+  if (moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::dp4a;
+  if (moe_grouped_mxfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::mxfp4;
+  if (biased) return GroupedMoe::none;
+  if (moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
+  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::blocks;
+  return GroupedMoe::none;
+}
+
+// Whether a gate or up stored apart reads its groups through their table: on the packed 8-bit block kernels alone, an
+// NVFP4 matrix as their view in rounds of 8-bit inputs.
+inline bool moe_separate_table_takes(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
+                                     const Launch& L) {
+  return (!w.packed() && w.q) ? moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)
+                              : moe_grouped_blocks_takes(w, rows, top_k, K, sc, L);
+}
+
 // moe_prefetch for NVFP4 experts in paged groups: the planes `planes` names (moe_prefetch's bits) of the n best-scored
 // experts (0 or less: all top_k), each found through gt_gu/gt_dn (past group 0 an index names no expert's planes); an
 // expert that `resident` marks absent is left out (null: none is).
@@ -131,6 +144,16 @@ inline MoeQ8Out moe_q8_out_in(float* moe_act, int M, int I, bool mins) {
   const size_t s_off = d_off + ((d_bytes + 15u) & ~size_t(15u));
   return {reinterpret_cast<int8_t*>(base), reinterpret_cast<float*>(base + d_off),
           mins ? reinterpret_cast<float*>(base + s_off) : nullptr};
+}
+// The scratch of the down GEMM that reads those activations: sc, its staged inputs the M rows of I at `act`.
+inline MoeScratch moe_down_scratch(const MoeScratch& sc, const MoeQ8Out& act, int M, int I) {
+  MoeScratch down = sc;
+  down.q8_a = act.q8_a;
+  down.q8_d = act.q8_d;
+  down.q8_s = act.q8_s;
+  down.stage_elems = size_t(M) * size_t(I);
+  down.prompt_q8_elems = 0;
+  return down;
 }
 bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
                           const Launch& L, const ExpertMat* W_up = nullptr, int act = FLYX_MOE_SWIGLU);

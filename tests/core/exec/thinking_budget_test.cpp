@@ -170,16 +170,27 @@ std::vector<int32_t> join(std::initializer_list<std::vector<int32_t>> parts) {
   return all;
 }
 
+// The tokens of the vocabulary refuse() clears, none while the rule does not hold the reply.
+std::vector<int32_t> masked(const ThinkingBudget& b) {
+  std::vector<int32_t> all;
+  if (!b.refusing()) return all;
+  std::vector<uint32_t> mask(size_t(kVocabulary + 31) / 32, ~0u);
+  b.refuse(mask.data(), mask.size());
+  for (int32_t t = 0; t < kVocabulary; ++t)
+    if (!(mask[size_t(t) / 32] >> (t % 32) & 1u)) all.push_back(t);
+  return all;
+}
+
 // The model's choice t where the budget allows it, else the token chosen again in its place under the mask: the one
 // the budget forces, or (a choice refused) the model's next choice, `instead`, which the mask must allow.  The token
 // that came.
 int32_t choose(ThinkingBudget& b, int32_t t, int32_t instead) {
   const bool again = !b.allows(t);
   if (again) {
-    const std::vector<int32_t> refused = b.refused();
+    const std::vector<int32_t> refused = masked(b);
     check(b.forced() >= 0 || (std::binary_search(refused.begin(), refused.end(), t) &&
                               !std::binary_search(refused.begin(), refused.end(), instead)),
-          "  the refused choice " + std::to_string(t) + " among refused(), the next choice " +
+          "  the refused choice " + std::to_string(t) + " among the masked, the next choice " +
               std::to_string(instead) + " not");
     t = b.forced() >= 0 ? b.forced() : instead;
   }
@@ -311,9 +322,9 @@ void what_may_follow_a_cut() {
     std::vector<int32_t> may = {kF, kFin, kFinal};
     if (calls) may.insert(may.end(), {kComment, kC, kCommentary});
     std::sort(may.begin(), may.end());
-    check(at.refused() == all_but(may) && not_allowed(at) == all_but(may),
+    check(masked(at) == all_but(may) && not_allowed(at) == all_but(may),
           std::string("  at a header's channel ") + (calls ? "(tools)" : "(no tools)") + ", allowed: " +
-              names(may) + "; refused: " + names(at.refused()));
+              names(may) + "; refused: " + names(masked(at)));
   }
 }
 
@@ -348,7 +359,7 @@ void stops_before_the_answer() {
     const std::string tools = calls ? " (tools offered)" : " (no tools)";
     ThinkingBudget b = cut(calls);
     const auto stops = [](const ThinkingBudget& at) { return !at.allows(kReturn) && !at.allows(kCall); };
-    const std::vector<int32_t> refused = b.refused();
+    const std::vector<int32_t> refused = masked(b);
     check(stops(b) && b.allows(kEnd) && std::binary_search(refused.begin(), refused.end(), kReturn) &&
               std::binary_search(refused.begin(), refused.end(), kCall),
           "harmony, the budget spent: right after the close, <|return|> and <|call|> refused, <|end|> the model's" +
@@ -400,7 +411,7 @@ void every_state_reached() {
       std::vector<std::pair<ThinkingBudget, std::vector<int32_t>>> next;
       for (const auto& [b, path] : layer) {
         ++states;
-        if (b.refused() != not_allowed(b) && wrong.empty()) wrong = names(path);
+        if (masked(b) != not_allowed(b) && wrong.empty()) wrong = names(path);
         if (std::find(path.begin(), path.end(), kMessage) == path.end()) {  // a header: it can end
           bool ends = false;
           for (size_t k = 0; k < rests.size() && !ends; ++k) {
@@ -440,7 +451,7 @@ void a_recipient_typed() {
   for (const auto& h : heads) {
     ThinkingBudget b = cut(true);
     const int fed = feed(b, h);  // first: MSVC builds a call's arguments right to left
-    check(fed == int(h.size()) && b.refused() == not_allowed(b),
+    check(fed == int(h.size()) && masked(b) == not_allowed(b),
           "  tools offered, after " + names(h) + ": the mask every token's verdict");
   }
 }
@@ -632,7 +643,7 @@ void a_close_of_one_token() {
 
 void no_budget() {
   ThinkingBudget none;
-  check(!none.active() && none.allows(kText) && none.forced() == -1 && none.refused().empty() && !none.imposed(),
+  check(!none.active() && none.allows(kText) && none.forced() == -1 && !none.refusing() && !none.imposed(),
         "no budget: inactive, any token");
   ThinkingBudget no_marker({kOpen}, {}, {}, 3, true, {}, {});
   check(!no_marker.active(), "no closing marker (a format without thinking): inactive");

@@ -1,20 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The unified prefill pass list (core/plan/prefill_passes.h): absolute positions, cuts kept or ending a pass, seq_limits
 // read only where needed, explicit and backend caps, long passes past a fresh prefill's last cut, the cover checked
-// whole, the schedule's epoch, the pass projection keeping the source walk, and the same passes as the unified
-// prefill's own split before it was shared (pure CPU, no CUDA).
+// whole, the schedule's epoch, and the same passes as the unified prefill's own split before it was shared (pure CPU,
+// no CUDA).
 #include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "core/plan/prefill_passes.h"
-#include "core/plan/unified_planner.h"
 #include "core/session/session.h"
 #include "flyx/backend_abi.h"
 
@@ -465,45 +463,6 @@ void test_schedule_epoch() {
   CHECK(sched.next(&p) && p.pos == 3000 && p.rows == 4096 && p.index == 0);
 }
 
-// The pass's plan keeps the source walk whole; only the shape changes (the allocator's shape-change signal: the pass's
-// manifest request no longer equals the source's manifest_req).
-void test_projection_keeps_source_walk() {
-  UnifiedPlan solved;
-  solved.ok = true;
-  solved.cache_hit = true;
-  solved.layout_hash = 0xABCD;
-  solved.shape = shape(10000, 4096, ManifestOrder::layer_by_layer, 1024);
-  solved.walk_plan.keep = {Keep::resident, Keep::streamed, Keep::host_read};
-  solved.walk_plan.host_pageable = {0, 1, 0};
-  solved.walk_plan.pull_ahead = 3;
-  solved.walk_result.h2d_total = 12345;
-  solved.manifest = std::make_shared<const interfaces::ResourceManifest>();
-  solved.manifest_req.rows = 4096;
-  solved.manifest_req.pass_rows = 4096;
-  solved.manifest_req.pos_begin = 0;
-  solved.resident_keys = {1, 2};
-
-  PrefillPassInputs in = inputs(0, 10000, 1, 4096);
-  CHECK(in.add_cut(3000));
-  PrefillPassSplit s;
-  CHECK(make_ok(in, solved.shape, &s));
-  const auto ps = all(s);
-  CHECK(ps.size() == 3);
-  if (ps.size() != 3) return;
-  const UnifiedPlan p0 = project_prefill_pass(solved, ps[0]);
-  CHECK(!p0.cache_hit && p0.ok);
-  CHECK(p0.shape.rows == 3000 && p0.shape.pass_rows == 3000);
-  CHECK(p0.shape.order == ManifestOrder::layer_by_layer && p0.shape.sub_rows == 1024);
-  CHECK(p0.walk_plan.keep == solved.walk_plan.keep);
-  CHECK(p0.walk_plan.host_pageable == solved.walk_plan.host_pageable && p0.walk_plan.pull_ahead == 3);
-  CHECK(p0.walk_result.h2d_total == 12345);
-  CHECK(p0.manifest == solved.manifest && p0.layout_hash == 0xABCD);
-  CHECK(p0.manifest_req.rows == 4096 && p0.manifest_req.pos_begin == 0);  // the source walk's request
-  CHECK(p0.resident_keys == solved.resident_keys);
-  const UnifiedPlan p2 = project_prefill_pass(solved, ps[2]);
-  CHECK(p2.shape.rows == 2904 && p2.walk_plan.keep.size() == 3);
-}
-
 // ---- The unified prefill's own split before it was shared (Generation::unified_prepare_prefill_pass): its pass
 // widths at the solve, and each pass's crossed cut at execution.  The shared split must give the same passes.
 struct OldPass {
@@ -659,7 +618,6 @@ int main() {
   test_window_model_widths();
   test_refusals();
   test_schedule_epoch();
-  test_projection_keeps_source_walk();
   test_same_passes_as_old_unified_split();
   std::printf("prefill_passes_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;

@@ -52,7 +52,7 @@ blocks_round_wide = true
 # sliding-window layer and of a global layer at positions 500, 2000, 8000 and 37000, binary16 and FP8 K/V; driver
 # 620.70.10, 600 W, the mean of two runs).
 rel_round_wide_least = 5
-# loop_control's gate kernel (kernels/inkling2.cu: loop_gate_outs) takes two outputs a block from 6 rows times
+# loop_control's gate kernel (kernels/loop_ctrl.cu: loop_gate_outs) takes two outputs a block from 6 rows times
 # controllers and four from 18: the products from which those gave the shortest visit here.  Every block reads its
 # rows of the residual and of the loop message, so a launch's time goes with its blocks, and a block's with the
 # weights it asks for.  `cuda_bench loopctl 2,4,8,12,16,24,32` (Inkling-2-Mini's shape, bf16 values: the gate and the

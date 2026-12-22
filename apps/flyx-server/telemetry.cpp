@@ -17,7 +17,7 @@
 // without a GPU), process (CPU seconds, resident bytes, its RAM in all), system (RAM, CPUs),
 // totals, recent (finished requests, newest first, each with the plan it ran on), load (the model being fetched or
 // loaded, state none | fetching | loading | ready | failed, progress, error; model is null while none is served),
-// plan (per-request placement and recent changes), plan_chooser (always null for compatibility).
+// plan (per-request placement and recent changes).
 #include <algorithm>
 #include <optional>
 
@@ -301,7 +301,6 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                       {"host_mapped", t.host_mapped},
                       {"sessions", sessions}}},
           {"device", device},
-          {"plan_chooser", nullptr},
           {"process", {{"cpu_s", pu.cpu_seconds}, {"rss", pu.rss_bytes},
                        {"ram", process_ram(pu.rss_bytes, t.host_mapped, device_ok ? d.process_host : 0)}}},
           {"system", {{"ram_total", sm.total}, {"ram_available", sm.available}, {"cpus", os::cpu_count()},

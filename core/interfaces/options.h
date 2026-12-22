@@ -249,29 +249,6 @@ inline bool normalize_image_detail(std::string_view value, std::string* canonica
   return false;
 }
 
-enum class EnginePolicyMode { kAuto, kOn, kOff };
-
-inline bool parse_engine_policy(std::string_view name, std::string_view value, EnginePolicyMode* out,
-                                std::string* canonical, std::string* err) {
-  if (value.empty() || value == "auto") {
-    if (out) *out = EnginePolicyMode::kAuto;
-    if (canonical) *canonical = "auto";
-    return true;
-  }
-  if (value == "on") {
-    if (out) *out = EnginePolicyMode::kOn;
-    if (canonical) *canonical = "on";
-    return true;
-  }
-  if (value == "off") {
-    if (out) *out = EnginePolicyMode::kOff;
-    if (canonical) *canonical = "off";
-    return true;
-  }
-  if (err) *err = "invalid " + std::string(name) + " '" + std::string(value) + "' (expected auto, on, or off)";
-  return false;
-}
-
 // Helpers for comma-separated "key=value,key=value" backend option strings (last value wins).
 inline std::string backend_opt_get(std::string_view opts, std::string_view key) {
   std::string val;
@@ -311,28 +288,6 @@ inline std::string backend_opt_set(std::string_view opts, std::string_view key, 
   out += '=';
   out.append(value);
   return out;
-}
-
-// kv_full_precision_rows (§11.1) is the new name for the AUTO switch quote-time
-// position; strata_from stays as the compatibility alias. Both spellings park
-// the same hard semantics (a pinned AUTO switch per new sequence; existing
-// sequences keep theirs per §3.3). Last value wins across both spellings, as
-// within one spelling above; unknown keys are untouched here and still fail
-// loudly at the backend's option table (D5).
-inline std::string backend_opt_get_switch(std::string_view opts) {
-  std::string val;
-  size_t i = 0;
-  while (i < opts.size()) {
-    size_t j = opts.find(',', i);
-    if (j == std::string_view::npos) j = opts.size();
-    const std::string_view kv = opts.substr(i, j - i);
-    i = j + 1;
-    const size_t eq = kv.find('=');
-    if (eq == std::string_view::npos) continue;
-    const std::string_view k = kv.substr(0, eq);
-    if (k == "kv_full_precision_rows" || k == "strata_from") val = std::string(kv.substr(eq + 1));
-  }
-  return val;
 }
 
 // True when a strata-profile-controlled disk cache may read and write under `dir`: disabled when `dir` is empty or

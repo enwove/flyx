@@ -533,6 +533,12 @@ void test_gemm_w4a4(int M, int N, int K) {
   std::printf("       against bf16 activations: rel err %.2e (the activations' rounding to NVFP4)\n", err / scale);
 }
 
+// Words of 8 e2m1 codes into 4 bf16x2 each, a word a thread.
+__global__ void k_check_fp4x8_to_bf16(const uint32_t* in, uint32_t* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) fp4x8_to_bf16(in[i], out + 4 * size_t(i));
+}
+
 // NVFP4 (ops::dequant_nvfp4 is the reference): decoder, both GEMM paths,
 // and bit-identical results across row counts and configurations.
 void test_fp4() {
@@ -547,7 +553,7 @@ void test_fp4() {
     CK(cudaMalloc(&din, in.size() * 4));
     CK(cudaMalloc(&dout, in.size() * 16));
     CK(cudaMemcpy(din, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
-    fp4_decode_test(din, dout, int(in.size()), 0);
+    k_check_fp4x8_to_bf16<<<int(in.size() + 127) / 128, 128>>>(din, dout, int(in.size()));
     std::vector<uint32_t> out(in.size() * 4);
     CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     bool ok = true;

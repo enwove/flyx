@@ -7,7 +7,6 @@
 #include <limits>
 #include <utility>
 
-#include "core/plan/unified_planner.h"
 #include "core/session/session.h"
 #include "flyx/backend_abi.h"
 
@@ -205,13 +204,6 @@ HandPlanShape prefill_pass_shape(const PrefillPass& pass) {
   s.order = pass.order;
   s.sub_rows = pass.sub_rows;
   return s;
-}
-
-UnifiedPlan project_prefill_pass(const UnifiedPlan& solved, const PrefillPass& pass) {
-  UnifiedPlan cp = solved;
-  cp.cache_hit = false;
-  cp.shape = prefill_pass_shape(pass);
-  return cp;
 }
 
 }  // namespace flyx::plan

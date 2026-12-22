@@ -477,9 +477,10 @@ namespace {
 // moe_nvfp4=1), on the vector kernels (option moe_vec=1 with moe_nvfp4=1, float32 inputs) and, where sm_120a's FP4
 // tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; down of K % 64 == 0, and a fused gate|up of
 // K % 128 == 0, another taking bf16 inputs): a round's row, a round of 5 rows and a pass of 37, each against float64
-// with its inputs' rounding, and the activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor cores' and the vector kernels' rows
-// also each row's alone, and without a scratch (k_moe_nvfp4_down_serial, k_moe_nvfp4_vec_sum: the down biases in the
-// GEMM's own sum) as with one.
+// with its inputs' rounding, and the activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor
+// cores' and the vector kernels' rows also each row's alone.  Without a scratch: the gate|up GEMM and the vector
+// kernels' down GEMM (k_moe_nvfp4_vec_sum: the down biases in the GEMM's own sum) as with one, the tensor cores' down
+// GEMM refused.
 void nvfp4_case(int E, int top_k, int H, int I) {
   const float alpha = 1.702f, limit = 7.f;
   constexpr int kR = 37;  // the most rows a call below takes
@@ -577,12 +578,27 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       const Vec y = down(d_y, want_y.size());
       expect("gpt-oss NVFP4 experts' output " + tag, y, want_y, 5e-5);
       if (mode == Mode::fp4_inputs) continue;
-      // without a scratch: the gate|up GEMM a row at a time (the vector kernels' pairs alone), the down GEMM's sum and
-      // its biases in one kernel
+      // without a scratch: the gate|up GEMM a row at a time (the vector kernels' pairs alone), the vector kernels' down
+      // GEMM's sum and its biases in one kernel
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_again, I, nullptr, L);
-      moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L, nullptr, 0, d_dnb);
       expect("gpt-oss NVFP4 experts' activation without a scratch " + tag, down(d_again, pairs * I), fused, 0.0);
-      expect("gpt-oss NVFP4 experts' output without a scratch " + tag, down(d_y2, want_y.size()), y, 0.0);
+      auto down_alone = [&] {
+        moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L, nullptr, 0, d_dnb);
+      };
+      if (mode == Mode::vector) {
+        down_alone();
+        expect("gpt-oss NVFP4 experts' output without a scratch " + tag, down(d_y2, want_y.size()), y, 0.0);
+      } else {
+        bool refused = false;
+        try {
+          down_alone();
+        } catch (const std::logic_error&) {
+          refused = true;
+        }
+        std::printf("  %-4s gpt-oss NVFP4 experts' down GEMM refuses to run without a scratch %s\n",
+                    refused ? "ok" : "FAIL", tag.c_str());
+        g_fail += !refused;
+      }
       if (R == 1) continue;
       Vec act1(pairs * I), y1(size_t(R) * H);
       for (int r = 0; r < R; ++r) {

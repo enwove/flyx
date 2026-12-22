@@ -236,19 +236,16 @@ class SpecController {
   void reset(const std::vector<int>* widths, const std::vector<int>* drafters, const std::vector<double>* cost_ms,
              const std::vector<int>* trunks = nullptr, const std::vector<double>* cost_per_token = nullptr,
              int cost_at = 0, SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr);
-  // The round to launch next at a context of `context` tokens (index into widths), and the controller's account of
-  // it (it counts as launched): preview(context), then commit().
-  int choose(int context = 0);
-  // What choose() would return now at a context of `context` tokens, without counting it (nor advancing the idle and
-  // probe counters).  max_width: the most drafts a round may verify; allow_trees: false leaves the tree rounds out.
+  // The round to launch next at a context of `context` tokens (index into widths), without counting it as launched
+  // (commit() does, advancing the idle and probe counters).  max_width: the most drafts a round may verify;
+  // allow_trees: false leaves the tree rounds out.
   // forced (optional): set true when a mandatory probe forced the round; untried (optional): set true when the first
   // untried drafter is being tried.
   int preview(int context = 0, int max_width = kAnyWidth, bool allow_trees = true, bool* forced = nullptr,
               bool* untried = nullptr) const;
-  int peek(int context = 0) const { return preview(context); }
   // Records that `round` was launched at a context of `context` tokens (the untried drafters, the idle and probe
-  // counters, the forgotten counts), whichever round the caller chose
-  // (choose()'s, or one of several sessions' rounds scheduled together: core/speculation/batch_schedule.h).
+  // counters, the forgotten counts), whichever round the caller chose (preview()'s, or one of several sessions' rounds
+  // scheduled together: core/speculation/batch_schedule.h).
   void commit(size_t round, int context = 0);
   // Round i's result: its drafts accepted, and for a tree those its trunk accepted (the common start of its accepted
   // tokens and its trunk's drafts) and its trunk's drafts (tree_chain_rows: at most trunks[i]; -1: trunks[i]).

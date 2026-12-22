@@ -2,7 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/kernels/expert_groups.h"
-#include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"

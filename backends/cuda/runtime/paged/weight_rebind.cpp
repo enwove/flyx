@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
-#include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>

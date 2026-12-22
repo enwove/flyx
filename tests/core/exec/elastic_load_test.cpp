@@ -129,18 +129,10 @@ int request_layout_tests(const std::string& path, EngineOptions options, bool mo
           std::string("reject before opening: ") + reason + " (" + err + ")");
   };
   auto bad = options;
-  if (moe) {
-    bad.backend_options = "cost_fit=on";
-    rejects(bad, "cost_fit");
-    bad.backend_options = "cost_switch=on";
-    rejects(bad, "cost_switch");
-  } else if (qsa) {
-    bad.backend_options = "expert_path=cpu,qsa_stage=0";
-    rejects(bad, "expert_path=cpu");
-  } else {
-    bad.gpu_experts = 20;
-    rejects(bad, "--gpu-experts");
-  }
+  bad.backend_options = qsa ? "expert_hybrid=3,qsa_stage=0" : "expert_hybrid=3";
+  rejects(bad, "expert_hybrid");
+  bad.backend_options = "expert_hybrid=0,expert_path=hybrid";
+  rejects(bad, "conflict");
 
   std::vector<int32_t> greedy, sampled;
   for (const int width : {32, 64}) {

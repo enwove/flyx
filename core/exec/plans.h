@@ -17,10 +17,8 @@ void free_plans(const flyx_backend_api* api, Plans* plans);
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary = false);
 
-// Reject widths beyond the model's launch limit. Automatic order can defer to lower() when
-// the backend can layer the pass. The load plan itself always runs pass by pass.
-bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, bool allow_layered,
-                                std::string* err);
+// Reject widths beyond the model's launch limit.
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, std::string* err);
 
 // Lower the load's prefill, vision and round programs with explicit placement and order.  fixed_width >= 0 pins each
 // drafter's round at that many drafts (0: plain decoding only); draft_trees: each drafter's tree rounds beside its

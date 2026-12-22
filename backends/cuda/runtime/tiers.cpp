@@ -20,10 +20,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -142,11 +140,6 @@ std::atomic<bool> g_vmm_fallback{false};
 
 bool vmm_supported() { return vmm::caps().ok() && !g_vmm_fallback.load(std::memory_order_relaxed); }
 
-size_t weight_arena_piece() {
-  const vmm::Caps& v = vmm::caps();
-  return v.ok() && !g_vmm_fallback.load(std::memory_order_relaxed) ? piece_of(v) : 0;
-}
-
 size_t pieces_floor() {
   const vmm::Caps& v = vmm::caps();
   return v.ok() && !g_vmm_fallback.load(std::memory_order_relaxed) ? floor_of(v) : kPagedFloor;
@@ -164,11 +157,10 @@ namespace {
 
 // The address range of `bytes` (rounded up to the granularity) for *out, mapped by map(va) and readable and
 // writable by the device; null where the driver maps no memory, or takes none of the operations (VmmUnsupported:
-// the caller makes one allocation instead).  *out is released on any error.  `device_only`: every page is device
-// memory, so an operation the driver refuses turns pieces off for the process (vmm_supported, pieces_floor); a range
-// with host pages (expert_pages) only loses its own use, and its experts run on the CPU instead.
+// the caller makes one allocation instead).  *out is released on any error.  An operation the driver refuses turns
+// pieces off for the process (vmm_supported, pieces_floor).
 template <class Map>
-void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = true) {
+void* map_range(size_t bytes, DevicePieces* out, Map&& map) {
   const vmm::Caps& v = vmm::caps();
   out->release();
   if (!v.ok() || g_vmm_fallback.load(std::memory_order_relaxed) || bytes == 0) return nullptr;
@@ -182,7 +174,7 @@ void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = t
     const auto mode = vmm::permissions(v.device);
     piece_check(v.api->access(va, total, mode.data(), 1), "granting the device access", total);
   } catch (const VmmUnsupported&) {
-    if (device_only) g_vmm_fallback.store(true, std::memory_order_relaxed);
+    g_vmm_fallback.store(true, std::memory_order_relaxed);
     out->release();
     return nullptr;
   } catch (...) {
@@ -258,127 +250,6 @@ void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location&
       out->mapped += n;
     }
   }), bytes, "device_pieces", where);
-}
-
-namespace {
-
-// vmm_fault_for_test: host-page allocations in expert_pages numbered from 1 once armed; those in [first, first + count)
-// fail.
-std::atomic<int> g_fault_call{0}, g_fault_first{0}, g_fault_count{0}, g_fault_result{0};
-
-CUresult injected() {
-  const int count = g_fault_count.load(std::memory_order_relaxed);
-  if (!count) return CUDA_SUCCESS;
-  const int call = g_fault_call.fetch_add(1, std::memory_order_relaxed) + 1;
-  const int first = g_fault_first.load(std::memory_order_relaxed);
-  return call >= first && call < first + count ? CUresult(g_fault_result.load(std::memory_order_relaxed))
-                                               : CUDA_SUCCESS;
-}
-
-}  // namespace
-
-int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
-
-void vmm_fault_for_test(int first, int count, int result) {
-  g_fault_count.store(0, std::memory_order_relaxed);
-  g_fault_call.store(0, std::memory_order_relaxed);
-  g_fault_first.store(first, std::memory_order_relaxed);
-  g_fault_result.store(result, std::memory_order_relaxed);
-  g_fault_count.store(std::max(count, 0), std::memory_order_relaxed);
-}
-
-void expert_page_check(int result, bool host, size_t bytes, const char* what) {
-  if (host && result == CUDA_ERROR_OUT_OF_MEMORY)
-    throw OutOfHostMemory("out of host memory: " + std::to_string(bytes >> 20) + " MiB of experts in pinned host " +
-                          "memory, the driver refused a page of it (close other programs to free host memory, or use "
-                          "a smaller quantization)");
-  piece_check(CUresult(result), what, bytes);
-}
-
-void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<const uint8_t> placement,
-                   const std::source_location& where) {
-  // The device's part (a page the placement leaves in host memory takes no device memory), for the allocation audit.
-  size_t on_device = 0;
-  if (placement.empty()) {
-    on_device = std::min(resident, bytes);
-  } else {
-    for (const uint8_t d : placement) on_device += d ? vmm_granularity() : 0;
-  }
-  return audited(map_range(bytes, out, [&](const vmm::Caps& v, CUdeviceptr va, size_t total) {
-    out->granule_mappings = true; // each mapping occupies one granule
-    out->handles.reserve(total / v.gran);
-    if (resident) device_room(resident, floor_of(v));
-    for (size_t offset = 0; offset < total; offset += v.gran) {
-      const bool host = placement.empty() ? offset >= resident : !placement[offset / v.gran];
-      const CUmemAllocationProp prop = vmm::alloc_prop(host, v.device);
-      CUmemGenericAllocationHandle handle{};
-      // A host page refused is the machine's memory short (the open fails saying so); a device page, the GPU's.
-      CUresult made = host ? injected() : CUDA_SUCCESS;  // vmm_fault_for_test: a host page refused too
-      if (made == CUDA_SUCCESS) made = v.api->create(&handle, v.gran, &prop, 0);
-      expert_page_check(made, host, host ? total - resident : v.gran, "allocating expert page");
-      out->handles.push_back(handle);
-      piece_check(v.api->map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
-      out->mapped += v.gran;
-    }
-  }, /*device_only=*/false), on_device, "expert_pages", where);
-}
-
-namespace {
-std::mutex g_probe_mu;
-int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
-bool g_probe_short = false;          // under g_probe_mu: the last probe refused for want of host memory
-std::chrono::steady_clock::time_point g_probe_short_at;  // under g_probe_mu: when it refused
-std::atomic<int> g_probe_retry_ms{5000};  // how long such a refusal stands (expert_pages_retry_for_test)
-std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
-}  // namespace
-
-void expert_pages_retry_for_test(int ms) { g_probe_retry_ms.store(ms, std::memory_order_relaxed); }
-
-// The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
-// VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
-// the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
-// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory says nothing of the device
-// and may be a moment's (another program's), so it is not kept for the process: it stands five seconds, and the first
-// call after them probes again, the first the host has room for mapping expert pages.  Standing, it keeps the many
-// estimates of one fit (thousands in a Qwen4-35B load, each asking) to one answer and off the driver.
-bool expert_pages_supported() {
-  if (!vmm_supported()) return false;
-  std::lock_guard<std::mutex> lock(g_probe_mu);
-  if (g_probe < 0) {
-    if (g_probe_short && std::chrono::steady_clock::now() - g_probe_short_at <
-                             std::chrono::milliseconds(g_probe_retry_ms.load(std::memory_order_relaxed)))
-      return false;
-    try {
-      DevicePieces probe;
-      g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
-      g_probe_short = false;
-      if (g_probe) g_expert_pages_refusal.clear();
-    } catch (const OutOfHostMemory& e) {
-      g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      g_probe_short = true;
-      g_probe_short_at = std::chrono::steady_clock::now();
-      return false;
-    } catch (const std::exception& e) {
-      g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      g_probe = 0;
-    }
-  }
-  return g_probe == 1 && vmm_supported();
-}
-
-std::string expert_pages_refusal() {
-  {
-    // A refusal for want of host memory (never kept) is the reason of the plan just made without mapped experts: asked
-    // for it, the driver is not probed again (the next plan's probe is), so the reason and the plan agree.
-    std::lock_guard<std::mutex> lock(g_probe_mu);
-    if (g_probe < 0 && g_probe_short) return g_expert_pages_refusal;
-  }
-  if (expert_pages_supported()) return {};
-  if (const vmm::Caps& v = vmm::caps(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
-  if (g_vmm_fallback.load(std::memory_order_relaxed))
-    return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
-  std::lock_guard<std::mutex> lock(g_probe_mu);
-  return g_expert_pages_refusal.empty() ? "the driver refused a host-backed page of experts" : g_expert_pages_refusal;
 }
 
 void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& where) {
@@ -899,15 +770,8 @@ void flyx_seq::copy_home(bool dev) {
   if (dev) staged_to = 0;
 }
 
-// The stage stream runs at the device's highest priority: its few blocks start as soon as a block of the pass ends,
-// and then keep the bus busy while the pass's kernels take the rest of the GPU.
-void flyx_seq::create_stage_stream() {
-  if (dry || staging.empty() || stage_side.st) return;
-  int least = 0, greatest = 0;
-  CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-  CK(create_stream_priority(&stage_side.st, cudaStreamNonBlocking, greatest));
-  CK(create_event_flags(&stage_side.fork, cudaEventDisableTiming));
-  CK(create_event_flags(&stage_side.join, cudaEventDisableTiming));
+void flyx_seq::create_stage_lane() {
+  if (dry || staging.empty() || stage_lane.stream()) return;
   // A staging's, then a ring buffer's; copy_calendar: an item of a pass's order each, as many as a round's (every
   // staging, every chunk of every copy in host memory) and a prefill's windows (each cache's, over its cap) take.
   size_t events = staging.size() + size_t(copy_ring);
@@ -919,36 +783,60 @@ void flyx_seq::create_stage_stream() {
       if (b.vk) events += (windowed ? size_t(cap / window_len(b)) : 0) + 2;
     }
   }
-  for (auto* evs : {&stage_ready, &stage_free}) {
-    evs->resize(events);
-    for (auto& e : *evs) CK(create_event_flags(&e, cudaEventDisableTiming));
-  }
+  stage_lane.create(events, /*high_priority=*/true);
 }
 
 namespace {
 
 constexpr int kStageBlocksAll = 256;  // a copy the attention waits for: as fast as the bus goes
 
+// Positions [lo, hi) of one view of a cache's rows to another (a staging, the device part, the host home, each from its
+// own origin on): K, V, then the scales both have.  Returns the bytes.
+size_t copy_rows(const paged::SparseKvHome& to, const paged::SparseKvHome& from, int lo, int hi, cudaMemcpyKind kind,
+                 cudaStream_t st) {
+  if (hi <= lo) return 0;
+  const size_t rows = size_t(hi - lo) * from.row;
+  CK(cudaMemcpyAsync(to.k + to.at(lo), from.k + from.at(lo), rows, kind, st));
+  CK(cudaMemcpyAsync(to.v + to.at(lo), from.v + from.at(lo), rows, kind, st));
+  if (!to.ks || !from.ks) return 2 * rows;
+  const size_t scales = size_t(hi - lo) * size_t(from.nkv) * sizeof(float);
+  CK(cudaMemcpyAsync(to.ks + to.scale_at(lo), from.ks + from.scale_at(lo), scales, kind, st));
+  CK(cudaMemcpyAsync(to.vs + to.scale_at(lo), from.vs + from.scale_at(lo), scales, kind, st));
+  return 2 * rows + 2 * scales;
+}
+
+// A pageable cache's rows where its stagings take them from and to (its host home: strata_page_home): its device cells,
+// the staging of a window of keys from key w0 on, and its view past the device part.
+paged::SparseKvHome rows_at(const KvBuf& b, void* k, void* v, float* ks, float* vs, int origin) {
+  paged::SparseKvHome h;
+  h.k = static_cast<uint8_t*>(k), h.v = static_cast<uint8_t*>(v), h.ks = ks, h.vs = vs;
+  h.row = b.row, h.nkv = b.nkv, h.origin = origin;
+  return h;
+}
+paged::SparseKvHome device_rows(const KvBuf& b) { return rows_at(b, b.k, b.v, b.ks, b.vs, 0); }
+paged::SparseKvHome window_rows(const KvBuf& b, int parity, int w0) {
+  return rows_at(b, b.wk[parity], b.wv[parity], b.wks[parity], b.wvs[parity], w0);
+}
+paged::SparseKvHome view_rows(const KvBuf& b) {
+  const size_t device = size_t(b.device_positions) * b.row;
+  return rows_at(b, static_cast<uint8_t*>(b.vk) + device, static_cast<uint8_t*>(b.vv) + device, b.vks, b.vvs,
+                 b.device_positions);
+}
+
+// A pageable cache's positions before `position` in host memory, to its view.
+void stage_view(const KvBuf& b, int position, cudaStream_t st) {
+  copy_rows(view_rows(b), paged::strata_page_home(b), b.device_positions, std::min(b.staged_cap(), position),
+            cudaMemcpyHostToDevice, st);
+}
+
 }  // namespace
 
 void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
-  stage_on = false;
-  if (!m->opt.kernels.stage_ahead || order.empty() || !stage_side.st) return;
-  if (calendar) {
-    // The chunks' places in the ring, first-in first-out in read order, and what every item's copy waits for: the
-    // last earlier item that wrote its positions or its staging (copy_calendar.h).
-    if (order.size() > stage_ready.size()) {  // more windows than sized for: only outside a capture
-      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-      CK(cudaStreamIsCapturing(s, &cs));
-      if (cs != cudaStreamCaptureStatusNone)
-        throw std::logic_error("cuda: a captured pass's stage order past its events");
-      for (auto* evs : {&stage_ready, &stage_free}) {
-        const size_t had = evs->size();
-        evs->resize(order.size());
-        for (size_t i = had; i < evs->size(); ++i) CK(cudaEventCreateWithFlags(&(*evs)[i], cudaEventDisableTiming));
-      }
-    }
-    std::vector<flyx::cuda::calendar::Chunk> chunks;  // whole tiles: the scan reads codes so
+  stage_lane.idle();
+  if (!m->opt.kernels.stage_ahead || order.empty() || !stage_lane.stream()) return;
+  // copy_calendar: the chunks' places in the ring, first-in first-out in read order (copy_calendar.h).
+  std::vector<flyx::cuda::calendar::Chunk> chunks;  // whole tiles: the scan reads codes so
+  if (calendar)
     for (const StageItem& x : order)
       if (x.copy) {
         const int lo = copy_plan.lo[x.chunk], hi = copy_plan.hi[x.chunk];
@@ -956,63 +844,28 @@ void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
         if (chunks.back().hi - lo > ring_layout.positions)
           throw std::logic_error("cuda: a copy's chunk past the copy ring");
       }
-    const std::vector<flyx::cuda::calendar::Place> places = flyx::cuda::calendar::place(chunks, ring_layout.positions);
-    std::vector<flyx::cuda::calendar::Use> uses;
-    uses.reserve(order.size());
-    size_t k = 0;
-    for (StageItem& x : order) {
-      if (x.copy) {
-        x.at = int(places[k].at);
-        x.dma_lo = int(places[k].from);
-        uses.push_back(flyx::cuda::calendar::use_of(chunks[k], places[k]));
-        ++k;
-      } else {
-        uses.push_back({1 + int(stage_event(x)), 0, 1, 0});
-      }
+  const std::vector<flyx::cuda::calendar::Place> places = flyx::cuda::calendar::place(chunks, ring_layout.positions);
+  std::vector<flyx::cuda::StageLane::Item> items;
+  items.reserve(order.size());
+  size_t chunk = 0;
+  for (StageItem& x : order) {
+    const size_t at = stage_index(x);
+    if (calendar && x.copy) {
+      x.at = int(places[chunk].at);
+      x.dma_lo = int(places[chunk].from);
+      items.push_back({items.size(), flyx::cuda::calendar::use_of(chunks[chunk], places[chunk])});
+      ++chunk;
+    } else {
+      items.push_back({calendar ? items.size() : at, flyx::cuda::calendar::staging_use(int(at))});
     }
-    stage_waits = flyx::cuda::calendar::waits(uses);
-    for (size_t j = 0; j < order.size(); ++j) order[j].wait = stage_waits[j];
-    stage_order = std::move(order);
-    stage_next = 0;
-    stage_started = 0;
-    stage_on = true;
-    CK(cudaEventRecord(stage_side.fork, s));
-    CK(cudaStreamWaitEvent(stage_side.st, stage_side.fork, 0));
-    lane_start(0);
-    return;
   }
   stage_order = std::move(order);
-  stage_next = 0;
-  stage_on = true;
-  CK(cudaEventRecord(stage_side.fork, s));
-  CK(cudaStreamWaitEvent(stage_side.st, stage_side.fork, 0));
-  std::vector<bool> started(stage_ready.size());
-  for (const StageItem& x : stage_order) {
-    const size_t e = stage_event(x);
-    if (started[e]) continue;
-    started[e] = true;
-    stage_ahead(x);
-    CK(cudaEventRecord(stage_ready[e], stage_side.st));
-  }
+  // The ring's lane keeps to read order; without it every staging's first copy starts at once.
+  stage_lane.begin(s, items, /*read_order=*/calendar, [this](size_t i) { stage_ahead(stage_order[i]); });
 }
 
-// What the item's attention reads that was written before the pass, on the stage stream.
 void flyx_seq::stage_ahead(const StageItem& x) {
-  // A layer-major pass's sub-pass reads what was written before it (the sub-passes before it included), with its own
-  // position and parameters; the copy waits for its staging's earlier reader, which comes after those sub-passes.
-  struct At {
-    flyx_seq* s;
-    int position;
-    DevParams* P;
-    ~At() {
-      s->position = position;
-      s->P = P;
-    }
-  } restore{this, position, P};
-  if (x.pass_at >= 0) {
-    position = x.pass_at;
-    P = x.pass_params;
-  }
+  const cudaStream_t on = stage_lane.stream();
   const KvBuf& b = kv[size_t(x.kv)];
   const int blocks = m->opt.kernels.stage_blocks;
   if (x.copy) {  // a chunk of a copy in host memory to its ring buffer (copy_calendar: its place in the ring)
@@ -1027,55 +880,38 @@ void flyx_seq::stage_ahead(const StageItem& x) {
       if (codes_end > own) {
         const size_t at = size_t(own / 16) * b.q_group, n = size_t((codes_end - own) / 16) * b.q_group;
         lane_copy(reinterpret_cast<uint8_t*>(to.kq) + at, reinterpret_cast<const uint8_t*>(b.kq) + at, n,
-                  cudaMemcpyHostToDevice, stage_side.st);
+                  cudaMemcpyHostToDevice, on);
         lane_copy(reinterpret_cast<uint8_t*>(to.vq) + at, reinterpret_cast<const uint8_t*>(b.vq) + at, n,
-                  cudaMemcpyHostToDevice, stage_side.st);
+                  cudaMemcpyHostToDevice, on);
       }
       if (grids_end > own) {
         const size_t at = size_t(own) * b.nkv, n = size_t(grids_end - own) * b.nkv * sizeof(__half2);
-        lane_copy(to.kqs + at, b.kqs + at, n, cudaMemcpyHostToDevice, stage_side.st);
-        lane_copy(to.vqs + at, b.vqs + at, n, cudaMemcpyHostToDevice, stage_side.st);
+        lane_copy(to.kqs + at, b.kqs + at, n, cudaMemcpyHostToDevice, on);
+        lane_copy(to.vqs + at, b.vqs + at, n, cudaMemcpyHostToDevice, on);
       }
     } else if (hi > own) {  // by the stage kernel: those written before the pass
-      b.copy_stage(to, own, calendar ? tiles : hi, P, 0, kStageBefore, blocks, stage_side.st);
+      b.copy_stage(to, own, calendar ? tiles : hi, P, 0, kStageBefore, blocks, on);
     }
   } else if (x.parity >= 0) {
     // Prefill starts with an idle sequence: this whole historical window is already written.
     if (b.pageable) {
-      window_stage(b, x.from, x.to, x.parity, 0, kStageBefore, blocks, stage_side.st);
+      window_stage(b, x.from, x.to, x.parity, 0, kStageBefore, blocks, on);
     } else if (m->opt.stage_dma && x.from >= b.device_positions && x.to <= position) {
       const size_t n = size_t(x.to - x.from), offset = size_t(x.from) * b.row;
-      lane_copy(b.wk[x.parity], static_cast<const uint8_t*>(b.k) + offset, n * b.row, cudaMemcpyDefault,
-                stage_side.st);
-      lane_copy(b.wv[x.parity], static_cast<const uint8_t*>(b.v) + offset, n * b.row, cudaMemcpyDefault,
-                stage_side.st);
+      lane_copy(b.wk[x.parity], static_cast<const uint8_t*>(b.k) + offset, n * b.row, cudaMemcpyDefault, on);
+      lane_copy(b.wv[x.parity], static_cast<const uint8_t*>(b.v) + offset, n * b.row, cudaMemcpyDefault, on);
       if (b.ks_host) {
         const size_t at = size_t(x.from) * b.nkv, bytes = n * b.nkv * sizeof(float);
-        lane_copy(b.wks[x.parity], b.ks_host + at, bytes, cudaMemcpyHostToDevice, stage_side.st);
-        lane_copy(b.wvs[x.parity], b.vs_host + at, bytes, cudaMemcpyHostToDevice, stage_side.st);
+        lane_copy(b.wks[x.parity], b.ks_host + at, bytes, cudaMemcpyHostToDevice, on);
+        lane_copy(b.wvs[x.parity], b.vs_host + at, bytes, cudaMemcpyHostToDevice, on);
       }
     } else {
-      window_stage(b, x.from, x.to, x.parity, 0, kStageBefore, blocks, stage_side.st);
+      window_stage(b, x.from, x.to, x.parity, 0, kStageBefore, blocks, on);
     }
+  } else if (b.pageable) {
+    stage_view(b, position, on);
   } else {
-    if (b.pageable) {
-      const int h0 = b.device_positions;
-      const int h1 = std::min(b.staged_cap(), position);
-      if (h1 > h0) {
-        const size_t n = size_t(h1 - h0);
-        CK(cudaMemcpyAsync(static_cast<uint8_t*>(b.vk) + size_t(h0) * b.row, b.k_page, n * b.row,
-                           cudaMemcpyHostToDevice, stage_side.st));
-        CK(cudaMemcpyAsync(static_cast<uint8_t*>(b.vv) + size_t(h0) * b.row, b.v_page, n * b.row,
-                           cudaMemcpyHostToDevice, stage_side.st));
-        if (b.ks_page) {
-          const size_t sb = n * size_t(b.nkv) * sizeof(float);
-          CK(cudaMemcpyAsync(b.vks, b.ks_page, sb, cudaMemcpyHostToDevice, stage_side.st));
-          CK(cudaMemcpyAsync(b.vvs, b.vs_page, sb, cudaMemcpyHostToDevice, stage_side.st));
-        }
-      }
-    } else {
-      b.stage(P, 0, 0, kStageBefore, blocks, stage_side.st);
-    }
+    b.stage(P, 0, 0, kStageBefore, blocks, on);
   }
 }
 
@@ -1094,41 +930,12 @@ void flyx_seq::window_stage(const KvBuf& b, int w0, int w1, int parity, int rows
                             cudaStream_t s) const {
   if (b.pageable) {
     if (part != kStagePass) {
-      // Any sub-window prefix below device_positions (when device_positions isn't window-aligned) lives on GPU.
-      if (w0 < b.device_positions) {
-        const int d1 = std::min(w1, b.device_positions);
-        if (d1 > w0) {
-          const size_t n = size_t(d1 - w0);
-          CK(cudaMemcpyAsync(b.wk[parity], static_cast<const uint8_t*>(b.k) + size_t(w0) * b.row, n * b.row,
-                             cudaMemcpyDeviceToDevice, s));
-          CK(cudaMemcpyAsync(b.wv[parity], static_cast<const uint8_t*>(b.v) + size_t(w0) * b.row, n * b.row,
-                             cudaMemcpyDeviceToDevice, s));
-          if (b.ks_page) {
-            const size_t sb = n * size_t(b.nkv) * sizeof(float);
-            CK(cudaMemcpyAsync(b.wks[parity], b.ks + size_t(w0) * b.nkv, sb, cudaMemcpyDeviceToDevice, s));
-            CK(cudaMemcpyAsync(b.wvs[parity], b.vs + size_t(w0) * b.nkv, sb, cudaMemcpyDeviceToDevice, s));
-          }
-        }
-      }
-      // Historical host positions [max(w0, device_positions), min(w1, position)) live in pageable RAM.
-      const int h0 = std::max(w0, b.device_positions);
-      const int h1 = std::min(w1, position);
-      if (h1 > h0) {
-        const size_t n = size_t(h1 - h0);
-        const size_t off_dst = size_t(h0 - w0);
-        const size_t off_src = size_t(h0 - b.device_positions);
-        CK(cudaMemcpyAsync(b.wk[parity] + off_dst * b.row, b.k_page + off_src * b.row, n * b.row,
-                           cudaMemcpyHostToDevice, s));
-        CK(cudaMemcpyAsync(b.wv[parity] + off_dst * b.row, b.v_page + off_src * b.row, n * b.row,
-                           cudaMemcpyHostToDevice, s));
-        if (b.ks_page) {
-          const size_t sb = n * size_t(b.nkv) * sizeof(float);
-          CK(cudaMemcpyAsync(b.wks[parity] + off_dst * b.nkv, b.ks_page + off_src * b.nkv, sb,
-                             cudaMemcpyHostToDevice, s));
-          CK(cudaMemcpyAsync(b.wvs[parity] + off_dst * b.nkv, b.vs_page + off_src * b.nkv, sb,
-                             cudaMemcpyHostToDevice, s));
-        }
-      }
+      // Any sub-window prefix below device_positions (when device_positions isn't window-aligned) lives on GPU; the
+      // historical host positions [max(w0, device_positions), min(w1, position)) in pageable RAM.
+      const paged::SparseKvHome staged = window_rows(b, parity, w0);
+      copy_rows(staged, device_rows(b), w0, std::min(w1, b.device_positions), cudaMemcpyDeviceToDevice, s);
+      copy_rows(staged, paged::strata_page_home(b), std::max(w0, b.device_positions), std::min(w1, position),
+                cudaMemcpyHostToDevice, s);
     }
     if (part != kStageBefore) {
       KvStageScales sc;
@@ -1154,15 +961,14 @@ int flyx_seq::windows(const KvBuf& kb, int rows) const {
 
 flyx::cuda::KvRef flyx_seq::window_before(const KvBuf& kb, int w0, int w1, int rows, cudaStream_t s) {
   int parity = 0;
-  if (!stage_on) {  // copied now, one window after the other in the one staging
+  if (!stage_lane.on()) {  // copied now, one window after the other in the one staging
     window_stage(kb, w0, w1, parity, rows, kStageAll, kStageBlocksAll, s);
   } else {
-    const StageItem* x = stage_next < stage_order.size() ? &stage_order[stage_next] : nullptr;
+    const StageItem* x = stage_lane.reading() ? &stage_order[stage_lane.next()] : nullptr;
     if (!x || &kv[size_t(x->kv)] != &kb || x->copy || x->from != w0 || x->to != w1 || x->parity < 0)
       throw std::logic_error("cuda: a window of keys out of the order its copies were started in");
     parity = x->parity;
-    if (calendar && stage_next >= stage_started) throw std::logic_error("cuda: a window read before its copy started");
-    CK(cudaStreamWaitEvent(s, stage_ready[calendar ? stage_next : stage_event(*x)], 0));
+    stage_lane.wait(s);
     if (w1 > position) window_stage(kb, w0, w1, parity, rows, kStagePass, kStageBlocksAll, s);
   }
   KvRef r{shifted(kb.wk[parity], w0, kb.row), shifted(kb.wv[parity], w0, kb.row), kb.ks, kb.vs};
@@ -1176,35 +982,17 @@ flyx::cuda::KvRef flyx_seq::window_before(const KvBuf& kb, int w0, int w1, int r
 
 // Before the item's attention: its copy started ahead done (the attentions come in the order stage_begin was given).
 void flyx_seq::stage_wait(const KvBuf& kb, bool copy, cudaStream_t s) {
-  if (stage_next >= stage_order.size() || &kv[size_t(stage_order[stage_next].kv)] != &kb ||
-      stage_order[stage_next].copy != copy)
+  const StageItem* x = stage_lane.reading() ? &stage_order[stage_lane.next()] : nullptr;
+  if (!x || &kv[size_t(x->kv)] != &kb || x->copy != copy)
     throw std::logic_error("cuda: an attention out of the order its copies were started in");
-  if (calendar) {
-    if (stage_next >= stage_started) throw std::logic_error("cuda: an attention read before its copy started");
-    CK(cudaStreamWaitEvent(s, stage_ready[stage_next], 0));
-    return;
-  }
-  CK(cudaStreamWaitEvent(s, stage_ready[stage_event(stage_order[stage_next])], 0));
+  stage_lane.wait(s);
 }
 
 void flyx_seq::stage_before(const KvBuf& kb, int pos_add, int span, cudaStream_t s) {
   if (!kb.vk) return;
   if (kb.pageable) {
-    if (!stage_on) {
-      const int h0 = kb.device_positions;
-      const int h1 = std::min(kb.staged_cap(), position);
-      if (h1 > h0) {
-        const size_t n = size_t(h1 - h0);
-        CK(cudaMemcpyAsync(static_cast<uint8_t*>(kb.vk) + size_t(h0) * kb.row, kb.k_page, n * kb.row,
-                           cudaMemcpyHostToDevice, s));
-        CK(cudaMemcpyAsync(static_cast<uint8_t*>(kb.vv) + size_t(h0) * kb.row, kb.v_page, n * kb.row,
-                           cudaMemcpyHostToDevice, s));
-        if (kb.ks_page) {
-          const size_t sb = n * size_t(kb.nkv) * sizeof(float);
-          CK(cudaMemcpyAsync(kb.vks, kb.ks_page, sb, cudaMemcpyHostToDevice, s));
-          CK(cudaMemcpyAsync(kb.vvs, kb.vs_page, sb, cudaMemcpyHostToDevice, s));
-        }
-      }
+    if (!stage_lane.on()) {
+      stage_view(kb, position, s);
     } else {
       if (pos_add != 0) throw std::logic_error("cuda: a staged attention's rows past the pass's");
       stage_wait(kb, false, s);
@@ -1219,7 +1007,7 @@ void flyx_seq::stage_before(const KvBuf& kb, int pos_add, int span, cudaStream_t
                   kStageBlocksAll, s, sc);
     return;
   }
-  if (!stage_on) {
+  if (!stage_lane.on()) {
     kb.stage(P, pos_add, span, kStageAll, kStageBlocksAll, s);
     return;
   }
@@ -1497,17 +1285,6 @@ void flyx_seq::lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKin
                        std::min(piece, bytes - at), kind, s));
 }
 
-void flyx_seq::lane_start(size_t released) {
-  const size_t to = size_t(flyx::cuda::calendar::startable(stage_waits, int(stage_started), int(released)));
-  for (size_t j = stage_started; j < to; ++j) {
-    const StageItem& x = stage_order[j];
-    if (x.wait >= 0) CK(cudaStreamWaitEvent(stage_side.st, stage_free[size_t(x.wait)], 0));
-    stage_ahead(x);
-    CK(cudaEventRecord(stage_ready[j], stage_side.st));
-  }
-  stage_started = std::max(stage_started, to);
-}
-
 // Addressed by position as the home is: position `first` (a multiple of 32) at the buffer's start.
 StrataChunks::View flyx_seq::copy_view(const KvBuf& kb, int slot, int first) const {
   uint8_t* at = copy_ring_at(slot);
@@ -1533,8 +1310,8 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
   if (cp.anchor < 0 || cp.n <= 0 || copy_ring <= 0)
     throw std::logic_error("cuda: a copy in host memory read without its chunks planned");
   const int idx = int(&kb - kv.data());
-  const bool staged = stage_on && stage_next < stage_order.size() && stage_order[stage_next].copy &&
-                      stage_order[stage_next].kv == idx;
+  const size_t next = stage_lane.next();
+  const bool staged = stage_lane.reading() && stage_order[next].copy && stage_order[next].kv == idx;
   out->n = cp.n;
   for (int c = 0; c <= cp.n; ++c) out->split[c] = cp.split[c];
   // copy_calendar, not staged (the attention's stream copies each chunk, in turn): first-in first-out from the
@@ -1552,7 +1329,7 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
   for (int c = 0; c < cp.n; ++c) {
     int slot = c % copy_ring, place = calendar && !staged ? int(own[size_t(c)].at) : -1;
     if (staged) {
-      const StageItem& x = stage_order.at(stage_next + size_t(c));
+      const StageItem& x = stage_order.at(next + size_t(c));
       if (!x.copy || x.kv != idx || x.chunk != c)
         throw std::logic_error("cuda: a copy's chunks out of the order they were staged in");
       slot = x.slot;
@@ -1578,30 +1355,11 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
 }
 
 void flyx_seq::stage_after(const KvBuf& kb, cudaStream_t s) {
-  if (!stage_on || stage_next >= stage_order.size() || &kv[size_t(stage_order[stage_next].kv)] != &kb) return;
-  if (calendar) {  // the item given back: the lane starts what waited for it, in read order
-    CK(cudaEventRecord(stage_free[stage_next], s));
-    lane_start(++stage_next);
-    return;
-  }
-  const size_t e = stage_event(stage_order[stage_next]);
-  CK(cudaEventRecord(stage_free[e], s));
-  for (size_t j = stage_next + 1; j < stage_order.size(); ++j) {
-    if (stage_event(stage_order[j]) != e) continue;
-    CK(cudaStreamWaitEvent(stage_side.st, stage_free[e], 0));
-    stage_ahead(stage_order[j]);
-    CK(cudaEventRecord(stage_ready[e], stage_side.st));
-    break;
-  }
-  ++stage_next;
+  if (!stage_lane.reading() || &kv[size_t(stage_order[stage_lane.next()].kv)] != &kb) return;
+  stage_lane.give_back(s, [this](size_t i) { stage_ahead(stage_order[i]); });
 }
 
-void flyx_seq::stage_end(cudaStream_t s) {
-  if (!stage_on) return;
-  stage_on = false;
-  CK(cudaEventRecord(stage_side.join, stage_side.st));
-  CK(cudaStreamWaitEvent(s, stage_side.join, 0));
-}
+void flyx_seq::stage_end(cudaStream_t s) { CK(stage_lane.end(s)); }
 
 void flyx_seq::flush_page_prefill(int start, int n) {
   for (int idx : page_layers) flush_page_layer(idx, start, n);
@@ -1693,25 +1451,26 @@ void flyx_seq::qsa_join() noexcept {
   qsa_copying = false;
 }
 
-void flyx_seq::qsa_stage_copy(int kv_idx, int slot) {
-  const KvBuf& b = kv[size_t(kv_idx)];
+void flyx_seq::qsa_stage_copy(size_t item) {
+  const int slot = int(item % size_t(m->qsa_stage_slots));
+  const KvBuf& b = kv[size_t(qsa_stage_order[item])];
   const QsaCache& c = b.qsa;
   const int n = position - c.sink;
   if (n <= 0) return;
+  const cudaStream_t on = qsa_lane.stream();
   const KvRef& dst = m->qsa_stage_kv[slot];
   if (c.packed_host()) {
     const bool native_k = c.host_store == kQsaStoreK8V4 && dst.ks != nullptr;
     size_t copied = 0;
     if (c.host_ks && dst.ks) {
       const size_t sc_from = size_t(c.sink) * c.nkv, sc_bytes = size_t(n) * c.nkv * sizeof(float);
-      CK(cudaMemcpyAsync(dst.ks, c.host_ks + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
-      CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
+      CK(cudaMemcpyAsync(dst.ks, c.host_ks + sc_from, sc_bytes, cudaMemcpyHostToDevice, on));
+      CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, on));
       copied += 2 * sc_bytes;
     }
     if (native_k) {
       const size_t k_from = size_t(c.sink) * size_t(c.host_k_row), k_bytes = size_t(n) * size_t(c.host_k_row);
-      CK(cudaMemcpyAsync(dst.k, static_cast<const uint8_t*>(c.host_k) + k_from, k_bytes, cudaMemcpyHostToDevice,
-                         qsa_stage_side.st));
+      CK(cudaMemcpyAsync(dst.k, static_cast<const uint8_t*>(c.host_k) + k_from, k_bytes, cudaMemcpyHostToDevice, on));
       copied += k_bytes;
     }
     const int step = std::max(1, m->qsa_stage_chunk);
@@ -1721,44 +1480,31 @@ void flyx_seq::qsa_stage_copy(int kv_idx, int slot) {
         const size_t kb = size_t(cnt) * size_t(c.host_k_row);
         CK(cudaMemcpyAsync(m->qsa_stage_enc_k[slot],
                            static_cast<const uint8_t*>(c.host_k) + size_t(c.sink + off) * size_t(c.host_k_row), kb,
-                           cudaMemcpyHostToDevice, qsa_stage_side.st));
+                           cudaMemcpyHostToDevice, on));
         copied += kb;
       }
       const size_t vb = size_t(cnt) * size_t(c.host_v_row);
       CK(cudaMemcpyAsync(m->qsa_stage_enc_v[slot],
                          static_cast<const uint8_t*>(c.host_v) + size_t(c.sink + off) * size_t(c.host_v_row), vb,
-                         cudaMemcpyHostToDevice, qsa_stage_side.st));
+                         cudaMemcpyHostToDevice, on));
       copied += vb;
-      qsa_stage_decode(c, dst, m->qsa_stage_enc_k[slot], m->qsa_stage_enc_v[slot], off, cnt, native_k,
-                       qsa_stage_side.st);
+      qsa_stage_decode(c, dst, m->qsa_stage_enc_k[slot], m->qsa_stage_enc_v[slot], off, cnt, native_k, on);
     }
     ++qsa_staged_passes;
     qsa_staged_bytes += copied;
     return;
   }
-  const size_t from = size_t(c.sink) * c.row, bytes = size_t(n) * c.row;
-  CK(cudaMemcpyAsync(dst.k, static_cast<const uint8_t*>(c.host_k) + from, bytes, cudaMemcpyHostToDevice,
-                     qsa_stage_side.st));
-  CK(cudaMemcpyAsync(dst.v, static_cast<const uint8_t*>(c.host_v) + from, bytes, cudaMemcpyHostToDevice,
-                     qsa_stage_side.st));
-  size_t copied = 2 * bytes;
-  if (c.host_ks && dst.ks) {
-    const size_t sc_from = size_t(c.sink) * c.nkv, sc_bytes = size_t(n) * c.nkv * sizeof(float);
-    CK(cudaMemcpyAsync(dst.ks, c.host_ks + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
-    CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
-    copied += 2 * sc_bytes;
-  }
-  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, qsa_stage_side.st);
+  paged::SparseKvHome to;
+  to.k = static_cast<uint8_t*>(dst.k), to.v = static_cast<uint8_t*>(dst.v), to.ks = dst.ks, to.vs = dst.vs;
+  to.row = c.row, to.nkv = c.nkv, to.origin = c.sink;
+  qsa_staged_bytes += copy_rows(to, paged::qsa_exact_home(c), c.sink, position, cudaMemcpyHostToDevice, on);
+  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, on);
   ++qsa_staged_passes;
-  qsa_staged_bytes += copied;
 }
 
 void flyx_seq::qsa_stage_begin(std::vector<int> order, cudaStream_t on) {
-  qsa_stage_on = false;
-  qsa_stage_order.clear();
-  qsa_stage_waits.clear();
-  qsa_stage_next = qsa_stage_issued = 0;
-  if (order.empty() || !qsa_stage_side.st || !m->qsa_stage_ready() || m->qsa_stage_slots <= 0) return;
+  qsa_lane.idle();
+  if (order.empty() || !qsa_lane.stream() || !m->qsa_stage_ready() || m->qsa_stage_slots <= 0) return;
   // Decode rounds write into the device ring without copying to host memory; flush any round rows before DMA reads
   // [sink, position) from host memory.
   if (qsa_round_dirty) {
@@ -1769,51 +1515,20 @@ void flyx_seq::qsa_stage_begin(std::vector<int> order, cudaStream_t on) {
     qsa_round_dirty = false;
   }
   qsa_stage_order = std::move(order);
-  qsa_stage_on = true;
-  // The order's schedule by the stage lane's calendar (copy_calendar.h), each layer a staging slot (i % slots): what
-  // each copy waits for, and which copies may start before any layer gives its slot back (the first `slots`).
-  flyx::cuda::paged::staged_slot_uses(qsa_stage_order.size(), m->qsa_stage_slots, &qsa_stage_uses);
-  qsa_stage_waits = flyx::cuda::calendar::waits(qsa_stage_uses);
-  CK(cudaEventRecord(qsa_stage_side.fork, on));
-  CK(cudaStreamWaitEvent(qsa_stage_side.st, qsa_stage_side.fork, 0));
-  const size_t prefetch = size_t(flyx::cuda::calendar::startable(qsa_stage_waits, 0, 0));
-  for (size_t i = 0; i < prefetch; ++i) {
-    const int slot = int(i % size_t(m->qsa_stage_slots));
-    qsa_stage_copy(qsa_stage_order[i], slot);
-    CK(cudaEventRecord(qsa_stage_ready[slot], qsa_stage_side.st));
+  std::vector<flyx::cuda::StageLane::Item> items;
+  for (size_t i = 0; i < qsa_stage_order.size(); ++i) {
+    const size_t slot = i % size_t(m->qsa_stage_slots);
+    items.push_back({slot, flyx::cuda::calendar::staging_use(int(slot))});
   }
-  qsa_stage_issued = prefetch;
-}
-
-void flyx_seq::qsa_stage_wait(cudaStream_t on) {
-  const int slot = qsa_stage_slot();
-  CK(cudaStreamWaitEvent(on, qsa_stage_ready[slot], 0));
+  qsa_lane.begin(on, items, /*read_order=*/true, [this](size_t i) { qsa_stage_copy(i); });
 }
 
 void flyx_seq::qsa_stage_after(cudaStream_t on) {
-  const int slot = qsa_stage_slot();
-  CK(cudaEventRecord(qsa_stage_free[slot], on));
-  // Items [0, next] given back: the calendar's next startable copies (the one that waited for this slot), each after
-  // the item it waits for gives its slot back.
-  const int slots = std::max(m->qsa_stage_slots, 1);
-  const size_t end =
-      size_t(flyx::cuda::calendar::startable(qsa_stage_waits, int(qsa_stage_issued), int(qsa_stage_next) + 1));
-  for (; qsa_stage_issued < end; ++qsa_stage_issued) {
-    const int to = int(qsa_stage_issued % size_t(slots));
-    if (const int after = qsa_stage_waits[qsa_stage_issued]; after >= 0)
-      CK(cudaStreamWaitEvent(qsa_stage_side.st, qsa_stage_free[after % slots], 0));
-    qsa_stage_copy(qsa_stage_order[qsa_stage_issued], to);
-    CK(cudaEventRecord(qsa_stage_ready[to], qsa_stage_side.st));
-  }
-  ++qsa_stage_next;
+  qsa_lane.give_back(on, [this](size_t i) { qsa_stage_copy(i); });
 }
 
-void flyx_seq::qsa_stage_end(cudaStream_t on) noexcept {
-  if (!qsa_stage_on) return;
-  qsa_stage_on = false;
-  if (qsa_stage_side.st && cudaEventRecord(qsa_stage_side.join, qsa_stage_side.st) == cudaSuccess)
-    cudaStreamWaitEvent(on, qsa_stage_side.join, 0);
-}
+// No CK: a failed pass's cleanup calls this too; an error here is the device's, which the next call reports.
+void flyx_seq::qsa_stage_end(cudaStream_t on) noexcept { (void)qsa_lane.end(on); }
 
 void flyx_seq::qsa_resync(int committed, int pos, int reload) {
   qsa_join();

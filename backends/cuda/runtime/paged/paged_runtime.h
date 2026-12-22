@@ -66,7 +66,7 @@ class PagedRuntime {
   void fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const;
 
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
-  // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
+  // these expose where a pin lives and how large it is.
   bool is_resident_object(int tid) const;
   bool is_host_read_object(int tid) const { return host_read_tids_.count(tid) != 0; }
   // A decode plan's streamed dense weights (dense_weights kept streamed in phase 1): the decode rounds copy each into
@@ -79,10 +79,8 @@ class PagedRuntime {
   }
   size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
   const uint8_t* resident_device_ptr(int tid) const;  // fixed VA or shared-pool ptr (nullptr when not resident)
-  // On the critical lane (TransferLanes::h2d), ordered on `stream` as if issued there; no stream: landed on return.
-  void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
-  // Where load_resident_contents copies `bytes` for `tid` (checked as it checks them; nullptr for no bytes), for a
-  // copy enqueued inside a lane's work.
+  // Where a copy enqueued inside a lane's work writes `bytes` from `host_src` for `tid`, checked against the pin
+  // (nullptr for no bytes).
   uint8_t* resident_load_target(int tid, const uint8_t* host_src, size_t bytes) const;
   // Objects marked resident in the phase-2 load plan stay resident across every plan in the session (no host copy).
   bool is_session_resident_object(int tid) const;
@@ -135,7 +133,6 @@ class PagedRuntime {
     size_t bytes = 0;
   };
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
-  bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;
   bool is_high_zone_vram_valid(int tid, size_t bytes) const;
   void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
@@ -150,11 +147,6 @@ class PagedRuntime {
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
-
-  // Prewarm and optionally cap device, pinned-host, and pageable-host pools for active classes.
-  void prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev_cap = std::numeric_limits<size_t>::max(),
-                     size_t host_cap = std::numeric_limits<size_t>::max(), VmmStats* stats = nullptr,
-                     size_t pageable_cap = std::numeric_limits<size_t>::max());
 
   // Lookup an object's table id by its stable model key (-1 if absent).
   int find_object_by_key(uint64_t key) const;
@@ -268,7 +260,7 @@ class PagedRuntime {
   // fewer than `target_free_bytes` of physical pinned memory were freed, demotes address-contiguous pinned weights
   // to PageablePool until `target_free_bytes` are returned to the OS so WDDM command buffers/events never starve.
   void reclaim_emergency_pinned_memory(size_t target_free_bytes, bool release_stage_ring = true) noexcept;
-  // Live OS-observed pinned ceiling (updated only when the OS/driver refuses a pinned allocation below host_pool_ cap;
+  // Live OS-observed pinned ceiling (updated only when the OS/driver refuses a pinned allocation;
   // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
   size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
   void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;

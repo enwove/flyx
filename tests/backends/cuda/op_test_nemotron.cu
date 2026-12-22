@@ -1232,8 +1232,6 @@ void test_ssm_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     DevParams* P = params(pos0, 1);
     flag(!gdn_chunk_in16(one.S, s_stride, kSlotCur, one.bf, P, pos0, one.out, rows, 0),
          "gdn_chunk_in16 rejects Mamba-2 SSM");
-    flag(!gdn_chunk_in16_out16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
-         "gdn_chunk_in16_out16 rejects Mamba-2 SSM");
     flag(!gdn_chunk_all16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
          "gdn_chunk_all16 rejects Mamba-2 SSM");
     CK(cudaFree(P));

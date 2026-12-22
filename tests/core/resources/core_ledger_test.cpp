@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The process's CPU core ledger (core/resources/core_ledger.h): the threads the backend's CPU pools take, as many as
 // they took by themselves before on a host without a quota (the CPU path's pool the physical cores, the hybrid's
-// workers one fewer: pool_threads), within the quota rounded down where there is one; and a lease (a document read)
+// workers one fewer), within the quota rounded down where there is one; and a lease (a document read)
 // taking a core from them under a quota only, once the quota has no room left beside them, never their last one,
 // given back when it ends.
 #include "core/resources/core_ledger.h"
@@ -20,7 +20,6 @@ namespace {
 
 using flyx::resources::CoreLedger;
 using flyx::resources::CpuBudget;
-using flyx::resources::pool_threads;
 using flyx::test::check;
 
 // On its own thread: a lease taken, `hold` waited for (it holds its core meanwhile), given back.
@@ -48,7 +47,6 @@ void without_quota() {
   check(led.usable() == 16 && led.pools() == 16 && *led.cap() == 16 && led.quota_milli() == 0 &&
             led.brand() == "test CPU",
         "no quota, 16 cores of 32 threads: the pools take the 16 cores (the CPU path's pool before)");
-  check(led.pools() - 1 == pool_threads({32, 16, 0}, 64), "  the hybrid's workers one fewer, pool_threads' count");
   {
     auto a = led.lease();
     Holder b(led);
@@ -65,7 +63,6 @@ void with_quota() {
   CoreLedger led({96, 48, 11.52});
   check(led.usable() == 11 && led.pools() == 11 && led.quota_milli() == 11520,
         "an 11.52-CPU quota on 48 cores: the pools take 11 (the quota rounded down)");
-  check(led.pools() - 1 == pool_threads({96, 48, 11.52}, 64), "  the hybrid's workers one fewer, pool_threads' count");
   auto a = led.lease();
   check(a.owns_core() && led.pools() == 10 && *led.cap() == 10,
         "  a document read: the pools 10, the read's core 1: 11 busy");

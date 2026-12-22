@@ -287,7 +287,6 @@ void test_gemm_fp4_tma() {
       return true;
     };
     long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0, split_probed = 0, split_wrote = 0;
-    long by_tiles[3] = {};  // runs straight on the kernel with 1, 2 and 4 MMA tiles of 16 a consumer warp
     std::set<std::tuple<int, int, int>> instances, ran;  // the candidates' (bn, cw, stages); those run on the kernel
     double err = 0, diff = 0;
     for (int chunks : {4, 8, 16}) {
@@ -329,9 +328,7 @@ void test_gemm_fp4_tma() {
                 const std::vector<uint32_t> got = bits_of(dy, size_t(rows) * s.N);
                 ++checked;
                 if (direct) {
-                  const int per_warp = m.f.bn / m.f.cw / 16;  // 1, 2 or 4
                   ++direct_runs;
-                  ++by_tiles[per_warp == 4 ? 2 : per_warp - 1];
                   ran.insert(std::make_tuple(m.f.bn, m.f.cw, m.f.stages));
                 }
                 const double d = max_diff(got, base);
@@ -373,8 +370,8 @@ void test_gemm_fp4_tma() {
           }
         }
     }
-    // On a GPU with the kernel, every instance the candidates name ran on it (1, 2 and 4 tiles a warp among them), and
-    // where a configuration keeps partial sums for the shape, the split schedule wrote some; the counters back to zero.
+    // On a GPU with the kernel, every instance the candidates name ran on it, and where a configuration keeps partial
+    // sums for the shape, the split schedule wrote some; the counters back to zero.
     const std::vector<uint32_t> counts = bits_of(reinterpret_cast<const float*>(sc_split.round_count),
                                                  sc_split.round_count_cap);
     const bool zeroed = std::all_of(counts.begin(), counts.end(), [](uint32_t v) { return v == 0; });
@@ -384,11 +381,11 @@ void test_gemm_fp4_tma() {
     std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
                 ok_err ? "ok" : "FAIL", tag.c_str(), nc, err);
     std::printf("  %-4s nvfp4 tma %s: the plain kernel's bits, adding and not, either schedule (%ld of %ld runs "
-                "differ, %ld on the TMA kernel: %ld / %ld / %ld with 1 / 2 / 4 tiles a warp, %zu of %zu instances; "
-                "split sums written in %ld of %ld, counters %s); a row alone (%ld of %ld differ); max |diff| %.2e\n",
+                "differ, %ld on the TMA kernel, %zu of %zu instances; split sums written in %ld of %ld, counters %s); "
+                "a row alone (%ld of %ld differ); max |diff| %.2e\n",
                 wrong == 0 && alone_wrong == 0 && covered ? "ok" : "FAIL", tag.c_str(), wrong, checked, direct_runs,
-                by_tiles[0], by_tiles[1], by_tiles[2], ran.size(), instances.size(), split_wrote, split_probed,
-                zeroed ? "zero" : "NOT ZERO", alone_wrong, alone, diff);
+                ran.size(), instances.size(), split_wrote, split_probed, zeroed ? "zero" : "NOT ZERO", alone_wrong,
+                alone, diff);
     g_fail += !ok_err || wrong != 0 || alone_wrong != 0;
     for (void* p : std::initializer_list<void*>{dq, ds, drs, dx, dy0, dy, d1, dxh}) CK(cudaFree(p));
   }

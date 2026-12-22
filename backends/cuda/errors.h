@@ -14,8 +14,8 @@ struct CudaContextFatal : CudaError {
 struct OutOfDeviceMemory : CudaError {
   using CudaError::CudaError;
 };
-// The driver refused pinned host memory (a host page of mapped experts): the machine's memory is short, not the GPU's,
-// so a load that keeps fewer experts on the GPU would only ask more of it.
+// Host memory refused (page-locked by the driver, pageable by the system): the machine's memory is short, not the
+// GPU's, so a load that keeps fewer experts on the GPU would only ask more of it.
 struct OutOfHostMemory : CudaError {
   using CudaError::CudaError;
 };

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The committed sessions' budget (core/exec/engine.h, namespace exec): N = max(1, --sessions) sessions, the first at
+// The committed sessions' budget (core/exec/committed_sessions.h): N = max(1, --sessions) sessions, the first at
 // B1 (FLYX_PAGED_KV_OWNER's dry build, the paged K/V slots' owner) and each other at Bn (FLYX_PAGED_KV_OFF's), every
 // session already made off a live figure and never taken from it again, one leased or in flight still pending, all at
 // Bn once an owner holds the slots; the reserve one bound of --vram-reserve and both floors.  Then the Engine's side:
@@ -54,7 +54,7 @@ exec::PendingSessions pending_of(const exec::SessionCounts& c) {
 
 void check_bills() {
   const exec::CommittedSessionBills b = bills_300_900();
-  check(b.known && !b.from_live, "both dry builds sized: the bills are known");
+  check(b.known, "both dry builds sized: the bills are known");
   check(b.first_device == 300 * kMiB, "B1 is the owner's device bytes outside the paged pool (300 of 1200)");
   check(b.additional_device == 900 * kMiB, "Bn is the non-owner's whole device bill (900)");
   check(b.first_pinned == 64 * kMiB && b.additional_pinned == 96 * kMiB, "pinned: 64 first, 96 each other");
@@ -202,6 +202,44 @@ void check_room() {
   check(!r.room.known && r.fits(), "no device: nothing binds");
 }
 
+void check_stored_bills() {
+  exec::CommittedSessions s;
+  check(s.limit() == 1 && s.committed() == 1 && !s.bills(), "before a load: one session, no bills");
+  s.reset(0);
+  check(s.limit() == 0 && s.committed() == 1, "the server's automatic number commits one");
+  s.reset(3);
+  check(s.limit() == 3 && s.committed() == 3, "three sessions");
+  s.store_bills(bills_300_900(), /*epoch=*/7);
+  check(s.bills() && s.bills(7) && s.bills(7)->first_device == 300 * kMiB, "stored for the sizing they were probed at");
+  check(!s.bills(8), "another sizing has none of its own");
+  s.store_bills({}, 8);
+  check(!s.bills() && !s.bills(8), "unknown bills are none");
+  s.store_bills(bills_300_900(), 8);
+  s.forget_bills();
+  check(!s.bills(), "forgotten");
+  s.store_bills(bills_300_900(), 8);
+  s.reset(2);
+  check(!s.bills(), "a new load forgets the last one's");
+}
+
+void check_builds_in_flight() {
+  exec::CommittedSessions s;
+  ResourceLedger device;
+  std::string why;
+  Lease lease;
+  {
+    const auto lock = s.lock_counts();
+    lease = device.reserve("session", "a", 300 * kMiB, &why);
+    s.build_began();
+  }
+  exec::SessionCounts c = s.counts(device);
+  check(c.leased == 1 && c.in_flight == 1 && exec::sessions_in_live_free(c) == 0, "leased, being made: not made yet");
+  s.note_owner(true);
+  s.build_ended();
+  c = s.counts(device);
+  check(c.in_flight == 0 && c.paged_owners == 1 && exec::sessions_in_live_free(c) == 1, "made, holding the slots");
+}
+
 void check_engine_owner_count() {
   auto e = std::make_unique<Engine>();
   check(e->paged_owners() == 0, "a fresh engine: no owner");
@@ -280,6 +318,8 @@ int main() {
   check_n1_and_limits();
   check_reserve_floors();
   check_room();
+  check_stored_bills();
+  check_builds_in_flight();
   check_engine_owner_count();
   check_engine_counts();
   return flyx::test::finish("committed_sessions_test");

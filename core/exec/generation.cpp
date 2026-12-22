@@ -1110,17 +1110,6 @@ bool Generation::round_ready() const {
          in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
-bool Generation::next_round(NextRound* out) {
-  if (!round_ready()) return false;
-  (void)ensure_decode_home();
-  sync_device_stops();
-  RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
-  prepare_round(&round, every_, false, &out->g, &out->plan);
-  out->round = round;
-  out->rows = round.width + 1;
-  return true;
-}
-
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   if (!round_ready()) return false;
   sync_device_stops();
@@ -1332,7 +1321,7 @@ bool Generation::finish_up() {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
     unified_loop_.reply_ended();
   }
-  e_->observe_first_request(s_->snapshot_store_reserved());
+  e_->host_keep().first_request_done(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
@@ -1342,30 +1331,12 @@ bool Generation::finish_up() {
   return false;
 }
 
-namespace {
-
-// A step of `s`'s on `loop` (bound to `s`): the bound geometry is the loop's (sync_session never replaces it), so the
-// gate is the binding's own; the capacity is the session's actual layout, read from the session (no backend ask).
-plan::WorkBatch session_work_batch(Engine& e, const exec::UnifiedExecutionLoop& loop, const Session& s, int rows,
-                                   int64_t pos_begin, bool is_decode_round) {
-  return unified_session_work_batch(e.make_unified_work_batch(rows, pos_begin, is_decode_round, s.plan_session_id()),
-                                    loop.bound_model().session.kv_geometry.get(), s.capacity());
-}
-
-// The decode home of `work`'s position through `loop`: the one decode-home prepare, of a request
-// (Generation::ensure_decode_home) and of a caller outside one (publish_session_decode_home).  A home already active is
-// the allocator's fast path (no publish).  The caller holds resource_plan_mu().
-exec::PreparedStep prepare_decode_home(Engine& e, exec::UnifiedExecutionLoop& loop, const plan::WorkBatch& work) {
-  if (e.generations() <= 1) e.release_unified_prefill_plans();
-  exec::PreparedStep prep = loop.prepare_step(work);
-  if (prep.ok) e.note_resource_phase(prep.allocated.phase);
-  return prep;
-}
-
-}  // namespace
-
 plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
-  return session_work_batch(*e_, unified_loop_, *s_, rows, pos_begin, is_decode_round);
+  // The bound geometry is the loop's (sync_session never replaces it), so the gate is the binding's own; the capacity
+  // is the session's actual layout, read from the session (no backend ask).
+  return unified_session_work_batch(
+      e_->make_unified_work_batch(rows, pos_begin, is_decode_round, s_->plan_session_id()),
+      unified_loop_.bound_model().session.kv_geometry.get(), s_->capacity());
 }
 
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
@@ -1386,44 +1357,6 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
   return sb;
 }
 
-bool publish_session_decode_home(Session& s, std::string* err) {
-  Engine* e = s.engine();
-  if (!s.seq()) {
-    if (err) *err = "decode home: the session has no sequence";
-    return false;
-  }
-  if (!e->unified_loop_available()) return true;  // no resource plans to publish: rounds run under the load's plan
-  std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
-  // Generation::ensure_decode_home at the session's live position, outside any request: the same binding, work batch
-  // and engine-owned planner/allocator.
-  const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
-  exec::UnifiedExecutionLoop loop;
-  loop.bind(e->make_unified_loop_context(s.plan_session_id()), unified_session_binding(*e, s, int(live_pos)));
-  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos, true));
-  if (!prep.ok) {
-    if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
-    return false;
-  }
-  return true;
-}
-
-bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err) {
-  if (n == 0 || !sessions) {
-    if (err) *err = "decode home: an empty batch";
-    return false;
-  }
-  for (size_t i = 0; i < n; ++i)
-    if (!sessions[i] || sessions[i]->engine() != sessions[0]->engine()) {
-      if (err) *err = "decode home: a batch's sessions on more than one engine, or none";
-      return false;
-    }
-  // Each publication maps only this member's new ranges. Earlier members retain their pages.
-  std::lock_guard<std::recursive_mutex> lock(sessions[0]->engine()->resource_plan_mu());
-  for (size_t i = 0; i < n; ++i)
-    if (!publish_session_decode_home(*sessions[i], err)) return false;
-  return true;
-}
-
 void Generation::unified_bind_session(int pos_begin) {
   unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
                      unified_session_binding(*e_, *s_, pos_begin));
@@ -1432,12 +1365,9 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_prefill_schedule_.clear();
   unified_prefill_handle_ = nullptr;
   unified_prefill_timing_pending_ = false;
-  unified_prefill_predicted_ms_ = 0.0;
   unified_prefill_predicted_pos_ = -1;
   unified_prefill_predicted_rows_ = 0;
   unified_prefill_host_read_bytes_ = 0;
-  unified_decode_predicted_ms_ = 0.0;
-  unified_decode_predicted_rows_ = 0;
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
@@ -1470,17 +1400,17 @@ bool Generation::ensure_decode_home(std::string* err) {
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  const exec::PreparedStep prep = prepare_decode_home(*e_, unified_loop_, dec_work);
+  if (e_->generations() <= 1) e_->release_unified_prefill_plans();
+  // A home already active is the allocator's fast path (no publish).
+  const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
     return false;
   }
+  e_->note_resource_phase(prep.allocated.phase);
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
-  // The home's round price (UnifiedPlan::exec_ms, at 1 + round_width rows): sampled rounds of that width reconcile it.
-  unified_decode_predicted_ms_ = prep.plan.exec_ms;
-  unified_decode_predicted_rows_ = 1 + std::max(0, dec_work.round_width);
   if (pending_rebalance_transfer_ms_) {
     unified_loop_.observe_rebalance(*pending_rebalance_transfer_ms_, prep);
     pending_rebalance_transfer_ms_.reset();
@@ -1705,9 +1635,8 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, plan::Pre
                 prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
                 home_tail.c_str());
     }
-    // A one-pass solve prices exactly the pass it binds (its walk is the pass's): reconciled when that pass is timed.
+    // A one-pass solve prices exactly the pass it binds: its walk's in-place reads are that pass's when it is timed.
     const bool one_pass = prep.passes->passes() == 1 && !prep.passes->first().narrowed;
-    unified_prefill_predicted_ms_ = one_pass ? prep.plan.exec_ms : 0.0;
     unified_prefill_predicted_pos_ = one_pass ? int64_t(pos_) : -1;
     unified_prefill_predicted_rows_ = one_pass ? prep.passes->first().rows : 0;
     unified_prefill_host_read_bytes_ = one_pass ? prep.plan.walk_result.host_read_total : 0;
@@ -1753,10 +1682,6 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   for (const interfaces::ObjectLocation loc : placed.object_locations) {
     cpu_in_kernels = cpu_in_kernels || loc == interfaces::ObjectLocation::host_compute;
   }
-  // The one pass a one-pass solve priced: its price and its walk's in-place reads are this pass's own.
-  const bool predicted = unified_prefill_predicted_ms_ > 0.0 && pos_begin == unified_prefill_predicted_pos_ &&
-                         rows == unified_prefill_predicted_rows_;
-
   plan::ExecutionMetrics m;
   m.rows = slice;
   m.ctx_pos = pos_begin;
@@ -1764,12 +1689,9 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.step_count = pt.steps_executed;
   m.host_in_kernels = host_in_kernels;
   m.cpu_in_kernels = cpu_in_kernels;
-  if (predicted) {
-    m.predicted_ms = unified_prefill_predicted_ms_;
-    m.actual_ms = elapsed_ms;
-    m.host_read_bytes = double(unified_prefill_host_read_bytes_);
-    unified_prefill_predicted_ms_ = 0.0;  // reconciled once
-  }
+  // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
+  if (pos_begin == unified_prefill_predicted_pos_ && rows == unified_prefill_predicted_rows_)
+    m.host_read_bytes = double(std::exchange(unified_prefill_host_read_bytes_, 0));
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;
@@ -1799,11 +1721,6 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
   m.ctx_pos = pos_begin;
   m.is_decode_round = true;
   m.compute_ms = elapsed_ms;
-  // The home's price at the width it priced (a round of another width ran other work).
-  if (rows == unified_decode_predicted_rows_ && unified_decode_predicted_ms_ > 0.0) {
-    m.predicted_ms = unified_decode_predicted_ms_;
-    m.actual_ms = elapsed_ms;
-  }
   // The round's reads by where they happen, from the step work model over the active decode placement: resident,
   // offloaded (weights or K/V read in place from host memory), CPU-cold and multi-row (speculative) rounds alike, for
   // HardwareSpeeds' round regression (which fits only the rates the samples identify).  None where the reads are not

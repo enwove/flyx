@@ -1,8 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // plan::build_pool_layout and its watermark helpers (core/plan/pool_layout.h) on synthetic manifests: the
-// reverse-layer order, Strategy A's dual-copy watermark on small, medium and large RAM, a prefill pass's clobber
-// list, which final-pass pulls the next decode adopts in place, and whether a prefill arena leaves the decode's slots
-// in place.
+// reverse-layer order, Strategy A's dual-copy tags at several boundaries, a prefill pass's clobber list, which
+// final-pass pulls the next decode adopts in place, and whether a prefill arena leaves the decode's slots in place.
 #include <algorithm>
 #include <cstdio>
 #include <random>
@@ -14,6 +13,7 @@
 #include "core/plan/manifest_objects.h"
 #include "core/plan/pool_layout.h"
 #include "tests/common/check.h"
+#include "tests/common/pool_slot.h"
 
 using namespace flyx;
 using interfaces::ObjectKind;
@@ -26,6 +26,7 @@ using plan::PoolLayoutRequest;
 using plan::StepArenaWrite;
 using plan::StreamedPull;
 using test::check;
+using test::slot_of;
 
 namespace {
 
@@ -139,7 +140,7 @@ void reverse_layer_order() {
   check(l.valid && validate_pool_layout(x.m, l).empty(), "the 40-layer layout is valid");
   if (!l.valid) return;
   auto off = [&](int id) {
-    const auto* s = l.find(id);
+    const auto* s = slot_of(l, id);
     return s ? s->offset : ~0ull;
   };
   check(off(x.drafter) == 0 && off(x.drafter) < off(x.head) && off(x.head) < off(x.e8[39]),
@@ -153,7 +154,7 @@ void reverse_layer_order() {
   check(descending, "layers pack L39 < L38 < ... < L0, experts by descending first expert below the layer's dense");
   check(off(x.dense[0]) < off(x.embed) && l.slots.back().object_id == x.embed,
         "L0 sits highest among the layers, the embedding above it");
-  check(l.find(x.kv) == nullptr && l.find(x.kv_draft) == nullptr && l.find(x.state) == nullptr &&
+  check(slot_of(l, x.kv) == nullptr && slot_of(l, x.kv_draft) == nullptr && slot_of(l, x.state) == nullptr &&
             l.fixed_objects == std::vector<int>({x.kv, x.kv_draft, x.state}),
         "persistent K/V, K/V draft and recurrent state keep their fixed VAs, out of the pool");
   bool aligned = true;
@@ -171,7 +172,7 @@ void reverse_layer_order() {
   fixed.fixed_va.assign(x.m.objects.size(), 0);
   fixed.fixed_va[size_t(x.dense[5])] = 1;
   const PoolLayout lf = plan::build_pool_layout(x.m, fixed);
-  check(lf.valid && lf.find(x.dense[5]) == nullptr &&
+  check(lf.valid && slot_of(lf, x.dense[5]) == nullptr &&
             std::find(lf.fixed_objects.begin(), lf.fixed_objects.end(), x.dense[5]) != lf.fixed_objects.end() &&
             validate_pool_layout(x.m, lf).empty(),
         "a fixed_va (session-resident) dense weight is left out of the pool");
@@ -225,57 +226,34 @@ void refusals() {
   h.heat = {1.0};
   check(!plan::build_pool_layout(m, h).valid, "heat must cover every manifest object");
   const PoolLayout z = build({w, zero});
-  check(z.valid && z.slots.size() == 1 && z.find(zero) == nullptr, "a zero-byte object gets no slot");
+  check(z.valid && z.slots.size() == 1 && slot_of(z, zero) == nullptr, "a zero-byte object gets no slot");
 }
 
-void dual_copy_watermark() {
+void dual_copy_tags() {
   const ResourceManifest m = ten_slots();
   PoolLayoutRequest req;
   req.objects = all_ids(m);
   const PoolLayout base = plan::build_pool_layout(m, req);
   check(base.valid && base.end_bytes == 10 * kMiB && slot_object(base, 0) == 0, "ten 1 MiB slots, L9 at offset 0");
-  struct Machine {
-    const char* name;
-    uint64_t pinned;
-    uint64_t want_dual_slots;
-    uint64_t want_watermark;
-  };
-  const uint64_t arena = 6 * kMiB;
-  const Machine machines[] = {
-      {"small RAM", 2 * kMiB + kMiB / 2, 2, 2 * kMiB + kMiB / 2},  // the pinned room bounds D_dual
-      {"medium RAM", 6 * kMiB, 6, 6 * kMiB},                        // both bounds meet
-      {"large RAM", 64ull << 30, 6, 6 * kMiB},                      // the widest prefill arena bounds D_dual
-      {"no pinned room", 0, 0, 0},
-  };
-  for (const Machine& mc : machines) {
-    const std::string tag = std::string(mc.name) + ": ";
-    plan::DualCopyBudget budget;
-    budget.safe_free_pinned_bytes = mc.pinned;
-    budget.max_prefill_arena_bytes = arena;
-    budget.device_room_bytes = 16 * kMiB;
-    budget.fixed_bytes = 3 * kMiB;
-    check(budget.dual_copy_watermark() == mc.want_watermark, tag + "D_dual = min(pinned room, widest arena)");
-    check(budget.device_resident_span() == 7 * kMiB,
-          tag + "the device span is device room - fixed - arena, whatever the pinned room");
+  const struct {
+    uint64_t boundary, dual_slots;
+  } cases[] = {{2 * kMiB + kMiB / 2, 2}, {6 * kMiB, 6}, {64ull << 30, 10}, {0, 0}};
+  for (const auto& c : cases) {
+    const std::string tag = "boundary " + std::to_string(c.boundary) + ": ";
     PoolLayout l = base;
-    plan::tag_dual_copy(l, budget);
+    plan::tag_dual_copy(l, c.boundary);
     uint64_t dual = 0;
     bool prefix = true;  // dual-copy slots form the low prefix of the pool
     for (size_t i = 0; i < l.slots.size(); ++i) {
       if (l.slots[i].dual_copy) ++dual;
-      prefix = prefix && l.slots[i].dual_copy == (i < mc.want_dual_slots);
+      prefix = prefix && l.slots[i].dual_copy == (i < c.dual_slots);
     }
-    check(dual == mc.want_dual_slots && prefix && l.dual_copy_boundary == mc.want_watermark,
-          tag + "the slots wholly below D_dual are dual-copy, the rest single-copy");
-    check(l.dual_copy_bytes == mc.want_dual_slots * kMiB && l.dual_copy_bytes <= budget.safe_free_pinned_bytes,
-          tag + "the host mirrors fit the pinned room");
+    check(dual == c.dual_slots && prefix && l.dual_copy_boundary == c.boundary,
+          tag + "the slots wholly below it are dual-copy, the rest single-copy");
+    check(l.dual_copy_bytes == c.dual_slots * kMiB && l.dual_copy_bytes <= c.boundary,
+          tag + "the host mirrors stay within it");
     check(validate_pool_layout(m, l).empty(), tag + "the tagged layout validates");
   }
-  plan::DualCopyBudget tight;
-  tight.device_room_bytes = 4 * kMiB;
-  tight.fixed_bytes = 3 * kMiB;
-  tight.max_prefill_arena_bytes = 6 * kMiB;
-  check(tight.device_resident_span() == 0, "a device room the fixed objects and arena exceed leaves no span");
   PoolLayout retag = base;
   plan::tag_dual_copy(retag, 6 * kMiB);
   plan::tag_dual_copy(retag, 1 * kMiB);
@@ -389,7 +367,7 @@ void incremental_update_and_prefill_slots() {
         "incremental update fits within existing mapped ceiling");
   int unchanged = 0, stayed = 0;
   for (const auto& s : l2.slots) {
-    if (const auto* old = l1.find(s.object_id)) {
+    if (const auto* old = slot_of(l1, s.object_id)) {
       ++unchanged;
       if (old->offset == s.offset) ++stayed;
     }
@@ -406,8 +384,8 @@ void incremental_update_and_prefill_slots() {
   preq.objects = {slot_object(dec, 0), slot_object(dec, 7 * kMiB)};  // 0 is clobbered, 7 MiB survives above 5 MiB
   const PoolLayout pf = plan::build_prefill_resident_slots(m10, preq, 5 * kMiB, &dec);
   check(pf.valid && validate_pool_layout(m10, pf).empty(), "prefill resident layout valid");
-  const auto* s7 = pf.find(slot_object(dec, 7 * kMiB));
-  const auto* s0 = pf.find(slot_object(dec, 0));
+  const auto* s7 = slot_of(pf, slot_object(dec, 7 * kMiB));
+  const auto* s0 = slot_of(pf, slot_object(dec, 0));
   check(s7 && s7->offset == 7 * kMiB && s0 && s0->offset >= 5 * kMiB,
         "high-zone weight stays in-place at 7 MiB and clobbered weight packs >= arena_bytes (5 MiB)");
 
@@ -435,8 +413,8 @@ void incremental_update_and_prefill_slots() {
   int stayed_h = 0;
   for (int i = 0; i < 64; ++i) {
     if (i == 10 || i == 20 || i == 30 || i == 40) continue;
-    const auto* a = dec_h.find(ex[size_t(i)]);
-    const auto* b = pf_h.find(ex[size_t(i)]);
+    const auto* a = slot_of(dec_h, ex[size_t(i)]);
+    const auto* b = slot_of(pf_h, ex[size_t(i)]);
     if (a && b && a->offset == b->offset) ++stayed_h;
   }
   check(stayed_h >= 55, "low-prefix slide keeps almost all decode experts in-place (>= 55 of 60)");
@@ -467,8 +445,8 @@ void incremental_update_and_prefill_slots() {
         "drafter+head sliver slide stays within soft_ceil + 4 MiB");
   int stayed_d = 0;
   for (int id : ex2) {
-    const auto* a = dec_d.find(id);
-    const auto* b = pf_d.find(id);
+    const auto* a = slot_of(dec_d, id);
+    const auto* b = slot_of(pf_d, id);
     if (a && b && a->offset == b->offset) ++stayed_d;
   }
   check(stayed_d >= 75, "drafter+head bounded slide keeps >= 75 of 80 decode experts in-place");
@@ -598,7 +576,7 @@ uint64_t moved_bytes(const PoolLayout* prev, const PoolLayout& l) {
   if (!prev) return 0;
   uint64_t b = 0;
   for (const auto& s : l.slots)
-    if (const auto* p = prev->find(s.object_id); p && p->offset != s.offset) b += s.bytes;
+    if (const auto* p = slot_of(*prev, s.object_id); p && p->offset != s.offset) b += s.bytes;
   return b;
 }
 
@@ -631,8 +609,9 @@ void swap_fills_holes_by_size() {
         "a size-mismatched swap on a full pool lays out every object");
   check(moved_bytes(&prev, got) == 0 && got.end_bytes <= prev.end_bytes,
         "filled by size, the swap moves no slot that stays and stays inside the pool");
-  check(got.find(n3) && got.find(n4) && got.find(n3)->offset >= 4 * u && got.find(n4)->offset < 10 * u &&
-            got.find(n1)->offset >= 14 * u && got.find(n2)->offset < 22 * u,
+  check(slot_of(got, n3) && slot_of(got, n4) && slot_of(got, n3)->offset >= 4 * u &&
+            slot_of(got, n4)->offset < 10 * u && slot_of(got, n1)->offset >= 14 * u &&
+            slot_of(got, n2)->offset < 22 * u,
         "the 3-unit experts take the 6-unit hole and the 4-unit ones the 8-unit hole");
 
   // x2 (4 units) out, a 5-unit expert in: no hole holds it.
@@ -645,7 +624,7 @@ void swap_fills_holes_by_size() {
   check(tight.valid && validate_pool_layout(m, tight).empty() && tight.end_bytes <= ceiling,
         "without room past the ceiling the swap still lays out every object");
   check(room.valid && validate_pool_layout(m, room).empty() && moved_bytes(&got, room) == 0 &&
-            room.find(big) && room.find(big)->offset >= got.end_bytes && room.end_bytes > ceiling &&
+            slot_of(room, big) && slot_of(room, big)->offset >= got.end_bytes && room.end_bytes > ceiling &&
             room.end_bytes <= ceiling + 8 * u,
         "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
 }
@@ -700,7 +679,7 @@ void prefill_arena_reaches_the_head() {
   PoolLayoutRequest req;
   req.objects = all_ids(m);
   const PoolLayout dec = plan::build_pool_layout(m, req);
-  const auto off = [&](int id) { return dec.find(id) ? dec.find(id)->offset : ~0ull; };
+  const auto off = [&](int id) { return slot_of(dec, id) ? slot_of(dec, id)->offset : ~0ull; };
   check(dec.valid && off(drafter) == 0 && off(head) == 2 * u && off(layer[7]) == 11 * u && off(layer[0]) == 39 * u &&
             dec.end_bytes == 43 * u,
         "the decode pool holds the drafter, the head, then L7 up to L0");
@@ -724,7 +703,7 @@ void prefill_arena_reaches_the_head() {
     bool stayed = got.valid && validate_pool_layout(m, got).empty();
     for (const auto& s : dec.slots)
       if (kept[size_t(s.object_id)] && (at || s.offset >= arena))
-        stayed = stayed && got.find(s.object_id) && got.find(s.object_id)->offset == s.offset;
+        stayed = stayed && slot_of(got, s.object_id) && slot_of(got, s.object_id)->offset == s.offset;
     for (const auto& s : got.slots) stayed = stayed && (!at || s.offset >= *at + arena || s.offset + s.bytes <= *at);
     check(stayed == keeps, what + ": the prefill layout " + (keeps ? "leaves" : "does not leave") +
                                " every kept slot past the arena in place");
@@ -802,7 +781,7 @@ PoolLayoutRequest holding(const Pool& p, int lo, int hi) {  // the head and L<lo
   return r;
 }
 
-uint64_t off(const PoolLayout& l, int id) { return l.find(id) ? l.find(id)->offset : ~0ull; }
+uint64_t off(const PoolLayout& l, int id) { return slot_of(l, id) ? slot_of(l, id)->offset : ~0ull; }
 
 int stayed(const Pool& p, const PoolLayout& dec, const PoolLayout& got, int lo, int hi) {
   int n = 0;
@@ -877,7 +856,7 @@ int main() {
   prefill_moves_one_layer_where_an_update_left_the_bottom_short();
   heat_orders_experts();
   refusals();
-  dual_copy_watermark();
+  dual_copy_tags();
   clobbers();
   promotions();
   incremental_update_and_prefill_slots();

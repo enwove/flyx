@@ -60,6 +60,7 @@
 #include "ops/dtype/ref.h"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
 #include "tests/common/unified_pass.h"
@@ -223,7 +224,7 @@ std::vector<uint8_t> pass_state(Engine& e, const std::vector<int32_t>& prompt, c
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
-  if (!publish_session_decode_home(s, &error)) throw std::runtime_error(error);
+  if (!test::publish_session_decode_home(s, &error)) throw std::runtime_error(error);
   const auto* api = e.api();
   flyx_prefill_input in{};
   in.tokens = prompt.data();
@@ -646,21 +647,23 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
 // prompt gives a fresh one's, and on CUDA fusion=0 the fused kernels' and, teacher forced (NVFP4 experts with bf16
 // inputs in rounds, moe_nvfp4_rounds=mma: the float64 backend rounds no NVFP4 expert's inputs to 8 bits), the float64
 // backend's next token at all but at most four of 24 places.  In passes of up to 64 rows, where the NVFP4 experts take
-// FP4 inputs, fusion=0 gives the fused kernels' tokens with the activations in float32 in both (moe_act16=0: the
-// generic layers keep them so).
+// FP4 inputs, fusion=0 gives the fused kernels' tokens both with the default bf16 activations (moe_act16=1) and with
+// float32 activations (moe_act16=0).
 void nemotron_h_as_run(const std::string& dir, const std::string& backend, const std::string& stem) {
   const std::string what = "tiny " + stem, path = dir + "/tiny_" + stem + ".gguf";
   std::ifstream f(dir + "/golden_" + stem + ".json");
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
-  std::unique_ptr<Engine> unfused, ref, finer, fused_long, unfused_long;
+  std::unique_ptr<Engine> unfused, ref, finer, fused_long, unfused_long, fused_long_act16, unfused_long_act16;
   if (backend != "cpu_ref") {
     unfused = engine(path, backend, {.options = "fusion=0"});
     ref = engine(path, "cpu_ref");
     if (stem.ends_with("nvfp4")) finer = engine(path, backend, {.options = "moe_nvfp4_rounds=mma"});
     fused_long = engine(path, backend, {.prefill_chunk = 64, .options = "moe_act16=0"});
     unfused_long = engine(path, backend, {.prefill_chunk = 64, .options = "fusion=0,moe_act16=0"});
+    fused_long_act16 = engine(path, backend, {.prefill_chunk = 64});
+    unfused_long_act16 = engine(path, backend, {.prefill_chunk = 64, .options = "fusion=0"});
   }
   for (const auto& item : golden.at("cases")) {
     auto p = item.at("prompt").get<std::vector<int32_t>>();
@@ -692,7 +695,9 @@ void nemotron_h_as_run(const std::string& dir, const std::string& backend, const
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
       check(tokens_of(*unfused_long, p, 24) == tokens_of(*fused_long, p, 24),
-            what + ": fusion=0 gives the fused kernels' tokens, prefill in passes of up to 64 rows");
+            what + ": fusion=0 gives the fused kernels' tokens, prefill in passes of up to 64 rows (moe_act16=0)");
+      check(tokens_of(*unfused_long_act16, p, 24) == tokens_of(*fused_long_act16, p, 24),
+            what + ": fusion=0 gives the fused kernels' tokens, prefill in passes of up to 64 rows (moe_act16=1)");
       const int agree = forced_agreement(finer ? *finer : *plain, p, tokens_of(*ref, p, 24));
       check(agree >= 20, what + ": teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 24 places (8-bit inputs)");
@@ -1516,7 +1521,7 @@ bool prefill_span(Engine& e, Session& s, const std::vector<int32_t>& t, size_t f
   {
     std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
     std::string err;
-    if (!publish_session_decode_home(s, &err)) return false;
+    if (!test::publish_session_decode_home(s, &err)) return false;
   }
   for (size_t off = from; off < to; off += rows) {
     const int32_t n = int32_t(std::min<size_t>(rows, to - off));
@@ -1536,7 +1541,7 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   {
     std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
     std::string err;
-    if (!publish_session_decode_home(s, &err)) return false;
+    if (!test::publish_session_decode_home(s, &err)) return false;
   }
   if (api->prefill(e.prefill_plan(), s.seq(), &first, 1, &g) != 0 || api->read(s.seq(), &rr) != 0 || rr.n_tokens != 1)
     return false;
@@ -1545,7 +1550,7 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
     {
       std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
       std::string err;
-      if (!publish_session_decode_home(s, &err)) return false;
+      if (!test::publish_session_decode_home(s, &err)) return false;
       if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0) return false;
     }
     if (api->read(s.seq(), &rr) != 0 || rr.n_tokens <= 0) return false;

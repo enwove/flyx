@@ -321,34 +321,6 @@ void HybridPool::set_panel_bytes_callback(std::function<void(int64_t)> cb) {
   }
 }
 
-bool HybridPool::register_q4k_panel(const Q4KPanelDesc& desc) noexcept {
-  if (!desc.payload || desc.rows <= 0 || desc.cols <= 0 || (desc.cols % 256) != 0) return false;
-  const size_t p_stride = desc.payload_stride ? desc.payload_stride : cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, desc.cols);
-  std::lock_guard lock(lead_mu_);
-  wait_current();
-  const auto key = reinterpret_cast<uintptr_t>(desc.payload);
-  if (const auto it = q4k_panels_.find(key);
-      it != q4k_panels_.end() && it->second && it->second->tag == desc.tag && it->second->mat.rows == desc.rows &&
-      it->second->mat.cols == desc.cols) {
-    return true;
-  }
-  try {
-    auto entry = std::make_unique<Q4KPanelEntry>();
-    entry->tag = desc.tag;
-    entry->mat = repack_q4k_panels_strided(desc.payload, p_stride, desc.rows, desc.cols);
-    size_t live = panel_bytes_.load(std::memory_order_acquire);
-    if (const auto it = q4k_panels_.find(key); it != q4k_panels_.end() && it->second) {
-      live -= it->second->mat.storage_bytes();
-    }
-    live += entry->mat.storage_bytes();
-    q4k_panels_[key] = std::move(entry);
-    update_panel_bytes_locked(live);
-    return true;
-  } catch (...) {
-    return false;
-  }
-}
-
 bool HybridPool::sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcept {
   std::lock_guard lock(lead_mu_);
   wait_current();

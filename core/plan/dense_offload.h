@@ -40,8 +40,6 @@ namespace flyx::plan {
 
 enum class DensePath : uint8_t { host_read = 0, streamed = 1, cpu = 2 };
 
-const char* dense_path_name(DensePath p);
-
 // What the CPU can run of one physical layer's dense weights (its MLP), as the backend's bound weights state it.
 struct DenseCpuFit {
   int physical_layer = -1;

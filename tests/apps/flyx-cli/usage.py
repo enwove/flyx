@@ -47,31 +47,25 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("serve", model, "--port"), "--port needs a value"),
                    (("serve", model, "--host", "0.0.0.0:3456"), "(--host 0.0.0.0 --port 3456)"),
                    (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
-                   (("run", model, "--joint-fit", "maybe"), "invalid --joint-fit"),
-                   (("serve", model, "--plan-switch", "maybe"), "invalid --plan-switch"),
+                   (("run", model, "--joint-fit", "on"), "unknown option --joint-fit"),
+                   (("serve", model, "--plan-switch", "off"), "unknown option --plan-switch"),
+                   (("run", model, "--gpu-layers", "20"), "unknown option --gpu-layers"),
                    (("run", model, "-p", "hello", "--strict"), "unknown option --strict")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
 
 rc, out, err = run("--help")
-assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
+assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("run", "--help")
-assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
+assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("bench", "--help")
 assert rc == 0 and "--strict" not in out and not err, (rc, out[:200], err[:200])
-assert "--shape-facts" not in out and "--resource-plan-file" in out
-for flag in ("--shape-width", "--shape-order", "--shape-sub-rows", "--shape-stream",
-             "--shape-stream-last", "--shape-experts", "--shape-decode"):
-    assert flag not in out, flag
-    # Even in combination with a plan, never silently run a different benchmark.
-    rc, stdout, stderr = run("bench", "missing.flyx", "--resource-plan-file", "missing.json", flag, "1")
-    assert rc == 2 and not stdout and f"{flag} is retired" in stderr and "--resource-plan-file" in stderr, (flag, stderr)
-rc, out, err = run("bench", model, "--shape-unknown")
-assert rc == 2 and "unknown option --shape-unknown" in err, err
-for flag in ("--shape-facts", "--shape-facts-file"):  # the layer-move and workspace diagnostics went with ShapeExecutor
-    rc, out, err = run("bench", model, "--backend", "cpu_ref", flag, "facts.json")
-    assert rc == 2 and not out and f"{flag} is retired" in err and "solve-plan" in err, (flag, rc, err)
+assert "--resource-plan-file" in out
+# A flag bench no longer has ends the run: a benchmark never runs with part of what it was asked for left out.
+for flag in ("--shape-width", "--shape-facts"):
+    rc, out, err = run("bench", "missing.flyx", "--resource-plan-file", "missing.json", flag, "1")
+    assert rc == 2 and not out and f"unknown option {flag}" in err, (flag, rc, err)
 
 
 for cmd in ("run", "chat", "template", "serve"):

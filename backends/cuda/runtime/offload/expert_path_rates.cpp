@@ -689,11 +689,21 @@ Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** s
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
 
-// Whether every MoE block's experts are gateless (up, relu^2, down).
+// Whether every target MoE block's experts are gateless (up, relu^2, down); skips draft-only MTP MoE blocks
+// identically to nvfp4_expert_file (Gate 4: loading a drafter must not change target prefill arithmetic).
 static bool gateless_experts(const flyx_model_desc& d) {
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks)) return false;
+  std::vector<char> draft_moe(size_t(d.n_blocks), 0);
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP && b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+        d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE) {
+      draft_moe[size_t(b.mtp.mlp)] = 1;
+    }
+  }
   bool any = false;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     if (d.blocks[i].moe.act != FLYX_MOE_RELU2) return false;
     any = true;
   }
@@ -737,7 +747,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 void resolve_expert_path(BackendOptions* o, std::string* why) {
   // auto leaves expert_hybrid as given: every expert starts on the device (the planner places the cold ones), so no
   // machine rates choose a path at open.
-  const auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
+  const auto path = ExpertPath(std::clamp(o->expert_path, 0, 2));
   switch (path) {
     case ExpertPath::mapped:
       o->expert_hybrid = 0;

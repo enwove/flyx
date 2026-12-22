@@ -993,6 +993,17 @@ __global__ void k_round_rows_bf16(float* x, int ld, int n, const float* y, int l
     r[i] = __bfloat162float(__float2bfloat16_rn(a ? __fadd_rn(r[i], a[i]) : r[i]));  // the sum not contracted
 }
 
+// ---- softcap_rows -------------------------------------------------------------------------
+__global__ void k_softcap_rows(float* logits, int ld, int V, float cap, float scale) {
+  pdl_trigger();
+  const int v = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = blockIdx.y;
+  if (v >= V) return;
+  float* p = logits + size_t(r) * ld + v;
+  const float x = *p * scale;
+  if (isfinite(x)) *p = cap > 0.f ? cap * tanhf(x / cap) : x;
+}
+
 }  // namespace
 
 namespace {
@@ -1490,6 +1501,11 @@ void compact_kv(const KvRows* table, int n, int most_row_bytes, const DevParams*
 void compact_rows(void* rows, size_t ld_words, int words, const DevParams* P, const TreeRows* tree, cudaStream_t st) {
   if (!rows || words <= 0) return;
   k_compact_rows<<<ceil_div(words, 256), 256, 0, st>>>(static_cast<uint32_t*>(rows), ld_words, words, P, tree);
+}
+
+void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale) {
+  if ((!(cap > 0.f) && scale == 1.f) || V <= 0 || rows <= 0) return;
+  k_softcap_rows<<<dim3(ceil_div(V, 256), rows), 256, 0, st>>>(logits, ld, V, cap, scale);
 }
 
 }  // namespace flyx::cuda

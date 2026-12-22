@@ -103,11 +103,11 @@ inputs takes, ``blocks_round_wide = true``: the split kernel's launch of 32 rows
 inherits (a GPU whose table says none, or that runs the table as its
 architecture's, takes 16 rows a launch).  And how many blocks of threads a wide
 round's relative attention gives a row and KV head (rel_round_ctas in
-kernels/inkling2.cu: as many as the kernel's waves of the blocks the GPU runs at
+kernels/rel_attention.cu: as many as the kernel's waves of the blocks the GPU runs at
 once hold), ``rel_round_wide_least = 4``, that many at least; a table's own as
 well (a GPU whose table names none, or that runs the table as its
 architecture's, takes the rule of a round of 16 rows or fewer).
-And the outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu:
+And the outputs a block of loop_control's gate kernel takes (kernels/loop_ctrl.cu:
 loop_gate_outs), by a launch's rows times its controllers: the products from
 which a block takes two outputs and four, ``loop_gate_two = 6`` and
 ``loop_gate_four = 18``, a table's own counts, which no table inherits and no
@@ -115,7 +115,7 @@ GPU that runs the table as its architecture's takes (a GPU without them keeps
 the kernel's rule).  None of them changes a bit.  And the far key tiles of
 relative-position attention on a layer without a sliding window (the tiles of
 32 keys that lie wholly beyond the bias extent of their rows; kernels/
-inkling2.cu): the tiles from which a round's row takes them on binary16
+rel_attention.cu): the tiles from which a round's row takes them on binary16
 tensor cores, ``attn_round_far = 128`` (k_rel_round_far; a row's own position
 decides, so its bits are the same in a round of any rows), and the rows times
 far keys from which a prompt pass takes them on a kernel of their own,
@@ -233,18 +233,18 @@ BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split", "wa")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
-# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
-# a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
-# tiles' chunks through the scratch's fp4_parts, which a round set holds where its GPU's table names such a rule
-# (nvfp4_split_floats); a family rule names none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
-# unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
+# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; a consumer
+# warp takes one MMA tile of 16 weight rows (bn = 16 cw); split 1: blocks share tiles' chunks through the scratch's
+# fp4_parts, which a round set holds where its GPU's table names such a rule (nvfp4_split_floats); a family rule names
+# none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and unroll serve where the TMA kernel cannot
+# run (other GPUs, K % 256 != 0): the same bits either way.
 # wa 1: the weights-as-A kernel (k_gemm_skinny_fp4_wa, gemm_decode.cu) for 1..8 rows on sm_120 code, the same nt
 # (even: pairs of 8-row tiles make its A tiles of 16 weight rows), warps and unroll; left out: 0, none.
 FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
 # The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
-# unsigned long long), whose TMA tiles over three K partitions outgrew 32.
+# unsigned long long): tiles, K partitions and schedules multiply, and 32 would leave the tuner room for one more.
 REACH_BITS = {"fp4": 64}
-FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
+FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4)}
 # The counters every scratch holds for split launches, one a tile's consumer warp (launchers/scratch.cuh: kRoundCounts).
 ROUND_COUNTS = 4608
 BLOCKS_KEYS = ("nt", "nw", "kw")
@@ -1290,7 +1290,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
-         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
+         attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
          blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
          split_floats=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
@@ -1338,8 +1338,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     if not skus:
         out.append('    {"none", nullptr, 0, -1, 0u, ' + ", ".join("false" for _ in LAUNCH_FLAGS) + ", 0},")
     out.append("};")
-    rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
-    out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
     out.append("// The floats of an NVFP4 round set's partial sums (ScratchRoom::fp4_parts, the TMA GEMM's split "
                "schedule): the most a shape rule the table runs keeps (0: none names a split configuration).")
     floats = list(split_floats) or [0] * max(1, len(skus))
@@ -1624,7 +1622,7 @@ def main(argv=None) -> int:
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
-    expert_prefill, attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], [], []
+    attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
@@ -1647,10 +1645,6 @@ def main(argv=None) -> int:
         for flag in LAUNCH_FLAGS:
             if not isinstance(t.get(flag, False), bool):
                 raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
-        rows = t.get("expert_prefill_rows", -1)
-        if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
-            raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
-        expert_prefill.append(rows)
         for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
             if key == "blocks_round_wide":  # a switch: the split kernel's launch, else 16 rows a launch
@@ -1735,7 +1729,7 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
+    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
                 built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))

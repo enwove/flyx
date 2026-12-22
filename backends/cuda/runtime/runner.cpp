@@ -26,7 +26,6 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/adaptive_graph.h"
-#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
@@ -1359,13 +1358,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         const size_t gran = p ? p->granule() : vmm_granularity();
         const size_t need = (bytes + gran - 1) / gran * gran;
         const size_t pooled = p ? p->free_bytes() : 0;
-        const size_t pool_add = need > pooled ? (need - pooled) : 0;
-        const bool pool_fits =
-            p && (p->cap_bytes() == std::numeric_limits<size_t>::max() ||
-                  p->created_bytes() + pool_add <= p->cap_bytes());
-        const size_t from_driver = pool_fits ? pool_add : need;
+        const size_t from_driver = need > pooled ? (need - pooled) : 0;
         if (from_driver > 0) device_room(from_driver, pieces_floor());
-        pool = pool_fits ? p : nullptr;
+        pool = p;
         prev_free = pool ? pool->free_bytes() : 0;
         void* base = buf.reserve(-1, need, nullptr, "vision_scratch", pool);
         try {
@@ -2474,18 +2469,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     };
     uint64_t direct_expert_epoch = 0;
     const bool missing = it == s->graph.end();
-    auto record_capture_time = [&](auto start) {
-      p->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
-      p->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                   std::chrono::steady_clock::now() - start)
-                                                   .count()),
-                                      std::memory_order_relaxed);
-    };
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
-      const auto capture_started = std::chrono::steady_clock::now();
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       bool failed = false;
@@ -2538,7 +2525,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         s->graphs = false;
         if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
-      record_capture_time(capture_started);
     }
     if (it != s->graph.end()) {
       CK(cudaGraphLaunch(it->second.exec, s->st));
@@ -2894,7 +2880,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
       if (seen >= (rows_only ? BatchRounds::kRowsGraphWarmHits : BatchRounds::kGraphWarmHits)) {
-        const auto started = std::chrono::steady_clock::now();
         B.hits.erase(key);
         ++B.captured;
         Captured c;
@@ -2940,10 +2925,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           B.graphs_ok = false;
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
-        m->graph_captures.fetch_add(1, std::memory_order_relaxed);
-        m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                  std::chrono::steady_clock::now() - started).count()),
-                                     std::memory_order_relaxed);
       }
     }
     if (it != B.graphs.end()) {
