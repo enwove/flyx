@@ -4136,7 +4136,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;
-    head_gemm(*hb, rv, 1, s->m->opt.kernels);
+    head_gemm(*hb, rv, 1);
     if (hb->softcap > 0.f || hb->logit_scale != 1.f)
       softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st, hb->logit_scale);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);

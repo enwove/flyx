@@ -246,12 +246,6 @@ bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const floa
 // (and an even cw); false, launching nothing, where it cannot run (gemm_fp4_glu then runs the plain kernel's GLU).
 bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
                       int rows, int act, bool exact, const Fp4Config& c, const Launch& L);
-// FP8 weights for the output head (opt-in, KernelOptions::head_fp8): W [N, K] e4m3 codes, the nearest of
-// w / RS[n], RS [N] = max|w[n]| / 448.
-// gemm_fp8_skinny: 1..16 rows, K % 32 == 0. The sliced kernel reads only the bf16 high part of x.
-__host__ __device__ constexpr bool gemm_fp8_skinny_rounds_input(int K) { return K % 256 == 0; }
-void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
-                     int rows, bool accumulate, const Launch& L);
 int gemm_tuning_round_wide(int tuning);
 // The least blocks a wide round's relative attention launch gives a row and KV head on the GPUs tuning table `tuning`
 // names (the table's own rel_round_wide_least, which no table inherits: KernelOptions::rel_wide_least, rel_round_ctas

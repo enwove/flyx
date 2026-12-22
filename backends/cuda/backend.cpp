@@ -686,7 +686,6 @@ const std::vector<OptionSpec>& option_specs() {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
       kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
-      kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       {"wait",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"poll", "spin", "auto"}, err)) return false;
