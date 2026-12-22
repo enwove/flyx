@@ -16,12 +16,12 @@
 // products take); k_gdn_chunk_scan walks the chunks of one head and block of
 // value columns.  Both read q and k in float32 (gdn_chunk: gdn_conv_prep's rows)
 // or in bf16 (IN16, gdn_chunk_in16: gdn_conv_prep_out16's), and round float32
-// ones to bf16 before every product, so the two give the same bits.  The scan
-// writes O in float32, or (OUT16, gdn_chunk_in16_out16) each float32 value
-// rounded once to bf16, half the bytes for the gated norm to read.  ALL16
+// ones to bf16 before every product, so the two give the same bits.  ALL16
 // (gdn_chunk_all16) reads v in bf16 too and scans with k_gdn_chunk_scan_all16,
 // whose warps each hold their value columns' state over every key dim and so
-// compute a chunk's products without exchanging them (one barrier a chunk).
+// compute a chunk's products without exchanging them (one barrier a chunk), and
+// which writes O in bf16 (each float32 value rounded once), half the bytes for
+// the gated norm to read.
 //
 // Precision (as vLLM's and SGLang's chunked kernels, FLA's chunk_gated_delta_rule):
 // every product's inputs rounded to bf16, the sums in float32; T is solved in
@@ -364,14 +364,11 @@ constexpr int kScanWarps = 4;  // the products by chunk row and value column: wa
 static_assert(kBV == 32 && kScanWarps == 4, "the warps' tiles below cover kBV = 32 columns with 4 warps");
 
 // grid (nv, dv / kBV); block 32 kScanWarps.  The state (float32) stays in registers.  IN16: q and k in bf16 (the
-// values the float32 instance rounds them to as it stages them), K and Q copied 16 bytes at a time.  OUT16: O as
-// bf16 [rows][nv dv] (out's first half), each of the float32 instance's values rounded once to nearest; the state,
-// the snapshot and every other value as the float32 instance writes them.
-template <bool IN16, bool OUT16 = false>
+// values the float32 instance rounds them to as it stages them), K and Q copied 16 bytes at a time.
+template <bool IN16>
 __global__ void __launch_bounds__(32 * kScanWarps, IN16 ? 3 : 2)
     k_gdn_chunk_scan(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, float* out, int rows,
                      int off, int chunks, ChunkScratch cs, int snap_sel, int snap_chunks) {
-  static_assert(IN16 || !OUT16, "bf16 outputs are taken with bf16 q and k only");
   constexpr int NT = 32 * kScanWarps;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   ScanSmem& sm = *reinterpret_cast<ScanSmem*>(smem_raw);
@@ -549,22 +546,12 @@ __global__ void __launch_bounds__(32 * kScanWarps, IN16 ? 3 : 2)
     {
       const int r_lo = r0 + pr + g, r_hi = r_lo + 8;
       const bool in_lo = r_lo >= 0 && r_lo < rows, in_hi = r_hi >= 0 && r_hi < rows;
-      if constexpr (OUT16) {  // j even: a pair is one 4-byte store
-        bf16* obase = reinterpret_cast<bf16*>(out) + h * d.dv + j0;
+      float* obase = out + h * d.dv + j0;
 #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-          const int j = pc + 8 * n + 2 * tq;
-          if (in_lo) *reinterpret_cast<uint32_t*>(obase + size_t(r_lo) * vd + j) = pack_bf16(o[n][0], o[n][1]);
-          if (in_hi) *reinterpret_cast<uint32_t*>(obase + size_t(r_hi) * vd + j) = pack_bf16(o[n][2], o[n][3]);
-        }
-      } else {
-        float* obase = out + h * d.dv + j0;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-          const int j = pc + 8 * n + 2 * tq;
-          if (in_lo) *reinterpret_cast<float2*>(obase + size_t(r_lo) * vd + j) = make_float2(o[n][0], o[n][1]);
-          if (in_hi) *reinterpret_cast<float2*>(obase + size_t(r_hi) * vd + j) = make_float2(o[n][2], o[n][3]);
-        }
+      for (int n = 0; n < 2; ++n) {
+        const int j = pc + 8 * n + 2 * tq;
+        if (in_lo) *reinterpret_cast<float2*>(obase + size_t(r_lo) * vd + j) = make_float2(o[n][0], o[n][1]);
+        if (in_hi) *reinterpret_cast<float2*>(obase + size_t(r_hi) * vd + j) = make_float2(o[n][2], o[n][3]);
       }
     }
     // S' = G_last S + (f U)^T K
@@ -1116,9 +1103,9 @@ bool scan_all16_smem_ok() {
 }
 
 // gdn_chunk's conditions (gdn_chunk_fits) and the shared memory its scan instance launches with, set once.
-template <bool IN16, bool OUT16 = false>
+template <bool IN16>
 bool scan_smem_ok() {
-  static const bool ok = set_dynamic_smem(k_gdn_chunk_scan<IN16, OUT16>, sizeof(ScanSmem), true);
+  static const bool ok = set_dynamic_smem(k_gdn_chunk_scan<IN16>, sizeof(ScanSmem), true);
   return ok;
 }
 
@@ -1136,11 +1123,11 @@ bool chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const floa
   return need((kChunk - 1 + bufs.rows_cap + kChunk - 1) / kChunk) <= bufs.o_v() * sizeof(float);
 }
 
-// ALL16: bf16 v too (gdn_conv_prep_all16's rows), the scan k_gdn_chunk_scan_all16 (IN16 and OUT16 with it).
-template <bool IN16, bool OUT16 = false, bool ALL16 = false>
+// ALL16: bf16 v too (gdn_conv_prep_all16's rows) and bf16 O, the scan k_gdn_chunk_scan_all16 (IN16 with it).
+template <bool IN16, bool ALL16 = false>
 bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out, int rows,
                   cudaStream_t st, int snap_sel, int snap_row) {
-  static_assert(!ALL16 || (IN16 && OUT16), "the all16 scan reads bf16 q, k and v and writes bf16 O");
+  static_assert(!ALL16 || IN16, "the all16 scan reads bf16 q, k and v");
   const GdnDims& d = bufs.d;
   if (!chunk_fits(S, s_stride, bufs, out, rows)) return false;
   const int off = pos0 % kChunk, chunks = (off + rows + kChunk - 1) / kChunk;
@@ -1148,7 +1135,7 @@ bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevPar
   const bool snap = snap_sel >= 0 && snap_row >= 0 && snap_row < rows && (pos0 + snap_row) % kChunk == 0;
   const int snap_slot = snap ? snap_sel : -1, snap_chunks = snap ? (off + snap_row) / kChunk : -1;
   if (d.ssm) {
-    if constexpr (IN16 || OUT16 || ALL16) return false;
+    if constexpr (IN16) return false;
     else {
       SsmChunkScratch cs;
       cs.A = bufs.base;
@@ -1168,7 +1155,7 @@ bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevPar
       return true;
     }
   }
-  if (ALL16 ? !scan_all16_smem_ok() : !scan_smem_ok<IN16, OUT16>()) return false;
+  if (ALL16 ? !scan_all16_smem_ok() : !scan_smem_ok<IN16>()) return false;
   ChunkScratch cs;
   cs.T = reinterpret_cast<bf16*>(bufs.base);
   cs.A = cs.T + ph * kChunk * kChunk;
@@ -1180,7 +1167,7 @@ bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevPar
     k_gdn_chunk_scan_all16<<<dim3(d.nv, d.dv / kBV), 32 * kAllWarps, sizeof(AllSmem), st>>>(
         S, s_stride, sel, bufs, P, reinterpret_cast<bf16*>(out), rows, off, chunks, cs, snap_slot, snap_chunks);
   else
-    k_gdn_chunk_scan<IN16, OUT16><<<dim3(d.nv, d.dv / kBV), 32 * kScanWarps, sizeof(ScanSmem), st>>>(
+    k_gdn_chunk_scan<IN16><<<dim3(d.nv, d.dv / kBV), 32 * kScanWarps, sizeof(ScanSmem), st>>>(
         S, s_stride, sel, bufs, P, out, rows, off, chunks, cs, snap_slot, snap_chunks);
   return true;
 }
@@ -1210,7 +1197,7 @@ int gdn_chunk_rows() { return 2 * kChunk; }
 bool gdn_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows) {
   if (bufs.d.ssm) return chunk_fits(S, s_stride, bufs, out, rows);
   return chunk_fits(S, s_stride, bufs, out, rows) && scan_smem_ok<true>() && scan_smem_ok<false>() &&
-         scan_smem_ok<true, true>() && scan_all16_smem_ok();
+         scan_all16_smem_ok();
 }
 
 bool gdn_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out, int rows,
@@ -1223,19 +1210,13 @@ bool gdn_chunk_in16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevP
   return launch_chunk<true>(S, s_stride, sel, bufs, P, pos0, out, rows, st, snap_sel, snap_row);
 }
 
-bool gdn_chunk_in16_out16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, bf16* out16,
-                          int rows, cudaStream_t st, int snap_sel, int snap_row) {
-  // out16 aliases a float32 buffer of the same rows (chunk_fits' 8-byte alignment holds for the 4-byte pair stores).
-  return launch_chunk<true, true>(S, s_stride, sel, bufs, P, pos0, reinterpret_cast<float*>(out16), rows, st, snap_sel,
-                                  snap_row);
-}
-
 bool gdn_chunk_all16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, bf16* out16,
                      int rows, cudaStream_t st, int snap_sel, int snap_row) {
   // v (bf16, gdn_conv_prep_all16's) sits where gdn_chunk reads float32 v: [rows][nv dv] from bufs.o_v(), each row
   // 2 nv dv bytes (a multiple of 128: dv % 64 == 0) and each block's columns 64-byte aligned, as its copies need.
-  return launch_chunk<true, true, true>(S, s_stride, sel, bufs, P, pos0, reinterpret_cast<float*>(out16), rows, st,
-                                        snap_sel, snap_row);
+  // out16 aliases a float32 buffer of the same rows (chunk_fits' 8-byte alignment holds for the 4-byte pair stores).
+  return launch_chunk<true, true>(S, s_stride, sel, bufs, P, pos0, reinterpret_cast<float*>(out16), rows, st, snap_sel,
+                                  snap_row);
 }
 
 }  // namespace flyx::cuda

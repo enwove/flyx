@@ -35,10 +35,12 @@ void moe_quant_a4_bf16(const bf16* x, int ldx, int rows, int K, uint8_t* planes,
 void moe_quant_a4_4over6(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 
-// Grouped W4A4 prefill GEMM on `terms`-term planes (1 or 2): one launch over every expert in gt, bit-identical to
-// moe_w4a4_grouped for terms == 2 (and for terms == 1 on the same one-term planes).  act16 (paired && fuse): write the
-// activated columns as bf16 [pairs][ld_out] into `out` (the float* points at the bf16 buffer; ld_out counts bf16
-// columns), each rounded once from the float32 activation; the paired && fuse staging buffer then takes half the bytes.
+// Grouped W4A4 prefill GEMM on `terms`-term planes (1 or 2; sm_120a, moe_nvfp4=2): one launch over every expert in gt,
+// bit-identical to unified moe_w4a4 on two-term planes.  act16 (paired && fuse): write the activated columns as bf16
+// [pairs][ld_out] into `out` (the float* points at the bf16 buffer; ld_out counts bf16 columns), each rounded once from
+// the float32 activation; the paired && fuse staging buffer then takes half the bytes.  gt_up (paired && fuse,
+// W.N == I_or_H): separately stored up experts, read beside W's gate ones in one launch (bit-identical to the gate and
+// up GEMMs run apart, then moe_act_rows).
 void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
                            const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
                            float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, int terms,

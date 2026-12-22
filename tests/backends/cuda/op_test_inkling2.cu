@@ -5423,7 +5423,8 @@ void test_inkling2_moe() {
     float* d_act_1 = dev<float>(size_t(top_k) * I);
     float* d_y_1 = dev<float>(size_t(H));
     const MoeScratch* sc_gu_1 = (w_gu.packed() && w_gu.blk.q8) ? &msc : nullptr;
-    const MoeScratch* sc_dn_1 = (w_dn.packed() && w_dn.blk.q8) ? &msc : nullptr;
+    // NVFP4 weights' tensor-core down GEMM refuses to run without a scratch.
+    const MoeScratch* sc_dn_1 = (w_dn.q ? !vec_nvfp4 : w_dn.packed() && w_dn.blk.q8) ? &msc : nullptr;
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                 beta, lb}, true, d_act_1, I,
                 sc_gu_1, TL);
@@ -7684,10 +7685,10 @@ void test_moe_prompt_fast() {
             CK(cudaMemset(d_o16, 0xAA, h16_elems * sizeof(uint16_t)));
             float* o16_ptr = reinterpret_cast<float*>(d_o16 + cs.half_off);
             if (grouped) {
-              moe_w4a4_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt,
-                               LF, false, tile_rows);
-              moe_w4a4_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out, &sc4, nt,
-                               LF, true, tile_rows);
+              moe_w4a4_fast_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4,
+                                    nt, LF, kMoeA4Terms, false, false, tile_rows);
+              moe_w4a4_fast_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out,
+                                    &sc4, nt, LF, kMoeA4Terms, false, true, tile_rows);
             } else {
               moe_w4a4(false, true, d_a4, M4, w, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt, LF, false,
                        tile_rows);

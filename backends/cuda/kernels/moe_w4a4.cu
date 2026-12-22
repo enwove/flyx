@@ -867,7 +867,7 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     constexpr std::false_type F0{};
     constexpr std::true_type T1{};
     if constexpr (G) {
-      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_grouped checked: paired && fuse)
+      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_fast_grouped checked: paired && fuse)
         if (!moe_act_base(mact)) go(T1, F0, T1, T1, T1, T1, ab_tag);
         else go(T1, F0, F0, T1, T1, T1, ab_tag);
         return;
@@ -975,29 +975,6 @@ void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, cons
   else
     launch_terms<kMoeA4Terms, kMoeA4Rows>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
                                           ld_out, sc, max_tiles, L, out16 && is_down && !paired);
-}
-
-void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
-                      const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16,
-                      int tile_rows, const ExpertGroupTable* gt_up) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_w4a4_grouped: missing ExpertGroupTable");
-  if (gt_up && (!paired || !fuse || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
-                W.N != I_or_H))
-    throw std::logic_error("moe_w4a4_grouped: gt_up requires fused paired gate|up rows, a matching ExpertGroupTable "
-                           "and N == I");
-  const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
-  const uint8_t* s = planes + (codes + 255) / 256 * 256;
-  const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
-  if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
-    throw std::logic_error("moe_w4a4_grouped: binary16 pairs need an even row stride and 4-byte aligned rows");
-  if (tile_rows == kMoeA4RowsWide)
-    launch_terms<kMoeA4Terms, kMoeA4RowsWide>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse,
-                                              out, ld_out, sc, max_tiles, L, out16 && is_down && !paired, &gt, gt_up);
-  else
-    launch_terms<kMoeA4Terms, kMoeA4Rows>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
-                                          ld_out, sc, max_tiles, L, out16 && is_down && !paired, &gt, gt_up);
 }
 
 void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
