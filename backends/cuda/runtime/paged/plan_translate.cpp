@@ -723,7 +723,10 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       const size_t other_phase_need =
           vmm::round_up(plan.phase == 0u ? tp.next_decode_pool_end : tp.next_prefill_pool_end, gran);
       min_pool_need = this_phase_need;
-      desired_pool_need = tp.pool_shrunk_for_fixed
+      // Release shrunk decode-pool tail granules whenever decode (phase 1) compacts below the previously mapped
+      // high-water (e.g., load-time post-gather retry or post-repack), while retaining other_phase_need so
+      // prefill <-> decode transitions keep zero VMM churn.
+      desired_pool_need = (tp.pool_shrunk_for_fixed || plan.phase == 1u)
                               ? std::max(this_phase_need, other_phase_need)
                               : std::max({cur_mapped_pool, this_phase_need, other_phase_need});
     }
