@@ -26,6 +26,8 @@
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/common/held_peak_sim.h"
+#include "tests/common/pool_slot.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -291,7 +293,7 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
               std::string("unified transient-arena VMM granules reconcile with walk() (0 unmaps) on ") + label);
       }
       const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
-      const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
+      const uint64_t sim_peak = test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
       check(wr.held_peak_bytes == sim_peak,
             std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
 
@@ -489,7 +491,7 @@ void test_walk_masked_arena_parity() {
   check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
         "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
   check(wr_masked.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
         "walk held_peak_bytes equals backend publish sim under restrictive mask");
 }
 
@@ -548,7 +550,7 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   check(wr_uni.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -626,7 +628,7 @@ void test_lent_rows_packed_in_prefill_arena() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_lent, req, 0, nullptr, &wp, &ap);
   check(wr_lent.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -781,7 +783,7 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
   dreq.objects = {l0, l1, l2, l3, hd};
   plan::PoolLayout dec = plan::build_pool_layout(m, dreq);
   plan::tag_dual_copy(dec, 2 * MiB);  // head at [0, 2M) is dual-copy (DROP); L3 at [2M, 4M) is single-copy (EVICT)
-  check(dec.valid && dec.find(hd)->offset == 0 && dec.find(l3)->offset == 2 * MiB,
+  check(dec.valid && test::slot_of(dec, hd)->offset == 0 && test::slot_of(dec, l3)->offset == 2 * MiB,
         "decode layout places head at 0 and L3 at 2 MiB");
 
   plan::WalkPlan wp = plan::floor_plan(m);
@@ -902,7 +904,7 @@ int count_at_decode_slot(const ResourceManifest& m, const plan::StreamArenaPlan&
   }
   int n = 0;
   for (const auto& lt : ap.lifetimes) {
-    const plan::PoolSlotLayout* slot = dec.find(lt.object);
+    const plan::PoolSlotLayout* slot = test::slot_of(dec, lt.object);
     if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
         lt.release_step == last_release[size_t(lt.object)] && lt.arena_offset == slot->offset) {
       ++n;
@@ -1017,7 +1019,7 @@ int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& b
   };
   std::vector<Candidate> cands;
   for (const auto& lt : base.lifetimes) {
-    const plan::PoolSlotLayout* slot = c.dec.find(lt.object);
+    const plan::PoolSlotLayout* slot = test::slot_of(c.dec, lt.object);
     if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
         lt.release_step == last_release[size_t(lt.object)] && slot->offset % align == 0 &&
         slot->offset + slot->bytes <= base.arena_bytes) {

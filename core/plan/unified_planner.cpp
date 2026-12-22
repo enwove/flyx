@@ -587,7 +587,7 @@ class PrefillPricer {
  private:
   // A pass's manifest request as its bind asks for it: the first pass bound with the whole work (not narrowed) in the
   // plan's own order and sub-batch (UnifiedExecutionLoop::prepare_step binds the plan), any other on its own pass
-  // shape (project_prefill_pass); rows, position and context the pass's (PlanAllocator's manifest_request).
+  // shape (prefill_pass_shape); rows, position and context the pass's (PlanAllocator's manifest_request).
   ManifestRequest pass_request(const PrefillPass& p, const HandPlanShape& shape) const {
     const bool whole_first = p.index == 0 && !p.narrowed && p.order == shape.order;
     ManifestOrder order = p.order;
@@ -1580,7 +1580,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           const LiveAnswer ans = plan_live_step(step);
           if (ans.ok) {
             tree_chose = true;
-            ++tree_plans_;
             for (size_t i = 0; i < ans.resident.size(); ++i) promoted.push_back({ans.resident[i], ans.resident_density[i]});
             // The VRAM indexed K/V would free is worth what the least valuable residents it displaces save.
             if (kv_vram_freed > 0) {
@@ -1593,8 +1592,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               }
               cand.shadow_vram_gain_ms = gain;
             }
-          } else {
-            ++tree_fallbacks_;
           }
         }
 

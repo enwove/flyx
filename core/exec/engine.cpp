@@ -3498,8 +3498,6 @@ int Engine::compute_unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
-int Engine::unified_decode_round_width() const { return decode_shape_.round_width; }
-
 uint64_t Engine::compute_decode_pool_fragment_room() const {
   if (!model_) return 0;
   const flyx_model_desc& d = model_->desc();

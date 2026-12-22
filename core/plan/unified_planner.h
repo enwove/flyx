@@ -371,12 +371,6 @@ class UnifiedPlanner {
   uint64_t wide_cache_misses() const { return wide_cache_misses_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
   uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
-  // The tree planner (core/plan/planner): steady decode layouts it chose, solves it refused (the knapsack curves
-  // answered them instead), and indexed manifests built and reused.
-  uint64_t tree_plans() const { return tree_plans_; }
-  uint64_t tree_fallbacks() const { return tree_fallbacks_; }
-  uint64_t tree_index_builds() const { return tree_cache_.builds(); }
-  uint64_t tree_index_hits() const { return tree_cache_.hits(); }
 
  private:
   struct ManifestAnchor {
@@ -533,8 +527,6 @@ class UnifiedPlanner {
   // Each model's indexed manifests, built once per structure and movable set (kept across clear_cache(): the index
   // holds no budget, heat or placement, only the manifest's structure, which its key covers).
   ManifestTreeCache tree_cache_;
-  uint64_t tree_plans_ = 0;
-  uint64_t tree_fallbacks_ = 0;
 };
 
 }  // namespace flyx::plan

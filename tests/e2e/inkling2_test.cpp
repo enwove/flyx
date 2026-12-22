@@ -64,6 +64,7 @@
 #include "tests/common/batched_pair.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 #include "tests/common/shared_rounds.h"
 #include "tests/common/stderr_capture.h"
 #include "tests/e2e/e2e_common.h"
@@ -1686,7 +1687,7 @@ std::vector<float> round_logits(const std::filesystem::path& path, const std::st
   Session s(e.get());
   std::string err;
   if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-  if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+  if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
   const auto* api = e->api();
   const int vocab = e->model().desc().vocab;
   flyx_gen_params plain{};
@@ -1747,7 +1748,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         if (api->prefill(pass, s.seq(), prompt.data(), prefix, &plain)) throw std::runtime_error(api->last_error());
       }
       if (api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
-      if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+      if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
       bool matches = r.n_tokens == 1 && r.tokens[0] == want[0];
       std::vector<float> logits;
       auto round = [&](flyx_plan* p, const flyx_gen_params& g, int rows) {
@@ -1869,7 +1870,7 @@ void test_wide_round_rows(const std::filesystem::path& path, const std::string& 
   auto start = [&](Engine& e, Session& s) {
     std::string err;
     if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-    if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+    if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
     if (e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data(), prefix, &g) || e.api()->read(s.seq(), &r))
       throw std::runtime_error(e.api()->last_error());
   };
@@ -3893,7 +3894,7 @@ int forced_round_matches(Engine& e, const std::vector<int32_t>& prompt, const st
   Session s(&e);
   std::string err;
   if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-  if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+  if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
   const auto* api = e.api();
   const int vocab = e.model().desc().vocab, prefix = int(prompt.size());
   const flyx_gen_params plain = greedy_params();
@@ -5173,7 +5174,7 @@ int main(int argc, char** argv) {
           Session s(e.get());
           std::string err;
           if (!s.init(&err)) throw std::runtime_error(err);
-          if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+          if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
           flyx_round_result rr{};
           std::vector<int32_t> got;
           auto round = [&] {
@@ -5397,7 +5398,7 @@ int main(int argc, char** argv) {
           Session s(e.get());
           std::string err;
           if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-          if (!publish_session_decode_home(s, &err)) throw std::runtime_error(err);
+          if (!test::publish_session_decode_home(s, &err)) throw std::runtime_error(err);
           const auto* api = e->api();
           const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
           const flyx_gen_params plain = greedy_params();
@@ -5897,7 +5898,7 @@ int main(int argc, char** argv) {
               Session sr(e16.get());
               std::string serr;
               if (!sr.init(&serr)) throw std::runtime_error(serr);
-              if (!publish_session_decode_home(sr, &serr)) throw std::runtime_error(serr);
+              if (!test::publish_session_decode_home(sr, &serr)) throw std::runtime_error(serr);
               flyx_gen_params gp{};
               gp.top_p = 1.f;
               flyx_round_result rr{};
@@ -5916,7 +5917,7 @@ int main(int argc, char** argv) {
             Session s16(e16.get());
             std::string serr;
             if (!s16.init(&serr)) throw std::runtime_error(serr);
-            if (!publish_session_decode_home(s16, &serr)) throw std::runtime_error(serr);
+            if (!test::publish_session_decode_home(s16, &serr)) throw std::runtime_error(serr);
             flyx_gen_params gp{};
             gp.top_p = 1.f;
             flyx_round_result rr{};

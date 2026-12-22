@@ -821,7 +821,7 @@ int main() {
     auto first = [&](SharedTokens* engine) {
       SpecController c;
       c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, engine);
-      return c.choose();
+      return c.preview();
     };
     auto after = [&](bool accepted) {
       SharedTokens engine;

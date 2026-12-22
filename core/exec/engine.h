@@ -332,8 +332,7 @@ class Engine {
   std::string round_name(size_t i) const;
   // The round plans the load lowered: handles only, no resource-plan side effect.  A round launches under its
   // session's decode home, which the caller publishes first (Generation::ensure_decode_home and its launch's
-  // prepare_decode_launch, a Scheduler batch through Generation::ensure_decode_home, or publish_session_decode_home
-  // outside a request).
+  // prepare_decode_launch, or a Scheduler batch through Generation::ensure_batch_decode_home).
   flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
@@ -467,7 +466,6 @@ class Engine {
   // blocks), for the expert swaps that trade it; 0 for a model without routed experts.  Neither the steady decode
   // budget nor the sessions' room counts it.
   uint64_t decode_pool_fragment_room() const;
-  int unified_decode_round_width() const;
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;

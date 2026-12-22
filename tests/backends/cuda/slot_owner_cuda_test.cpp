@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/slot_owner.h"
 #include "core/plan/resource_walk.h"
+#include "tests/common/keep_everything.h"
 
 #include <cuda_runtime.h>
 
@@ -404,7 +405,7 @@ void run_owner_off_decode_roundtrip() {
     dec.round_rows = 1;
     const bool preserve = preserve_decision(bm, compute);
     expect(!preserve, "roundtrip: a fresh owner has no state to keep at the first decode publish");
-    (void)publish_plan(bm, owner.m, flyx::plan::keep_everything(owner.m, flyx::plan::Keep::resident), dec, preserve,
+    (void)publish_plan(bm, owner.m, flyx::test::keep_everything(owner.m, flyx::plan::Keep::resident), dec, preserve,
                        "roundtrip phase-1 owner publish");
   }
   expect(rt.is_resident_object(tid_k) && rt.is_resident_object(tid_v) && rt.is_resident_object(tid_sc),
@@ -457,7 +458,7 @@ void run_owner_off_decode_roundtrip() {
     dec.rows = 1;
     dec.pass_rows = 1;
     dec.round_rows = 1;
-    const auto flat = publish_plan(bm, off.m, flyx::plan::keep_everything(off.m, flyx::plan::Keep::resident), dec,
+    const auto flat = publish_plan(bm, off.m, flyx::test::keep_everything(off.m, flyx::plan::Keep::resident), dec,
                                    preserve_off, "roundtrip pure OFF publish");
     return rt.find_object_by_key(flat.objects[size_t(off.dummy)].key);
   }();
@@ -483,7 +484,7 @@ void run_owner_off_decode_roundtrip() {
     dec.rows = 1;
     dec.pass_rows = 1;
     dec.round_rows = 1;
-    (void)publish_plan(bm, owner.m, flyx::plan::keep_everything(owner.m, flyx::plan::Keep::resident), dec,
+    (void)publish_plan(bm, owner.m, flyx::test::keep_everything(owner.m, flyx::plan::Keep::resident), dec,
                        preserve_back, "roundtrip phase-1 owner publish again");
   }
   expect_restored(rt, tid_k, want_k, "roundtrip K");
@@ -586,7 +587,7 @@ void run_streamed_prefill_to_decode_roundtrip() {
     dec.rows = 1;
     dec.pass_rows = 1;
     dec.round_rows = 1;
-    (void)publish_plan(bm, owner.m, flyx::plan::keep_everything(owner.m, flyx::plan::Keep::resident), dec, preserve,
+    (void)publish_plan(bm, owner.m, flyx::test::keep_everything(owner.m, flyx::plan::Keep::resident), dec, preserve,
                        "prefill->decode phase-1 owner publish");
   }
   expect_restored(rt, tid_k, want_k, "prefill->decode K");

@@ -60,6 +60,7 @@
 #include "ops/dtype/ref.h"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
 #include "tests/common/unified_pass.h"
@@ -223,7 +224,7 @@ std::vector<uint8_t> pass_state(Engine& e, const std::vector<int32_t>& prompt, c
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
-  if (!publish_session_decode_home(s, &error)) throw std::runtime_error(error);
+  if (!test::publish_session_decode_home(s, &error)) throw std::runtime_error(error);
   const auto* api = e.api();
   flyx_prefill_input in{};
   in.tokens = prompt.data();
@@ -1493,7 +1494,7 @@ bool prefill_span(Engine& e, Session& s, const std::vector<int32_t>& t, size_t f
   {
     std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
     std::string err;
-    if (!publish_session_decode_home(s, &err)) return false;
+    if (!test::publish_session_decode_home(s, &err)) return false;
   }
   for (size_t off = from; off < to; off += rows) {
     const int32_t n = int32_t(std::min<size_t>(rows, to - off));
@@ -1513,7 +1514,7 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   {
     std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
     std::string err;
-    if (!publish_session_decode_home(s, &err)) return false;
+    if (!test::publish_session_decode_home(s, &err)) return false;
   }
   if (api->prefill(e.prefill_plan(), s.seq(), &first, 1, &g) != 0 || api->read(s.seq(), &rr) != 0 || rr.n_tokens != 1)
     return false;
@@ -1522,7 +1523,7 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
     {
       std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
       std::string err;
-      if (!publish_session_decode_home(s, &err)) return false;
+      if (!test::publish_session_decode_home(s, &err)) return false;
       if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0) return false;
     }
     if (api->read(s.seq(), &rr) != 0 || rr.n_tokens <= 0) return false;

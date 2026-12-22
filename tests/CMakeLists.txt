@@ -1024,7 +1024,7 @@ add_test(NAME paged_admission COMMAND paged_admission_test)
 flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 
-# Online speed calibration: provenance, the decode round regression, prediction reconciliation (pure CPU).
+# Online speed calibration: provenance and the decode round regression (pure CPU).
 flyx_add_unit_test(online_calibration_test core/plan/online_calibration_test.cpp)
 add_test(NAME online_calibration COMMAND online_calibration_test)
 

@@ -27,6 +27,8 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "ops/ple/hash.h"
+#include "tests/common/keep_everything.h"
+#include "tests/common/pool_slot.h"
 
 #include <cuda_runtime.h>
 
@@ -4102,7 +4104,7 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   for (int rid : rids) s0.uses.push_back({rid, 0, 9216, Access::write, 9216, 0, 0, 0});
   m.steps = {s0};
 
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(m, flyx::plan::Keep::resident);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(m, flyx::plan::Keep::resident);
   for (int rid : rids) wp.keep[size_t(rid)] = flyx::plan::Keep::lent;
   flyx::plan::WalkOptions wo;
   wo.include_workspace_in_arena = false;
@@ -4226,7 +4228,7 @@ void run_tail_decode_preload(TailCase tail_case) {
 
   // 1. Publish decode plan (phase 1): all 3 layers resident -> dev_pool_ creates 6g handles.
   const ResourceManifest dec_m = make_manifest(ManifestPhase::decode);
-  const auto dec_wp = flyx::plan::keep_everything(dec_m, flyx::plan::Keep::resident);
+  const auto dec_wp = flyx::test::keep_everything(dec_m, flyx::plan::Keep::resident);
   flyx::plan::WalkOptions dec_wo;
   dec_wo.include_workspace_in_arena = false;
   dec_wo.held_granule_bytes = g;
@@ -8572,9 +8574,9 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     PoolLayout dlay = build_pool_layout(m, dreq);
     EXPECT(dlay.valid);
     tag_dual_copy(dlay, w_bytes);  // only `head` at offset 0 is dual-copy; L3..L0 are single-copy!
-    EXPECT(dlay.find(o_head)->dual_copy);
-    EXPECT(!dlay.find(o_l3)->dual_copy);
-    EXPECT(!dlay.find(o_l0)->dual_copy);
+    EXPECT(flyx::test::slot_of(dlay, o_head)->dual_copy);
+    EXPECT(!flyx::test::slot_of(dlay, o_l3)->dual_copy);
+    EXPECT(!flyx::test::slot_of(dlay, o_l0)->dual_copy);
 
     auto fill_pattern = [](uint8_t* p, size_t n, uint32_t seed) {
       uint32_t s = seed ? seed : 1u;
@@ -8727,7 +8729,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     }
     for (int idx : survivor_objs) {
       const int tid = tids[size_t(idx)];
-      const PoolSlotLayout* ds = dlay.find(idx);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, idx);
       EXPECT(ds != nullptr);
       std::vector<uint8_t> hz_rb(w_bytes, 0);
       CK(cudaMemcpy(hz_rb.data(), rt.objects().stream_arena_ptr() + ds->offset, w_bytes, cudaMemcpyDeviceToHost));
@@ -8853,7 +8855,7 @@ void test_final_pass_inplace_promotion() {
       std::vector<uint8_t> buf(w_bytes);
       fill_pattern(buf.data(), w_bytes, 0xD1000000u + uint32_t(i << 16));
       want_crc[size_t(i)] = crc32_buf(buf.data(), w_bytes);
-      const PoolSlotLayout* ds = dlay.find(i);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, i);
       EXPECT(ds != nullptr);
       CK(cudaMemcpy(rt.objects().stream_arena_ptr() + ds->offset, buf.data(), w_bytes, cudaMemcpyHostToDevice));
       rt.mark_pool_contents_valid(tids[size_t(i)], ds->offset, w_bytes);
@@ -8932,7 +8934,7 @@ void test_final_pass_inplace_promotion() {
     publish_flat(rt, flat_dec);
     const auto& dec_diag = rt.last_load_diag();
     for (int i = 0; i < 5; ++i) {
-      const PoolSlotLayout* ds = dlay.find(i);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, i);
       EXPECT(ds != nullptr);
       EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_bytes));
       EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());

@@ -41,6 +41,7 @@
 #include "core/plan/resource_walk.h"
 #include "models/model.h"
 #include "tests/common/check.h"
+#include "tests/common/keep_everything.h"
 
 #include <cuda_runtime.h>
 
@@ -834,7 +835,7 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
       }
     }
   }
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(manifest);
   wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) return *why = std::string("decode walk: ") + (wr.error ? wr.error : "invalid"), false;
@@ -1191,7 +1192,7 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
       }
     }
   }
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(manifest);
   wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   using Kind = flyx::interfaces::ObjectKind;
   std::vector<char> lent_planes(manifest.objects.size(), 0);

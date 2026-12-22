@@ -1,14 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Online speed calibration (core/plan/hardware_speeds.h), pure CPU on synthetic rounds:
-//   * provenance: a rate's ParamSnapshot entry goes prior -> probe -> observed, its samples count the observations
-//     since its probe, and the snapshot's version rises with every stamp;
+//   * provenance: a rate goes prior -> probe -> observed, anchored at its last prior or probe;
 //   * the decode round regression (DecodeRoundRegression): on rounds of several regimes (resident, offloaded,
 //     CPU-cold, wider rounds) it recovers the rates that made them; a rate whose feature never appears, stays
 //     constant, or moves only in step with another stays exactly at its prior or probe; an outlier moves a rate a
 //     bounded step, and no observation leaves [0.25x, 4x] of its anchor;
 //   * the rates the decode layout key reads live (host_read, cpu_cold) take a fit only at a version bump, and a drain
 //     with the bump held (steady decode) moves no version;
-//   * the prediction reconciler: no drift on noise, drift on a persistent 2x error, none again after a recalibration;
 //   * ExactStepWorkModel::decode_round_reads splits a round's bytes by placement and sums to the plain decode read.
 #include <array>
 #include <cmath>
@@ -72,45 +70,37 @@ ExecutionMetrics decode_round(double hbm, double host, double cpu, double ms) {
 
 bool near(double a, double b, double rel) { return std::fabs(a - b) <= rel * std::fabs(b); }
 
+ParamProvenance source_of(const HardwareSpeeds& sp, SpeedParam p) { return sp.param_stamps[size_t(p)].source; }
+
 void test_provenance_prior_probe_observed() {
   HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
-  ParamSnapshot s0 = sp.snapshot();
-  for (const auto& p : s0.params) {
-    check(p.source == ParamProvenance::kPrior && p.samples == 0, "the fallback rates are priors with no samples");
-  }
-  check(s0.pcie_h2d().value == sp.pcie_h2d_bytes_per_ms, "a snapshot reports the live H2D rate");
+  for (size_t i = 0; i < kSpeedParamCount; ++i)
+    check(source_of(sp, SpeedParam(i)) == ParamProvenance::kPrior, "the fallback rates are priors");
 
   sp.pcie_h2d_bytes_per_ms = 30.0e6;
   sp.stamp_probe(SpeedParam::pcie_h2d);
-  const ParamSnapshot s1 = sp.snapshot();
-  check(s1.version > s0.version, "a probe stamp raises the snapshot version");
-  check(s1.pcie_h2d().source == ParamProvenance::kProbe && s1.pcie_h2d().samples == 0 &&
-            s1.pcie_h2d().value == 30.0e6,
-        "a probed rate reports kProbe at its measured value");
-  check(s1.pcie_d2h().source == ParamProvenance::kPrior, "a rate not probed stays a prior");
+  check(source_of(sp, SpeedParam::pcie_h2d) == ParamProvenance::kProbe &&
+            sp.param_anchor(SpeedParam::pcie_h2d) == 30.0e6,
+        "a probed rate is kProbe, anchored at its measured value");
+  check(source_of(sp, SpeedParam::pcie_d2h) == ParamProvenance::kPrior, "a rate not probed stays a prior");
+
+  // A window that moves nothing stamps nothing.
+  ExecutionMetrics idle;
+  check(!sp.ingest(idle) && source_of(sp, SpeedParam::pcie_h2d) == ParamProvenance::kProbe,
+        "an empty window stamps nothing");
 
   // A clean H2D window (no staging, no in-place reads) observes the rate.
   ExecutionMetrics m;
   m.h2d_bytes = 64ull << 20;
   m.h2d_ms = 2.0;  // 33.6 MB/ms
   check(sp.ingest(m), "a clean H2D window is ingested");
-  const ParamSnapshot s2 = sp.snapshot();
-  check(s2.pcie_h2d().source == ParamProvenance::kObserved && s2.pcie_h2d().samples == 1,
-        "an observation stamps kObserved with one sample");
-  check(s2.pcie_h2d().value > 30.0e6 && s2.version > s1.version, "the observed rate moves, the version rises");
-  check(sp.ingest(m), "a second window is ingested");
-  const ParamSnapshot s3 = sp.snapshot();
-  check(s3.pcie_h2d().samples == 2 && s3.version > s2.version, "samples and version count every observation");
+  check(source_of(sp, SpeedParam::pcie_h2d) == ParamProvenance::kObserved && sp.pcie_h2d_bytes_per_ms > 30.0e6,
+        "an observation moves the rate and stamps it kObserved");
+  check(sp.param_anchor(SpeedParam::pcie_h2d) == 30.0e6, "the anchor stays at the probe");
 
-  // A window that moves nothing stamps nothing.
-  ExecutionMetrics idle;
-  check(!sp.ingest(idle) && sp.snapshot().version == s3.version, "an empty window stamps nothing");
-
-  // A probe again restarts the count from a new anchor.
+  // A probe again anchors it anew.
   sp.stamp_probe(SpeedParam::pcie_h2d);
-  const ParamSnapshot s4 = sp.snapshot();
-  check(s4.pcie_h2d().source == ParamProvenance::kProbe && s4.pcie_h2d().samples == 0 && s4.version > s3.version,
-        "a re-probe is kProbe with no samples");
+  check(source_of(sp, SpeedParam::pcie_h2d) == ParamProvenance::kProbe, "a re-probe is kProbe");
   check(sp.param_anchor(SpeedParam::pcie_h2d) == sp.pcie_h2d_bytes_per_ms, "a probe anchors the rate where it is");
 }
 
@@ -158,10 +148,7 @@ void test_regression_converges_on_many_regimes() {
   check(near(sp.gpu_hbm_bytes_per_ms, kTrueHbm, 0.03), "HBM converges live to the round's rate");
   check(near(sp.fitted_host_read_bytes_per_ms, kTrueHost, 0.03), "the fitted host read rate converges");
   check(near(sp.fitted_cpu_cold_bytes_per_ms, kTrueCpu, 0.04), "the fitted CPU cold rate converges");
-  const ParamSnapshot snap = sp.snapshot();
-  check(snap.host_read().source == ParamProvenance::kObserved &&
-            snap.host_read().value == sp.fitted_host_read_bytes_per_ms,
-        "the snapshot reports the fitted host read estimate as observed");
+  check(source_of(sp, SpeedParam::host_read) == ParamProvenance::kObserved, "a fitted host read is an observation");
   check(sp.decode_regression_samples == 600, "every round entered the regression");
 
   // The next wide pass's drain (allowed) commits them with one version bump.
@@ -188,8 +175,7 @@ void test_unidentified_rates_stay_anchored() {
           "a host read never seen stays at its probe");
     check(sp.fitted_cpu_cold_bytes_per_ms == 0.0 && sp.cpu_cold_bytes_per_ms == before.cpu_cold_bytes_per_ms,
           "a CPU cold rate never seen stays at its probe");
-    const ParamSnapshot snap = sp.snapshot();
-    check(snap.host_read().source == ParamProvenance::kProbe && snap.host_read().samples == 0,
+    check(source_of(sp, SpeedParam::host_read) == ParamProvenance::kProbe,
           "an unidentified rate keeps its probe provenance");
     check(near(sp.gpu_hbm_bytes_per_ms, kTrueHbm, 0.05), "HBM is identified where it varies");
   }
@@ -290,65 +276,6 @@ void test_outliers_and_bounds() {
   check(bad.decode_regression.n_eff() == 0.0, "a negative, NaN or zero-time round adds nothing");
 }
 
-void test_prediction_reconciler() {
-  // Low noise: +/-10% around the price, 500 steps, never drift.
-  {
-    PredictionReconciler r;
-    Lcg rng{9};
-    bool ever = false;
-    for (int i = 0; i < 500; ++i) {
-      r.observe(10.0, 10.0 * (1.0 + 0.2 * (rng.next() - 0.5)));
-      ever = ever || r.drift_detected();
-    }
-    check(!ever, "+/-10% noise never reads as drift");
-    check(std::fabs(r.ewma_rel_error()) < 0.08 && r.reconciled_count() == 500, "its error stays small");
-  }
-  // Persistent 2x: drift once kMinSamples steps are in, not before.
-  {
-    PredictionReconciler r;
-    for (uint64_t i = 0; i + 1 < PredictionReconciler::kMinSamples; ++i) r.observe(5.0, 10.0);
-    check(!r.drift_detected(), "fewer than kMinSamples steps never drift");
-    r.observe(5.0, 10.0);
-    check(r.drift_detected() && std::fabs(r.ewma_rel_error() - 1.0) < 1e-9, "a persistent 2x is drift (+100%)");
-    r.reset();
-    check(!r.drift_detected() && r.samples_since_reset() == 0, "a recalibration clears it");
-    for (int i = 0; i < 20; ++i) r.observe(10.0, 10.0);
-    check(!r.drift_detected(), "and prices that hold after it read as none");
-    // 2x fast is drift too.
-    for (int i = 0; i < 40; ++i) r.observe(10.0, 5.0);
-    check(r.drift_detected() && r.ewma_rel_error() < -0.25, "a persistent 2x fast is drift too");
-  }
-  // A stall is clamped: one 100x step after agreement is no drift.
-  {
-    PredictionReconciler r;
-    for (int i = 0; i < 20; ++i) r.observe(10.0, 10.0);
-    r.observe(10.0, 1000.0);
-    check(!r.drift_detected(), "one stall is no drift");
-    check(!r.observe(0.0, 5.0) && !r.observe(5.0, -1.0) && !r.observe(std::nan(""), 5.0), "invalid pairs are refused");
-  }
-  // Through HardwareSpeeds: decode and prefill apart, both reset by a version bump.
-  {
-    HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
-    ExecutionMetrics d;
-    d.is_decode_round = true;
-    d.predicted_ms = 4.0;
-    d.actual_ms = 8.0;
-    for (int i = 0; i < 10; ++i) sp.ingest(d);
-    check(sp.decode_reconciler.drift_detected() && !sp.prefill_reconciler.drift_detected() && sp.drift_detected(),
-          "decode rounds reconcile on their own");
-    check(sp.prefill_reconciler.reconciled_count() == 0, "no prefill pass was reconciled");
-    // A recalibration (a clean H2D window 2x the rate: a version bump) re-prices every plan.
-    ExecutionMetrics c;
-    c.h2d_bytes = 400ull << 20;
-    c.h2d_ms = 4.0;
-    const uint64_t v = sp.version;
-    for (int i = 0; i < 4 && sp.version == v; ++i) sp.ingest(c);
-    check(sp.version > v, "a large enough drift bumps the version");
-    check(!sp.drift_detected() && sp.decode_reconciler.samples_since_reset() == 0,
-          "a version bump resets the reconcilers");
-  }
-}
-
 // One attention + MoE layer (8 experts of 8 MiB, top-2, K/V 1 KiB a token) and a 2 MiB head.
 std::shared_ptr<ExactStepWorkModel> reads_model(std::vector<flyx_tensor_view>* tensors,
                                                 std::vector<flyx_weight>* weights) {
@@ -404,8 +331,10 @@ void test_decode_round_reads_by_placement() {
   const auto model = reads_model(&tensors, &weights);
   check(model && model->valid() && model->visit_count() == 1, "the synthetic model has one visit");
   const int64_t ctx = 1000;
-  const double plain = model->active_decode_weight_bytes(1) + model->decode_kv_read_bytes(ctx);
   constexpr double kMiB = double(1ull << 20);
+  // Attention, router and head whole, top_k = 2 experts of 8 MiB, and the K/V of every position.
+  const double kv = 1024.0 * double(ctx);
+  const double plain = (1.0 + 1.0 + 2.0 + 2.0 * 8.0) * kMiB + kv;
 
   // Embed, the layer, the head (UnifiedPlan::layers' frame).
   std::vector<LayerResidency2D> layers(3);
@@ -456,7 +385,6 @@ void test_decode_round_reads_by_placement() {
   layers[1].dense_on_device = layers[2].dense_on_device = true;
 
   // K/V past the device's 600 positions is in host memory: 400 of the 1000 read positions.
-  const double kv = model->decode_kv_read_bytes(ctx);
   const DecodeRoundReads kvh = model->decode_round_reads(1, ctx, layers, nullptr, 600);
   check(near(kvh.host_read_bytes - half.host_read_bytes, 0.4 * kv, 1e-9), "K/V past the device's part is host read");
   check(near(kvh.hbm_bytes + kvh.host_read_bytes, plain, 1e-12), "and the split still sums to the plain read");
@@ -469,7 +397,6 @@ int main() {
   test_regression_converges_on_many_regimes();
   test_unidentified_rates_stay_anchored();
   test_outliers_and_bounds();
-  test_prediction_reconciler();
   test_decode_round_reads_by_placement();
   return flyx::test::finish("online_calibration_test");
 }

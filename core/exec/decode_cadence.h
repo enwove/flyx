@@ -4,7 +4,6 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
 
 namespace flyx::exec {
 
@@ -21,9 +20,7 @@ class DecodeCadenceController {
 
   void configure(double measured_event_overhead_ms, double initial_round_ms = 0.0);
   void observe_round_ms(double round_ms);
-  bool should_sample(uint64_t round_index) const;
   int current_stride() const { return stride_.load(std::memory_order_relaxed); }
-  double estimated_overhead_fraction() const;
 
  private:
   double event_overhead_ms_ = 0.0;

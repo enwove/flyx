@@ -42,6 +42,7 @@
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/common/decode_home.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/shared_preamble.h"
 
@@ -95,7 +96,7 @@ bool init_checked(Session& s, std::source_location at = std::source_location::cu
 bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why = nullptr) {
   std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
   std::string err;
-  if (!publish_session_decode_home(s, &err)) {
+  if (!test::publish_session_decode_home(s, &err)) {
     if (why) *why = err;
     return false;
   }
@@ -108,7 +109,7 @@ bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std:
                      const std::vector<const flyx_gen_params*>& gens, std::string* why = nullptr) {
   std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
   std::string err;
-  if (!publish_batch_decode_home(sessions.data(), sessions.size(), &err)) {
+  if (!test::publish_batch_decode_home(sessions.data(), sessions.size(), &err)) {
     if (why) *why = err;
     return false;
   }

@@ -212,8 +212,8 @@ std::vector<HubGguf> hub_ggufs(const hub::Repo& repo, const PathAllowFn& allow_p
 // system (hub::is_aliased), which hub::fetch refuses.
 bool aliased(const hub::Repo& repo, const HubGguf& item);
 // The companion of `kind` ("mmproj", "mtp", "dflash2" or "dspark") a repository offers first: the Hub's preferred
-// projector or MTP file (hub::mmproj_file, hub::mtp_file), the default DSpark drafter (hub::companion_files), else
-// the first complete one listed.
+// projector or MTP file (hub::mmproj_file, hub::mtp_file), the best-ranked DSpark drafter (hub::ranked_dspark_paths),
+// else the first complete one listed.
 const HubGguf* preferred_companion(const std::vector<HubGguf>& ggufs, const std::string& kind);
 
 // A GGUF's header (flyx::gguf_peek: its architecture, MTP layers, the repositories it comes from), read once while

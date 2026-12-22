@@ -11,8 +11,8 @@
 //     check_hand_plan_fit) to the bit, all five keys, with the caller's walk reused under the same options only;
 //   * the same decisions from a streaming plan (by key), a manual plan (rules) and stay key sets: same plan, same price;
 //   * a pass over its own budget refuses the quote (which pass, which budget, need, budget) with every pass's peaks
-//     kept; a shape without a budget, a throwing input, a nullopt or throwing quote callback are refusals; without a
-//     budget callback the static budgets serve;
+//     kept; a shape without a budget and a throwing input are refusals; without a budget callback the static budgets
+//     serve;
 //   * pull_ahead depth is bounded per segment ([1, max(1, steps)] of the source and of each actual pass): a
 //     2-step source and a 2-step tail against 4-step long passes refuse depths over their bound naming the
 //     segment, a depth at the bound prices, max_pull_ahead() is the passes' minimum, and every quote carries
@@ -629,27 +629,6 @@ void test_budgets_and_refusals() {
     h.in.move_in_source = [](const ResourceManifest&) { return std::vector<uint8_t>(3, 0); };
     PrefillPricing pricing(h.in);
     check(!pricing.ok(), "move-in codes sized for another manifest refuse");
-  }
-  {
-    Harness h(split);
-    PrefillPricing pricing(h.in);
-    const PrefillQuoteFn none = [](const WalkSource&, const WalkResult*, const WalkOptions*) {
-      return std::optional<PrefillQuote>();
-    };
-    const PrefillQuoteFn throws = [](const WalkSource&, const WalkResult*, const WalkOptions*) -> std::optional<PrefillQuote> {
-      throw std::runtime_error("boom");
-    };
-    const PrefillQuoteFn real = [&](const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
-      return std::optional<PrefillQuote>(pricing.quote(s, w, o));
-    };
-    const PrefillQuote q0 = quote_or_refuse(none, src);
-    const PrefillQuote q1 = quote_or_refuse(throws, src);
-    const PrefillQuote q2 = quote_or_refuse(PrefillQuoteFn{}, src);
-    check(!q0.valid && !q0.feasible && q0.fail_kind == ResidencyFailKind::other, "a nullopt quote is a refusal");
-    check(!q1.valid && q1.error.find("boom") != std::string::npos, "a throwing quote is a refusal");
-    check(!q2.valid, "no callback is a refusal here (the caller keeps its static path)");
-    const PrefillQuote q3 = quote_or_refuse(real, src);
-    check(q3.feasible && q3.keys.total_ms == pricing.quote(src).keys.total_ms, "a real quote passes through");
   }
 }
 

@@ -24,6 +24,8 @@
 #include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
+#include "tests/common/held_peak_sim.h"
+#include "tests/common/keep_everything.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -281,7 +283,7 @@ void shape_mismatch_refusals() {
 void pull_ahead_priced_by_hand() {
   const ResourceManifest m = three_layers();
 
-  plan::WalkPlan p1 = plan::keep_everything(m, Keep::streamed);
+  plan::WalkPlan p1 = test::keep_everything(m, Keep::streamed);
   check(p1.pull_ahead == 1, "the walk plan default is pull_ahead 1 (a ring of 2)");
   const auto r1 = plan::walk(m, p1);
   check(r1.valid && r1.steps[0].live_bytes == 210 && r1.steps[1].live_bytes == 220 &&
@@ -322,7 +324,7 @@ void fit_refusals_name_the_peak() {
   const ResourceManifest m = three_layers();
   plan::WalkOptions detail;
   detail.detail = true;
-  const auto wr = plan::walk(m, plan::keep_everything(m, Keep::streamed), detail);
+  const auto wr = plan::walk(m, test::keep_everything(m, Keep::streamed), detail);
   check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_ever_needed == 300 && wr.host_peak_bytes == 300,
         "the toy walk's peak and host bytes for the fit checks (weights live whole-pass, so peak == ever)");
   // Default held_granule_bytes is 2 MiB: the pre-mapped transient arena rounds up to 1 granule (2 MiB).
@@ -519,7 +521,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
             "pageable ring-2 walk stages and prices its pulls");
       const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
       const uint64_t sim_peak =
-          plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+          test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
       check(pwr.held_peak_bytes == sim_peak,
             "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
       std::string fit_err;
@@ -568,7 +570,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
         const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
         const uint64_t sim_peak =
-            plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+            test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
         check(pwr.held_peak_bytes == sim_peak,
               "real ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (all pageable): logical peak %llu B (step %d), "

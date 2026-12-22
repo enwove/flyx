@@ -1904,8 +1904,9 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     double attn = 0.0;
     for (size_t s = 0; s < p.gen.manifest.steps.size(); ++s)
       attn += sw->estimate_step(p.gen.manifest, int(s), 37, late - 37).attn_flops;
-    check(!q.refused() && kv > 0.0 && close_to(sw->decode_kv_read_bytes(late), kv),
-          at + ": calibration's decode K/V read (decode_kv_read_bytes) is the manifest steps' priced read");
+    const double round_kv = sw->decode_round_reads(1, late, {}, nullptr, /*kv_device_positions=*/0).host_read_bytes;
+    check(!q.refused() && kv > 0.0 && close_to(round_kv, kv),
+          at + ": calibration's decode K/V read (decode_round_reads) is the manifest steps' priced read");
     check(!p.refused() && attn > 0.0 && close_to(sw->prefill_pass_work(37, late - 37, 37).attn_flops, attn),
           at + ": calibration's prompt-pass SDPA (prefill_pass_work) is the manifest steps' priced SDPA");
   }
@@ -1962,7 +1963,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     sb.context_cap = cap;
     sb.kv_format = kv_storage::KvFormat::fp8;
     sb.kv_geometry = g;
-    const interfaces::BoundModelTree bm = interfaces::bind_model_tree(tree, sb);
+    const interfaces::BoundModelTree bm{&tree, sb};
     plan::PlanRequest r;
     r.bound_model = &bm;
     r.speeds = &speeds;

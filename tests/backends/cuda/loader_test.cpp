@@ -43,7 +43,6 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
-#include "core/plan/budget.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/speculation/calibrate.h"
@@ -2509,23 +2508,19 @@ void quantized_bytes(DraftQuant quant) {
   }
 }
 
-// The low-bit copy's layout core prices (plan::copy_words, copy_position_bytes) is the one sessions
-// allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
+// The low-bit copy's layout the core sizes manifests by (op_sizing::kv_draft_layout) is the one sessions allocate
+// (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
 void copy_layout() {
+  namespace sizing = flyx::interfaces::op_sizing;
   for (int hd : {32, 64, 128, 256})
     for (int bits : {2, 3, 4}) {
       const std::string at = "head dim " + std::to_string(hd) + ", " + std::to_string(bits) + " bits";
-      require(flyx::plan::copy_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
-      flyx_state st[2]{};
-      st[0].kind = st[1].kind = FLYX_STATE_KV;
-      st[0].layers = st[1].layers = 1;
-      st[0].n_kv = st[1].n_kv = 2;
-      st[0].head_dim = st[1].head_dim = hd;
-      flyx_model_desc desc{};
-      desc.n_states = 2;
-      desc.states = st;
-      const uint64_t layer = 2 * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
-      require(flyx::plan::copy_position_bytes(desc, bits) == layer, ("a copy's bytes a position, " + at).c_str());
+      require(sizing::strata_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
+      constexpr int kCap = 4096, kHeads = 2;  // whole words and planes: no rounding
+      const uint64_t position =
+          kHeads * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
+      require(sizing::kv_draft_layout(kCap, kHeads, hd, bits).total_bytes == kCap * position,
+              ("a copy's bytes a position, " + at).c_str());
     }
 }
 

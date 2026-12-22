@@ -1935,8 +1935,7 @@ size_t kv_row_bytes(const KvSpec& k) {
 // The caches a drafter reads apart from the pass (kv_storage::tier_candidate's drafter_reads), by index in
 // m->states.kv: a kv-shared MTP drafter's attention layers (KvSharedMtpBlock, blocks first_layer + 2 i; the drafter
 // whose traits say shares_target_kv) read the target's caches in its draft steps a row at a time, at the position
-// before the round's (stage_before(kb, -1, 1)).  The core reads the same blocks of the description (plan::
-// drafter_reads_state).
+// before the round's (stage_before(kb, -1, 1)).
 std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
   std::vector<bool> reads(m->states.kv.size());
   for (const Block& b : m->blocks) {
@@ -1960,7 +1959,6 @@ std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
 // head dim they take, 512 on the per-head kernel, attention_rows_mma and k_flash_prefill512 (whose windows of keys,
 // FlashWindow, op_test checks), and strata attention, which has no kernels of 512 (strata_supported), keeps no copy
 // of such a model's caches: auto reads its every position exactly, an explicit strata is refused (check_strata).
-// The rule is tier_candidate's, which the core prices a session by.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
   const std::vector<KvSpec>& kv = m->states.kv;
   const auto own = std::find_if(kv.begin(), kv.end(), [&](const KvSpec& c) { return &c == &k; });

@@ -28,6 +28,7 @@
 #include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
+#include "tests/common/keep_everything.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -139,7 +140,7 @@ void test_ring_overlap_pricing_by_hand() {
 
   // 1. All resident: 0 transfer, total = 10 + 5 + 10 = 25 ms.
   {
-    const auto wp = plan::keep_everything(m, Keep::resident);
+    const auto wp = test::keep_everything(m, Keep::resident);
     const auto wr = plan::walk(m, wp);
     const auto t = plan::price_walk_pass(m, wp, wr, sp);
     check(t.valid && near(t.total_ms, 25.0) && near(t.exposed_transfer_total_ms, 0.0),
