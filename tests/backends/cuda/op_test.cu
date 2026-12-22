@@ -18,6 +18,7 @@
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
 //   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
 //   cuda_op_test --filter expert_cache_rate         what its plan takes a layer, and its copies' rate (no check)
+//   cuda_op_test --filter pass_gather               a prompt pass's cold experts copied in waves beside its GEMMs
 //   cuda_op_test --bits FILE [--shard S | --filter F]
 //                                                   also every copy back from the device hashed into FILE
 //                                                   (tools/compare_bits.py compares two runs)
@@ -411,6 +412,7 @@ void run_shard_nemochonk() {
   test_relu2();
   test_mlp_relu2();
   test_relu2_experts();
+  test_pass_gather();
   test_moe_latent();
 }
 }  // namespace
@@ -459,6 +461,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "expert_cache_rate") == 0) filtered_test = sweep_expert_cache;
+    if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;

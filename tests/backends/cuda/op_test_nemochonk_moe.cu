@@ -673,6 +673,7 @@ struct ExpertSet {
   std::vector<uint8_t> raw;
   Vec f64;
   ExpertMat w;
+  std::vector<float> gains;  // per-expert gains (ExpertMat::rs, with_gains), none by default
   Vec expert(int e) const { return ggml_values(dtype, raw, size_t(N) * K, size_t(e) * N * K); }
 };
 ExpertSet expert_set(int dtype, int E, int N, int K, bool values = true) {
@@ -685,6 +686,15 @@ ExpertSet expert_set(int dtype, int E, int N, int K, bool values = true) {
   s.w.blk = up_blocks(dtype, s.raw, E * N);
   s.w.blk.q8 = true;
   return s;
+}
+// Per-expert gains on s (ExpertMat::rs: each expert's outputs times its gain), between 1/2 and 2, in device memory.
+void with_gains(ExpertSet& s) {
+  const Vec g = randv(size_t(s.E), 1.0);
+  s.gains.resize(size_t(s.E));
+  for (int e = 0; e < s.E; ++e) s.gains[size_t(e)] = float(std::exp2(g[size_t(e)]));
+  float* d = dev<float>(size_t(s.E));
+  CK(cudaMemcpy(d, s.gains.data(), s.gains.size() * sizeof(float), cudaMemcpyHostToDevice));
+  s.w.rs = d;
 }
 // The same matrix in mapped host memory, which the GEMMs read over the bus.
 ExpertMat mapped_of(const ExpertSet& s) {
@@ -721,12 +731,14 @@ struct PagedExperts {
   int G = 0, groups = 0;
   size_t up_ds = 0, up_ss = 0, dn_ds = 0, dn_ss = 0;  // an expert's bytes of codes and of scales, up's and down's
   size_t up_data = 0, up_scales = 0, dn_data = 0, dn_scales = 0, bytes = 0;  // where a group holds them; its size
+  bool has_rs = false;                                 // the per-expert gains' planes (the sets' gains)
+  size_t up_rs = 0, dn_rs = 0;
   std::vector<uint8_t*> host, vram;
   std::vector<const uint8_t*> base_of;
   const uint8_t** bases = nullptr;
   const uint8_t** hosts = nullptr;
-  ExpertGroupTable up_table() const { return {bases, up_data, up_scales, 0, G, 0}; }
-  ExpertGroupTable down_table() const { return {bases, dn_data, dn_scales, 0, G, 0}; }
+  ExpertGroupTable up_table() const { return {bases, up_data, up_scales, up_rs, G, int(has_rs)}; }
+  ExpertGroupTable down_table() const { return {bases, dn_data, dn_scales, dn_rs, G, int(has_rs)}; }
   // group g of a projection as a matrix of its own (moe_layer's per-group loop: a bank a group); a type without
   // binary16 scales (MXFP4) keeps the whole matrix's scales pointer, which its kernels never read
   ExpertMat group(const ExpertMat& whole, int g, bool is_down) const {
@@ -735,6 +747,7 @@ struct PagedExperts {
     v.blk.data = base_of[size_t(g)] + (is_down ? dn_data : up_data);
     if (is_down ? dn_ss : up_ss)
       v.blk.scales = reinterpret_cast<const uint16_t*>(base_of[size_t(g)] + (is_down ? dn_scales : up_scales));
+    if (has_rs) v.rs = reinterpret_cast<const float*>(base_of[size_t(g)] + (is_down ? dn_rs : up_rs));
     v.blk.rows = G * whole.N;
     return v;
   }
@@ -752,6 +765,12 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
   pg.dn_data = align256(pg.up_scales + size_t(G) * pg.up_ss);
   pg.dn_scales = align256(pg.dn_data + size_t(G) * pg.dn_ds);
   pg.bytes = align256(pg.dn_scales + size_t(G) * pg.dn_ss);
+  pg.has_rs = !wu.gains.empty() && !wd.gains.empty();
+  if (pg.has_rs) {
+    pg.up_rs = pg.bytes;
+    pg.dn_rs = align256(pg.up_rs + size_t(G) * sizeof(float));
+    pg.bytes = align256(pg.dn_rs + size_t(G) * sizeof(float));
+  }
   std::vector<const uint8_t*> mapped;
   for (int g = 0; g < pg.groups; ++g) {
     uint8_t* h = nullptr;
@@ -765,6 +784,10 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
     put(pg.up_scales, us, pg.up_ss);
     put(pg.dn_data, dc, pg.dn_ds);
     put(pg.dn_scales, ds, pg.dn_ss);
+    if (pg.has_rs) {
+      std::memcpy(h + pg.up_rs, wu.gains.data() + e0, size_t(G) * sizeof(float));
+      std::memcpy(h + pg.dn_rs, wd.gains.data() + e0, size_t(G) * sizeof(float));
+    }
     void* d = nullptr;
     CK(cudaHostGetDevicePointer(&d, h, 0));
     pg.host.push_back(h);
@@ -1377,6 +1400,206 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   free_mat(wd.w, false);
 }
 
+// run_paged_pass_gather's test hooks (PassGatherProbe): each half of the ring poisoned (0xFF bytes: NaN scales) as
+// soon as a copy into it may start, and the GEMMs or the copies then held back about a tenth of a millisecond before
+// each one, so that a GEMM that does not wait for its copies, or a copy that does not wait for the GEMMs reading its
+// half, reads poison or another wave's experts and changes the output.
+__global__ void k_spin(long long cycles) {
+  const long long t0 = clock64();
+  while (clock64() - t0 < cycles) {
+  }
+}
+struct PassHolds {
+  bool gemms = false, copies = false;
+};
+void hold_gemms(cudaStream_t st, void* ctx) {
+  if (static_cast<const PassHolds*>(ctx)->gemms) k_spin<<<1, 1, 0, st>>>(300000);
+}
+void poison_half(cudaStream_t side, uint8_t* half, size_t bytes, void* ctx) {
+  CK(cudaMemsetAsync(half, 0xFF, bytes, side));
+  if (static_cast<const PassHolds*>(ctx)->copies) k_spin<<<1, 1, 0, side>>>(300000);
+}
+
+// The pass gather (paged_pass_gather.h) on SwiGLU experts of one shape in paged groups (G experts a group, kDevGroups
+// of them in device memory, the others read in place from mapped host memory), bit for bit the pass over the whole
+// matrices in device memory: the activation in the gate|up GEMM (fuse_act) or after it (moe_act_rows); with per-expert
+// gains where `gains`; the down sum added to what out holds (accumulate); in slices, the second's rows from r0 > 0
+// (MoeRun's slices); two layers back to back on one ring and one lane with no host sync between them;
+// and every half poisoned before a copy into it while the GEMMs or the copies are held back.
+void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
+  constexpr int E = 16, top_k = 2, kRows = 48, G = 4, kDevGroups = 2, kSlice = 24;
+  seed("pass_gather", up_dtype, dn_dtype, int(gains), H, I);
+  const std::string tag = std::string(" (") + block_type(up_dtype).name + " gate|up, " + block_type(dn_dtype).name +
+                          " down" + (gains ? ", gains" : "") + ", H " + std::to_string(H) + ", I " +
+                          std::to_string(I) + ")";
+  // two layers' experts: the second runs right after the first on the same ring
+  ExpertSet wu[2] = {expert_set(up_dtype, E, 2 * I, H, false), expert_set(up_dtype, E, 2 * I, H, false)};
+  ExpertSet wd[2] = {expert_set(dn_dtype, E, H, I, false), expert_set(dn_dtype, E, H, I, false)};
+  if (gains)
+    for (ExpertSet* s : {&wu[0], &wu[1], &wd[0], &wd[1]}) with_gains(*s);
+  const MoeAct act{FLYX_MOE_SWIGLU, 0.f, 0.f, nullptr};
+  const Vec x = randv(size_t(kRows) * H, 1.0), base = randv(size_t(kRows) * H, 1.0);
+  std::vector<int> eidx;
+  Vec ew;
+  route_rows(kRows, E, top_k, &eidx, &ew);
+  float* d_x = up(x);
+  float* d_base = up(base);
+  float* d_ew = up(ew);
+  int* d_eidx = up_i(eidx);
+  MoeScratch msc = moe_scratch(kRows, top_k, E, H, I);
+  const size_t pairs = size_t(kRows) * top_k;
+  float* raw = poisoned(pairs * 2 * I);
+  float* av = poisoned(pairs * I);
+  float* y = poisoned(size_t(kRows) * H);
+  float* y2 = poisoned(size_t(kRows) * H);
+  // out's rows r0 .. r0 + rows before a pass: base's where it adds to them, else poison
+  auto prime = [&](float* out, bool accumulate, int r0, int rows) {
+    if (accumulate)
+      CK(cudaMemcpy(out + size_t(r0) * H, d_base + size_t(r0) * H, size_t(rows) * H * sizeof(float),
+                    cudaMemcpyDeviceToDevice));
+    else
+      poison(out + size_t(r0) * H, size_t(rows) * H);
+  };
+  // the pass over the whole matrices in device memory, rows r0 .. r0 + rows: its output rows
+  auto resident = [&](int layer, bool fuse, bool accumulate, int r0, int rows) {
+    poison(raw, pairs * 2 * I);
+    poison(av, pairs * I);
+    prime(y, accumulate, r0, rows);
+    const int* ids = d_eidx + size_t(r0) * top_k;
+    const float* xs = d_x + size_t(r0) * H;
+    const float* ws = d_ew + size_t(r0) * top_k;
+    float* ys = y + size_t(r0) * H;
+    int g = 0;
+    if (fuse) {
+      g = moe_gate_up(xs, H, wu[layer].w, ids, rows, top_k, I, H, act, true, av, I, &msc, TL);
+    } else {
+      g = moe_gate_up(xs, H, wu[layer].w, ids, rows, top_k, I, H, act, false, raw, 2 * I, &msc, TL);
+      moe_act_rows(raw, 2 * I, I, act, ids, av, I, rows * top_k, 0);
+    }
+    moe_down(av, I, wd[layer].w, ids, ws, rows, top_k, H, I, ys, H, accumulate, &msc, TL, nullptr, g);
+    return down(ys, size_t(rows) * H);
+  };
+
+  const PagedExperts pg[2] = {paged_experts(wu[0], wd[0], G, kDevGroups), paged_experts(wu[1], wd[1], G, kDevGroups)};
+  std::vector<uint8_t> resident_flags(size_t(E), 0);
+  std::fill_n(resident_flags.begin(), kDevGroups * G, uint8_t(1));
+  uint8_t* d_res = dev<uint8_t>(size_t(E));
+  CK(cudaMemcpy(d_res, resident_flags.data(), size_t(E), cudaMemcpyHostToDevice));
+  auto layer_of = [&](int layer) {
+    PassGatherLayer l;
+    l.layer.gate = wu[layer].w;
+    l.layer.down = wd[layer].w;
+    const PagedExperts& p = pg[layer];
+    l.layer.gate_planes = {p.up_data, p.up_scales, p.up_rs, p.up_ds, p.up_ss};
+    l.layer.down_planes = {p.dn_data, p.dn_scales, p.dn_rs, p.dn_ds, p.dn_ss};
+    l.layer.group_bases = p.bases;
+    l.layer.resident = d_res;
+    l.layer.group_experts = G;
+    l.layer.has_rs = p.has_rs;
+    l.layer.hidden = H, l.layer.inter = I, l.layer.n_experts = E, l.layer.top_k = top_k;
+    l.layer.act = act;
+    l.cold_experts = E - kDevGroups * G;
+    return l;
+  };
+  const PassGatherLayer layers[2] = {layer_of(0), layer_of(1)};
+  PassHolds holds;
+  PassGatherProbe probe;
+  probe.before_gemm = hold_gemms;
+  probe.before_copy = poison_half;
+  probe.ctx = &holds;
+  PassGatherSlice r;
+  r.weights = d_ew;
+  r.ld_gu = 2 * I;
+  r.gu = raw;
+  r.act = av;
+  r.sc = &msc;
+  r.L = TL;
+  r.probe = &probe;
+  StageLane lane;
+  lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
+  r.lane = &lane;
+  // the slice of rows r0 .. r0 + rows of a layer's pass, into out
+  auto slice_of = [&](bool fuse, bool accumulate, int r0, int rows, float* out) {
+    PassGatherSlice s = r;
+    s.x = d_x + size_t(r0) * H;
+    s.ids = d_eidx + size_t(r0) * top_k;
+    s.weights = d_ew + size_t(r0) * top_k;
+    s.rows = rows;
+    s.fuse_act = fuse;
+    s.out = out + size_t(r0) * H;
+    s.accumulate = accumulate;
+    return s;
+  };
+  auto ring_for = [&](int slots) {
+    size_t half = 0;
+    for (const PassGatherLayer& l : layers)
+      half = std::max({half, pass_gather_half_bytes(l.layer.gate_planes, l.layer.has_rs, slots),
+                       pass_gather_half_bytes(l.layer.down_planes, l.layer.has_rs, slots)});
+    return pass_gather_header_bytes(E, int(pairs)) + 2 * half;
+  };
+  for (const bool fuse : {true, false}) {
+    const std::string ft = tag + (fuse ? ", SwiGLU in the GEMM" : ", SwiGLU after it");
+    const Vec want = resident(0, fuse, false, 0, kRows), want_acc = resident(0, fuse, true, 0, kRows);
+    const Vec want2 = resident(1, fuse, false, 0, kRows);
+    const Vec want_s0 = resident(0, fuse, true, 0, kSlice), want_s1 = resident(0, fuse, true, kSlice, kRows - kSlice);
+    for (const int slots : {layers[0].cold_experts, 3, 1}) {
+      r.ring_bytes = ring_for(slots);
+      r.ring = dev<uint8_t>(r.ring_bytes);
+      const std::string rt = ft + ", waves of " + std::to_string(slots);
+      const PassGatherSlice whole = slice_of(fuse, false, 0, kRows, y);
+      const char* why = paged_pass_gather_refusal(layers[0], whole);
+      expect_true("pass gather: taken" + rt + (why ? std::string(" (") + why + ")" : ""), !why);
+      if (why) {
+        CK(cudaFree(r.ring));
+        continue;
+      }
+      expect_true("pass gather: the ring holds the waves" + rt, pass_gather_slots(layers[0], int(pairs), r.ring_bytes) ==
+                                                                     slots);
+      for (const PassHolds h : {PassHolds{}, PassHolds{true, false}, PassHolds{false, true}}) {
+        holds = h;
+        const std::string ht = rt + (h.gemms ? ", the GEMMs held back" : h.copies ? ", the copies held back" : "");
+        poison(raw, pairs * 2 * I);
+        poison(av, pairs * I);
+        prime(y, false, 0, kRows);
+        run_paged_pass_gather(layers[0], whole);
+        expect_bits("pass gather: output = resident" + ht, down(y, size_t(kRows) * H), want);
+        // accumulate: the sum added to out's rows
+        prime(y, true, 0, kRows);
+        run_paged_pass_gather(layers[0], slice_of(fuse, true, 0, kRows, y));
+        expect_bits("pass gather, accumulating: output = resident" + ht, down(y, size_t(kRows) * H), want_acc);
+        // slices: rows 0 .. kSlice then kSlice .. kRows, one after the other
+        prime(y, true, 0, kRows);
+        run_paged_pass_gather(layers[0], slice_of(fuse, true, 0, kSlice, y));
+        run_paged_pass_gather(layers[0], slice_of(fuse, true, kSlice, kRows - kSlice, y));
+        const Vec got = down(y, size_t(kRows) * H);
+        expect_bits("pass gather, in slices: the first's rows = resident" + ht, slice(got, 0, size_t(kSlice) * H),
+                    want_s0);
+        expect_bits("pass gather, in slices: the second's rows (from r0 " + std::to_string(kSlice) + ") = resident" +
+                        ht,
+                    slice(got, size_t(kSlice) * H, size_t(kRows - kSlice) * H), want_s1);
+        // two layers back to back on the ring, no host sync between them
+        prime(y, false, 0, kRows);
+        prime(y2, false, 0, kRows);
+        run_paged_pass_gather(layers[0], slice_of(fuse, false, 0, kRows, y));
+        run_paged_pass_gather(layers[1], slice_of(fuse, false, 0, kRows, y2));
+        expect_bits("pass gather, two layers back to back: the first's output = resident" + ht,
+                    down(y, size_t(kRows) * H), want);
+        expect_bits("pass gather, two layers back to back: the second's output = resident" + ht,
+                    down(y2, size_t(kRows) * H), want2);
+      }
+      holds = {};
+      CK(cudaFree(r.ring));
+    }
+  }
+  for (const PagedExperts& p : pg) free_paged(p);
+  free_all({d_x, d_base, d_ew, d_eidx, raw, av, y, y2, d_res});
+  free_scratch(msc);
+  for (ExpertSet* s : {&wu[0], &wu[1], &wd[0], &wd[1]}) {
+    free_mat(s->w, false);
+    if (s->w.rs) CK(cudaFree(const_cast<float*>(s->w.rs)));
+  }
+}
+
 // RELU2 experts in bf16 rows (bind's bf16 experts, an F32, BF16 or F16 file's: the tiny model's): float32 inputs in
 // rounds, bf16 in a pass (moe_bf16_pass), against float64 at 3e-5; R in rounds; the fused call refused.
 void relu2_bf16_experts_case(int H, int I) {
@@ -1487,6 +1710,13 @@ void test_relu2_experts() {
                           Types{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0}})
       relu2_experts_case(t.up, t.down, H, H == 768 ? 1024 : 256);
   relu2_bf16_experts_case(768, 512);
+}
+
+void test_pass_gather() {
+  std::printf("pass_gather\n");
+  pass_gather_case(FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0, true, 256, 128);
+  pass_gather_case(FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q6_K, false, 512, 256);
+  pass_gather_case(FLYX_DT_GGML_MXFP4, FLYX_DT_GGML_MXFP4, true, 256, 256);
 }
 
 namespace {

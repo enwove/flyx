@@ -35,6 +35,15 @@ struct PassGatherLayer {
   int cold_experts = 0;
 };
 
+// Test hooks on a slice's streams (null in the engine): before_gemm on the compute stream before each wave's GEMM,
+// after its wait for the wave's copies; before_copy on the lane's stream before each copy into a half of `bytes`,
+// after its wait for the GEMMs that read the half last.  Work a hook queues there holds back what follows it.
+struct PassGatherProbe {
+  void (*before_gemm)(cudaStream_t st, void* ctx) = nullptr;
+  void (*before_copy)(cudaStream_t side, uint8_t* half, size_t bytes, void* ctx) = nullptr;
+  void* ctx = nullptr;
+};
+
 // The events of a pass lane (StageLane::create): a pair a half of the ring.
 constexpr size_t kPassGatherLaneEvents = 2;
 
@@ -60,6 +69,7 @@ struct PassGatherSlice {
   uint8_t* ring = nullptr;
   size_t ring_bytes = 0;
   StageLane* lane = nullptr;
+  const PassGatherProbe* probe = nullptr;
 };
 
 // The ring: the plan's copy count, the copies' experts in rank order and the pairs' gathered ids, then two halves, each
@@ -190,6 +200,7 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   const StageLane::Copy copy = [&](size_t item) {
     const int c = int(item), h = c & 1;
     const bool down = c >= waves;
+    if (r.probe && r.probe->before_copy) r.probe->before_copy(lane.stream(), half[h], half_bytes, r.probe->ctx);
     pass_gather_copy(down ? dn_planes[h] : gu_planes[h], order, count, (down ? c - waves : c) * S, S, lane.stream());
   };
   lane.begin(st, items, /*read_order=*/true, copy);
@@ -204,6 +215,7 @@ inline void run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   // A wave's GEMM on the half its copies are in (item next() takes half next() % 2), the half given back after it.
   auto wave = [&](auto&& gemm) {
     lane.wait(st);
+    if (r.probe && r.probe->before_gemm) r.probe->before_gemm(st, r.probe->ctx);
     gemm(int(lane.next()) & 1);
     lane.give_back(st, copy);
   };

@@ -588,6 +588,7 @@ void test_moe_route_logit_bias();
 void test_relu2();
 void test_mlp_relu2();
 void test_relu2_experts();
+void test_pass_gather();
 void test_moe_latent();
 // ---- end of ABI 142 ----
 
