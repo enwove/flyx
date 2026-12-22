@@ -329,11 +329,19 @@ void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move, MovePa
   rows(keep.sink_n + runs.n[0], runs.slot[1], runs.n[1]);
 }
 
+// Which of the rings CkpPart::late moves: those at flyx_seq::kv's indices [first, end), on `st` (null: the session's
+// stream).
+struct LateRings {
+  size_t first = 0, end = SIZE_MAX;
+  cudaStream_t st = nullptr;
+};
+
 void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false,
-                           CkpPart which = CkpPart::all) {
+                           CkpPart which = CkpPart::all, LateRings rings = {}) {
+  const cudaStream_t st = rings.st ? rings.st : s->st;
   auto move = [&](void* host, void* dev, size_t bytes) {
     if (bytes == 0) return;
-    CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, s->st));
+    CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, st));
   };
   // Paged ShortConv and SWA K/V objects may be unmapped on the device between streamed prefill passes
   // (mid-prefill checkpoints run before decode pins them), with their canonical bytes sitting in
@@ -341,7 +349,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   // (device when resident/mapped, else host_valid), and route restores to device (when mapped) and host
   // (when unmapped or already host-backed) so subsequent streamed prefill pulls see the restored state.
   auto move_paged = [&](int tid, size_t offset, void* ckpt_host, size_t bytes) {
-    paged::paged_move(s->m, tid, offset, ckpt_host, bytes, save, s->st);
+    paged::paged_move(s->m, tid, offset, ckpt_host, bytes, save, st);
   };
   // The paged bindings the ShortConv and K/V parts read (no gated delta net's state is paged).
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
@@ -353,7 +361,8 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     for_each_state_part(s->m, kCheckpointOrder, [&](StatePart part, size_t i) {
       switch (part) {
         case StatePart::kv:
-          if (copied_late(s->kv[i])) copy_ring_window(s, c, i, pos, move, move_paged);
+          if (i >= rings.first && i < rings.end && copied_late(s->kv[i]))
+            copy_ring_window(s, c, i, pos, move, move_paged);
           break;
         case StatePart::gdn:
         case StatePart::sconv:
@@ -451,14 +460,17 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 // (CkpPart::late, flyx_seq::ckp_late).  A ring holds what a checkpoint at pos keeps of it as long as nothing but rows
 // [pos, pos + ckp_room) is written (window_ring_keeps), which is where a reply's rounds go.  While it does, a restore
 // takes nothing back and a snapshot reads the rings themselves (snapshot_parts), wherever a sequence at rest has its
-// K/V (paged::paged_move).  The copy into the slot, on the session's stream as every copy of a checkpoint is, goes
-//   * ahead of a launch that would write other rows (late_before): a pass or a reply that long, or rows before pos
-//     after the sequence went back, unless the core gave the checkpoint up meanwhile (checkpoint_drop);
-//   * ahead of a snapshot's load or another checkpoint's restore, which write the rings whole (late_flush).
+// K/V (paged::paged_move).  The copy into the slot goes
+//   * ring by ring beside the last rounds before it is due (late_ahead): a ring whose page-locked blocks are there,
+//     on a stream of these copies' own while the round runs on the session's;
+//   * what is left of it (LateCopy::next), on the session's stream as every other copy of a checkpoint is, ahead of a
+//     launch that would write other rows (late_before): a pass or a reply that long, or rows before pos after the
+//     sequence went back, unless the core gave the checkpoint up meanwhile (checkpoint_drop);
+//   * and ahead of a snapshot's load or another checkpoint's restore, which write the rings whole (late_flush).
 // The bytes are those of a copy made at once.  The page-locked blocks it goes to are made beside the rounds before it
-// (late_ahead).  Where the driver pins no host memory for them the checkpoint is given up: a restore of it says so, and
-// the launch goes on.  Whoever makes these copies holds residency_mu, as checkpoint() does for the ones it makes: no
-// resource publish runs beside them.
+// too (late_ahead).  Where the driver pins no host memory for them the checkpoint is given up: a restore of it says
+// so, and the launch goes on.  Whoever makes these copies holds residency_mu, as checkpoint() does for the ones it
+// makes: no resource publish runs beside them.
 // Every launch that writes a ring's rows asks late_before first, so the rings still hold what the copy reads.  The
 // window of a DFlash2 drafter's context ring goes to the sequence's draft_replay there too (DraftRing::copy_due).
 void late_copy(flyx_seq* s, int c) {
@@ -470,7 +482,7 @@ void late_copy(flyx_seq* s, int c) {
     throw std::logic_error("late_copy: rows launched past checkpoint " + std::to_string(c) +
                            "'s rings before their copy");
   if (!ensure_checkpoint_slot(s, c, CkpPart::late, late.pos)) return;
-  copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late);
+  copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late, {.first = size_t(late.next)});
   s->ckp[c].valid = true;
   s->m->late_copies.fetch_add(1, std::memory_order_relaxed);
 }
@@ -499,12 +511,27 @@ void late_before(flyx_seq* s, int rows, bool round) {
   }
 }
 
+// The first ring at or after flyx_seq::kv's index i that a checkpoint copies late (kv's size: none), and the first of
+// such a ring's two blocks (checkpoint_buffers: its keys', then its values').
+size_t late_ring_from(const flyx_seq* s, size_t i) {
+  while (i < s->kv.size() && !copied_late(s->kv[i])) ++i;
+  return i;
+}
+size_t late_ring_block(const flyx_seq* s, size_t ring) {
+  return kBlockNow + 1 + 2 * size_t(std::count_if(s->kv.begin(), s->kv.begin() + std::ptrdiff_t(ring), copied_late));
+}
+
 // Beside a round of `rows` rows just launched: the round's share of the page-locked blocks late_copy fills
 // (late_blocks_due), at the pace the sequence's rounds keep rows, those of the copy due first ahead.  The driver locks
 // some 2 GB/s, and a checkpoint of a 12B model's windows takes hundreds of megabytes: locked at once they would hold up
 // the launch that needs them for many rounds, and locked at the checkpoint every first token would wait for memory a
 // short reply never uses.  One a round takes the host little longer than the round in flight takes the device.  A block
 // the driver refuses is asked for again, and the checkpoint given up, at the copy.
+// Then the round's share of the rings whose blocks are there, at the same pace: each copied into its blocks on
+// late_st while the round runs on the session's stream, and waited for, so that the launch the copy is due ahead of
+// finds the last of them to copy and not hundreds of megabytes.  They are the rows late_copy would read at that launch
+// (no launch writes them before: late_before), so the slot holds the same bytes.  The last ring's copy makes the
+// checkpoint one whose rings are in its slot.
 void late_ahead(flyx_seq* s, int rows) {
   int slots[FLYX_CHECKPOINTS], n = 0;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c)
@@ -525,6 +552,36 @@ void late_ahead(flyx_seq* s, int rows) {
         if (!ensure_checkpoint_block(s, c, block, pos)) return;
         --due;
       }
+  }
+  left = due = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_seq::LateCopy& late = s->ckp_late[slots[i]];
+    for (size_t ring = late_ring_from(s, size_t(late.next)); ring < s->kv.size(); ring = late_ring_from(s, ring + 1))
+      ++left;
+    due = std::max(due, late_blocks_due(left, s->round_kept, late.pos + s->ckp_room - round_end(s, rows)));
+  }
+  for (int i = 0; i < n && due > 0; ++i) {
+    const int c = slots[i];
+    flyx_seq::LateCopy& late = s->ckp_late[c];
+    const size_t first = late_ring_from(s, size_t(late.next));
+    size_t end = first;
+    int copied = 0;
+    for (size_t block = late_ring_block(s, first);
+         end < s->kv.size() && copied < due && checkpoint_block_ready(s, c, block, late.pos) &&
+         checkpoint_block_ready(s, c, block + 1, late.pos);
+         block += 2, ++copied)
+      end = late_ring_from(s, end + 1);
+    if (copied == 0) continue;
+    if (!s->late_st) CK(create_stream_flags(&s->late_st, cudaStreamNonBlocking));
+    copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late, {first, end, s->late_st});
+    CK(cudaStreamSynchronize(s->late_st));  // nothing of a ring's copy is queued past the call that made it
+    due -= copied;
+    late.next = int(end);
+    s->m->late_beside.fetch_add(uint64_t(copied), std::memory_order_relaxed);
+    if (end == s->kv.size()) {
+      late = {};
+      s->m->late_copies.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 }
 

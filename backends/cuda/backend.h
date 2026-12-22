@@ -1274,9 +1274,9 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> gather_flips{0};
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
-  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
-  // close_model's verbose report.
-  std::atomic<uint64_t> late_copies{0};
+  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy, late_ahead), and the rings
+  // of them copied beside a round (late_ahead), counted for close_model's verbose report.
+  std::atomic<uint64_t> late_copies{0}, late_beside{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Submissions keep this shared until every reader has been enqueued. The
@@ -1747,6 +1747,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
+    if (late_st) cudaStreamSynchronize(late_st);
     if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1792,6 +1793,7 @@ struct flyx_seq {
     for (auto& e : qsa_stage_free)
       if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(qsa_stage_side);
+    if (late_st) cudaStreamDestroy(late_st);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -1843,12 +1845,15 @@ struct flyx_seq {
   // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
   // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +
   // ckp_room is written (window_ring_keeps: the rounds and passes from pos write the slots past the window) or one
-  // before pos, and no launch writes there while it is still to copy (late_before).
+  // before pos, and no launch writes there while it is still to copy (late_before).  The rings before `next` (kv's
+  // index) are in the slot already: copied beside the last rounds (late_ahead), on late_st.
   struct LateCopy {
     bool on = false;
     int pos = 0;
+    int next = 0;
   };
   LateCopy ckp_late[FLYX_CHECKPOINTS]{};
+  cudaStream_t late_st = nullptr;  // late_ahead's copies: beside the round on `st`, waited for where they are made
   // The rows every ring a checkpoint copies late holds beside its sink and its window (the fewest of them); -1: no
   // such ring.  Without one, or with a ring that has no room (0), every checkpoint is copied whole at once.
   int ckp_room = -1;

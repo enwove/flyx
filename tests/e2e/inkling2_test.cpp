@@ -5757,7 +5757,9 @@ int main(int argc, char** argv) {
         {
           // These checkpoints under the rounds a reply chooses among (plain decoding first): DSpark's widest, and
           // plain rounds of two sequences.  By the model's own report as it closes, those rounds ran their rows
-          // together, and the rings' copies were made after their checkpoints.
+          // together, the rings' copies were made after their checkpoints, and rings of them went beside the rounds
+          // before the copy was due (late_ahead: plain rounds keep a row each, so the last of them before it has every
+          // ring left as its share).
           StderrCapture log(dir / "late_checkpoints.log");
           int launched = 0;
           {
@@ -5777,10 +5779,11 @@ int main(int argc, char** argv) {
           const std::string report = log.finish();
           const long ran = shared_rounds_reported(report);
           const long copied = reported_before(report, " checkpoints' rings copied after them");
-          check(launched > 0 && ran == launched && copied > 0,
+          const long beside = reported_before(report, " rings beside their rounds");
+          check(launched > 0 && ran == launched && copied > 0 && beside > 0,
                 "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
                     std::to_string(launched) + "), " + std::to_string(copied) +
-                    " checkpoints' rings copied after them");
+                    " checkpoints' rings copied after them, " + std::to_string(beside) + " rings beside their rounds");
         }
       }
 

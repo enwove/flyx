@@ -1804,10 +1804,10 @@ void close_model(flyx_bmodel* m) {
                  "launch\n",
                  m->loop_together.load(), m->loop_each.load());
   // (tests/e2e/inkling2_test.cpp reads this line: the checkpoints whose rings went to host memory after them,
-  // runner.cpp's late_copy)
+  // runner.cpp's late_copy, and the rings of them that went beside a round, late_ahead)
   if (const uint64_t copied = m->late_copies.load(); m->verbose && copied)
-    std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them\n",
-                 static_cast<unsigned long long>(copied));
+    std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them, %llu rings beside their rounds\n",
+                 static_cast<unsigned long long>(copied), static_cast<unsigned long long>(m->late_beside.load()));
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
 }
