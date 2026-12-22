@@ -36,7 +36,8 @@ A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
 with one warp per row and no split-window state. Only the named SKU uses them.
-[[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]] and [[q5_0_pass]] name,
+[[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]], [[q5_0_pass]], [[q4_0_pass]] and
+[[iq4_nl_pass]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
 with the same bits the named SKU takes: relative attention one head a block
 instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
@@ -44,7 +45,7 @@ instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
 of the router's one-launch pass (for one weight dtype, weights = "bf16" or
 "float32": the kernels' stagings differ); a bf16 GEMM's tensor-core configuration
 (kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
-TMA kernel; a Q5_0 one on them instead of the blocks_q8 rules'.  Only the named
+TMA kernel; a Q5_0, Q4_0 or IQ4_NL one on them instead of the blocks_q8 rules'.  Only the named
 SKU uses them, and only for a shape it names whole:
 a dtype, d_rel or window it does not name keeps the kernel's own choice.
 [[rel_flash_block]] names for a head shape (nh, nkv, hd) over one cache dtype
@@ -973,6 +974,7 @@ PREFILL_SHAPE_SECTIONS = {
     "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
     "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
     "q5_0_pass": (("n", "k"), (), MIN_PASS_ROWS),
+    "q4_0_pass": (("n", "k"), (), MIN_PASS_ROWS),
     "iq4_nl_pass": (("n", "k"), (), MIN_PASS_ROWS),
 }
 TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
@@ -1022,8 +1024,11 @@ def prefill_shape_rules(path, table, sid, section):
             raise SystemExit(f"{path}: prefill_tc takes n, k % 32 == 0 and cfg below {TC_CONFIGS}")
         if section == "q8_0_tiles" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
             raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
-        if section in ("q5_0_pass", "iq4_nl_pass") and (rule["n"] < 1024 or rule["k"] < 128 or rule["k"] % 128):
+        if (section in ("q5_0_pass", "iq4_nl_pass") and
+                (rule["n"] < 1024 or rule["k"] < 128 or rule["k"] % 128)):
             raise SystemExit(f"{path}: {section} takes n >= 1024 and k % 128 == 0 (gemm_q8_0_pass_takes)")
+        if section == "q4_0_pass" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
+            raise SystemExit(f"{path}: q4_0_pass takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
         lo, hi = rows
         head = (sid, *shape)
         if not banded:
@@ -1397,6 +1402,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
             ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi"),
             ("q5_0_pass", "Q5_0Pass", "sku, n, k, lo, hi"),
+            ("q4_0_pass", "Q4_0Pass", "sku, n, k, lo, hi"),
             ("iq4_nl_pass", "Iq4NlPass", "sku, n, k, lo, hi")):
         emit_table(f"{name}Rule", f"int {members}", f"k{name}", (prefill_shapes or {}).get(section, []),
                    empty=", ".join(["-1"] + ["0"] * members.count(",")), count=f"k{name}Count")

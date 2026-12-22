@@ -77,17 +77,19 @@ bool gemm_blocks_cfg_compiled(int cfg);
 int gemm_blocks_q8_runs(int tuning, int N, int K);
 // Prefill passes on Q8_0 weights with 8-bit inputs (gemm_q8_0_pass.cu), those gemm_q8_0_pass_takes on the GPU of tuning
 // table `tuning` (-1 the defaults): from its q8_0_pass rows (gemm_tuning_q8_0_pass_rows) on weights of 1,024 columns or
-// more, K a multiple of 64 (gemm_blocks_staged leaves to option q8_tma's kernel those it runs).  And on Q5_0 weights, K
-// a multiple of 128, the shapes and rows the GPU's table names ([[q5_0_pass]]; none without).  k_gemm_blocks_q8's
+// more, K a multiple of 64 (gemm_blocks_staged leaves to option q8_tma's kernel those it runs).  And on Q5_0, Q4_0 and
+// IQ4_NL weights the shapes and rows the GPU's table names ([[q5_0_pass]], [[q4_0_pass]], [[iq4_nl_pass]]; none
+// without), K a multiple of 128 (Q4_0: of 64).  k_gemm_blocks_q8's
 // sums bit for bit (each block of 32 values of K an exact integer sum, fmaf'd in K's order, the shape's runs of K added
 // onto y in order) on tiles of 128 x 128 that keep the tensor cores busier; the rows as blocks_stage(..., true) leaves
 // them in the scratch.  For the tests, as gemm_blocks_q8_cfg's: mbar 1 the stages handed over by mbarriers (sm_90 on,
 // refused below), 0 by a barrier a span, -1 the device's (mbarriers from sm_90 on); runs 0 the shape's
-// (gemm_blocks_q8_runs), more that many (at most a run a window).  The same bits either way at the same runs.  bias (N
-// values, or null): added onto y after the last run, add_bias's add.
+// (gemm_blocks_q8_runs), more that many (at most a run a window); band 0 the order of the tiles the weights' size and
+// the device's L2 give, more that many tiles of rows a band (1: the column tiles fastest).  The same bits either way
+// at the same runs.  bias (N values, or null): added onto y after the last run, add_bias's add.
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
-                    int mbar = -1, int runs = 0, const float* bias = nullptr);
+                    int mbar = -1, int runs = 0, const float* bias = nullptr, int band = 0);
 // Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on MINS=0 GGML
 // block weights (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M): decodes the
 // packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8

@@ -43,8 +43,11 @@
 //   cuda_bench q8runs [T [table]]  the prefill GEMM in 8 bits on those layers: every configuration, K in 1..16 runs
 //                          in turn and side by side, at 32, 64, 128 and 512 rows (the numbers behind blocks_q8_runs);
 //                          with `table`, each configuration with the table's runs only (behind blocks_q8)
-//   cuda_bench passtiles T NxK...  a prompt pass of a Q8_0 or Q5_0 layer on gemm_q8_0_pass's tiles against the
-//                          blocks_q8 rules' configuration, 24..8192 rows (behind q8_0_pass and q5_0_pass)
+//   cuda_bench passtiles T NxK...  a prompt pass of a Q8_0, Q5_0, Q4_0 or IQ4_NL layer on gemm_q8_0_pass's tiles
+//                          against the blocks_q8 rules' configuration, 24..8192 rows (behind q8_0_pass, q5_0_pass,
+//                          q4_0_pass and iq4_nl_pass)
+//   cuda_bench passbands T NxK...  the orders of gemm_q8_0_pass's tiles on such a layer, 1024..8192 rows: the column
+//                          tiles fastest, bands of 8 to 64 tiles of rows, and the order the launcher takes
 //   cuda_bench decode_once [TYPE[,TYPE...]|all] [NxK|LAYER ...] [--rows R1,R2,...] [--samples S] [--reps R]
 //                          blocks_q8 vs gemm_blocks_decode_once across prefill row counts (17..2048 by default) on
 //                          any GGML block type and shape: bit-equivalence / max diff, workspace bytes, and crossover
@@ -3915,16 +3918,18 @@ void bench_passtiles(int argc, char** argv) {
   for (const BlockType& b : kBlockTypes)
     if (argc > 2 && std::string(argv[2]) == b.name) t = &b;
   if (!t || argc < 4 ||
-      (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0 && t->dtype != FLYX_DT_GGML_IQ4_NL)) {
-    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0|IQ4_NL NxK...\n");
+      (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0 && t->dtype != FLYX_DT_GGML_Q4_0 &&
+       t->dtype != FLYX_DT_GGML_IQ4_NL)) {
+    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0|Q4_0|IQ4_NL NxK...\n");
     std::exit(2);
   }
   header();
   const int max_rows = 8192;
   for (int a = 3; a < argc; ++a) {
     int N = 0, K = 0;
-    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % 128) {
-      std::fprintf(stderr, "passtiles: %s is no NxK of 1,024 columns or more and K a multiple of 128\n", argv[a]);
+    const int whole = t->dtype == FLYX_DT_GGML_Q8_0 || t->dtype == FLYX_DT_GGML_Q4_0 ? 64 : 128;  // the kernel's K
+    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % whole) {
+      std::fprintf(stderr, "passtiles: %s is no NxK of 1,024 columns or more and K a multiple of %d\n", argv[a], whole);
       std::exit(2);
     }
     void* mem = nullptr;
@@ -3958,6 +3963,74 @@ void bench_passtiles(int argc, char** argv) {
       const bool same = result(blocks) == result(tiles);
       std::printf("%-5s %6d x %5d r%-5d blocks_q8 %8.1f us, pass tiles %8.1f us (%+5.1f%%), %s bits\n", t->name, N, K,
                   rows, tb[3] * 1e3, tp[3] * 1e3, 100 * (tp[3] / tb[3] - 1), same ? "the same" : "OTHER");
+    }
+    free_copies(w);
+    for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
+  }
+}
+
+// The orders of gemm_q8_0_pass's tiles on one layer, by rows: the column tiles fastest (band 1), bands of 8 to 64
+// tiles of rows, and the launcher's own choice (pass_band: by the weights' size and the device's L2); medians of 7
+// timings in turns, us a GEMM, and whether every order gave the first one's bits.
+void bench_passbands(int argc, char** argv) {
+  const BlockType* t = nullptr;
+  for (const BlockType& b : kBlockTypes)
+    if (argc > 2 && std::string(argv[2]) == b.name) t = &b;
+  if (!t || argc < 4 ||
+      (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0 && t->dtype != FLYX_DT_GGML_Q4_0 &&
+       t->dtype != FLYX_DT_GGML_IQ4_NL)) {
+    std::fprintf(stderr, "usage: cuda_bench passbands Q8_0|Q5_0|Q4_0|IQ4_NL NxK...\n");
+    std::exit(2);
+  }
+  header();
+  const int max_rows = 8192;
+  const int bands[] = {1, 8, 16, 32, 64, 0};  // 0: the launcher's
+  for (int a = 3; a < argc; ++a) {
+    int N = 0, K = 0;
+    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % 128) {
+      std::fprintf(stderr, "passbands: %s is no NxK of 1,024 columns or more and K a multiple of 128\n", argv[a]);
+      std::exit(2);
+    }
+    void* mem = nullptr;
+    const size_t bytes = scratch_bytes(max_rows, K);
+    CK(cudaMalloc(&mem, bytes));
+    const Scratch scratch = scratch_in(mem, bytes, max_rows, K);
+    const Launch L{0, &scratch, &g_bench_opts};
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(max_rows) * K * 4));
+    CK(cudaMalloc(&y, size_t(max_rows) * N * 4));
+    k_fill_f<<<64, 256>>>(x, size_t(max_rows) * K, 7u, -1.f, 2.f);
+    std::vector<BlockMat> w = block_copies(t->dtype, N, K);
+    for (BlockMat& b : w) b.q8 = true;
+    const BlockLayout layout = blocks_layout(t->dtype);
+    const size_t weights = size_t(N) * (K / layout.values) * layout.bytes;
+    std::printf("%-5s %6d x %5d, weights %.1f MB; us a GEMM: columns fastest | bands of 8 | 16 | 32 | 64 | "
+                "the launcher's\n",
+                t->name, N, K, weights / 1e6);
+    for (int rows : {1024, 2048, 4096, 8192}) {
+      blocks_stage(x, K, K, rows, L, true);
+      size_t i = 0;
+      std::vector<double> ms[std::size(bands)];
+      for (int n = 0; n < 7; ++n)
+        for (size_t b = 0; b < std::size(bands); ++b)
+          ms[b].push_back(time_ms(
+              [&] { gemm_q8_0_pass(w[i++ % w.size()], K, y, N, rows, false, L, -1, 0, nullptr, bands[b]); }, 10));
+      std::vector<uint8_t> first;
+      bool same = true;
+      for (const int band : bands) {
+        gemm_q8_0_pass(w[0], K, y, N, rows, false, L, -1, 0, nullptr, band);
+        std::vector<uint8_t> out(size_t(rows) * N * 4);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(out.data(), y, out.size(), cudaMemcpyDeviceToHost));
+        if (first.empty()) first = std::move(out);
+        else same = same && out == first;
+      }
+      std::printf("  r%-5d", rows);
+      for (auto& m : ms) {
+        std::sort(m.begin(), m.end());
+        std::printf(" %9.1f", m[3] * 1e3);
+      }
+      std::printf("  %s bits\n", same ? "the same" : "OTHER");
     }
     free_copies(w);
     for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
@@ -5232,6 +5305,7 @@ int main(int argc, char** argv) {
   else if (what == "glu") bench_glu(argc, argv);
   else if (what == "pass") bench_pass(argc, argv);
   else if (what == "passtiles") bench_passtiles(argc, argv);
+  else if (what == "passbands") bench_passbands(argc, argv);
   else if (what == "stack") bench_stack(argc, argv);
   else if (what == "group") bench_group(argc, argv);
   else if (what == "sublayer") bench_sublayer(argc, argv);
@@ -5246,8 +5320,8 @@ int main(int argc, char** argv) {
     std::printf("usage: cuda_bench "
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
                 "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
-                "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|decode_once|stack|group|mma|host_read|stream|"
-                "graphs|paging|"
+                "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|passbands|decode_once|stack|group|mma|"
+                "host_read|stream|graphs|paging|"
                 "sample|"
                 "mt|qsa|planes|planes4\n");
     return 2;

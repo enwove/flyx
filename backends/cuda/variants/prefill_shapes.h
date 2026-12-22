@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU's own choices between prompt-pass kernels or shapes that give the same bits, by shape and the pass's rows
 // (its table's [[rel_flash_heads]], [[rel_flash_block]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]],
-// [[q5_0_pass]] and [[iq4_nl_pass]]; sku: KernelOptions::tuning).  No table, no rule: the kernel's own choice.  A rule names the shape it was measured on
-// whole, dtypes and window included: any other shape (a binary16 cache, another d_rel, rel_extent or window, float32
-// router weights) keeps the kernel's own.  [[rel_flash_block]] names the heads and the cache's dtype alone, holds for
-// every prompt pass, and is read from the GPU's own table (rel_flash_block).
+// [[q5_0_pass]], [[q4_0_pass]] and [[iq4_nl_pass]]; sku: KernelOptions::tuning).  No table, no rule: the kernel's own
+// choice.  A rule names the shape it was measured on whole, dtypes and window included: any other shape (a binary16
+// cache, another d_rel, rel_extent or window, float32 router weights) keeps the kernel's own.  [[rel_flash_block]]
+// names the heads and the cache's dtype alone, holds for every prompt pass, and is read from the GPU's own table
+// (rel_flash_block).
 #pragma once
 
 #include "flyx/gemm_tables.inc"
@@ -77,6 +78,15 @@ inline constexpr bool q8_0_tiles(int sku, int n, int k, int rows) {
 inline constexpr bool q5_0_pass(int sku, int n, int k, int rows) {
   for (int i = 0; i < tables::kQ5_0PassCount; ++i) {
     const auto& r = tables::kQ5_0Pass[i];
+    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
+  }
+  return false;
+}
+
+// A Q4_0 projection's prompt pass on gemm_q8_0_pass's tiles instead of the blocks_q8 rules'.
+inline constexpr bool q4_0_pass(int sku, int n, int k, int rows) {
+  for (int i = 0; i < tables::kQ4_0PassCount; ++i) {
+    const auto& r = tables::kQ4_0Pass[i];
     if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
   }
   return false;
