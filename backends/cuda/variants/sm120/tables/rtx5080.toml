@@ -307,6 +307,15 @@ blocks = [
 # blocks, 8 rows: 670349 us with these rules, 692110 with the defaults (-3.1%), 650194 with the best for each
 # blocks, 16 rows: 673761 us with these rules, 696251 with the defaults (-3.2%), 654309 with the best for each
 blocks_round = [
+  # Gemma 4 26B-A4B and 12B UD-Q4_K_XL (Q4_0 throughout), driver 595.99.02, 250 W: a drafter's rounds, what two
+  # `cuda_bench tune blocks_round` sweeps of each file agree on.  The block GEMMs of one round in us against the
+  # rules below these, rounds of 6 and 8 rows: the 26B 1983 -> 1921 and 2140 -> 2064, the 12B 8181 -> 8128 and
+  # 8503 -> 8415; rounds of 16 rows: the 26B 2972 -> 2604, the 12B 11978 -> 10770.  Six pairs of runs in turns with
+  # each model's assistant (bench/ab/gguf_tables.md's command and prompts; the same answers), decode: 575.8 ->
+  # 584.6 tok/s (+1.3%) and 399.9 -> 409.4 (+2.2%), each six of six.
+  { types = ["Q4_0"], rows = [5, 8], n_max = 12288, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q4_0"], rows = [13, 16], tensor_cores = "split1" },
+
   # Qwen3.5-4B Q4_K_M, driver 620.73.04, 360 W. See bench/ab/gguf_tables.md.
   { types = ["Q4_K"], rows = [1, 1], n_min = 2559, n_max = 2560, columns = 1, ahead = 2 },
   { types = ["Q4_K"], rows = [1, 1], n_min = 8191, n_max = 8192, columns = 2, ahead = 0 },
