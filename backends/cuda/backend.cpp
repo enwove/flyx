@@ -589,6 +589,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
       flag_opt("pass_gather", &BackendOptions::pass_gather),
+      whole_opt("bound_pass_mb", &BackendOptions::bound_pass_mb),
       {"expert_cache_mb",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;
@@ -1795,6 +1796,13 @@ void close_model(flyx_bmodel* m) {
                  static_cast<unsigned long long>(m->pass_count_waits.load()),
                  static_cast<unsigned long long>(m->pass_gather_refusals.load()),
                  static_cast<unsigned long long>(m->pass_ring_bytes.load()));
+  // (tests/e2e/bound_pass_test.cpp reads this line)
+  if (m->verbose && m->bound_ws_bytes.load())
+    std::fprintf(stderr,
+                 "flyx-cuda: prompt passes on the bound decode layout: %llu ran; the last sequence keeps %.2f MiB for "
+                 "one of up to %d rows\n",
+                 static_cast<unsigned long long>(m->bound_passes.load()),
+                 double(m->bound_ws_bytes.load()) / 1048576.0, int(m->bound_pass_rows.load()));
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
 }

@@ -34,6 +34,7 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
@@ -4911,6 +4912,68 @@ void prefill_floor_staging() {
   }
 }
 
+// The workspace a sequence keeps for a prompt pass on its bound decode layout (bound_pass_rows) covers every op such
+// a pass carves: the layers' (prefill_max_workspace_bytes), a DFlash drafter's paged context, whose tap stage of up to
+// 256 rows of n_taps target rows can be the widest of them, and the head's last row.  A reserve sized on the layers
+// alone is short where the context's carve is the widest, and the pass would fail (own_workspace).
+void bound_pass_workspace() {
+  const auto describe = [](flyx_bmodel& m) {
+    m.hidden = 512;
+    m.vocab = 4096;
+    m.wide_rows = FLYX_MAX_ROWS;
+    MlpBlock mlp;
+    mlp.hidden = 512;
+    mlp.inter = 1024;
+    m.blocks.push_back(mlp);
+    m.blocks.push_back(DFlashLayer{});
+    DFlashBlock df;
+    df.hidden = 512;
+    df.nh = 8;
+    df.nkv = 2;
+    df.hd = 64;
+    df.inter = 512;
+    df.block = 8;
+    df.n_taps = 8;
+    df.target_hidden = 4096;
+    df.first_layer = 1;
+    df.n_layers = 1;
+    m.blocks.push_back(df);
+    m.drafters.set(DrafterKind::kDFlash, 2);
+    m.need = row_needs(&m);
+  };
+  flyx_bmodel m;
+  describe(m);
+  bool context_widest = false;
+  for (const int w : {1, 16, 17, 64, 255, 256, 1024}) {
+    const size_t layers = prefill_max_workspace_bytes(&m, w, 0);
+    const size_t context =
+        carve_prefill_workspace(&m, w, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr, nullptr);
+    const size_t head = carve_prefill_workspace(&m, 1, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr);
+    require(prefill_pass_workspace_bytes(&m, w) == std::max({layers, context, head}),
+            "a pass's workspace is the widest of the layers', the drafter context's and the head's carves");
+    context_widest = context_widest || context > layers;
+  }
+  require(context_widest, "the drafter's context carves more than the layers at some width");
+  // The rows a sequence offers fit what it keeps, one more does not, and at some size the layers alone would have
+  // offered more.
+  bool layers_alone_wider = false;
+  for (const int mb : {2, 4, 8, 16, 32, 64}) {
+    BackendOptions o;
+    o.bound_pass_mb = mb;
+    flyx_bmodel sized(o);
+    describe(sized);
+    sized.paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {},
+                                              /*register_audit=*/false));
+    const size_t room = size_t(mb) << 20;
+    const int rows = bound_pass_rows(&sized, 1024);
+    require(rows > 0 && prefill_pass_workspace_bytes(&sized, rows) <= room, "the bound pass rows fit bound_pass_mb");
+    require(rows == 1024 || prefill_pass_workspace_bytes(&sized, rows + 1) > room, "and are the widest that do");
+    layers_alone_wider =
+        layers_alone_wider || (rows < 1024 && prefill_max_workspace_bytes(&sized, rows + 1, 0) <= room);
+  }
+  require(layers_alone_wider, "the layers' carve alone would offer a wider pass at some bound_pass_mb");
+}
+
 // prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
 // (moe_nvfp4=1, or the default 2 where moe_w4a4 does not run: every GPU but sm_120a), which the models' sizing does
 // not see: it quotes sm_120a's FP4 planes beside 256-row chunks (op_sizing::moe_stage_bytes).  Without it Inkling-2-Mini
@@ -7370,6 +7433,7 @@ int main(int argc, char** argv) {
       pass_gather_layer_rule();
       pass_count_wait_rule();
       prefill_floor_staging();
+      bound_pass_workspace();
       prefill_floor_nvfp4_pass_stage();
       stack_runs();
       generic_prefill_moe_overlay();
@@ -7445,6 +7509,7 @@ int main(int argc, char** argv) {
     pass_gather_layer_rule();
     pass_count_wait_rule();
     prefill_floor_staging();
+    bound_pass_workspace();
     prefill_floor_nvfp4_pass_stage();
     stack_runs();
     memory_granularity();

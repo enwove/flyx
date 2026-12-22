@@ -478,6 +478,9 @@ class Engine {
   bool ingest_router_hits(bool is_decode, bool mid_decode = false);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
+  // The planner's caches of decode layouts and the one kept for a heat past its own (KeptDecodeRent), as tests read
+  // them between requests.
+  const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate

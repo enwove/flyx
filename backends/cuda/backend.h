@@ -287,6 +287,9 @@ struct BackendOptions {
   // copies beside its projections (else right before its experts' GEMMs).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
+  // The device memory, in MiB, a sequence keeps for the workspace of a prompt pass that runs on its bound decode layout
+  // with nothing published (flyx_seq_limits::bound_rows, the widest pass whose workspace it holds; 0: none).
+  int bound_pass_mb = 64;
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
   // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
   // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
@@ -547,6 +550,11 @@ struct RowBufs {
   size_t gather_buf_bytes = 0;  // paged_gather_bytes(m, pairs) deferred to build_seq's transient scratch pool
   // paged_pass_gather_bytes as a sizing decided it (-1: not yet): build_sequence carries the dry run's to the live one
   int64_t pass_ring_bytes = -1;
+  // A prompt pass on the bound decode layout (bound_pass_rows): the widest such pass, as the dry run decided it (-1:
+  // not yet; build_sequence carries it), and its workspace, which PagedPassScope carves in place of the pool's.
+  int bound_pass_rows = -1;
+  uint8_t* bound_ws = nullptr;
+  size_t bound_ws_bytes = 0;
   uint8_t* gathered = nullptr;  // paged_gather_bytes(m, pairs): the selected experts' copies, a projection at a time,
                                 // or a separately stored layer's gate's and up's together (one fused launch)
   int* gather_ids = nullptr;
@@ -1312,6 +1320,11 @@ struct flyx_bmodel : ModelAllocations {
   // and those MoeRun admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
   // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
+  // Passes with no published plan that carved their workspace in the sequence's own memory (PagedPassScope's
+  // own_ws_: prompt passes on the bound decode layout, a calibration pass or an unaligned cut as narrow), and the
+  // workspace the sequence built last keeps with the widest such pass (bound_pass_rows), for close_model's report.
+  std::atomic<uint64_t> bound_passes{0}, bound_ws_bytes{0};
+  std::atomic<int32_t> bound_pass_rows{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Moves at every call that may change what is bound (reserve_resources, place_weights, enter_prefill, enter_decode),
@@ -2634,6 +2647,14 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
                                bool has_loop, int moe_experts, void* base, RowBufs* b,
                                bool* carved_scratch = nullptr);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
+// The most workspace a prompt pass of R rows (one pass, no sub-rows) carves over every op it runs: the layers'
+// (prefill_max_workspace_bytes), a DFlash or DSpark drafter's context (its tap stage among it) and the head's
+// last row: the workspace a sequence keeps for a pass on its bound decode layout covers it (bound_pass_rows).
+size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R);
+// The widest prompt pass, of at most `rows` rows, whose workspace (prefill_pass_workspace_bytes) fits the
+// bound_pass_mb a sequence keeps for a pass on its bound decode layout; 0 where the option is 0, the model has no
+// paged runtime (its passes carve their plan's own workspace) or not even one row fits.
+int bound_pass_rows(const flyx_bmodel* m, int rows);
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
 // staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs

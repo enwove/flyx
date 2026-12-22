@@ -3560,6 +3560,13 @@ int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   out->max_rows = s->max_pass_rows;
   out->max_snap_lag = s->snap_lag();
   out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
+  // A prompt pass reads the bound decode layout's weights where its rounds do: none where they stage pageable experts,
+  // run experts or dense layers on the CPU, or stream dense layers through the decode dense ring (rounds alone).
+  std::shared_lock residency(s->m->residency_mu);
+  const flyx_bmodel* m = s->m;
+  const bool passes_read = !m->paged_any_pageable_decode && !m->paged_any_cpu_decode &&
+                           !m->paged_any_cpu_dense_decode && !m->paged_streamed_dense_decode;
+  out->bound_rows = passes_read ? std::max(s->own.bound_pass_rows, 0) : 0;
   return 0;
 }
 

@@ -1131,6 +1131,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
+  unified_prefill_on_bound_ = false;
   previous_routes_ = {};
   pending_rebalance_transfer_ms_.reset();
 }
@@ -1163,6 +1164,15 @@ bool Generation::ensure_decode_home(std::string* err) {
   // (Engine::choose_draft_layout); the work below is then solved for it.
   if (e_->generations() <= 1) e_->choose_draft_layout();
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
+  if (std::exchange(unified_prefill_on_bound_, false)) {
+    if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
+      e_->note_resource_phase(kept->phase);
+      unified_decode_bucket_pos_ = live_pos;
+      unified_decode_replan_at_ = dec_work.decode_replan_at();
+      unified_replan_due_ = false;
+      return true;
+    }
+  }
   if (e_->generations() <= 1) e_->release_unified_prefill_plans();
   // A home already active is the allocator's fast path (no publish).
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
@@ -1346,6 +1356,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     sched.clear();
     recomputed = true;
   }
+  if (!sched.split && unified_bound_prefill_pass(out, pass_plan)) return true;
   for (;;) {
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
@@ -1428,8 +1439,51 @@ void Generation::end_prefill_timing() {
                                  std::max(0.0, os::now_ms() - unified_prefill_pass_t0_));
 }
 
+bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
+  const int64_t rows = int64_t(n_) - pos_;
+  // The session's limits are asked only where its decode layout is bound, and the planner (which snapshots the
+  // runtime's state) only where the sequence keeps a workspace for the pass: none with bound_pass_mb=0.
+  const plan::WorkBatch work = unified_work_batch(int(rows), pos_, false);
+  if (rows <= 0 || rows > e_->prefill_chunk() || !unified_loop_.decode_layout_bound(work)) return false;
+  const flyx_seq_limits& lim = prefill_limits();
+  if (rows > lim.bound_rows || !unified_loop_.prompt_on_bound_decode(work)) return false;
+  // The rest of the prompt as one pass, cut by the rules every pass is (its checkpoints, the session's limits, a fresh
+  // prefill's passes): where they cut it, it is solved as any prompt.
+  plan::HandPlanShape shape;
+  shape.rows = shape.pass_rows = int(rows);
+  shape.order = interfaces::ManifestOrder::pass_by_pass;
+  plan::PrefillPassSplit split;
+  std::string split_err;
+  if (plan::PrefillPassSplit::make(prefill_pass_inputs(), shape, pass_limits_reader(), &split, &split_err) !=
+          plan::PrefillSplitStatus::ok ||
+      split.passes() != 1)
+    return false;
+  std::string low_err;
+  flyx_plan* const handle = e_->acquire_unified_prefill_plan(shape, &low_err);
+  if (!handle) return false;
+  plan::PrefillPassSchedule& sched = prefill_schedule_;
+  sched.begin(std::move(split));
+  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
+  sched.epoch = alloc ? alloc->epoch() : uint64_t(0);
+  if (!sched.next(out)) {
+    sched.clear();
+    return false;
+  }
+  unified_prefill_pass_shape_ = shape;
+  // No solve priced it: no sample (the bound layout's in-place reads are in its kernels).
+  unified_prefill_predicted_pos_ = -1;
+  unified_prefill_predicted_rows_ = 0;
+  unified_prefill_host_read_bytes_ = 0;
+  unified_prefill_on_bound_ = true;
+  if (e_->options().verbose)
+    log::info("flyx: prompt pass (rows=%lld, pos=%lld) on the bound decode layout: nothing solved or published",
+              (long long)rows, (long long)pos_);
+  *pass_plan = handle;
+  return true;
+}
+
 void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
-  if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  if (!unified_active_ || unified_prefill_on_bound_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
   // A sample is this pass's alone: another generation's kernels and copies would run inside its windows (and could
   // replace the backend's last-pass telemetry), so a shared device gives none.  The host clock (elapsed_ms) is never
   // taken for device time: without the backend's separated event windows nothing here is identifiable.

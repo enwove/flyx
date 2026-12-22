@@ -1357,6 +1357,11 @@ if(TARGET flyx-cuda)
   add_test(NAME pass_gather_cuda COMMAND pass_gather_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
   set_tests_properties(pass_gather_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
                        LABELS gpu)
+  # A short prompt in a session whose decode layout is bound runs on it: nothing published, the tokens of its own layout.
+  flyx_add_unit_test(bound_pass_test e2e/bound_pass_test.cpp)
+  add_dependencies(bound_pass_test flyx-cuda)
+  add_test(NAME bound_pass_cuda COMMAND bound_pass_test ${qwen4exp_assets} ${nemochonk_assets})
+  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models" LABELS gpu)
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
   # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
   # groups giving the resident ones' bits.

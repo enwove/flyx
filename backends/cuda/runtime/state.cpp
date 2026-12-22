@@ -1310,6 +1310,29 @@ bool has_paged_drafter_context(const flyx_bmodel* m) {
 
 }  // namespace
 
+size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R) {
+  if (R <= 0) return 0;
+  size_t peak = prefill_max_workspace_bytes(m, R, 0);
+  if (has_paged_drafter_context(m))
+    peak = std::max(peak, carve_prefill_workspace(m, R, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr,
+                                                  nullptr));
+  return std::max(peak, carve_prefill_workspace(m, 1, 0, WorkspaceOpKind::head, true, m->need.max_loop_rank > 0,
+                                                m->need.moe_experts, nullptr, nullptr));
+}
+
+int bound_pass_rows(const flyx_bmodel* m, int rows) {
+  const size_t room = size_t(std::max(m->opt.bound_pass_mb, 0)) << 20;
+  if (room == 0 || !m->paged || rows <= 0) return 0;
+  // The workspace grows with the rows: the widest that fits, by bisection.
+  int lo = 0, hi = rows;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo + 1) / 2;
+    if (prefill_pass_workspace_bytes(m, mid) <= room) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes) try {
   if (!m || !out_bytes) return fail("prefill_workspace_minimum: null argument");
@@ -4277,6 +4300,15 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
   const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
   if (pass_ring_b > 0) s->pass_count_host = s->pinned_alloc<int>(1);
+  // A prompt pass on the bound decode layout (seq_limits' bound_rows) carves its workspace here, beside everything a
+  // pass reads (PagedPassScope's own_ws_): nothing is mapped for it, and the sequence's bytes count it.
+  if (s->own.bound_pass_rows < 0) s->own.bound_pass_rows = bound_pass_rows(m, std::min(s->pass_cap, s->max_pass_rows));
+  if (s->own.bound_pass_rows > 0) {
+    s->own.bound_ws_bytes = align256(prefill_pass_workspace_bytes(m, s->own.bound_pass_rows));
+    s->own.bound_ws = s->alloc<uint8_t>(s->own.bound_ws_bytes);
+  }
+  m->bound_ws_bytes.store(s->own.bound_ws_bytes, std::memory_order_relaxed);
+  m->bound_pass_rows.store(std::max(s->own.bound_pass_rows, 0), std::memory_order_relaxed);
   const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));

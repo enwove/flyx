@@ -5195,6 +5195,10 @@ void MoeRun::paged_experts() {
   }
   if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
+  } else if (f.paged_any_pageable_cold && !f.paged_all_resident) {
+    // A prompt's own layout streams pageable experts through its arena: a pass here runs on a decode layout (which
+    // seq_limits and the planner keep prompts off), whose group tables hold a placeholder until a round stages them.
+    throw std::logic_error("paged expert_group: a prompt pass over experts kept in pageable memory");
   }
   // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
   // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits

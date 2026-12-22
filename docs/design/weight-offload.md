@@ -232,6 +232,57 @@ apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_byt
 `moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters, whose
 GEMMs run without the tables, is priced as the in-place read it runs.
 
+### Prompt passes on the decode layout
+
+Below the first wide kernel width (`min_shape_rows`) the planner keeps the decode layout for a prompt: its prompt
+layout holds the decode layout's experts and adds only the pass's workspace. Publishing that layout, solving the
+decode layout again after the pass and publishing it back cost host time on every short prompt, and the publishes drop
+the session's round graphs. So a prompt of a session whose decode layout is bound runs on it as it is, nothing solved
+or published, where `UnifiedPlanner::bound_decode` says the bound layout serves it (the decode request of its
+position, the live budgets, the rows below `min_shape_rows`, no hand plan), one pass takes the rest of the prompt and
+the session holds the pass's workspace (`Generation::unified_bound_prefill_pass`). The pass runs the permanent prefill
+plan with no published plan matching it; its experts are where the decode layout put them, read or copied as any
+prompt pass's. The decode home after it keeps the bound layout through the allocator's fast path
+(`UnifiedExecutionLoop::try_bound_decode_launch`), and the planner keeps it as the layout of the heat and prices the
+prompt left (`UnifiedPlanner::keep_decode_layout`), so the rounds after it take the steady path too: a prompt's routes
+alone do not move experts at once. Keeping a layout for a heat that moved past it is a rent (`KeptDecodeRent`): each
+round on it pays what it reads more than the layout of the heat as it now is would (`heat_layout_gap`: each layer's
+resident count of the experts the heat ranks first, priced on the heat's own shares, past what the layout's own choice
+cost at the heat it was solved for), and once the rounds have paid what the move to that layout costs (its copies, a
+publish and the graphs' recapture), the next prompt solves its own layout and the decode layout of the heat after it.
+So short replies and batched rounds, which the mid-decode heat check does not see (it runs solo, with 64 tokens or
+more to go and the cache off), keep a stale layout no longer than one move's worth of rounds. The mid-decode check
+still moves experts within a reply where its own price says the move pays; with the decode expert cache on the rent is
+0, the rounds bringing in the experts they route to. A longer prompt, another session's layout, or a position past the
+layout's K/V bucket solves and publishes as before. So does a prompt on a decode layout that leaves a weight where a
+pass would not read it as the rounds do: experts in pageable host memory (the rounds stage the ones they route to
+through a buffer of their own, and their group tables hold a placeholder in between), experts or dense layers the CPU
+computes, dense layers streamed through the decode dense ring, which serves rounds alone. A prompt's own layout
+streams such weights through its arena. The planner checks the bound layout's placements, CUDA's `seq_limits` reports
+a `bound_rows` of 0 under such a layout, and a pass that reaches pageable experts anyway fails rather than read the
+placeholders. The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
+prompt takes the bound layout only where every weight is where its own layout would put it, so a dense layer the
+rounds read in place from host memory turns away a pass wider than a round (`FLYX_MAX_ROWS` rows), which would read it
+once per tile of rows where its own layout streams it. Cold experts the rounds read in place the pass reads in place
+too: for a pass wider than a round the planner also prices a layout that streams them through the arena (their copies
+beside the compute) and takes it where it is cheaper, a choice a pass on the bound layout does not make. It prices the
+in-place read as the backend states each layer's passes read their cold experts (`cold_layer_caps`, above): once a
+pass, as a copy where the layer gathers and at the measured pass rate where it does not. Only a layer the backend
+states nothing for is taken to read each touched expert once per tile of rows. A pass on the bound layout then reads
+every weight as the solved layout that reads cold experts in place would, keeps the experts that layout might trim for
+its workspace, and saves the solve and both publishes: it is never slower than that layout.
+
+The workspace is the session's own: CUDA keeps `bound_pass_mb` (64 MiB) in every sequence's memory, counted in its
+bytes, and `seq_limits` reports the widest pass whose workspace fits it as `bound_rows` (ABI 142): the most any op of
+the pass carves (`prefill_pass_workspace_bytes`), the layers', a DFlash or DSpark drafter's context with its tap
+stage, and the head's last row. Without it the pass would map its workspace from the pool, outside what the decode
+layout and the sequences report. `bound_pass_mb=0` keeps none, and every prompt publishes its own layout. The rows the
+reserve covers follow from the model's workspace, not from a row count: 64 MiB holds the pass of a chat turn (a few
+dozen rows on a NemoChonk Nano), where the publishes cost as much as the pass itself, and costs a session no more than
+the prompt pass ring's two halves. A longer prompt still gains from skipping them, but its pass is wider: a reserve
+for it would be held by every session whether its prompts use it or not, and is a choice (`bound_pass_mb`) for a
+server whose prompts are known to be that long.
+
 ### Decode expert cache
 
 Where a decode layout leaves some of a layer's experts in pinned host memory, the experts it keeps on the

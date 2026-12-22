@@ -1315,6 +1315,9 @@ typedef struct {
   /* Local checkpoints strictly before this position necessarily expire by prompt_end, even if saved in
    * a separate pass. Zero when none are known to expire. Independent snapshots remain usable. */
   int32_t checkpoint_floor;
+  /* The widest prompt pass the session runs on its bound decode layout with nothing published, its workspace in the
+   * session's own memory (CUDA: bound_pass_mb); 0 where none does. */
+  int32_t bound_rows;
 } flyx_seq_limits;
 
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */

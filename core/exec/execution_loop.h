@@ -136,6 +136,17 @@ class UnifiedExecutionLoop {
   // matches). Returns ok && already_active when the bound session's active decode home is still valid and active;
   // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
   std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
+  // Whether a prompt of `work`'s rows (its whole remainder, one pass) runs on the bound decode layout as it is, with
+  // nothing solved or published (UnifiedPlanner::bound_decode): its pass then runs under the published plan.
+  bool prompt_on_bound_decode(const plan::WorkBatch& work);
+  // What prompt_on_bound_decode asks before the planner, from the allocator alone (no state snapshot): a prompt's
+  // work, its session's decode layout bound and active.
+  bool decode_layout_bound(const plan::WorkBatch& work) const;
+  // The decode home after a prompt that ran on the bound decode layout: that layout, where it still serves the decode
+  // work (UnifiedPlanner::bound_decode: heat and prices not asked), through the allocator's fast path; kept as the
+  // layout of the heat and prices the prompt left (UnifiedPlanner::keep_decode_layout), so the rounds after it take
+  // the steady fast path.  std::nullopt with nothing published where it does not (a full prepare_step then).
+  std::optional<PreparedExecution> try_bound_decode_launch(const plan::WorkBatch& work);
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass);
 
@@ -215,6 +226,8 @@ class UnifiedExecutionLoop {
   };
   bool matches_steady_decode(const plan::WorkBatch& work) const;
   void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
+  // What bound_decode reads of `work`: the live state, the bound layout's identity for the work's session.
+  plan::PlanRequest bound_request(const plan::WorkBatch& work);
   PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
                        PrefillPreview* preview, bool launch_only);
   LoopContext ctx_;

@@ -261,6 +261,52 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
   return allocated;
 }
 
+plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& work) {
+  sync_session(work, &bound_model_.session);
+  plan::PlanRequest preq;
+  preq.work = work;
+  preq.bound_model = &bound_model_;
+  preq.speeds = ctx_.speeds;
+  preq.expert_heat = ctx_.expert_heat;
+  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
+  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
+  preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
+  if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
+  ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
+  return preq;
+}
+
+bool UnifiedExecutionLoop::decode_layout_bound(const plan::WorkBatch& work) const {
+  return bound() && !work.is_decode_round && ctx_.allocator->active_phase() == 1 &&
+         ctx_.allocator->has_active_decode_session(work.session_id);
+}
+
+bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work) {
+  return decode_layout_bound(work) && ctx_.planner->bound_decode(bound_request(work)) != nullptr;
+}
+
+std::optional<PreparedExecution> UnifiedExecutionLoop::try_bound_decode_launch(const plan::WorkBatch& work) {
+  if (!bound() || !work.is_decode_round || ctx_.allocator->active_phase() != 1 ||
+      !ctx_.allocator->has_active_decode_session(work.session_id))
+    return std::nullopt;
+  drain_feedback(/*decode_round=*/true);
+  const plan::PlanRequest preq = bound_request(work);
+  const auto kept = ctx_.planner->bound_decode(preq);
+  if (!kept) return std::nullopt;
+  PreparedExecution allocated;
+  if (!ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, kept.get(), work, preq.state, {}),
+                                         &allocated))
+    return std::nullopt;
+  ++steps_planned_;
+  ++borrowed_decode_launches_;
+  if (allocated.already_active) ++steady_fast_path_hits_;
+  // The rounds after it ask for the layout of the heat and prices as the prompt left them (active_decode): this one.
+  ctx_.planner->keep_decode_layout(preq, ctx_.allocator->active_decode_resident_hash(work.session_id), kept,
+                                   publish_overhead_ms_);
+  record_steady_decode(work, preq.state);
+  return allocated;
+}
+
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
                                                 const plan::PrefillPassLimitsReader& read_limits,
                                                 PrefillPreview* preview) {

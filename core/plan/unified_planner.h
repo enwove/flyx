@@ -253,6 +253,10 @@ struct UnifiedPlan {
   double exec_ms = 0.0;
   double move_to_decode_ms = 0.0;
   double total_cost_ms = 0.0;
+  // A decode layout's rounds against those of a layout of the experts the heat it was solved for ranks first, layer by
+  // layer (heat_layout_gap): what its own choice costs a round at that heat, which the rent of keeping it for a heat
+  // that moved since (KeptDecodeRent) counts from.
+  double heat_gap_ms = 0.0;
   // Explicit origin, set once at construction and carried by every copy (caches, pass projections): true only for a
   // plan built from PlanRequest::hand_plan_override (all-default rules included), false for every automatic plan
   // (steady decode layout, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner
@@ -398,6 +402,28 @@ RebalanceEval evaluate_mid_decode_rebalance(
     // Physical layers whose rounds bring in the experts they route to (a live expert cache): not priced.
     const std::vector<int>& cache_layers = {});
 
+// Decode layout `plan` against the layout of the same expert counts a layer whose experts are those `heat` ranks first,
+// priced on the heat's own shares (evaluate_mid_decode_rebalance): saving_per_round_ms is what a round on `plan` costs
+// more, swap_cost_ms what moving to that layout costs.
+RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
+                              const KeySet& pageable_keys, int64_t active_ctx,
+                              const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms);
+
+// A decode layout kept for a heat that moved past the one it was solved for (UnifiedPlanner::keep_decode_layout), and
+// what keeping it costs: each round on it pays rate_ms against the layout of the heat as it now is (heat_layout_gap,
+// past the layout's own heat_gap_ms), and that layout would cost swap_ms to move to.  Rent at an earlier rate is in
+// paid_ms.  A ski rental across prompts: the layout is kept while the rent stays below one move, then the next prompt
+// solves and publishes its own layout and the decode layout of the heat after it.
+struct KeptDecodeRent {
+  uint64_t layout_hash = 0;  // 0: no layout kept
+  double rate_ms = 0.0;
+  double swap_ms = 0.0;
+  double paid_ms = 0.0;
+  uint64_t rounds = 0;  // rounds on it at rate_ms
+  double owed_ms() const { return paid_ms + rate_ms * double(rounds); }
+  bool due() const { return layout_hash != 0 && swap_ms > 0.0 && owed_ms() >= swap_ms; }
+};
+
 class UnifiedPlanner {
  public:
   // Solve (or hit cache for) the canonical steady-state 2D decode layout at `post_ctx`.
@@ -414,6 +440,24 @@ class UnifiedPlanner {
 
   // The allocator must still check the complete binding (position, tier inputs, epoch and live budget).
   std::shared_ptr<const UnifiedPlan> active_decode(const PlanRequest& req, uint64_t previous_hash);
+
+  // The decode layout last solved, where it is bound and serves `req` as it is: active (phase 1, its hash and K/V
+  // mode), solved for the decode request of this work's position (a round's rows, the K/V bucket, the session's
+  // geometry, the same session or canonical ones), its walk inside the live budgets.  A prompt's work also needs what
+  // a borrowed layout needs in plan(): no hand plan or chosen shapes, weights in memory, and fewer rows than the first
+  // wide kernel width (min_shape_rows, below which plan() keeps the decode layout) and the session's passes take; and
+  // every weight where a pass reads it as the rounds do (on the device or pinned in host memory, none pageable,
+  // streamed or computed on the CPU, which the prompt's own layout streams through its arena instead).  A prompt pass
+  // run on the bound layout moves nothing; the heat is asked through the layout's rent (KeptDecodeRent): a layout
+  // kept until its rent reached one move takes no prompt.  Null where it does not serve `req`.
+  std::shared_ptr<const UnifiedPlan> bound_decode(const PlanRequest& req) const;
+  // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
+  // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
+  // inputs move again.  Nothing is solved: its rent for the heat as it is (KeptDecodeRent) is priced, a move costing
+  // `publish_overhead_ms` besides its copies and graphs.
+  void keep_decode_layout(const PlanRequest& req, uint64_t previous_hash, std::shared_ptr<const UnifiedPlan> bound,
+                          double publish_overhead_ms);
+  const KeptDecodeRent& kept_decode_rent() const { return kept_; }
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
@@ -436,6 +480,7 @@ class UnifiedPlanner {
   };
   std::array<ManifestAnchor, 5> anchors_;  // exact/indexed decode, one row, width estimate, short pass
   std::shared_ptr<const UnifiedPlan> last_decode_;
+  KeptDecodeRent kept_;
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);

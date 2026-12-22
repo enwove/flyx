@@ -646,6 +646,50 @@ class PrefillPricer {
   HostTierFacts facts_;
 };
 
+// Where a prompt pass of `pass_rows` rows on the decode home (eval_stay_home) keeps a weight the decode layout keeps at
+// `home`: on the device where the session or the decode keeps it there; read in place where the decode reads it so,
+// unless its host copy is pageable (no kernel reads pageable memory in place) or the pass is wider than a round and the
+// weight is a dense layer, or a cold expert group in the variant that streams those (`stream_cold_experts`): the GEMM
+// kernels would read a dense layer once per tile of rows, far below the link's copy rate, and the streamed variant
+// overlaps the experts' copies with the compute where the price says so; streamed through the arena otherwise.
+Keep stay_home_weight_keep(Keep home, ObjectKind kind, bool session_resident, bool pageable, int pass_rows,
+                           bool stream_cold_experts) {
+  if (session_resident || home == Keep::resident) return Keep::resident;
+  const bool streams = pass_rows > FLYX_MAX_ROWS &&
+                       (kind == ObjectKind::dense_weights || (stream_cold_experts && kind == ObjectKind::expert_group));
+  if (home == Keep::host_read && !pageable && !streams) return Keep::host_read;
+  return Keep::streamed;
+}
+
+// Whether a prompt pass of `rows` rows reads every weight of decode layout `d` where its own layout would put it
+// (stay_home_weight_keep, cold experts read in place) and where the decode rounds read it: on the device, or in place
+// from pinned host memory on the GPU.  Then the pass costs what that layout would, short of the publishes; the variant
+// that streams cold experts is the planner's alone (a pass on the decode layout reads them in place).  Not a weight in
+// pageable host memory (the rounds stage those through a buffer of their own, and the group tables hold a placeholder
+// in between), one the CPU computes (the pass would run every row's cold experts there), one streamed (the decode
+// dense ring serves rounds alone), or a dense layer in host memory under a pass wider than a round.
+bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot& st, int rows) {
+  if (!d.manifest) return false;
+  const WalkPlan& wp = d.walk_plan;
+  for (const ResourceObject& o : d.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    const size_t id = size_t(o.id);
+    if (o.id < 0 || id >= wp.keep.size()) return false;
+    const Keep home = wp.keep[id];
+    if (home != Keep::resident && home != Keep::host_read) return false;
+    if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return false;
+    const uint64_t k = object_key_of(o);
+    const bool session_resident = st.session_resident_keys.count(k) != 0;
+    const bool pageable = !session_resident && (st.pageable_weight(k) ||
+                                                (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
+                                                                          : id < wp.host_pageable.size() &&
+                                                                                wp.host_pageable[id]));
+    if (stay_home_weight_keep(home, o.kind, session_resident, pageable, rows, /*stream_cold_experts=*/false) != home)
+      return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPlan& wp, const HandPlanShape& shape,
@@ -762,6 +806,7 @@ void UnifiedPlanner::clear_cache() {
   decode_layout_cache_.clear();
   settled_.clear();
   last_decode_.reset();
+  kept_ = {};
   anchors_ = {};
   wide_cache_.clear();
   kv_geometries_.clear();
@@ -917,7 +962,62 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::active_decode(const PlanReque
   ++decode_layout_cache_hits_;
   it->second.last_use = ++decode_layout_clock_;
   last_decode_ = it->second.plan;
+  if (kept_.layout_hash == last_decode_->layout_hash) ++kept_.rounds;  // a round pays the kept layout's rent
   return last_decode_;
+}
+
+std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanRequest& req) const {
+  if (!last_decode_ || !req.reusable_tree_manifest || !req.bound_model || !req.bound_model->valid() ||
+      !req.amortization.valid())
+    return {};
+  const auto& anchor = anchors_[size_t(last_decode_->kv_indexed)];
+  if (anchor.tree != req.bound_model->tree || anchor.manifest != last_decode_->manifest) return {};
+  if (!req.work.is_decode_round) {
+    const int rows = std::max(req.work.rows, 1);
+    if (req.hand_plan_override || !req.candidate_shapes.empty() || rows >= req.state.min_shape_rows ||
+        (req.state.max_prefill_rows > 0 && rows > req.state.max_prefill_rows) || req.state.weights_on_disk ||
+        !pass_reads_decode_weights(*last_decode_, req.state, rows))
+      return {};
+    // The rounds paid as much for keeping it as moving to the heat's own layout costs: the prompt solves.
+    if (kept_.layout_hash == last_decode_->layout_hash && kept_.due()) return {};
+  }
+  if (req.state.active_phase != 1 || req.state.active_layout_hash != last_decode_->layout_hash ||
+      req.state.active_kv_indexed != last_decode_->kv_indexed ||
+      (req.work.force_kv_indexed && *req.work.force_kv_indexed != last_decode_->kv_indexed))
+    return {};
+  const int64_t end = req.work.post_ctx();
+  const int64_t cap = std::max<int64_t>({req.work.max_ctx, end, 1});
+  const int width = std::max(1, 1 + req.work.round_width);
+  auto mr = decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), last_decode_->kv_indexed);
+  // Another session's request names its own objects: the layout serves it only where its sessions are canonical.
+  const bool same_session = mr.session_id == last_decode_->manifest_req.session_id;
+  mr.session_id = last_decode_->manifest_req.session_id;
+  if (!same_manifest_request(mr, last_decode_->manifest_req) || (!same_session && !anchor.canonical_sessions))
+    return {};
+  const auto b = req.state.decode_budgets.value_or(req.state.budgets);
+  const auto& wr = last_decode_->walk_result;
+  if ((b.device_bytes && walk_device_need(wr) > b.device_bytes) || (b.pinned_bytes && wr.host_peak_bytes > b.pinned_bytes) ||
+      (b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes))
+    return {};
+  return last_decode_;
+}
+
+void UnifiedPlanner::keep_decode_layout(const PlanRequest& req, uint64_t previous_hash,
+                                        std::shared_ptr<const UnifiedPlan> bound, double publish_overhead_ms) {
+  if (!bound || !req.work.is_decode_round || !req.amortization.valid()) return;
+  if (kept_.layout_hash != bound->layout_hash) kept_ = {bound->layout_hash};
+  kept_.paid_ms = kept_.owed_ms();
+  kept_.rounds = 0;
+  kept_.rate_ms = kept_.swap_ms = 0.0;
+  // A live expert cache brings in the experts the rounds route to: the layout's own choice costs them little more.
+  if (!req.state.expert_cache && req.expert_heat && req.speeds && req.speeds->valid()) {
+    const RebalanceEval gap =
+        heat_layout_gap(*bound, *req.expert_heat, *req.speeds, req.state.fixed_host_pageable_keys,
+                        std::max<int64_t>(req.work.post_ctx(), 1), req.estimate_step_work, publish_overhead_ms);
+    kept_.rate_ms = std::max(0.0, gap.saving_per_round_ms - bound->heat_gap_ms);
+    kept_.swap_ms = gap.swap_cost_ms;
+  }
+  store_decode_layout(decode_key(req, req.work.post_ctx(), previous_hash), std::move(bound));
 }
 
 UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache) {
@@ -966,7 +1066,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                            active_ctx >= int64_t(top_idx_spec.min_read_ctx);
 
   if (use_cache) {
-    if (auto it = decode_layout_cache_.find(ckey); it != decode_layout_cache_.end()) {
+    // A layout kept until its rent came due (KeptDecodeRent) is no answer: the heat's own is solved.
+    if (auto it = decode_layout_cache_.find(ckey);
+        it != decode_layout_cache_.end() && !(kept_.due() && it->second.plan->layout_hash == kept_.layout_hash)) {
       ++decode_layout_cache_hits_;
       it->second.last_use = ++decode_layout_clock_;
       last_decode_ = it->second.plan;
@@ -3143,7 +3245,13 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   populate_key_sets(manifest, plan.walk_plan, &plan);
   plan.layout_hash = compute_plan_layout_hash(manifest, plan.walk_plan, plan.shape, plan.phase,
                                               req.state.active_classes_mask, plan.kv_indexed);
+  if (req.expert_heat && req.speeds && req.speeds->valid())
+    plan.heat_gap_ms = heat_layout_gap(plan, *req.expert_heat, *req.speeds, req.state.fixed_host_pageable_keys,
+                                       active_ctx, req.estimate_step_work, 0.0)
+                           .saving_per_round_ms;
   if (use_cache) {
+    // A layout solved for the heat as it is: nothing kept past its heat.
+    kept_ = {};
     auto cached = std::make_shared<const UnifiedPlan>(plan);
     last_decode_ = cached;
     store_decode_layout(ckey, cached);
@@ -3320,35 +3428,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       p.budget_live_ = nullptr;
     }
   } reading(*this, req);
-  const int rows = std::max(req.work.rows, 1);
-  // A short prefill can borrow the *published* layout. Never serve a decode
-  // solve from this shortcut: the next round still uses current heat and prices.
-  if (last_decode_ && req.reusable_tree_manifest && req.bound_model && req.bound_model->valid() &&
-      anchors_[size_t(last_decode_->kv_indexed)].tree == req.bound_model->tree &&
-      req.amortization.valid() && !req.work.is_decode_round && !req.hand_plan_override && req.candidate_shapes.empty() &&
-      rows < req.state.min_shape_rows && (req.state.max_prefill_rows <= 0 || rows <= req.state.max_prefill_rows) &&
-      !req.state.weights_on_disk && req.state.active_phase == 1 &&
-      req.state.active_layout_hash == last_decode_->layout_hash && req.state.active_kv_indexed == last_decode_->kv_indexed &&
-      (!req.work.force_kv_indexed || *req.work.force_kv_indexed == last_decode_->kv_indexed)) {
-    const int64_t end = req.work.post_ctx();
-    const int64_t cap = std::max<int64_t>({req.work.max_ctx, end, 1});
-    const int width = std::max(1, 1 + req.work.round_width);
-    auto mr = decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), last_decode_->kv_indexed);
-    const auto b = req.state.decode_budgets.value_or(req.state.budgets);
-    const auto& wr = last_decode_->walk_result;
-    const auto session = mr.session_id;
-    mr.session_id = last_decode_->manifest_req.session_id;
-    if (same_manifest_request(mr, last_decode_->manifest_req) &&
-        (!b.device_bytes || walk_device_need(wr) <= b.device_bytes) &&
-        (!b.pinned_bytes || wr.host_peak_bytes <= b.pinned_bytes) &&
-        (!b.ram_bytes || wr.host_peak_bytes + wr.private_pageable_bytes <= b.ram_bytes) &&
-        req.state.prev_decode_resident_keys == last_decode_->resident_keys) {
-      // Only query the existing placement. A real decode bind must solve for the new session.
-      const auto& anchor = anchors_[size_t(last_decode_->kv_indexed)];
-      if (anchor.manifest == last_decode_->manifest && (session == mr.session_id || anchor.canonical_sessions)) {
-        auto borrowed = plan_request(req, last_decode_.get());
-        if (borrowed.ok) return borrowed;
-      }
+  // A short prefill can borrow the *published* layout, priced with the residents it was solved with.  A decode solve
+  // never does: a decode layout to publish is solved with the current heat and prices.
+  if (!req.work.is_decode_round) {
+    if (const auto bound = bound_decode(req); bound && req.state.prev_decode_resident_keys == bound->resident_keys) {
+      auto borrowed = plan_request(req, bound.get());
+      if (borrowed.ok) return borrowed;
     }
   }
   return plan_request(req, nullptr);
@@ -3831,10 +3916,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // compute whenever the cost model prefers streaming over serial in-place reads.
     auto run_stay_variant = [&](bool stream_cold_experts, UnifiedPlan* out_cand, PrefillQuote* out_quote,
                                 bool* saw_host_read_expert) -> bool {
-      auto streams_in_pass = [&](ObjectKind kind) {
-        return dense_streams &&
-               (kind == ObjectKind::dense_weights || (stream_cold_experts && kind == ObjectKind::expert_group));
-      };
       WalkPlan base_swp = floor_plan(sm);
       base_swp.pull_ahead = 1;
       base_swp.stage_ahead = 0;
@@ -3852,17 +3933,19 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           const bool is_pg = !is_sess_res && (req.state.pageable_weight(k) ||
               (direct ? id < home_wp.host_tier.size() && home_wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
                       : pageable_by_key(k)));
-          if (is_sess_res || (direct ? home_wp.keep[id] == Keep::resident : decode_plan.resident_keys.count(k))) {
-            base_swp.keep[id] = Keep::resident;
+          const Keep home_keep = direct                                 ? home_wp.keep[id]
+                                 : decode_plan.resident_keys.count(k)  ? Keep::resident
+                                 : decode_plan.host_read_keys.count(k) ? Keep::host_read
+                                                                       : Keep::streamed;
+          base_swp.keep[id] =
+              stay_home_weight_keep(home_keep, o.kind, is_sess_res, is_pg, stay_pass, stream_cold_experts);
+          if (base_swp.keep[id] == Keep::resident) {
             base_swp.ownership[id] = OwnershipPolicy::single_copy;
             base_res_weight_bytes += o.bytes;
-          } else if (!is_pg && !streams_in_pass(o.kind) &&
-                     (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
-            base_swp.keep[id] = Keep::host_read;
+          } else if (base_swp.keep[id] == Keep::host_read) {
             base_swp.ownership[id] = OwnershipPolicy::single_copy;
             if (saw_host_read_expert && o.kind == ObjectKind::expert_group) *saw_host_read_expert = true;
           } else {
-            base_swp.keep[id] = Keep::streamed;
             base_swp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
           }
           if (is_pg && base_swp.keep[id] != Keep::host_read) {
@@ -4003,8 +4086,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           trim_ids.pop_back();
           if (packed(id)) used -= aligned(sm.objects[id].bytes);
           const bool pageable = swp.host_pageable[id] != 0;
-          const bool streams = pageable || streams_in_pass(sm.objects[id].kind);
-          swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
+          swp.keep[id] = stay_home_weight_keep(Keep::host_read, sm.objects[id].kind, false, pageable, stay_pass,
+                                               stream_cold_experts);
+          const bool streams = swp.keep[id] == Keep::streamed;
           swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
           if (!streams && saw_host_read_expert && sm.objects[id].kind == ObjectKind::expert_group) {
             *saw_host_read_expert = true;
@@ -4074,8 +4158,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
               const uint8_t src =
                   size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
               const bool has_pinned_host = !pageable && src != kMoveInDeviceOnly;
-              const bool use_host_read = has_pinned_host && !streams_in_pass(o.kind);
-              swp.keep[sid] = use_host_read ? Keep::host_read : Keep::streamed;
+              // Read in place from its pinned host copy where the pass may (stay_home_weight_keep), else streamed.
+              swp.keep[sid] = has_pinned_host ? stay_home_weight_keep(Keep::host_read, o.kind, false, false, stay_pass,
+                                                                      stream_cold_experts)
+                                              : Keep::streamed;
+              const bool use_host_read = swp.keep[sid] == Keep::host_read;
               swp.ownership[sid] =
                   use_host_read ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
               if (use_host_read && saw_host_read_expert && o.kind == ObjectKind::expert_group) {
@@ -5418,6 +5505,36 @@ bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
     ++matched;
   }
   return matched == in_a.size();
+}
+
+RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
+                              const KeySet& pageable_keys, int64_t active_ctx,
+                              const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms) {
+  if (!plan.ok || !plan.manifest || plan.layers.empty()) return {};
+  UnifiedPlan ranked;
+  ranked.ok = true;
+  ranked.manifest = plan.manifest;
+  ranked.shape = plan.shape;
+  ranked.layers = plan.layers;
+  RouterHits shares;
+  std::vector<int> order;
+  for (LayerResidency2D& l : ranked.layers) {
+    const int p = l.physical_layer, n = l.total_experts;
+    if (p < 0 || n <= 0) continue;
+    std::vector<uint64_t>& counts = shares[p];
+    if (counts.empty()) {
+      counts.resize(size_t(n));
+      for (int e = 0; e < n; ++e) counts[size_t(e)] = uint64_t(std::llround(heat.expert_share(p, e, n) * 1e6));
+    }
+    const size_t keep = std::min(l.resident_expert_ids.size(), size_t(n));
+    if (keep == 0) continue;
+    order.resize(size_t(n));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[size_t(a)] > counts[size_t(b)]; });
+    l.resident_expert_ids.assign(order.begin(), order.begin() + std::ptrdiff_t(keep));
+  }
+  return evaluate_mid_decode_rebalance(plan.layers, ranked, shares, speeds, pageable_keys, active_ctx,
+                                       estimate_step_work, 0.0, 0.0, publish_overhead_ms, 0.0);
 }
 
 }  // namespace flyx::plan
