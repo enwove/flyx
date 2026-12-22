@@ -3709,6 +3709,53 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
 
       if (!stay_fits) return false;
+      // Mirror solve_decode_layout: when the decode layout kept host mirrors for resident movable weights
+      // (`keep_host_for_streaming`), preserve that ownership on stay-home prefill whenever pinned and host RAM
+      // budgets still hold it, rather than flipping those weights to `single_copy` on Prompt 1 and forcing
+      // Step C to tear down and cuMemUnmap GiBs of pinned host backing inside Prompt 1's TTFT.
+      if (home_m && !home_wp.ownership.empty() && req.state.host_tiers_fixed && sb.pinned_bytes > 0) {
+        std::unordered_set<uint64_t> home_dual_keys;
+        bool built_dual_keys = false;
+        auto home_keeps_host = [&](size_t sid, uint64_t key) -> bool {
+          if (sid < home_m->objects.size() && sid < home_wp.ownership.size() &&
+              home_m->objects[sid].id == sm.objects[sid].id && object_key_of(home_m->objects[sid]) == key) {
+            return home_wp.ownership[sid] == OwnershipPolicy::keep_host_for_streaming;
+          }
+          if (!built_dual_keys) {
+            built_dual_keys = true;
+            for (size_t hi = 0; hi < home_m->objects.size() && hi < home_wp.ownership.size(); ++hi) {
+              if (home_wp.ownership[hi] == OwnershipPolicy::keep_host_for_streaming &&
+                  is_weight_kind(home_m->objects[hi].kind)) {
+                home_dual_keys.insert(object_key_of(home_m->objects[hi]));
+              }
+            }
+          }
+          return home_dual_keys.count(key) != 0;
+        };
+        WalkPlan keep_wp = swp;
+        if (keep_wp.moves_off_device_in_other_phase.size() != sm.objects.size()) {
+          keep_wp.moves_off_device_in_other_phase.assign(sm.objects.size(), 0);
+        }
+        bool any_kept = false;
+        for (const ResourceObject& o : sm.objects) {
+          const size_t id = size_t(o.id);
+          if (!is_weight_kind(o.kind) || keep_wp.keep[id] != Keep::resident) continue;
+          if (keep_wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming) continue;
+          const uint64_t k = object_key_of(o);
+          if (req.state.session_resident_keys.count(k) != 0) continue;
+          if (!home_keeps_host(id, k)) continue;
+          keep_wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+          keep_wp.moves_off_device_in_other_phase[id] = 1;
+          any_kept = true;
+        }
+        if (any_kept) {
+          WalkResult keep_wr = walk(sm, keep_wp, swopt);
+          if (fits_stay(keep_wr)) {
+            swp = std::move(keep_wp);
+            swr = std::move(keep_wr);
+          }
+        }
+      }
       const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
       UnifiedPlan cand;
       cand.ok = true;

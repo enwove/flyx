@@ -2135,6 +2135,35 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
                m->paged->device_pool().free_bytes() > 0) {
       m->paged->device_pool().trim(0);
     }
+    // Reclaim single-copy host spans freed by bind_active_class_objects() outside Request 1's TTFT:
+    // enter_decode()/enter_prefill() ran before bind populated newly-resident single-copy objects and
+    // released their host backing into HostSpanPool. On load (session_id == 0) return those one-time
+    // load-staging granules immediately; on live sessions trim only when created bytes exceed the live
+    // pinned ceiling / warm pool cap so warm phase-switch handles are retained.
+    if (m->paged && m->paged->objects().pinned_span_idle_bytes() > 0) {
+      if (plan->session_id == 0) {
+        m->paged->trim_host_pool_reclaiming(0);
+      } else {
+        const size_t cur_outside_pin = m->paged->transfer_engine().total_accounted_pinned_bytes();
+        const size_t plan_pin_cap = (plan->pinned_peak_bytes > 0) ? size_t(plan->pinned_peak_bytes)
+                                                                  : std::numeric_limits<size_t>::max();
+        const size_t warm_pin_cap =
+            (plan_pin_cap < std::numeric_limits<size_t>::max())
+                ? std::max(plan_pin_cap, m->paged->reserved_host_pool_bytes())
+                : std::numeric_limits<size_t>::max();
+        const size_t tight_pin_cap = std::min(live_pinned_ceiling, warm_pin_cap);
+        const size_t tight_pool_cap =
+            (tight_pin_cap < std::numeric_limits<size_t>::max())
+                ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
+                : std::numeric_limits<size_t>::max();
+        if (tight_pool_cap < std::numeric_limits<size_t>::max() &&
+            m->paged->host_pool().created_bytes() > tight_pool_cap) {
+          const size_t active_lent = m->paged->active_host_lent_bytes();
+          const size_t keep_idle = tight_pool_cap > active_lent ? (tight_pool_cap - active_lent) : 0;
+          m->paged->trim_host_pool_reclaiming(keep_idle);
+        }
+      }
+    }
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose) {
       const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

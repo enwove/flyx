@@ -1275,6 +1275,43 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
           "stay-home stream experts: keeps host_read when mapped beats H2D (res=" + std::to_string(res) +
               ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
   }
+
+  // 4. Stay-home prefill preserves decode's keep_host_for_streaming on resident movable weights when
+  //    host_tiers_fixed is set and pinned/RAM budgets fit (avoiding Prompt 1 Step C host-backing teardown).
+  {
+    UnifiedPlanner keep_planner;
+    PlanRequest kdr = dr;
+    kdr.state.host_tiers_fixed = true;
+    kdr.state.single_copy_experts = false;
+    const UnifiedPlan kdec = keep_planner.solve_decode_layout(kdr, kdr.work.post_ctx(), /*use_cache=*/false);
+    check(kdec.ok && kdec.manifest, "stay-home dual-copy preserve: decode layout ok: " + kdec.error);
+    int dec_dual_res = 0;
+    for (const auto& o : kdec.manifest->objects) {
+      if (o.kind == ObjectKind::dense_weights && kdec.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+          kdec.walk_plan.ownership[size_t(o.id)] == OwnershipPolicy::keep_host_for_streaming) {
+        ++dec_dual_res;
+      }
+    }
+    check(dec_dual_res > 0, "stay-home dual-copy preserve: decode keeps dual-copy dense mirrors");
+    PlanRequest kpr = kdr;
+    kpr.state.decode_budgets = kdr.state.budgets;
+    kpr.state.weights_on_disk = false;
+    kpr.work.is_decode_round = false;
+    kpr.work.rows = 8;
+    kpr.work.pos_begin = 0;
+    const UnifiedPlan kpf = keep_planner.plan(kpr);
+    check(kpf.ok && kpf.manifest, "stay-home dual-copy preserve: prefill plan ok: " + kpf.error);
+    int pf_dual_res = 0, pf_single_res = 0;
+    for (const auto& o : kpf.manifest->objects) {
+      if (o.kind == ObjectKind::dense_weights && kpf.walk_plan.keep[size_t(o.id)] == Keep::resident) {
+        if (kpf.walk_plan.ownership[size_t(o.id)] == OwnershipPolicy::keep_host_for_streaming) ++pf_dual_res;
+        else ++pf_single_res;
+      }
+    }
+    check(pf_dual_res == dec_dual_res && pf_single_res == 0,
+          "stay-home dual-copy preserve: prefill retains decode dual-copy ownership (dual=" +
+              std::to_string(pf_dual_res) + ", single=" + std::to_string(pf_single_res) + ")");
+  }
 }
 
 }  // namespace
