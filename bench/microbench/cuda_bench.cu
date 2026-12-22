@@ -4748,8 +4748,8 @@ int main(int argc, char** argv) {
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
                 "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|stack|group|mma|host_read|stream|graphs|paging|"
-                "granules|sample|"
-                "mt|qsa|planes|planes4\n");
+                "sample|"
+                "mt|qsa|planes|planes4|granules\n");
     return 2;
   }
   return 0;
