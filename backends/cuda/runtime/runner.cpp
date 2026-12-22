@@ -231,14 +231,15 @@ bool ensure_checkpoint_block(flyx_seq* s, int c, size_t block, int pos, bool may
   const size_t bytes = checkpoint_block_bytes(s, c, block, positions);
   flyx_seq::CkpBlock got;
   got.positions = bytes == checkpoint_block_bytes(s, c, block, INT_MAX) ? INT_MAX : positions;
+  BlockPick pick;
   if (bytes > 0) {
     std::vector<int> fits;
     for (const flyx_seq::CkpBlock& b : spare) fits.push_back(b.positions);
     size_t spare_bytes = 0;
     for (const auto& kind : s->ckp_spare)
       for (const flyx_seq::CkpBlock& b : kind) spare_bytes += b.bytes;
-    const BlockPick pick = pick_checkpoint_block(fits, pos, bytes, s->ckp_pinned, spare_bytes, own.bytes,
-                                                 size_mul(FLYX_CHECKPOINTS, s->ckp_slot_bytes), may_wait);
+    pick = pick_checkpoint_block(fits, pos, bytes, s->ckp_pinned, spare_bytes, own.bytes,
+                                 size_mul(FLYX_CHECKPOINTS, s->ckp_slot_bytes), may_wait);
     if (pick.spare >= 0) {
       got = spare[size_t(pick.spare)];
       spare.erase(spare.begin() + pick.spare);
@@ -268,6 +269,8 @@ bool ensure_checkpoint_block(flyx_seq* s, int c, size_t block, int pos, bool may
   if (own.at) spare.push_back(own);
   own = got;
   if (own.at) {
+    // Sync s->st before host memset on a reused kBlockNow spare (in-flight DMA); late_ahead (block >= kBlockNow + 1) has no zeroed buffers.
+    if (pick.spare >= 0 && block == kBlockNow) sync_stream(s);
     size_t off = 0;
     checkpoint_buffers(s, c, own.positions, [&](size_t in, auto*& at, size_t n, bool zeroed) {
       if (in != block) return;
