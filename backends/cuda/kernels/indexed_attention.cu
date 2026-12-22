@@ -10,7 +10,10 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/qsa.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/qsa_store.cuh"
 
 namespace flyx::cuda {
@@ -4088,9 +4091,12 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
                             const float* gate, int ld, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part, int max_splits, bool prefill_tc,
                             const int* group_to_slot, KvRef far, QsaExactWindow exact_win, int decode_tc_parts,
-                            const Launch* L, bool stage_q8) {
+                            const Launch* L, bool stage_q8, int total_rows) {
   using kv_storage::KvFormat;
   if (n <= 0) return;
+  if (first < 0 || total_rows < 0 || (total_rows > 0 && first + n > total_rows))
+    throw std::invalid_argument("qsa_selected_attention: invalid tile range [first, first + n) for total_rows");
+  const int eff_rows = total_rows > 0 ? total_rows : first + n;
   const KvFormat fmt = kv.format();
   if (far.k && far.format() != fmt)
     throw std::logic_error("flyx-cuda: QSA far buffer K/V format mismatch");
@@ -4103,11 +4109,12 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     // stays scratch where the union kernel writes the 8 bits directly).
     Out q8{nullptr, nullptr, nullptr, nullptr};
     if (stage_q8) {
-      if (!L || hd % 32 != 0 || first + n <= FLYX_MAX_ROWS || opts(*L).act_group > 32 || opts(*L).act_fp4 != 0)
+      if (!L || L->round_rows || hd % 32 != 0 || eff_rows <= FLYX_MAX_ROWS || opts(*L).act_group > 32 ||
+          opts(*L).act_fp4 != 0)
         throw std::invalid_argument(
             "qsa_selected_attention: a prompt pass's Q8 output needs a Launch, hd % 32 == 0, more than "
             "FLYX_MAX_ROWS rows and k_stage_q8's groups of 32");
-      q8 = split_out(*L, first + n, nh * hd, true);
+      q8 = split_out(*L, eff_rows, nh * hd, true);
     }
     const int union_option = L ? opts(*L).qsa_union : kQsaUnionAuto;
     if (fmt == KvFormat::nvfp4)
@@ -4130,7 +4137,7 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     if (!L || splits <= 1 || hd % 32 != 0 || hd > 256)
       throw std::invalid_argument(
           "qsa_selected_attention: Q8 staging requires Launch, splits > 1, hd % 32 == 0, and hd <= 256");
-    combine_out = split_out(*L, first + n, nh * hd, true);
+    combine_out = split_out(*L, eff_rows, nh * hd, true);
   }
   const int step = splits > 1 ? FLYX_MAX_ROWS : n;
   // The tensor cores where asked (rows_mma) and the kernel takes the shape, except over a rounded host store: the
@@ -4191,7 +4198,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
     }
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
-                             prefill_tc, nullptr, {}, {}, decode_tc_parts, L, stage_q8);
+                             prefill_tc, nullptr, {}, {}, decode_tc_parts, L, stage_q8, rows);
       continue;
     }
     QsaExactWindow ew{};
@@ -4208,7 +4215,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
       const int* rows_selected = selected + size_t(at) * ix.keep;
       qsa_prepare(*qsa, rows_selected, first + at, m, rows, kv, p, tree, st);
       qsa_selected_attention(ix, rows_selected, q, kv, nh, nkv, hd, gate, ld, out, first + at, m, p, tree, st, part,
-                             max_splits, prefill_tc, qsa->map, qsa->spill, ew, decode_tc_parts, L, stage_q8);
+                             max_splits, prefill_tc, qsa->map, qsa->spill, ew, decode_tc_parts, L, stage_q8, rows);
     }
   }
 }

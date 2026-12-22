@@ -79,6 +79,12 @@ struct LoopContext {
 // keys) plus every allocator-owned field (PlanAllocator::fill_snapshot), each written once.
 plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work);
 
+// The single producer of a PlanRequest: the context's prices, expert heat, CPU paths and callbacks, the work, and the
+// bound session (null: none), whose K/V geometry sizes every manifest.  A hand plan overrides prompt passes alone.
+// `state` is left empty: the caller's (snapshot_runtime_state's as a rule), like anything one solve alone asks for.
+plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
+                                    const plan::WorkBatch& work);
+
 // Diagnostic constraints apply only to this solve. An empty preview uses the production search.
 struct PrefillPreview {
   int max_sub_rows = 0;

@@ -235,7 +235,7 @@ bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks)
 }
 
 Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given) {
-  constexpr int kMma = 0, kQ8 = 2;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (kernels.cuh, not CUDA-free)
+  constexpr int kMma = 0, kQ8 = 2;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (launchers/options.cuh, not CUDA-free)
   Nvfp4Decode c;
   c.rounds = rounds_given >= 0 ? rounds_given : nvfp4_file ? kQ8 : kMma;
   c.exact_situ = situ_exact_given >= 0 ? situ_exact_given != 0 : nvfp4_file && c.rounds == kQ8;

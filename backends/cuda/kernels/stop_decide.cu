@@ -7,7 +7,8 @@
 // prefix that pays: the policy's costs are whole rounds', so two checkpoints differ by their draft steps too, which a
 // stop has already paid.
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/sampling.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 namespace {

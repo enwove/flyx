@@ -2,7 +2,8 @@
 // Builds without sm_120: no MXFP8 inputs for MXFP4 experts (moe_mxfp4_mxfp8.cu needs sm_120a).
 #include <cstdlib>
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

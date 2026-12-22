@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Hyper-Connection launchers of fused prefill passes (more than FLYX_MAX_ROWS rows, never a round): the streams in
 // bf16 (ResState::hc_wide16, regions/layers.cpp hc_wide16_pass), one CTA a row for the scatter + per-stream norm, and
-// a prefill MoE's sum folded into the scatter after it.  Kept outside kernels.cuh so only the translation units that
-// use them include it (hyper_connection.cu, ple.cu, gemm_q8_tma.cu, regions/layers.cpp, regions/plan.cpp).
+// a prefill MoE's sum folded into the scatter after it.  Kept outside launchers/hyper_connection.cuh so only the
+// translation units that use them include it (hyper_connection.cu, ple.cu, gemm_q8_tma.cu, regions/layers.cpp,
+// regions/plan.cpp).
 //
 // The streams in bf16: wide16 is [rows][streams][hidden] bf16 values from RowBufs::hc_wide's first byte (half the
 // floats it holds).  A value is rounded to bf16 once where it is written (EXPAND's copy, SCATTER's sum, PLE's
@@ -12,7 +13,8 @@
 
 #include <cuda_fp16.h>
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/hyper_connection.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

@@ -82,6 +82,29 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   return dst;
 }
 
+// What UnifiedPlanner::active_decode reads of a request beside its state: enough to find the active decode layout, with
+// none of the callbacks copied that a steady round would not call.
+plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
+                                        const plan::WorkBatch& work) {
+  plan::PlanRequest req;
+  req.bound_model = bound_model;
+  req.speeds = ctx.speeds;
+  req.expert_heat = ctx.expert_heat;
+  req.work = work;
+  req.dense_cpu_fits = ctx.dense_cpu_fits;
+  return req;
+}
+
+// The rest of make_plan_request's: what a solve needs beyond that.
+void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
+  req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
+  req->reusable_tree_manifest = ctx.reusable_tree_manifest;
+  req->estimate_step_work = ctx.estimate_step_work;
+  req->budget_for_shape = ctx.budget_for_shape;
+  req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
+  req->model_name = ctx.model_name;
+}
+
 struct PrefillBudgetScopeGuard {
   const std::function<void(bool)>& set_scope;
   bool entered = false;
@@ -116,6 +139,13 @@ plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const 
   // A prompt's solve prices with the host-tier facts its bind projects with (copied); a decode round copies none.
   if (ctx.allocator) ctx.allocator->fill_snapshot(&state, /*include_prefill_facts=*/!work.is_decode_round);
   return state;
+}
+
+plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
+                                    const plan::WorkBatch& work) {
+  plan::PlanRequest req = active_decode_request(ctx, bound_model, work);
+  complete_plan_request(ctx, &req);
+  return req;
 }
 
 void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::SessionBinding& session) {
@@ -204,13 +234,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
   sync_session(work, &bound_model_.session);
   drain_feedback(/*decode_round=*/true);
 
-  plan::PlanRequest preq;
-  preq.work = work;
-  preq.bound_model = &bound_model_;
-  preq.speeds = ctx_.speeds;
-  preq.expert_heat = ctx_.expert_heat;
-  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
-
+  plan::PlanRequest preq = active_decode_request(ctx_, &bound_model_, work);
   const bool reused_light = matches_steady_decode(work);
   if (reused_light) {
     preq.state = steady_decode_.light_state;
@@ -263,8 +287,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
 
   // Stage 1: Read-only snapshot of live RuntimeState (current weights/KV layout + real VRAM/Pinned/RAM budgets).
   // Stage 2: Unified 2D offload planner — min [ move(R_cur -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ].
-  plan::PlanRequest preq;
-  preq.work = work;
+  plan::PlanRequest preq = active_decode_request(ctx_, &bound_model_, work);
   // A prompt's split: the solve prices and Stage 2b binds one split, so seq_limits any split of the solve may read are
   // read here, at most once, before the solve, and frozen into the work both see; none is read after the solve, and a
   // decode round reads none.  Inputs that do not describe the work's rows are refused before anything is solved.
@@ -278,10 +301,6 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     }
     if (!in.limits && read_limits && split_may_read_limits(in)) in.limits = read_limits();
   }
-  preq.bound_model = &bound_model_;
-  preq.speeds = ctx_.speeds;
-  preq.expert_heat = ctx_.expert_heat;
-  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
 
   // Borrow only for a launch. Preview, metrics and general callers require a complete owning result.
   // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which copies session_resident_keys_,
@@ -338,14 +357,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     snapshot_taken = true;
   }
   const plan::RuntimeStateSnapshot& state = preq.state;
-  const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
-  preq.build_manifest = build_manifest;
-  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
-  preq.estimate_step_work = ctx_.estimate_step_work;
-  preq.budget_for_shape = ctx_.budget_for_shape;
-  preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
-  preq.model_name = ctx_.model_name;
+  complete_plan_request(ctx_, &preq);
 
   if (preview) {
     preview->evaluated_shapes.clear();
@@ -409,7 +422,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
 
   // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
-  auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, build_manifest);
+  auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, preq.build_manifest);
   areq.pass_shape = out.bound_shape;
   const double t_alloc0 = os::now_ms();
   out.allocated = ctx_.allocator->prepare(areq);
@@ -513,21 +526,10 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
   if (preview_heat.version() == version) return {};
 
-  const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
-
-  plan::PlanRequest preq;
-  preq.bound_model = &bound_model_;
+  plan::PlanRequest preq = make_plan_request(ctx_, &bound_model_, work);
   preq.state = snapshot_runtime_state(ctx_, work);
   const plan::RuntimeStateSnapshot& state = preq.state;
-  preq.speeds = ctx_.speeds;
   preq.expert_heat = &preview_heat;
-  preq.work = work;
-  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
-  preq.build_manifest = build_manifest;
-  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
-  preq.estimate_step_work = ctx_.estimate_step_work;
-  preq.budget_for_shape = ctx_.budget_for_shape;
-  preq.model_name = ctx_.model_name;
 
   const int64_t post_ctx = work.post_ctx();
   const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);

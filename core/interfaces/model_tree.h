@@ -121,7 +121,7 @@ inline const SessionKvGeometry* bound_kv_geometry(const ManifestRequest& req) {
 }
 
 // Per-visit K/V cache (exact K/V, linear for global layers or ring-buffered for sliding-window layers, with optional
-// sink prefix and ring_pad matching KvRef::slot_of in backends/cuda/kernels/kernels.cuh:955-959).
+// sink prefix and ring_pad matching KvRef::slot_of in backends/cuda/kernels/launchers/kv.cuh).
 //
 // Sizes.  Bound (the request carries a SessionKvGeometry with a kv_cap): a linear cache and the packed 2-bit draft hold
 // kv_cap positions, and a window cache's ring is the backend's swa_ring_slots, window_ring_slots(window, sink,

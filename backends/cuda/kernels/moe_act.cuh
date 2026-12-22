@@ -1,14 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// An MoE block's activation of its experts' gate and up values (kernels.cuh MoeAct), for every expert kernel.
+// An MoE block's activation of its experts' gate and up values (launchers/moe.cuh MoeAct), for every expert kernel.
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
 // SiTU of gate value g and up value u with its betas (beta > 0), else SwiGLU: the activation of the expert kernels'
-// instances without a MoeAct (kernels.cuh moe_act_base; moe_situ_beta and moe_situ_linear_beta give a MoeAct's betas).
+// instances without a MoeAct (moe.cuh moe_act_base; moe_situ_beta and moe_situ_linear_beta give a MoeAct's betas).
 __device__ __forceinline__ float situ_val(float g, float u, float beta, float linear_beta) {
   if (beta > 0.f) {
     const float act = beta * tanhf(g / beta) * sigm(g);
@@ -18,7 +19,7 @@ __device__ __forceinline__ float situ_val(float g, float u, float beta, float li
   return silu(g) * u;
 }
 
-// mact's activation (kernels.cuh MoeAct) of expert e's gate value g and up value u at column col of I, its biases
+// mact's activation (launchers/moe.cuh MoeAct) of expert e's gate value g and up value u at column col of I, its biases
 // added first where it has them; SITU with no beta is SWIGLU; RELU2 (an expert with no gate) takes its up as g.
 __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float u, int e, int col, int I) {
   // The biases in roundings of their own, as moe_act_rows adds them to the stored rows: a caller's product (an NVFP4

@@ -11,14 +11,18 @@
 #include <string>
 
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
 inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
-// The launch's scratch (aborts when it has none); its options: opts (kernels.cuh).
+// The launch's scratch (aborts when it has none; its members: launchers/scratch.cuh); its options: opts
+// (launchers/options.cuh).
 const Scratch& scratch(const Launch& L);
+// Whether the launch's options turn programmatic dependent launch on (KernelOptions::pdl): asked here so that a kernel
+// that reads no option of its own is not rebuilt with every new one.
+bool pdl_on(const Launch& L);
 // Aborts with a message when n elements do not fit (a sizing bug in the backend, not a condition to recover from).
 void check_fits(size_t n, size_t cap, const char* what);
 // Where a fused producer leaves `rows` rows of K values for gemm_presplit / gemm_fp4_presplit.
@@ -158,7 +162,7 @@ void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, di
 template <class... KArgs, class... Args>
 void launch_dependent_carved(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, int carveout,
                              const Launch& L, Args... args) {
-  launch_dependent_if(opts(L).pdl, kernel, grid, block, smem, carveout, L.st, args...);
+  launch_dependent_if(pdl_on(L), kernel, grid, block, smem, carveout, L.st, args...);
 }
 
 template <class... KArgs, class... Args>

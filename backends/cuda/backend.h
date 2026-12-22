@@ -10,7 +10,7 @@
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
 //                       plans: which blocks the kernels take, lower() and running a plan (plan.cpp)
-// The kernels they launch are declared in kernels/kernels.cuh (built by nvcc into a static library).
+// The kernels they launch are declared in kernels/launchers/ (built by nvcc into a static library).
 #pragma once
 
 #include <algorithm>
@@ -801,7 +801,7 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
-    uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights relayout)
+    uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights or K/V relayout)
     uint64_t expert_base_epoch = 0;           // non-zero when a direct paged group loop baked host group bases
     DraftGroups drafted{};  // run_batch's of the round it holds (a graph of a whole round: its drafting too)
     std::vector<signed char> kernels{};  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
@@ -1887,6 +1887,55 @@ struct flyx_seq {
   size_t paged_strata_vmm_bytes = 0;
   int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
+  // Last decode-synced paged K/V, kv_draft, pageable-fetcher, strata-scratch, and ShortConv bindings on this sequence.
+  // Updated ONLY inside sync_paged_kv_pointers (never by prefill's rebind_step_kv_pointers or
+  // restore_fixed_kv_pointers), mirroring PagedWeightsState::last_decode_dense_bases so prefill pointer rebinds cannot
+  // hide residency or pool transitions from CUDA graph invalidation (m->opened_epoch / s->n_tree_kv).
+  struct PagedKvSyncState {
+    struct KvEntry {
+      const void* k = nullptr;
+      const void* v = nullptr;
+      const float* ks = nullptr;
+      const float* vs = nullptr;
+      bool paged_kv_host_read = false;
+      const uint32_t* kq = nullptr;
+      const uint32_t* vq = nullptr;
+      const __half2* kqs = nullptr;
+      const __half2* vqs = nullptr;
+      bool paged_draft_host_read = false;
+      bool pageable = false;
+      int device_positions = 0;
+      int page_ring_base = 0;
+      int page_ring = 0;
+      int page_safe = 0;
+      const uint8_t* k_page = nullptr;
+      const uint8_t* v_page = nullptr;
+      const float* ks_page = nullptr;
+      const float* vs_page = nullptr;
+      const flyx::cuda::PageGatherCtx* page_ctx = nullptr;
+      const flyx::cuda::PageGatherReq* page_req_host = nullptr;
+      const flyx::cuda::PageGatherReq* page_req_dev = nullptr;
+      const int32_t* page_miss_count_host = nullptr;
+      const int32_t* page_miss_count_dev = nullptr;
+      const int32_t* page_miss_map = nullptr;
+      const uint8_t* page_bounce_kv_host = nullptr;
+      const uint8_t* page_bounce_kv_dev = nullptr;
+      const float* page_bounce_scale_host = nullptr;
+      const float* page_bounce_scale_dev = nullptr;
+      int page_max_misses = 0;
+      bool operator==(const KvEntry&) const = default;
+    };
+    bool valid = false;
+    std::vector<KvEntry> kv;
+    std::vector<const float*> sconv_wins;
+    const flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;
+    std::vector<int> page_layers;
+    const uint8_t* paged_strata_buf = nullptr;
+    size_t paged_strata_buf_bytes = 0;
+    int strata_rows = 0;
+    bool operator==(const PagedKvSyncState&) const = default;
+  };
+  PagedKvSyncState paged_kv_sync;
   // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /
   // group_scales, plain-arena linear KvBuf planes > 1 VMM granule): VA reserved once at seq_new, committed on
   // demand as position grows and tail-unmapped on reset/rewind/restore/teardown.

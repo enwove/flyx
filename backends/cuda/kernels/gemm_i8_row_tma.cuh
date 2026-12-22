@@ -2,12 +2,12 @@
 // Per-row INT8 prefill GEMM (sm_120a, gemm_i8_row_tma.cu): y = A W^T with one float32 scale a row of A and one a row
 // of W, so the whole of K adds up exactly in int32 on the tensor cores and each output is scaled once in the epilogue;
 // and the kernels that put A and W in that form (from Q8_0's codes and scales, or from float32 rows).  Not wired into
-// any pass yet: kept apart from kernels.cuh so its users alone rebuild.
+// any pass yet: kept apart from launchers/gemm.cuh so its users alone rebuild.
 #pragma once
 
 #include <cstdint>
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
