@@ -2202,6 +2202,27 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   check(full.layout.max_ctx == max_ctx && split_at_kv_gpu(full.layout) && full.size.qsa_prompt_bytes > 0,
         "the full QSA session holds 8192 positions and reads those past --kv-gpu 6144 from host memory (capacity " +
             std::to_string(full.layout.max_ctx) + ", device " + std::to_string(least_device(full.layout)) + ")");
+  check(full.size.rows_cap == opt.prefill_chunk,
+        "explicit --prefill-chunk keeps its rows_cap on hosted QSA (got " + std::to_string(full.size.rows_cap) + ")");
+  {
+    auto auto_opt = opt;
+    auto_opt.prefill_chunk = 0;  // default load (256-row base plan): hosted QSA derives wider rows_cap from kv_gpu
+    Engine auto_eng;
+    load_or_throw(auto_eng, moe, auto_opt, "QSA: default prefill_chunk with --kv-gpu 6144");
+    const auto auto_full = auto_eng.full_session();
+    check(auto_full.size.qsa_prompt_bytes > 0 && auto_full.size.rows_cap == 2048,
+          "hosted QSA without explicit --prefill-chunk derives a 2048-row cap from --kv-gpu 6144 (got " +
+              std::to_string(auto_full.size.rows_cap) + ")");
+    // Smaller --kv-gpu 512 caps rows_cap at 512 so the tail never outgrows the KV device budget.
+    auto small_kv_opt = auto_opt;
+    small_kv_opt.kv_gpu = 512;
+    Engine small_kv_eng;
+    load_or_throw(small_kv_eng, moe, small_kv_opt, "QSA: default prefill_chunk with --kv-gpu 512");
+    const auto small_kv_full = small_kv_eng.full_session();
+    check(small_kv_full.size.qsa_prompt_bytes > 0 && small_kv_full.size.rows_cap == 512,
+          "hosted QSA with --kv-gpu 512 caps rows_cap at 512 (got " +
+              std::to_string(small_kv_full.size.rows_cap) + ")");
+  }
   // 5120 lies within the device split: a shorter layout would drop the host QSA rounding, so the full plan returns.
   const auto small = plain.plan_for_capacity(within_split);
   check(small.layout.max_ctx == max_ctx && split_at_kv_gpu(small.layout) && small.size.qsa_prompt_bytes > 0,
