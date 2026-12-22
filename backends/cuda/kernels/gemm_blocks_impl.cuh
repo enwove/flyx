@@ -16,6 +16,11 @@
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
+#include "backends/cuda/kernels/launchers/gemm.cuh"
+#include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/gemm_tables.inc"
 
 #ifndef FLYX_TUNE_CANDIDATES

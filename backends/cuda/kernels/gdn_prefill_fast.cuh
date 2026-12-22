@@ -2,13 +2,14 @@
 // A gated delta net's prefill pass in fewer bytes (fused passes of more than FLYX_MAX_ROWS rows only; rounds and
 // fusion=0 never call these): the Q8_0 in-projection's rows written in bf16 by option q8_tma's kernel, and q and k
 // between the convolution and the chunked recurrence in bf16 (the rounding the chunk kernels' products take anyway).
-// Kept apart from kernels.cuh so its users alone rebuild.
+// Kept apart from launchers/gdn.cuh so its users alone rebuild.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/gdn.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

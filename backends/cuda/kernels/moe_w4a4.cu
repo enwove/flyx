@@ -16,7 +16,10 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/kernels/nvfp4_rows.cuh"
@@ -1109,7 +1112,7 @@ bool prepare_all_rows() {
          prepare_one<TERMS, true, false, true, true, M_ROWS, true, true, true>();
 }
 
-// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where the fused one is not gpt-oss's
+// mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta) where the fused one is not gpt-oss's
 // (moe_act_base: the MACT instance).
 template <int TERMS, int M_ROWS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,

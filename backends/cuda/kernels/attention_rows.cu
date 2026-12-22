@@ -53,7 +53,10 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/table_reach.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/attention.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/variants/attention_rows.h"
 
 namespace flyx::cuda {

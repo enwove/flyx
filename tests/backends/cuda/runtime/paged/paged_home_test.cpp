@@ -303,7 +303,7 @@ void window() {
 }
 
 // ---- sparse KV homes (sparse_kv_plan.h) --------------------------------------------------------------------------
-// KvRef's cells as the kernels address them (kernels.cuh KvRef::slot_of), for a host-only test.
+// KvRef's cells as the kernels address them (kernels/launchers/kv.cuh KvRef::slot_of), for a host-only test.
 struct Cells {
   int ring = 0, sink = 0, ring_pad = 0;
   int slot_of(int pos) const {

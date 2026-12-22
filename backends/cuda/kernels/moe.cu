@@ -21,11 +21,18 @@
 #include <string>
 #include <type_traits>
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/inkling2.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/rows.cuh"
+#include "backends/cuda/kernels/launchers/scratch.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/kernels/norm.cuh"
@@ -1089,7 +1096,7 @@ __global__ void __launch_bounds__(512, 1)
 }
 
 // rows of gate | up -> their SiTU (beta > 0) or SwiGLU (situ_val; exact: situ_exact's sequence), an activation with no
-// MoeAct (kernels.cuh moe_act_base).  The columns in gridDim.x, the pairs in y: situ_rows and moe_act_rows launch a
+// MoeAct (moe.cuh moe_act_base).  The columns in gridDim.x, the pairs in y: situ_rows and moe_act_rows launch a
 // pass's pairs (its rows times the experts a row takes) in chunks of gridDim.y's 65,535.
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
                             float* __restrict__ out, int ld_out, int exact) {
@@ -1102,7 +1109,7 @@ __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, floa
                                       : situ_val(row[i], row[I + i], beta, linear_beta);
 }
 
-// The same rows -> mact's activation (kernels.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU, a gateless expert's
+// The same rows -> mact's activation (moe.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU, a gateless expert's
 // relu^2 of rows of up alone), pair r's expert eidx[r] (its biases, where mact has them).
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
                                const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
@@ -2752,7 +2759,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                     int grouped_in = 0, int terms = kMoeA4Terms, bool act16 = false) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
+  // A fused activation that is not SwiGLU or SiTU with no biases (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU
   // and biases, Gemma 4's GELU): the kernels' instances of their own (MACT); the others read SiTU's betas.
   // fused(run): run(std::bool_constant<MACT>).
   const bool own = fuse_act && !moe_act_base(mact);
@@ -4459,7 +4466,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
                                  bank.staged);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
-  // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
+  // A fused activation that is not SwiGLU or SiTU with no biases (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU
   // and biases, Gemma 4's GELU): the bf16 kernels' instances of its own; the others read SiTU's betas
   const bool own = fuse_act && !moe_act_base(mact);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);

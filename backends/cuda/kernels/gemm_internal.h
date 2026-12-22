@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the GEMM files share besides the public launchers (kernels.cuh).
+// What the GEMM files share besides the public launchers (launchers/gemm.cuh, gemm_blocks.cuh).
 #pragma once
 
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 

@@ -9,8 +9,10 @@
   the file reader (core/modelfile/: tensors by name, the config); backends/
   only on core/interfaces/, ops/ and include/ (they get the model as data); apps/
   tie everything together.
-* The CUDA kernels (backends/cuda/kernels/) and everything they include take flyx/backend_types.h, never
-  flyx/backend_abi.h: a change to the backend's callbacks or the model description must recompile no kernel.
+* The CUDA kernels (backends/cuda/kernels/) recompile only for what they use.  They and everything they include take
+  flyx/backend_types.h, never flyx/backend_abi.h (the backend's callbacks, the model description), and the launcher
+  families they define and call (kernels/launchers/<family>.cuh), never kernels.cuh (all of them).  The headers every
+  kernel includes (kernels/common/, launchers/types.cuh) take no other family.
 * Every C++/CUDA/Python source file starts with the copyright and SPDX lines.
 """
 from __future__ import annotations
@@ -32,7 +34,9 @@ RULES = {
 }
 PLAIN_CXX = ("core", "models", "ops")
 KERNELS = "backends/cuda/kernels/"
-KERNELS_NEVER = "include/flyx/backend_abi.h"
+LAUNCHERS = KERNELS + "launchers/"
+KERNELS_NEVER = {"include/flyx/backend_abi.h": "kernels take flyx/backend_types.h",
+                 KERNELS + "kernels.cuh": "kernels take the launchers/<family>.cuh they use"}
 SOURCES = (".h", ".hpp", ".cpp", ".cu", ".cuh", ".py")
 
 
@@ -48,18 +52,23 @@ def tracked(root: str) -> list[str]:
         return files
 
 
-def kernel_paths_to_abi(includes: dict[str, list[str]]) -> list[str]:
-    """The kernel files whose includes reach KERNELS_NEVER, each with the shortest way there."""
+def kernel_includes(includes: dict[str, list[str]]) -> list[str]:
+    """The kernel files whose includes reach a header of KERNELS_NEVER, each with the shortest way there, and the
+    headers every kernel includes that take a launcher family."""
     def resolve(inc: str) -> str | None:
         return next((p for p in (inc, "include/" + inc) if p in includes), None)
 
     bad = []
-    for start in sorted(f for f in includes if f.startswith(KERNELS)):
+    for f in sorted(includes):
+        if f == LAUNCHERS + "types.cuh" or (f.startswith(KERNELS + "common/") and f.endswith((".h", ".cuh"))):
+            bad += [f"{f}: includes {inc}, and every kernel includes {f}" for inc in includes[f]
+                    if inc.startswith(LAUNCHERS) and inc != LAUNCHERS + "types.cuh"]
+    for start in sorted(f for f in includes if f.startswith(KERNELS) and f not in KERNELS_NEVER):
         seen, ways = {start}, [[start]]
         while ways:
             way = ways.pop(0)
-            if way[-1] == KERNELS_NEVER:
-                bad.append(" -> ".join(way))
+            if way[-1] in KERNELS_NEVER:
+                bad.append(" -> ".join(way) + f" ({KERNELS_NEVER[way[-1]]})")
                 break
             for inc in includes[way[-1]]:
                 p = resolve(inc)
@@ -92,7 +101,7 @@ def main(root: str) -> int:
             for prefix in deny:
                 if inc.startswith(prefix):
                     bad.append(f"{rel}: includes {inc} ({top}/ must not depend on {prefix})")
-    bad += [f"{way} (kernels take flyx/backend_types.h)" for way in kernel_paths_to_abi(includes)]
+    bad += kernel_includes(includes)
     for b in bad:
         print("FAIL", b)
     print("layering: " + ("ok" if not bad else f"{len(bad)} problems"))

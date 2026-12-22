@@ -26,6 +26,10 @@
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/common/situ_exact.h"
+#include "backends/cuda/kernels/launchers/gemm.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 namespace flyx::cuda {
@@ -57,7 +61,7 @@ __device__ __forceinline__ float moe_situ(float g, float u, float beta, float li
 __device__ __forceinline__ float moe_situ(float g, float u, float beta, float linear_beta, bool exact) {
   return exact ? situ_exact::situ(g, u, beta, linear_beta) : moe_situ(g, u, beta, linear_beta);
 }
-// The rounds' activation by instance: MACT (gpt-oss's instances, kernels.cuh moe_act_base false) mact's
+// The rounds' activation by instance: MACT (gpt-oss's instances, launchers/moe.cuh moe_act_base false) mact's
 // (moe_act.cuh moe_act_val, which has no exact form), else moe_situ's of SiTU's two betas (kMoeGeluBeta: GELU), exact
 // as asked.
 template <bool MACT>
@@ -1740,7 +1744,7 @@ size_t moe_wide_room() {
 
 // The MMA kernels on tasks of `rows` rows (16, or 32 where moe_wide_rows gives them: always the wide kernel's two
 // tiles a task): a wide round's 17..64 rows, a pass's on a type without the prompt kernel or with option moe_mmq=0.
-// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta; moe_blocks_beta) where MACT is not
+// mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta; moe_blocks_beta) where MACT is not
 // set.
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact, float* out, int ld_out,
@@ -2711,7 +2715,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   cudaStream_t st = L.st;
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
-  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the kernels' instances of their own; GELU with no
+  // The fused activation gpt-oss's (launchers/moe.cuh moe_act_base): the kernels' instances of their own; GELU with no
   // biases (moe_blocks_gelu: Gemma 4's) the other instances', as a beta (moe_blocks_beta)
   const bool own = fuse_act && !moe_act_base(mact) && !moe_blocks_gelu(mact);
   const bool has_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rows) * size_t(K);

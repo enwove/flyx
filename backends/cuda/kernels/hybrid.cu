@@ -3,12 +3,13 @@
 // gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
 // before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
 // (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/cold_split.h"
 #include <algorithm>
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
 namespace {

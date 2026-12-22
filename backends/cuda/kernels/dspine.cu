@@ -4,7 +4,8 @@
 // scores and chain.  Float32 throughout; a row's sums in a fixed order (block_sum, warp_sum), so a row's values are its
 // own whatever else the launch holds.
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/launchers/draft.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 namespace {

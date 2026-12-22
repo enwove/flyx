@@ -23,7 +23,7 @@
 
 namespace flyx::cuda {
 
-// A linear layer's weight [N, K]: bf16 (w), NVFP4 (q, s, rs; see kernels.cuh),
+// A linear layer's weight [N, K]: bf16 (w), NVFP4 (q, s, rs; see kernels/launchers/gemm.cuh),
 // or GGML blocks kept packed (blk: the tensors stacked in it, in row order;
 // neighbouring tensors of one block type are one matrix, a GEMM each).
 struct Lin {
