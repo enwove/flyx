@@ -706,6 +706,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, attention_partial_floats(std::max(d->block, FLYX_MAX_ROWS), d->nh, d->hd, kRoundSplits));
     } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(ds->block, ds->nh, ds->hd, kRoundSplits));
+    } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
+      // a draft step's rows: a row each of the sequences that draft in lockstep (eagle4_draft_step)
+      part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), e->attn.nh, e->attn.hd, kRoundSplits));
     }
   }
   if (n.feats) b->feats = carry_floats(n.feats);

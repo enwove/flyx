@@ -1237,14 +1237,17 @@ if(TARGET flyx-cuda)
   # ring) and the drafts' probabilities to the rounding of a sum, its ring entries and checkpoint bytes its twin's;
   # chains of different widths, requests that sample, carry penalties, stop and choose under a mask, the oracle,
   # lookup and plain rounds beside them, 16 rows and more, sixteen sequences; the drafter's linears NVFP4, bf16 and
-  # Q8_0 blocks, fused and generic, beside the NVFP4 copy, a sliding window, a target of attention alone.  The
-  # sequences' draft steps and their context run together: fewer kernels than the sequences' own, counted on the
-  # graphs that record the round's parts.  The backend is linked in: the state is read where it lies on the device.
+  # Q8_0 blocks, fused and generic, beside the NVFP4 copy, a sliding window, a target of attention alone, a target of
+  # GGML blocks whose embedding table is in blocks (the tiny Qwen3.5's GGUF of them).  The sequences' draft steps and
+  # their context run together: fewer kernels than the sequences' own on the GPU's tuning table, and by the defaults'
+  # rules a step and the context the kernels of one sequence's own however many sequences they have (beside a table
+  # in blocks a step of several one more), counted on the graphs that record the round's parts.  The backend is
+  # linked in: the state is read where it lies on the device.
   add_executable(cuda_eagle4_batch_test backends/cuda/eagle4_batch_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_eagle4_batch_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_eagle4_batch cuda_eagle4_batch_test ${ASSETS})
-  set_tests_properties(cuda_eagle4_batch PROPERTIES FIXTURES_REQUIRED assets)
+  set_tests_properties(cuda_eagle4_batch PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.

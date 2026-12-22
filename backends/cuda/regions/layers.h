@@ -143,11 +143,13 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused = false);  // MTP
 void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused = false, int start = 0);
 // Draft step i of EAGLE-4's layer for n sequences (FLYX_MAX_ROWS at most), a row each of v's rows: one sequence's
 // chain on its own rows (eagle4_draft), or the sequences of a round that are at the step together, on the round's
-// (regions/batch.cpp).  The layer's GEMMs, its MLP and its norm run once on the n rows, a row the bits it has alone;
-// what reads or writes a sequence's own state is that sequence's launch on its row (its token and h, rotary and its
-// K/V entry, its attention, its pick of the candidates, its choice), so a sequence's step is its chain's whoever is
-// beside it.  g [n][hidden]: the rows' normed outputs, each row the h of its sequence's next step (the first step's
-// is the ring's).
+// (regions/batch.cpp).  The layer's GEMMs, its MLP and its norm run once on the n rows, a row the bits it has alone.
+// What reads or writes a sequence's own state (its token and h, rotary and its K/V entry, its attention, its pick of
+// the candidates, its choice) is one launch of each kernel for several sequences whose attention one launch takes
+// (attention_seqs_takes), each sequence's bytes those of its own launch on its row (its drafts' probabilities to the
+// order its candidates are listed in, draft_pick_rough_seqs), and that launch for a chain alone and for sequences one
+// launch does not take: a sequence's step is its chain's whoever is beside it.  g [n][hidden]: the rows' normed
+// outputs, each row the h of its sequence's next step (the first step's is the ring's).
 void eagle4_draft_step(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, float* g,
                        bool fused);
 // MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant): drafts start .. width - 1, a step each

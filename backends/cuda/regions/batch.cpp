@@ -20,7 +20,10 @@
 // one sequence (gdn_rounds_fit; a Mamba-2 block's fused round stays a launch a sequence: gdn_round_seqs' kernels are
 // the delta rule's), and sequences whose caches lie whole on the device, of one format and on the same kernels, each
 // on the warps and blocks of its own launch (attention_seqs_takes: a GPU's table may give a launch of FP8 caches'
-// rows its own).  Elsewhere, and on the generic regions, they are a launch a sequence.
+// rows its own).  Elsewhere, and on the generic regions, they are a launch a sequence.  The sequences that draft
+// EAGLE-4 chains in lockstep are one launch of each kernel too for what a draft step reads and writes of their own
+// state, and so are the round's sequences for what EAGLE-4's context does of theirs, where attention_seqs_takes says
+// one launch takes their drafter caches (eagle4_draft_step, eagle4_context_rows).
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -615,9 +618,12 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
 
 // The sequences that draft a chain on the same Eagle4Block, in lockstep: at draft step i the step's rows are the
 // sequences whose chains reach it (eagle4_draft_step), so the layer's projections, its MLP and the candidate head's
-// two factors are read once a step instead of once a sequence a step.  What a step launches on a sequence's own state
-// is what its chain launches there (eagle4_draft), its drafts' probabilities and margins too, and a sequence's chain
-// leaves its state where the chain of its own round leaves it.
+// two factors are read once a step instead of once a sequence a step, and what the step reads and writes of the
+// sequences' own state is one launch of each kernel for them where one launch takes their attention
+// (attention_seqs_takes), a launch a sequence elsewhere: either way what a sequence's chain launches there
+// (eagle4_draft), its drafts' probabilities and margins too, and a sequence's chain leaves its state where the chain
+// of its own round leaves it.  A chain's first token and, after its last step, its output and drafts are its own
+// launches.
 void eagle4_draft_rows(const BatchPass& bp, const Eagle4Block& b, std::vector<size_t> members, bool fused) {
   const RowView& v = bp.v;
   const int H = b.hidden;
@@ -691,13 +697,16 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
 }
 
 // EAGLE-4's context of a round's rows: the taps' norms, fc over them and the q|k|v projection run once on all
-// bp.rows rows (a row the bits eagle4_context gives it); each sequence's rows into its ring and its K/V are its own
-// launches.
+// bp.rows rows (a row the bits eagle4_context gives it), and so does each kernel on the sequences' own state: their
+// rows gathered from their rings' last hidden rows, put into their rings and, where one launch takes the sequences'
+// caches (attention_seqs_takes; a launch a sequence elsewhere), rotated into their K/V.  Each sequence's ring and K/V
+// entries are the ones eagle4_context writes them.
 void eagle4_context_rows(const BatchPass& bp, const Eagle4Block& b) {
   const RowView& v = bp.v;
   const auto& E = block<EmbedBlock>(bp.seq[0].s->m, b.embed);
   const AttnBlock& a = b.attn;
   const int H = b.hidden, Ht = b.target_hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, n_in = a.n_in();
+  const int n = int(bp.seq.size()), v_off = a.q_width() + nkv * hd;
   cudaStream_t st = v.L.st;
   const Launch& L = v.L;
   float* taps = v.b.feats + b.feats_offset;
@@ -706,19 +715,30 @@ void eagle4_context_rows(const BatchPass& bp, const Eagle4Block& b) {
             taps + size_t(t) * Ht, v.ld_feats, R, Ht, st);
   gemm(taps, v.ld_feats, b.fc, H, b.n_taps * Ht, v.b.mhn, H, R, false, L);
   if (E.blk.data) embed_blocks(v.b.tokens, E.blk, H, v.b.h, R, st);
-  for (const Pass& ps : bp.seq) {
-    const RowView& rv = ps.v;
-    mtp_gather(ps.s->P, kPosStart, true, nullptr, ps.s->ring, rv.b.mhn, H, rv.b.tokens, E.table, rv.b.h, b.in_norm.w,
-               b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, ps.rows, rv.b.mcat, st);
-    hring_put(ps.s->P, kPosStart, true, rv.b.mhn, H, ps.rows, ps.s->ring, H, st);
-  }
-  // q|k|v into act at eagle4_context's stride (n_in): a sequence's rows start at its first row's
-  gemm(v.b.mcat, 2 * H, a.w_in, n_in, 2 * H, v.b.act, n_in, R, false, L);
+  std::vector<GatherSeq> rows;
+  std::vector<HringSeq> rings;
+  std::vector<AttnSeq> caches;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
-    const KvBuf& kv = ps.s->kv[size_t(a.kv)];
-    attn_prep(v.b.act + size_t(bp.first[i]) * n_in, n_in, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f,
-              0.f, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, ps.v.b.qbuf, kv.ref(), st, -1,
+    rows.push_back(GatherSeq{ps.s->P, ps.s->ring, v.b.tokens + bp.first[i], bp.first[i], ps.rows});
+    rings.push_back(HringSeq{ps.s->P, ps.s->ring, bp.first[i], ps.rows});
+    caches.push_back(AttnSeq{ps.s->kv[size_t(a.kv)].ref(), ps.s->P, bp.first[i], ps.rows});
+  }
+  mtp_gather_seqs(rows.data(), n, kPosStart, true, nullptr, v.b.mhn, H, E.table, v.b.h, b.in_norm.w, b.hidden_norm.w,
+                  b.in_norm.offset, b.in_norm.eps, H, v.b.mcat, st);
+  hring_put_seqs(rings.data(), n, kPosStart, true, v.b.mhn, H, H, st);
+  // q|k|v into act at eagle4_context's stride (n_in): a sequence's rows start at its first row's.  q is scratch.
+  gemm(v.b.mcat, 2 * H, a.w_in, n_in, 2 * H, v.b.act, n_in, R, false, L);
+  if (attention_seqs_takes(caches.data(), n, nh, nkv, hd, b.window, L)) {
+    attn_prep_seqs(caches.data(), n, v.b.act, n_in, 0, a.q_width(), v_off, nullptr, nullptr, 0.f, 0.f, a.theta, a.rot,
+                   nh, nkv, hd, v.b.qbuf, st, a.mrope(), nullptr, 0.f, nullptr, kPosStart, true, -1);
+    return;
+  }
+  // Caches one launch does not take: each sequence's rows into its K/V by a launch of its own, eagle4_context's.
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& ps = bp.seq[i];
+    attn_prep(v.b.act + size_t(bp.first[i]) * n_in, n_in, 0, a.q_width(), v_off, nullptr, nullptr, 0.f, 0.f, a.theta,
+              a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, ps.v.b.qbuf, ps.s->kv[size_t(a.kv)].ref(), st, -1,
               nullptr, 0, a.mrope());
   }
 }
