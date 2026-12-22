@@ -59,14 +59,6 @@ namespace flyx {
 
 namespace {
 
-int64_t explicit_pinned_mb(const EngineOptions& opt) {
-  const auto value = interfaces::backend_opt_get(opt.backend_options, "pinned_host_mb");
-  if (value.empty()) return -1;
-  char* end = nullptr;
-  const auto mb = std::strtoll(value.c_str(), &end, 10);
-  return end && *end == '\0' && mb >= 0 ? mb : -1;
-}
-
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
 std::string activations_summary(const flyx_model_desc& d) {
@@ -299,12 +291,6 @@ int first_qsa_sink(const flyx_model_desc& d) {
   }
   return sink == INT32_MAX ? 0 : sink;
 }
-
-// A tree round's longest trunk (round_trunks): the most of its first drafts that can be the chain one pass of its
-// drafter's block makes (`chain`, Model::block_drafts: a sequential drafter's FLYX_SEQUENTIAL_TRUNK, EAGLE-4's static
-// trunk; 0: as wide as the tree).  A calibrated tree's own trunk is as long as its best-first order reaches down its
-// chain (ops/draft/ref.h best_first_tree), the rows its round result starts its drafts with (tree_chain_rows).
-int tree_trunk(int width, int chain) { return std::min(width, chain > 0 ? chain : width); }
 
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
@@ -590,8 +576,8 @@ void Engine::refresh_cold_layer_caps() {
 }
 
 void Engine::rebuild_dense_cpu_fits() {
-  cached_dense_cpu_fits_.clear();
-  if (cached_disable_dense_cpu_ || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
+  dense_cpu_fits_.clear();
+  if (placement_.disable_dense_cpu || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
   const flyx_model_desc& d = model_->desc();
   if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
 
@@ -672,53 +658,24 @@ void Engine::rebuild_dense_cpu_fits() {
     fit.hidden = f.hidden;
     fit.executable = true;
     fit.bit_exact = (c & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
-    cached_dense_cpu_fits_.push_back(fit);
+    dense_cpu_fits_.push_back(fit);
   }
 }
 
-namespace {
-// RoundCosts::reset's `narrower`: a drafter's chain round, its next narrower chain; a tree round (trunks[i] > 0), its
-// drafter's widest chain no wider than its trunk (the chain its trunk drafts as one pass of the drafter drafts it, in
-// fewer rows, and no tree to draft); -1 for plain decoding and where there is none.  Not a chain as wide as the tree:
-// past the trunk a chain is the drafter's block stretched (DFlash2's 15), which drafts more than the tree's pass does,
-// and a tree held to that chain's price was priced above what its own rounds took, and lost its rounds to narrower
-// trees.
-std::vector<int> narrower_rounds(const plan::Plans& p, const std::vector<int>& trunks) {
-  std::vector<int> narrower(p.widths.size(), -1);
-  for (size_t i = 0; i < p.widths.size(); ++i) {
-    const int d = p.drafters[i];
-    if (d < 0) continue;
-    const bool tree = p.drafter_trees[i];
-    const int most = tree && i < trunks.size() && trunks[i] > 0 ? std::min(trunks[i], p.widths[i]) : p.widths[i];
-    for (size_t j = 0; j < p.widths.size(); ++j)
-      if (p.drafters[j] == d && !p.drafter_trees[j] && (tree ? p.widths[j] <= most : p.widths[j] < p.widths[i]) &&
-          (narrower[i] < 0 || p.widths[j] > p.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
-  return narrower;
+void Engine::begin_round_prices(int context) {
+  std::vector<int> block_drafts(size_t(model_->drafters()));
+  for (size_t d = 0; d < block_drafts.size(); ++d) block_drafts[d] = model_->block_drafts(int(d));
+  prices_.begin(plans_, block_drafts, context);
+  scratch_keep_ = scratch_short_ = 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
+    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                   mi.reserve_floor);
 }
-}  // namespace
 
 bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
   (void)err;
-  const size_t n_plans = plans_.widths.size();
-  round_ms_.assign(n_plans, 1.0);
-  round_timed_.assign(n_plans, false);
-  round_ms_per_token_.assign(n_plans, 0.0);
-  round_tokens_.resize(n_plans);
-  round_ms_at_ = 64;
-  round_trunks_.assign(n_plans, 0);
-  tree_calibration_.resize(model_->drafters());
-  for (size_t i = 0; i < n_plans; ++i) {
-    if (plans_.drafter_trees[i])
-      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
-  }
-  scratch_keep_ = scratch_short_ = 0;
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor);
-  }
+  begin_round_prices(/*context=*/64);
 
   // Gather per-drafter weight footprint from the manifest (fallback to model desc if drafter objects were split).
   double total_drafter_bytes = 0.0;
@@ -742,8 +699,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
 
   // The target's share of a round: the decode placement's layers priced as the planner prices them
   // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
-  // round_ms_per_token_ stays 0.0 to match time_load_rounds()'s contract; RoundCosts::observe() learns any context
-  // growth online.
+  // RoundCosts::observe() learns any context growth online.
   const double hbm_bpms = std::max(hardware_speeds_.gpu_hbm_bytes_per_ms, 50.0e6);
   const double launch_ms = std::max(hardware_speeds_.gpu_launch_overhead_ms, 0.002);
   plan::DecodeRoundModel round_model;
@@ -755,13 +711,13 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
-  round_model.dense_cpu = &cached_dense_cpu_fits_;
+  round_model.dense_cpu = &dense_cpu_fits_;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
     if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
     double ms = 0.05;
-    const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, round_ms_at_);
+    const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, prices_.at);
     if (near.ok) ms = std::max(0.05, near.ms);
     return target_prices.emplace(r, ms).first->second;
   };
@@ -775,35 +731,18 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
     return seq ? double(width) * step_ms : (step_ms * (1.0 + 0.04 * double(width)));
   };
 
-  for (size_t i = 0; i < n_plans; ++i) {
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
     const int w = plans_.widths[i];
-    round_ms_[i] = std::max(0.05, target(w + 1) + predict_draft_ms(plans_.drafters[i], w));
-    round_timed_[i] = true;
+    prices_.ms[i] = std::max(0.05, target(w + 1) + predict_draft_ms(plans_.drafters[i], w));
+    prices_.timed[i] = true;
   }
-
-  lookup_ms_.assign(plans_.given_widths.size(), 0.0);
-  for (size_t k = 0; k < plans_.given_widths.size(); ++k) {
-    lookup_ms_[k] = target(plans_.given_widths[k] + 1);
-    if (k > 0 && lookup_ms_[k] <= lookup_ms_[k - 1]) lookup_ms_[k] = lookup_ms_[k - 1] + 0.05;
-  }
-
-  costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  const std::vector<int> narrower = narrower_rounds(plans_, round_trunks_);
-  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
-  // Ensure strict monotonic prior along each drafter chain (a tree above its chain) before handing to RoundCosts
-  // (online observe() refines).
-  for (size_t i = 0; i < n_plans; ++i) {
-    if (narrower[i] >= 0 && round_ms_[i] <= round_ms_[size_t(narrower[i])]) {
-      round_ms_[i] = round_ms_[size_t(narrower[i])] + 0.05;
-    }
-  }
-  for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
-  round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
-  lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
+  for (const int k : plans_.given_widths) prices_.lookup_ms.push_back(target(k + 1));
+  prices_.finish(plans_, /*strict=*/true);
   if (opt_.verbose) {
     const size_t plain = plain_round();
-    const double plain_ms = plain < round_ms_.size() ? round_ms_[plain] : (round_ms_.empty() ? 0.0 : round_ms_[0]);
-    log::info("flyx: seeded %zu round cost prior(s) from equations (plain %.2f ms, online learning %s)", n_plans,
+    const std::vector<double>& ms = prices_.ms;
+    const double plain_ms = plain < ms.size() ? ms[plain] : (ms.empty() ? 0.0 : ms[0]);
+    log::info("flyx: seeded %zu round cost prior(s) from equations (plain %.2f ms, online learning %s)", ms.size(),
               plain_ms, opt_.learn_costs ? "on" : "off");
   }
   return true;
@@ -815,16 +754,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
     if (!reserve_load_resource_vas(err)) return false;
   }
-  round_ms_.assign(plans_.widths.size(), 1.0);
-  round_timed_.assign(plans_.widths.size(), false);
-  round_ms_per_token_.assign(plans_.widths.size(), 0.0);
-  round_tokens_.resize(plans_.widths.size());
-  round_ms_at_ = 0;
-  round_trunks_.assign(plans_.widths.size(), 0);
-  tree_calibration_.resize(model_->drafters());
-  for (size_t i = 0; i < plans_.widths.size(); ++i)
-    if (plans_.drafter_trees[i])
-      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
+  begin_round_prices(/*context=*/0);
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -837,24 +767,18 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   // the first request of a process waited for that (the 27B's 2-bit file, plain decoding: 200 to 350 ms of its first
   // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
   // modules and the driver's other allocations need room.
-  scratch_keep_ = scratch_short_ = 0;
   double prefill_ms = 0;  // Request the timed prefill so calibration also exercises its bindings.
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor);
-  }
-  lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Every round timed once at the prompt's context, the costs their choice was measured with (timed twice and again
     // after a longer context, Qwen3.5-4B NVFP4's rounds, plain decoding and MTP 1 to 7, took 3.8 s of a 5.6 s load
     // instead of 1.2 of 3.1, the costs at 1024 tokens within 0.4 ms of those at 64).
-    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, 1, &round_timed_}};
-    if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
+    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &prices_.ms, 1, &prices_.timed}};
+    if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &prices_.lookup_ms});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
                                          plain_round(), scratch_keep_, &scratch_short_, &prefill_ms, nullptr,
                                          nullptr, bindings))
       return round_refused(rc, err);
-    round_ms_at_ = static_cast<int>(prompt.size());
+    prices_.at = static_cast<int>(prompt.size());
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
                                               plain_round(), scratch_keep_, &scratch_short_, &prefill_ms,
                                               nullptr, nullptr, bindings)) {
@@ -863,16 +787,8 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   // A round can find the device's context failed with no status saying so here: a round whose failure keeps its
   // stand-in passes on its own status.  Nothing more runs on such a device.
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
-  // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
-  // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
-  // less than its next narrower one, a tree no less than its drafter's widest chain no wider than its trunk; so does a
-  // lookup round of more drafts (given_widths ascend).
-  costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  const std::vector<int> narrower = narrower_rounds(plans_, round_trunks_);
-  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
-  round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
-  lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
+  // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts).
+  prices_.finish(plans_, /*strict=*/false);
   return true;
 }
 
@@ -929,7 +845,9 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   // Release plans against the backend that created them, even after a failed load.
   clear_unified_runtime();
-  reset_cached_load_options();
+  drafter_ = "none";
+  dense_cpu_fits_.clear();
+  decode_shape_ = {};
   unified_manifest_load_ = false;
   packed_experts_at_publish_ = false;
   resource_plan_bm_ = nullptr;
@@ -956,23 +874,14 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   opt_ = opt;
   // The sessions this load commits to (N = max(1, the limit)): every budget from here prices them (prefill_budgets, the
   // end of the unified load); a closed model's bills go with it.
-  session_limit_ = session_limit;
-  committed_sessions_.store(std::max(1, session_limit), std::memory_order_release);
-  invalidate_session_bills();
+  sessions_.reset(session_limit);
+  bump_decode_state_epoch();
   unmerged_chunk_ = 0;
   qsa_auto_rounded_sink_ = 0;
   workspace_at_.clear();
   active_draft_weights_.clear();
   apply_environment(&opt_);
-  cached_explicit_pinned_mb_ = explicit_pinned_mb(opt_);
-  {
-    const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
-    const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
-    const std::string dc = interfaces::backend_opt_get(opt_.backend_options, "dense_cpu");
-    cached_disable_dense_cpu_ = (dc == "0");
-    cached_allow_host_compute_ = (eh != "0" && ep != "mapped");
-    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid" || dc == "1");
-  }
+  placement_ = exec::placement_options(opt_.backend_options);
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
   interfaces::VisionQuantMode vquant = interfaces::VisionQuantMode::kQ8;
   if (!interfaces::parse_vision_device(opt_.vision_device, &vdev, &opt_.vision_device, err)) return false;
@@ -984,10 +893,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!interfaces::parse_kv_method(opt_.kv_method, &kv_method, err)) return false;
   if (opt_.draft_trees && kv_method.kind == interfaces::KvMethodKind::kStrata)
     return *err = "--draft-trees: strata attention reads chains of drafts only", false;
-  host_keep_profile_ = plan::HostKeepProfile{};
-  host_keep_measured_.store(false);
-  host_keep_session_pending_ = false;
-  host_keep_profile_.exec_working_set = plan::sample_exec_working_set(os::host_memory());
+  host_keep_.reset(opt_.verbose);
   if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
   apply_recommended(file_.header(), &opt_);
   for (const std::string& f : opt_.drafter_files)
@@ -1094,7 +1000,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       model_ = std::move(without);
     }
   }
-  cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
+  decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   // By default only where the controller chooses the width: a pinned one (--width N) drafts the drafter's chain of N
@@ -1291,7 +1197,7 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   debit_extra_arenas(budget, full_session_.size,
                      std::max(running.size() + 1, size_t(ledger_.reservations("session")) - change.leaving.size() +
                                                       size_t(change.made)),
-                     committed_sessions_.load(std::memory_order_acquire));
+                     sessions_.committed());
   auto debit = [](uint64_t& room, uint64_t bytes) {
     if (!room) return true;  // unbounded
     if (bytes >= room) return false;
@@ -1414,7 +1320,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   const uint64_t session_dev_bill = plan::session_device_bill(plan.size, unified_manifest_ready_);
   // The device lease and its in-flight count appear together to session_counts(): a refusal below drops the lease
   // before the lock is given back.
-  std::lock_guard counts(session_counts_mu_);
+  const auto counts = sessions_.lock_counts();
   Lease device = ledger_.reserve("session", owner, session_dev_bill, err);
   if (!device) {
     *err = "not enough GPU memory for another session: " + *err;
@@ -1427,71 +1333,10 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *host = std::move(total_host);
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
-  session_allocations_.fetch_add(1, std::memory_order_acq_rel);  // the caller's build lands it (Session)
+  sessions_.build_began();  // the caller's build ends it (Session)
   bump_decode_state_epoch();
   return true;
 }
-
-namespace exec {
-
-CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const flyx_seq_size& off) {
-  const auto unmapped = [](const flyx_seq_size& s) { return s.host > s.host_mapped ? s.host - s.host_mapped : 0; };
-  CommittedSessionBills b;
-  b.known = true;
-  // Outside the pool: the pool's K/V objects are the manifest's, and a sequence without them reports its whole bill.
-  b.first_device = plan::session_device_bill(owner, /*manifest_ready=*/true);
-  b.additional_device = plan::session_device_bill(off, /*manifest_ready=*/true);
-  b.first_pinned = owner.pinned;
-  b.additional_pinned = off.pinned;
-  b.first_host = owner.host;
-  b.additional_host = off.host;
-  b.first_unmapped = unmapped(owner);
-  b.additional_unmapped = unmapped(off);
-  return b;
-}
-
-int sessions_in_live_free(const SessionCounts& c) { return std::max(0, c.leased - std::max(0, c.in_flight)); }
-
-PendingSessions pending_sessions(const CommittedSessionBills& bills, int committed, int counted, bool owner_taken) {
-  PendingSessions p;
-  const int n = std::max(1, committed);
-  p.sessions = std::max(0, n - std::max(0, counted));
-  p.owner_taken = owner_taken;
-  if (!bills.known) return p;
-  const auto tier = [&](uint64_t first, uint64_t additional) {
-    return plan::pending_session_bytes(n, counted, owner_taken, first, additional);
-  };
-  p.device = tier(bills.first_device, bills.additional_device);
-  p.pinned = tier(bills.first_pinned, bills.additional_pinned);
-  p.host = tier(bills.first_host, bills.additional_host);
-  p.unmapped = tier(bills.first_unmapped, bills.additional_unmapped);
-  return p;
-}
-
-uint64_t session_device_reserve(uint64_t total, bool gpu_paged, int64_t user_reserve, uint64_t live_floor,
-                                uint64_t device_floor, uint64_t granularity) {
-  return plan::paged_prefill_device_reserve(total, gpu_paged, user_reserve, std::max(live_floor, device_floor),
-                                            granularity);
-}
-
-CommittedRoom committed_session_room(plan::SessionRoomInputs in, const CommittedSessionBills& bills,
-                                     const SessionCounts& counts) {
-  CommittedRoom out;
-  out.pending =
-      pending_sessions(bills, counts.committed, sessions_in_live_free(counts), counts.paged_owners > 0);
-  // session_room prices its first session at session_bill and each later at additional_session_bill: the pending
-  // ones start at B1 while the slots are free, at Bn once an owner holds them.
-  in.sessions = std::max(1, out.pending.sessions);
-  in.session_bill = out.pending.owner_taken ? bills.additional_device : bills.first_device;
-  in.additional_session_bill = bills.additional_device;
-  out.in = in;
-  out.room = plan::session_room(in);
-  out.need = out.pending.sessions > 0 ? out.room.need : 0;
-  out.shortfall = out.room.known && out.need > out.room.room ? out.need - out.room.room : 0;
-  return out;
-}
-
-}  // namespace exec
 
 namespace {
 
@@ -1514,26 +1359,8 @@ SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_flo
 }  // namespace
 
 void Engine::note_paged_owner(bool live) {
-  if (live) {
-    paged_owners_.fetch_add(1, std::memory_order_acq_rel);
-    bump_decode_state_epoch();
-    return;
-  }
-  int n = paged_owners_.load(std::memory_order_acquire);
-  while (n > 0 && !paged_owners_.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel)) {
-  }
+  sessions_.note_owner(live);
   bump_decode_state_epoch();
-}
-
-exec::SessionCounts Engine::session_counts() const {
-  exec::SessionCounts c;
-  std::lock_guard counts(session_counts_mu_);
-  c.committed = std::max(1, committed_sessions_.load(std::memory_order_acquire));
-  c.leased = ledger_.reservations("session");
-  // In flight before owners: a build notes its owner before its count drops, so a count read as dropped has its owner.
-  c.in_flight = session_allocations_.load(std::memory_order_acquire);
-  c.paged_owners = paged_owners_.load(std::memory_order_acquire);
-  return c;
 }
 
 bool Engine::probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out,
@@ -1556,16 +1383,8 @@ bool Engine::probe_session_bills(const flyx_seq_layout& layout, exec::CommittedS
   return true;
 }
 
-void Engine::store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const {
-  std::lock_guard<std::mutex> lock(session_bills_mu_);
-  session_bills_.valid = bills.known;
-  session_bills_.epoch = epoch;
-  session_bills_.bills = bills;
-}
-
 void Engine::invalidate_session_bills() const {
-  std::lock_guard<std::mutex> lock(session_bills_mu_);
-  session_bills_.valid = false;
+  sessions_.forget_bills();
   bump_decode_state_epoch();
 }
 
@@ -1573,105 +1392,19 @@ exec::CommittedSessionBills Engine::committed_session_bills() const {
   std::unique_lock<std::recursive_mutex> admission(session_mu_, std::try_to_lock);
   if (!admission.owns_lock()) {
     // Busy: the last sizing's bills (a width change that bumped the epoch is priced at the next call that gets in).
-    std::lock_guard<std::mutex> lock(session_bills_mu_);
-    return session_bills_.valid ? session_bills_.bills : exec::CommittedSessionBills{};
+    return sessions_.bills().value_or(exec::CommittedSessionBills{});
   }
   if (full_session_.layout.max_ctx <= 0) return {};  // no loaded layout: nothing committed to size
   const uint64_t epoch = session_bill_epoch_;
-  {
-    std::lock_guard<std::mutex> lock(session_bills_mu_);
-    if (session_bills_.valid && session_bills_.epoch == epoch) return session_bills_.bills;
-  }
+  if (const auto stored = sessions_.bills(epoch)) return *stored;
   exec::CommittedSessionBills bills;
   std::string why;
   if (!probe_session_bills(full_session_.layout, &bills, &why)) {
     if (opt_.verbose) log::warn("flyx: the committed sessions' bills: %s", why.c_str());
     return {};
   }
-  store_session_bills(bills, epoch);
+  sessions_.store_bills(bills, epoch);
   return bills;
-}
-
-namespace {
-
-// Real CUDA sessions always include host checkpoint bytes (FLYX_CHECKPOINTS * ckp_slot_bytes) in flyx_seq_size::host
-// even when all K/V positions and copies reside on the GPU. Only sessions with actual host K/V (device-mapped host
-// K/V, host-resident positions past device_positions, or host-resident StrataFlux copies) should drive host_keep
-// observation and sealing.
-bool session_has_host_kv(const plan::SessionPlan& plan) {
-  if (plan.size.host == 0) return false;
-  const int dev_pos = std::min(plan.layout.device_positions, plan.size.device_positions);
-  return plan.size.host_mapped > 0 || (plan.layout.max_ctx > 0 && dev_pos < plan.layout.max_ctx) ||
-         (plan.layout.copy_host > 0 && plan.size.copies > 0);
-}
-
-}  // namespace
-
-std::optional<os::HostMemory> Engine::begin_host_keep_measure(const plan::SessionPlan& plan) {
-  if (!session_has_host_kv(plan) || host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
-  std::lock_guard<std::mutex> lock(host_keep_mu_);
-  // Measure only when this session actually places K/V or copies in host memory and is the sole live host allocation;
-  // GPU-only sessions (even with positive host checkpoint bytes) must neither seal host_keep_measured_ nor overwrite
-  // the per-machine cached profile.
-  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return std::nullopt;
-  return os::host_memory();
-}
-
-void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before) {
-  if (!session_has_host_kv(plan)) return;
-  const os::HostMemory after = os::host_memory();
-  std::lock_guard<std::mutex> lock(host_keep_mu_);
-  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
-  plan::SessionObservation obs;
-  const bool changed = plan::observe_first_session(&host_keep_profile_, before, after, plan.size.host,
-                                                   plan.size.host_mapped, /*allow_decrease=*/false, 0, 0, &obs);
-  if (changed && host_keep_cache_on_)
-    plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
-  if (changed && opt_.verbose)
-    log::info("flyx: host_keep session alloc (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
-              gb(host_keep_profile_.measured_extra).c_str(),
-              double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
-              host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
-  host_keep_before_alloc_ = before;
-  host_keep_alloc_extra_ = obs.extra;
-  host_keep_alloc_ppm_ = obs.pin_overhead_ppm;
-  host_keep_planned_host_ = plan.size.host;
-  host_keep_planned_mapped_ = plan.size.host_mapped;
-  host_keep_session_pending_ = true;
-}
-
-void Engine::observe_first_request(uint64_t snapshot_reserved) {
-  if (host_keep_measured_.load(std::memory_order_acquire)) return;
-  std::lock_guard<std::mutex> lock(host_keep_mu_);
-  if (!host_keep_session_pending_ || host_keep_planned_host_ == 0) return;
-  const os::HostMemory after = os::host_memory();
-  // Bound observation strictly to the first completed request so a long-lived single-session server never
-  // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
-  // SnapshotStore conversation modified host allocations during the first request.
-  host_keep_session_pending_ = false;
-  host_keep_measured_.store(true, std::memory_order_release);
-  if (host_in_use() != host_keep_planned_host_ || snapshot_reserved > 0) return;
-  const uint64_t prev_extra = host_keep_profile_.measured_extra;
-  const uint64_t prev_ppm = host_keep_profile_.pin_overhead_ppm;
-  const bool prev_cg = host_keep_profile_.cgroup_kernel_accounted;
-  const bool changed = plan::observe_first_session(&host_keep_profile_, host_keep_before_alloc_, after,
-                                                   host_keep_planned_host_, host_keep_planned_mapped_,
-                                                   /*allow_decrease=*/true, host_keep_alloc_extra_,
-                                                   host_keep_alloc_ppm_);
-  const bool cold_updated = host_keep_cold_ && host_keep_profile_.has_measurement &&
-                            (host_keep_profile_.measured_extra != prev_extra ||
-                             host_keep_profile_.pin_overhead_ppm != prev_ppm ||
-                             host_keep_profile_.cgroup_kernel_accounted != prev_cg);
-  host_keep_cold_ = false;
-  if (changed || cold_updated) {
-    if (host_keep_cache_on_)
-      plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
-    if (opt_.verbose)
-      log::info("flyx: host_keep measured (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
-                gb(host_keep_profile_.measured_extra).c_str(),
-                double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
-                host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
-  }
 }
 
 int Engine::sessions_that_fit() const {
@@ -1940,8 +1673,7 @@ void Engine::initialize_load_prices() {
   hpr.model = model_.get();
   hpr.step_work = step_work_model_.get();
   hpr.vmm_cost = resource_vmm_cost_;
-  hpr.plain_round_ms =
-      (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
+  hpr.plain_round_ms = prices_.first_timed_ms();
   hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
   rebuild_dense_cpu_fits();
@@ -1978,7 +1710,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     const auto& layout = full_session_.layout;
     exec::CommittedSessionBills bills;
     if (!probe_session_bills(layout, &bills, err, /*at_capacity=*/true)) return std::nullopt;
-    store_session_bills(bills, full_session_.sizing_epoch);
+    sessions_.store_bills(bills, full_session_.sizing_epoch);
     const auto pending = exec::pending_sessions(bills, sessions, 0, false);
     auto short_of = [&](plan::CtxLimit by, const char* resource, uint64_t need, uint64_t room) {
       limit = by;
@@ -2163,9 +1895,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     clear_unified_runtime();
     plan::free_plans(api_, &plans_);
     drafter_ = "none";
-    cached_decode_round_width_ = 0;
-    cached_widest_round_rows_ = 0;
-    cached_decode_pool_fragment_room_ = 0;
+    decode_shape_ = {};
     if (bm_) {
       clear_model_placement();
       api_->close(bm_);
@@ -2189,12 +1919,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (!model_ || !api_) {
     return fail_load(fit_refusal_reason("unknown_room", "unified load has no model or backend"));
   }
-  {
-    std::lock_guard<std::mutex> lock(generations_mu_);
-    if (generations_.load() != 0) {
-      return fail_load(fit_refusal_reason("unknown_room", "unified load requires no active generations"));
-    }
-  }
+  if (generations() != 0)
+    return fail_load(fit_refusal_reason("unknown_room", "unified load requires no active generations"));
 
   if (const auto why = unsupported_load_option(opt_); !why.empty()) return fail_load(why);
   const bool cuda = backend_name_ == "cuda";
@@ -2245,7 +1971,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.ple_placement = opt_.ple_placement;
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
   open_oo.ple_host_room = plan::ple_host_room(
-      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
   // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
   // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file
   // to read stays whole on the host.
@@ -2352,8 +2078,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
-  cached_decode_round_width_ = compute_unified_decode_round_width();
-  cached_widest_round_rows_ = plans_.widest_round_rows();
+  decode_shape_.round_width = compute_unified_decode_round_width();
+  decode_shape_.widest_round_rows = plans_.widest_round_rows();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
   flyx_seq_layout loaded_layout = kv_config_.layout(target_ctx);
@@ -2417,12 +2143,11 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     ledger_.set_budget(0);
   }
   const auto host = plan::kv_host_budget(os::host_memory(), tiers.ram, opt_.host_reserved, opt_.ram_reserve,
-                                         host_keep_profile_);
+                                         host_keep_.profile());
   host_ledger_.set_budget(host.total);
   host_pageable_budget_ = host.pageable;
   budget_.host_budget = host.total;
-  round_ms_.clear();
-  round_timed_.clear();
+  prices_.clear();
   if (cuda) initialize_load_prices();
 
   wanted_ctx_ = target_ctx;
@@ -2568,7 +2293,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       }
       full_session_.size = live_size;
       full_session_.sizing_epoch = ++session_bill_epoch_;
-      store_session_bills(bills, full_session_.sizing_epoch);
+      sessions_.store_bills(bills, full_session_.sizing_epoch);
       budget_.session_bytes = live_size.device;
       budget_.session_host_bytes = live_size.host;
       budget_.session_host_mapped = live_size.host_mapped;
@@ -3032,7 +2757,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                                 expert_heat_, phys_expert_count_};
   load.options.vmm = resource_vmm_cost_;
   load.full_device_kv = budget_.layout.device_positions >= budget_.layout.max_ctx;
-  load.explicit_pinned_mb = explicit_pinned_mb(opt_);
+  load.explicit_pinned_mb = placement_.pinned_host_mb;
   // shapes.lbl reserves VA up to full max_ctx; walking a full-context LBL manifest for load-time pinned headroom
   // would bill tens of GiB of row_result scratch and wipe out dual-copy / spill host weights. Size load-time LBL
   // headroom for a two-pass LBL width (2 * max_prefill, the smallest width where LBL avoids a second weight sweep
@@ -3203,7 +2928,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       log::info("flyx: cold CPU policy: allowed=%d forced=%d experts(exact=%d whole=%d auto_eligible=%d) "
                 "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
                 int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
-                dense_exec, dense_exact, cached_dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
+                dense_exec, dense_exact, dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
     }
     if (load_decode_plan.ok && opt_.verbose) {
       int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
@@ -3239,7 +2964,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
     plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
-    cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
+    decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();
     const uint64_t frag = decode_pool_fragment_room();
     plan_allocator_.set_decode_pool_fragment_bytes(frag);
     if (opt_.verbose && frag > 0)
@@ -3460,7 +3185,7 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
   out->kept_reserve_bytes = keep.kept;
   out->device_wddm = keep.wddm;
   out->decode_pool_fragment_bytes = decode_pool_fragment_room();
-  out->explicit_pinned_mb = cached_explicit_pinned_mb_;
+  out->explicit_pinned_mb = placement_.pinned_host_mb;
   out->reclaimable_device_bytes = mi.reclaimable_device;
   out->pending_session_device_bytes = pending.device;
 
@@ -3733,7 +3458,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.expert_heat = &expert_heat_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
-  ctx.dense_cpu_fits = cached_dense_cpu_fits_;
+  ctx.dense_cpu_fits = dense_cpu_fits_;
   if (step_work_model_) ctx.estimate_step_work = step_work_model_->make_planner_callback();
   // Engine-owned facts only: the allocator's fields (active phase/layout/layers, host tiers, active_weights) are
   // written once by exec::snapshot_runtime_state, never from the engine's own resource phase.
@@ -3809,7 +3534,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     }
     return prefill_budgets(sh, out, nullptr);
   };
-  const bool pageable_weights_only = (cached_explicit_pinned_mb_ == 0);
+  const bool pageable_weights_only = (placement_.pinned_host_mb == 0);
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
   ctx.set_prefill_budget_scope = [solve_scope](bool active) { solve_scope->reset(active); };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
@@ -3821,7 +3546,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
-    st.decode_sessions = session_limit_ == 0 ? 2 : std::max(1, session_limit_);
+    st.decode_sessions = sessions_.limit() == 0 ? 2 : std::max(1, sessions_.limit());
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
@@ -3835,7 +3560,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
       st.decode_budgets = available(*steady_decode_budgets_, work.decode_demand_end(work.post_ctx()));
       if (api_->kv_pool_usage)
         debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),
-                           committed_sessions_.load(std::memory_order_acquire));
+                           sessions_.committed());
     }
     if (work.is_decode_round && steady_decode_budgets_) {
       st.budgets = *st.decode_budgets;
@@ -3868,7 +3593,7 @@ int Engine::compute_unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
-int Engine::unified_decode_round_width() const { return cached_decode_round_width_; }
+int Engine::unified_decode_round_width() const { return decode_shape_.round_width; }
 
 uint64_t Engine::compute_decode_pool_fragment_room() const {
   if (!model_) return 0;
@@ -3886,7 +3611,7 @@ uint64_t Engine::compute_decode_pool_fragment_room() const {
   return plan::decode_pool_fragment_bytes(largest);
 }
 
-uint64_t Engine::decode_pool_fragment_room() const { return cached_decode_pool_fragment_room_; }
+uint64_t Engine::decode_pool_fragment_room() const { return decode_shape_.pool_fragment_room; }
 
 int Engine::default_expert_group_size() const {
   if (hand_plan_) return hand_plan_->expert_group_size > 0 ? hand_plan_->expert_group_size : 8;
@@ -3988,8 +3713,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  wb.round_width = cached_decode_round_width_;
-  wb.widest_round_rows = cached_widest_round_rows_;
+  wb.round_width = decode_shape_.round_width;
+  wb.widest_round_rows = decode_shape_.widest_round_rows;
   wb.is_decode_round = is_decode_round;
   wb.kv_format = opt_.kv_format();
   wb.kv_draft = uses_kv_indexer();
@@ -3997,8 +3722,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.expert_group_size = default_expert_group_size();
-  wb.allow_host_compute = cached_allow_host_compute_;
-  wb.force_host_compute = cached_force_host_compute_;
+  wb.allow_host_compute = placement_.allow_host_compute;
+  wb.force_host_compute = placement_.force_host_compute;
   return wb;
 }
 

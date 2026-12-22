@@ -1053,6 +1053,12 @@ add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
 # The committed sessions' budget (pure CPU, no CUDA).
 flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)
 add_test(NAME committed_sessions COMMAND committed_sessions_test)
+flyx_add_unit_test(host_keep_monitor_test core/exec/host_keep_monitor_test.cpp)
+add_test(NAME host_keep_monitor COMMAND host_keep_monitor_test)
+flyx_add_unit_test(round_prices_test core/exec/round_prices_test.cpp)
+add_test(NAME round_prices COMMAND round_prices_test)
+flyx_add_unit_test(placement_options_test core/exec/placement_options_test.cpp)
+add_test(NAME placement_options COMMAND placement_options_test)
 
 # The bound session's K/V geometry through every runtime plan, projection and cache (pure CPU, no CUDA).
 flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)

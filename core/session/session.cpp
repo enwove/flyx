@@ -88,18 +88,18 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     if (refused_bill) *refused_bill = plan;
     return refused(std::move(why));
   }
-  const auto hk_before = e_->begin_host_keep_measure(plan);
+  const auto hk_before = e_->host_keep().begin(plan);
   struct PendingAllocation {  // reserve_session counted the lease in flight: the build lands it, made or refused
-    std::atomic<int>& count;
-    ~PendingAllocation() { --count; }
-  } pending{e_->session_allocations_};
+    exec::CommittedSessions& sessions;
+    ~PendingAllocation() { sessions.build_ended(); }
+  } pending{e_->sessions_};
   admission_lock.unlock();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
     if (refused_bill) *refused_bill = plan;
     return refused(build_refusal(rc, failure));
   }
-  if (hk_before) e_->observe_session_alloc(plan, *hk_before);
+  if (hk_before) e_->host_keep().allocated(plan, *hk_before);
   plan_ = plan;
   seq_rows_ = rows;
   init_error_.clear();
@@ -214,7 +214,7 @@ Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::re
 
 // AdmissionPorts over the session's engine and backend: the quote ABI 113's (seq_kv_geometry, under the admission
 // lock as Engine::session_plan's seq_size), the leases the session's own (Engine::reserve_session), the build seq_new_in.
-// A lease is counted in flight (Engine::session_allocations_, exec::SessionCounts) from the moment reserve_session
+// A lease is counted in flight (exec::CommittedSessions) from the moment reserve_session
 // takes it until its build made the sequence, or until the lease went back where none was made (as the old path's:
 // never a lease counted made that no build made).
 struct Session::EngineAdmission final : AdmissionPorts {
@@ -229,7 +229,7 @@ struct Session::EngineAdmission final : AdmissionPorts {
   EngineAdmission& operator=(const EngineAdmission&) = delete;
 
   void landed() {
-    if (in_flight) --e.session_allocations_;
+    if (in_flight) e.sessions_.build_ended();
     in_flight = false;
   }
   bool quote(int32_t paged_kv, plan::SessionPlan* bill, KvGeometry* geometry, std::string* err) override {
@@ -259,7 +259,7 @@ struct Session::EngineAdmission final : AdmissionPorts {
     // width the bill was quoted at, and a budget reading the counts sees the lease pending.
     if (!e.reserve_session(bill, &s.lease_, &s.host_lease_, &s.pageable_lease_, err)) return false;
     in_flight = true;
-    host_keep_before = e.begin_host_keep_measure(bill);
+    host_keep_before = e.host_keep().begin(bill);
     return true;
   }
   void release(const plan::SessionPlan& bill) override {
@@ -276,7 +276,7 @@ struct Session::EngineAdmission final : AdmissionPorts {
         e.note_paged_owner(true);
       }
       landed();
-      if (host_keep_before) e.observe_session_alloc(bill, *host_keep_before);
+      if (host_keep_before) e.host_keep().allocated(bill, *host_keep_before);
     }
     host_keep_before.reset();
     return rc;
