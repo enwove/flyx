@@ -43,7 +43,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -88,65 +87,6 @@ std::vector<Counted> counted_sessions(Engine* e, int from, int count, const std:
   return all;
 }
 
-// The kernels a call launches on `st`: the kernel nodes of the graph that records it (the call captured: nothing
-// runs).
-template <class F>
-int launched_kernels(cudaStream_t st, F&& call) {
-  cudaGraph_t g = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  try {
-    call();
-  } catch (...) {
-    cudaStreamEndCapture(st, &g);
-    if (g) cudaGraphDestroy(g);
-    throw;
-  }
-  CK(cudaStreamEndCapture(st, &g));
-  size_t count = 0;
-  CK(cudaGraphGetNodes(g, nullptr, &count));
-  std::vector<cudaGraphNode_t> nodes(count);
-  CK(cudaGraphGetNodes(g, nodes.data(), &count));
-  int kernels = 0;
-  for (cudaGraphNode_t node : nodes) {
-    cudaGraphNodeType type;
-    CK(cudaGraphNodeGetType(node, &type));
-    kernels += type == cudaGraphNodeTypeKernel;
-  }
-  CK(cudaGraphDestroy(g));
-  return kernels;
-}
-
-// A round of these sequences by these plans as launch_batch hands one to run_batch (runtime/runner.cpp): the
-// sequences in the order of their addresses, the rows in the first one's row buffers on the model's stream of such
-// rounds, each sequence's pass on its slice of them.  Of launch_batch's own around the pass (the sequences' copies
-// and waits, the round's graphs) there is nothing here: run_batch launches none of it.
-cuda::BatchPass round_of(const std::vector<flyx_plan*>& plans, const std::vector<flyx_seq*>& seqs) {
-  const flyx_bmodel* m = seqs[0]->m;
-  cuda::BatchRounds& B = *m->batch;
-  std::vector<size_t> ord(seqs.size());
-  std::iota(ord.begin(), ord.end(), size_t(0));
-  std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
-  flyx_seq* lead = seqs[ord[0]];
-  cuda::BatchPass bp;
-  bp.v.b = lead->own;
-  bp.v.logits = lead->logits;
-  bp.v.ld_proj = m->need.proj;
-  bp.v.ld_act = m->need.act;
-  bp.v.ld_feats = m->need.feats;
-  bp.v.ld_ckv = m->need.ckv;
-  bp.v.L = cuda::Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
-  bp.v.L.round_rows = true;
-  for (const size_t i : ord) {
-    cuda::Pass ps{plans[i], seqs[i], plans[i]->width + 1, true, false, false};
-    ps.strata = seqs[i]->strata_phase(ps.rows);
-    ps.v = cuda::slice(bp.v, m, bp.rows);
-    bp.seq.push_back(ps);
-    bp.first.push_back(bp.rows);
-    bp.rows += ps.rows;
-  }
-  return bp;
-}
-
 // The rows' pass of a round (run_batch's kBatchRows: the embedding of every row, the layers, the head's logits): the
 // kernels it launches; and, of its target's layers, those the model's regions leave to each sequence's own launches
 // whatever the sequences' caches: a gated delta net off the fused round (a node on the generic region, or sequences
@@ -160,7 +100,9 @@ struct RowsPass {
 // The rows' pass of the round of these sequences, each by a lookup round of so many given drafts (0: plain
 // decoding).  First the backend runs that round (launch_batch; one sequence's is that sequence's own launch), so
 // that the pass counted is one of a round whose rows the model runs together; then the same round, as launch_batch
-// builds it (round_of), is recorded and its kernels counted: nothing of it runs.
+// hands it to run_batch (cuda::batch_pass), is recorded and its kernels counted: nothing of it runs.  Of
+// launch_batch's own around the pass (the sequences' copies and waits, the round's graphs) there is nothing in it:
+// run_batch launches none of that.
 RowsPass rows_pass(Engine* e, const std::vector<Counted*>& who, const std::vector<int>& drafts,
                    const std::string& what) {
   const auto* api = e->api();
@@ -205,8 +147,9 @@ RowsPass rows_pass(Engine* e, const std::vector<Counted*>& who, const std::vecto
     throw std::runtime_error(what + ": a round of " + std::to_string(n) + " sequences and " + std::to_string(rows) +
                              " rows did not run with its rows together");
   CK(cudaDeviceSynchronize());
-  const cuda::BatchPass bp = round_of(plans, seqs);
-  RowsPass out{int(n), launched_kernels(bp.v.L.st, [&] { cuda::run_batch(bp, cuda::kBatchRows); })};
+  int order[FLYX_MAX_ROWS];
+  const cuda::BatchPass bp = cuda::batch_pass(plans.data(), seqs.data(), gens.data(), int(n), order);
+  RowsPass out{int(n), recorded_kernels(bp, cuda::kBatchRows)};
   const flyx_plan* p = bp.seq[0].p;
   for (size_t k = cuda::target_start(p); k < p->nodes.size(); ++k) {
     const cuda::Block* b = p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr;

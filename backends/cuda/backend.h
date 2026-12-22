@@ -2245,9 +2245,6 @@ struct RowView {
 };
 // The sequence's row buffers (its own when bufs is null, or the prefill buffers it borrows), on its stream.
 RowView rows_of(flyx_seq* s, RowBufs* bufs = nullptr);
-// A sequence's slice of the rows of a round of several sequences (v: all of them), from row `first`
-// (runtime/runner.cpp: launch_batch gives each sequence's pass its own).
-RowView slice(const RowView& v, const flyx_bmodel* m, int first);
 
 // Deferred post-sublayer ShortConv + residual update fused into the next sublayer's AttnRes + RMSNorm in rounds.
 struct PendingPostConv {
@@ -2631,6 +2628,14 @@ void sleep_us(int64_t us);
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
+// The round launch_batch hands run_batch, of n sequences of one model by their round plans and requests: the
+// sequences in the order of their addresses (order[i]: the caller's index of the round's i-th), the rows in the first
+// one's row buffers on the model's stream of such rounds, each sequence's pass on its slice of them, with what its
+// attention reads of a low-bit copy (flyx_seq::strata_phase) and whether its request has a penalty.  It reads the
+// sequences and launches nothing: what a round sends ahead of its rows on its sequences' own streams, its graphs and
+// its accounts are launch_batch's.
+BatchPass batch_pass(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
+                     int* order);
 // Testing: the next round of several sequences that comes to `point` fails there, once, as a driver call refused
 // there would.  Of a round that runs its rows together: kBatchFaultRows: the launch of its rows, their graph's or
 // the first of their kernels (a graph of the whole round refused: nothing of the round is out; in every other case

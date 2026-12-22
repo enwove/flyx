@@ -5,7 +5,8 @@
 // eagle4_batch_test.cpp: sequences that draft EAGLE-4 chains).  A model file and the engine that opens it (ModelCase,
 // load); the model's own count of the rounds whose rows it ran together (Shared, shared_of, counted); a round's
 // members and their rounds by the driver of such rounds (tests/common/shared_rounds.h: twin_rounds), each sequence
-// held to its twin and to plain decoding, the model to that count (Member, Rounds, batch_rounds).
+// held to its twin and to plain decoding, the model to that count (Member, Rounds, batch_rounds); and the kernels a
+// part of a round launches, counted on the graph that records it (recorded_kernels).
 #pragma once
 
 #include <algorithm>
@@ -229,6 +230,26 @@ inline void batch_rounds(Engine* e, const std::vector<Member>& members, const Ro
     counted(before, after, t.launched, rows, how.together, what);
 }
 
+// The kernels a part of a round launches (cuda::run_batch, the round as cuda::batch_pass builds it): those of the
+// graph that records it, as the backend counts a graph's (cuda::graph_size).  The part is captured: nothing of it
+// runs.
+inline int recorded_kernels(const cuda::BatchPass& bp, cuda::BatchPart part) {
+  const cudaStream_t st = bp.v.L.st;
+  cudaGraph_t g = nullptr;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  try {
+    cuda::run_batch(bp, part);
+  } catch (...) {
+    cudaStreamEndCapture(st, &g);
+    if (g) cudaGraphDestroy(g);
+    throw;
+  }
+  CK(cudaStreamEndCapture(st, &g));
+  const size_t kernels = cuda::graph_size(g, bp.seq[0].s->m->graph_prices).kernels;
+  CK(cudaGraphDestroy(g));
+  return int(kernels);
+}
+
 }  // namespace flyx::test
 
 using flyx::test::ModelCase;
@@ -239,3 +260,4 @@ using flyx::test::counted;
 using flyx::test::Member;
 using flyx::test::Rounds;
 using flyx::test::batch_rounds;
+using flyx::test::recorded_kernels;

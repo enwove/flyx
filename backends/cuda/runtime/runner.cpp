@@ -2711,6 +2711,26 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
   return true;
 }
 
+namespace {
+
+// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
+// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
+// model keeps no count of.
+int target_class(flyx_bmodel* m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto it = m->round_graphs.find(p);
+  if (it == m->round_graphs.end()) return 0;
+  if (!it->second.target) {
+    for (const auto& [q, g] : m->round_graphs)
+      if (g.target && same_target(q, p)) {
+        it->second.target = g.target;
+        break;
+      }
+    if (!it->second.target) it->second.target = ++m->targets;
+  }
+  return it->second.target;
+}
+
 // A sequence's slice of the batch's rows, from row `first`; the scratch buffers (attention partials, the GEMM
 // staging) are shared, as one sequence's kernels at a time use them.
 RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
@@ -2743,26 +2763,6 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   return s;
 }
 
-namespace {
-
-// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
-// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
-// model keeps no count of.
-int target_class(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
-  const auto it = m->round_graphs.find(p);
-  if (it == m->round_graphs.end()) return 0;
-  if (!it->second.target) {
-    for (const auto& [q, g] : m->round_graphs)
-      if (g.target && same_target(q, p)) {
-        it->second.target = g.target;
-        break;
-      }
-    if (!it->second.target) it->second.target = ++m->targets;
-  }
-  return it->second.target;
-}
-
 // batch_fault_for_test's point: the next round of several sequences that comes to it fails there, once, as a driver
 // call refused there would.
 std::atomic<int> g_batch_fault{kBatchFaultNone};
@@ -2776,6 +2776,36 @@ void batch_fault(int point) {
 }  // namespace
 
 void batch_fault_for_test(int point) { g_batch_fault.store(point, std::memory_order_relaxed); }
+
+// The round of these sequences as run_batch takes it (backend.h): it reads the sequences and launches nothing.
+BatchPass batch_pass(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
+                     int* order) {
+  // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
+  for (int i = 0; i < n; ++i) order[i] = i;
+  std::sort(order, order + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
+  flyx_seq* lead = seqs[order[0]];
+  const flyx_bmodel* m = lead->m;
+  BatchRounds& B = *m->batch;
+  BatchPass bp;
+  bp.v.b = lead->own;
+  bp.v.logits = lead->logits;
+  bp.v.ld_proj = m->need.proj;
+  bp.v.ld_act = m->need.act;
+  bp.v.ld_feats = m->need.feats;
+  bp.v.ld_ckv = m->need.ckv;
+  bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
+  bp.v.L.round_rows = true;
+  for (int i = 0; i < n; ++i) {
+    const int idx = order[i];
+    Pass ps{plans[idx], seqs[idx], plans[idx]->width + 1, true, false, penalized(gens[idx])};
+    ps.strata = ps.s->strata_phase(ps.rows);
+    ps.v = slice(bp.v, m, bp.rows);
+    bp.seq.push_back(ps);
+    bp.first.push_back(bp.rows);
+    bp.rows += ps.rows;
+  }
+  return bp;
+}
 
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
@@ -2860,14 +2890,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         [&](int i) { seqs[i]->keep_failed_launch(g_error); });
   for (int i = 0; i < n; ++i)
     if (const int rc = validate(i)) return rc;
-  // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
-  int ord[FLYX_MAX_ROWS];
-  for (int i = 0; i < n; ++i) ord[i] = i;
-  std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
-
   BatchRounds& B = *m->batch;
   bool any_qsa = false;
-  for (int i = 0; i < n; ++i) any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
+  for (int i = 0; i < n; ++i) any_qsa = any_qsa || !seqs[i]->qsa_layers.empty();
   // Whether this round is out on the batch's stream: once its launches there begin (a first launch that is refused
   // counts too: an error does not say how far the launches came; a graph of the whole round that is refused launched
   // nothing and leaves it unset).  A failure before that refuses the batch: nothing of the round ran, and the caller
@@ -2879,54 +2904,40 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   const int rc = guarded([&] {
     if (any_qsa) {
       for (int i = 0; i < n; ++i)
-        if (!seqs[ord[i]]->qsa_layers.empty()) seqs[ord[i]]->qsa_round_dirty = true;
+        if (!seqs[i]->qsa_layers.empty()) seqs[i]->qsa_round_dirty = true;
       if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> prefill_lock(m->prefill_mu);
         release_qsa_stage(m);
       }
     }
     std::lock_guard<std::mutex> lock(B.mu);
+    int ord[FLYX_MAX_ROWS];
+    BatchPass bp = batch_pass(plans, seqs, gens, n, ord);
     flyx_seq* lead = seqs[ord[0]];
-    BatchPass bp;
-    bp.rows = rows;
-    bp.v.b = lead->own;
-    bp.v.logits = lead->logits;
-    bp.v.ld_proj = m->need.proj;
-    bp.v.ld_act = m->need.act;
-    bp.v.ld_feats = m->need.feats;
-    bp.v.ld_ckv = m->need.ckv;
-    bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
-    bp.v.L.round_rows = true;
     BatchKey key;
     key.n = n;
     bool any_page_exact = false;
-    for (int i = 0, at = 0; i < n; ++i) {
+    for (int i = 0; i < n; ++i) {
       const int idx = ord[i];
-      flyx_seq* s = seqs[idx];
+      const Pass& ps = bp.seq[size_t(i)];
+      flyx_seq* s = ps.s;
       s->kept_state = true;  // as submit_round: the round writes rows from its position on
       if (decode_plan) zero_fresh_windows(s);  // (as submit_round too: after the members' sync above)
       if (s->bus_bill) s->bus_bill->launch(false);
-      const int seq_rows = plans[idx]->width + 1;
-      const int strata = s->strata_phase(seq_rows);
-      if (s->has_page_exact(strata, seq_rows)) any_page_exact = true;
+      if (s->has_page_exact(ps.strata, ps.rows)) any_page_exact = true;
       s->snap_pos = -1;  // rounds write the round slots
       set_gen(s, gens[idx]);
       set_drafts(s, gens[idx]);
       // A batch's graph is the same for every launch of its key: its copy chunks are planned at the start of the
       // sequence's span of positions, which the key holds (copy_epoch below).
-      const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
-      copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);  // on the sequence's stream, before the batch's waits
-      late_before(s, seq_rows, true);  // (a checkpoint's rings these rows would reach: ahead too)
+      const int copy_epoch = s->copy_ring > 0 && ps.strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
+      // (on the sequence's stream, before the batch's waits)
+      copy_for(s, ps.strata, ps.rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);
+      late_before(s, ps.rows, true);  // (a checkpoint's rings these rows would reach: ahead too)
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
-      Pass ps{plans[idx], s, seq_rows, true, false, penalized(gens[idx])};
-      ps.strata = strata;
-      ps.v = slice(bp.v, m, at);
-      bp.seq.push_back(ps);
-      bp.first.push_back(at);
-      at += ps.rows;
-      key.seqs[i] = {uintptr_t(s), uintptr_t(plans[idx]),
+      key.seqs[i] = {uintptr_t(s), uintptr_t(ps.p),
                      (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
                          ((copy_epoch + 1) << 5)};
     }

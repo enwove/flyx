@@ -37,7 +37,6 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -181,66 +180,6 @@ void member_rounds(Engine* e, const std::vector<Member>& members, int rounds, in
             " of the rounds from a graph)");
 }
 
-// The kernels a call launches on `st`: the kernel nodes of the graph that records it (the call captured: nothing
-// runs).
-template <class F>
-int launched_kernels(cudaStream_t st, F&& call) {
-  cudaGraph_t g = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  try {
-    call();
-  } catch (...) {
-    cudaStreamEndCapture(st, &g);
-    if (g) cudaGraphDestroy(g);
-    throw;
-  }
-  CK(cudaStreamEndCapture(st, &g));
-  size_t count = 0;
-  CK(cudaGraphGetNodes(g, nullptr, &count));
-  std::vector<cudaGraphNode_t> nodes(count);
-  CK(cudaGraphGetNodes(g, nodes.data(), &count));
-  int kernels = 0;
-  for (cudaGraphNode_t node : nodes) {
-    cudaGraphNodeType type;
-    CK(cudaGraphNodeGetType(node, &type));
-    kernels += type == cudaGraphNodeTypeKernel;
-  }
-  CK(cudaGraphDestroy(g));
-  return kernels;
-}
-
-// A round of these sequences by these plans as launch_batch hands one to run_batch (runtime/runner.cpp): the
-// sequences in the order of their addresses, the rows in the first one's row buffers on the model's stream of such
-// rounds, each sequence's pass on its slice of them; no request with penalties (the sequences counted are greedy).
-// Of launch_batch's own around the pass (the sequences' copies and waits, the round's graphs) there is nothing here:
-// run_batch launches none of it.
-cuda::BatchPass round_of(const std::vector<flyx_plan*>& plans, const std::vector<flyx_seq*>& seqs) {
-  const flyx_bmodel* m = seqs[0]->m;
-  cuda::BatchRounds& B = *m->batch;
-  std::vector<size_t> ord(seqs.size());
-  std::iota(ord.begin(), ord.end(), size_t(0));
-  std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
-  flyx_seq* lead = seqs[ord[0]];
-  cuda::BatchPass bp;
-  bp.v.b = lead->own;
-  bp.v.logits = lead->logits;
-  bp.v.ld_proj = m->need.proj;
-  bp.v.ld_act = m->need.act;
-  bp.v.ld_feats = m->need.feats;
-  bp.v.ld_ckv = m->need.ckv;
-  bp.v.L = cuda::Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
-  bp.v.L.round_rows = true;
-  for (const size_t i : ord) {
-    cuda::Pass ps{plans[i], seqs[i], plans[i]->width + 1, true, false, false};
-    ps.strata = seqs[i]->strata_phase(ps.rows);
-    ps.v = cuda::slice(bp.v, m, bp.rows);
-    bp.seq.push_back(ps);
-    bp.first.push_back(bp.rows);
-    bp.rows += ps.rows;
-  }
-  return bp;
-}
-
 // The draft steps and the context of a round of sequences that draft chains of these widths (0: plain decoding), each
 // at the end of a prompt of its own: what the header says of the kernels the round's drafting and what follows its
 // rows launch, beside the same sequences' own.  A round of FLYX_MAX_ROWS rows at most, two chains at its first step.
@@ -249,12 +188,14 @@ void steps_together(Engine* e, const std::vector<int>& widths, const std::string
   std::vector<std::unique_ptr<Session>> sessions(n);
   std::vector<flyx_plan*> plans(n);
   std::vector<flyx_seq*> seqs(n);
+  const flyx_gen_params greedy = greedy_params();
+  const std::vector<const flyx_gen_params*> gens(n, &greedy);
   int rows = 0, chains = 0, widest = 0;
   for (size_t i = 0; i < n; ++i) {
     int position = 0;
     int32_t first = 0;
-    sessions[i] = prompted_session(e, seeded_prompt(9 + 2 * int(i), 20 + 10 * int(i), 7 + 2 * int(i)),
-                                   greedy_params(), what, &position, &first);
+    sessions[i] = prompted_session(e, seeded_prompt(9 + 2 * int(i), 20 + 10 * int(i), 7 + 2 * int(i)), greedy, what,
+                                   &position, &first);
     plans[i] = round_plan_of(*e, widths[i]);
     seqs[i] = sessions[i]->seq();
     rows += widths[i] + 1;
@@ -266,9 +207,11 @@ void steps_together(Engine* e, const std::vector<int>& widths, const std::string
     throw std::runtime_error(what + ": the round counted is of " + std::to_string(chains) + " chains and " +
                              std::to_string(rows) + " rows");
   CK(cudaDeviceSynchronize());
-  const auto kernels = [](const std::vector<flyx_plan*>& p, const std::vector<flyx_seq*>& q, cuda::BatchPart part) {
-    const cuda::BatchPass bp = round_of(p, q);
-    return launched_kernels(bp.v.L.st, [&] { cuda::run_batch(bp, part); });
+  // (the round as launch_batch hands it to run_batch; of launch_batch's own around it, the sequences' copies and
+  // waits and the round's graphs, there is nothing here: run_batch launches none of it)
+  const auto kernels = [&](const std::vector<flyx_plan*>& p, const std::vector<flyx_seq*>& q, cuda::BatchPart part) {
+    int order[FLYX_MAX_ROWS];
+    return recorded_kernels(cuda::batch_pass(p.data(), q.data(), gens.data(), int(p.size()), order), part);
   };
   int own_drafting = 0, own_after = 0;
   for (size_t i = 0; i < n; ++i) {
