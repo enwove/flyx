@@ -81,7 +81,8 @@ struct EngineOptions {
   // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" | "none") |
   // empty = the drafter files' drafters and the model file's MTP layer, else its block drafter (models/model.h:
   // choose_drafters); on CUDA --auto keeps a block drafter nobody named only where it costs the model no room on the
-  // GPU (core/plan/auto_config.h).  With several, the drafter is chosen every round.
+  // GPU or its measured rounds pay for it (core/plan/auto_config.h).  With several, the drafter is chosen every
+  // round.
   std::string drafter;
   // The most tokens a reply takes where its request names no limit (serve --max-tokens); 0: the model file's own
   // (ModelFile::max_new_tokens), else up to the end of the context, as other servers do.
