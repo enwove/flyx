@@ -1034,6 +1034,15 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.qsa_host == def.qsa_host ? "" : std::string("qsa_host=") + (o.qsa_host < 0 ? "auto" : o.qsa_host ? "1" : "0");
        }},
+      {"qsa_rows_cap",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0"}, err)) return false;
+         o->qsa_rows_cap = val == "auto" ? -1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_rows_cap == def.qsa_rows_cap ? "" : std::string("qsa_rows_cap=") + (o.qsa_rows_cap < 0 ? "auto" : "0");
+       }},
       {"qsa_stage",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
