@@ -24,8 +24,6 @@ namespace {
 
 using q4k_simd::IsaSet;
 using q4k_simd::PanelCudaTable;
-using q4k_simd::PanelQ8KTable;
-using q4k_simd::UnrepackedQ8KTable;
 
 inline float f16_to_f32(uint16_t bits) { return cold_half_values()[bits]; }
 
@@ -37,29 +35,6 @@ inline float tree32_warp(const float* l) {
   for (int i = 0; i < 4; ++i) r[i] = q[2 * i] + q[2 * i + 1];
   for (int i = 0; i < 2; ++i) s[i] = r[2 * i] + r[2 * i + 1];
   return s[0] + s[1];
-}
-
-void quantize_q8k_sb_scalar(const float* x, Q8KBlock& out) {
-  float peak = 0.f;
-  for (int i = 0; i < 256; ++i) {
-    const float a = std::fabs(x[i]);
-    if (a > peak) peak = a;  // NaN never wins
-  }
-  const float d = peak / 127.f;
-  out = {};
-  if (!(d > 0.f) || !std::isfinite(d)) return;
-  out.d = d;
-  for (int g = 0; g < 8; ++g) {
-    int32_t sum = 0;
-    for (int i = 0; i < 32; ++i) {
-      const float v = x[32 * g + i];
-      const float qf = std::isfinite(v) ? std::nearbyint(v / d) : 0.f;
-      const int8_t qi = static_cast<int8_t>(std::clamp(qf, -127.f, 127.f));
-      out.qs[32 * g + i] = qi;
-      sum += int32_t(qi);
-    }
-    out.bsum32[g] = static_cast<int16_t>(sum);
-  }
 }
 
 void quantize_q8_cuda_sb_scalar(const float* x, Q8CudaSB& out) {
@@ -119,55 +94,6 @@ void repack_one_panel(const uint8_t* raw_q4k, size_t row_stride, int n_sb, int p
   }
 }
 
-// Scalar reference for repacked 16-row panel (q8k_fast): defines exact bits for every SIMD ISA.
-template <int M>
-void panel_q8k_scalar(const Q4KPanelSB* panel, int n_sb, const Q8KBlock* const* A, float* Y_base, int ld_y,
-                      int valid_rows) {
-  float acc[M][kQ4KPanelRows]{};
-  for (int sb_idx = 0; sb_idx < n_sb; ++sb_idx) {
-    const Q4KPanelSB& sb = panel[sb_idx];
-    int32_t super_q[M][kQ4KPanelRows]{};
-    int32_t super_m[M][kQ4KPanelRows]{};
-    for (int g = 0; g < 8; ++g) {
-      int32_t dot[M][kQ4KPanelRows]{};
-      for (int c = 0; c < 4; ++c) {
-        for (int r = 0; r < valid_rows; ++r) {
-          for (int k = 0; k < 4; ++k) {
-            const uint8_t byte = sb.qs[g][c][4 * r + k];
-            const int32_t w_lo = int32_t(byte & 0x0F);
-            const int32_t w_hi = int32_t(byte >> 4);
-            for (int m = 0; m < M; ++m) {
-              const int8_t* ax = A[m][sb_idx].qs + 32 * g + 8 * c;
-              dot[m][r] += w_lo * int32_t(ax[k]) + w_hi * int32_t(ax[4 + k]);
-            }
-          }
-        }
-      }
-      for (int r = 0; r < valid_rows; ++r) {
-        const int32_t sc = int32_t(sb.scales[g][r]);
-        const int32_t mn = int32_t(sb.mins[g][r]);
-        for (int m = 0; m < M; ++m) {
-          super_q[m][r] += sc * dot[m][r];
-          super_m[m][r] += mn * int32_t(A[m][sb_idx].bsum32[g]);
-        }
-      }
-    }
-    for (int r = 0; r < valid_rows; ++r) {
-      const float dw = f16_to_f32(sb.d[r]);
-      const float neg_dm = -f16_to_f32(sb.dmin[r]);
-      for (int m = 0; m < M; ++m) {
-        const float da = A[m][sb_idx].d;
-        acc[m][r] = std::fma(float(super_q[m][r]), dw * da, acc[m][r]);
-        acc[m][r] = std::fma(float(super_m[m][r]), neg_dm * da, acc[m][r]);
-      }
-    }
-  }
-  for (int m = 0; m < M; ++m) {
-    float* row_out = Y_base + size_t(m) * size_t(ld_y);
-    for (int r = 0; r < valid_rows; ++r) row_out[r] = acc[m][r];
-  }
-}
-
 // Scalar reference for repacked 16-row panel (cuda_exact): exact 32-stream FQ4_K + tree32_warp (0 ULP vs CUDA).
 template <int M>
 void panel_cuda_scalar(const Q4KPanelSB* panel, int n_sb, const Q8CudaSB* const* A, float* Y_base, int ld_y,
@@ -206,29 +132,12 @@ void panel_cuda_scalar(const Q4KPanelSB* panel, int n_sb, const Q8CudaSB* const*
   }
 }
 
-template <int M>
-void unrepacked_q8k_scalar_tile(const uint8_t* raw_row, const Q8KBlock* const* A, int n_sb, float* out) {
-  for (int m = 0; m < M; ++m) out[m] = q4k_unrepacked_q8k_dot_scalar(raw_row, A[m], n_sb * 256);
-}
-
-template <size_t... I>
-constexpr PanelQ8KTable make_panel_q8k_scalar(std::index_sequence<I...>) {
-  return {&panel_q8k_scalar<int(I) + 1>...};
-}
 template <size_t... I>
 constexpr PanelCudaTable make_panel_cuda_scalar(std::index_sequence<I...>) {
   return {&panel_cuda_scalar<int(I) + 1>...};
 }
-template <size_t... I>
-constexpr UnrepackedQ8KTable make_unrepacked_q8k_scalar(std::index_sequence<I...>) {
-  return {&unrepacked_q8k_scalar_tile<int(I) + 1>...};
-}
-
-constexpr PanelQ8KTable kPanelQ8KScalar = make_panel_q8k_scalar(std::make_index_sequence<kQ4KPanelMaxM>());
 constexpr PanelCudaTable kPanelCudaScalar = make_panel_cuda_scalar(std::make_index_sequence<kQ4KPanelMaxM>());
-constexpr UnrepackedQ8KTable kUnrepackedQ8KScalar =
-    make_unrepacked_q8k_scalar(std::make_index_sequence<kQ4KPanelMaxM>());
-constexpr IsaSet kScalarSet{&kPanelQ8KScalar, &kPanelCudaScalar, &kUnrepackedQ8KScalar};
+constexpr IsaSet kScalarSet{&kPanelCudaScalar};
 
 const IsaSet* select_set(Q4KPanelIsa isa) {
   const Q4KPanelIsa resolved = q4k_panel_resolve_isa(isa);
@@ -349,19 +258,6 @@ Q4KPanelMatrix repack_q4k_panels(const uint8_t* raw_q4k, int rows, int cols, Col
   return repack_q4k_panels_strided(raw_q4k, row_bytes, rows, cols, pool);
 }
 
-void quantize_q8k(const float* x, Q8KBlock* out, int cols, CpuIsa limit) {
-  if (cols <= 0 || cols % 256 != 0) throw std::invalid_argument("quantize_q8k: cols must be a positive multiple of 256");
-  const int n_sb = cols / 256;
-#ifdef FLYX_COLD_X86
-  if (limit >= CpuIsa::avx2 && cold_cpu().avx2) {
-    q4k_simd::quantize_q8k_avx2(x, out, n_sb);
-    return;
-  }
-#endif
-  (void)limit;
-  for (int sb = 0; sb < n_sb; ++sb) quantize_q8k_sb_scalar(x + size_t(sb) * 256, out[sb]);
-}
-
 void quantize_q8_cuda(const float* x, Q8CudaSB* out, int cols, CpuIsa limit) {
   if (cols <= 0 || cols % 256 != 0)
     throw std::invalid_argument("quantize_q8_cuda: cols must be a positive multiple of 256");
@@ -393,24 +289,6 @@ void pack_q8_cuda_from_staged(const int8_t* q8_a, const float* q8_d, Q8CudaSB* o
       for (int i = 16; i < 32; ++i) s16_1 += int32_t(src_q[i]);
       // Compiled with -ffp-contract=off (/fp:precise on MSVC): matches CUDA k_moe_stage_q8<true> + (ds.x + ds.y) 0 ULP.
       dst.ds_sum[g] = (d * float(s16_0)) + (d * float(s16_1));
-    }
-  }
-}
-
-void q4k_panel_gemm_q8k(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
-                        int panel_begin, int panel_end, Q4KPanelIsa isa) {
-  if (M <= 0 || panel_end <= panel_begin) return;
-  const IsaSet* set = select_set(isa);
-  const PanelQ8KTable& tbl = *set->panel_q8k;
-  const int p0 = std::max(0, panel_begin);
-  const int p1 = std::min(W.n_panels, panel_end);
-  for (int m0 = 0; m0 < M; m0 += kQ4KPanelMaxM) {
-    const int tile_m = std::min(kQ4KPanelMaxM, M - m0);
-    const q4k_simd::PanelQ8KFn fn = tbl[size_t(tile_m - 1)];
-    for (int p = p0; p < p1; ++p) {
-      const int row_base = p * kQ4KPanelRows;
-      const int valid = std::min(kQ4KPanelRows, W.rows - row_base);
-      fn(W.panel(p), W.n_sb, A + m0, Y + size_t(m0) * size_t(ld_y) + size_t(row_base), ld_y, valid);
     }
   }
 }
@@ -523,22 +401,6 @@ bool q4k_raw_project_cuda_exact(const uint8_t* raw_q4k, size_t row_stride, int r
   return true;
 }
 
-void q4k_panel_gemm_q8k_mt(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
-                           ColdPool* pool, Q4KPanelIsa isa) {
-  if (M <= 0 || W.n_panels <= 0) return;
-  if (!pool || pool->threads() <= 1 || W.n_panels <= 1) {
-    q4k_panel_gemm_q8k(W, A, M, Y, ld_y, 0, W.n_panels, isa);
-    return;
-  }
-  const int chunk = std::max(1, std::min(16, W.n_panels / (pool->threads() * 4)));
-  const int tasks = (W.n_panels + chunk - 1) / chunk;
-  pool->run(tasks, [&](int t) {
-    const int p0 = t * chunk;
-    const int p1 = std::min(W.n_panels, p0 + chunk);
-    q4k_panel_gemm_q8k(W, A, M, Y, ld_y, p0, p1, isa);
-  });
-}
-
 void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, int M, float* Y, int ld_y,
                                   ColdPool* pool, Q4KPanelIsa isa) {
   if (M <= 0 || W.n_panels <= 0) return;
@@ -553,33 +415,6 @@ void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const
     const int p1 = std::min(W.n_panels, p0 + chunk);
     q4k_panel_gemm_cuda_exact(W, A, M, Y, ld_y, p0, p1, isa);
   });
-}
-
-float q4k_unrepacked_q8k_dot_scalar(const uint8_t* raw_row, const Q8KBlock* a, int cols) {
-  const int n_sb = cols / 256;
-  float acc = 0.f;
-  for (int sb = 0; sb < n_sb; ++sb) {
-    ops::ggml::block_q4_K b;
-    std::memcpy(&b, raw_row + size_t(sb) * sizeof(b), sizeof(b));
-    const float dw = f16_to_f32(b.data.data.d);
-    const float neg_dm = -f16_to_f32(b.data.data.dmin);
-    int32_t sq = 0, sm = 0;
-    for (int g = 0; g < 8; ++g) {
-      int sc = 0, mn = 0;
-      ops::ggml::k_scale_min(b.scales, g, &sc, &mn);
-      const uint8_t* src_q = b.qs + (g >> 1) * 32;
-      const int shift = (g & 1) * 4;
-      const int8_t* ax = a[sb].qs + 32 * g;
-      int32_t dot = 0;
-      for (int i = 0; i < 32; ++i) dot += int32_t((src_q[i] >> shift) & 0x0F) * int32_t(ax[i]);
-      sq += sc * dot;
-      sm += mn * int32_t(a[sb].bsum32[g]);
-    }
-    const float da = a[sb].d;
-    acc = std::fma(float(sq), dw * da, acc);
-    acc = std::fma(float(sm), neg_dm * da, acc);
-  }
-  return acc;
 }
 
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_bytes) {
@@ -842,26 +677,6 @@ void q4k_rows_cuda_exact(const uint8_t* W, size_t row_bytes, int K, const Q8Cuda
   for (int r = r0; r < r1; ++r)
     for (int m = 0; m < M; ++m)
       Y[size_t(m) * ldy + size_t(r)] = q4k_unrepacked_cuda_exact_dot_scalar(W + size_t(r) * row_bytes, A[m], K);
-}
-
-void q4k_unrepacked_q8k_gemm(const uint8_t* raw_q4k, int rows, int cols, const Q8KBlock* const* A, int M, float* Y,
-                             int ld_y, int row_begin, int row_end, Q4KPanelIsa isa) {
-  if (M <= 0 || row_end <= row_begin) return;
-  const int n_sb = cols / 256;
-  const size_t row_bytes = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
-  const IsaSet* set = select_set(isa);
-  const UnrepackedQ8KTable& tbl = *set->unrepacked_q8k;
-  const int r0 = std::max(0, row_begin);
-  const int r1 = std::min(rows, row_end);
-  for (int m0 = 0; m0 < M; m0 += kQ4KPanelMaxM) {
-    const int tile_m = std::min(kQ4KPanelMaxM, M - m0);
-    const q4k_simd::UnrepackedQ8KFn fn = tbl[size_t(tile_m - 1)];
-    for (int r = r0; r < r1; ++r) {
-      float sums[kQ4KPanelMaxM];
-      fn(raw_q4k + size_t(r) * row_bytes, A + m0, n_sb, sums);
-      for (int i = 0; i < tile_m; ++i) Y[size_t(m0 + i) * size_t(ld_y) + size_t(r)] = sums[i];
-    }
-  }
 }
 
 }  // namespace flyx::cuda

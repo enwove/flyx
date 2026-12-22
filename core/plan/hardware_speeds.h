@@ -17,7 +17,6 @@
 #include <string>
 #include <vector>
 
-#include "core/interfaces/hardware_metrics.h"
 #include "flyx/backend_abi.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
@@ -143,72 +142,18 @@ struct ExecutionMetrics {
   bool decode_features = false;
   double hbm_bytes = 0.0;
   double cpu_cold_bytes = 0.0;
-
-  // Prediction against measurement: the plan's price for this window (0: none stated) and the measured time it is
-  // compared with (decode: the round; prefill: the pass's wall time).  Reconciled (PredictionReconciler), never fitted.
-  double predicted_ms = 0.0;
-  double actual_ms = 0.0;
 };
 
 // Where a rate's current value came from.  A prior is a built-in default or a heuristic seed, a probe a measurement
 // taken for it (at load, or the cached one of an earlier load), an observation the online calibration's.
 enum class ParamProvenance : uint8_t { kPrior = 0, kProbe = 1, kObserved = 2 };
 
-// The calibrated rates a snapshot reports (HardwareSpeeds::snapshot), each one HardwareSpeeds field:
+// The calibrated rates, each one HardwareSpeeds field:
 //   hbm gpu_hbm_bytes_per_ms, pcie_h2d / pcie_d2h the DMA rates, host_read host_read_bytes_per_ms (a kernel's in-place
 //   read of host memory), stage stage_bytes_per_ms, cpu_cold cpu_cold_bytes_per_ms, gpu_compute
 //   gpu_compute_flops_per_ms (the GEMM curve's peak; a narrow anchor's refinement counts as its observation).
 enum class SpeedParam : uint8_t { hbm = 0, pcie_h2d, pcie_d2h, host_read, stage, cpu_cold, gpu_compute, count };
 inline constexpr size_t kSpeedParamCount = size_t(SpeedParam::count);
-
-struct ParamEstimate {
-  double value = 0.0;
-  ParamProvenance source = ParamProvenance::kPrior;
-  uint64_t samples = 0;  // online observations that moved it since its last probe (0 for a prior or a fresh probe)
-};
-
-// The calibrated rates at one moment, each with its provenance.  version increases with every stamp (a probe or an
-// observation), so two snapshots with the same version hold the same estimates.
-struct ParamSnapshot {
-  uint64_t version = 0;
-  std::array<ParamEstimate, kSpeedParamCount> params{};
-  const ParamEstimate& operator[](SpeedParam p) const { return params[size_t(p)]; }
-  const ParamEstimate& hbm() const { return (*this)[SpeedParam::hbm]; }
-  const ParamEstimate& pcie_h2d() const { return (*this)[SpeedParam::pcie_h2d]; }
-  const ParamEstimate& pcie_d2h() const { return (*this)[SpeedParam::pcie_d2h]; }
-  const ParamEstimate& host_read() const { return (*this)[SpeedParam::host_read]; }
-  const ParamEstimate& stage() const { return (*this)[SpeedParam::stage]; }
-  const ParamEstimate& cpu_cold() const { return (*this)[SpeedParam::cpu_cold]; }
-  const ParamEstimate& gpu_compute() const { return (*this)[SpeedParam::gpu_compute]; }
-};
-
-// Persistent disagreement between what plans price and what runs take.  Each reconciled step adds log(actual /
-// predicted) (clamped to +/- log 4, so one stall cannot dominate) to an exponentially weighted mean; the relative error
-// is exp(mean) - 1 (> 0: steps run slower than priced).  Drift: at least kMinSamples steps since the last reset and a
-// relative error of kDriftRelError or more either way.  Scale-free: no GPU's times are in it.
-class PredictionReconciler {
- public:
-  static constexpr double kAlpha = 0.1;
-  static constexpr uint64_t kMinSamples = 8;
-  static constexpr double kDriftRelError = 0.25;
-
-  // False (and nothing recorded) for a pair that is not finite and positive.
-  bool observe(double predicted_ms, double actual_ms);
-  double ewma_rel_error() const;
-  uint64_t reconciled_count() const { return reconciled_; }  // every reconciled step, resets included
-  uint64_t samples_since_reset() const { return since_reset_; }
-  bool drift_detected() const;
-  // Recalibrated: predictions made from now on are priced at the new rates; the old disagreement no longer applies.
-  void reset() {
-    ewma_log_ratio_ = 0.0;
-    since_reset_ = 0;
-  }
-
- private:
-  double ewma_log_ratio_ = 0.0;
-  uint64_t since_reset_ = 0;
-  uint64_t reconciled_ = 0;
-};
 
 // Online ridge regression of a sampled decode round's time on what it read:
 //   t_ms = a * hbm_GB + b * host_read_GB + c * cpu_cold_GB + d
@@ -254,6 +199,13 @@ class DecodeRoundRegression {
   double n_eff_ = 0.0;
 };
 
+// What the GPU's in-place reads and the CPU's cold-expert reads each get of the host's DDR while both run.
+struct DdrContentionPoint {
+  int cpu_threads = 0;
+  double gpu_read_bytes_per_ms = 0.0;
+  double cpu_read_bytes_per_ms = 0.0;
+};
+
 // Measured hardware capabilities for one loaded device + host pair.
 class HardwareSpeeds final {
  public:
@@ -275,7 +227,7 @@ class HardwareSpeeds final {
   // Measured rate of allocating and releasing contiguous pinned host memory (host_alloc + host_free of one block,
   // bytes/ms): what a new pinned stage ring costs before its first copy.  0 = unmeasured: such allocations price 0.
   double host_pin_alloc_bytes_per_ms = 0.0;
-  std::vector<interfaces::DdrContentionPoint> ddr_contention_curve;  // Shared host DDR contention envelope
+  std::vector<DdrContentionPoint> ddr_contention_curve;  // Shared host DDR contention envelope
 
   // Measured device compute & HBM rates.
   double gpu_hbm_bytes_per_ms = 0.0;        // effective device memory bandwidth (bytes/ms)
@@ -330,37 +282,26 @@ class HardwareSpeeds final {
   double fitted_host_read_bytes_per_ms = 0.0;
   double fitted_cpu_cold_bytes_per_ms = 0.0;
 
-  // Provenance of each SpeedParam (snapshot()).  anchor: the value the last prior or probe stamp gave it, the centre
-  // online fits are pulled to and held within [kObservedFloor, kObservedCeil] of.
+  // Provenance of each SpeedParam.  anchor: the value the last prior or probe stamp gave it, the centre online fits are
+  // pulled to and held within [kObservedFloor, kObservedCeil] of.
   struct ParamStamp {
     ParamProvenance source = ParamProvenance::kPrior;
-    uint64_t samples = 0;
     double anchor = 0.0;
   };
   static constexpr double kObservedFloor = 0.25;
   static constexpr double kObservedCeil = 4.0;
   std::array<ParamStamp, kSpeedParamCount> param_stamps{};
-  uint64_t param_version = 0;  // ParamSnapshot::version: bumped by every stamp
 
-  // The live value of `p` (its HardwareSpeeds field), and the estimate a snapshot reports: the fitted value where one
-  // is waiting for a version bump (host_read, cpu_cold), else the live one.
+  // The live value of `p` (its HardwareSpeeds field).
   double param_value(SpeedParam p) const;
-  double param_estimate(SpeedParam p) const;
   // The centre of p's online fits: its anchor, else (never stamped) its live value.
   double param_anchor(SpeedParam p) const;
-  // A probe measured p (its value is already in the field): kProbe, anchored there, samples restart.
+  // A probe measured p (its value is already in the field): kProbe, anchored there.
   void stamp_probe(SpeedParam p);
   // A prior (default or heuristic seed) set p: kPrior, anchored there.
   void stamp_prior(SpeedParam p);
-  // An online observation moved p: kObserved, one more sample.
+  // An online observation moved p: kObserved.
   void stamp_observed(SpeedParam p);
-  ParamSnapshot snapshot() const;
-
-  // Plans' prices against measured times (ExecutionMetrics::predicted_ms / actual_ms), decode rounds and prefill passes
-  // apart.  Both reset at every version bump: plans re-priced at new rates.
-  PredictionReconciler decode_reconciler;
-  PredictionReconciler prefill_reconciler;
-  bool drift_detected() const { return decode_reconciler.drift_detected() || prefill_reconciler.drift_detected(); }
 
   // The sampled decode rounds' regression (ExecutionMetrics::decode_features).
   DecodeRoundRegression decode_regression;
@@ -381,9 +322,6 @@ class HardwareSpeeds final {
   // lookahead stays outside the ring model pricing it.
   double effective_host_ddr_bytes_per_ms() const;
 
-  // Single-source lookup by declarative MetricId (returns 0.0 for non-scalar or unmeasured metrics).
-  double query_metric(interfaces::MetricId id) const;
-
   // Effective GPU FLOP/ms at `rows` interpolated across measured gemm_anchors (monotonic in rows).
   double effective_flops_per_ms(int rows) const;
 
@@ -392,7 +330,7 @@ class HardwareSpeeds final {
   // The same price in its terms (price_step_compute_ms == step_compute_parts(...).priced_ms, bit for bit).
   PrefillStepSpeeds::StepParts step_compute_parts(const StepWorkEstimate& work, int rows) const;
 
-  // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and live_bridge::hardware_probe_of:
+  // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and the decode placement search:
   // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   // Each is a single-path rate (one kernel reading mapped host memory with nothing else running), never a joint bound
   // of reads and copies together; a joint bound comes only from one window that measured them at once
@@ -423,7 +361,6 @@ class HardwareSpeeds final {
   // ExecutionMetrics), Huber-bounded steps; bumps price_revision on any change, version on >= 15% drift.  With
   // allow_version_bump false (a drain during steady decode) the drift is left for a later commit: the live rates the
   // decode layout key reads at their value, and the version, stay as they are, so no steady decode home re-solves.
-  // A sample's prediction is reconciled either way (it moves no price).
   bool ingest(const ExecutionMetrics& m, bool allow_version_bump = true);
   // The version bump ingest deferred (or any drift since the last one): commits the fitted rates waiting for one and
   // re-anchors.  True when the version moved.

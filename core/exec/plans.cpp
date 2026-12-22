@@ -30,17 +30,12 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   return api->lower(bm, &pp, out);
 }
 
-bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, bool allow_layered,
-                                std::string* err) {
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, std::string* err) {
   if (rows <= 0 || !api || !bm) return false;
   flyx_backend_abilities raw{};
   if (flyx_backend_query_abilities(api, bm, &raw) != 0) return false;
   const int launch = raw.prefill_launch_rows;
   if (launch <= 0 || launch >= INT32_MAX - FLYX_MAX_ROWS || rows <= launch) return false;
-  if (allow_layered) {
-    const bool layered_reported = (raw.orders & (1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)) != 0;
-    if (layered_reported && rows <= raw.max_layer_by_layer_rows) return false;
-  }
   if (err)
     *err = "--prefill-chunk " + std::to_string(rows) + " rows exceeds the limit of " + std::to_string(launch) +
            " rows (backend abilities' prefill_launch_rows for this model)";
@@ -50,7 +45,7 @@ bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, in
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive) {
   out->oom = false;
-  if (user_prefill_width_refused(api, bm, prefill_chunk, /*allow_layered=*/false, err)) return false;
+  if (user_prefill_width_refused(api, bm, prefill_chunk, err)) return false;
   // Load plans start with GPU reads and pass-by-pass order. A request can lower its own prefill shape later.
   auto lower = [&](flyx_program& program, flyx_plan** plan) {
     program.cold_path = FLYX_PROGRAM_COLD_GPU_READS_RAM;

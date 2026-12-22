@@ -1,13 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The adapters' carve (core/interfaces/adapter_sizing.h), the one size the CUDA carve, its load estimate, the models'
-// trees and the core's opening entries all bill:
+// The adapters' uploaded size (core/interfaces/adapter_sizing.h), as the models' trees bill them:
 //   * an attention block's rank-4 adapter on q and v alone: the rank padded to 8, k's and o's linears as zeros, each
 //     piece on 128 elements -- four times the stored a/b bytes a stored-size count gives (the estimate's old 3.66 MiB
 //     against the carve's 14.62 MiB for 36 Qwen3-8B-shaped layers);
 //   * a rank that is a multiple of 8 unpadded; a zeroed linear (rank 0, a = b = 0) zeros; no adapter, no bytes;
 //   * a routed experts' stack: gate|up a's stacked, down's a widened per expert, the b's widened, a missing linear zeros;
-//   * the head's adapter over the padded vocabulary;
-//   * a piece of the same weights (a looped layer's visits) counted once, a piece of zeros alone every time.
+//   * the head's adapter over the padded vocabulary; each of a looped layer's visits on its own.
 // CPU only, headers only.
 #include <cstdint>
 #include <deque>
@@ -82,15 +80,13 @@ void attention_rank4_q_v() {
                             + round128(R * Q)         // o's a: zeros
                             + round128(Q * R) + round128(KV * R) + round128(KV * R) + round128(H * R);  // b's
   check(as::padded_rank(4) == 8 && as::padded_rank(8) == 8 && as::padded_rank(9) == 16, "the rank padded to 8");
-  check(as::block_has_adapters(d, blk), "an adapted block has pieces");
+  check(!as::block_pieces(d, blk).empty(), "an adapted block has pieces");
   check(as::block_elems(d, blk) == expected, "rank 4 on q and v: padded rank, zeros for k and o, 128-element pieces");
   const uint64_t stored_bytes = 2 * ((4 * H + Q * 4) + (4 * H + KV * 4));
   check(as::block_bytes(d, blk) == 4 * stored_bytes,
         "the carve is 4x the stored a/b bytes a stored-size estimate bills (it billed a quarter)");
   // 36 such layers: 14.62 MiB carved, where a stored-size count gave 3.66 MiB.
-  Desc model;
-  for (int l = 0; l < 36; ++l) qwen3_attention(model, 4, true);
-  const double mib = double(as::carve_bytes(model.view())) / double(1 << 20);
+  const double mib = 36.0 * double(as::block_bytes(d, blk)) / double(1 << 20);
   check(mib > 14.6 && mib < 14.65, "36 Qwen3-8B-shaped layers: 14.62 MiB of adapters");
 }
 
@@ -102,16 +98,13 @@ void unpadded_and_none() {
   const uint64_t expected =
       round128(3 * R * H) + round128(R * Q) + round128(Q * R) + round128(KV * R) + round128(KV * R) + round128(H * R);
   check(as::block_elems(d, r8) == expected, "rank 8: no padding, zeros for the unadapted linears still");
-  check(!as::block_has_adapters(d, none) && as::block_elems(d, none) == 0, "no adapter: no pieces, no bytes");
+  check(as::block_pieces(d, none).empty() && as::block_elems(d, none) == 0, "no adapter: no pieces, no bytes");
   // A block built zeroed leaves an unadapted linear's a and b at 0 (rank 0): none, not weight 0.
   Desc z;
   z.w({1, 1});  // weight 0
   const int zb = qwen3_attention(z, 8, true);
   for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) z.blocks[size_t(zb)].attn.lora[i] = {0, 0, 0, 0.0f};
   check(as::block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is carved as zeros");
-  Desc plain;
-  qwen3_attention(plain, 0, false);
-  check(as::carve_elems(plain.view()) == 0, "a model without adapters carves nothing");
 }
 
 void moe_stack() {
@@ -133,7 +126,7 @@ void moe_stack() {
   check(as::block_bytes(d, blk) == 2 * expected, "bf16 whatever the stored type (a float32 b bills as bf16)");
 }
 
-void head_and_dedupe() {
+void head_and_visits() {
   Desc dd;
   constexpr int H = 256, Vpad = 1024, r = 16;
   flyx_block h{};
@@ -151,13 +144,10 @@ void head_and_dedupe() {
   const flyx_model_desc d = dd.view();
   check(as::block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
         "the head's adapter: a, then b over the padded vocabulary");
-  // Per visit: the q|k|v a's (q's weights, k's and v's zeros) and o's zeros (zeros alone: carved every visit), q's b
-  // (weights: once), k's, v's and o's b (zeros: every visit).
+  // Per visit: the q|k|v a's (q's weights, k's and v's zeros) and o's zeros, q's b, then k's, v's and o's b (zeros).
   const uint64_t a_in = round128(3ull * r * H), o_a = round128(uint64_t(r) * 128), q_b = round128(128ull * r),
                  k_b = round128(64ull * r), v_b = k_b, o_b = round128(uint64_t(H) * r);
   check(as::block_elems(d, v0) == a_in + o_a + q_b + k_b + v_b + o_b, "a visit's pieces");
-  const uint64_t once = as::block_elems(d, head) + (a_in + q_b) + 2 * (o_a + k_b + v_b + o_b);
-  check(as::carve_elems(d) == once, "a looped layer's weight pieces counted once, its zero pieces every visit");
   check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
 }
 
@@ -167,6 +157,6 @@ int main() {
   attention_rank4_q_v();
   unpadded_and_none();
   moe_stack();
-  head_and_dedupe();
+  head_and_visits();
   return flyx::test::finish("adapter_sizing_test");
 }

@@ -501,33 +501,6 @@ double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const
   return w.gemm_flops + w.attn_flops + w.head_flops;
 }
 
-double ExactStepWorkModel::decode_kv_read_bytes(int64_t ctx_pos) const {
-  // estimate_step's decode K/V read: every attention visit reads its K/V up to the live context, window-capped; a
-  // native indexer's visit past its dense prefix one row's exact read.
-  const double raw_ctx = double(std::max<int64_t>(ctx_pos, 1));
-  double bytes = 0.0;
-  for (const auto& g : visits_) {
-    if (!g.has_attn) continue;
-    const double full = g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : raw_ctx;
-    const NativeRead nr = native_read(&g.native_indexer, g, ctx_pos, 1);
-    bytes += g.kv_bytes_per_token * (nr.sparse ? std::min(full, nr.union_tokens) : full);
-  }
-  return bytes;
-}
-
-double ExactStepWorkModel::active_decode_weight_bytes(int rows) const {
-  const int r = std::max(rows, 1);
-  double bytes = head_bytes_;
-  for (const auto& g : visits_) {
-    bytes += g.dense_weight_bytes + g.moe_router_and_shared_bytes;
-    if (g.has_moe) {
-      const double share = interfaces::op_sizing::expected_expert_touch_share(r, g.moe_top_k, g.moe_n_experts);
-      bytes += g.moe_total_weight_bytes * share;
-    }
-  }
-  return bytes;
-}
-
 DecodeRoundReads ExactStepWorkModel::decode_round_reads(int rows, int64_t ctx_pos,
                                                        std::span<const LayerResidency2D> layers,
                                                        const ExpertHeatTable* heat, int64_t kv_device_positions) const {

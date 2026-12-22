@@ -933,7 +933,7 @@ void test_dflash2_host_codebooks_placement() {
   auto dense_rig = make_rig(/*sparse_codebooks=*/false);
 
   // 1. Tight VRAM budget (fits dense weights + dense drafter parts + ~half the experts, not all experts + codebooks):
-  //    default tree planner places selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
+  //    the placement search puts selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
   const uint64_t kTightVram = 2200 * kMiB;
   {
     UnifiedPlanner planner;

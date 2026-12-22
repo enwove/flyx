@@ -20,7 +20,6 @@
 #include <functional>
 #include <limits>
 #include <map>
-#include <optional>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -100,10 +99,8 @@ class HostSpanPool {
   HostSpanPool(const HostSpanPool&) = delete;
   HostSpanPool& operator=(const HostSpanPool&) = delete;
 
-  // One span; an invalid span (and *status) when it cannot be had.  A throwing map_chunk rethrows after the rollback.
-  HostSpan alloc(size_t bytes, uint32_t tag = 0, HostSpanLifetime lifetime = HostSpanLifetime::persistent,
-                 HostSpanStatus* status = nullptr);
-  // Every span or none (empty result, *status the first failure's).  The spans come back in the requests' order.
+  // Every span or none (empty result, *status the first failure's).  The spans come back in the requests' order.  A
+  // throwing map_chunk rethrows after the rollback.
   std::vector<HostSpan> alloc_batch(const std::vector<HostSpanRequest>& requests, HostSpanStatus* status = nullptr);
   // Frees a live span (its bytes coalesce with their free neighbours); false for a span that is not live as given.
   // Chunks stay mapped: trim_to gives them back.
@@ -114,7 +111,6 @@ class HostSpanPool {
   // are unmapped; a live span above the new budget keeps its chunk (and those below it) mapped.
   HostSpanTrim trim_to(size_t new_budget_bytes);
 
-  std::optional<HostSpan> lookup(size_t offset) const;
   HostSpanStats stats() const;
   size_t granule_bytes() const { return granule_; }
   size_t va_capacity_bytes() const { return capacity_; }

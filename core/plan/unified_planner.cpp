@@ -587,7 +587,7 @@ class PrefillPricer {
  private:
   // A pass's manifest request as its bind asks for it: the first pass bound with the whole work (not narrowed) in the
   // plan's own order and sub-batch (UnifiedExecutionLoop::prepare_step binds the plan), any other on its own pass
-  // shape (project_prefill_pass); rows, position and context the pass's (PlanAllocator's manifest_request).
+  // shape (prefill_pass_shape); rows, position and context the pass's (PlanAllocator's manifest_request).
   ManifestRequest pass_request(const PrefillPass& p, const HandPlanShape& shape) const {
     const bool whole_first = p.index == 0 && !p.narrowed && p.order == shape.order;
     ManifestOrder order = p.order;
@@ -1435,14 +1435,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double per_byte_save = std::max(0.0, 1.0 / v_map - 1.0 / v_hbm);
         // The output head has no overflow path but its read in place, which a round's GEMV reads at the backend's
         // measured dense rate where it gave one (the rate the round's pricing charges it at): what a byte of it held
-        // saves, against what the tree prices a read in place at (the generic mapped read; 1 where nothing measured).
+        // saves, against what the search prices a read in place at (the generic mapped read; 1 where nothing measured).
         const double head_gemv_save =
             dp_sp.dense_host_read_bytes_per_ms > 0.0
                 ? std::max(0.0, 1.0 / dp_sp.dense_host_read_bytes_per_ms - 1.0 / v_hbm)
                 : -1.0;
-        const double tree_map_save = 1.0 / std::max(dp_sp.mapped_read_bytes_per_ms(), 1.0) - 1.0 / v_hbm;
+        const double mapped_read_save = 1.0 / std::max(dp_sp.mapped_read_bytes_per_ms(), 1.0) - 1.0 / v_hbm;
         const double head_read_scale =
-            head_gemv_save >= 0.0 && tree_map_save > 0.0 ? head_gemv_save / tree_map_save : 1.0;
+            head_gemv_save >= 0.0 && mapped_read_save > 0.0 ? head_gemv_save / mapped_read_save : 1.0;
         const double head_per_byte_save = head_gemv_save >= 0.0 ? head_gemv_save : per_byte_save;
         // A layer whose MLP the CPU may run costs a round no more off the device than that path does, however slowly
         // the link would read it: what it saves there, as a share of what its read in place would cost.
@@ -1519,13 +1519,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           return any_sparse ? double(sparse_read) : (spec_reads * double(o.bytes));
         };
 
-        // The tree planner (core/plan/planner) chooses the steady residency: the bound manifest's movable weights
-        // indexed once per model structure (loops and repeated reads are visits of one copy), every leaf's reads and
-        // every layer's exact gain curve (touch chance at the round's rows, the all-resident cliff, the gather
-        // alternative) filled by saving per byte within the room the walk leaves them, cold weights read in place as
-        // decode's kernels read them.  The exact walk below stays the only proof of fit.  A forced CPU split keeps the
-        // knapsack curves (the planner places nothing on a CPU: Gate 4), as does a planner refusal.
-        bool tree_chose = false;
+        // The placement search (core/plan/decode_placement.h) chooses the steady residency: every movable weight's
+        // reads and every layer's exact gain curve filled by saving per byte within the room the walk leaves them.  The
+        // exact walk below stays the only proof of fit.  A forced CPU split keeps the knapsack curves (the search
+        // places nothing on a CPU: Gate 4), as does a refusal.
+        bool placed_by_search = false;
         if (!req.work.force_host_compute) {
           std::vector<uint8_t> movable(N, 0);
           auto mark = [&](const std::vector<int>& ids) {
@@ -1544,61 +1542,50 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               lm.flops_per_route = wit->second.moe_flops_per_route;
             return lm;
           };
-          LiveStep step;
-          step.tree = &tree_cache_.get(m_ptr, movable, moe_of);
-          step.speeds = &dp_sp;
-          step.expert_share = data.share;
-          step.expert_bonus = data.bonus;
-          step.step_read_bytes.assign(N, -1.0);
+          std::vector<double> read_bytes(N, 0.0);
           for (int id : dense_ids)
-            step.step_read_bytes[size_t(id)] =
+            read_bytes[size_t(id)] =
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) *
-                double(m.objects[size_t(id)].bytes) * dense_save_scale(id, tree_map_save);
+                double(m.objects[size_t(id)].bytes) * dense_save_scale(id, mapped_read_save);
           for (int id : head_ids)
-            step.step_read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
-          for (int id : drafter_ids) step.step_read_bytes[size_t(id)] = drafter_read_bytes(id);
-          for (int id : embed_ids) step.step_read_bytes[size_t(id)] = double(embed_read_bytes(id));
+            read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
+          for (int id : drafter_ids) read_bytes[size_t(id)] = drafter_read_bytes(id);
+          for (int id : embed_ids) read_bytes[size_t(id)] = double(embed_read_bytes(id));
+          std::vector<uint8_t> host_pageable(N, 0);
+          for (const ResourceObject& o : m.objects)
+            if (movable[size_t(o.id)]) host_pageable[size_t(o.id)] = req.state.pageable_weight(object_key_of(o));
           // Placement is free, as the knapsack's: retention is priced once, by the expert bonus (a previous decode
           // resident's swap saved over expert_swap_rounds).  Charging the move from the bound layout as well counts
           // it twice and keeps a prefill's residents over decode's hot experts (Qwen4-35B, RTX 5070 Ti, after an
           // 8192-row prompt: decode hit rate 76.5% against the knapsack's 79.2%, 508 against 546 tok/s).
-          step.host_pageable.assign(N, 0);
-          for (const ResourceObject& o : m.objects)
-            if (movable[size_t(o.id)]) step.host_pageable[size_t(o.id)] = req.state.pageable_weight(object_key_of(o));
-          step.free_placement = true;
+          DecodeStep step;
+          step.speeds = &dp_sp;
+          step.rows = dec_rows;
+          step.expert_share = data.share;
+          step.expert_bonus = data.bonus;
+          step.read_bytes = read_bytes;
+          step.host_pageable = host_pageable;
           step.room_bytes = avail_pool_bytes;
           step.granule_bytes = gran;
-          step.shape.rows = dec_rows;
-          step.shape.pos_begin = active_ctx;
-          step.shape.session_id = req.work.session_id;
-          step.shape.next_expected_rows = dec_rows;
-          step.shape.graph_reuse_hint = int(std::min<int64_t>(amort.expert_swap_rounds, 1 << 20));
-          step.shape.max_slice_rows = std::max(dec_rows, step.shape.max_slice_rows);
-          step.shape.allowed_shapes = {PassShape{dec_rows, dec_rows}};
-          step.shape.cold_modes = uint8_t(1u << unsigned(formula::ColdMode::kHostRead));
-          step.formula.max_prefetch_depth = 1;
-          const LiveAnswer ans = plan_live_step(step);
+          const DecodePlacement ans = place_decode_weights(placement_index_.get(m_ptr, movable, moe_of), step);
           if (ans.ok) {
-            tree_chose = true;
-            ++tree_plans_;
-            for (size_t i = 0; i < ans.resident.size(); ++i) promoted.push_back({ans.resident[i], ans.resident_density[i]});
+            placed_by_search = true;
+            for (size_t i = 0; i < ans.resident.size(); ++i) promoted.push_back({ans.resident[i], ans.density[i]});
             // The VRAM indexed K/V would free is worth what the least valuable residents it displaces save.
             if (kv_vram_freed > 0) {
               uint64_t left = kv_vram_freed;
               double gain = 0.0;
               for (size_t i = ans.resident.size(); i-- > 0 && left > 0;) {
                 const uint64_t b = std::min<uint64_t>(m.objects[size_t(ans.resident[i])].bytes, left);
-                gain += ans.resident_density[i] * double(b);
+                gain += ans.density[i] * double(b);
                 left -= b;
               }
               cand.shadow_vram_gain_ms = gain;
             }
-          } else {
-            ++tree_fallbacks_;
           }
         }
 
-        if (!tree_chose) {
+        if (!placed_by_search) {
           std::vector<KnapsackGroup> dp_groups;
           dp_groups.reserve(dense_ids.size() + head_ids.size() + drafter_ids.size() + embed_ids.size() +
                             layer_expert_groups.size());
@@ -1718,7 +1705,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         if (!check_fit(trial, &placed)) {
           // The DP budgets logical bytes. Drop the least valuable suffix paying for the actual page/arena deficit.
           // Equal densities keep the order they were promoted in (a layer's experts hottest first, in the DP's prefix
-          // order or the tree's hull segment), so a tie drops the coldest expert, not the highest manifest id.
+          // order or the search's hull segment), so a tie drops the coldest expert, not the highest manifest id.
           std::stable_sort(promoted.begin(), promoted.end(), [](const PromotedItem& a, const PromotedItem& b) {
             return a.marginal_density > b.marginal_density;
           });

@@ -27,6 +27,8 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "ops/ple/hash.h"
+#include "tests/common/keep_everything.h"
+#include "tests/common/pool_slot.h"
 
 #include <cuda_runtime.h>
 
@@ -90,8 +92,7 @@ bool throws_type(Fn&& fn) {
 // Case 8 (F-11): 1-granule pool edge cases, double give_back, acquire(0), cross-size reuse, prewarm peak, callbacks.
 void test_page_pool_edge_cases() {
   std::atomic<int64_t> ledger{0};
-  PagePool pool(/*host=*/false, -1, std::numeric_limits<size_t>::max(),
-                [&](int64_t delta) { ledger.fetch_add(delta, std::memory_order_relaxed); });
+  PagePool pool(/*host=*/false, -1, [&](int64_t delta) { ledger.fetch_add(delta, std::memory_order_relaxed); });
   const size_t g = pool.granule();
   EXPECT(g > 0);
   VmmStats st;
@@ -538,7 +539,8 @@ void test_release_pull_overlap_rejected() {
 void test_error_injection_and_state_machine() {
   PagePool dev_pool(/*host=*/false);
   const size_t g = dev_pool.granule();
-  PagePool tight_host(/*host=*/true, -1, /*cap_bytes=*/g);
+  PagePool tight_host(/*host=*/true);
+  tight_host.set_cap_bytes(g);
   ObjectTable table(dev_pool, tight_host, /*register_audit=*/false);
 
   ObjectDesc d0, d1;
@@ -636,7 +638,8 @@ void test_unmap_without_pinned_destination() {
   PagePool dev_pool(/*host=*/false);
   const size_t g = dev_pool.granule();
   const size_t bytes = 4 * g;
-  PagePool exact_host_pool(/*host=*/true, -1, /*cap_bytes=*/bytes);
+  PagePool exact_host_pool(/*host=*/true);
+  exact_host_pool.set_cap_bytes(bytes);
   ObjectTable table(dev_pool, exact_host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(bytes);
 
@@ -689,6 +692,14 @@ void publish_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat,
 void place_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat) {
   const flyx_res_layout lay = flat.make_layout();
   rt.place(lay);
+}
+
+// A pinned object's contents from `host_src` as the weight binding copies them: on the critical lane, ordered on
+// `stream` (null: rt.lanes().sync to wait for them).
+void load_resident(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
+  uint8_t* const dst = rt.resident_load_target(tid, host_src, bytes);
+  (void)rt.lanes().h2d(
+      [&](cudaStream_t lane) { CK(cudaMemcpyAsync(dst, host_src, bytes, cudaMemcpyHostToDevice, lane)); }, stream);
 }
 
 // Case 7 (F-01, F-06, F-07, F-08, F-13) + Case 9 (audit lifecycle):
@@ -1324,20 +1335,19 @@ void test_pressure_reclaims_farthest_read() {
   EXPECT(rt.objects().get(tids[2]).host_tier == HostTier::pinned);
 }
 
-// Case N-6: a plan whose simulated peak exceeds a pool cap is refused at load, naming the peak, its step, and
-// the shortfall (for both the device cap and the pinned-host cap).
-void test_prewarm_refuses_over_cap_plan() {
-  const size_t unlimited = std::numeric_limits<size_t>::max();
+// Case N-6: a plan whose simulated device peak exceeds its budget or the live ceiling is refused at load, naming the
+// peak, its step, and the shortfall.
+void test_refuses_plan_over_device_budget() {
   {
     PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
     const size_t g = rt.device_pool().granule();
-    rt.prewarm_pools(2 * g, 0, 8 * g, unlimited);
+    rt.device_pool().prewarm(2 * g);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", 0, 201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, 0));
     hand_step(flat, {}, {}, {}, {}, 2 * g);
     hand_finish(flat, 1, 2 * g, 4 * g);
-    // The pool cap fits, but either the plan or the live ceiling can independently veto publication.
+    // Either the plan or the live ceiling can independently veto publication.
     flat.mutable_c_pass()->device_budget_bytes = 5 * g;
     EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat); }));
     EXPECT(!rt.has_plan() && rt.device_pool().created_bytes() == 0);
@@ -1350,19 +1360,20 @@ void test_prewarm_refuses_over_cap_plan() {
   {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
     const size_t g = rt.device_pool().granule();
-    rt.prewarm_pools(2 * g, 0, /*dev_cap=*/4 * g, unlimited);
+    rt.device_pool().prewarm(2 * g);
     EXPECT(rt.device_pool().free_bytes() >= 2 * g);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
     hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g);  // peak at step 0: 4g arena + 2g workspace = 6g
     hand_finish(flat, 1, /*max_workspace=*/2 * g, /*stream_arena_bytes=*/4 * g);
+    flat.mutable_c_pass()->device_budget_bytes = 4 * g;
 
     std::string msg;
     bool caught = false;
     try {
       publish_flat(rt, flat);
-    } catch (const std::out_of_range& e) {
+    } catch (const OutOfDeviceMemory& e) {
       caught = true;
       msg = e.what();
     }
@@ -1373,31 +1384,6 @@ void test_prewarm_refuses_over_cap_plan() {
     EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);  // the shortfall
     EXPECT(!rt.has_plan());                                                // refused, not half-loaded
     EXPECT(rt.device_pool().free_bytes() == 0);  // pressure refusal returns warm granules
-  }
-  {
-    PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
-    const size_t g = rt.device_pool().granule();
-    rt.prewarm_pools(0, 0, unlimited, /*host_cap=*/2 * g);
-    flyx::plan::FlatResourcePlan flat;
-    hand_add_object(flat, "kv4", /*kind=*/5, /*key=*/202, 4 * g, /*resident=*/0, /*persistent=*/1);
-    hand_step(flat, {}, {hand_piece(0, 4 * g, 0, /*arena_offset=*/0)}, {hand_piece(0, 4 * g, 0, /*arena_offset=*/0)},
-              {});
-    hand_finish(flat, 1, 0, /*stream_arena_bytes=*/4 * g);
-
-    std::string msg;
-    bool caught = false;
-    try {
-      publish_flat(rt, flat);
-    } catch (const std::out_of_range& e) {
-      caught = true;
-      msg = e.what();
-    }
-    EXPECT(caught);
-    EXPECT(msg.find("exceeds host pool cap") != std::string::npos);
-    EXPECT(msg.find(std::to_string(4 * g)) != std::string::npos);
-    EXPECT(msg.find("at step 0") != std::string::npos);
-    EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);
-    EXPECT(!rt.has_plan());
   }
 }
 
@@ -1680,13 +1666,13 @@ void test_resident_resize_preserves_contents() {
   uint32_t* host = nullptr;
   CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 4 * g, cudaHostAllocDefault));
   for (size_t i = 0; i < (4 * g) / sizeof(uint32_t); ++i) host[i] = 0xA0000000u + uint32_t(i);
-  rt.load_resident_contents(expert, reinterpret_cast<const uint8_t*>(host), 4 * g, nullptr);
-  CK(cudaStreamSynchronize(nullptr));
+  load_resident(rt, expert, reinterpret_cast<const uint8_t*>(host), 4 * g, nullptr);
+  rt.lanes().sync(FenceStream::kH2DCritical);
   EXPECT(read_device_u32(rt.objects().get(expert).device_ptr()) == 0xA0000000u);
   EXPECT(read_device_u32(rt.objects().get(expert).device_ptr() + 4 * g - 4) ==
          0xA0000000u + uint32_t((4 * g) / 4 - 1));
   EXPECT(throws_type<std::out_of_range>(
-      [&] { rt.load_resident_contents(expert, reinterpret_cast<const uint8_t*>(host), 5 * g, nullptr); }));
+      [&] { (void)rt.resident_load_target(expert, reinterpret_cast<const uint8_t*>(host), 5 * g); }));
 
   auto v2 = make_flat(6 * g, 1);  // grow: delta granules acquired, overlap untouched
   publish_flat(rt, v2);
@@ -2897,7 +2883,7 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   const int tid_d0 = rt.find_object_by_key(flat_pre.objects[size_t(d0)].key);
   CudaStream compute;
   compute.create();
-  rt.load_resident_contents(tid_eg0, rt.objects().get(tid_eg0).host_ptr(), g, compute);
+  load_resident(rt, tid_eg0, rt.objects().get(tid_eg0).host_ptr(), g, compute);
   CK(cudaStreamSynchronize(compute));
 
   // Simulate device expert base pointer table updated asynchronously at step L0.
@@ -2957,8 +2943,8 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
   EXPECT(rt.objects().total_mapped_device_bytes() == 5 * g);  // 1g fixed VA (eg0) + 4g shared pool
   EXPECT(rt.resident_device_ptr(tid_eg0) == rt.objects().get(tid_eg0).fixed_device_ptr());
-  EXPECT(rt.is_pool_resident_object(tid_eg1));
-  EXPECT(rt.is_pool_resident_object(tid_d0));
+  EXPECT(rt.objects().get(tid_eg1).is_pool_resident());
+  EXPECT(rt.objects().get(tid_d0).is_pool_resident());
 
   // Round-trip decode -> prefill -> decode performs zero VMM calls.
   rt.reset_load_vmm_stats();
@@ -3108,7 +3094,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   }
   CudaStream compute;
   compute.create();
-  rt.load_resident_contents(tid_of(eg0_0), rt.objects().get(tid_of(eg0_0)).host_ptr(), w_bytes, compute);
+  load_resident(rt, tid_of(eg0_0), rt.objects().get(tid_of(eg0_0)).host_ptr(), w_bytes, compute);
   CK(cudaStreamSynchronize(compute));
 
   // Build synthetic MoeBlocks on bm.blocks and install PagedWeightsState via production bind_weights machinery.
@@ -4118,7 +4104,7 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   for (int rid : rids) s0.uses.push_back({rid, 0, 9216, Access::write, 9216, 0, 0, 0});
   m.steps = {s0};
 
-  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(m, flyx::plan::Keep::resident);
+  flyx::plan::WalkPlan wp = flyx::test::keep_everything(m, flyx::plan::Keep::resident);
   for (int rid : rids) wp.keep[size_t(rid)] = flyx::plan::Keep::lent;
   flyx::plan::WalkOptions wo;
   wo.include_workspace_in_arena = false;
@@ -4242,7 +4228,7 @@ void run_tail_decode_preload(TailCase tail_case) {
 
   // 1. Publish decode plan (phase 1): all 3 layers resident -> dev_pool_ creates 6g handles.
   const ResourceManifest dec_m = make_manifest(ManifestPhase::decode);
-  const auto dec_wp = flyx::plan::keep_everything(dec_m, flyx::plan::Keep::resident);
+  const auto dec_wp = flyx::test::keep_everything(dec_m, flyx::plan::Keep::resident);
   flyx::plan::WalkOptions dec_wo;
   dec_wo.include_workspace_in_arena = false;
   dec_wo.held_granule_bytes = g;
@@ -4557,7 +4543,7 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   const int tid_kv   = rt.find_object_by_key(m.objects[size_t(kv_dec)].key);
   const uint8_t* sess_ptr_p0 = rt.resident_device_ptr(tid_sess);
   EXPECT(sess_ptr_p0 == rt.objects().get(tid_sess).fixed_device_ptr());
-  EXPECT(rt.is_pool_resident_object(tid_pre));
+  EXPECT(rt.objects().get(tid_pre).is_pool_resident());
   EXPECT(rt.stream_arena_mapped_bytes() == 6 * g);
   EXPECT(rt.objects().total_mapped_device_bytes() == 8 * g);
   // Check any surviving high-zone weights were pre-populated at load.
@@ -4574,8 +4560,8 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   EXPECT(rt.load_vmm_stats().map_granules == 0 && rt.load_vmm_stats().unmap_granules == 0 &&
          rt.load_vmm_stats().access_granules == 0 && rt.load_vmm_stats().create_calls == 0);
   EXPECT(rt.resident_device_ptr(tid_sess) == sess_ptr_p0);
-  EXPECT(rt.is_pool_resident_object(tid_d2));
-  EXPECT(rt.is_resident_object(tid_kv) && !rt.is_pool_resident_object(tid_kv));
+  EXPECT(rt.objects().get(tid_d2).is_pool_resident());
+  EXPECT(rt.is_resident_object(tid_kv) && !rt.objects().get(tid_kv).is_pool_resident());
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
   const uint8_t* d2_ptr_dec1 = rt.resident_device_ptr(tid_d2);
   const uint8_t* kv_ptr_dec1 = rt.resident_device_ptr(tid_kv);
@@ -4597,28 +4583,10 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
 void test_m1_pageable_pool_and_packed_tier_arenas() {
   const size_t gran = vmm::granularity(/*host=*/true, 0);
   int64_t pageable_cb_bytes = 0;
-  PageablePool pageable_pool(gran, /*cap_bytes=*/64 * gran,
-                             [&](int64_t d) { pageable_cb_bytes += d; });
+  PageablePool pageable_pool(gran, [&](int64_t d) { pageable_cb_bytes += d; });
 
-  // 1. Standalone block acquire / cap enforcement / give_back / trim.
-  {
-    std::vector<uint8_t*> blks;
-    pageable_pool.acquire_blocks(3, &blks);
-    EXPECT(blks.size() == 3);
-    EXPECT(pageable_pool.lent_bytes() == 3 * gran);
-    EXPECT(pageable_pool.created_bytes() == 3 * gran);
-    EXPECT(pageable_cb_bytes == int64_t(3 * gran));
-    for (size_t i = 0; i < blks.size(); ++i) std::memset(blks[i], int(0x30 + i), 4096);
-    pageable_pool.give_back(blks);
-    EXPECT(blks.empty());
-    EXPECT(pageable_pool.lent_bytes() == 0);
-    EXPECT(pageable_pool.free_bytes() == 3 * gran);
-    pageable_pool.trim(0);
-    EXPECT(pageable_pool.created_bytes() == 0 && pageable_pool.free_bytes() == 0 && pageable_cb_bytes == 0);
-  }
-
-  // 2. Eight 4.27 MiB expert_group objects packed in PinnedHostArena: 8 * 4.27 MiB = 34.16 MiB -> 18 granules (36 MiB)
-  //    instead of 8 * 6 MiB = 48 MiB, strictly contiguous, and pulled in ONE coalesced cudaMemcpyAsync across granules.
+  // Eight 4.27 MiB expert_group objects packed in PinnedHostArena: 8 * 4.27 MiB = 34.16 MiB -> 18 granules (36 MiB)
+  // instead of 8 * 6 MiB = 48 MiB, strictly contiguous, and pulled in ONE coalesced cudaMemcpyAsync across granules.
   {
     PagePool dev_pool(/*host=*/false);
     PagePool host_pool(/*host=*/true);
@@ -4708,7 +4676,6 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     (void)table.trim_host_span_pool(HostTier::pageable, 0);
     EXPECT(host_pool.lent_bytes() == 0);
     EXPECT(pageable_pool.lent_bytes() == 0);
-    EXPECT(pageable_pool.created_bytes() == 0);
     EXPECT(pageable_cb_bytes == 0);
     table.release_all_device();
   }
@@ -4889,10 +4856,10 @@ void test_m2_dual_full_seesaw_10_rounds_crc32() {
 }
 
 // M3: End-to-end ABI 110 single-copy seesaw lifecycle in load_plan():
-//   - Tight host_pool_ cap (3 granules = 6 MiB): cannot simultaneously hold 2g pinned weights + 1g pinned cold + 2g KV!
+//   - The pinned pool stays at 3 granules: it never holds 2g pinned weights + 1g pinned cold + 2g KV at once.
 //   - Phase 1 (decode): w_hot is Keep::resident + release_source_on_move=1 (H2D populated in Step C & pinned host
 //     released immediately!), w_cold is Keep::host_read + FLYX_RES_HOST_PAGEABLE (demoted pinned->pageable in Step C),
-//     and kv is Keep::host_read + FLYX_RES_HOST_PINNED (2g, reuses freed pinned granules with 0 Host OOM!).
+//     and kv is Keep::host_read + FLYX_RES_HOST_PINNED (2g, reuses freed pinned granules).
 //   - Phase 0 (prefill): Step A releases pinned kv -> Step B D2H-saves w_hot back to PinnedPool -> 100% bit-exact CRC32!
 void test_m3_single_copy_release_on_move_and_kv_reuse() {
   using namespace flyx::interfaces;
@@ -4901,10 +4868,6 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
                         object_class_bit(ObjectClass::expert_group) |
                         object_class_bit(ObjectClass::kv_exact);
   PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
-  rt.device_pool().set_cap_bytes(8 * g);
-  // Tight pinned cap: 4 granules = 8 MiB. Cannot hold w_hot (2g) + w_cold (1g) + kv (2g) = 5g simultaneously!
-  rt.host_pool().set_cap_bytes(4 * g);
-  rt.pageable_pool().set_cap_bytes(8 * g);
 
   ResourceManifest m;
   auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int idx, int part, size_t bytes,
@@ -4933,7 +4896,7 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
   s0.uses.push_back({kv,     0, 2 * g, Access::read_write, 0, 0, 0, 0});
   m.steps.push_back(s0);
 
-  // 1. Seed objects at phase=2 and place w_hot (2g) + w_cold (1g) in PinnedPool (= 3g, 100% full!).
+  // 1. Seed objects at phase=2 and place w_hot (2g) + w_cold (1g) in PinnedPool (= 3g).
   flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
   wp_load.host_pageable = {0, 0, 1};
   const auto wr_load = flyx::plan::walk(m, wp_load);
@@ -4973,7 +4936,7 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
   EXPECT(rt.host_pool().lent_bytes() == 3 * g);
 
   // 2. Phase 1 (decode): w_hot single-copy resident (releases 2g pinned!), w_cold demotes pinned->pageable (frees 1g!),
-  //    kv takes 2g pinned host_read under the 3g cap (impossible without Step C release + demotion!).
+  //    kv takes 2g pinned host_read in what Step C's release and demotion gave back: still 3g at most.
   flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
   wp_dec.keep = {flyx::plan::Keep::resident, flyx::plan::Keep::host_read, flyx::plan::Keep::host_read};
   wp_dec.ownership = {flyx::plan::OwnershipPolicy::single_copy, flyx::plan::OwnershipPolicy::single_copy,
@@ -4998,7 +4961,7 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
   EXPECT(crc32_buf(dev_readback.data(), dev_readback.size()) == crc_hot);
 
   // 3. Phase 0 (prefill, fresh prompt): Step A releases 2g pinned kv -> Step B D2H-saves single-copy w_hot back to
-  //    PinnedPool (2g <= 3g cap!) with 100% bit-exact CRC32!
+  //    PinnedPool with 100% bit-exact CRC32!
   flyx::plan::WalkPlan wp_pre = flyx::plan::floor_plan(m);
   wp_pre.keep = {flyx::plan::Keep::streamed, flyx::plan::Keep::streamed, flyx::plan::Keep::streamed};
   wp_pre.host_pageable = {0, 1, 1};
@@ -7279,7 +7242,7 @@ void test_demand_paged_resident_spans_and_vmm_demand_buf() {
   if (tid < 0) return;
   const ObjectRecord& rec = rt.objects().get(tid);
   EXPECT(rt.is_resident_object(tid));
-  EXPECT(!rt.is_pool_resident_object(tid));
+  EXPECT(!rt.objects().get(tid).is_pool_resident());
   EXPECT(rec.device_range_mapped(0, g));
   EXPECT(!rec.device_range_mapped(g, g));
   EXPECT(rec.device_range_mapped(scale_off, scale_len));
@@ -7441,7 +7404,7 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   const int tid = rt.find_object_by_key(kWeightKey);
   EXPECT(tid >= 0);
   if (tid < 0) return;
-  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
+  EXPECT(rt.is_resident_object(tid) && !rt.objects().get(tid).is_pool_resident());
   rt.objects().ensure_host_backing(tid, bytes, HostTier::pinned);
   rt.objects().add_host_valid_range(tid, 0, bytes);
   rt.mark_runtime_populated(tid, bytes);
@@ -7454,7 +7417,7 @@ static void test_fixed_va_retire_clears_runtime_populated() {
 
   // 3. Re-acquire residency on fresh device granules: must NOT claim already populated!
   publish_flat(rt, p_res);
-  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
+  EXPECT(rt.is_resident_object(tid) && !rt.objects().get(tid).is_pool_resident());
   EXPECT(!rt.is_runtime_populated(tid, bytes));
 
   // 4. Direct unpin_resident_object must also clear runtime_populated_.
@@ -7466,9 +7429,9 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   rt.clear();
 }
 
-// Regression test: when host_pool_.cap_bytes() is unbounded (production) and a phase-0 plan carries a tight
-// plan->host_peak_bytes budget, load_plan must clamp stage_ring slack rounding, release transient D2H/H2D
-// bounce buffers, and trim idle host_pool_ handles so total pinned memory stays within plan->host_peak_bytes.
+// Regression test: when a phase-0 plan carries a tight plan->host_peak_bytes budget, load_plan must clamp stage_ring
+// slack rounding, release transient D2H/H2D bounce buffers, and trim idle host_pool_ handles so total pinned memory
+// stays within plan->host_peak_bytes.
 static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -8567,9 +8530,6 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes) {
     PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
     const size_t ws_bytes = g;
-    rt.device_pool().set_cap_bytes(64 * g);
-    rt.host_pool().set_cap_bytes(128 * g);
-    rt.pageable_pool().set_cap_bytes(128 * g);
 
     ResourceManifest m;
     auto add_w = [&](const char* name, ObjectKind kind, OwnerKind owner, int idx, size_t bytes) {
@@ -8614,9 +8574,9 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     PoolLayout dlay = build_pool_layout(m, dreq);
     EXPECT(dlay.valid);
     tag_dual_copy(dlay, w_bytes);  // only `head` at offset 0 is dual-copy; L3..L0 are single-copy!
-    EXPECT(dlay.find(o_head)->dual_copy);
-    EXPECT(!dlay.find(o_l3)->dual_copy);
-    EXPECT(!dlay.find(o_l0)->dual_copy);
+    EXPECT(flyx::test::slot_of(dlay, o_head)->dual_copy);
+    EXPECT(!flyx::test::slot_of(dlay, o_l3)->dual_copy);
+    EXPECT(!flyx::test::slot_of(dlay, o_l0)->dual_copy);
 
     auto fill_pattern = [](uint8_t* p, size_t n, uint32_t seed) {
       uint32_t s = seed ? seed : 1u;
@@ -8769,7 +8729,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     }
     for (int idx : survivor_objs) {
       const int tid = tids[size_t(idx)];
-      const PoolSlotLayout* ds = dlay.find(idx);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, idx);
       EXPECT(ds != nullptr);
       std::vector<uint8_t> hz_rb(w_bytes, 0);
       CK(cudaMemcpy(hz_rb.data(), rt.objects().stream_arena_ptr() + ds->offset, w_bytes, cudaMemcpyDeviceToHost));
@@ -8895,7 +8855,7 @@ void test_final_pass_inplace_promotion() {
       std::vector<uint8_t> buf(w_bytes);
       fill_pattern(buf.data(), w_bytes, 0xD1000000u + uint32_t(i << 16));
       want_crc[size_t(i)] = crc32_buf(buf.data(), w_bytes);
-      const PoolSlotLayout* ds = dlay.find(i);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, i);
       EXPECT(ds != nullptr);
       CK(cudaMemcpy(rt.objects().stream_arena_ptr() + ds->offset, buf.data(), w_bytes, cudaMemcpyHostToDevice));
       rt.mark_pool_contents_valid(tids[size_t(i)], ds->offset, w_bytes);
@@ -8974,7 +8934,7 @@ void test_final_pass_inplace_promotion() {
     publish_flat(rt, flat_dec);
     const auto& dec_diag = rt.last_load_diag();
     for (int i = 0; i < 5; ++i) {
-      const PoolSlotLayout* ds = dlay.find(i);
+      const PoolSlotLayout* ds = flyx::test::slot_of(dlay, i);
       EXPECT(ds != nullptr);
       EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_bytes));
       EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
@@ -9916,7 +9876,7 @@ int main() {
   run("test_host_backing_bounds_checked", test_host_backing_bounds_checked);
   run("test_map_mode_exclusivity", test_map_mode_exclusivity);
   run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
-  run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
+  run("test_refuses_plan_over_device_budget", test_refuses_plan_over_device_budget);
   run("test_pull_ahead_ring", test_pull_ahead_ring);
   run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);
   run("test_pull_clears_dirty_on_completion", test_pull_clears_dirty_on_completion);

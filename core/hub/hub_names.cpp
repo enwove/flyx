@@ -370,34 +370,6 @@ const RepoFile* mmproj_file(const Repo& r) {
   return best;
 }
 
-std::vector<CompanionFile> companion_files(const Repo& r) {
-  const RepoFile* def_mtp = mtp_file(r);
-  const RepoFile* def_mm = mmproj_file(r);
-  std::vector<RepoFile> drafters;
-  for (const auto& c : gguf_choices(r, /*include_companions=*/true))
-    if (c.complete && dspark_gguf_name(c.file.path)) drafters.push_back({c.file.path, c.total_size, "", ""});
-  const auto ranked = ranked_dspark_paths(drafters);
-  std::vector<CompanionFile> out;
-  for (const RepoFile& f : r.files) {
-    if (mtp_gguf_name(f.path)) {
-      out.push_back({f, "mtp", def_mtp && def_mtp->path == f.path});
-    } else if (dspark_gguf_name(f.path)) {
-      SplitGguf sp;
-      if (parse_split_gguf_name(f.path, &sp) && sp.part != 1) continue;
-      out.push_back({f, "dspark", !ranked.empty() && f.path == ranked.front()});
-    } else if (mmproj_gguf_name(f.path)) {
-      out.push_back({f, "mmproj", def_mm && def_mm->path == f.path});
-    }
-  }
-  auto order = [](const std::string& k) { return k == "mmproj" ? 1 : 0; };
-  std::sort(out.begin(), out.end(), [&](const CompanionFile& a, const CompanionFile& b) {
-    if (order(a.kind) != order(b.kind)) return order(a.kind) < order(b.kind);
-    if (a.is_default != b.is_default) return a.is_default > b.is_default;
-    return a.file.path < b.file.path;
-  });
-  return out;
-}
-
 namespace {
 
 // A repository's paths by the name a case-insensitive file system gives them (detail::fs_key): its files', and the

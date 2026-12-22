@@ -5,7 +5,6 @@
 #include <optional>
 #include <string>
 
-#include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/step_work.h"

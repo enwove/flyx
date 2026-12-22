@@ -70,8 +70,6 @@ class ThinkingBudget {
   // longer begin the final message or a tool call, or that would end where it begins neither), and the stop tokens
   // where the rule says the reply may not end yet.
   void refuse(uint32_t* mask, size_t words) const;
-  // The tokens refuse() clears, of the tokenizer's (sorted).
-  std::vector<int32_t> refused() const;
   // Whether the budget writes the forced token whatever the model would choose, so that a mask may give it at once:
   // the rest of a close the budget began.  Not before: past the budget the model chooses first, a token other than
   // the close's next refused and chosen again (take's again).  A refused token is the model's to replace the same

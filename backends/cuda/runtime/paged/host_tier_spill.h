@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Page-locked host memory refused (OutOfHostMemory, where the driver or the pinned cap says no): one more try after
+// Page-locked host memory refused (OutOfHostMemory, where the driver says no): one more try after
 // freeing some, then a fallback the caller picks, most often the same bytes in pageable memory.  The phase switch and
 // the weight binding take every pinned host backing through these, so the order (try, reclaim, try, fall back) and
 // what a fallback clears and records are written once.

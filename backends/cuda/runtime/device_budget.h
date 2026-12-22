@@ -40,8 +40,8 @@ struct DeviceBudget {
 };
 
 // Zero in the ABI means unspecified. A live backend quote of zero means there is no room.
-inline size_t active_device_limit(size_t pool, size_t live, size_t plan) {
-  return std::min(std::min(pool, live), plan ? plan : std::numeric_limits<size_t>::max());
+inline size_t active_device_limit(size_t live, size_t plan) {
+  return std::min(live, plan ? plan : std::numeric_limits<size_t>::max());
 }
 
 // The idle pool bytes to give back so an allocation of `need` bytes fits beside `spare` (what the allocator lets one

@@ -12,9 +12,9 @@
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/kept_state.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
-#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -956,7 +956,6 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
-      kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
       kernel_flag_opt("norm_a4", &KernelOptions::norm_a4),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
@@ -2087,13 +2086,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     bool preserve_resident_kv = false;
     {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-      for (const auto* seq : m->active_seqs) {
-        if (!seq || !seq->kept_state) continue;
-        if (seq->session_id != plan->session_id && m->paged->direct_seq() != seq) continue;
-        for (cudaStream_t st : {seq->st, seq->side.st, seq->expert_side.st, seq->ahead_side.st, seq->gather_side.st})
-          if (st) CK(cudaStreamSynchronize(st));
-        preserve_resident_kv = true;
-      }
+      preserve_resident_kv = paged::publish_keeps_state(
+          m->active_seqs, plan->session_id, m->paged->direct_seq(), [](const flyx_seq& seq) {
+            for (cudaStream_t st : {seq.st, seq.side.st, seq.expert_side.st, seq.ahead_side.st, seq.gather_side.st})
+              if (st) CK(cudaStreamSynchronize(st));
+          });
     }
     if (m->batch) m->batch->drain_seq_sides();
     try {

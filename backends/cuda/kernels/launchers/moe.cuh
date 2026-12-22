@@ -136,6 +136,8 @@ struct MoeScratch {
 // ---- NVFP4 experts with NVFP4 inputs in prompt passes (sm_120a block-scaled FP4 tensor cores; moe_nvfp4=2) ----
 // FP4 terms an input value takes: its NVFP4 rounding, then the rounding of what that leaves under the same row scale.
 constexpr int kMoeA4Terms = 2;
+// The longest row its quantizers take (k_nvfp4_rows_coalesced: 16 warps of nine chunks of 128 values).
+constexpr int kMoeA4MaxK = 18432;
 // The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
 constexpr int kMoeA4Rows = 64;
 constexpr int kMoeA4RowsWide = 128;
@@ -144,8 +146,9 @@ bool moe_w4a4_supported();
 // The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
 // [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
 size_t moe_a4_bytes(int rows, int K);
-// float32 rows x [rows][ldx] (K % 16 == 0) -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3
-// scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
+// float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
+// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K a
+// multiple of 128 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):

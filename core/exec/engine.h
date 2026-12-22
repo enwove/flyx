@@ -41,7 +41,6 @@
 #include "core/plan/unified_planner.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
-#include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
 #include "core/speculation/tree_calibration.h"
@@ -333,8 +332,7 @@ class Engine {
   std::string round_name(size_t i) const;
   // The round plans the load lowered: handles only, no resource-plan side effect.  A round launches under its
   // session's decode home, which the caller publishes first (Generation::ensure_decode_home and its launch's
-  // prepare_decode_launch, a Scheduler batch through Generation::ensure_decode_home, or publish_session_decode_home
-  // outside a request).
+  // prepare_decode_launch, or a Scheduler batch through Generation::ensure_batch_decode_home).
   flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
@@ -428,7 +426,7 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 3, zero
+  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before the load places a weight (phase 3, zero
   // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
   // `layout` (reserve): the layout the load opens its sessions with, for the K/V geometry the manifests are sized
   // from (refresh_load_kv_geometry); null: the layout last asked, else budget_.layout.  The publish asks on
@@ -436,9 +434,9 @@ class Engine {
   bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
                                  const flyx_seq_layout* layout = nullptr);
   // pack_reads (ABI 114): the reads of the file the open was given, for the phase-2 publish's packing of the experts
-  // that open deferred (calibrate_after_pack alone); valid for the call.
+  // that open deferred (packs_experts alone); valid for the call.
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true,
-                                      bool calibrate_after_pack = false,
+                                      bool packs_experts = false,
                                       const flyx_file_reads* pack_reads = nullptr);
   // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
   // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
@@ -468,7 +466,6 @@ class Engine {
   // blocks), for the expert swaps that trade it; 0 for a model without routed experts.  Neither the steady decode
   // budget nor the sessions' room counts it.
   uint64_t decode_pool_fragment_room() const;
-  int unified_decode_round_width() const;
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
@@ -549,8 +546,8 @@ class Engine {
   bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
                       const plan::SessionPlan* requested = nullptr, const SessionChange& change = {});
   plan::SessionPlan plan_for_capacity(int capacity) const;
-  // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
-  // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
+  // A session of `layout` with its bill (seq_size): another placement of the same caches, their snapshots loading
+  // across placements only.  So `layout` keeps the loaded sessions' method, its argument and
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
@@ -606,7 +603,7 @@ class Engine {
   void plan_update_session_room();
   // Prefill passes of `rows` rows from now on (whole passes of the load's joined: the same bits), the shared buffers
   // and the workspace's lease following: lowered wider first (the buffers grow), or after the wider plan went (they
-  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  False with *err: the passes as
+  // shrink, over VMM).  Only while no request runs.  False with *err: the passes as
   // they were.
   bool set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
@@ -639,10 +636,9 @@ class Engine {
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
   bool load_backend(std::string* err);
-  // The round prices of the lowered plans (prices_), timed on the device (spec::time_rounds).
-  bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
-  bool time_bound_load_rounds(std::string* err);
-  // The same from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
+  // The round prices of the lowered plans (prices_), timed on a host backend (spec::time_rounds).
+  bool time_load_rounds(std::string* err);
+  // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
   bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);

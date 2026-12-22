@@ -32,24 +32,6 @@ __device__ __forceinline__ uint32_t f32x8_to_e2m1x8_hw(float a0, float a1, float
   return w & ~(0x88888888u & ~(nz << 3));
 }
 
-__device__ __forceinline__ void e2m1x8_to_f32x8_hw(uint32_t w, float out[8]) {
-  uint32_t h0, h1, h2, h3;
-  asm("{ .reg .b8 b0, b1, b2, b3;\n"
-      "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-      "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-      "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-      "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-      "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
-      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
-      : "r"(w));
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
-  const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
-  out[0] = f0.x, out[1] = f0.y, out[2] = f1.x, out[3] = f1.y;
-  out[4] = f2.x, out[5] = f2.y, out[6] = f3.x, out[7] = f3.y;
-}
-
 __device__ __forceinline__ uint16_t f32x4_to_e2m1x4_hw(float a0, float a1, float a2, float a3) {
   uint16_t w;
   asm("{ .reg .b8 r0, r1;\n"
@@ -105,9 +87,9 @@ __device__ __forceinline__ float4 load_quant4(const InT* row, int i) {
 // maximum and the rounding (one read of the row).  4 consecutive lanes share one 16-float NVFP4 block, reading 512
 // contiguous bytes per warp per iteration, reducing block/row amax via warp shuffles (and, WPR > 1, shared memory), and
 // writing 64 contiguous bytes of packed e2m1 codes per warp.  Planes: codes [TERMS][rows][K/2], scales
-// [TERMS][rows][K/16], inv [rows]; the first term's bytes are k_moe_quant_a4's and quantize_rows_nvfp4's (gemm_w4a4.cu)
-// bit for bit.  InT = bf16 reads 256 bytes per warp per iteration (uint2 per lane) and converts each bf16 exactly to
-// float32 first.
+// [TERMS][rows][K/16], inv [rows]; the first term's bytes are quantize_rows_nvfp4's (gemm_w4a4.cu), TERMS 2's second
+// term the same rounding of what the first leaves under the same row scale.  InT = bf16 reads 256 bytes per warp per
+// iteration (uint2 per lane) and converts each bf16 exactly to float32 first.
 template <int TERMS, int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float>
 __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     k_nvfp4_rows_coalesced(const InT* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,

@@ -699,8 +699,6 @@ int main(int argc, char** argv) {
       e->set_drafter_for_test("none", "none");
       check(e->model().drafters() > 0, "model_->drafters() remains > 0 during drafter==none check");
       check(!e->has_drafter(), "has_drafter() false when drafter==none with model_->drafters() > 0");
-      check(e->unified_decode_round_width() == 0,
-            "unified_decode_round_width() == 0 when drafter==none with model_->drafters() > 0");
       const plan::WorkBatch wb_off = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
       const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
       check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,

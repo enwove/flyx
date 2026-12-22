@@ -281,12 +281,12 @@ void window() {
             std::all_of(pulled.begin() + (kSl + 1) * kSlot, pulled.end(), [](uint8_t b) { return b == 0; }),
         "window: the other slots the zero state, never fresh pages' garbage");
 
-  Object old(kWin);  // a previous owner's committed history in slots 0..1
+  Object old(kWin);  // a committed history in slots 0..1
   old.ensure_host();
   const auto hist = pattern(2 * kSlot, 13);
   std::copy(hist.begin(), hist.end(), old.host.begin());
   add_range(old.host_valid, 0, 2 * kSlot);
-  old.zero_valid(0, kWin);  // the claim's / reset's zeroing
+  old.zero_valid(0, kWin);  // the reset's zeroing
   check(covered(old.host_valid, 0, 2 * kSlot) && !covered(old.host_valid, 0, kWin),
         "reset: the committed ranges stay committed, nothing more is made valid");
   check(old.pull(0, 2 * kSlot, &pulled) &&

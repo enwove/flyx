@@ -20,15 +20,6 @@ bool has_cpu_path(const DenseOffloadObject& o) {
 
 }  // namespace
 
-const char* dense_path_name(DensePath p) {
-  switch (p) {
-    case DensePath::host_read: return "host_read";
-    case DensePath::streamed: return "streamed";
-    case DensePath::cpu: return "cpu";
-  }
-  return "?";
-}
-
 DenseRates DenseRates::of(const HardwareSpeeds& speeds) {
   const HardwareSpeeds def = HardwareSpeeds::conservative_defaults();
   DenseRates r;

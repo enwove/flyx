@@ -2,9 +2,9 @@
 // ABI 113 on the float64 reference backend, from its own facts: flyx_seq_layout::paged_kv (LIVE, OFF, OWNER) and
 // seq_kv_geometry.  It keeps no paged slots, so every mode sizes and builds the same session: every target K/V cache
 // in the sequence's own memory (FLYX_KV_HOME_ARENA), nothing bound (paged 0), max_ctx positions a cache, no ring
-// bounding a pass, FLYX_MAX_ROWS rows a round; OWNER has nothing to claim, so two OWNER sessions are made side by side,
-// never FLYX_ERR_BUSY.  The homes are copied into the caller's array: n = 0 asks the count alone, a longer array keeps
-// its entries past the count, a shorter one gets its first entries; a mode past OWNER, n < 0 and a NULL array with
+// bounding a pass, FLYX_MAX_ROWS rows a round; two OWNER sessions are made side by side.  The homes are copied into the
+// caller's array: n = 0 asks the count alone, a longer array keeps its entries past the count, a shorter one gets its
+// first entries; a mode past OWNER, n < 0 and a NULL array with
 // n > 0 are refused.  The model: one attention block over K/V cache 0, beside it a drafter's cache and a second target
 // cache (the target's caches in the ABI 90 order are states 0 and 2).
 #include <cstdio>
@@ -91,7 +91,7 @@ int main() {
 
     flyx_seq *a = nullptr, *b = nullptr;
     check(api->seq_new_in(bm, &layout, &a) == 0 && a, at + ": a session");
-    check(api->seq_new_in(bm, &layout, &b) == 0 && b, at + ": a second beside it (no slots: OWNER never busy here)");
+    check(api->seq_new_in(bm, &layout, &b) == 0 && b, at + ": a second beside it");
     if (a) api->seq_free(a);
     if (b) api->seq_free(b);
   }

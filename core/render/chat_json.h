@@ -79,7 +79,4 @@ bool rules_from_responses(const ojson& request, const std::vector<ojson>& tools,
 std::string reasoning_text(const ojson& item);
 inline constexpr std::string_view kReasoningMark = "flyx:";
 
-// Text of a content value: a string, or the text parts of a list joined.
-bool content_text(const ojson& content, std::string* out, std::string* err);
-
 }  // namespace flyx

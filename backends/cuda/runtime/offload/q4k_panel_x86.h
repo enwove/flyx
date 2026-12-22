@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// AVX2 / AVX-VNNI kernels for Q4_K 16-row panel GEMM/GEMV and un-repacked Q4_K x Q8_K baseline.
+// AVX2 / AVX-VNNI kernels for Q4_K: 16-row panel GEMM/GEMV and raw rows.
 // Included only by q4k_panel_avx2.cpp and q4k_panel_avxvnni.cpp; internal linkage throughout (q4k_panel_simd.h).
 #pragma once
 
@@ -92,172 +92,6 @@ FLYX_Q4K_INLINE void store_rows8(__m256 v, float* dst, int valid) {
       if constexpr (M > 7) d7 = Dot::step(d7, hi, bcast_i32_256(ax7 + (C) * 8 + 4));             \
     }                                                                                            \
   } while (0)
-
-// Compute 8 rows (half H in {0, 1}: rows 0..7 or 8..15) of one Q4_K panel super-block for M Q8K input rows.
-template <int M, class Dot, int H>
-FLYX_Q4K_INLINE void panel_q8k_sb_half_256(const Q4KPanelSB& sb, const Q8KBlock* a0, const Q8KBlock* a1,
-                                           const Q8KBlock* a2, const Q8KBlock* a3, const Q8KBlock* a4,
-                                           const Q8KBlock* a5, const Q8KBlock* a6, const Q8KBlock* a7,
-                                           float (*acc_buf)[8]) {
-  const __m256i mask0f = _mm256_set1_epi8(0x0F);
-  __m256i sq0 = _mm256_setzero_si256(), sq1 = _mm256_setzero_si256();
-  __m256i sq2 = _mm256_setzero_si256(), sq3 = _mm256_setzero_si256();
-  alignas(32) int32_t sq_buf[M][8]{};
-
-  for (int g = 0; g < 8; ++g) {
-    const size_t goff = size_t(g) * 32;
-    const int8_t* ax0 = a0->qs + goff;
-    const int8_t* ax1 = (M > 1) ? a1->qs + goff : nullptr;
-    const int8_t* ax2 = (M > 2) ? a2->qs + goff : nullptr;
-    const int8_t* ax3 = (M > 3) ? a3->qs + goff : nullptr;
-    const int8_t* ax4 = (M > 4) ? a4->qs + goff : nullptr;
-    const int8_t* ax5 = (M > 5) ? a5->qs + goff : nullptr;
-    const int8_t* ax6 = (M > 6) ? a6->qs + goff : nullptr;
-    const int8_t* ax7 = (M > 7) ? a7->qs + goff : nullptr;
-    const uint8_t* qg = sb.qs[g][0] + H * 32;
-
-    __m256i d0 = _mm256_setzero_si256(), d1 = _mm256_setzero_si256();
-    __m256i d2 = _mm256_setzero_si256(), d3 = _mm256_setzero_si256();
-    __m256i d4 = _mm256_setzero_si256(), d5 = _mm256_setzero_si256();
-    __m256i d6 = _mm256_setzero_si256(), d7 = _mm256_setzero_si256();
-
-    FLYX_Q4K256_CHUNK(0);
-    FLYX_Q4K256_CHUNK(1);
-    FLYX_Q4K256_CHUNK(2);
-    FLYX_Q4K256_CHUNK(3);
-
-    if constexpr (M == 1) {
-      d0 = Dot::combine(d0, d1);
-    } else if constexpr (M == 2) {
-      d0 = Dot::combine(d0, d2);
-      d1 = Dot::combine(d1, d3);
-    }
-
-    const __m256i sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sb.scales[g] + H * 8)));
-#define FLYX_Q4K256_ADD_SQ(IDX, DV, SQR)                                                            \
-  do {                                                                                              \
-    const __m256i prod = _mm256_mullo_epi32(Dot::finish(DV), sc);                                   \
-    if constexpr (M <= 4) {                                                                         \
-      (SQR) = _mm256_add_epi32((SQR), prod);                                                        \
-    } else {                                                                                        \
-      const __m256i prev = _mm256_load_si256(reinterpret_cast<const __m256i*>(sq_buf[IDX]));        \
-      _mm256_store_si256(reinterpret_cast<__m256i*>(sq_buf[IDX]), _mm256_add_epi32(prev, prod));    \
-    }                                                                                               \
-  } while (0)
-
-    FLYX_Q4K256_ADD_SQ(0, d0, sq0);
-    if constexpr (M > 1) FLYX_Q4K256_ADD_SQ(1, d1, sq1);
-    if constexpr (M > 2) FLYX_Q4K256_ADD_SQ(2, d2, sq2);
-    if constexpr (M > 3) FLYX_Q4K256_ADD_SQ(3, d3, sq3);
-    if constexpr (M > 4) FLYX_Q4K256_ADD_SQ(4, d4, sq0);
-    if constexpr (M > 5) FLYX_Q4K256_ADD_SQ(5, d5, sq0);
-    if constexpr (M > 6) FLYX_Q4K256_ADD_SQ(6, d6, sq0);
-    if constexpr (M > 7) FLYX_Q4K256_ADD_SQ(7, d7, sq0);
-#undef FLYX_Q4K256_ADD_SQ
-  }
-
-  const __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sb.d + H * 8)));
-#define FLYX_Q4K256_ACC_Q(IDX, SQR, AP)                                                                  \
-  do {                                                                                                   \
-    const __m256i sq =                                                                                   \
-        (M <= 4) ? (SQR) : _mm256_load_si256(reinterpret_cast<const __m256i*>(sq_buf[IDX]));             \
-    const __m256 da = _mm256_set1_ps((AP)->d);                                                           \
-    const __m256 ac =                                                                                    \
-        _mm256_fmadd_ps(_mm256_cvtepi32_ps(sq), _mm256_mul_ps(dw, da), _mm256_load_ps(acc_buf[IDX]));    \
-    _mm256_store_ps(acc_buf[IDX], ac);                                                                   \
-  } while (0)
-
-  FLYX_Q4K256_ACC_Q(0, sq0, a0);
-  if constexpr (M > 1) FLYX_Q4K256_ACC_Q(1, sq1, a1);
-  if constexpr (M > 2) FLYX_Q4K256_ACC_Q(2, sq2, a2);
-  if constexpr (M > 3) FLYX_Q4K256_ACC_Q(3, sq3, a3);
-  if constexpr (M > 4) FLYX_Q4K256_ACC_Q(4, sq0, a4);
-  if constexpr (M > 5) FLYX_Q4K256_ACC_Q(5, sq0, a5);
-  if constexpr (M > 6) FLYX_Q4K256_ACC_Q(6, sq0, a6);
-  if constexpr (M > 7) FLYX_Q4K256_ACC_Q(7, sq0, a7);
-#undef FLYX_Q4K256_ACC_Q
-
-  __m256i sm0 = _mm256_setzero_si256(), sm1 = _mm256_setzero_si256();
-  __m256i sm2 = _mm256_setzero_si256(), sm3 = _mm256_setzero_si256();
-  __m256i sm4 = _mm256_setzero_si256(), sm5 = _mm256_setzero_si256();
-  __m256i sm6 = _mm256_setzero_si256(), sm7 = _mm256_setzero_si256();
-  for (int p = 0; p < 4; ++p) {
-    const __m128i m0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sb.mins[2 * p] + H * 8));
-    const __m128i m1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sb.mins[2 * p + 1] + H * 8));
-    const __m256i mn_pair = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(m0, m1));
-    sm0 = _mm256_add_epi32(sm0, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a0->bsum32[2 * p])));
-    if constexpr (M > 1)
-      sm1 = _mm256_add_epi32(sm1, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a1->bsum32[2 * p])));
-    if constexpr (M > 2)
-      sm2 = _mm256_add_epi32(sm2, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a2->bsum32[2 * p])));
-    if constexpr (M > 3)
-      sm3 = _mm256_add_epi32(sm3, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a3->bsum32[2 * p])));
-    if constexpr (M > 4)
-      sm4 = _mm256_add_epi32(sm4, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a4->bsum32[2 * p])));
-    if constexpr (M > 5)
-      sm5 = _mm256_add_epi32(sm5, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a5->bsum32[2 * p])));
-    if constexpr (M > 6)
-      sm6 = _mm256_add_epi32(sm6, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a6->bsum32[2 * p])));
-    if constexpr (M > 7)
-      sm7 = _mm256_add_epi32(sm7, _mm256_madd_epi16(mn_pair, bcast_i32_256(&a7->bsum32[2 * p])));
-  }
-
-  const __m256 sign_bit = _mm256_set1_ps(-0.f);
-  const __m256 neg_dm =
-      _mm256_xor_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sb.dmin + H * 8))), sign_bit);
-#define FLYX_Q4K256_ACC_M(IDX, SM, AP)                                                                  \
-  do {                                                                                                  \
-    const __m256 da = _mm256_set1_ps((AP)->d);                                                          \
-    const __m256 ac =                                                                                   \
-        _mm256_fmadd_ps(_mm256_cvtepi32_ps(SM), _mm256_mul_ps(neg_dm, da), _mm256_load_ps(acc_buf[IDX])); \
-    _mm256_store_ps(acc_buf[IDX], ac);                                                                  \
-  } while (0)
-
-  FLYX_Q4K256_ACC_M(0, sm0, a0);
-  if constexpr (M > 1) FLYX_Q4K256_ACC_M(1, sm1, a1);
-  if constexpr (M > 2) FLYX_Q4K256_ACC_M(2, sm2, a2);
-  if constexpr (M > 3) FLYX_Q4K256_ACC_M(3, sm3, a3);
-  if constexpr (M > 4) FLYX_Q4K256_ACC_M(4, sm4, a4);
-  if constexpr (M > 5) FLYX_Q4K256_ACC_M(5, sm5, a5);
-  if constexpr (M > 6) FLYX_Q4K256_ACC_M(6, sm6, a6);
-  if constexpr (M > 7) FLYX_Q4K256_ACC_M(7, sm7, a7);
-#undef FLYX_Q4K256_ACC_M
-}
-
-template <int M, class Dot>
-FLYX_Q4K_NOINLINE void panel_q8k_256(const Q4KPanelSB* __restrict panel, int n_sb,
-                                     const Q8KBlock* const* __restrict A, float* __restrict Y_base, int ld_y,
-                                     int valid_rows) {
-  const Q8KBlock* a0 = A[0];
-  const Q8KBlock* a1 = (M > 1) ? A[1] : A[0];
-  const Q8KBlock* a2 = (M > 2) ? A[2] : A[0];
-  const Q8KBlock* a3 = (M > 3) ? A[3] : A[0];
-  const Q8KBlock* a4 = (M > 4) ? A[4] : A[0];
-  const Q8KBlock* a5 = (M > 5) ? A[5] : A[0];
-  const Q8KBlock* a6 = (M > 6) ? A[6] : A[0];
-  const Q8KBlock* a7 = (M > 7) ? A[7] : A[0];
-  alignas(32) float acc_lo_buf[M][8]{};
-  alignas(32) float acc_hi_buf[M][8]{};
-  for (int sb = 0; sb < n_sb; ++sb) {
-    panel_q8k_sb_half_256<M, Dot, 0>(panel[sb], a0, a1, a2, a3, a4, a5, a6, a7, acc_lo_buf);
-    if (valid_rows > 8) panel_q8k_sb_half_256<M, Dot, 1>(panel[sb], a0, a1, a2, a3, a4, a5, a6, a7, acc_hi_buf);
-    ++a0;
-    if constexpr (M > 1) ++a1;
-    if constexpr (M > 2) ++a2;
-    if constexpr (M > 3) ++a3;
-    if constexpr (M > 4) ++a4;
-    if constexpr (M > 5) ++a5;
-    if constexpr (M > 6) ++a6;
-    if constexpr (M > 7) ++a7;
-  }
-  const int lo_n = valid_rows < 8 ? valid_rows : 8;
-  const int hi_n = valid_rows > 8 ? valid_rows - 8 : 0;
-  for (int m = 0; m < M; ++m) {
-    float* row_out = Y_base + size_t(m) * size_t(ld_y);
-    store_rows8(_mm256_load_ps(acc_lo_buf[m]), row_out, lo_n);
-    if (hi_n > 0) store_rows8(_mm256_load_ps(acc_hi_buf[m]), row_out + 8, hi_n);
-  }
-}
 
 // CUDA-exact 32-stream FQ4_K panel kernel on AVX2 / AVX-VNNI: 0 ULP identical to CUDA k_round_blocks_q8.
 template <int M, class Dot, int H>
@@ -388,56 +222,6 @@ FLYX_Q4K_INLINE int32_t hsum_epi32_256(__m256i v) {
   s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
   s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
   return _mm_cvtsi128_si32(s);
-}
-
-// Un-repacked row-by-row Q4_K x Q8_K baseline on AVX2 / AVX-VNNI (same math as scalar & panel q8k_fast: 0 ULP!).
-template <int M, class Dot>
-FLYX_Q4K_NOINLINE void unrepacked_q8k_256(const uint8_t* __restrict raw_row, const Q8KBlock* const* __restrict A,
-                                          int n_sb, float* __restrict out) {
-  const __m256i mask0f = _mm256_set1_epi8(0x0F);
-  float acc[M]{};
-  for (int sb = 0; sb < n_sb; ++sb) {
-    const uint8_t* bp = raw_row + size_t(sb) * 144;
-    uint16_t d16, dm16;
-    std::memcpy(&d16, bp, 2);
-    std::memcpy(&dm16, bp + 2, 2);
-    const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(int(d16))));
-    const float neg_dm = -_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(int(dm16))));
-    const uint8_t* sc_raw = bp + 4;
-    const uint8_t* qs_raw = bp + 16;
-    int32_t sc[8], mn[8];
-    for (int g = 0; g < 4; ++g) {
-      sc[g] = sc_raw[g] & 63;
-      mn[g] = sc_raw[g + 4] & 63;
-    }
-    for (int g = 4; g < 8; ++g) {
-      sc[g] = (sc_raw[g + 4] & 15) | ((sc_raw[g - 4] >> 6) << 4);
-      mn[g] = (sc_raw[g + 4] >> 4) | ((sc_raw[g] >> 6) << 4);
-    }
-    int32_t sq[M]{};
-    int32_t sm[M]{};
-    for (int h = 0; h < 4; ++h) {
-      const __m256i q32 = load256(qs_raw + h * 32);
-      const __m256i w0 = _mm256_and_si256(q32, mask0f);
-      const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(q32, 4), mask0f);
-      const int g0 = 2 * h, g1 = 2 * h + 1;
-      for (int m = 0; m < M; ++m) {
-        const Q8KBlock& ax = A[m][sb];
-        const __m256i a0 = load256(ax.qs + g0 * 32);
-        const __m256i a1 = load256(ax.qs + g1 * 32);
-        const int32_t d0 = hsum_epi32_256(Dot::finish(Dot::step(_mm256_setzero_si256(), w0, a0)));
-        const int32_t d1 = hsum_epi32_256(Dot::finish(Dot::step(_mm256_setzero_si256(), w1, a1)));
-        sq[m] += sc[g0] * d0 + sc[g1] * d1;
-        sm[m] += mn[g0] * int32_t(ax.bsum32[g0]) + mn[g1] * int32_t(ax.bsum32[g1]);
-      }
-    }
-    for (int m = 0; m < M; ++m) {
-      const float da = A[m][sb].d;
-      acc[m] = std::fma(float(sq[m]), dw * da, acc[m]);
-      acc[m] = std::fma(float(sm[m]), neg_dm * da, acc[m]);
-    }
-  }
-  for (int m = 0; m < M; ++m) out[m] = acc[m];
 }
 
 // CUDA-exact raw Q4_K rows (q4k_rows_cuda_exact): the GPU round kernel's warp gives lane l the groups u = l (mod 32)
@@ -707,24 +491,13 @@ FLYX_Q4K_NOINLINE void rows8_cuda_256(const uint8_t* __restrict W, size_t row_by
 }
 
 template <class Dot, size_t... I>
-constexpr PanelQ8KTable make_panel_q8k_256(std::index_sequence<I...>) {
-  return {&panel_q8k_256<int(I) + 1, Dot>...};
-}
-template <class Dot, size_t... I>
 constexpr PanelCudaTable make_panel_cuda_256(std::index_sequence<I...>) {
   return {&panel_cuda_256<int(I) + 1, Dot>...};
 }
-template <class Dot, size_t... I>
-constexpr UnrepackedQ8KTable make_unrepacked_q8k_256(std::index_sequence<I...>) {
-  return {&unrepacked_q8k_256<int(I) + 1, Dot>...};
-}
-
 template <class Dot>
 const IsaSet* build_avx2_set() {
-  static constexpr PanelQ8KTable pq = make_panel_q8k_256<Dot>(std::make_index_sequence<kQ4KPanelMaxM>());
   static constexpr PanelCudaTable pc = make_panel_cuda_256<Dot>(std::make_index_sequence<kQ4KPanelMaxM>());
-  static constexpr UnrepackedQ8KTable uq = make_unrepacked_q8k_256<Dot>(std::make_index_sequence<kQ4KPanelMaxM>());
-  static constexpr IsaSet set{&pq, &pc, &uq, &rows_cuda_256<Dot>, &rows8_cuda_256<Dot>};
+  static constexpr IsaSet set{&pc, &rows_cuda_256<Dot>, &rows8_cuda_256<Dot>};
   return &set;
 }
 

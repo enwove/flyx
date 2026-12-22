@@ -36,9 +36,6 @@ namespace {
 std::atomic<uint64_t> g_commit_room_for_test{0};  // testing only: 0 reads the system's figure
 std::atomic<bool> g_commit_verbose{false};
 std::atomic<bool> g_commit_fallback_logged{false};
-std::mutex g_probe_mu;
-WindowsCommitProbeFn g_windows_commit_probe_for_test;
-WddmProbeFn g_wddm_probe_for_test;
 #if defined(_WIN32)
 std::mutex g_wddm_mu;
 LUID g_wddm_luid{};
@@ -261,12 +258,7 @@ CommitRoomQuery query_commit_room() {
     return {CommitRoomStatus::capped, forced};
   }
 #if defined(_WIN32)
-  WindowsCommitProbeFn test_probe;
-  {
-    std::lock_guard<std::mutex> lock(g_probe_mu);
-    test_probe = g_windows_commit_probe_for_test;
-  }
-  const auto res = test_probe ? test_probe() : query_windows_commit_room();
+  const std::optional<CommitRoomResult> res = query_windows_commit_room();
   if (res && res->fell_back && g_commit_verbose.load(std::memory_order_relaxed) &&
       !g_commit_fallback_logged.exchange(true, std::memory_order_relaxed)) {
     std::fprintf(stderr, "flyx-cuda: page-file growth unavailable (%s); using current commit headroom (%.2f GiB)\n",
@@ -317,92 +309,9 @@ WddmPinnedProbe query_wddm_video_memory(bool non_local) {
   return w;
 }
 
-void set_pinned_room_probes_for_test(WindowsCommitProbeFn windows_commit_probe, WddmProbeFn wddm_probe) {
-  std::lock_guard<std::mutex> lock(g_probe_mu);
-  g_windows_commit_probe_for_test = std::move(windows_commit_probe);
-  g_wddm_probe_for_test = std::move(wddm_probe);
-}
-
-int free_pinned_ram_bytes(uint64_t* out_room) {
-  auto query_wddm = []() -> WddmPinnedProbe {
-    WddmProbeFn test_probe;
-    {
-      std::lock_guard<std::mutex> lock(g_probe_mu);
-      test_probe = g_wddm_probe_for_test;
-    }
-    return test_probe ? test_probe() : query_wddm_video_memory(/*non_local=*/true);
-  };
-  return produce_free_pinned_ram_bytes(query_wddm, query_commit_room, out_room);
-}
-
-int produce_free_pinned_ram_bytes(const std::function<WddmPinnedProbe()>& query_wddm,
-                                  const std::function<CommitRoomQuery()>& query_commit, uint64_t* out_room) {
-  if (!out_room) return -1;
-  PinnedRoomObservation obs;
-  const WddmPinnedProbe wddm = query_wddm ? query_wddm() : WddmPinnedProbe{};
-  obs.wddm_applicable = wddm.applicable;
-  obs.wddm_query_ok = wddm.ok;
-  obs.wddm_budget = wddm.budget;
-  obs.wddm_usage = wddm.usage;
-
-  const CommitRoomQuery commit = query_commit ? query_commit() : CommitRoomQuery{};
-  switch (commit.status) {
-    case CommitRoomStatus::capped:
-      obs.commit_query_ok = true;
-      obs.commit_capped = true;
-      obs.commit_room_bytes = commit.room_bytes;
-      break;
-    case CommitRoomStatus::uncapped:
-      obs.commit_query_ok = true;
-      obs.commit_capped = false;
-      break;
-    case CommitRoomStatus::unavailable:
-    case CommitRoomStatus::failed:
-      obs.commit_query_ok = false;
-      obs.commit_capped = false;
-      break;
-  }
-  return resolve_pinned_room(obs, out_room);
-}
-
 uint64_t commit_room() {
   const CommitRoomQuery q = query_commit_room();
   return q.status == CommitRoomStatus::capped ? q.room_bytes : UINT64_MAX;
-}
-
-int resolve_pinned_room(const PinnedRoomObservation& obs, uint64_t* out_room) {
-  if (!out_room) return -1;
-  // Failed WDDM never becomes commit-only or uncapped.
-  if (obs.wddm_applicable && !obs.wddm_query_ok) return -1;
-  // Commit unknown stays unknown.
-  if (!obs.commit_query_ok) return -1;
-  const bool have_wddm = obs.wddm_applicable && obs.wddm_query_ok;
-  const bool have_commit = obs.commit_capped;
-  // Both confirmed uncapped: only where WDDM does not apply and commit is uncapped.
-  if (!have_wddm && !have_commit) {
-    // wddm_applicable false here (have_wddm false covers both !applicable and
-    // !ok, but !ok already refused above, so this is !applicable).
-    *out_room = UINT64_MAX;
-    return 0;
-  }
-  uint64_t room = UINT64_MAX;
-  bool have_room = false;
-  if (have_wddm) {
-    // Successful WDDM budget of 0 is a finite exhausted zero, never uncapped.
-    const uint64_t wddm_room =
-        (obs.wddm_budget == 0) ? uint64_t{0} : interfaces::pinned_left(obs.wddm_budget, obs.wddm_usage);
-    room = wddm_room;
-    have_room = true;
-  }
-  if (have_commit) {
-    const uint64_t commit_left = (obs.commit_room_bytes == 0) ? uint64_t{0}
-                                                              : interfaces::pinned_left(obs.commit_room_bytes, 0);
-    if (!have_room || commit_left < room) room = commit_left;
-    have_room = true;
-  }
-  if (!have_room) return -1;
-  *out_room = room;
-  return 0;
 }
 
 void commit_room_for_test(uint64_t bytes) { g_commit_room_for_test.store(bytes, std::memory_order_relaxed); }

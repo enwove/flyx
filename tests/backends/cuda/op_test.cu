@@ -462,7 +462,7 @@ int main(int argc, char** argv) {
   // on, or names moe_nvfp4=2, against these.
   static const KernelOptions generic = [] {
     KernelOptions o;
-    o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.moe_q8_fast = false;
     o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
     o.attn_full_tiles = o.attn_far_tiles = o.attn_prep_warp = o.q8_tma = false;
     o.attn_gqa_block = 0;

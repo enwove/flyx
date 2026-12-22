@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include <cuda.h>
 #if defined(_DEBUG)
 #include <crtdbg.h>
 #endif
@@ -44,7 +43,6 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
-#include "core/plan/budget.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/speculation/calibrate.h"
@@ -145,28 +143,6 @@ bool unknown_to_cuda(const void* p) {
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(g_error.empty() ? std::string(what) : std::string(what) + ": " + g_error);
-}
-
-// A refused expert page names the memory that is short: a host page's refusal is the machine's memory (the elastic load
-// must not keep fewer experts on the GPU for it, which would ask more of it), a device page's the GPU's.
-void expert_page_refusals() {
-  const auto thrown = [](int result, bool host) {
-    try {
-      expert_page_check(result, host, 64ull << 20, "allocating expert page");
-    } catch (const OutOfHostMemory& e) {
-      return std::string("host: ") + e.what();
-    } catch (const OutOfDeviceMemory&) {
-      return std::string("device");
-    } catch (const std::exception&) {
-      return std::string("other");
-    }
-    return std::string("none");
-  };
-  const std::string host = thrown(CUDA_ERROR_OUT_OF_MEMORY, true);
-  require(host.rfind("host: out of host memory: 64 MiB", 0) == 0, "a refused host page: OutOfHostMemory");
-  require(thrown(CUDA_ERROR_OUT_OF_MEMORY, false) == "device", "a refused device page: OutOfDeviceMemory");
-  require(thrown(CUDA_ERROR_INVALID_VALUE, true) == "other", "another error on a host page: neither");
-  require(thrown(CUDA_SUCCESS, true) == "none", "a page made: nothing thrown");
 }
 
 void memory_granularity() {
@@ -425,7 +401,7 @@ void arena_packing() {
   constexpr size_t kMiB = 1ull << 20;
   CK(cudaSetDevice(0));
   remember_device(0);
-  const size_t piece = weight_arena_piece();
+  const size_t piece = vmm_piece_bytes();
   const int64_t before = held_now();
   const bool counted = before > 0;
   {
@@ -438,7 +414,6 @@ void arena_packing() {
       std::printf("  skip arena: the driver maps no memory\n");
       return;
     }
-    require(piece > 0, "arena: weight_arena_piece() reports the driver piece size when VMM is active");
     size_t at = 0, asked = 0;
     for (size_t i = 0; i < asks.size(); ++i) {
       at = (at + 255) / 256 * 256;
@@ -669,65 +644,6 @@ void single_row_bank_and_gather() {
                     : "R==1 banked NVFP4 mma stacked matches unbanked");
     }
   }
-}
-
-// The host-page probe (expert_pages_supported) refused by the driver: no expert pages, the refusal kept as the reason,
-// nothing thrown.  Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense
-// ones too, and the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands
-// five seconds, later calls answering it without the driver, and then a call probes again, the first with the host's
-// room back mapping expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
-// probe-refused).
-int probe_refused_main() {
-  CK(cudaSetDevice(0));
-  vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
-  require(vmm_fault_calls_for_test() == 0, "nothing probed before a call asks");
-  require(!expert_pages_supported(), "a refused host-page probe: no expert pages");
-  const std::string why = expert_pages_refusal();
-  require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
-          ("the refusal kept as the reason: " + why).c_str());
-  // The refusal stands a while: later calls answer it without probing (a load asks at each placement it tries).  (The
-  // reason asked does not probe again.)  Before, each later call asked the driver again.
-  require(!expert_pages_supported() && !expert_pages_supported() && !expert_pages_supported(),
-          "refused again at later calls");
-  require(!vmm_supported() || vmm_fault_calls_for_test() == 1,
-          ("one probe: the first call's, none for these three while the refusal stands (" +
-           std::to_string(vmm_fault_calls_for_test()) + ")")
-              .c_str());
-  // Its time past, the next call probes again, refused again while the host stays short.
-  expert_pages_retry_for_test(0);
-  require(!expert_pages_supported() && (!vmm_supported() || vmm_fault_calls_for_test() == 2),
-          "the refusal's time past: probed again, refused again");
-  // Before, three refusals for want of host memory were kept for the process's life: no mapped experts once the host
-  // had room again either.
-  vmm_fault_for_test(0, 0, 0);
-  require(expert_pages_supported() == vmm_supported() && (!vmm_supported() || expert_pages_refusal().empty()),
-          "the host's room back: the next call maps expert pages");
-  std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
-  return 0;
-}
-
-// The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
-// call or while the refusal stands, the probe again after it, which maps them.  Before, the first refusal was kept for the process's life: every
-// later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
-int probe_retry_main() {
-  CK(cudaSetDevice(0));
-  if (!vmm_supported()) {
-    std::printf("  skip probe retry: the driver maps no memory\n");
-    return 0;
-  }
-  vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // the first host page of experts refused, once
-  const bool first = expert_pages_supported();
-  const std::string why = expert_pages_refusal();
-  vmm_fault_for_test(0, 0, 0);
-  const bool standing = expert_pages_supported();  // within the refusal's five seconds: no probe
-  expert_pages_retry_for_test(0);                    // and past them
-  const bool second = expert_pages_supported();
-  expert_pages_retry_for_test(5000);
-  require(!first && why.find("out of host memory") != std::string::npos && !standing && second &&
-              expert_pages_refusal().empty(),
-          ("a probe refused for host memory once: the refusal stands its time, then the next call probes again and "
-           "maps expert pages (" + why + ")").c_str());
-  return 0;
 }
 
 // PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
@@ -2592,23 +2508,19 @@ void quantized_bytes(DraftQuant quant) {
   }
 }
 
-// The low-bit copy's layout core prices (plan::copy_words, copy_position_bytes) is the one sessions
-// allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
+// The low-bit copy's layout the core sizes manifests by (op_sizing::kv_draft_layout) is the one sessions allocate
+// (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
 void copy_layout() {
+  namespace sizing = flyx::interfaces::op_sizing;
   for (int hd : {32, 64, 128, 256})
     for (int bits : {2, 3, 4}) {
       const std::string at = "head dim " + std::to_string(hd) + ", " + std::to_string(bits) + " bits";
-      require(flyx::plan::copy_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
-      flyx_state st[2]{};
-      st[0].kind = st[1].kind = FLYX_STATE_KV;
-      st[0].layers = st[1].layers = 1;
-      st[0].n_kv = st[1].n_kv = 2;
-      st[0].head_dim = st[1].head_dim = hd;
-      flyx_model_desc desc{};
-      desc.n_states = 2;
-      desc.states = st;
-      const uint64_t layer = 2 * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
-      require(flyx::plan::copy_position_bytes(desc, bits) == layer, ("a copy's bytes a position, " + at).c_str());
+      require(sizing::strata_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
+      constexpr int kCap = 4096, kHeads = 2;  // whole words and planes: no rounding
+      const uint64_t position =
+          kHeads * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
+      require(sizing::kv_draft_layout(kCap, kHeads, hd, bits).total_bytes == kCap * position,
+              ("a copy's bytes a position, " + at).c_str());
     }
 }
 
@@ -2749,25 +2661,13 @@ void backend_abilities_report() {
   flyx_bmodel model;
   model.hidden = 32;
   model.vocab = 64;
-  model.max_ctx = 32768 + FLYX_MAX_ROWS;
   flyx_backend_abilities abilities{};
-  // The widest pass-by-pass pass this synthetic model fits is its context bound capped by the
-  // backend's reported launch limit (its workspace is a few megabytes against the whole budget).
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
-              abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
-              abilities.max_pass_by_pass_rows ==
-                  std::min(model.max_ctx - FLYX_MAX_ROWS, abilities.prefill_launch_rows) &&
-              abilities.n_graph_widths == 0,
-          "workspace can reach the context bound (capped by the launch limit) and no graph width is invented");
-  model.max_ctx = 4096 + FLYX_MAX_ROWS;
-  flyx_backend_abilities shorter{};
-  require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
-              shorter.max_pass_by_pass_rows ==
-                  std::min(model.max_ctx - FLYX_MAX_ROWS, shorter.prefill_launch_rows) &&
-              shorter.n_prefill_widths == abilities.n_prefill_widths &&
-              std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
-                         abilities.prefill_widths),
-          "a lower workspace fit limit leaves the kernel measurement ladder intact");
+              abilities.prefill_launch_rows == kMaxPrefillRows,
+          "a grid of more rows than a pass may hold: the pass's limit");
+  model.prefill_launch_rows = 4096;
+  require(flyx_backend_query_abilities(api, &model, &abilities) == 0 && abilities.prefill_launch_rows == 4096,
+          "a model whose kernels launch fewer rows: theirs");
 }
 
 // The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
@@ -4519,8 +4419,8 @@ void env_aliases() {
         "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
         "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
         "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
-        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "paged_skeleton=1",
-        "prefill_layer_major=64"}) {
+        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "moe_w4a4_fast=1",
+        "paged_skeleton=1", "prefill_layer_major=64"}) {
     BackendOptions o;
     std::string err;
     const std::string key(retired, std::strchr(retired, '='));
@@ -6490,8 +6390,6 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
-    if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
-    if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
     if (argc == 3 && std::string(argv[1]) == "host-arena-hosted") {
       host_arena_hosted(argv[2]);
       std::printf("cuda_loader_test host-arena-hosted: ok\n");
@@ -6541,7 +6439,6 @@ int main(int argc, char** argv) {
       return 0;
     }
     backend_abilities_report();
-    expert_page_refusals();
     pinned_budget_left();
     copy_layout();
     new_kinds_in_descriptor_checks();

@@ -608,11 +608,6 @@ struct BoundModelTree {
 
   bool valid() const { return tree != nullptr; }
 
-  uint64_t resolve_key(ObjectKind kind, ObjectOwner owner, int part) const {
-    const ObjectScope sc = default_object_scope(kind);
-    return scoped_object_key(kind, owner, part, sc, sc == ObjectScope::session ? session.session_id : 0);
-  }
-
   ManifestRequest make_request(int rows, bool is_decode_round, ManifestOrder order = ManifestOrder::pass_by_pass,
                                int sub_rows = 0, int pass_rows = 0) const {
     ManifestRequest req;
@@ -633,9 +628,5 @@ struct BoundModelTree {
     return req;
   }
 };
-
-inline BoundModelTree bind_model_tree(const ModuleNode& tree, const SessionBinding& session) {
-  return BoundModelTree{&tree, session};
-}
 
 }  // namespace flyx::interfaces

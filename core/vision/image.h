@@ -102,10 +102,7 @@ class VisionCache {
   // conversation keeps its prefix).  Kept within the cache's byte limit of their own, least recently used first out.
   bool granted(const VisionCacheKey& key, VisionGrant* out);
   void grant(const VisionCacheKey& key, VisionGrant g);
-  void clear();
   void clear_embeddings();  // every embedding entry, as eviction drops them; the grants kept
-  size_t bytes() const;
-  size_t grants() const;
 
  private:
   struct Entry {
@@ -118,7 +115,7 @@ class VisionCache {
     VisionGrant grant;
     size_t bytes = 0;
   };
-  mutable std::mutex mu_;
+  std::mutex mu_;
   size_t max_bytes_ = 0;
   size_t cur_bytes_ = 0;
   std::list<Entry> lru_;

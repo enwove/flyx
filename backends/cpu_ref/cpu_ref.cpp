@@ -3652,8 +3652,8 @@ bool per_cache_matches_scalar(const int32_t* arr, int32_t n, int32_t scalar) {
     if (arr[i] != scalar) return false;
   return true;
 }
-// ABI 113: a FLYX_PAGED_KV_* it defines.  It keeps no paged slots, so each is the sequence's own memory here: OWNER
-// has nothing to claim or be busy over, as a CUDA model without a resource plan's slots.
+// ABI 113: a FLYX_PAGED_KV_* it defines.  It keeps no paged slots, so each is the sequence's own memory here, as on a
+// CUDA model without a resource plan's slots.
 bool paged_kv_known(const flyx_seq_layout* layout) {
   return !layout || layout->paged_kv == FLYX_PAGED_KV_LIVE || layout->paged_kv == FLYX_PAGED_KV_OFF ||
          layout->paged_kv == FLYX_PAGED_KV_OWNER;

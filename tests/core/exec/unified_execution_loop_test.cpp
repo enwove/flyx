@@ -18,7 +18,6 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
-#include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
@@ -232,8 +231,6 @@ void test_scope_and_session_binding() {
   s1.kv_draft = true;
   const BoundModelTree bm = model.bind_session(s1);
   CHECK(bm.valid());
-  CHECK(bm.resolve_key(ObjectKind::kv_exact, v0, 0) != kv_legacy);
-  CHECK(bm.resolve_key(ObjectKind::dense_weights, l0, 0) == default_object_key(ObjectKind::dense_weights, l0, 0));
   const ManifestRequest mr = bm.make_request(32768, /*is_decode=*/false, ManifestOrder::layer_by_layer, 4096, 32768);
   CHECK(mr.pos_begin == 65536);
   CHECK(mr.context == 131072);
@@ -1506,7 +1503,6 @@ int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*
     out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
   }
   out->max_ms = out->min_ms;
-  out->sample_count = 3;
   return 0;
 }
 
@@ -1559,23 +1555,11 @@ int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
   out->ok = 1;
   out->min_ms = 0.008;
   out->max_ms = 0.008;
-  out->sample_count = 5;
   return 0;
 }
 
-void test_p1_hardware_metric_registry_and_single_probe_audit() {
-  // 1. Registry completeness & zero-orphan audit: every MetricId appears at its enum index with non-empty metadata.
-  CHECK(kHardwareMetricCount == size_t(MetricId::kCount));
-  for (size_t i = 0; i < kHardwareMetricCount; ++i) {
-    const MetricSpec& s = kHardwareMetricSpecs[i];
-    CHECK(size_t(s.id) == i);
-    CHECK(s.name != nullptr && s.name[0] != '\0');
-    CHECK(s.unit != nullptr && s.unit[0] != '\0');
-    CHECK(s.probe_group != nullptr && s.probe_group[0] != '\0');
-    CHECK(s.consumers != kConsumerNone);
-  }
-
-  // 2. Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
+void test_p1_single_probe_audit() {
+  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
   MockProbeBackendState st{};
   g_mock_probe = &st;
   flyx_backend_api api{};
@@ -1611,7 +1595,6 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   // The two pinned buffers also time pinned allocation + release (mock: >= 2 ms each way, 128 MiB).
   CHECK(sp1.host_pin_alloc_bytes_per_ms > 0.0);
   CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
-  CHECK(sp1.query_metric(MetricId::kHostPinAllocBpms) == sp1.host_pin_alloc_bytes_per_ms);
   {
     bool v4_file = false;
     for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
@@ -1641,13 +1624,6 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.gpu_launch_overhead_ms - 0.008) < 1e-6);
   CHECK(sp1.kv_index_scan_overhead_ms >= 0.05);
 
-  // Verify query_metric(MetricId) covers every scalar metric consistently.
-  CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
-  CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
-
   // Canonical mapped-read unification: calibrated slow link_mapped is preserved without a 0.95*link clamp,
   // while completely unmeasured mapped reads fall back to 0.95 * link (or 0.95 * pcie_h2d without plan_facts).
   {
@@ -1667,7 +1643,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
     st.pf_link_mapped = 53.0e9;
   }
 
-  // 3. Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  // Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
   bool cached2 = false;
   const auto sp2 = probe_hardware(req, &cached2);
   CHECK(cached2);
@@ -1949,20 +1925,25 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   const StepWorkEstimate pfh = m_nvfp4_fp8kv->estimate_step(man, 3, 4096, 0);
   CHECK(std::fabs(pf_flops - (pf0.compute_flops + pf1.compute_flops + pfh.compute_flops)) < 1.0);
 
-  // 6. active_decode_weight_bytes grows monotonically with speculative batch width R on MoE models.
-  const double b_r1 = m_nvfp4_fp8kv->active_decode_weight_bytes(1);
-  const double b_r8 = m_nvfp4_fp8kv->active_decode_weight_bytes(8);
+  // 6. A decode round's weight bytes grow with speculative batch width R on MoE models.  With every weight on the
+  //    device and every K/V position in host memory, decode_round_reads gives the weights and the K/V apart.
+  const auto round_reads = [](const auto& model, int rows, int64_t ctx) {
+    return model->decode_round_reads(rows, ctx, {}, nullptr, /*kv_device_positions=*/0);
+  };
+  const double b_r1 = round_reads(m_nvfp4_fp8kv, 1, 16384).hbm_bytes;
+  const double b_r8 = round_reads(m_nvfp4_fp8kv, 8, 16384).hbm_bytes;
   CHECK(b_r1 > 0.0 && b_r8 > b_r1 * 2.0);
 
-  // 7. Decode K/V bytes are estimate_step's decode K/V reads summed over the visits: window-capped on layer 0, the
-  //    whole live context on layer 1, half as many with FP8 K/V.
-  const double kv_16k = m_nvfp4->decode_kv_read_bytes(16384);
+  // 7. A decode round's K/V bytes are estimate_step's decode K/V reads summed over the visits: window-capped on layer
+  //    0, the whole live context on layer 1, half as many with FP8 K/V.
+  const double kv_16k = round_reads(m_nvfp4, 1, 16384).host_read_bytes;
+  const double kv_1k = round_reads(m_nvfp4, 1, 1024).host_read_bytes;
   CHECK(std::fabs(kv_16k - (w_win.kv_read_bytes + w_full.kv_read_bytes)) < 1.0);
   const StepWorkEstimate kv1k_0 = m_nvfp4->estimate_step(man, 1, /*rows=*/1, /*ctx_pos=*/1024);
   const StepWorkEstimate kv1k_1 = m_nvfp4->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/1024);
-  CHECK(std::fabs(m_nvfp4->decode_kv_read_bytes(1024) - (kv1k_0.kv_read_bytes + kv1k_1.kv_read_bytes)) < 1.0);
-  CHECK(kv_16k > m_nvfp4->decode_kv_read_bytes(1024));
-  CHECK(std::fabs(m_nvfp4_fp8kv->decode_kv_read_bytes(16384) * 2.0 - kv_16k) < 1.0);
+  CHECK(std::fabs(kv_1k - (kv1k_0.kv_read_bytes + kv1k_1.kv_read_bytes)) < 1.0);
+  CHECK(kv_16k > kv_1k);
+  CHECK(std::fabs(round_reads(m_nvfp4_fp8kv, 1, 16384).host_read_bytes * 2.0 - kv_16k) < 1.0);
 
   // 8. A layer-major pass's work, slice by slice at absolute positions (a 64K continuation, 4096 rows in slices of
   //    1536 with a 1024-row tail), equals estimate_step summed over its layer steps; GEMM and attention apart; the
@@ -2617,7 +2598,6 @@ void test_p2_unified_transition_and_huber_telemetry() {
     pg.host_pin_alloc_bytes_per_ms = 2.0e6;  // ~2 GB/s, the order of a WDDM cudaHostAlloc of a large block
     const TransitionTiming r = pg.price_transition_components(ring);
     CHECK(std::fabs(r.stage_ring_alloc_ms - 5.0) < 1e-9 && std::fabs(r.total_ms - 8.5) < 1e-9);
-    CHECK(std::fabs(pg.query_metric(MetricId::kHostPinAllocBpms) - 2.0e6) < 1e-9);
   }
 
   // 2. Huber-bounded ingest: resists a single 10x OS stall outlier while tracking real steady shifts.
@@ -4536,7 +4516,7 @@ int main() {
   test_per_expert_obj_heat_ranking_and_online_adaptation();
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
-  test_p1_hardware_metric_registry_and_single_probe_audit();
+  test_p1_single_probe_audit();
   test_hbm_probe_unclipped_sized_against_free_memory();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_a3_calibration_polluted_windows_fit_nothing();

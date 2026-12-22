@@ -682,7 +682,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     }
   }
 
-  // Phase 4a: O(1) peak check against live pool caps plus lean write-back metadata scan.
+  // Phase 4a: O(1) peak check against the live device ceiling plus lean write-back metadata scan.
   tp.prev_arena_mapped = rt.table_.stream_arena_mapped_bytes();
   tp.arena_mapped_target = tp.prev_arena_mapped;
   TidFlags next_res_tids_sim(rt.table_.size());
@@ -705,8 +705,6 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   };
 
   size_t host_peak = 0;
-  size_t pageable_peak = 0;
-  int host_peak_step = -1;
   if (tp.simulate_pools) {
     const size_t cur_mapped_pool = tp.prev_arena_mapped;
     size_t min_pool_need = 0;
@@ -752,8 +750,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
       }
     }
-    const size_t dev_cap = rt.dev_pool_.cap_bytes();
-    const size_t limit = active_device_limit(dev_cap, phase0_pool_ceiling, plan.device_budget_bytes);
+    const size_t limit = active_device_limit(phase0_pool_ceiling, plan.device_budget_bytes);
     size_t peak_non_arena_dev = size_add(fixed_dev, max_unarena_ws_bytes);
     if (has_unarena_step_pieces && plan.peak_bytes > min_pool_need) {
       peak_non_arena_dev = std::max(peak_non_arena_dev, size_t(plan.peak_bytes) - min_pool_need);
@@ -764,29 +761,24 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       const auto detail = "paged PagedRuntime::load_plan: simulated device peak (" + std::to_string(peak) +
                           " B at step " + std::to_string(max_unarena_ws_step) + ") exceeds device pool cap (" +
                           std::to_string(limit) + " B) by " + std::to_string(peak - limit) + " B";
-      if (peak > dev_cap) throw std::out_of_range(detail);
       // A live ceiling can shrink between planning and publication. No old slot has been overwritten yet.
       throw OutOfDeviceMemory("out of memory: " + detail);
     }
     tp.arena_mapped_target = tp.device.arena_target(desired_pool_need, gran);
     tp.peak_dev_bytes = peak_non_arena_dev + tp.arena_mapped_target;
 
-    // Live host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live).
+    // Live pinned host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live).
     std::vector<size_t> host_live_by_obj(rt.table_.size(), 0);
-    std::vector<size_t> pageable_live_by_obj(rt.table_.size(), 0);
     std::vector<std::vector<uint8_t>> host_gran_by_obj(rt.table_.size());
-    std::vector<std::vector<uint8_t>> pageable_gran_by_obj(rt.table_.size());
     std::vector<size_t> non_pers_live_by_obj(rt.table_.size(), 0);
     auto slot_of = [](auto& by_tid, int tid) -> auto& {
       if (size_t(tid) >= by_tid.size()) by_tid.resize(size_t(tid) + 1u);
       return by_tid[size_t(tid)];
     };
     size_t host_total = 0;
-    size_t pageable_total = 0;
     size_t non_pers_live = 0;
-    auto add_sparse_granules = [&](std::vector<std::vector<uint8_t>>& gmap, std::vector<size_t>& lmap, int tid,
-                                   size_t g0, size_t g1, size_t& total_out) -> size_t {
-      auto& bits = slot_of(gmap, tid);
+    auto add_sparse_granules = [&](int tid, size_t g0, size_t g1) -> size_t {
+      auto& bits = slot_of(host_gran_by_obj, tid);
       if (bits.size() < g1) bits.resize(g1, 0);
       size_t added = 0;
       for (size_t g = g0; g < g1; ++g) {
@@ -796,26 +788,21 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
       }
       if (added > 0) {
-        slot_of(lmap, tid) += added;
-        total_out += added;
+        slot_of(host_live_by_obj, tid) += added;
+        host_total += added;
       }
       return added;
     };
     for (int tid : tp.host_read_kv_tids) {
       const auto& rec = rt.table_.get(tid);
-      if (rec.logical_bytes > 0) {
-        const bool dst_pageable = (rec.planned_host_tier == HostTier::pageable);
+      if (rec.logical_bytes > 0 && rec.planned_host_tier != HostTier::pageable) {
         const auto sit = tp.active_spans_by_tid.find(tid);
         auto add_hr_range = [&](size_t lo, size_t hi) {
           if (hi <= lo) return;
           const size_t g0 = lo / gran;
           const size_t g1 = (hi + gran - 1) / gran;
-          if (dst_pageable) {
-            (void)add_sparse_granules(pageable_gran_by_obj, pageable_live_by_obj, tid, g0, g1, pageable_total);
-          } else {
-            tp.pers_host_total += add_sparse_granules(host_gran_by_obj, host_live_by_obj, tid, g0, g1, host_total);
-            add_pers_wb_range(tid, lo, hi);
-          }
+          tp.pers_host_total += add_sparse_granules(tid, g0, g1);
+          add_pers_wb_range(tid, lo, hi);
         };
         if (sit != tp.active_spans_by_tid.end() && !sit->second.empty()) {
           for (const StepPiece& sp : sit->second) add_hr_range(sp.offset, sp.offset + sp.bytes);
@@ -824,11 +811,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
       }
     }
-    if (host_total > host_peak) {
-      host_peak = host_total;
-      host_peak_step = 0;
-    }
-    if (pageable_total > pageable_peak) pageable_peak = pageable_total;
+    host_peak = host_total;
     for (size_t si = 0; si < tp.lists.steps.size(); ++si) {
       const auto& st = tp.lists.steps[si];
       for (const auto& p : st.write_back) {
@@ -843,19 +826,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           const size_t g0 = p.offset / gran;
           const size_t g1 = (raw_end + gran - 1) / gran;
           add_pers_wb_range(p.object, p.offset, raw_end);
-          if (dst_pageable) {
-            (void)add_sparse_granules(pageable_gran_by_obj, pageable_live_by_obj, p.object, g0, g1, pageable_total);
-          } else {
-            tp.pers_host_total +=
-                add_sparse_granules(host_gran_by_obj, host_live_by_obj, p.object, g0, g1, host_total);
-          }
-        } else if (dst_pageable) {
-          size_t& pslot = slot_of(pageable_live_by_obj, p.object);
-          if (need > pslot) {
-            pageable_total += need - pslot;
-            pslot = need;
-          }
-        } else {
+          if (!dst_pageable) tp.pers_host_total += add_sparse_granules(p.object, g0, g1);
+        } else if (!dst_pageable) {
           size_t& slot = slot_of(host_live_by_obj, p.object);
           if (need > slot) {
             host_total += need - slot;
@@ -871,11 +843,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           }
         }
       }
-      if (host_total > host_peak) {
-        host_peak = host_total;
-        host_peak_step = int(si);
-      }
-      if (pageable_total > pageable_peak) pageable_peak = pageable_total;
+      if (host_total > host_peak) host_peak = host_total;
       if (non_pers_live > tp.non_pers_host_peak) tp.non_pers_host_peak = non_pers_live;
       for (const auto& p : st.release_host) {
         // A released object's live bytes leave the totals (zero when it had none).
@@ -883,10 +851,6 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         host_total -= hl;
         hl = 0;
         slot_of(host_gran_by_obj, p.object).clear();
-        size_t& pl = slot_of(pageable_live_by_obj, p.object);
-        pageable_total -= pl;
-        pl = 0;
-        slot_of(pageable_gran_by_obj, p.object).clear();
         size_t& nl = slot_of(non_pers_live_by_obj, p.object);
         non_pers_live -= nl;
         nl = 0;
@@ -989,88 +953,15 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     }
   }
 
-  // Host & pageable cap check accounting for single-copy releases, retirements, and demotions.
-  size_t weight_pinned_bytes = 0;
-  size_t weight_pageable_bytes = 0;
-  {
-    size_t releasing_weight_pinned = 0;
-    size_t releasing_weight_pageable = 0;
-    size_t demoting_weight_pinned = 0;
-    size_t retiring_weight_pinned = 0;
-    size_t retiring_weight_pageable = 0;
-    if (!tp.keep_resident_holds) {
-      for (const auto& sp : tp.resident) {
-        const auto& rec = rt.table_.get(sp.object);
-        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing()) {
-          continue;
-        }
-        const size_t b = rec.logical_bytes;
-        if (rec.host_tier == HostTier::pinned) releasing_weight_pinned += b;
-        else if (rec.host_tier == HostTier::pageable) releasing_weight_pageable += b;
-      }
-      auto charge_retiring = [&](int tid, size_t fallback_bytes) {
-        if (next_res_tids_sim.contains(tid) || tp.high_zone_surviving.count(tid) != 0 || !is_active(tid)) return;
-        const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || rec.has_host_copy()) return;
-        const size_t b = rec.logical_bytes > 0 ? rec.logical_bytes : fallback_bytes;
-        const bool dst_pg = (resolve_retire_host_tier(rec, tp.host_read_tids.count(tid) != 0) == HostTier::pageable);
-        if (dst_pg) retiring_weight_pageable += b;
-        else retiring_weight_pinned += b;
-      };
-      for (const auto& old : rt.resident_holds_) charge_retiring(old.object, old.bytes);
-      for (const auto& [tid, slot] : tp.prev_high_zone_single_copy) charge_retiring(tid, slot.bytes);
-      for (size_t i = 0; i < rt.table_.size(); ++i) {
-        const int tid = int(i);
-        if (next_res_tids_sim.contains(tid)) continue;
-        const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind)) continue;
-        if (rec.host_tier == HostTier::pinned && rec.planned_host_tier == HostTier::pageable) {
-          demoting_weight_pinned += rec.logical_bytes;
-        }
-      }
-    }
-    const size_t raw_weight_pinned = rt.table_.weight_pinned_host_bytes();
-    const size_t raw_weight_pageable = rt.table_.weight_pageable_host_bytes();
-    weight_pinned_bytes =
-        (raw_weight_pinned > (releasing_weight_pinned + demoting_weight_pinned)
-             ? (raw_weight_pinned - releasing_weight_pinned - demoting_weight_pinned)
-             : 0) +
-        retiring_weight_pinned;
-    weight_pageable_bytes =
-        (raw_weight_pageable > releasing_weight_pageable ? (raw_weight_pageable - releasing_weight_pageable) : 0) +
-        demoting_weight_pinned + retiring_weight_pageable;
-  }
   if (tp.simulate_pools) {
     // Filtering inactive visits or retained high-zone pieces may remove work. Keep the
     // capacity already charged by the walk, unless there is no staging left at all.
     const size_t largest = tp.lists.largest_stage();
     if (!largest) tp.lists.stage_ring_bytes = 0;
     const size_t stage_ring_bytes = tp.lists.stage_ring_bytes;
-    if (largest > stage_ring_bytes || host_peak > std::numeric_limits<size_t>::max() - weight_pinned_bytes ||
-        stage_ring_bytes > std::numeric_limits<size_t>::max() - weight_pinned_bytes - host_peak)
-      throw std::invalid_argument("paged: invalid staging ring capacity");
+    if (largest > stage_ring_bytes) throw std::invalid_argument("paged: invalid staging ring capacity");
     tp.sim_stage_ring_bytes = stage_ring_bytes;
     tp.sim_host_peak = host_peak;
-    const size_t host_total_need = weight_pinned_bytes + host_peak + stage_ring_bytes;
-    const size_t pageable_total_need = weight_pageable_bytes + pageable_peak;
-    const size_t host_cap = rt.host_pool_.cap_bytes();
-    if (host_cap < std::numeric_limits<size_t>::max() && host_total_need > host_cap) {
-      const int step = host_peak_step >= 0 ? host_peak_step : int(tp.lists.steps.size()) - 1;
-      throw std::out_of_range("paged PagedRuntime::load_plan: simulated pinned-host peak (" +
-                              std::to_string(host_total_need) + " B at step " + std::to_string(step) +
-                              ", stage_ring=" + std::to_string(stage_ring_bytes) +
-                              " B) exceeds host pool cap (" + std::to_string(host_cap) + " B) by " +
-                              std::to_string(host_total_need - host_cap) +
-                              " B; the cap is the pinned-RAM budget for write-back backing and staging, so raise it "
-                              "or shrink the plan's pinned footprint");
-    }
-    const size_t pageable_cap = rt.pageable_pool_.cap_bytes();
-    if (pageable_cap < std::numeric_limits<size_t>::max() && pageable_total_need > pageable_cap) {
-      throw std::out_of_range("paged PagedRuntime::load_plan: simulated pageable-host peak (" +
-                              std::to_string(pageable_total_need) + " B) exceeds pageable pool cap (" +
-                              std::to_string(pageable_cap) + " B) by " +
-                              std::to_string(pageable_total_need - pageable_cap) + " B");
-    }
   }
   return tp;
 }
