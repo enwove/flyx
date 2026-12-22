@@ -1350,6 +1350,13 @@ if(TARGET flyx-cuda)
   add_test(NAME expert_cache_cuda COMMAND expert_cache_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
   set_tests_properties(expert_cache_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
                        LABELS "gpu;golden")
+  # Prompt passes that copy their cold experts to the device: the tokens of pass_gather=0, and the ring only where a
+  # pass copies.
+  flyx_add_unit_test(pass_gather_test e2e/pass_gather_test.cpp)
+  add_dependencies(pass_gather_test flyx-cuda)
+  add_test(NAME pass_gather_cuda COMMAND pass_gather_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
+  set_tests_properties(pass_gather_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
+                       LABELS gpu)
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
   # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
   # groups giving the resident ones' bits.

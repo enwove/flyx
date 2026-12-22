@@ -4138,11 +4138,14 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
            nvfp4_a4_take(pass, group * top_k, K, sc);
   }
+  return moe_blocks_pairs16(blk_dtype, blk_q8, K, opts(L)) && sc->q8_a && moe_prompt_mmq(pass, pass_rows, true);
+}
+
+bool moe_blocks_pairs16(int blk_dtype, bool blk_q8, int K, const KernelOptions& o) {
   // moe_blocks_down's fast prompt kernels (moe_q8_fast: Q8_0, Q5_0, Q4_0, IQ4_NL) for every chunk of the pass
   const bool fast_type = blk_dtype == FLYX_DT_GGML_Q8_0 || blk_dtype == FLYX_DT_GGML_Q5_0 ||
                          blk_dtype == FLYX_DT_GGML_Q4_0 || blk_dtype == FLYX_DT_GGML_IQ4_NL;
-  return fast_type && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
-         moe_prompt_mmq(pass, pass_rows, true);
+  return fast_type && blk_q8 && o.moe_q8_fast && K % 64 == 0;  // K: kQ8FastBK
 }
 
 bool moe_q8_mins(const ExpertMat& W) {
@@ -4273,14 +4276,18 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
 
 // moe_bank_gate_up's and moe_down_rows's packed path, ahead of which no other path takes W in a pass (NVFP4's 8-bit
 // view, MXFP8, bf16 or the MXFP4 pass kernels'): there the prompt MMQ kernel's choice reads no count of experts.
-bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L) {
-  if (rows <= 0 || !W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.bf16) return false;
-  if (W.blk.dtype == FLYX_DT_GGML_MXFP4 && moe_mxfp4_q8_passes(L, sc)) return false;
+bool moe_pass_mmq_weights(const ExpertMat& W, bool mxfp4_passes, const KernelOptions& o) {
+  if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.bf16 || !o.moe_mmq) return false;
+  if (W.blk.dtype == FLYX_DT_GGML_MXFP4 && mxfp4_passes) return false;  // moe_mxfp4_q8_passes
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
-  if (!ops || ops->rounds_only || !sc || !sc->q8_a || !sc->tasks || !sc->pairs || !sc->down_buf) return false;
-  const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
-  return moe_prompt_mmq(L, L.pass_rows ? L.pass_rows : rows, mmq);
+  return ops && !ops->rounds_only && ops->mmq;
+}
+
+bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L) {
+  if (rows <= 0 || !sc || !sc->q8_a || !sc->tasks || !sc->pairs || !sc->down_buf) return false;
+  if (!moe_pass_mmq_weights(W, sc->mxfp4_passes, opts(L)) || (fuse_act && W.N != 2 * I)) return false;
+  return moe_prompt_mmq(L, L.pass_rows ? L.pass_rows : rows, true);
 }
 
 // RELU2 experts have no gate: their up GEMM is I rows an expert (N = I), and moe_layer takes their activation after it

@@ -201,11 +201,18 @@ what about 32 MiB holds), while the MMQ kernel runs the pairs of the experts on 
 copied. A half is copied into again once the GEMMs that read it are done. A copy crosses the link at its rate where the kernel's tiles reading mapped
 pages do not, so the pass costs about one copy of the experts it touches. Each pair's sum is the same kernel's over
 the same rows, and the down pairs are reduced once in the order of the in-place pass, so the result is the in-place
-read's bit for bit (op test "a pass gathered"). `pass_gather=0` keeps the in-place read. A pass the decode expert
-cache takes (as many pairs as one plan holds) has its experts on the device already and gathers nothing. A layer whose
-prompt layout streams some of its groups through the arena (experts in pageable host memory) gathers the rest: the steps
-pull a streamed group onto the device before its layer runs, so the pass reads it there and copies only the pinned
-experts its router sends off the device (`bind_paged_weights` counts streamed experts as the device's).
+read's bit for bit (op tests "a pass gathered" and `pass_gather`). `pass_gather=0` keeps the in-place read. A pass
+the decode expert cache takes (as many pairs as one plan holds, where a decode layout binds the cache) has its experts
+on the device already and gathers nothing. A layer whose prompt layout streams some of its groups through the arena
+(experts in pageable host memory) gathers the rest: the steps pull a streamed group onto the device before its layer
+runs, so the pass reads it there and copies only the pinned experts its router sends off the device
+(`bind_paged_weights` counts streamed experts as the device's).
+
+The ring is reserved only where a pass can gather (`paged_pass_gathers`): a layer whose experts lie in paged groups
+of GGML blocks without biases, which the prompt MMQ kernel reads through the tables with float32 down pairs, and
+which the bound decode layout leaves some experts of off the device (before the first decode layout is published,
+every such layer). Its halves hold the copies of what 32 MiB holds of the largest such layer's projections, at least
+one copy; a model with no such layer, or `pass_gather=0`, reserves none.
 
 ### Decode expert cache
 

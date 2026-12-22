@@ -1015,6 +1015,10 @@ bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
 }
 
+bool paged_decode_published(const flyx_bmodel* m) {
+  return has_paged_weights(m) && m->paged_weights->gather_flags_published;
+}
+
 bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* plan, uint32_t phase) {
   if (!has_paged_weights(m) || !m->paged) return false;
   if (!plan) return true;

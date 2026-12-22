@@ -4271,8 +4271,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
-  const size_t pass_ring_b =
-      paged::has_paged_weights(m) ? paged_pass_gather_bytes(m, std::max(s->pass_cap, s->rows_cap)) : 0;
+  if (s->own.pass_ring_bytes < 0)
+    s->own.pass_ring_bytes = int64_t(paged_pass_gather_bytes(m, std::max(s->pass_cap, s->rows_cap)));
+  m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
+  const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
   const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));

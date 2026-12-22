@@ -5391,9 +5391,9 @@ void MoeRun::reduce_shared(const Slice& x, bool share) {
 // layer's expert cache took has its experts on the device already; one of more pairs than the cache takes reads the
 // tables the cache left, as any other.
 bool MoeRun::pass_gathered(const Slice& x) {
-  if (ps.round || !s->m->opt.pass_gather || !f.paged_cold_in_place || f.paged_cold_experts <= 0 || cache_runs ||
-      f.separate_gate_up || f.lora || biased || gu_by != GroupedMoe::blocks || dn_by != GroupedMoe::blocks ||
-      !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() || st != s->st)
+  if (ps.round || !paged_pass_gathers(s->m, f, R) || f.lora || gu_by != GroupedMoe::blocks ||
+      dn_by != GroupedMoe::blocks || !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() ||
+      st != s->st)
     return false;
   const PassGatherLayer layer{paged::paged_gather_layer(f), f.paged_cold_experts};
   PassGatherSlice slice;
@@ -5415,12 +5415,12 @@ bool MoeRun::pass_gathered(const Slice& x) {
   slice.ring_bytes = s->pass_gathered_bytes;
   slice.lane = &s->pass_lane;
   const char* why = paged_pass_gather_refusal(layer, slice);
-  // Evidence (verbose, once a process each): the first slice that gathers, and the first one refused.
-  static std::atomic<bool> told_pass{false}, told_pass_refused{false};
-  if (s->m->verbose && !why && !told_pass.exchange(true))
+  // Counted for close_model's verbose report; the model's first slice that gathers and first one refused told.
+  const uint64_t told = (why ? s->m->pass_gather_refusals : s->m->pass_gathers).fetch_add(1);
+  if (s->m->verbose && told == 0 && !why)
     std::fprintf(stderr, "flyx-cuda: paged pass gather runs (rows=%d, waves of %d copies, %zu ring bytes)\n", x.rows,
                  pass_gather_slots(layer, x.rows * K, slice.ring_bytes), slice.ring_bytes);
-  if (s->m->verbose && why && !told_pass_refused.exchange(true))
+  if (s->m->verbose && told == 0 && why)
     std::fprintf(stderr, "flyx-cuda: paged pass gather refused for a pass of %d rows (%s): read in place\n", x.rows,
                  why);
   if (why) return false;

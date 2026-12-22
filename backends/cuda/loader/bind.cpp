@@ -11,6 +11,7 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/kernels/launchers/expert_cache.cuh"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/loader/weight_layout.h"
@@ -3387,46 +3388,80 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
   }
 }
 
+namespace {
+// `pairs` copies of a projection's experts as a gather buffer holds them: each plane's bytes of them, from a 256-byte
+// boundary, and a float a copy (the gains).
+size_t projection_copies_bytes(const PagedExpertProjection& p, int pairs) {
+  if (p.experts <= 0) return 0;
+  const size_t e = size_t(p.experts);
+  return checkpoint_align(size_mul(size_t(pairs), p.layout.payload_bytes() / e)) +
+         checkpoint_align(size_mul(size_t(pairs), p.layout.scale_bytes() / e)) +
+         checkpoint_align(size_mul(size_t(pairs), p.layout.e8_bytes() / e)) + size_t(pairs) * sizeof(float);
+}
+}  // namespace
+
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   if (!m || pairs <= 0) return 0;
   size_t most = 0;
-  auto proj_bytes = [&](const PagedExpertProjection& p) -> size_t {
-    if (p.experts <= 0) return 0;
-    const size_t e = size_t(p.experts);
-    return checkpoint_align(size_mul(size_t(pairs), p.layout.payload_bytes() / e)) +
-           checkpoint_align(size_mul(size_t(pairs), p.layout.scale_bytes() / e)) +
-           checkpoint_align(size_mul(size_t(pairs), p.layout.e8_bytes() / e)) + size_t(pairs) * sizeof(float);
-  };
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
     if (!moe || !moe->described_experts || moe->described_experts->biased) continue;
     const PagedExpertLayer& dl = *moe->described_experts;
     if (dl.separate) {
-      const size_t gu_fused = checkpoint_align(proj_bytes(dl.gate_up)) + proj_bytes(dl.up);
-      most = std::max({most, gu_fused, proj_bytes(dl.down)});
+      const size_t gu_fused = checkpoint_align(projection_copies_bytes(dl.gate_up, pairs)) +
+                              projection_copies_bytes(dl.up, pairs);
+      most = std::max({most, gu_fused, projection_copies_bytes(dl.down, pairs)});
     } else {
-      most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
+      most = std::max({most, projection_copies_bytes(dl.gate_up, pairs), projection_copies_bytes(dl.down, pairs)});
     }
   }
   return most;
 }
 
+bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing) {
+  const PagedExpertLayer* dl = f.described_experts.get();
+  if (!m || !m->opt.pass_gather || rows <= FLYX_MAX_ROWS || !dl || !paged::has_paged_weights(m)) return false;
+  if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b) return false;
+  if (f.n_experts <= 0 || f.n_experts > kPassGatherExperts) return false;
+  // Experts off the device that the GPU reads in place through the group tables; a sizing before any decode layout
+  // was published takes every layer as one, as the decode layout may leave it.
+  const bool unpublished = sizing && !paged::paged_decode_published(m);
+  if (!unpublished && (f.paged_groups.empty() || f.paged_group_experts <= 0 || !f.paged_cold_in_place ||
+                       f.paged_cold_experts <= 0))
+    return false;
+  // A pass of no more pairs than one plan of the decode expert cache takes runs on its copies where the cache is bound
+  // (MoeRun's cache_runs).  It is bound with a decode layout only (bind_paged_weights' seed_cache): a sizing, under
+  // the decode layout, does not count it, for a prompt's passes run under the prompt's layout, which binds none.
+  if (!sizing && f.paged_cache && size_mul(size_t(rows), size_t(f.top_k)) <= size_t(kExpertCachePairs)) return false;
+  // The prompt MMQ kernel for every bank, read through the tables, its down pairs in float32 (moe_pairs16_view).
+  const KernelOptions& o = m->opt.kernels;
+  const bool mxfp4_passes = m->need.moe_mxfp4;
+  if (!o.moe_tables || !moe_pass_mmq_weights(f.gate_up, mxfp4_passes, o) ||
+      !moe_pass_mmq_weights(f.down, mxfp4_passes, o))
+    return false;
+  return !(o.moe_pairs_f16 && f.latent == 0 && moe_blocks_pairs16(f.down.blk.dtype, f.down.blk.q8, f.inter, o));
+}
+
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {
-  if (!m || !m->opt.pass_gather || rows <= 0) return 0;
+  if (!m) return 0;
   int experts = 0, top_k = 0;
+  size_t half = 0;
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
-    if (!moe || !moe->described_experts || moe->described_experts->biased || moe->described_experts->separate)
-      continue;
+    if (!moe || !paged_pass_gathers(m, *moe, rows, /*sizing=*/true)) continue;
+    const PagedExpertLayer& dl = *moe->described_experts;
+    const size_t per_copy = std::max(projection_copies_bytes(dl.gate_up, 1), projection_copies_bytes(dl.down, 1));
+    if (!per_copy) continue;
+    const int slots =
+        int(std::min<size_t>(size_t(moe->n_experts), std::max<size_t>(1, kPassGatherHalfBytes / per_copy)));
+    half = std::max({half, projection_copies_bytes(dl.gate_up, slots), projection_copies_bytes(dl.down, slots)});
     experts = std::max(experts, moe->n_experts);
     top_k = std::max(top_k, moe->top_k);
   }
-  const size_t per_copy = paged_gather_bytes(m, 1);
-  if (!experts || !per_copy) return 0;
-  const int slots = int(std::min<size_t>(size_t(experts), std::max<size_t>(1, kPassGatherHalfBytes / per_copy)));
+  if (!half) return 0;
   const size_t pairs = size_mul(size_t(std::min(rows, kMaxPrefillRows)), size_t(top_k));
   return checkpoint_align(sizeof(int)) + checkpoint_align(size_mul(sizeof(int), size_t(experts))) +
-         checkpoint_align(size_mul(sizeof(int), pairs)) + 2 * paged_gather_bytes(m, slots);
+         checkpoint_align(size_mul(sizeof(int), pairs)) + 2 * half;
 }
 
 // This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):

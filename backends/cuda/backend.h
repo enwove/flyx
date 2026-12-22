@@ -545,6 +545,8 @@ struct RowBufs {
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
   size_t part_cap_floats = 0;   // prefill attention partials capacity in floats carved into `part`
   size_t gather_buf_bytes = 0;  // paged_gather_bytes(m, pairs) deferred to build_seq's transient scratch pool
+  // paged_pass_gather_bytes as a sizing decided it (-1: not yet): build_sequence carries the dry run's to the live one
+  int64_t pass_ring_bytes = -1;
   uint8_t* gathered = nullptr;  // paged_gather_bytes(m, pairs): the selected experts' copies, a projection at a time,
                                 // or a separately stored layer's gate's and up's together (one fused launch)
   int* gather_ids = nullptr;
@@ -1302,6 +1304,10 @@ struct flyx_bmodel : ModelAllocations {
   // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
   // close_model's verbose report.
   std::atomic<uint64_t> late_copies{0};
+  // Prompt pass slices that copied their experts off the device into their sequence's ring (regions/paged_pass_gather.h)
+  // and those moe_layer admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
+  // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
+  std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Submissions keep this shared until every reader has been enqueued. The
@@ -2457,10 +2463,19 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);
 // Maximum gather bounce bytes across mapped or paged MoE layers (works with or without legacy MappedExperts).
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
-// The ring a sequence's prompt passes of up to `rows` rows gather their experts off the device into
-// (regions/paged_pass_gather.h): the plan's ranks and gathered ids, and two halves of a wave's copies, each about
-// kPassGatherHalfBytes (at least one copy); 0 where no layer's passes gather (option pass_gather=0, or none but
-// separately stored or biased experts).
+// Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
+// (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it: option pass_gather,
+// more than FLYX_MAX_ROWS rows, paged experts in one gate|up matrix without biases, experts the layout leaves off the
+// device that the GPU reads in place through the group tables, not a pass the decode expert cache takes (no more pairs
+// than one of its plans, while a decode layout binds it), and GEMMs the prompt MMQ kernel runs for every bank with
+// float32 down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).  moe_layer adds what a pass decides (adapters, the
+// grouped kernels it takes, the ring's room: paged_pass_gather_refusal).  sizing, a sequence's: the layout bound as it
+// is built (a decode layout's experts off the device), or every paged layer before any decode layout is published
+// (paged_decode_published); the cache not counted (a prompt's layout binds none).
+bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing = false);
+// The ring a sequence's prompt passes of up to `rows` rows gather their experts off the device into: the plan's ranks
+// and gathered ids, and two halves of a wave's copies, each about kPassGatherHalfBytes (at least one copy) of the
+// layers paged_pass_gathers admits for the sizing; 0 where it admits none.
 constexpr size_t kPassGatherHalfBytes = size_t(32) << 20;
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows);
 // Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.

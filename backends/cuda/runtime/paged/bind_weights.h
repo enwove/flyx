@@ -39,6 +39,9 @@ void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan);
 
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
+// True once a decode publish bound its layout's flags (update_paged_gather_flags): from then on a sequence's sizing
+// reads the experts the bound layout leaves off the device, not every paged layer (paged_pass_gathers).
+bool paged_decode_published(const flyx_bmodel* m);
 
 // Maximum round row count that any migrated paged MoE layer wants to gather on a side stream (0: none, 1: single-row
 // only, planned_rows: multi-row). Avoids reserving hundreds of MiB of unused gather scratch when no layer gathers.

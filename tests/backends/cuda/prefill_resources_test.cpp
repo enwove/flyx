@@ -21,6 +21,7 @@ void session_construction() {
   struct Seq {
     struct {
       int gather_rows = 0;
+      int64_t pass_ring_bytes = -1;
     } own;
     size_t arena_dev_bytes = 0, arena_host_bytes = 0;
   } probe, seq;
@@ -149,6 +150,7 @@ void gather_rows_probe_to_live() {
   struct Seq {
     struct {
       int gather_rows = -1;
+      int64_t pass_ring_bytes = -1;
     } own;
     size_t arena_dev_bytes = 0, arena_host_bytes = 0;
   };
@@ -156,15 +158,20 @@ void gather_rows_probe_to_live() {
     Seq probe, seq;
     std::mutex prefill_mu;
     int live_saw = -1;
+    int64_t live_ring = -1;
     flyx::cuda::build_sequence(prefill_mu, probe, seq, [&](Seq& s) {
       if (&s == &probe) {
         s.own.gather_rows = want;  // the dry build's reserve (max_paged_gather_rows)
+        s.own.pass_ring_bytes = int64_t(want) << 20;  // and its ring (paged_pass_gather_bytes)
         return;
       }
       live_saw = s.own.gather_rows;
+      live_ring = s.own.pass_ring_bytes;
     });
     check(probe.own.gather_rows == want && live_saw == want && seq.own.gather_rows == want,
           "the live build inherits the dry build's gather reserve");
+    check(live_ring == int64_t(want) << 20 && seq.own.pass_ring_bytes == int64_t(want) << 20,
+          "the live build inherits the dry build's pass ring");
   }
 }
 

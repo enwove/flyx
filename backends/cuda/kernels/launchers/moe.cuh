@@ -13,6 +13,8 @@
 
 namespace flyx::cuda {
 
+struct KernelOptions;  // options.cuh
+
 // The block types the staged packed expert dp4a GEMMs compile every configuration for (variants/candidates.toml,
 // moe_dp4a; tools/codegen/gen_gemm_tables.py's MOE_DP4A_TYPES says the same): the other types the original tiles
 // alone.  Also those cuda_bench and cuda_op_test exercise.
@@ -431,6 +433,9 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
 bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
                       const MoeScratch* sc, const Launch& L);
+// moe_down_pairs16's packed blocks as their format and the options decide it, moe_pairs_f16 asked apart: the prompt
+// kernel of a block type that writes binary16 pairs, K wide.
+bool moe_blocks_pairs16(int blk_dtype, bool blk_q8, int K, const KernelOptions& o);
 // then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8): in
 // the weighted sum's launch (moe_weighted_sum_norm) on more than 16 rows of MXFP4 experts with bf16 or MXFP8 inputs, or
 // a pass's 8-bit ones, where H % 32 == 0, H <= 8192 (any top_k), ld_out % 4 == 0 and out and bias lie on 16 bytes;
@@ -618,6 +623,9 @@ bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int 
 // MMQ prompt kernel whatever a bank's count of experts (moe_mma_rows): a row's bits the same in a bank of copies as
 // through the group table (regions/paged_pass_gather.h).
 bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L);
+// The part of moe_pass_mmq_takes that W's format and the options decide, before any pass: what a sequence's sizing
+// reads (paged_pass_gathers).  mxfp4_passes: MoeScratch::mxfp4_passes (RowNeeds::moe_mxfp4).
+bool moe_pass_mmq_weights(const ExpertMat& W, bool mxfp4_passes, const KernelOptions& o);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,
