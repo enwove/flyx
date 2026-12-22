@@ -763,7 +763,10 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
           o.kind = NodeKind::hc_expand;
         } else if (h && h->phase == FLYX_HC_COLLAPSE) {
           o.kind = NodeKind::head_lead;  // output_hc's (a drafter's COLLAPSE runs in its draft, never as a node here)
-        } else if (std::holds_alternative<PleBlock>(*blk)) {
+        } else if (std::holds_alternative<PleBlock>(*blk) || std::holds_alternative<PerLayerInputBlock>(*blk)) {
+          // (every layer's inputs, which no weight layer holds: carved as a layer's own blocks carve, so in the first
+          // visit's workspace they add nothing to its step; outside every step their workspace is mapped for them
+          // alone and unmapped at that step, 11 ms of a 36 ms pass of E2B's on 1058 rows, RTX 5080)
           o.kind = NodeKind::layer_lead;
         }
         break;

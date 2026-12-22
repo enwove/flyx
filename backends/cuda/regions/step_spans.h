@@ -13,8 +13,9 @@
 // head; the paged drafters' contexts share one.  output_hc's COLLAPSE is a head lead: its weights are the head layer's
 // (the head object's), and it runs in the head's step when the node right after it opens that step (a tap through the
 // head's norm or the head); one that does not runs outside every step, where the head's weights are not bound, which
-// leads_outside_steps names (plan.cpp refuses it whenever the ring holds the COLLAPSE).  A PLE no weight layer takes
-// (a layer_lead) runs in the step of the visit whose first node follows it right away.  Every other node, and a lead no
+// leads_outside_steps names (plan.cpp refuses it whenever the ring holds the COLLAPSE).  A PLE no weight layer takes,
+// and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none takes either (a
+// layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node, and a lead no
 // such step follows, runs outside every step (plan.cpp maps its workspace apart: map_workspace_only).  The manifests
 // price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
 //
@@ -112,7 +113,8 @@ enum class NodeKind : uint8_t {
   head,             // the head
   scatter,          // an HC SCATTER (no weights): rows of the visit before it
   hc_expand,        // an HC EXPAND (no weights): the embedding's rows into the streams, the embedding step's tail
-  layer_lead,       // a PLE no weight layer holds: in the step of the visit whose first node follows it right away
+  layer_lead,       // a PLE no weight layer holds, every layer's inputs (Gemma 4's E2B / E4B): in the step of the
+                    // visit whose first node follows it right away
   head_lead,        // output_hc's COLLAPSE (the head layer's weights): in the head's step when its first node follows
                     // right away; else outside every step (leads_outside_steps)
   tap,              // a feature tap of the rows as they are
@@ -121,7 +123,7 @@ enum class NodeKind : uint8_t {
   pass_through,     // RES_RESET, LOOP_PRELUDE: a step neither begins nor ends at it
   loop_next,        // LOOP_NEXT, and any node no step runs across
   drafter_context,  // a paged drafter's context (its own step)
-  other,            // runs outside every step (per-layer inputs, another context)
+  other,            // runs outside every step (another context)
 };
 
 struct ProgramNode {
