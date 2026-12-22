@@ -27,7 +27,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
-#include "backends/cuda/kernels/launchers/inkling2.cuh"
+#include "backends/cuda/kernels/launchers/linear_f32.cuh"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/rows.cuh"
@@ -447,7 +447,7 @@ __device__ __forceinline__ void route_warp(float logit, int E, const float* logi
 }
 
 // A prefill pass's router (exact float32 or bf16 weights, E <= 32 experts) and its routing in one launch.  The logits
-// as linear_f32_pass (inkling2.cu) sums them: a lane an expert, warp p of 8 over K's 8-element chunks p, p + 8, ... in
+// as linear_f32_pass (linear_f32.cu) sums them: a lane an expert, warp p of 8 over K's 8-element chunks p, p + 8, ... in
 // K's order, the 8 warps' sums then added in order (the same bits); TR rows a block, which take each weight once,
 // staged in shared memory KS floats of a row at a time in coalesced 16-byte copies, kRoutePassStages of them in flight
 // (PREF: a warp's weights of the next step loaded during this one).  Then a warp a row chooses as k_moe_route does

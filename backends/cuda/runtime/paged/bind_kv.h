@@ -55,7 +55,7 @@ void paged_zero_host_valid(const flyx_bmodel* m, int tid, size_t lo, size_t hi);
 // only.  The caller holds residency_mu shared, outside a pass.
 bool paged_window_host_foldable(const flyx_bmodel* m, int tid, const void* win, size_t win_bytes);
 
-// k_shortconv_fold's copy (kernels/inkling2.cu) on a window paged_window_host_foldable accepted, byte for byte in its
+// k_shortconv_fold's copy (kernels/shortconv.cu) on a window paged_window_host_foldable accepted, byte for byte in its
 // host copy: out_slot's hist = conv - 1 rows are in_slot's rows [min(rows, hist), hist) followed by the last
 // min(rows, hist) of the round's `rows` replay rows (`replay`: the round's replay slot, the sequence's own device
 // memory, `channels` floats a row).  slot_floats: floats a round slot (w_stride).  Enqueued on `stream` (a host-to-host

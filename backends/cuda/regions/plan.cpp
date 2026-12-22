@@ -3,7 +3,7 @@
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
-#include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/paged_row_banks.h"
