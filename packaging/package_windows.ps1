@@ -12,9 +12,9 @@
 #   dist\flyx-<version>-windows-x86_64-cuda13.exe  (with -Exe)
 #       single-file standalone executable with both backends linked in; double-clicking opens the dashboard
 #
-# Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja and Python 3.11+.  The CUDA 13.0 compiler is
+# Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja and Python 3.11+.  The CUDA 13.5 compiler is
 # taken from a virtual environment ($env:FLYX_WIN_VENV, default ~\.venvs\flyx-win) and installed into it from PyPI's
-# wheels when it is not there.  The smoke test unpacks the zip into an empty directory, checks the DLLs it needs
+# wheels, the pinned versions, where it holds others or none.  The smoke test unpacks the zip into an empty directory, checks the DLLs it needs
 # (Windows' own), and with -Assets (a directory holding tiny.flyx, from a test build: <build>/assets) runs the CLI on
 # both backends and the server, and the wheel in a virtual environment of its own on both backends.
 param([string]$Assets = "", [int]$Jobs = 0, [string]$BuildDir = "$env:USERPROFILE\flyx-build-release", [switch]$Exe)
@@ -35,18 +35,16 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
   if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
 }
 
-# CUDA 13.0's compiler from PyPI, in its own virtual environment
+# CUDA 13.5's compiler from PyPI, in its own virtual environment
 $Venv = if ($env:FLYX_WIN_VENV) { $env:FLYX_WIN_VENV } else { "$env:USERPROFILE\.venvs\flyx-win" }
 $Cu = "$Venv\Lib\site-packages\nvidia\cu13"
-if (-not (Test-Path "$Cu\bin\nvcc.exe")) {
-  if (-not (Test-Path "$Venv\Scripts\python.exe")) {
-    python -m venv $Venv
-    if ($LASTEXITCODE) { throw "creating the CUDA build environment failed" }
-  }
-  & "$Venv\Scripts\python.exe" -m pip install -q "nvidia-cuda-nvcc==13.0.88" "nvidia-nvvm==13.0.88" `
-    "nvidia-cuda-runtime==13.0.96" "nvidia-cuda-cccl==13.0.85" "nvidia-cuda-crt==13.0.88"
-  if ($LASTEXITCODE) { throw "installing the CUDA build dependencies failed" }
+if (-not (Test-Path "$Venv\Scripts\python.exe")) {
+  python -m venv $Venv
+  if ($LASTEXITCODE) { throw "creating the CUDA build environment failed" }
 }
+& "$Venv\Scripts\python.exe" -m pip install -q "nvidia-cuda-nvcc==13.5.79" "nvidia-nvvm==13.5.79" `
+  "nvidia-cuda-runtime==13.5.76" "nvidia-cuda-cccl==13.3.5.0.6" "nvidia-cuda-crt==13.5.79"
+if ($LASTEXITCODE) { throw "installing the CUDA build dependencies failed" }
 $env:PATH = "$Cu\bin;$env:PATH"
 
 Write-Host "== configure ($Build)"

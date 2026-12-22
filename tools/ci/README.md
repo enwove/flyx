@@ -6,7 +6,7 @@ test of it. The GPU suite runs on a maintainer's machine (`tools/ci/gpu.sh`, bel
 | Workflow | Check | When | What |
 |---|---|---|---|
 | [`ci.yml`](../../.github/workflows/ci.yml) | `cpu` | every pull request, every push to `main` | `tools/ci/cpu.sh`: the `cpu` preset's build and every test (`ctest --preset cpu`), the static checks |
-| [`cuda-compile.yml`](../../.github/workflows/cuda-compile.yml) | `cuda-compile` | a pull request that changes what the CUDA build compiles or how (its `paths`: `backends/cuda`, `ops`, `bench/microbench`, `tests/backends/cuda`, `core/interfaces`, `include`, `tools/codegen`, CMake files) | `tools/ci/cuda-compile.sh`: the `dev` preset with CUDA 13.0's `nvcc` from PyPI, `FLYX_CUDA_ARCHS=120-real`, compiled, nothing run |
+| [`cuda-compile.yml`](../../.github/workflows/cuda-compile.yml) | `cuda-compile` | a pull request that changes what the CUDA build compiles or how (its `paths`: `backends/cuda`, `ops`, `bench/microbench`, `tests/backends/cuda`, `core/interfaces`, `include`, `tools/codegen`, CMake files) | `tools/ci/cuda-compile.sh`: the `dev` preset with CUDA 13.5's `nvcc` from PyPI, `FLYX_CUDA_ARCHS=120-real`, compiled, nothing run |
 | [`nightly.yml`](../../.github/workflows/nightly.yml) | `cuda-compile`, `windows-cpu` | every night (18:17 UTC) on `main`; by hand (Actions, Nightly, Run workflow) | the CUDA build with `dev`; on Windows the `cpu-windows` build, its quick tier, then the rest |
 | [`release-smoke.yml`](../../.github/workflows/release-smoke.yml) | `checksums`, `linux`, `windows` | a release published; by hand with its tag | the release's assets as people download them, on machines without a GPU (below) |
 
@@ -69,6 +69,6 @@ are a table on its job's page; the `report` job puts them on one. A release publ
 
 CMake ≥ 3.24, Ninja, Python 3.12+ with the packages pinned in [`tests/requirements.txt`](../../tests/requirements.txt)
 (`pip install -r tests/requirements.txt`; the hosted workflows install exactly these). For `cuda-compile.sh`, CUDA 13
-(`nvcc`: an installed toolkit, or PyPI's `nvidia-cuda-nvcc==13.0.88` with `nvidia-nvvm`, `nvidia-cuda-runtime`,
+(`nvcc`: an installed toolkit, or PyPI's `nvidia-cuda-nvcc==13.5.79` with `nvidia-nvvm`, `nvidia-cuda-runtime`,
 `nvidia-cuda-cccl` and `nvidia-cuda-crt` as `cuda-compile.yml` and `tools/quickstart.sh` install them). For
 `gpu.sh`, an NVIDIA GPU (driver 580 or newer) and the converted models.

@@ -6,7 +6,7 @@
 #
 #   bash tools/ci/cuda-compile.sh            # configure preset dev
 #
-# nvcc is $CUDACXX, else the one on PATH (the hosted workflow installs CUDA 13.0's from PyPI, as
+# nvcc is $CUDACXX, else the one on PATH (the hosted workflow installs CUDA 13.5's from PyPI, as
 # tools/quickstart.sh does).  One architecture, FLYX_CUDA_ARCHS (default 120-real): device code under another
 # architecture's #if is compiled only by a build for that one (the release package's: 80, 89, 90, 100, 120).  The
 # tree is $BUILD (default ~/flyx-build-cuda-compile, never the dev preset's own).  Output in logs/ci/cuda-compile.log.
