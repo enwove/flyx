@@ -264,11 +264,9 @@ void apply_environment(EngineOptions* o) {
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
-  if (const auto mode = os::getenv_str(env::kPlan); mode == "live" || mode == "off") o->plan_live = mode == "live";
   if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
-  if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
   if (const std::string v = os::getenv_str(env::kDecodeStream); v == "all") {
     o->decode_stream = o->decode_stream_all = true;
   } else if (const auto b = os::env_bool(env::kDecodeStream)) {
@@ -1024,7 +1022,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
       tiers.method_arg = kv_method.bits;
       if (!strata) {
-        const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
+        const int start = kv_option_value(interfaces::backend_opt_get(clean_backend_opts, "strata_from"), -1);
         if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
       }
       auto option = [&](const char* key, int fallback) {
@@ -1634,32 +1632,14 @@ namespace {
 // Check typed options and effective backend options (environment first, last key wins).
 std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
-  if (os::env_bool(env::kUseNewPlanner).value_or(false))
-    return "FLYX_USE_NEW_PLANNER=1 selected the retired Track A loader. Unset it to use unified planning.";
-  if (opt.gpu_layers >= 0)
-    return "--gpu-layers is retired. Remove the cap or specify dense weights in --resource-plan-file.";
-  if (opt.gpu_experts >= 0)
-    return "--gpu-experts is retired. Remove the cap or specify expert groups in --resource-plan-file.";
   const auto hybrid = value("expert_hybrid");
   const auto path = value("expert_path");
   if (!hybrid.empty() && hybrid != "0" && hybrid != "1" && hybrid != "2")
     return "expert_hybrid expects 0 (GPU), 1 or 2 (hybrid). Remove it for automatic scheduling.";
   if ((path == "hybrid" && hybrid == "0") || (path == "mapped" && (hybrid == "1" || hybrid == "2")))
     return "expert_path and expert_hybrid conflict. Set only one to choose GPU or hybrid computation.";
-  if (path == "cpu")
-    return "expert_path=cpu is unavailable with paged weights. Use expert_path=mapped or expert_hybrid=1.";
   if (const auto v = value("expert_profile"); !v.empty() && v != "0")
-    return "expert_profile requires the retired loader. Remove it to use the unified planner's expert heat.";
-  if (opt.plan_live || !opt.plan_calibration.empty())
-    return "FLYX_PLAN=live and FLYX_PLAN_CALIBRATION require the retired planner. Unset them to use unified planning.";
-  if (!value("cost_fit").empty() || !value("cost_fit_long").empty() || !value("cost_switch").empty())
-    return "cost_fit, cost_fit_long and cost_switch require the retired fitter. Remove them to use unified planning.";
-  if (opt.joint_fit == "on" || !value("joint_fit").empty())
-    return "--joint-fit on and backend option joint_fit require the retired fitter. Remove them to use unified planning.";
-  if (opt.plan_switch == "off" || !value("plan_switch").empty())
-    return "--plan-switch off and backend option plan_switch are retired. Use --resource-plan-file for fixed prefill placement.";
-  if (!opt.plan_trace_path.empty())
-    return "--plan-trace requires the retired planner. Use flyx solve-plan -v to inspect placement.";
+    return "expert_profile expects 0 (keep no record of this machine's expert routes). Remove it to keep one.";
   return {};
 }
 }  // namespace

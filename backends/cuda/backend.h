@@ -219,8 +219,6 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
-//   kv_full_precision_rows=N  new name for strata_from (same semantics and storage; last value wins
-//                         across both spellings; strata_from stays as the compatibility alias)
 //   strata_profile=auto|off|nocache  the core's per-machine disk caches under FLYX_STRATA_PROFILE_DIR (host-keep
 //                         records, plan caches: interfaces::strata_cache_enabled) read and written (auto) or neither
 //                         (off, nocache); the backend keeps no cache of its own there
@@ -239,7 +237,6 @@ enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
-  bool ddr_probe = false;
   std::string alloc_audit;  // option alloc_audit=FILE: write every device allocation and the live set at each step to FILE
   std::string paged_step_trace;  // option paged_step_trace=FILE: write per-step GPU/copy/stage/host timings to FILE
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
@@ -281,19 +278,16 @@ struct BackendOptions {
   // asks, eagle4_tree_steps(): 2 width / 3)
   int eagle4_beam = 4, eagle4_steps = 0;
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
-  bool expert_integer = true;
   bool expert_gather = true;
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
-  bool keep_expert_archive = true;
-  int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
   // dots (cold_q8.cpp); 0 keeps the generic cold dots. expert_cpu_kernels applies only where the CPU path runs.
   bool expert_cpu_kernels = true;
-  // moe_nvfp4_rounds (or moe_vec_rounds) and moe_situ given by name: auto, the default, leaves each to
+  // moe_nvfp4_rounds and moe_situ given by name: auto, the default, leaves each to
   // resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file the q8exact bundle
   // (q8 rounds, exact SiTU).
   bool nvfp4_rounds_given = false, moe_situ_given = false, moe_pairs_f16_given = false;
@@ -307,9 +301,9 @@ struct BackendOptions {
   // too); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
-  // hybrid (mapped with part of gate|up on the CPU), 3 cpu (refused with paged weights); the option's exact is 1 or 2
-  // once parsed (parse_options: the GPU's bits under the rounds the options name).  expert_path_cache: the machine's
-  // measured rates between loads (auto, 0 or a folder).
+  // hybrid (mapped with part of gate|up on the CPU); the option's exact is 1 or 2 once parsed (parse_options: the
+  // GPU's bits under the rounds the options name).  expert_path_cache: the machine's measured rates between loads
+  // (auto, 0 or a folder).
   int expert_path = 0;
   std::string expert_path_cache = "auto";
   bool expert_hybrid_given = false;

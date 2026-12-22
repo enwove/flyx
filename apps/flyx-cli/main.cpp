@@ -221,14 +221,7 @@ Args parse(int argc, char** argv) {
         bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
-    else if (s == "--shape-facts" || s == "--shape-facts-file") {
-      bad_usage(s + " is retired. flyx solve-plan shows the prefill placement the planner chooses.");
-    } else if (s == "--shape-width" || s == "--shape-order" || s == "--shape-sub-rows" ||
-               s == "--shape-stream" || s == "--shape-stream-last" || s == "--shape-experts" ||
-               s == "--shape-decode") {
-      bad_usage(s + " is retired. Use --resource-plan-file for explicit prefill placement "
-                    "or omit the flag for automatic planning.");
-    } else if (apps::engine_flag(s, next, &a.engine)) {
+    else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
     } else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;

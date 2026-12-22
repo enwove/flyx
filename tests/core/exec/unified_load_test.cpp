@@ -9,7 +9,6 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
-#include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/plan/hand_plan.h"
 #include "core/resources/core_ledger.h"
@@ -33,7 +32,7 @@ const flyx_model_desc* fp8_desc;  // the description the last FP8 open was given
 int reads_offered, tickets;
 const flyx_backend_api* entry() { return &probe; }
 
-// Options of the retired loaders: no backend takes them, so they fail as unknown options.
+// Retired options: no backend takes them, so they fail as unknown options.
 constexpr const char* kRetiredOptions[] = {
     "gpu_layers=1",          "gpu_experts=1",         "expert_direct=0",      "expert_pack=legacy",
     "paged_skeleton=0",      "paged_skeleton=1",      "prefill_layer_major=1", "expert_hybrid_share=0",
@@ -41,17 +40,11 @@ constexpr const char* kRetiredOptions[] = {
     "expert_cpu_planes=1",   "expert_cpu_profile=1",  "expert_cpu_pool=0",    "expert_cpu_handoff=0",
     "expert_cpu_driver=1",   "expert_ticket=0",       "expert_mapped_output=1", "expert_adapt=1",
     "expert_load_order=0",   "expert_load_caches=1",  "expert_relocate_batch=0", "expert_bank_experts=2",
-    "expert_probe_rounds=8", "head_cert=0",           "head_w12=0",
+    "expert_probe_rounds=8", "head_cert=0",           "head_w12=0",           "cost_fit=on",
+    "cost_fit_long=1",       "cost_switch=on",        "joint_fit=on",         "plan_switch=off",
+    "expert_integer=0",      "ddr_probe=1",           "expert_prefill_min=2", "moe_stage_once=0",
+    "kv_full_precision_rows=96", "moe_vec_rounds=1",
 };
-
-void planner_env(bool on) {
-#ifdef _WIN32
-  _putenv_s(env::kUseNewPlanner, on ? "1" : "");
-#else
-  if (on) setenv(env::kUseNewPlanner, "1", 1);
-  else unsetenv(env::kUseNewPlanner);
-#endif
-}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -96,9 +89,9 @@ int main(int argc, char** argv) {
     verify("auto:3", FLYX_KV_AUTO, 3, std::nullopt, FLYX_STRATA_INHERIT, 64, 0);
     verify("strata:4", FLYX_KV_STRATA, 4, true, FLYX_STRATA_INHERIT, 64, 0);
     if (cuda) {
-      opts.backend_options = "kv_full_precision_rows=256,strata_from=96,strata_denom=8,strata_recent=12";
+      opts.backend_options = "strata_from=256,strata_from=96,strata_denom=8,strata_recent=12";
       verify("auto:4", FLYX_KV_AUTO, 4, true, 96, 8, 12);
-      opts.backend_options = "strata_from=96,kv_full_precision_rows=0";
+      opts.backend_options = "strata_from=96,strata_from=0";
       verify("auto", FLYX_KV_AUTO, 2, true, FLYX_STRATA_AT_ZERO, 16, 0);
       opts.backend_options.clear();
     }
@@ -121,7 +114,18 @@ int main(int argc, char** argv) {
             std::string("CUDA refuses a retired option as unknown: ") + options);
       if (m) host->close(m);
     }
-    for (const char* options : {"expert_path=cpu", "expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
+    {
+      flyx_open_options oo{};
+      oo.options = "expert_path=cpu";
+      flyx_bmodel* m = nullptr;
+      const int rc = host->open(&desc, &oo, &m);
+      const std::string why = host->last_error();
+      check(rc != 0 && !m && why.find("bad value") != std::string::npos &&
+                why.find("expert_path") != std::string::npos,
+            "CUDA rejects expert_path=cpu: " + why);
+      if (m) host->close(m);
+    }
+    for (const char* options : {"expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
       flyx_open_options oo{};
       oo.options = options;
       flyx_bmodel* m = nullptr;
@@ -250,8 +254,7 @@ int main(int argc, char** argv) {
     check(!ok && !e->bmodel() && err.find(why) != std::string::npos, "expected " + why + ", got " + err);
   };
   if (without_tree) reject(argv[2], o, "ModelTree");
-  for (const char* opt : {"expert_profile=auto", "cost_fit=on", "cost_switch=on", "cost_fit_long=1",
-                          "expert_path=cpu", "expert_hybrid=3", "expert_hybrid=0,expert_path=hybrid",
+  for (const char* opt : {"expert_profile=auto", "expert_hybrid=3", "expert_hybrid=0,expert_path=hybrid",
                           "expert_path=mapped,expert_hybrid=2"}) {
     auto options = o;
     options.backend_options = opt;
@@ -263,27 +266,6 @@ int main(int argc, char** argv) {
     options.backend_options = opt;
     reject(argv[1], options, "unknown option \"" + std::string(opt) + "\"");
   }
-  auto cap = o;
-  cap.gpu_layers = 0;
-  reject(argv[1], cap, "--gpu-layers");
-  cap = o;
-  cap.gpu_experts = 0;
-  reject(argv[1], cap, "--gpu-experts");
-  cap = o;
-  cap.joint_fit = "on";
-  reject(argv[1], cap, "--joint-fit");
-  cap = o;
-  cap.plan_switch = "off";
-  reject(argv[1], cap, "--plan-switch");
-  cap = o;
-  cap.plan_live = true;
-  reject(argv[1], cap, "FLYX_PLAN");
-  cap = o;
-  cap.plan_trace_path = "retired.trace";
-  reject(argv[1], cap, "--plan-trace");
-  planner_env(true);
-  reject(argv[1], o, "FLYX_USE_NEW_PLANNER");
-  planner_env(false);
   const auto publish = probe.place_weights;
   probe.place_weights = nullptr;
   reject(argv[1], o, "resource plan");

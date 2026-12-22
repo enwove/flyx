@@ -2741,7 +2741,7 @@ int nvfp4_chunk_rows(const Launch& L, int rows, int n_experts, int top_k, int K,
 }
 
 // Whether a call stages its chunk of rc of its `rows` rows in form `kind`, updating the caller's record (BankRange::
-// staged, option moe_stage_once; null: always).  A call that takes its rows in one chunk skips the staging when an
+// staged; null: always).  A call that takes its rows in one chunk skips the staging when an
 // earlier bank call of the same projection left them whole in that form.  The stage buffer's views alias, so a
 // staging in any form, or of a part of the rows, leaves the record saying only that.
 bool stage_inputs(MoeStaged* staged, MoeStaged kind, int rc, int rows) {

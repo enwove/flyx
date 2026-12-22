@@ -1290,7 +1290,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
-         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
+         attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
          blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
          split_floats=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
@@ -1338,8 +1338,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     if not skus:
         out.append('    {"none", nullptr, 0, -1, 0u, ' + ", ".join("false" for _ in LAUNCH_FLAGS) + ", 0},")
     out.append("};")
-    rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
-    out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
     out.append("// The floats of an NVFP4 round set's partial sums (ScratchRoom::fp4_parts, the TMA GEMM's split "
                "schedule): the most a shape rule the table runs keeps (0: none names a split configuration).")
     floats = list(split_floats) or [0] * max(1, len(skus))
@@ -1624,7 +1622,7 @@ def main(argv=None) -> int:
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
-    expert_prefill, attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], [], []
+    attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
@@ -1647,10 +1645,6 @@ def main(argv=None) -> int:
         for flag in LAUNCH_FLAGS:
             if not isinstance(t.get(flag, False), bool):
                 raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
-        rows = t.get("expert_prefill_rows", -1)
-        if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
-            raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
-        expert_prefill.append(rows)
         for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
             if key == "blocks_round_wide":  # a switch: the split kernel's launch, else 16 rows a launch
@@ -1735,7 +1729,7 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
+    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
                 built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))

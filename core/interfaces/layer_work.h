@@ -18,9 +18,6 @@ struct ModelPassLayers {
   bool enabled() const { return embed_block >= 0 && head_block >= 0; }
 };
 
-// Which device computes an offloaded expert's work.
-enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
-
 // Which order a candidate's prefill passes run in.
 enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 

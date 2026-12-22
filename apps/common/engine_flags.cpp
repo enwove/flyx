@@ -105,17 +105,6 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: %s\n", error.c_str()), std::exit(2);
   } else if (a == "--ple-hot-mb") {
     eo->ple_hot_bytes = uint64_t(whole_flag("--ple-hot-mb", value(), 0, INT_MAX)) << 20;
-  } else if (a == "--gpu-experts" || a == "--gpu-layers") {
-    const auto cap = whole_flag(a.c_str(), value(), 0, INT_MAX);
-    if (a == "--gpu-experts") eo->gpu_experts = int(cap);
-    else eo->gpu_layers = int(cap);
-  } else if (a == "--joint-fit" || a == "--plan-switch") {
-    const std::string v = value();
-    std::string canonical, err;
-    if (!interfaces::parse_engine_policy(a, v, nullptr, &canonical, &err))
-      std::fprintf(stderr, "error: %s\n", err.c_str()), std::exit(2);
-    if (a == "--joint-fit") eo->joint_fit = canonical;
-    else eo->plan_switch = canonical;
   } else if (a == "--backend-opt") {
     eo->backend_options += (eo->backend_options.empty() ? "" : ",") + value();
   } else if (a == "--backend") {
@@ -190,8 +179,6 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     const std::string path = value();
     if (!read_text_file(path, &eo->chat_template))
       std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
-  } else if (a == "--plan-trace") {
-    eo->plan_trace_path = value();
   } else if (a == "--resource-plan-file" || a == "--resource-plan") {
     eo->resource_plan_file = value();
   } else {
@@ -238,9 +225,6 @@ std::string engine_flags_help() {
          "                       the first GPU CUDA lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
          "  --ple PLACE          n-gram table placement: auto, gpu, host or disk\n"
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows on disk, in MiB (default 96; 0: none)\n"
-         "  --gpu-layers N, --gpu-experts N  retired. Use --resource-plan-file for explicit prefill placement\n"
-         "  --joint-fit M        auto or off (the old joint fitter is retired)\n"
-         "  --plan-switch M      auto or on (unified planning is always active)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
@@ -294,7 +278,6 @@ std::string engine_flags_help() {
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
-          "  --plan-trace F       retired. Inspect placement with flyx solve-plan -v\n"
           "  --resource-plan-file F hand-written JSON plan (tools/plans/README.md): the shape, per-object placement\n"
           "                       and pull-ahead the resource walk runs; validated against the manifest and the\n"
           "                       device/pinned budgets at load, and refused if the request runs another shape;\n"

@@ -575,7 +575,7 @@ enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
-  // Option moe_stage_once: the caller's record of what the stage buffer holds of this projection's inputs, shared by
+  // The caller's record of what the stage buffer holds of this projection's inputs, shared by
   // the bank calls of one projection of one layer, which all read the same rows (gate|up the normed rows, down the
   // activations).  A call that takes its rows in one chunk stages nothing when an earlier call left them whole in the
   // form it reads; every staging updates the record.  null: each call stages its own (the same values either way).

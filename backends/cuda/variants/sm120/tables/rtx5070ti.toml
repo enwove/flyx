@@ -13,9 +13,6 @@ sku = "rtx5070ti"
 devices = ["NVIDIA GeForce RTX 5070 Ti"]
 # Programmatic dependent launch verified on Qwen3.8-27B UD-IQ3_XXS (3x interleaved code dynamic: 193.8 -> 198.6 tok/s, +2.5%).
 pdl = true
-# Inkling Q2_K_XL, 64 and 96 of 128 experts, 9800X3D: the CPU led at 8 and 16 rows,
-# staged GPU GEMMs led at 32 and 64 (docs/design/weight-offload.md).
-expert_prefill_rows = 32
 # The dense W4A4 GEMM's TMA pipeline (256 x 128 tiles, configuration 4) from 385 rows instead of 513: against the 128 x
 # 128 tiles of two 256-value stages (configuration 3) it ran 1.08-1.76x as fast at 416, 448, 480 and 512 rows on every
 # shape of Qwen3.5-4B and Qwen3.8-27B NVFP4 (`cuda_bench w4a4 256,320,384,416,448,480,512`, two runs, RTX 5070 Ti,

@@ -93,7 +93,6 @@ bool gemm_tuning_pdl(int tuning);
 // own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
 // table and where it says none.  A launch's GPU asks by own_table.
 int gemm_tuning_ahead_blocks(int tuning);
-int gemm_tuning_expert_prefill(int tuning);
 // The tile configuration gemm_w4a4 takes for a prompt pass of M rows on this table's GPU: 4 (the TMA pipeline) from
 // its w4a4_tma_rows where K % 256 == 0, else -1 (gemm_w4a4's own choice).  Every configuration gives the same bits.
 int gemm_w4a4_cfg(int tuning, int M, int K);

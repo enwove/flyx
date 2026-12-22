@@ -723,7 +723,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 void resolve_expert_path(BackendOptions* o, std::string* why) {
   // auto leaves expert_hybrid as given: every expert starts on the device (the planner places the cold ones), so no
   // machine rates choose a path at open.
-  const auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
+  const auto path = ExpertPath(std::clamp(o->expert_path, 0, 2));
   switch (path) {
     case ExpertPath::mapped:
       o->expert_hybrid = 0;
