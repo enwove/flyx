@@ -4602,15 +4602,14 @@ void MoeRun::route() {
     else if (!gemm_router(router_x, H, f.router, E, H, rv.b.proj, E, R, L))
       gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
     const bool route_counted =
-        fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b && !f.expert_scale &&
-        E <= 512;
+        fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b && E <= 512;
     if (route_counted) {
       const bool can_group =
           ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks && !f.paged_any_cpu_compute && !f.lora &&
           !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                             f.route_scale, rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L,
-                            can_group ? msc : nullptr, can_group ? 4 : 0))
+                            can_group ? msc : nullptr, can_group ? 4 : 0, f.expert_scale))
         route_pregrouped = 4;
       histogram_done = true;
     } else {

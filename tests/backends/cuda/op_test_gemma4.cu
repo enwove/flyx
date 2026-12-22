@@ -5,10 +5,11 @@
 // (scale_rows, on a stream and on a Launch); GELU's tanh form in the gated rows (swiglu); attn_prep on its global
 // layers (v as k's projection, normed without a weight; proportional rotary from the table its bind makes: a quarter
 // of the head turned at the whole head's frequencies) and its sliding ones (v normed); its experts (26B-A4B): the
-// routed weights times each expert's scale (moe_route) and GELU (tanh) of the gate times up, on bf16, Q8_0 and NVFP4
-// experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
+// routed weights times each expert's scale (moe_route, moe_route_counted) and GELU (tanh) of the gate times up, on
+// bf16, Q8_0 and NVFP4 experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include "backends/cuda/kernels/expert_groups.h"
 #include "ops/activation/ref.h"
 #include "ops/draft/ref.h"
 #include "ops/dtype/ggml.h"
@@ -661,7 +662,8 @@ void cluster_head_case() {
 }
 
 // moe_route as Gemma 4's router runs it (26B-A4B: the top 8 of 128 experts): a softmax over every expert, the top_k
-// normalized, each weight times its expert's scale (expert_scale), against ops::moe_route.
+// normalized, each weight times its expert's scale (expert_scale), against ops::moe_route; and moe_route_counted, a
+// round's router with its count of each expert's rows, on the same rows: the experts, moe_route's weights bit for bit.
 void moe_route_case() {
   const int R = 9, E = 128, top_k = 8;
   seed("gemma4_moe_route", R, E, top_k);
@@ -680,6 +682,33 @@ void moe_route_case() {
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "moe_route times each expert's scale: the experts");
   g_fail += !same;
   expect("moe_route times each expert's scale: the weights", down(dw, want_w.size()), want_w, 1e-5);
+  const Vec route_w = down(dw, want_w.size());
+  std::vector<uint32_t> want_count(E, 0u);
+  for (const int e : want_i) ++want_count[e];
+  // (rows of one warp each; then one block for every row, which also groups the pairs by expert)
+  for (const bool grouped : {false, true}) {
+    float* dw2 = dev<float>(want_w.size());
+    int* di2 = dev<int>(want_i.size());
+    uint32_t* dc = dev<uint32_t>(E);
+    CK(cudaMemset(dc, 0, size_t(E) * sizeof(uint32_t)));
+    MoeScratch gsc{};
+    gsc.pairs = dev<int>(want_i.size());
+    gsc.tasks = dev<MoeTask>(want_i.size());
+    gsc.n_tasks = dev<int>(1);
+    const bool did = moe_route_counted(dl, nullptr, R, E, top_k, false, true, 0.f, 1.f, di2, dw2, dc, TL,
+                                       grouped ? &gsc : nullptr, grouped ? 4 : 0, ds);
+    std::vector<uint32_t> count(E);
+    CK(cudaMemcpy(count.data(), dc, size_t(E) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    const bool ok = did == grouped && down_i(di2, want_i.size()) == want_i && down(dw2, want_w.size()) == route_w &&
+                    count == want_count;
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
+                grouped ? "moe_route_counted, grouped, with scales: moe_route's"
+                        : "moe_route_counted with scales: moe_route's");
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(dw2), static_cast<void*>(di2), static_cast<void*>(dc),
+                    static_cast<void*>(gsc.pairs), static_cast<void*>(gsc.tasks), static_cast<void*>(gsc.n_tasks)})
+      CK(cudaFree(p));
+  }
   for (void* p : {static_cast<void*>(dl), static_cast<void*>(ds), static_cast<void*>(dw), static_cast<void*>(di)})
     CK(cudaFree(p));
 }
