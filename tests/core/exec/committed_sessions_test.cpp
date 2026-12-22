@@ -54,7 +54,7 @@ exec::PendingSessions pending_of(const exec::SessionCounts& c) {
 
 void check_bills() {
   const exec::CommittedSessionBills b = bills_300_900();
-  check(b.known && !b.from_live, "both dry builds sized: the bills are known");
+  check(b.known, "both dry builds sized: the bills are known");
   check(b.first_device == 300 * kMiB, "B1 is the owner's device bytes outside the paged pool (300 of 1200)");
   check(b.additional_device == 900 * kMiB, "Bn is the non-owner's whole device bill (900)");
   check(b.first_pinned == 64 * kMiB && b.additional_pinned == 96 * kMiB, "pinned: 64 first, 96 each other");

@@ -120,7 +120,6 @@ void test_index_queries() {
   check(index.overlapping(99 * MiB, 201 * MiB) == std::vector<size_t>({0, 1}), "a range meeting two runs");
   check(index.overlapping(0, 1000 * MiB).size() == 3, "a range over all");
   check(index.overlapping(5 * MiB, 5 * MiB).empty(), "an empty range meets nothing");
-  check(index.segment_of(3) == size_t(2) && !index.segment_of(9).has_value(), "segment by object");
 }
 
 void test_validator() {
@@ -169,11 +168,11 @@ void test_tracker_multi_pass() {
   paged::EvictFenceTracker t;
   const auto pass1 = paged::build_evict_segments({evict(1, 0, 64, 2), evict(2, 64, 64, 4)});
   const uint64_t e1 = t.arm(pass1);
-  check(t.pending_count() == 2 && t.armed_passes() == 1, "pass 1 armed");
+  check(t.pending_count() == 2, "pass 1 armed");
   // Pass 2 evicts object 1 again (reloaded in between) from other slot bytes, and object 3.
   const auto pass2 = paged::build_evict_segments({evict(1, 256, 64, 1), evict(3, 0, 64, 3)});
   const uint64_t e2 = t.arm(pass2);
-  check(e2 == e1 + 1 && t.pending_count() == 4 && t.armed_passes() == 2, "pass 2 re-arms beside pass 1");
+  check(e2 == e1 + 1 && t.pending_count() == 4, "pass 2 re-arms beside pass 1");
   auto p1 = t.pending_for_object(1);
   check(p1.size() == 2 && p1[0].epoch == e1 && p1[1].epoch == e2, "object 1 waits on both passes' segments");
   check(t.pending_overlapping(10 * MiB, 11 * MiB).size() == 2, "bytes [0,64) pending in both passes");
@@ -183,12 +182,11 @@ void test_tracker_multi_pass() {
   check(!t.complete({e1, 0}), "a completion seen twice is refused");
   p1 = t.pending_for_object(1);
   check(p1.size() == 1 && p1[0].epoch == e2, "only pass 2's segment holds object 1 now");
-  check(t.complete({e1, 1}) && t.armed_passes() == 1, "pass 1 done: dropped");
+  check(t.complete({e1, 1}) && t.pending_count() == 2, "pass 1 done: pass 2's pending");
   check(!t.complete({e1, 1}), "a stale completion of a retired pass is refused");
   check(t.pending_overlapping(10 * MiB, 11 * MiB).size() == 1, "only pass 2 still reads [0,64)");
-  check(t.complete({e2, 0}) && t.complete({e2, 1}) && t.pending_count() == 0 && t.armed_passes() == 0,
-        "pass 2 done: nothing pending");
-  check(t.arm({}) == e2 + 1 && t.armed_passes() == 0, "a pass with no evictions arms nothing");
+  check(t.complete({e2, 0}) && t.complete({e2, 1}) && t.pending_count() == 0, "pass 2 done: nothing pending");
+  check(t.arm({}) == e2 + 1 && t.pending_count() == 0, "a pass with no evictions arms nothing");
   check(t.pending_for_object(1).empty(), "no pending host reads");
 }
 
@@ -204,9 +202,6 @@ class ManualDevice final : public paged::TransferBackend {
   uint32_t completed[paged::kFenceStreamCount] = {};
   uint32_t issued[paged::kFenceStreamCount] = {};
   void stream_wait(FenceStream waiter, FenceRef token) override { waits.push_back({waiter, token}); }
-  void enqueue_copy(const paged::FenceOp&, size_t, size_t, FenceRef) override { throw std::logic_error("no program"); }
-  void start_host(const paged::FenceOp&, bool, FenceRef) override { throw std::logic_error("no program"); }
-  void record_compute(FenceRef) override { throw std::logic_error("no program"); }
   void enqueue_custom(FenceStream stream, const paged::CustomCopy& work, FenceRef token) override {
     if (work) work(nullptr);
     issued[size_t(stream)] = token.seq;
@@ -252,6 +247,11 @@ struct Lanes {
   FenceRef ticket(FenceStream lane, int seq) const { return seq > 0 ? FenceRef{lane, uint32_t(seq)} : FenceRef{}; }
   int issued(FenceStream lane) const { return int(engine.last_batch(lane).seq); }
   int deferred_through(FenceStream lane, int seq) const { return int(engine.deferred_through(lane, ticket(lane, seq)).seq); }
+  // Some batch of either lane still has deferred work.
+  bool work_left() const {
+    return engine.deferred_through(kH2d, {kH2d, ~uint32_t(0)}).valid() ||
+           engine.deferred_through(kD2h, {kD2h, ~uint32_t(0)}).valid();
+  }
 };
 
 void test_lane_waits() {
@@ -307,16 +307,17 @@ void test_lane_deferred_work() {
   check(h.complete(h1).empty(), "an already covered ticket retires nothing");
   check(!h.defer(h1, "late"), "work cannot be deferred to a completed batch");
   check(!h.defer(h.ticket(kH2d, 9), "future"), "nor to a batch not issued");
-  check(h.engine.deferred_count() == 0, "nothing left");
+  check(!h.work_left(), "nothing left");
   // A blocking wait retires through its batch only, and a sync drains its lane.
   const FenceRef h3 = h.close(kH2d, {{0, MiB, true}});
   (void)h.defer(h3, "release P3");
   const FenceRef h4 = h.close(kH2d, {{MiB, MiB, true}});
   (void)h.defer(h4, "release P4");
   h.engine.wait(h3);
-  check(h.log.back() == "release P3" && h.engine.deferred_count() == 1, "wait: its batch's work, not the later one's");
+  check(h.log.back() == "release P3" && h.deferred_through(kH2d, int(h4.seq)) == int(h4.seq),
+        "wait: its batch's work, not the later one's");
   h.engine.settle();
-  check(h.log.back() == "release P4" && h.engine.deferred_count() == 0, "settle: every batch's work");
+  check(h.log.back() == "release P4" && !h.work_left(), "settle: every batch's work");
 }
 
 void test_lane_recover() {
@@ -331,7 +332,7 @@ void test_lane_recover() {
   h.dev.finish(d1);
   h.engine.recover();
   check(h.log == std::vector<std::string>{"publish W99"}, "recover: only verified work that survives a failure");
-  check(h.engine.deferred_count() == 0, "recover: the rest is forgotten");
+  check(!h.work_left(), "recover: the rest is forgotten");
   // The forgotten batches order nothing: a write over h1's bytes, a read of d2's, wait for no one.
   check(h.require(kD2h, {{0, MiB, true}}) == 0 && h.require(kH2d, {{2 * MiB, MiB, true}}) == 0,
         "recover: forgotten batches cost no wait");

@@ -14,8 +14,9 @@
 namespace flyx::hub::detail {
 
 inline std::string lower(std::string_view s) { return ascii_lower(s); }
-// A path as a case-insensitive file system (Windows', macOS's) names it: lowercase, each part's trailing spaces and
-// dots gone (Win32's): paths of one key are one file there.
+// A path as a case-insensitive / normalizing file system (NTFS, APFS/HFS+) names it: per segment, Unicode case-folded
+// and canonically decomposed (NFD) with default-ignorable code points and Win32 trailing spaces and dots stripped:
+// paths with one key can share a single snapshot entry there.
 std::string fs_key(const std::string& path);
 // The paths of `files` whose fs_key another's is.
 std::vector<std::string> aliased_paths(const std::vector<RepoFile>& files);

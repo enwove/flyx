@@ -1043,7 +1043,7 @@ __global__ void k_ssm_gated_norm(const float* o, const TZ* z, int ld_z, const fl
 // with the same shuffles, which for values in lanes 0..3 (zeros above) is this.
 __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] + w[2]) + (w[1] + w[3]); }
 
-// k_gdn_gated_norm on bf16 o ([rows][nv dv], gdn_chunk_in16_out16's), one warp a (row, head) and no barrier: lane l
+// k_gdn_gated_norm on bf16 o ([rows][nv dv], gdn_chunk_all16's), one warp a (row, head) and no barrier: lane l
 // holds values l + 32 u (u < dv / 32), the values thread l + 32 u of k_gdn_gated_norm holds, so each u's warp_sum is
 // that kernel's warp u's sum and block4_sum (zeros past dv / 32, which add nothing) its block_sum's order of the
 // warps: on the converted o values, the float32 kernel's bits (the same inv, products and put_q8 groups).  Four warps a

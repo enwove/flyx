@@ -2555,120 +2555,6 @@ __global__ void k_moe_nvfp4_vec_sum(const float* act, int ld, const uint8_t* Q, 
 // against 2.87); on UD-IQ3_XXS (NVFP4 down) DSpark's rounds of 5 and 7 rows took 9-10% longer, and prompt passes split
 // into 16-row chunks lost 18-25% (so those stay on the tensor cores).
 
-// No-scratch fallback for NVFP4 moe_down (sc == nullptr): identical mma_bf16 span order + ew FMA order.  BIAS: the
-// down biases (bias [E, H], null: none) added as k_moe_weighted_sum adds them (gpt-oss's instance); the other reads no
-// bias.
-template <int SPAN, int NW, int NT, bool BIAS>
-__global__ void __launch_bounds__(32 * NW)
-    k_moe_nvfp4_down_serial(const float* __restrict__ act, int ld_act, const uint8_t* __restrict__ Q,
-                            const uint8_t* __restrict__ S, const float* __restrict__ RS, int H, int K,
-                            const int* __restrict__ eidx, const float* __restrict__ ew, int top_k,
-                            float* __restrict__ out, int ld_out, int accumulate, const float* __restrict__ bias) {
-  pdl_trigger();
-  static constexpr int VPL = SPAN / 4, STEPS = VPL / 4, WORDS = VPL / 8, BW = VPL / 2;
-  __shared__ alignas(16) bf16 sm_x[SPAN];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
-  const int n_base = (int(blockIdx.x) * NW + warp) * 8 * NT;
-  const int r = int(blockIdx.y), spans = K / SPAN;
-
-  float total[NT][2];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) total[i][0] = total[i][1] = 0.f;
-
-  for (int k_slot = 0; k_slot < top_k; ++k_slot) {
-    const int e = eidx[r * top_k + k_slot];
-    const float rs = RS ? RS[e] : 1.f;
-    const float w_e = ew[r * top_k + k_slot];
-    const uint8_t *qp[NT], *sp[NT];
-    bool wv[NT];
-    float acc[NT][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      const int col = n_base + i * 8 + g;
-      wv[i] = col < H;
-      const size_t r0 = size_t(e) * H + min(col, H - 1);
-      qp[i] = Q + r0 * (K >> 1) + (VPL / 2) * t4;
-      sp[i] = S + r0 * (K >> 4) + (VPL / 16) * t4;
-      acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-    }
-    const float* arow = act + size_t(r * top_k + k_slot) * ld_act;
-    for (int s_idx = 0; s_idx < spans; ++s_idx) {
-      const int k = s_idx * SPAN;
-      for (int j = threadIdx.x; j < SPAN; j += blockDim.x) sm_x[j] = __float2bfloat16_rn(arow[k + j]);
-      __syncthreads();
-      if (n_base < H) {
-        uint32_t av[BW];
-        const uint4 z = make_uint4(0, 0, 0, 0);
-#pragma unroll
-        for (int q = 0; q < VPL / 8; ++q) {
-          const uint4 va = (g == 0) ? *reinterpret_cast<const uint4*>(&sm_x[VPL * t4 + 8 * q]) : z;
-          av[4 * q] = va.x, av[4 * q + 1] = va.y, av[4 * q + 2] = va.z, av[4 * q + 3] = va.w;
-        }
-        uint32_t wq[NT][WORDS], sc[NT], bw[NT][BW];
-#pragma unroll
-        for (int i = 0; i < NT; ++i) {
-          if constexpr (SPAN == 128) {
-            const uint4 v = wv[i] ? ldg_stream(qp[i] + (k >> 1)) : z;
-            wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
-            sc[i] = wv[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
-          } else {
-            const uint2 v = wv[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-            wq[i][0] = v.x, wq[i][1] = v.y;
-            sc[i] = wv[i] ? sp[i][k >> 4] : 0u;
-          }
-#pragma unroll
-          for (int q = 0; q < WORDS; ++q) fp4x8_to_bf16(wq[i][q], bw[i] + 4 * q);
-#pragma unroll
-          for (int b = 0; b < VPL / 16; ++b) {
-            const __nv_bfloat162 s2 = e4m3_bf16x2((sc[i] >> (8 * b)) & 0xFFu);
-#pragma unroll
-            for (int e8 = 0; e8 < 8; ++e8) bw[i][8 * b + e8] = bf16x2_mul(bw[i][8 * b + e8], s2);
-          }
-        }
-#pragma unroll
-        for (int j = 0; j < STEPS; ++j) {
-          const uint32_t a[4] = {av[2 * j], 0u, av[2 * j + 1], 0u};
-#pragma unroll
-          for (int i = 0; i < NT; ++i) {
-            const uint32_t bf[2] = {bw[i][2 * j], bw[i][2 * j + 1]};
-            mma_bf16(acc[i], a, bf);
-          }
-        }
-      }
-      __syncthreads();
-    }
-    if (g == 0 && n_base < H) {
-#pragma unroll
-      for (int i = 0; i < NT; ++i) {
-        if constexpr (BIAS) {
-          const int col = n_base + i * 8 + 2 * t4;
-          float v0 = acc[i][0] * rs, v1 = acc[i][1] * rs;
-          if (bias && col < H) v0 += bias[size_t(e) * H + col];
-          if (bias && col + 1 < H) v1 += bias[size_t(e) * H + col + 1];
-          total[i][0] = __fmaf_rn(w_e, v0, total[i][0]);
-          total[i][1] = __fmaf_rn(w_e, v1, total[i][1]);
-        } else {
-          total[i][0] = __fmaf_rn(w_e, acc[i][0] * rs, total[i][0]);
-          total[i][1] = __fmaf_rn(w_e, acc[i][1] * rs, total[i][1]);
-        }
-      }
-    }
-  }
-  if (g == 0 && n_base < H) {
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int col = n_base + i * 8 + 2 * t4 + j;
-        if (col < H) {
-          float* dst = out + size_t(r) * ld_out + col;
-          *dst = accumulate ? (*dst + total[i][j]) : total[i][j];
-        }
-      }
-    }
-  }
-}
-
 // ---- NVFP4 experts in prompt passes of more than 16 rows (option moe_nvfp4) --------------------------------------
 // The 16-row kernel's sums do not depend on which rows share a task, so a prompt pass may group as many rows at once as
 // the scratch holds (MoeScratch::group_rows, and stage_elems for their bf16 rows: a whole pass, state.cpp) instead of
@@ -2706,9 +2592,12 @@ int nvfp4_group_rows(const MoeScratch* sc, int top_k) {
 }
 
 // Whether a group of `a_rows` input rows of K takes NVFP4 inputs (moe_w4a4): option moe_nvfp4=2 where the build and
-// device have the FP4 tensor cores, K % 128 and the scratch's room for the rows' planes; else bf16 inputs.
+// device have the FP4 tensor cores, a K its quantizers take (K % 128, or K % 64 with option moe_a4_half, up to
+// kMoeA4MaxK) and the scratch's room for the rows' planes; else bf16 inputs.  A gate|up GEMM takes K % 128 alone, its
+// activation fused or not (kA4GateSpan; its caller's a4_ok): the fused kernel's stages.
+constexpr int kA4GateSpan = 128;
 bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc, int terms = kMoeA4Terms) {
-  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && sc->a4 &&
+  return opts(L).moe_nvfp4 == 2 && K > 0 && K % (opts(L).moe_a4_half ? 64 : 128) == 0 && K <= kMoeA4MaxK && sc->a4 &&
          moe_a4_fast_bytes(a_rows, K, terms) <= sc->a4_bytes && moe_w4a4_supported();
 }
 
@@ -2763,6 +2652,9 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
   // and biases, Gemma 4's GELU): the kernels' instances of their own (MACT); the others read SiTU's betas.
   // fused(run): run(std::bool_constant<MACT>).
   const bool own = fuse_act && !moe_act_base(mact);
+  // Gateless experts' up alone, relu^2 fused: on the W4A4 path with bf16 activations (act16) and nowhere else
+  const bool relu2 = fuse_act && mact.kind == FLYX_MOE_RELU2;
+  if (relu2 && (!act16 || W.N != I)) throw std::logic_error("launch_nvfp4_gu: gateless experts fused off act16");
   const float situ_beta = moe_situ_beta(mact), situ_linear_beta = moe_situ_linear_beta(mact);
   auto fused = [&](auto&& run) {
     if (own) run(std::true_type{});
@@ -2772,10 +2664,10 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                       top_k <= sc->max_top_k;
   const bool vec = moe_nvfp4_vec(L, rows);
   bool a4 = false;
+  const bool a4_ok = K % kA4GateSpan == 0 ? !fuse_act || relu2 || W.N == 2 * I || (gt_up.group_base && W.N == I)
+                                          : !fuse_act && mact.kind == FLYX_MOE_RELU2;
   const int capacity =
-      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc,
-                                !fuse_act || W.N == 2 * I || (gt_up.group_base && W.N == I), &a4, terms)
-             : rows;
+      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc, a4_ok, &a4, terms) : rows;
   if (a4) {
     // A prompt pass's groups on NVFP4 inputs: 128-row tasks when routed rows exceed 64/expert (higher arithmetic
     // intensity, 2x4 consumer warps), else 64-row tasks (one group: its tiles serve the down GEMM).
@@ -2795,7 +2687,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       float* oc = act16 ? reinterpret_cast<float*>(reinterpret_cast<bf16*>(out) + size_t(r0) * top_k * ld_out)
                         : out + size_t(r0) * top_k * ld_out;
       if (gt.group_base)
-        moe_w4a4_fast_grouped(fuse_act, false, sc->a4, rc, W, gt, fuse_act ? I : W.N, K, top_k, mact, fuse_act, oc,
+        moe_w4a4_fast_grouped(fuse_act && !relu2, false, sc->a4, rc, W, gt, N_work, K, top_k, mact, fuse_act, oc,
                               ld_out, sc, mt, L, terms, act16, false, a4_rows,
                               fuse_act && gt_up.group_base ? &gt_up : nullptr);
       else {
@@ -2983,14 +2875,9 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       throw std::logic_error("launch_nvfp4_down: shared expert sum requires full binary16 prefill pass without "
                              "defer, accumulation, or down bias");
   }
-  if (!vec && !has_down) {
-    if (is16) throw std::logic_error("launch_nvfp4_down: bf16 activations need the prompt kernels' scratch");
-    if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs without the prompt kernels' scratch");
-    (bias ? k_moe_nvfp4_down_serial<SPAN, 4, 2, true> : k_moe_nvfp4_down_serial<SPAN, 4, 2, false>)<<<
-        dim3(ceil_div(H, 64), rows), 128, 0, st>>>(act, ld_act, W.q, W.s, W.rs, H, K, eidx, ew, top_k, out, ld_out,
-                                                    int(accumulate), bias);
-    return;
-  }
+  if (!vec && !has_down)
+    throw std::logic_error("launch_nvfp4_down: the tensor cores need a MoeScratch with tasks, pairs and down_buf that "
+                           "holds the experts and top_k");
   bool a4 = false;
   const int capacity =
       has_down ? (act_bf16 ? std::max(1, sc->chunk_rows)
@@ -5056,7 +4943,7 @@ bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, 
       top_k > sc->max_top_k)
     return false;
   bool a4_gu = false, a4_dn = false;
-  nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, true, &a4_gu, gu_terms);
+  nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, H % kA4GateSpan == 0, &a4_gu, gu_terms);
   nvfp4_chunk_rows(L, rows, n_experts, top_k, I, size_t(top_k) * size_t(I), sc, true, &a4_dn, dn_terms);
   return a4_gu && a4_dn;
 }
@@ -5070,9 +4957,10 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
   if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: gt_up requires matching gt ExpertGroupTable");
-  if (W_meta.N != 2 * I && !(gt_up && W_meta.N == I))
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I) or "
-                           "separate gt_up (N == I)");
+  const bool relu2 = mact.kind == FLYX_MOE_RELU2;
+  if (relu2 ? (gt_up || W_meta.N != I) : (W_meta.N != 2 * I && !(gt_up && W_meta.N == I)))
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I), separate "
+                           "gt_up (N == I) or gateless experts (N == I)");
   if (terms != 1 && terms != 2)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: terms must be 1 or 2");
   if (!out) throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing bf16 activation output");

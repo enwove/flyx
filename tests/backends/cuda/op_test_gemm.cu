@@ -287,7 +287,6 @@ void test_gemm_fp4_tma() {
       return true;
     };
     long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0, split_probed = 0, split_wrote = 0;
-    long by_tiles[3] = {};  // runs straight on the kernel with 1, 2 and 4 MMA tiles of 16 a consumer warp
     std::set<std::tuple<int, int, int>> instances, ran;  // the candidates' (bn, cw, stages); those run on the kernel
     double err = 0, diff = 0;
     for (int chunks : {4, 8, 16}) {
@@ -329,9 +328,7 @@ void test_gemm_fp4_tma() {
                 const std::vector<uint32_t> got = bits_of(dy, size_t(rows) * s.N);
                 ++checked;
                 if (direct) {
-                  const int per_warp = m.f.bn / m.f.cw / 16;  // 1, 2 or 4
                   ++direct_runs;
-                  ++by_tiles[per_warp == 4 ? 2 : per_warp - 1];
                   ran.insert(std::make_tuple(m.f.bn, m.f.cw, m.f.stages));
                 }
                 const double d = max_diff(got, base);
@@ -373,8 +370,8 @@ void test_gemm_fp4_tma() {
           }
         }
     }
-    // On a GPU with the kernel, every instance the candidates name ran on it (1, 2 and 4 tiles a warp among them), and
-    // where a configuration keeps partial sums for the shape, the split schedule wrote some; the counters back to zero.
+    // On a GPU with the kernel, every instance the candidates name ran on it, and where a configuration keeps partial
+    // sums for the shape, the split schedule wrote some; the counters back to zero.
     const std::vector<uint32_t> counts = bits_of(reinterpret_cast<const float*>(sc_split.round_count),
                                                  sc_split.round_count_cap);
     const bool zeroed = std::all_of(counts.begin(), counts.end(), [](uint32_t v) { return v == 0; });
@@ -384,11 +381,11 @@ void test_gemm_fp4_tma() {
     std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
                 ok_err ? "ok" : "FAIL", tag.c_str(), nc, err);
     std::printf("  %-4s nvfp4 tma %s: the plain kernel's bits, adding and not, either schedule (%ld of %ld runs "
-                "differ, %ld on the TMA kernel: %ld / %ld / %ld with 1 / 2 / 4 tiles a warp, %zu of %zu instances; "
-                "split sums written in %ld of %ld, counters %s); a row alone (%ld of %ld differ); max |diff| %.2e\n",
+                "differ, %ld on the TMA kernel, %zu of %zu instances; split sums written in %ld of %ld, counters %s); "
+                "a row alone (%ld of %ld differ); max |diff| %.2e\n",
                 wrong == 0 && alone_wrong == 0 && covered ? "ok" : "FAIL", tag.c_str(), wrong, checked, direct_runs,
-                by_tiles[0], by_tiles[1], by_tiles[2], ran.size(), instances.size(), split_wrote, split_probed,
-                zeroed ? "zero" : "NOT ZERO", alone_wrong, alone, diff);
+                ran.size(), instances.size(), split_wrote, split_probed, zeroed ? "zero" : "NOT ZERO", alone_wrong,
+                alone, diff);
     g_fail += !ok_err || wrong != 0 || alone_wrong != 0;
     for (void* p : std::initializer_list<void*>{dq, ds, drs, dx, dy0, dy, d1, dxh}) CK(cudaFree(p));
   }
@@ -815,7 +812,8 @@ void test_gemm_fp4_glu() {
 void test_gemm_round() {
   std::printf("a round's GEMM of more than 16 rows\n");
   struct S { int N, K; };
-  // MiniCPM5-1B's q|k|v and down projections, and K not a multiple of 64 (bf16 only: NVFP4's skinny kernel needs it)
+  // MiniCPM5-1B's q|k|v and down projections, and K not a multiple of 64 (NVFP4: gemm_fp4's kernel for such rows,
+  // which the 1..16-row configurations do not take, 16 rows at a time)
   for (S s : {S{2560, 1536}, S{1536, 4608}, S{333, 96}}) {
     seed("gemm round", s.N, s.K);
     const int most = 240;  // FLYX_MAX_WIDE_ROWS, and DSpine's walk past it (15 rows of 16 candidates)
@@ -877,12 +875,11 @@ void test_gemm_round() {
       same_as_one("gemm_rows", rows,
                   [&](int n, bool acc) { gemm_rows(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, 0); },
                   [&](int r, bool acc) { gemm_rows(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, 0); });
-      if (s.K % 64 == 0)
-        same_as_one("nvfp4 (gemm_fp4_rows)", rows,
-                    [&](int n, bool acc) { gemm_fp4_rows(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, n, acc, LR); },
-                    [&](int r, bool acc) {
-                      gemm_fp4(dx + size_t(r) * s.K, s.K, dq, ds, drs, s.N, s.K, d1, s.N, 1, acc, TL);
-                    });
+      same_as_one("nvfp4 (gemm_fp4_rows)", rows,
+                  [&](int n, bool acc) { gemm_fp4_rows(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, n, acc, LR); },
+                  [&](int r, bool acc) {
+                    gemm_fp4(dx + size_t(r) * s.K, s.K, dq, ds, drs, s.N, s.K, d1, s.N, 1, acc, TL);
+                  });
     }
     for (int rows : {65, 100, 240}) {
       if (s.K % 32) break;  // k_gemm_skinny_mt's spans

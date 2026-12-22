@@ -104,6 +104,7 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   rests_until_ = 0;
   wide_ok_ = wide;
   adaptive_on_ = adaptive;
+  spec_.clear_in_flight();
   for (auto& st : stoppers_) st.begin();
   run_drafter_ = -1;
   run_width_ = 0;
@@ -228,6 +229,7 @@ bool RoundChooser::runs_alone(size_t i) const {
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
   out->clear();
   context_ = static_cast<int>(tokens.size());
+  if (in_flight == 0) spec_.clear_in_flight();
   int max_lookup = -1;  // lookup rounds: up to the widest the proposal fills
   if (in_flight == 0 && looks_up(tokens.size())) {
     lookup_.sync(tokens);
@@ -381,6 +383,7 @@ RoundChoice RoundChooser::next(const std::vector<int32_t>& tokens, int in_flight
 }
 
 RoundChoice RoundChooser::next_drafted(int context) {
+  spec_.clear_in_flight();
   const size_t i = cycle_.empty() ? static_cast<size_t>(spec_.preview(context)) : cycle_[cycled_++ % cycle_.size()];
   const RoundChoice choice{false, i, (*widths_)[i], (*drafters_)[i]};
   if (trace_) trace_choice(choice, context, 0);
@@ -444,6 +447,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       }
       const bool none_verified = stopped && actual_width == 0;
       if (!none_verified) spec_.observe(obs_index, accepted, trunk_accepted, trunk);  // the drafter's acceptance only
+      else spec_.release(round.index);
       if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
           size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
@@ -467,6 +471,8 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
         stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost,
                                                  round.adaptive && ms > 0);
       }
+    } else if (!round.lookup) {
+      spec_.release(round.index);
     }
     // The runs are a model drafter's chains (DFlash2's block): no tree's.  An adaptive round whose chosen checkpoint
     // reaches its drafter's run width can also trigger run widening.
@@ -491,7 +497,10 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     if (run && eff_w == run_w && !runs_pay()) ++run_skips_;  // a run not widened (it did not pay)
     run_drafter_ = run ? round.drafter : -1;
     run_width_ = run ? eff_w : 0;
+  } else if (!round.lookup) {
+    spec_.release(round.index);
   }
+  if (in_flight == 0) spec_.clear_in_flight();
   // Text that also appears earlier, where a lookup round pays: launch nothing more until the round ahead is read,
   // then draft by lookup from where it ends.  Not where the session's rounds go out among other sessions' and those
   // leave a lookup round no rows.

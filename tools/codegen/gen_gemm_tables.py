@@ -188,15 +188,6 @@ original tiles are the one configuration every block type compiles, the others
 are compiled for MOE_DP4A_TYPES alone, so only the rules naming those types may
 pick another.  Every one gives the same bits.
 
-Prefill passes of an automatic size wider than the engine's own
-(``wide_prefill``, backend.h wide_prefill_for): for a model whose
-MoE layers' experts take the MXFP4 expert pass kernels (backend.h:
-mxfp4_pass_model), passes of ``rows`` rows where an expert gets ``expert_rows``
-= [lo, hi] rows of such a pass on average (rows * top_k / n_experts), from
-``free_gb`` GB (10^9 bytes) of device memory the weights leave: a point
-measured on the GPU, the rules' ranges apart.  The defaults have none.  Any
-pass length gives the same bits.
-
 The bf16 MXFP4 expert passes' tasks (``mxfp4_bf16_pass``,
 moe_mxfp4_bf16_pass_plan: gpt-oss's experts with bf16 inputs): the first rule
 whose ``rows`` = [lo, hi] (a pass's rows; none: any) and ``expert_rows_max``
@@ -234,18 +225,18 @@ BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split", "wa")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
-# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
-# a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
-# tiles' chunks through the scratch's fp4_parts, which a round set holds where its GPU's table names such a rule
-# (nvfp4_split_floats); a family rule names none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
-# unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
+# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; a consumer
+# warp takes one MMA tile of 16 weight rows (bn = 16 cw); split 1: blocks share tiles' chunks through the scratch's
+# fp4_parts, which a round set holds where its GPU's table names such a rule (nvfp4_split_floats); a family rule names
+# none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and unroll serve where the TMA kernel cannot
+# run (other GPUs, K % 256 != 0): the same bits either way.
 # wa 1: the weights-as-A kernel (k_gemm_skinny_fp4_wa, gemm_decode.cu) for 1..8 rows on sm_120 code, the same nt
 # (even: pairs of 8-row tiles make its A tiles of 16 weight rows), warps and unroll; left out: 0, none.
 FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
 # The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
-# unsigned long long), whose TMA tiles over three K partitions outgrew 32.
+# unsigned long long): tiles, K partitions and schedules multiply, and 32 would leave the tuner room for one more.
 REACH_BITS = {"fp4": 64}
-FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
+FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4)}
 # The counters every scratch holds for split launches, one a tile's consumer warp (launchers/scratch.cuh: kRoundCounts).
 ROUND_COUNTS = 4608
 BLOCKS_KEYS = ("nt", "nw", "kw")
@@ -275,7 +266,7 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "moe_gate_up": ("moe_gate_up",),
-            "moe_down": ("moe_down",), "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",),
+            "moe_down": ("moe_down",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",),
             "q8_0_pass": ("q8_0_pass",)}
 # A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
 # its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
@@ -304,7 +295,7 @@ MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (launchers/moe.cuh:
 # kMoeDp4aTypes).
-MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
+MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts.
 MT_PARTS = {"bf16_rows": 3}
 MT_ROWS = (17, 64)
@@ -313,7 +304,6 @@ MT_ROWS = (17, 64)
 # say: skinny_l1_of); moe_bf16_k64, a bf16 experts' pass's configuration where KernelOptions::moe_tc does not say;
 # moe_q8_l1, the carveout of moe_q8_fast's kernel.
 LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64", "moe_q8_l1")
-WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
@@ -662,26 +652,6 @@ def _int_pair(v, lo: int, hi: int) -> bool:
     return isinstance(v, list) and len(v) == 2 and all(type(x) is int for x in v) and lo <= v[0] <= v[1] <= hi
 
 
-def wide_prefill_rules(rules, where):
-    """Prefill passes of an automatic size wider than the engine's own, for a model of MXFP4 pass experts: (lo, hi,
-    rows, free bytes), the passes' rows where an expert gets lo..hi rows of such a pass on average (rows * top_k /
-    n_experts) and the weights leave the device free bytes or more; ranges apart, so a model takes one rule at most."""
-    out = []
-    for r in rules:
-        if not isinstance(r, dict) or set(r) != set(WIDE_PREFILL_KEYS):
-            raise SystemExit(f"{where}: a wide_prefill rule names expert_rows, rows and free_gb: {r}")
-        span, rows, free = r["expert_rows"], r["rows"], r["free_gb"]
-        if (not _int_pair(span, 1, INF) or type(rows) is not int or not 256 <= rows <= MAX_PREFILL_ROWS
-                or rows % 256 or isinstance(free, bool) or not isinstance(free, (int, float)) or not 0 < free < 1e6):
-            raise SystemExit(f"{where}: a wide_prefill rule takes expert_rows [lo, hi] (1 <= lo <= hi), rows a "
-                             f"multiple of 256 up to {MAX_PREFILL_ROWS} and free_gb above 0: {r}")
-        lo, hi = span
-        if any(lo <= h and l <= hi for l, h, _, _ in out):
-            raise SystemExit(f"{where}: the wide_prefill rules' expert_rows overlap: {r}")
-        out.append((lo, hi, rows, int(round(free * 1e9))))
-    return out
-
-
 def mxfp4_bf16_pass_rules(rules, where, default_rules=None):
     """The bf16 MXFP4 expert passes' tasks: the first rule whose rows (lo..hi; none: any) and expert_rows_max (the rows
     the pass's experts average at most; none: any) hold the pass.  (lo, hi, e_max, tasks): lo 0 and hi, e_max INF where
@@ -786,8 +756,6 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -
             out[family] = mt_rules(d[family], where, c, family)
         elif family in ("moe_gate_up", "moe_down"):
             out[family] = moe_rules(d[family], where, c, family)
-        elif family == "wide_prefill":
-            out[family] = wide_prefill_rules(d["wide_prefill"], where)
         elif family == "mxfp4_bf16_pass":
             out[family] = mxfp4_bf16_pass_rules(d["mxfp4_bf16_pass"], where,
                                                 defaults["mxfp4_bf16_pass"] if defaults else None)
@@ -1472,13 +1440,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr int kMoeDp4aOriginal = {c.moe.index(MOE_ORIGINAL)};")
     emit_table("MoeGateUpRule", "int sku, dtype, lo, hi, cfg", "kMoeGateUp", typed_rows("moe_gate_up"))
     emit_table("MoeGateUpRule", None, "kMoeDown", typed_rows("moe_down"))
-    wide = [(sku, lo, hi, rows, f"{free}ull") for sku, (lo, hi, rows, free) in rows_of("wide_prefill")]
-    out.append("// Prefill passes of an automatic size wider than the engine's own for a model of MXFP4 pass experts:")
-    out.append("// an expert getting lo..hi rows of a pass of `rows` rows on average (rows * top_k / n_experts),")
-    out.append("// passes of `rows` rows where the weights leave the device `free` bytes or more (wide_prefill; no")
-    out.append("// two of a sku overlap).")
-    emit_table("WidePrefillRule", "int sku, lo, hi, rows; unsigned long long free", "kWidePrefill", wide,
-               empty="-2, 0, 0, 0, 0ull", count="kWidePrefillCount")
     out.append("// The bf16 MXFP4 expert passes' tasks: a sku's first rule whose rows lo..hi hold the pass's and whose e_max")
     out.append("// the rows its experts average (pairs <= e_max * n_experts): tasks of `tasks` rows for every expert, 0 two")
     out.append("// classes (experts of up to 112 rows in tasks of 32, the others in tasks of 128: moe_mxfp4_bf16_pass_plan).")

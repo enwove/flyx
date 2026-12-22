@@ -92,8 +92,9 @@ struct PagedKvPlanes {
 // manifest is a loud refusal at sequence creation, never a fault inside a kernel).
 // own_layout (an OWNER session, ABI 113): `positions` are the session's own slots (its kv_cap, or its ring), the layout
 // every manifest of its requests states; bound when the objects' VA holds them, whatever the record declares now (the
-// load's reservation, a previous owner's manifest).  Its passes and rounds then refuse a live record laying the planes
-// out otherwise (rebind_step_kv_pointers, sync_paged_kv_pointers): no kernel addresses them under another layout.
+// load's reservation, a plan published without a session).  Its passes and rounds then refuse a live record laying the
+// planes out otherwise (rebind_step_kv_pointers, sync_paged_kv_pointers): no kernel addresses them under another
+// layout.
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
                               size_t scale_row, bool ring, bool own_layout = false, uint64_t session_id = 0);
 

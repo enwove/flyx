@@ -235,16 +235,16 @@ void arena_idle_reclaim() {
 void shared_device_budget() {
   using flyx::cuda::DeviceBudget;
   using flyx::cuda::active_device_limit;
-  const DeviceBudget b{active_device_limit(64, 32, 23), 12, 6};
+  const DeviceBudget b{active_device_limit(32, 23), 12, 6};
   check(b.fits() && b.arena_target(32, 2) == 16, "retention can use only two additional whole pages");
   check(b.idle_target(22, 16, 10, 2, true) == 0, "retained mappings consumed the warm-page budget");
   check(b.idle_target(18, 12, 10, 2, true) == 4, "compact mappings leave room for warm pages");
   check(b.idle_target(20, 12, 10, 2, true) == 2, "extra active loans reduce warm room");
   check(b.idle_target(14, 12, 0, 2, false) == 4, "keep a pass's still-unmapped workspace");
   check(b.idle_target(14, 12, 10, 2, true) == 8, "warm and mandatory idle pages share one cap");
-  check(!DeviceBudget{active_device_limit(64, 17, 32), 12, 6}.fits(), "a mandatory peak above live room is refused");
-  check(active_device_limit(64, 0, 0) == 0 && active_device_limit(64, SIZE_MAX, 0) == 64,
-        "a live zero is binding and an absent plan ceiling still honors the pool cap");
+  check(!DeviceBudget{active_device_limit(17, 32), 12, 6}.fits(), "a mandatory peak above live room is refused");
+  check(active_device_limit(0, 0) == 0 && active_device_limit(64, 0) == 64,
+        "a live zero is binding and an absent plan ceiling leaves the live one");
   check(!DeviceBudget{SIZE_MAX, SIZE_MAX, 1}.fits(), "mandatory byte overflow cannot grant room");
 }
 

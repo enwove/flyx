@@ -65,6 +65,7 @@ namespace {
 constexpr int kTileKeys = 16;        // keys a tile: the m of the scores' MMA
 constexpr int kMaxWarps = kAttentionRowsDefault.max_warps;
 constexpr int kFp8Warps = 4;         // warps a block at least, with FP8 caches
+constexpr int kLoadWarps = 8;        // ... with binary16 caches
 constexpr float kPScale = 16384.f;   // p into the tensor cores times 2^14, the output times 2^-14
 constexpr int kQueryTop = 14;        // a query vector scaled so its largest |value| is below 2^14
 constexpr int kQueryTop8 = 8;        // ... as e4m3: below 2^8 (e4m3's largest is 448)
@@ -613,12 +614,17 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   constexpr bool FP8 = F == kv_storage::KvFormat::fp8;
   constexpr bool SCALED = F != kv_storage::KvFormat::binary16;
   const int G = nh / nkv, WR = (G + 7) / 8, rows_per_block = sw.state ? 1 : MAX_WARPS / WR;
-  // A warp's 8 columns take the block's (row, query head) pairs in order, so a block runs the warps its rows' columns
-  // fill: as many as a warp a row's where G is a multiple of 8, fewer elsewhere (G = 4: 4 for 8 rows, not 8).  FP8 /
-  // NVFP4: at least kFp8Warps a block, the ones past its rows' loading and converting with the others (a row alone in a
-  // warp of its own left the SMs idle: one row at 63K tokens on the 5070 Ti ran 4% slower than the float32 kernel).
+  // A warp's 8 columns take the block's (row, query head) pairs in order, so a block's rows' columns fill as many
+  // warps as a warp a row's where G is a multiple of 8, fewer elsewhere (G = 4: 4 for 8 rows, not 8).  A block runs
+  // more, the ones past its rows' columns loading (and converting) the key tiles with the others: the same bits.  FP8 /
+  // NVFP4: at least kFp8Warps (a row alone in a warp of its own left the SMs idle: one row at 63K tokens on the 5070 Ti
+  // ran 4% slower than the float32 kernel).  binary16: at least kLoadWarps, as a split's tiles follow one another and
+  // a warp alone spends more of a step copying the next tile than computing its own (one row over a window of 512
+  // keys, 8 query heads on a KV head of 256 dims, RTX 5080, cuda_bench attn with FLYX_BENCH_WINDOW=512: 25 us a layer
+  // with one warp, 13 with eight).
   const int blocks = ceil_div(rows, rows_per_block);
-  const int warps = std::max(SCALED ? kFp8Warps : 1, ceil_div(std::min(rows, rows_per_block) * G, 8));
+  const int warps = std::max(std::min(SCALED ? kFp8Warps : kLoadWarps, MAX_WARPS),
+                             ceil_div(std::min(rows, rows_per_block) * G, 8));
   // One binary16 part by default at every head dim (matching k_flash_prefill and llama.cpp's fattn-mma-f16, backed by
   // Gate 5 KL measurements in docs/design/numerics.md); rows_attention_parts=2|3 selects multi-part Ozaki splitting
   // for HD <= 256.  Head dim 512 (Gemma 4's global layers): one, always (a lane's output is 128 floats there; three

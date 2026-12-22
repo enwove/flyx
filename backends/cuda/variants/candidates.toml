@@ -171,7 +171,7 @@ unroll = 4
 # which an NVFP4 stack's round set holds where its GPU's table names a split rule: kNvfp4SplitFloats; without them
 # whole tiles), else each takes whole tiles.
 # Elsewhere the plain kernel of nt, warps and unroll runs instead (the partition's default instance).  The bits of the
-# partition (span, chunks) in every case.  Measured on the RTX 5070 Ti alone, so no rule of [defaults] names one.
+# partition (span, chunks) in every case.  The tables of the GPUs it was measured on name it, no rule of [defaults].
 [[nvfp4_skinny]]
 span = 128
 chunks = 4
@@ -286,100 +286,14 @@ bn = 64
 cw = 4
 stages = 4
 split = 1
-
-# Two or four MMA tiles of 16 weight rows a consumer warp (bn / cw = 32 or 64), every tile against one read of the rows
-# from shared memory a span: (128, 4, 3) on the wide tile, (256, 8, 2) and (256, 4, 2) on tiles of 256 rows (whole
-# tiles, so only the widest shapes, such as gate|up and the head, give every SM one).  The same bits as one tile a
-# warp and the plain kernel of the partition.  Not measured yet, so no table and no rule of [defaults] names one.
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 128
-cw = 4
-stages = 3
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 128
-cw = 4
-stages = 3
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 128
-cw = 4
-stages = 3
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 256
-cw = 8
-stages = 2
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 256
-cw = 8
-stages = 2
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 256
-cw = 8
-stages = 2
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 256
-cw = 4
-stages = 2
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 256
-cw = 4
-stages = 2
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 256
-cw = 4
-stages = 2
 
 # The weights-as-A kernel (wa = 1: k_gemm_skinny_fp4_wa in gemm_decode.cu, sm_120 code, 1..8 rows): the plain kernel's
 # block of 8 nt weight rows (nt even), warps, unrolling and loads, the weights the MMA's A operand (16 rows a tile) and
 # the rows its B, so half the MMAs, and the first span's weights loaded before pdl_wait.  9..16 rows and other GPUs
 # run the plain kernel of nt, warps and unroll.  The bits of the partition (span, chunks) in every case.  The
-# configurations of the plain ones most tables take at 1..8 rows (nt = 2 in each 128-value partition, and nt = 4);
-# measured on no GPU yet, so neither [defaults] nor any GPU's table names one (cuda_bench fp4cfgs and tune measure
-# them).  kReachFp4Skinny holds a bit a configuration: 63 nvfp4_skinny entries at most.
+# configurations of the plain ones most tables take at 1..8 rows (nt = 2 in each 128-value partition, and nt = 4).
+# On the RTX 5070 Ti they won some shapes, which its table names; on the RTX 5090 none (cuda_bench fp4cfgs), so
+# [defaults] names none.  kReachFp4Skinny holds a bit a configuration: 63 nvfp4_skinny entries at most.
 [[nvfp4_skinny]]
 span = 128
 chunks = 4
@@ -408,102 +322,6 @@ nt = 2
 warps = 16
 unroll = 2
 wa = 1
-
-# The split schedule of the multi-tile instances (128, 4, 3), (256, 8, 2) and (256, 4, 2): a GEMM of fewer tiles than
-# SMs (Muse Glimmer's 6656 columns: 52 tiles of 128, 26 of 256) gives every SM an even share of its (tile, chunk)
-# units, a tile's chunks added in order as one block adds them (the same bits as whole tiles and the plain kernel of
-# the partition).  Appended, so every configuration above keeps its index.  Not measured yet, so no table and no rule
-# of [defaults] names one (cuda_bench fp4cfgs measures them).
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 128
-cw = 4
-stages = 3
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 128
-cw = 4
-stages = 3
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 128
-cw = 4
-stages = 3
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 256
-cw = 8
-stages = 2
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 256
-cw = 8
-stages = 2
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 256
-cw = 8
-stages = 2
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 4
-nt = 1
-warps = 4
-unroll = 4
-bn = 256
-cw = 4
-stages = 2
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 8
-nt = 1
-warps = 8
-unroll = 4
-bn = 256
-cw = 4
-stages = 2
-split = 1
-[[nvfp4_skinny]]
-span = 128
-chunks = 16
-nt = 1
-warps = 16
-unroll = 2
-bn = 256
-cw = 4
-stages = 2
-split = 1
 
 # GGML block weights (GGUF files), 1..16 rows: nt tiles of 8 columns a warp; nw warps on neighbouring columns
 # share a window of activations; kw such groups of warps each take a run of K on the same columns.  Every one
@@ -858,18 +676,6 @@ moe_gate_up = [
 moe_down = [
   { columns = 0, units = 0 },
 ]
-# Prefill passes of an automatic size wider than the engine's own (4,096 rows), for a model whose every MoE layer's
-# experts take the MXFP4 expert pass kernels (gpt-oss's: MXFP4 with the clamped SwiGLU): none here.  A GPU whose
-# table names them measured them faster, from the device memory its rule names (free_gb: the least memory left that
-# measured so).  Where they measured no faster the engine's rule stands: gpt-oss-20b on an L40S, 34 GB left, 8192
-# rows against 4096 at 16K/64K tokens q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; and for every
-# other model, of which none takes such passes: Qwen3.8-27B UD-IQ3_XXS and QUASAR's NVFP4 27B, prompts of 15K and 62K
-# tokens, +2.7%/+1.3% and +2.8%/+1.3% on an A100 80GB, -1.4%/-1.0% and +1.2%/+1.1% on an H100 80GB, on an RTX PRO
-# 6000 prompts of 6K to 24K tokens up to 0.3% (the 27B) and 1.5% (QUASAR) longer, past 32K faster (64K: -1.2% and
-# -2.0%); Qwen3.8-27B BF16 with 30 GB left, 16K/64K, an A100 7858/44271 against 6901/41410, an H100 4196/22828
-# against 4138/22651; Qwen3.8-Flash-Next UD-Q3_K_XL (GGML experts, 80 rows an expert a 4096-row pass) on an RTX PRO
-# 6000, 4K/16K/64K 7710/44674/275226 against 7729/44771/276610, its passes' buffers 3.91 GB against 1.96.
-wide_prefill = []
 # The bf16 MXFP4 expert passes' tasks (gpt-oss's experts with bf16 inputs, moe_mxfp4_bf16_pass_plan): one class by the
 # rows an expert averages, 32-row tasks up to 112, 64 up to 160, 128 past; two classes by the rows each expert has
 # (up to 112 in tasks of 32, the others in tasks of 128, a launch each) in passes of 896 rows or more whose experts

@@ -148,21 +148,14 @@ bool PhaseSwitch::is_active(int tid) const {
 size_t PhaseSwitch::host_pool_live_cap() const noexcept {
   // live_pinned_ceiling_ bounds (host_pool_ + transfer_engine_) combined; subtract all currently allocated
   // transfer_engine_ buffers plus the upcoming prefill stage ring so host_pool_ growth never overruns WDDM.
-  const size_t hard = rt_.host_pool_.cap_bytes();
   const size_t total_out = rt_.transfer_engine_.total_accounted_pinned_bytes();
   const size_t cur_ring = rt_.executor_.stage_ring_bytes();
   const size_t outside_other = total_out >= cur_ring ? (total_out - cur_ring) : 0;
   const size_t reserve_ring = (plan_.phase == 0u) ? std::max(cur_ring, tp_.sim_stage_ring_bytes) : cur_ring;
   const size_t reserve_outside = outside_other + reserve_ring;
-  const size_t live_pool =
-      (live_pinned_ceiling_ < std::numeric_limits<size_t>::max())
-          ? (live_pinned_ceiling_ > reserve_outside ? (live_pinned_ceiling_ - reserve_outside) : 0)
-          : std::numeric_limits<size_t>::max();
-  const size_t hard_pool =
-      (plan_.phase == 0u && hard < std::numeric_limits<size_t>::max())
-          ? (hard > tp_.sim_stage_ring_bytes ? (hard - tp_.sim_stage_ring_bytes) : 0)
-          : hard;
-  return std::min(hard_pool, live_pool);
+  return (live_pinned_ceiling_ < std::numeric_limits<size_t>::max())
+             ? (live_pinned_ceiling_ > reserve_outside ? (live_pinned_ceiling_ - reserve_outside) : 0)
+             : std::numeric_limits<size_t>::max();
 }
 
 bool PhaseSwitch::reclaim_pinned_in_prefill(size_t need_bytes, int keep_tid) {
@@ -204,8 +197,7 @@ bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit
 }
 
 void PhaseSwitch::budget_transfers() {
-  const size_t cap = std::min(live_pinned_ceiling_, rt_.host_pool_.cap_bytes());
-  const size_t room = cap - std::min(cap, rt_.host_pool_.created_bytes());
+  const size_t room = live_pinned_ceiling_ - std::min(live_pinned_ceiling_, rt_.host_pool_.created_bytes());
   const size_t ring = std::max(rt_.executor_.stage_ring_bytes(), tp_.sim_stage_ring_bytes);
   const size_t limit = room - std::min(room, ring);
   auto& xfer = rt_.transfer_engine_;
@@ -832,9 +824,7 @@ void PhaseSwitch::reserve_and_evict() {
             try {
               rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
-              const bool os_pin_refusal = rt_.host_pool_.cap_bytes() == std::numeric_limits<size_t>::max() ||
-                                          rt_.host_pool_.created_bytes() + gran <= rt_.host_pool_.cap_bytes();
-              if (!single_copy_weight && !(os_pin_refusal && is_kv_or_state_kind(rec.kind))) throw;
+              if (!single_copy_weight && !is_kv_or_state_kind(rec.kind)) throw;
               (void)cudaGetLastError();
               rt_.note_pinned_oom();
               target_tier = HostTier::pageable;
@@ -854,9 +844,7 @@ void PhaseSwitch::reserve_and_evict() {
             try {
               rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, target_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
-              const bool os_pin_refusal = rt_.host_pool_.cap_bytes() == std::numeric_limits<size_t>::max() ||
-                                          rt_.host_pool_.created_bytes() + gran <= rt_.host_pool_.cap_bytes();
-              if (!single_copy_weight && !(os_pin_refusal && is_kv_or_state_kind(rec.kind))) throw;
+              if (!single_copy_weight && !is_kv_or_state_kind(rec.kind)) throw;
               (void)cudaGetLastError();
               rt_.note_pinned_oom();
               target_tier = HostTier::pageable;
@@ -1826,11 +1814,6 @@ void PhaseSwitch::issue_post_commit_copies() {
 #endif
     if (keep < pool.idle) rt_.dev_pool_.trim(keep);
   }
-  const size_t host_cap = rt_.host_pool_.cap_bytes();
-  const size_t host_pool_cap_after_stage =
-      (host_cap < std::numeric_limits<size_t>::max() && host_cap > tp_.sim_stage_ring_bytes)
-          ? (host_cap - tp_.sim_stage_ring_bytes)
-          : host_cap;
   rt_.table_.free_transient_host_spans();
   // When entering decode (phase=1), the prior prefill stage_ring is no longer needed; release it before stepC
   // allocates the WC bounce ring when live pinned usage is close to the ceiling.
@@ -1984,14 +1967,13 @@ void PhaseSwitch::issue_post_commit_copies() {
     const size_t live_weight_pinned = rt_.table_.weight_pinned_host_bytes();
     const size_t desired_pool = std::max(live_weight_pinned + tp_.sim_host_peak,
                                          live_weight_pinned + tp_.pers_host_total + tp_.non_pers_host_peak);
-    const size_t eff_host_cap = std::min(host_cap, live_pinned_ceiling_);
     const size_t plan_pin_cap =
         (plan_.host_peak_bytes > 0) ? size_t(plan_.host_peak_bytes) : std::numeric_limits<size_t>::max();
     const size_t warm_pin_cap =
         (plan_pin_cap < std::numeric_limits<size_t>::max())
             ? std::max(plan_pin_cap, rt_.reserved_host_pool_bytes_)
             : std::numeric_limits<size_t>::max();
-    const size_t tight_pin_cap = std::min(eff_host_cap, warm_pin_cap);
+    const size_t tight_pin_cap = std::min(live_pinned_ceiling_, warm_pin_cap);
     if (plan_.phase == 0u && tp_.sim_stage_ring_bytes > 0) {
       const size_t cur_ring = rt_.executor_.stage_ring_bytes();
       const bool ring_fits_cap =
@@ -2008,8 +1990,8 @@ void PhaseSwitch::issue_post_commit_copies() {
         const size_t unlent = created > lent ? (created - lent) : 0;
         const size_t trim_cap =
             (tight_pin_cap < std::numeric_limits<size_t>::max() && tight_pin_cap > tp_.sim_stage_ring_bytes)
-                ? std::min(host_pool_cap_after_stage, tight_pin_cap - tp_.sim_stage_ring_bytes)
-                : host_pool_cap_after_stage;
+                ? (tight_pin_cap - tp_.sim_stage_ring_bytes)
+                : std::numeric_limits<size_t>::max();
         if (trim_cap < std::numeric_limits<size_t>::max()) {
           if (created > trim_cap) {
             rt_.trim_host_pool_reclaiming(trim_cap > lent ? (trim_cap - lent) : 0, &rt_.load_vmm_stats_);
@@ -2089,9 +2071,8 @@ void PhaseSwitch::issue_post_commit_copies() {
     const size_t tight_pool_cap =
         (tight_pin_cap < std::numeric_limits<size_t>::max())
             ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
-            : host_pool_cap_after_stage;
-    const size_t eff_prewarm_cap = std::min(host_pool_cap_after_stage, tight_pool_cap);
-    const size_t prewarm_target = std::min(desired_pool, eff_prewarm_cap);
+            : std::numeric_limits<size_t>::max();
+    const size_t prewarm_target = std::min(desired_pool, tight_pool_cap);
     if (prewarm_target > rt_.host_pool_.created_bytes()) {
       try {
         rt_.host_pool_.prewarm(prewarm_target, &rt_.load_vmm_stats_);
@@ -2177,10 +2158,9 @@ void PhaseSwitch::issue_post_commit_copies() {
     if (plan_.phase == 0u) {
       const auto t_swb0 = vmm::Clock::now();
       for (const auto& [tid, max_end] : tp_.non_pers_max_wb) rt_.table_.set_host_scratch_hint(tid, max_end);
-      const size_t scratch_cap = std::min(host_pool_cap_after_stage, tight_pool_cap);
-      if (tp_.non_pers_host_peak > 0 && live_weight_pinned + tp_.pers_host_total < scratch_cap) {
+      if (tp_.non_pers_host_peak > 0 && live_weight_pinned + tp_.pers_host_total < tight_pool_cap) {
         const size_t scratch_target =
-            std::min(tp_.non_pers_host_peak, scratch_cap - (live_weight_pinned + tp_.pers_host_total));
+            std::min(tp_.non_pers_host_peak, tight_pool_cap - (live_weight_pinned + tp_.pers_host_total));
         if (scratch_target > 0) {
           try {
             rt_.table_.prewarm_transient_pinned_scratch(scratch_target, nullptr);

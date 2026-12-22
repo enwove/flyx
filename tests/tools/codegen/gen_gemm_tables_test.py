@@ -47,18 +47,22 @@ inherit = "a"
 """
 
 
-def generate(tables, archs=None):
+def generate(tables, archs=None, extra=""):
     """The generated header for these tables (name -> TOML text), or the generator's refusal; archs: the build's
-    (--archs, FLYX_CUDA_ARCHS)."""
+    (--archs, FLYX_CUDA_ARCHS); extra: TOML text after candidates.toml's."""
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for name, text in tables.items():
             paths.append(os.path.join(d, name + ".toml"))
             open(paths[-1], "w", encoding="utf-8").write(text)
-        out = os.path.join(d, "gemm_tables.inc")
+        out, candidates = os.path.join(d, "gemm_tables.inc"), CANDIDATES
+        if extra:
+            candidates = os.path.join(d, "candidates.toml")
+            with open(CANDIDATES, encoding="utf-8") as f, open(candidates, "w", encoding="utf-8") as g:
+                g.write(f.read() + extra)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", CANDIDATES, "--out", out] + (["--archs", archs] if archs else []) + paths)
+                gen.main(["--candidates", candidates, "--out", out] + (["--archs", archs] if archs else []) + paths)
         except SystemExit as e:
             return None, str(e)
         return open(out, encoding="utf-8").read(), None
@@ -677,15 +681,17 @@ def fp4_reach(t):  # kReachFp4Skinny: per architecture bucket, the configuration
     return [tuple(int(v.rstrip("ul"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
 
 
-far = [i for i, c in enumerate(FP4) if i >= 32]
-check(len(FP4) > 32 and bool(far), "candidates.toml lists NVFP4 configurations past bit 31", len(FP4))
-if plain_t and far:
-    rule = ", ".join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, FP4[far[-1]]))
+MORE = [(128, 4, 1, 4, 16 * i) for i in range(1, 34 - len(FP4) + 1)]  # candidates past the list's, 34 in all
+far = len(FP4) + len(MORE) - 1
+check(far == 33 and all(c + (0,) * 5 not in FP4 for c in MORE), "configurations of its own past bit 31", len(FP4))
+if plain_t and far == 33:
+    keys = lambda c, sep: sep.join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, c))
     far_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4096\n'
-                                f"rules = [{{ rows = [1, 16], {rule} }}]\n"})
+                                f"rules = [{{ rows = [1, 16], {keys(MORE[-1], ', ')} }}]\n"},
+                          extra="".join("\n[[nvfp4_skinny]]\n" + keys(c, "\n") + "\n" for c in MORE))
     check(far_t is not None, "a table naming an NVFP4 configuration past bit 31 generates", err)
     if far_t:
-        bit, base = 1 << far[-1], fp4_reach(plain_t)
+        bit, base = 1 << far, fp4_reach(plain_t)
         want = [(lo | bit, hi | bit) if b >= 5 else (lo, hi) for b, (lo, hi) in enumerate(base)]
         check(fp4_reach(far_t) == want and not any((lo | hi) & bit for lo, hi in base),
               "its bit (past 31) is reached on its architecture (sm_120) and in a build for any, alone",
@@ -700,20 +706,10 @@ check(compiled_tma | {(0, 0, 0)} == gen.FP4_TMA and len(compiled_tma) == len(gen
       "FP4_TMA lists the instances FLYX_FP4_TMA_INSTANCES compiles", (sorted(compiled_tma), sorted(gen.FP4_TMA)))
 check({c[5:8] for c in FP4 if c[5]} == compiled_tma, "candidates.toml names every TMA instance",
       sorted({c[5:8] for c in FP4 if c[5]}))
-check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn, cw, _ in compiled_tma),
-      "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
-      sorted(compiled_tma))
+check(all(bn == 16 * cw for bn, cw, _ in compiled_tma),
+      "a TMA instance's consumer warp takes one tile of 16 weight rows", sorted(compiled_tma))
 
-# The split schedule on every multi-tile instance (2 or 4 MMA tiles a consumer warp: (128, 4, 3), (256, 8, 2),
-# (256, 4, 2)) at each 128-value partition, appended after the weights-as-A configurations so every other keeps its
-# index; each split configuration the same keys as a whole-tile one but split; 63 at most (the 64-bit masks).
-MULTI_TILE = [(128, 4, 3), (256, 8, 2), (256, 4, 2)]
-split_multi = sorted((c[5], c[6], c[7], c[1]) for c in FP4 if c[8] and c[5] // c[6] > 16)
-check(split_multi == sorted((bn, cw, st, ch) for bn, cw, st in MULTI_TILE for ch in (4, 8, 16)),
-      "candidates.toml splits each multi-tile instance at chunks 4, 8 and 16", split_multi)
-check(len(FP4) == 48 and len(FP4) <= gen.REACH_BITS["fp4"] - 1 and
-      all(c[8] and c[5] // c[6] > 16 for c in FP4[39:]) and not any(c[8] for c in FP4[26:39]),
-      "48 NVFP4 configurations, the 9 multi-tile split ones last (indices 39..47), within the 64-bit mask", len(FP4))
+# Each split configuration has the same keys as a whole-tile one but split.
 check(all(c[:8] + (0,) + c[9:] in FP4 for c in FP4 if c[8]),
       "every split configuration has the whole-tile one of the same keys",
       [c for c in FP4 if c[8] and c[:8] + (0,) + c[9:] not in FP4])
@@ -752,9 +748,9 @@ def split_floats(t):  # kNvfp4SplitFloats: a table's floats each
 
 
 DOWN_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
-              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 4, stages = 3, '
+              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, '
               'split = 1 },\n'
-              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 256, cw = 8, stages = 2, '
+              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, '
               'split = 1 },\n]\n')
 DOWN_WHOLE = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
               '  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4 },'
@@ -765,11 +761,11 @@ QKV_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 8704\nk = 6656\nrules = [\n'
 NO_TMA_K = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4224\nrules = [\n'
             '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
             'split = 1 },\n]\n')
-down_floats = max(16 * 52 * 128 * 8, 16 * 26 * 256 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 256
+down_floats = max(16 * 52 * 128 * 8, 16 * 104 * 64 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 64
 qkv_floats = 4 * 136 * 64 * 16
-check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 4, 3, 1, 0)]
-      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 1, 0)) == 1703936 and
-      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 0, 0)) == 0 and
+check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 8, 3, 1, 0)]
+      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 64, 4, 4, 1, 0)) == 1703936 and
+      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 64, 4, 4, 0, 0)) == 0 and
       gen.nvfp4_split_floats(202048, 16, (128, 4, 1, 4, 4, 64, 4, 4, 1, 0)) == 0,
       "nvfp4_split_floats: chunks x tiles x bn x 8 or 16; none whole or past the counters")
 split_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + DOWN_SPLIT + QKV_SPLIT,
@@ -800,8 +796,8 @@ check(err is not None and "parts 3 with chunks 16" in err,
       "refused: a one-part bf16_mt configuration", err)
 
 # NVFP4's weights-as-A kernel (wa = 1, k_gemm_skinny_fp4_wa): candidates.toml compiles it for configurations of an even
-# nt and no TMA keys, X(..., wa) the X-macro's last field; measured on no GPU yet, so the defaults name none and reach
-# none; a GPU's table names one by its keys, reaching it for 1..8 rows on its architecture alone.
+# nt and no TMA keys, X(..., wa) the X-macro's last field; the defaults name none and reach none; a GPU's table names
+# one by its keys, reaching it for 1..8 rows on its architecture alone.
 base, _ = generate({})
 if base:
     listed = base.split("#define FLYX_FP4_SKINNY(X)")[1].split("#define FLYX_FP4_SKINNY_COUNT")[0]
@@ -954,49 +950,73 @@ moe_down = [
         check(all((dn_reach[i][0][q8_i] == ((1 << original) | ((1 << moe[(2, 2)]) if i >= 5 else 0))) and
                   (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
               "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
-# Automatic prefill passes wider than the engine's own (wide_prefill): a GPU's rules by the rows an expert gets, in
-# bytes; a table that inherits takes them from its parent (rules_sku); the defaults have none.
-WIDE = """
+
+    # MOE_DP4A_TYPES parity with launchers/moe.cuh (kMoeDp4aTypes[] and has_moe_dp4a_variants) and IQ3_S dispatch.
+    with open(os.path.join(ROOT, "backends/cuda/kernels/launchers/moe.cuh"), encoding="utf-8") as f:
+        moe_cuh = f.read()
+    m_arr = re.search(r"kMoeDp4aTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
+    arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_arr.group(1))) if m_arr else frozenset()
+    m_fn = re.search(r"has_moe_dp4a_variants\(int dtype\)\s*\{(.*?)\}", moe_cuh, re.S)
+    fn_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_fn.group(1))) if m_fn else frozenset()
+    check(gen.MOE_DP4A_TYPES == arr_types and gen.MOE_DP4A_TYPES == fn_types,
+          "MOE_DP4A_TYPES matches launchers/moe.cuh kMoeDp4aTypes and has_moe_dp4a_variants",
+          (sorted(gen.MOE_DP4A_TYPES), sorted(arr_types), sorted(fn_types)))
+
+    MOE_IQ3_S = """
 sku = "a"
+architectures = ["12.0"]
 [rules]
-wide_prefill = [
-  { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
-  { expert_rows = [1024, 1024], rows = 8192, free_gb = 17.75 },
+moe_gate_up = [
+  { types = ["IQ3_S"], rows = [1, 1], columns = 1, units = 1 },
+  { types = ["IQ3_S"], columns = 2, units = 1 },
+  { columns = 0, units = 0 },
+]
+moe_down = [
+  { types = ["IQ3_S"], rows = [1, 1], columns = 1, units = 2 },
+  { types = ["IQ3_S"], columns = 4, units = 1 },
+  { columns = 0, units = 0 },
 ]
 """
-text, err = generate({"a": WIDE, "b": INHERITS})
-check(text is not None, "a table with wide_prefill rules generates", err)
-if text and base:
-    wide_bit = 1 << list(gen.FAMILIES).index("wide_prefill")
-    check(entries(text, "kWidePrefill") ==
-          ["{0, 256, 256, 8192, 24690000000ull}", "{0, 1024, 1024, 8192, 17750000000ull}"],
-          "the GPU's wide_prefill rules: expert rows, the passes' rows and the memory in bytes (rounded)",
-          entries(text, "kWidePrefill"))
-    check("kWidePrefillCount = 2;" in text, "two rules counted")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, {NO_FLAGS}, 0}}' and
-          entries(text, "kSkus")[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
-          "the table says it has the family; the one that inherits has none of its own and names its parent",
-          entries(text, "kSkus")[:2])
-    check(entries(base, "kWidePrefill") == ["{-2, 0, 0, 0, 0ull}"] and "kWidePrefillCount = 0;" in base,
-          "the defaults name no wider passes (a placeholder no sku reaches)", entries(base, "kWidePrefill"))
-wide_refusals = {
-    "a wide_prefill rule without its memory": ("{ expert_rows = [256, 256], rows = 8192 }", "names expert_rows"),
-    "a wide_prefill rule with a key it does not take": (
-        "{ expert_rows = [256, 256], rows = 8192, free_gb = 30, types = [\"MXFP4\"] }", "names expert_rows"),
-    "passes that are no whole 256 rows": (
-        "{ expert_rows = [256, 256], rows = 8000, free_gb = 30 }", "a multiple of 256"),
-    "passes past the backend's limit": (
-        "{ expert_rows = [256, 256], rows = 32768, free_gb = 30 }", "a multiple of 256"),
-    "no memory named": ("{ expert_rows = [256, 256], rows = 8192, free_gb = 0 }", "free_gb above 0"),
-    "memory as true": ("{ expert_rows = [256, 256], rows = 8192, free_gb = true }", "free_gb above 0"),
-    "expert rows backwards": ("{ expert_rows = [512, 256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
-    "expert rows of one number": ("{ expert_rows = [256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
-    "overlapping expert rows": ("{ expert_rows = [128, 512], rows = 8192, free_gb = 30 }, "
-                                "{ expert_rows = [256, 1024], rows = 16384, free_gb = 60 }", "overlap"),
-}
-for what, (rules, says) in wide_refusals.items():
-    _, err = generate({"a": f'sku = "a"\n[rules]\nwide_prefill = [{rules}]\n'})
-    check(err is not None and says in err, "refused: " + what, err)
+    iq3s_t, iq3s_err = generate({"a": MOE_IQ3_S, "b": 'sku = "b"\narchitectures = ["8.9"]\n'})
+    check(iq3s_t is not None, "a table with IQ3_S moe_gate_up and moe_down rules generates", iq3s_err)
+    if iq3s_t:
+        own_gu = [r for r in entries(iq3s_t, "kMoeGateUp") if r.startswith("{0,")]
+        own_dn = [r for r in entries(iq3s_t, "kMoeDown") if r.startswith("{0,")]
+        check(own_gu == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 1)]}}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(2, 1)]}}}",
+                         f"{{0, -1, 1, {INF}, {original}}}"],
+              "kMoeGateUp emits IQ3_S rules in order followed by original fallback", own_gu)
+        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 2)]}}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(4, 1)]}}}",
+                         f"{{0, -1, 1, {INF}, {original}}}"],
+              "kMoeDown emits IQ3_S rules in order followed by original fallback", own_dn)
+        gu_reach = moe_reach(iq3s_t)
+        dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", iq3s_t, re.S).group(1)
+        dn_rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", dn_body)]
+        dn_reach = [[dn_rows[2 * i], dn_rows[2 * i + 1]] for i in range(7)]
+        iq3s_i = gen.GGML_TYPES.index("IQ3_S")
+        check(all((gu_reach[i][0][iq3s_i] == ((1 << original) | ((1 << moe[(1, 1)]) if i >= 5 else 0))) and
+                  (gu_reach[i][1][iq3s_i] == ((1 << original) | ((1 << moe[(2, 1)]) if i >= 5 else 0)))
+                  for i in range(7)),
+              "IQ3_S kReachMoeDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
+        check(all((dn_reach[i][0][iq3s_i] == ((1 << original) | ((1 << moe[(1, 2)]) if i >= 5 else 0))) and
+                  (dn_reach[i][1][iq3s_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0)))
+                  for i in range(7)),
+              "IQ3_S kReachMoeDownDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
+        # Default / unconfigured SKU lookup for IQ3_S resolves to original tiles (0x0 / kMoeDp4aOriginal).
+        def moe_lookup(arr, sku_id, dt_tok, rows):
+            for e in entries(iq3s_t, arr):
+                parts = [p.strip() for p in e.strip("{}").split(",")]
+                if int(parts[0]) == sku_id and (parts[1] == dt_tok or parts[1] == "-1") and int(parts[2]) <= rows <= int(parts[3]):
+                    return int(parts[4])
+            return -1
+        check(moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 1)] and
+              moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 8) == moe[(2, 1)] and
+              moe_lookup("kMoeDown", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 2)] and
+              moe_lookup("kMoeDown", 0, "FLYX_DT_GGML_IQ3_S", 8) == moe[(4, 1)] and
+              moe_lookup("kMoeGateUp", -1, "FLYX_DT_GGML_IQ3_S", 1) == original and
+              moe_lookup("kMoeDown", -1, "FLYX_DT_GGML_IQ3_S", 8) == original,
+              "IQ3_S lookup selects SKU rules for configured GPU and original fallback for unconfigured GPUs")
 # The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
 # a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
 # rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
@@ -1474,14 +1494,16 @@ if text is not None:
           ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 48 and len(do_all) == 48,
-          "RTX 5070 Ti alone emits its 48 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 88 and len(do_all) == 88,
+          "RTX 5070 Ti alone emits its 88 measured decode-once shape rules", (len(do_5070), len(do_all)))
     check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
                   for r in do_5070),
           "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
     check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
-          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070,
-          "RTX 5070 Ti keeps IQ3_XXS gate|up (385) and down (513) crossovers distinct", do_5070[:6])
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_S, 39936, 6656, 512}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ4_XS, 12288, 2048, 257}}" in do_5070,
+          "RTX 5070 Ti keeps distinct crossovers across 27B, Muse, and Qwen4 shapes", do_5070[:6])
     names = {}
     for path in committed:
         t = gen._load_toml(path)

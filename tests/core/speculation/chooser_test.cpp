@@ -821,7 +821,7 @@ int main() {
     auto first = [&](SharedTokens* engine) {
       SpecController c;
       c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, engine);
-      return c.choose();
+      return c.preview();
     };
     auto after = [&](bool accepted) {
       SharedTokens engine;
@@ -2414,6 +2414,129 @@ int main() {
     check(rc_warm.lookup == rc_cold.lookup && rc_warm.width == rc_cold.width && warm.drafts() == cold.drafts() &&
               rc_warm.lookup && !warm.drafts().empty(),
           "warm_lookup() before configure()/begin() matches lazy sync proposals exactly");
+  }
+
+  // Issue #80: a drafter repeatedly rejected at position 0 must not have unobserved tail positions inflated to p=1
+  // under UCB, nor launch paired consecutive probes while a probe is already in flight (lag=1, two rounds in flight).
+  {
+    // 1) Unobserved tail positions after position-0 rejections stay bounded in both chains and trees.
+    const std::vector<int> tw = {0, 1, 15, 15}, td = {-1, 0, 0, 0}, tt = {0, 0, 0, 7};
+    const std::vector<double> tc = {6.3, 9.0, 11.5, 12.0};
+    SpecController sc;
+    sc.reset(&tw, &td, &tc, &tt);
+    for (int k = 0; k < 5; ++k) {
+      sc.commit(2, 100);
+      sc.observe(2, 0);
+    }
+    const double ucb1 = sc.expected_tokens(0, 1, true);
+    const double ucb15 = sc.expected_tokens(0, 15, true);
+    const double ucb_tree = sc.round_tokens(3, true);
+    check(ucb1 > 1.3 && ucb1 < 2.0 && ucb15 < 3.0 && ucb_tree < 4.0,
+          "5 pos-0 rejections keep 15-draft chain and tree UCB bounded (w1=" + std::to_string(ucb1) +
+              ", w15=" + std::to_string(ucb15) + ", tree=" + std::to_string(ucb_tree) + ")");
+
+    // 2) Two-drafter 2-in-flight (lag=1) workload from #80: drafter 0 high acceptance, drafter 1 rejected at pos 0.
+    const std::vector<int> w_both = {0, 1, 3, 5, 7, 15, 3, 7, 15};
+    const std::vector<int> d_both = {-1, 0, 0, 0, 0, 0, 1, 1, 1};
+    const std::vector<double> c_both = {6.3, 6.65, 8.5, 9.9, 10.7, 14.4, 9.5, 10.3, 11.5};
+    const std::vector<int> w_d0(w_both.begin(), w_both.begin() + 6);
+    const std::vector<int> d_d0(d_both.begin(), d_both.begin() + 6);
+    const std::vector<double> c_d0(c_both.begin(), c_both.begin() + 6);
+    const std::array<double, 15> p_d0 = {0.88, 0.85, 0.82, 0.80, 0.78, 0.75, 0.72, 0.70,
+                                         0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70};
+    const std::array<double, 15> p_d1_bad = {0.12, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50,
+                                             0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50};
+    const std::array<double, 15> p_d1_good = {0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78,
+                                              0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75};
+    auto sim_lag1 = [&](const std::vector<int>& ws, const std::vector<int>& ds, const std::vector<double>& cs,
+                        int rounds, int switch_at, uint64_t seed, int* d1_rounds, int* dd_pairs, int* d1_after) {
+      RoundChooser rc;
+      rc.configure(&ws, &ds, &cs, nullptr);
+      rc.begin(false, false, false);
+      decode_sim::Rng rng{seed};
+      std::vector<int32_t> tok = range(1, 32);
+      std::vector<std::pair<RoundChoice, int>> pending;
+      double tokens = 0.0, ms = 0.0;
+      int prev_d = -1;
+      *d1_rounds = *dd_pairs = *d1_after = 0;
+      for (int t = 0; t < rounds; ++t) {
+        const RoundChoice r = rc.next(tok, static_cast<int>(pending.size()));
+        if (r.drafter == 1) {
+          ++*d1_rounds;
+          if (prev_d == 1) ++*dd_pairs;
+        }
+        prev_d = r.drafter;
+        pending.push_back({r, t});
+        if (pending.size() > 1) {
+          const auto [done, t_done] = pending.front();
+          pending.erase(pending.begin());
+          int acc = 0;
+          if (done.drafter >= 0) {
+            const auto& probs = done.drafter == 0 ? p_d0 : (switch_at >= 0 && t_done >= switch_at ? p_d1_good : p_d1_bad);
+            while (acc < done.width && acc < 15 && rng.uniform() < probs[size_t(acc)]) ++acc;
+          }
+          rc.result(done, true, acc, tok, static_cast<int>(pending.size()), true);
+          tokens += acc + 1;
+          ms += cs[done.index];
+          if (done.drafter == 1 && switch_at >= 0 && t_done >= switch_at) ++*d1_after;
+        }
+      }
+      return tokens / ms * 1000.0;
+    };
+    int d1_cnt = 0, dd_cnt = 0, d1_after = 0, unused1 = 0, unused2 = 0, unused3 = 0;
+    const double tps_d0 = sim_lag1(w_d0, d_d0, c_d0, 4000, -1, 17, &unused1, &unused2, &unused3);
+    const double tps_both = sim_lag1(w_both, d_both, c_both, 4000, -1, 17, &d1_cnt, &dd_cnt, &d1_after);
+    const double d1_share = double(d1_cnt) / 4000.0;
+    const double dd_share = double(dd_cnt) / std::max(1, d1_cnt);
+    check(d1_share < 0.05 && dd_share < 0.05 && tps_both >= 0.96 * tps_d0,
+          "issue #80 (lag=1): poor drafter stays bounded without paired DD probes (D2=" +
+              std::to_string(d1_share * 100.0) + "%, DD=" + std::to_string(dd_share * 100.0) + "%, both=" +
+              std::to_string(tps_both) + " vs d0=" + std::to_string(tps_d0) + " tok/s)");
+
+    // 3) Regime switch (lag=1): drafter 1 recovers quickly once it becomes faster than drafter 0.
+    int sw_d1 = 0, sw_dd = 0, sw_after = 0;
+    const double tps_sw = sim_lag1(w_both, d_both, c_both, 2000, 1000, 29, &sw_d1, &sw_dd, &sw_after);
+    check(sw_after >= 750 && tps_sw > tps_d0,
+          "issue #80 regime switch (lag=1): drafter 1 takes over when it beats drafter 0 (" +
+              std::to_string(sw_after) + "/1000 after switch, " + std::to_string(tps_sw) + " tok/s)");
+
+    // 4) In-flight probe guard suppresses consecutive probes while one is pending, and releases cleanly on
+    //    unobserved results (!emitted, !learn, actual_width==0) so the drafter is never permanently locked out.
+    RoundChooser guard_rc;
+    guard_rc.configure(&w_both, &d_both, &c_both, nullptr);
+    guard_rc.begin(false, false, false);
+    const std::vector<int32_t> tok = range(1, 32);
+    // Prime both drafters: drafter 0 accepted, drafter 1 rejected at position 0.
+    for (int k = 0; k < 2; ++k) {
+      const RoundChoice r = guard_rc.next(tok, 0);
+      guard_rc.result(r, true, r.drafter == 0 ? r.width : 0, tok, 0, true);
+    }
+    // Advance until drafter 1 is probed again; while that probe is in flight (in_flight=1), next() must pick drafter 0.
+    RoundChoice probe{};
+    bool saw_probe = false;
+    for (int k = 0; k < 120; ++k) {
+      const RoundChoice r = guard_rc.next(tok, 0);
+      if (r.drafter == 1) {
+        probe = r;
+        saw_probe = true;
+        break;
+      }
+      guard_rc.result(r, true, 5, tok, 0, true);
+    }
+    const RoundChoice while_pending = guard_rc.next(tok, 1);
+    check(saw_probe && while_pending.drafter == 0,
+          "in-flight probe of drafter 1 suppresses a second consecutive probe (got drafter " +
+              std::to_string(while_pending.drafter) + ")");
+    // Release both in-flight rounds without learning (!emitted / !learn) and confirm drafter 1 can be probed again.
+    guard_rc.result(probe, false, 0, tok, 1, true);
+    guard_rc.result(while_pending, true, 0, tok, 0, false);
+    bool probed_again = false;
+    for (int k = 0; k < 120 && !probed_again; ++k) {
+      const RoundChoice r = guard_rc.next(tok, 0);
+      if (r.drafter == 1) probed_again = true;
+      guard_rc.result(r, true, r.drafter == 0 ? 5 : 0, tok, 0, true);
+    }
+    check(probed_again, "releasing unlearned/unemitted in-flight probes does not lock out a drafter");
   }
 
   return flyx::test::finish("chooser_test");

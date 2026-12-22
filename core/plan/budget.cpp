@@ -4,11 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <limits>
 
 #include "core/interfaces/memory_policy.h"
 #include "core/os/os.h"
-#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 namespace {
@@ -32,11 +30,6 @@ uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t o
   const uint64_t wanted =
       override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged, min_floor);
   return std::max(wanted, min_floor);
-}
-
-int64_t signed_device_room(uint64_t free, uint64_t reserve) {
-  constexpr uint64_t kMax = uint64_t(std::numeric_limits<int64_t>::max());
-  return free >= reserve ? int64_t(std::min(free - reserve, kMax)) : -int64_t(std::min(reserve - free, kMax));
 }
 
 bool wddm_device_memory(bool gpu_paged, uint64_t live_floor) { return gpu_paged || live_floor > 0; }
@@ -64,6 +57,13 @@ uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wd
 
 uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready) {
   return manifest_ready && size.unpaged_device > 0 ? size.unpaged_device : size.device;
+}
+
+uint64_t remaining_decode_pool_fragment_room(uint64_t frag_room, uint64_t live_paged_device,
+                                             uint64_t decode_budget) {
+  if (frag_room == 0 || decode_budget == 0 || live_paged_device <= decode_budget) return frag_room;
+  const uint64_t used_past_budget = live_paged_device - decode_budget;
+  return frag_room > used_past_budget ? frag_room - used_past_budget : 0;
 }
 
 uint64_t pending_session_bytes(int committed, int allocated, bool owner_taken, uint64_t first_bytes,
@@ -118,63 +118,6 @@ std::string held_note(const GpuHeld& h) {
 
 bool closable(const GpuHeld& h) {
   return h.others >= (h.runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
-}
-
-int copy_words(int head_dim, int bits) {
-  if (bits < 2 || bits > 4 || head_dim <= 0) return 0;
-  const int per = 16 / bits;
-  auto words = [per](int pairs, int lanes) {
-    const int own = pairs / per, left = pairs - own * per;
-    const int share = left ? per / left : 1;
-    return lanes * own + (left ? (lanes + share - 1) / share : 0);
-  };
-  return std::max(words(head_dim / 8, 4), words(head_dim / 16, 8));
-}
-
-namespace {
-
-uint64_t layer_copy_bytes(const flyx_state& st, int bits) {
-  const uint64_t words = uint64_t(copy_words(st.head_dim, bits));
-  return uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
-}
-
-}  // namespace
-
-bool drafter_reads_state(const flyx_model_desc& model, int state) {
-  for (int i = 0; i < model.n_blocks; ++i) {
-    if (model.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
-    const flyx_kv_shared_mtp_block& g = model.blocks[i].kv_shared_mtp;
-    for (int l = 0; l < g.layers; ++l) {
-      const int at = g.first_layer + 2 * l;  // its attention; + 1 its MLP
-      if (at < 0 || at >= model.n_blocks) continue;
-      if (const flyx_block& b = model.blocks[at]; b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state) return true;
-    }
-  }
-  return false;
-}
-
-bool tier_candidate_state(const flyx_model_desc& model, int state) {
-  if (state < 0 || state >= model.n_states) return false;
-  const flyx_state& st = model.states[state];
-  if (st.kind != FLYX_STATE_KV) return false;
-  bool indexed = false;  // a QSA layer's cache: its attention keeps an indexer (CUDA's KvSpec::sparse)
-  for (int i = 0; i < model.n_blocks && !indexed; ++i) {
-    const flyx_block& b = model.blocks[i];
-    indexed = b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state && b.attn.has_indexer != 0;
-  }
-  return kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, indexed, drafter_reads_state(model, state));
-}
-
-uint64_t copy_position_bytes(const flyx_model_desc& model, int bits, kv_storage::KvFormat kv_format) {
-  if (bits < 2 || bits > 4) return 0;
-  for (int i = 0; i < model.n_states; ++i) {
-    const flyx_state& st = model.states[i];
-    if (st.n_kv <= 0 || st.head_dim <= 0 || !tier_candidate_state(model, i)) continue;
-    // Only a cache in tiers has a copy, and only where copy_takes allows it (head dim <= 256).
-    if (!kv_storage::copy_takes(st.head_dim, kv_format)) continue;
-    return layer_copy_bytes(st, bits);
-  }
-  return 0;
 }
 
 }  // namespace flyx::plan

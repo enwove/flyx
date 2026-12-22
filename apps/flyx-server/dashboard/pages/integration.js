@@ -204,6 +204,8 @@ export function Integration({ active }) {
           <div class="body"><ul>${Li(String.raw`What came stays in the cache; loading the same name again goes on from there.`)}</ul></div></details>
         <details class="ep"><summary><span class="method get">GET / POST</span><span class="path">/v1/settings/network</span><span class="what">${t("Serve on local network")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
           <div class="body"><code>{"lan_access": true, "remote_manage": false}</code><p>${t("lan_access applies on restart; remote_manage applies immediately.")}</p></div></details>
+        <details class="ep"><summary><span class="method get">GET / POST</span><span class="path">/v1/settings/startup</span><span class="what">${t("Load the last model when flyx starts")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
+          <div class="body"><code>{"load_last": true}</code><p>${t("Started without a model, flyx loads the one it served last.")}</p></div></details>
         <details class="ep"><summary><span class="method get">GET</span><span class="path">/v1/hub/config</span><span class="what">${t("Hub mirror setting")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
           <div class="body"><ul>${Li(String.raw`Active Hugging Face endpoint (<code>endpoint</code>), default endpoint, <code>source</code> (<code>setting</code>, <code>HF_ENDPOINT</code>, or <code>default</code>), and <code>offline</code> flag.`)}</ul></div></details>
         <details class="ep"><summary><span class="method post">POST</span><span class="path">/v1/hub/config</span><span class="what">${t("Set the Hub mirror")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
@@ -342,7 +344,7 @@ export function Integration({ active }) {
           <tr><td><code>--no-spec</code>, <code>--no-lookup</code></td>${Td(String.raw`plain decoding; no drafts from the text where it repeats`)}</tr>
           <tr><td><code>--width N</code></td>${Td(String.raw`fix the model drafter's width at N, up to its maximum (default: chosen per round). Prompt lookup can still verify 15 drafts from earlier text. Use <code>--no-lookup</code> to disable it.`)}</tr>
           <tr><td><code>--draft-trees</code> / <code>--no-draft-trees</code></td>${Td(String.raw`drafters also propose trees`)}</tr>
-          <tr><td><code>--prefill-chunk N</code></td>${Td(String.raw`prompt rows per prefill pass (1024 to 4096 by free GPU memory; wider where the GPU's tuning table names it for the model, 8192 for gpt-oss on an RTX PRO 6000 or H100)`)}</tr>
+          <tr><td><code>--prefill-chunk N</code></td>${Td(String.raw`prompt rows per prefill pass (automatic when omitted, adjusted for backend alignment)`)}</tr>
           <tr><td><code>--backend cuda|cpu_ref</code></td>${Td(String.raw`the GPU, or the float64 reference; <code>CUDA_VISIBLE_DEVICES</code> picks the GPU`)}</tr>
           <tr><td><code>--backend-opt K=V</code></td>${Td(String.raw`a backend option, repeatable (also <code>FLYX_BACKEND_OPTIONS</code>)`)}</tr>
           <tr><td><code>--activations PREFILL[/DECODE]</code></td>${Td(String.raw`the inputs of prefill passes, then of decoding rounds (the same where /DECODE is left out): q8 (GGML blocks, their default: llama.cpp's); bf16, mxfp8, mxfp8/q8 (gpt-oss's MXFP4 experts: as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's decoding); nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says); exact (every format's own rounding)`)}</tr>

@@ -394,6 +394,34 @@ void fixed_weight_members() {
   }
 }
 
+// Gemma 4's E2B / E4B: the block that makes every layer's input runs right after the embedding and no weight layer
+// holds it.  The embedding's step ends before it and the first visit's begins at it, so it carves in that step's
+// workspace; the visits after it begin at their mixers.
+void per_layer_inputs_lead() {
+  Program p;
+  const int e = p.free_block(), q = p.free_block();
+  const int a0 = p.block(LayerPart::mixer), f0 = p.block(LayerPart::ffn);
+  const int a1 = p.block(LayerPart::mixer), f1 = p.block(LayerPart::ffn);
+  const int h = p.free_block();
+  const size_t embed = p.node(NodeKind::embed, e);
+  const size_t inputs = p.node(NodeKind::layer_lead, q);
+  const size_t first = p.run(a0);
+  p.run(f0);
+  const size_t second = p.run(a1);
+  const size_t last = p.run(f1);
+  const size_t head = p.node(NodeKind::head, h);
+  const StepPlan plan = plan_steps(p.nodes, block_weight_layers(p.blocks));
+  check(plan.error.empty() && plan.spans.size() == 4, "per-layer inputs: the embedding, two visits, the head");
+  if (plan.spans.size() != 4) return;
+  check(plan.spans[0].kind == FLYX_RES_STEP_EMBED && plan.spans[0].begin == embed && plan.spans[0].end == inputs,
+        "per-layer inputs: the embedding's step ends before them");
+  check(plan.spans[1].kind == FLYX_RES_STEP_LAYER && plan.spans[1].visit == 0 && plan.spans[1].begin == inputs &&
+            plan.spans[1].anchor == first && plan.span_of[inputs] == 1,
+        "per-layer inputs: in the first visit's step, whose anchor is the layer's mixer");
+  check(plan.spans[2].begin == second && plan.spans[2].end == last + 1 && plan.spans[3].begin == head,
+        "per-layer inputs: the next visit begins at its mixer");
+}
+
 // A lead joins a step only when the node right after it opens that step: otherwise it runs outside, as before.
 void leads_fall_back() {
   {
@@ -888,6 +916,7 @@ int main() {
   qwen4exp_spec_prefill_order();
   qwen4exp_tree_route();
   fixed_weight_members();
+  per_layer_inputs_lead();
   leads_fall_back();
   inkling_layers();
   qwen35_layers();

@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 138u
+#define FLYX_BACKEND_ABI_VERSION 139u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -784,7 +784,6 @@ typedef struct {
   int32_t has_out_norm;
   flyx_norm out_norm;
   int32_t out_scale;
-  int32_t expert_residency_step;  /* movable expert prefixes, 0: any exact prefix */
   /* the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
    * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
    *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
@@ -891,10 +890,11 @@ typedef enum {
 } flyx_node_kind;
 
 /* FLYX_NODE_RUN's arg1: a prefill pass that samples nothing skips the block, whose rows feed nothing but the head
- * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers).  The rows' residuals stay as the
- * block before left them, which is what a drafter's context of those rows reads (the sampled row's: every block's).
- * A backend may run it anyway (a pass that keeps a checkpoint inside it).  A pass that skips it saves no pre-head
- * vector for replay_head: its last row's residual is not the head's input. */
+ * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers), and one that samples may run it on
+ * its last rows alone.  The other rows' residuals stay as the block before left them, which is what a drafter's
+ * context of those rows reads (the sampled row's: every block's).  A backend may run it on every row anyway (a pass
+ * that keeps a checkpoint inside it).  A pass that skips it saves no pre-head vector for replay_head: its last row's
+ * residual is not the head's input. */
 #define FLYX_RUN_SAMPLED 1
 /* FLYX_NODE_TAP's arg1:
  *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
@@ -1077,19 +1077,14 @@ typedef struct {
   flyx_bus_interval copy_transitions, reference_transitions; /* one-time K/V staging inside decode */
 } flyx_bus_bill;
 
-/* The loaded plan's figures from the backend: which cold-expert
- * arithmetic the loaded model runs, the machine's rates for every candidate choice, and counters of what the loaded
- * choice did.  Rates in bytes/s, 0 where not measured; counters accumulate from the load (the engine takes their
- * differences over a request). */
+/* The loaded plan's figures from the backend: which cold-expert arithmetic the loaded model runs and the machine's
+ * rates for every candidate choice.  Rates in bytes/s, 0 where not measured. */
 typedef struct {
   int32_t cpu_threads, pad0;
   double gpu_read, cpu_read; /* simultaneous; point 0: the GPU alone (cpu_threads 0) */
 } flyx_ddr_point;
 #define FLYX_MAX_DDR_POINTS 8
 typedef struct {
-  uint64_t machine;      /* the rates' machine identity (GPU, PCI slot, driver, CPU, threads): keys a calibration */
-  int32_t choice;        /* nonzero: routed experts are offloaded where the cold path, rounds and order apply */
-  int32_t path;          /* the loaded cold path: 1 mapped, 2 hybrid, 3 the CPU path (0: none offloaded) */
   int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
   int32_t exact_situ;
@@ -1099,23 +1094,6 @@ typedef struct {
   double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
   double hybrid_dot[3];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
   flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
-  double resident;       /* resident experts a layer, mean over the offloaded layers */
-  /* Decode rounds since load: routed (row, expert) pairs, the cold ones among them; the CPU path's cold seconds and
-   * bytes. */
-  uint64_t decode_pairs, decode_cold, cpu_cold_bytes;
-  double cpu_cold_seconds;
-  /* What a switch of the cold path in this process would redo, as this load and its requests timed it (the switch's
-   * cost): round graphs captured and their seconds; the CPU path's worker pool start, its expert exchanges (placed
-   * from the decode profile at load, moved between requests) and their seconds; the mapped path's page
-   * redistributions past the load's and their seconds. */
-  uint64_t graph_captures, exchanges, redistributed_pages;
-  double capture_seconds, pool_start_seconds, exchange_seconds, redistribute_seconds;
-  /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
-   * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
-  uint64_t decode_cold_cpu_path;
-  /* the hybrid's mode now (1 gate|up, 2 whole pairs; 0 where the path is not the hybrid), for
-   * rounds of fewer rows than a wide round and for wide ones (the online take may choose it per row class). */
-  int32_t hybrid_mode, hybrid_mode_wide;
   /* measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
   double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
@@ -1304,24 +1282,24 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_STRATA_INHERIT 0
 #define FLYX_STRATA_AT_ZERO (-1)
 #define FLYX_STRATA_ADVISE (-2)
-/* paged_kv: the model's single-sequence paged K/V slots (CUDA: the resource plan's per-visit kv_exact,
- * kv_draft and recurrent_state objects, which at most one live sequence binds, its owner).  Values past OWNER are
- * refused (seq_new_in, seq_size, seq_kv_geometry: -1).
- *   FLYX_PAGED_KV_LIVE (0): the slots where nobody holds them now (no owner, no build in flight),
- *     else the sequence's own memory; seq_size prices whichever of the two a seq_new_in now would take.
- *   FLYX_PAGED_KV_OFF (1): never the slots: every cache in the sequence's own memory or tiers (the non-owner's cost).
- *   FLYX_PAGED_KV_OWNER (2): the slots, required.  seq_size and seq_kv_geometry price a build that finds them free
- *     (an owner or a build in flight changes nothing there: the owner's cost); seq_new_in claims them and returns
- *     FLYX_ERR_BUSY while an owner or another build holds them, never building in its own memory instead.  It binds
- *     the slots' objects that exist (flyx_seq_size::paged says whether any did); where the backend has no slots (no
- *     resource plan made them, or a backend without paging) there is nothing to claim or be busy over, and it builds
- *     as LIVE does there.
+/* paged_kv: the paged K/V slots (CUDA: the resource plan's per-visit kv_exact, kv_draft and recurrent_state objects,
+ * the load template's, of which each session_id has its own set in the shared pools).  Quotes (seq_size,
+ * seq_kv_geometry) price the template, however many sessions are live.  Values past OWNER are refused (seq_new_in,
+ * seq_size, seq_kv_geometry: -1).
+ *   FLYX_PAGED_KV_LIVE (0): a sizing outside any session (the load's, a request's estimate): the slots where the model
+ *     has them now, each cache's in the layout the resource plan states.  seq_new_in builds in the sequence's own
+ *     memory, as OFF.
+ *   FLYX_PAGED_KV_OFF (1): never the slots: every cache in the sequence's own memory or tiers.
+ *   FLYX_PAGED_KV_OWNER (2): a session's.  seq_size and seq_kv_geometry price a build that binds the slots in the
+ *     layout's own geometry; seq_new_in binds the set of its session_id, which must be nonzero where the model has
+ *     slots (else -1: nothing made).  It binds the slots' objects that exist (flyx_seq_size::paged says whether any
+ *     did); where the backend has no slots (no resource plan made them, or a backend without paging) it builds in its
+ *     own memory.
  * A capture-only sequence (the round graphs' count) never takes the slots. */
 #define FLYX_PAGED_KV_LIVE 0
 #define FLYX_PAGED_KV_OFF 1
 #define FLYX_PAGED_KV_OWNER 2
-/* With a nonzero session_id each sequence binds its own state in the shared pools.
- * LIVE/OFF/anonymous OWNER remain for unscoped backend probes only. */
+/* What every live session is quoted and built with. */
 #define FLYX_PAGED_KV_SESSION FLYX_PAGED_KV_OWNER
 typedef struct {
   int32_t max_ctx;
@@ -1338,8 +1316,8 @@ typedef struct {
   const int32_t* device_positions_per_cache;
   int32_t n_copy_host;
   const int32_t* copy_host_per_cache;
-  int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE, as a layout written before the field) */
-  uint64_t session_id; /* 0 for the load template and anonymous probes, nonzero for live scoped sessions */
+  int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE) */
+  uint64_t session_id; /* 0 for the load template and sequences that bind no slots, nonzero for live sessions */
   int64_t demand_end; /* seq_size only: quote demand_device at this token end (0 = full capacity). */
 } flyx_seq_layout;
 
@@ -1463,65 +1441,22 @@ typedef struct {
  * (an engine that does not know it treats it as any other error).  CUDA makes
  * seq_size's counting sequence (seq_new_capture, for the round graphs' size)
  * the same way, and seq_size returns that sequence's host refusal as any other
- * error (-1), not FLYX_ERR_HOST_OOM.  FLYX_ERR_BUSY (-5, ABI 113): seq_new_in
- * of a FLYX_PAGED_KV_OWNER layout while another sequence owns the paged K/V
- * slots or another build holds them: nothing was made, and the call may be
- * repeated once they are given back (seq_free of the owner, or that build's
- * end); no other call returns it. */
+ * error (-1), not FLYX_ERR_HOST_OOM. */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
-#define FLYX_ERR_BUSY (-5)
 
 /* narrow startup measurement probe result (event overhead and PCIe/HBM bandwidth). */
 typedef struct {
   int32_t ok;
-  int32_t vram_skipped;
   double min_ms;
   double max_ms;
-  int32_t sample_count;
   char error[192];
 } flyx_startup_point_result;
 
-/* Optional model abilities. Zero is an unavailable placement or an empty path set. */
-enum flyx_placement_granularity {
-  FLYX_PLACEMENT_NONE = 0,
-  FLYX_PLACEMENT_LAYER_SUFFIX,
-  FLYX_PLACEMENT_EXPERT,
-  FLYX_PLACEMENT_EXPERT_PAGE,
-  FLYX_PLACEMENT_TABLE,
-};
-enum flyx_nonresident_path {
-  FLYX_PATH_LAYER_RING = 1u << 0,
-  FLYX_PATH_GPU_READS_RAM = 1u << 1,
-  FLYX_PATH_GPU_AND_CPU = 1u << 2,
-  FLYX_PATH_CPU = 1u << 3,
-};
+/* What the loaded model can do on its device (backend_abilities). */
 typedef struct {
-  int32_t can_place_at_load, load_granularity;
-  int32_t can_move_at_runtime, move_granularity;
-  uint32_t nonresident_paths; /* flyx_nonresident_path bits */
-} flyx_item_abilities;
-
-typedef struct {
-  flyx_item_abilities dense_layer, routed_expert, embed, head;
-  uint64_t routed_expert_page_bytes; /* CUDA VMM granularity when move_granularity is EXPERT_PAGE */
-  int32_t per_layer_expert_counts; /* set_expert_residency accepts independent layer counts */
-  uint32_t orders; /* bits indexed by flyx_program_order, excluding AUTO */
-  int32_t layer_by_layer_sub_pass_rows; /* configured sub-pass maximum; zero if unavailable */
   int32_t prefill_launch_rows; /* device/kernel limit on a single launch before workspace or context */
-  int32_t max_pass_by_pass_rows; /* contiguous workspace widths from 1 through this width; zero if unknown or none */
-  int32_t max_layer_by_layer_rows; /* group widths above sub_pass_rows through this width */
-  int32_t n_graph_widths;
-  int32_t graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths of lowered, graph-eligible round plans */
-  int32_t n_captured_graph_widths;
-  int32_t captured_graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths with a successful graph capture recorded */
-  int32_t n_prefill_widths;
-  /* Sorted measurement ladder for the backend's launch widths, independent of workspace fit. */
-  int32_t prefill_widths[2 * 24 + FLYX_MAX_WIDE_ROWS + 1];
-  /* Nonzero: a layer whose experts the load kept wholly resident cannot
-   * give them up through set_expert_residency_layers (it refuses before moving a page). */
-  int32_t whole_layer_experts_fixed;
 } flyx_backend_abilities;
 
 /* manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */
@@ -1903,8 +1838,8 @@ typedef struct flyx_backend_api {
    * Waits for the device; 0, or negative on error. */
   int (*logits)(flyx_seq* s, int32_t row, float* out);
   /* seq_new and sizing for a layout of the K/V caches; seq_new(m, n) is the layout
-   * {n, n, FLYX_KV_READ_ALL}.  The layout's paged_kv says whether it takes the paged K/V slots: seq_new_in
-   * of OWNER returns FLYX_ERR_BUSY while they are held; seq_size prices OWNER as if they were free. */
+   * {n, n, FLYX_KV_READ_ALL}, in its own memory.  The layout's paged_kv says whether it takes the paged K/V slots:
+   * only a FLYX_PAGED_KV_OWNER build does. */
   int (*seq_new_in)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
   int (*seq_size)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
   /* A sequence's round graphs (flyx_graph_stats); NULL, or non-zero: the backend keeps none. */
@@ -1991,7 +1926,7 @@ typedef struct flyx_backend_api {
   int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
   int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h, 2=d2d HBM*/, int32_t pinned /*1=pinned, 0=pageable*/,
                               uint64_t bytes, int32_t repeats, flyx_startup_point_result* out);
-  /* Optional read-only queries. Query after lowering round plans to see their graph widths. */
+  /* Optional, read-only. */
   int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
   /* explicit resource-plan operations. All four are set
    * together (or all NULL on backends without manifest execution). Returns 0 on success, negative on error. */
@@ -2103,11 +2038,6 @@ static inline int flyx_backend_query_abilities(const flyx_backend_api* api, flyx
   const flyx_backend_abilities empty = {0};
   *out = empty;
   if (!flyx_backend_abi_compatible(api) || !api->name || strcmp(api->name, "cpu_ref") != 0) return 1;
-  out->dense_layer.nonresident_paths = FLYX_PATH_CPU;
-  out->routed_expert.nonresident_paths = FLYX_PATH_CPU;
-  out->embed.nonresident_paths = FLYX_PATH_CPU;
-  out->head.nonresident_paths = FLYX_PATH_CPU;
-  out->orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   out->prefill_launch_rows = INT32_MAX - FLYX_MAX_ROWS;
   return 0;
 }

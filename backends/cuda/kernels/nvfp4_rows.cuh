@@ -32,24 +32,6 @@ __device__ __forceinline__ uint32_t f32x8_to_e2m1x8_hw(float a0, float a1, float
   return w & ~(0x88888888u & ~(nz << 3));
 }
 
-__device__ __forceinline__ void e2m1x8_to_f32x8_hw(uint32_t w, float out[8]) {
-  uint32_t h0, h1, h2, h3;
-  asm("{ .reg .b8 b0, b1, b2, b3;\n"
-      "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-      "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-      "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-      "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-      "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
-      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
-      : "r"(w));
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
-  const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
-  out[0] = f0.x, out[1] = f0.y, out[2] = f1.x, out[3] = f1.y;
-  out[4] = f2.x, out[5] = f2.y, out[6] = f3.x, out[7] = f3.y;
-}
-
 __device__ __forceinline__ uint16_t f32x4_to_e2m1x4_hw(float a0, float a1, float a2, float a3) {
   uint16_t w;
   asm("{ .reg .b8 r0, r1;\n"
@@ -100,14 +82,16 @@ __device__ __forceinline__ float4 load_quant4(const InT* row, int i) {
   }
 }
 
-// Coalesced single-pass NVFP4 activation quantizer for 16B-aligned rows with K % 128 == 0 and K <= WPR * MAX_ITERS *
-// 128: WPR warps a row, ROWS_PER_CTA rows a block, each warp's chunks of 128 values held in registers between the row
-// maximum and the rounding (one read of the row).  4 consecutive lanes share one 16-float NVFP4 block, reading 512
-// contiguous bytes per warp per iteration, reducing block/row amax via warp shuffles (and, WPR > 1, shared memory), and
-// writing 64 contiguous bytes of packed e2m1 codes per warp.  Planes: codes [TERMS][rows][K/2], scales
-// [TERMS][rows][K/16], inv [rows]; the first term's bytes are k_moe_quant_a4's and quantize_rows_nvfp4's (gemm_w4a4.cu)
-// bit for bit.  InT = bf16 reads 256 bytes per warp per iteration (uint2 per lane) and converts each bf16 exactly to
-// float32 first.
+// Coalesced single-pass NVFP4 activation quantizer for 4-value-aligned rows (16B for float, 8B for bf16) with
+// K % 16 == 0 and K <= WPR * MAX_ITERS * 128: WPR warps a row, ROWS_PER_CTA rows a block, each warp's chunks of up to
+// 128 values held in registers between the row maximum and the rounding (one read of the row).  4 consecutive lanes
+// share one 16-float NVFP4 block, reading up to 512 contiguous bytes per warp per iteration, reducing block/row amax via
+// warp shuffles (and, WPR > 1, shared memory), and writing up to 64 contiguous bytes of packed e2m1 codes per warp
+// (predicating only the global loads/stores on vec < K / 4 so warp-wide shuffles never diverge on a partial last
+// chunk).  Planes: codes [TERMS][rows][K/2], scales [TERMS][rows][K/16], inv [rows]; the first term's bytes are
+// quantize_rows_nvfp4's (gemm_w4a4.cu), TERMS 2's second term the same rounding of what the first leaves under the
+// same row scale.  InT = bf16 reads up to 256 bytes per warp per iteration (uint2 per lane) and converts each bf16
+// exactly to float32 first.
 template <int TERMS, int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float>
 __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     k_nvfp4_rows_coalesced(const InT* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,
@@ -120,7 +104,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   const int w = warp_in_cta - local_r * WPR;
   const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
   const int g = lane >> 2, t = lane & 3;
-  const int chunks = K >> 7;  // K / 128 (each warp handles 128 values = 8 blocks per iter)
+  const int chunks = (K + 127) >> 7;  // ceil(K / 128) (each warp handles up to 128 values = 8 blocks per iter)
+  const int k_vecs = K >> 2;          // K / 4 (each lane handles 4 values)
 
   float4 vals[MAX_ITERS];
   float bmax[MAX_ITERS];
@@ -130,7 +115,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   for (int it = 0; it < MAX_ITERS; ++it) {
     const int ch = w + it * WPR;
     if (r < rows && ch < chunks) {
-      const float4 f = load_quant4<InT>(xr, ch * 32 + lane);
+      const int vec = ch * 32 + lane;
+      const float4 f = (vec < k_vecs) ? load_quant4<InT>(xr, vec) : make_float4(0.f, 0.f, 0.f, 0.f);
       vals[it] = f;
       float bm = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
       bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
@@ -166,11 +152,15 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   for (int it = 0; it < MAX_ITERS; ++it) {
     const int ch = w + it * WPR;
     if (ch >= chunks) break;
+    const int vec = ch * 32 + lane;
+    const bool live = vec < k_vecs;
     const float4 f = vals[it];
     const Nvfp4Block blk = nvfp4_block(bmax[it], gs);
     const uint16_t c4 = nvfp4_codes4(f.x, f.y, f.z, f.w, blk.fac);
-    q1_out[ch * 32 + lane] = c4;
-    if (t == 0) s1_out[ch * 8 + g] = blk.sc;
+    if (live) {
+      q1_out[vec] = c4;
+      if (t == 0) s1_out[ch * 8 + g] = blk.sc;
+    }
 
     if constexpr (TERMS == 2) {
       const float sv = blk.sv;
@@ -185,9 +175,12 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
       rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
       const uint8_t sc2 = nvfp4_block_scale(rmax, 1.f);
       const float sv2 = e4m3_to_float(sc2), fac2 = sv2 > 0.f ? __fdiv_rn(1.f, sv2) : 0.f;
-      q2_out[ch * 32 + lane] = f32x4_to_e2m1x4_hw(__fmul_rn(r0, fac2), __fmul_rn(r1, fac2), __fmul_rn(r2, fac2),
-                                                  __fmul_rn(r3, fac2));
-      if (t == 0) s2_out[ch * 8 + g] = sc2;
+      const uint16_t c4_2 = f32x4_to_e2m1x4_hw(__fmul_rn(r0, fac2), __fmul_rn(r1, fac2), __fmul_rn(r2, fac2),
+                                               __fmul_rn(r3, fac2));
+      if (live) {
+        q2_out[vec] = c4_2;
+        if (t == 0) s2_out[ch * 8 + g] = sc2;
+      }
     }
   }
 }

@@ -1,21 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The unified prefill pass list (core/plan/prefill_passes.h): absolute positions, cuts kept or ending a pass, seq_limits
-// read only where needed, explicit and backend caps, long passes past a fresh prefill's last cut, the cover checked
-// whole, the schedule's epoch, the pass projection keeping the source walk, and the same passes as the unified
+// read only where needed, explicit and backend caps, a fresh prefill's long passes and the passes from any position
+// that follow them (FreshPasses), the cover checked whole, the schedule's epoch, and the same passes as the unified
 // prefill's own split before it was shared (pure CPU, no CUDA).
 #include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "core/plan/prefill_passes.h"
-#include "core/plan/unified_planner.h"
-#include "core/session/session.h"
 #include "flyx/backend_abi.h"
 
 namespace {
@@ -55,12 +52,14 @@ PrefillPassInputs inputs(int64_t begin, int64_t end, int align = 1, int base = 0
   return in;
 }
 
-// FreshPasses as Generation::fresh_passes() derives them from a prompt's checkpoints.
-void fresh_from(PrefillPassInputs* in, int64_t last_checkpoint, int64_t n) {
-  in->fresh_cut = last_checkpoint;
-  in->fresh_last = (in->align == 1 && in->base_chunk > FLYX_MAX_ROWS)
-                       ? last_checkpoint + (n - 1 - last_checkpoint) / in->base_chunk * in->base_chunk
-                       : -1;
+// FreshPasses as Generation::fresh_passes() makes them at alignment 1: passes of `width` rows, restarting at
+// `restarts` (a backend that keeps no state inside a pass: the prompt's cuts).
+FreshPasses fresh_of(int64_t n, int width, std::initializer_list<int64_t> restarts = {}) {
+  FreshPasses f;
+  f.n = n;
+  f.width = width > FLYX_MAX_ROWS ? width : 0;
+  for (const int64_t at : restarts) CHECK(f.add_restart(at));
+  return f;
 }
 
 struct Counted {
@@ -110,7 +109,7 @@ void test_cut_3000() {
   for (const bool fresh : {false, true}) {
     PrefillPassInputs in = inputs(0, 10000, 1, 4096);
     CHECK(in.add_cut(3000));
-    if (fresh) fresh_from(&in, 3000, 10000);  // last pass at 7,096: 2,904 rows, longer than a round's
+    if (fresh) in.fresh = fresh_of(10000, 4096, {3000});  // from 3,000 passes longer than a round's: 4,096, 2,904
     Counted lim;
     PrefillPassSplit s;
     CHECK(make_ok(in, shape(10000, 4096), &s, lim.reader()));
@@ -240,7 +239,7 @@ void test_every_cut_kept() {
   auto of = [](int64_t begin, int64_t n, std::initializer_list<int64_t> cuts, int base, int lag) {
     PrefillPassInputs in = inputs(begin, n, 1, base);
     in.prefill_snapshot = in.keeps_any = true;
-    in.fresh_last = n - kLong;
+    in.fresh = fresh_of(n, base);
     in.limits = PrefillPassLimits{INT32_MAX, lag};
     for (const int64_t c : cuts) CHECK(in.add_cut(c));
     PrefillPassSplit s;
@@ -263,7 +262,7 @@ void test_every_cut_kept() {
     const int base = 33 + int(rng() % 4096), lag = FLYX_MAX_ROWS + int(rng() % 4096);
     PrefillPassInputs in = inputs(begin, n, 1, base);
     in.prefill_snapshot = in.keeps_any = true;
-    in.fresh_last = n - kLong;
+    in.fresh = fresh_of(n, base);
     in.limits = PrefillPassLimits{INT32_MAX, lag};
     std::vector<int64_t> cuts;
     for (int k = int(rng() % 5); k > 0; --k) cuts.push_back(begin + 1 + int64_t(rng() % uint32_t(n - begin)));
@@ -288,7 +287,8 @@ void test_every_cut_kept() {
 // The last pass of a round's rows or fewer, and a layer-major pass narrower than its sub-batch running pass-major.
 void test_short_tail() {
   PrefillPassInputs in = inputs(0, 4100, 1, 4096);
-  fresh_from(&in, 0, 4100);  // the fresh prefill's own last pass is 4 rows: no long-pass rule
+  CHECK(in.add_cut(4096));
+  in.fresh = fresh_of(4100, 4096, {4096});  // the fresh prefill's own last pass is 4 rows, after a cut
   PrefillPassSplit s;
   CHECK(make_ok(in, shape(4100, 4096, ManifestOrder::layer_by_layer, 1024), &s));
   auto ps = all(s);
@@ -297,21 +297,155 @@ void test_short_tail() {
   CHECK(ps.size() == 2 && ps[1].order == ManifestOrder::pass_by_pass && ps[1].sub_rows == 0 && ps[1].last);
   const HandPlanShape tail = prefill_pass_shape(ps[1]);
   CHECK(tail.rows == 4 && tail.pass_rows == 4 && tail.order == ManifestOrder::pass_by_pass && tail.sub_rows == 0);
+  // Without the cut, every pass of the fresh prefill is longer than a round's rows: [4083, 17].
+  PrefillPassInputs whole = inputs(0, 4100, 1, 4096);
+  whole.fresh = fresh_of(4100, 4096);
+  CHECK(whole.fresh.round_tail() < 0 && make_ok(whole, shape(4100, 4096), &s));
+  CHECK((rows_of(all(s)) == std::vector<int>{4083, 17}));
 
-  // Past a fresh prefill's last cut whose last pass is longer than a round's rows, no pass is a round's rows or
-  // fewer: [4096, 14] becomes [4093, 17] (Session::first_long_pass).
+  // From inside it, no pass is a round's rows or fewer: [4096, 14] becomes [4093, 17] (first_long_pass).
   PrefillPassInputs fl = inputs(4140, 8250, 1, 4096);
-  fresh_from(&fl, 0, 8250);  // its last pass starts at 8,192: 58 rows
-  CHECK(fl.fresh_last == 8192);
+  fl.fresh = fresh_of(8250, 4096);
+  CHECK(fl.fresh.long_end(4140) == 8250 && fl.fresh.runs_from(4140));
   CHECK(make_ok(fl, shape(4110, 4096), &s));
   ps = all(s);
   CHECK((rows_of(ps) == std::vector<int>{4093, 17}));
   CHECK((pos_of(ps) == std::vector<int64_t>{4140, 8233}));
-  CHECK(Session::first_long_pass(4110, 4096) == 4093);
+  CHECK(first_long_pass(4110, 4096) == 4093);
+  // One whose last pass is a round's rows or fewer (a cut 8 rows before the end): the long passes end where that pass
+  // starts, and it is run alone.
+  PrefillPassInputs rt = inputs(4140, 8200, 1, 4096);
+  CHECK(rt.add_cut(8192));
+  rt.fresh = fresh_of(8200, 4096, {8192});
+  CHECK(rt.fresh.round_tail() == 8192 && rt.fresh.long_end(4140) == 8192);
+  CHECK(make_ok(rt, shape(4060, 4096), &s));
+  CHECK((rows_of(all(s)) == std::vector<int>{4052, 8}));
+
   PrefillPassInputs plain = fl;
-  plain.fresh_last = -1;
+  plain.fresh = {};
   CHECK(make_ok(plain, shape(4110, 4096), &s));
   CHECK((rows_of(all(s)) == std::vector<int>{4096, 14}));
+}
+
+// first_long_pass against every split: for each width of 17 to 160 rows and up to 700 rows, it gives a first pass
+// exactly where some passes of 17 rows to a width each hold the rows, one that leaves rows such passes still hold, and
+// the longest such pass.
+void test_first_long_pass() {
+  const int least = FLYX_MAX_ROWS + 1, most_rows = 700;
+  int wrong = 0;
+  for (int width = least; width <= 160; ++width) {
+    std::vector<char> fits(size_t(most_rows) + 1, 0);  // fits[r]: r rows go in such passes (0 rows: none needed)
+    fits[0] = 1;
+    for (int r = least; r <= most_rows; ++r)
+      for (int p = least; p <= std::min(width, r) && !fits[size_t(r)]; ++p) fits[size_t(r)] = fits[size_t(r - p)];
+    for (int r = 0; r <= most_rows; ++r) {
+      int longest = 0;
+      for (int p = least; p <= std::min(width, r); ++p)
+        if (fits[size_t(r - p)]) longest = p;
+      if (first_long_pass(r, width) != (r > 0 && fits[size_t(r)] ? longest : 0) && wrong++ == 0)
+        std::fprintf(stderr, "  %d rows in passes of %d: %d, not %d\n", r, width, first_long_pass(r, width), longest);
+    }
+  }
+  CHECK(wrong == 0);
+  CHECK(first_long_pass(33, 32) == 0 && first_long_pass(65, 32) == 31 && first_long_pass(34, 32) == 17);
+  CHECK(first_long_pass(140, 128) == 123 && first_long_pass(16, 128) == 0 && first_long_pass(40, 16) == 0);
+}
+
+// Whether `rows` rows split into passes each of more than a round's rows and at most `width`.
+bool splits_long(int rows, int width) {
+  std::vector<char> can(size_t(rows) + 1, 0);
+  can[0] = 1;
+  for (int r = 1; r <= rows; ++r)
+    for (int p = FLYX_MAX_ROWS + 1; p <= std::min(r, width) && !can[size_t(r)]; ++p)
+      can[size_t(r)] = can[size_t(r - p)];
+  return can[size_t(rows)] != 0;
+}
+
+// FreshPasses against every split, for prompts of up to 140 rows, widths of 17 to 80 and up to two restarts.  The rows
+// its fresh prefill computes in a round's pass are those of a stretch that splits into no passes longer than a round's
+// rows within the width, its grid's last pass (or the whole stretch, of a round's rows or fewer).  runs_from(pos) holds
+// exactly where passes from pos, none over a restart and none wider than the width, can give each row its class; and
+// where it holds, the split's own passes from pos do, at the map's width and wider (joined passes), and none crosses a
+// restart.
+void test_fresh_passes_every_split() {
+  std::mt19937 rng(20261222);
+  int positions = 0, served = 0;
+  for (int iter = 0; iter < 4000; ++iter) {
+    const int n = 1 + int(rng() % 140), width = FLYX_MAX_ROWS + 1 + int(rng() % 64);
+    FreshPasses f;
+    f.n = n;
+    f.width = width;
+    std::vector<int64_t> at;
+    for (int k = int(rng() % 3); k > 0; --k) at.push_back(1 + int64_t(rng() % uint32_t(n)));
+    std::sort(at.begin(), at.end());
+    for (const int64_t a : at) f.add_restart(a);
+    std::vector<int64_t> bounds = {0};
+    for (int i = 0; i < f.restarts; ++i) bounds.push_back(f.restart[size_t(i)]);
+    bounds.push_back(n);
+    std::vector<char> round(size_t(n), 0);
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+      const int s = int(bounds[i]), e = int(bounds[i + 1]);
+      if (splits_long(e - s, width)) continue;
+      for (int r = s + (e - s - 1) / width * width; r < e; ++r) round[size_t(r)] = 1;
+      CHECK(e - (s + (e - s - 1) / width * width) <= FLYX_MAX_ROWS);
+    }
+    int64_t first = n;
+    for (int r = n - 1; r >= 0; --r)
+      if (round[size_t(r)]) first = r;
+    CHECK(f.first_round(0) == first);
+    for (int r = 0; r < n; ++r) CHECK((r >= f.long_end(r)) == (round[size_t(r)] != 0));
+    CHECK(f.round_tail() == (n > 0 && round[size_t(n - 1)] ? f.long_end(n - 1) : -1));
+    // Whether passes from each position, none over a restart, give every row its class: from the end back.
+    std::vector<int> rounds_before(size_t(n) + 1, 0);
+    for (int r = 0; r < n; ++r) rounds_before[size_t(r) + 1] = rounds_before[size_t(r)] + round[size_t(r)];
+    std::vector<char> reaches(size_t(n) + 1, 0);
+    reaches[size_t(n)] = 1;
+    for (int a = n - 1; a >= 0; --a) {
+      const int64_t stop = std::min<int64_t>(f.stretch_end(a), a + std::max(width, FLYX_MAX_ROWS));
+      for (int64_t b = a + 1; b <= stop && !reaches[size_t(a)]; ++b) {
+        const int in_round = rounds_before[size_t(b)] - rounds_before[size_t(a)];
+        const bool same = b - a <= FLYX_MAX_ROWS ? in_round == b - a : in_round == 0;
+        reaches[size_t(a)] = same && reaches[size_t(b)];
+      }
+    }
+    for (int pos = 0; pos <= n; ++pos) {
+      ++positions;
+      CHECK(f.runs_from(pos) == (reaches[size_t(pos)] != 0));
+      if (!f.runs_from(pos) || pos == n) continue;
+      ++served;
+      for (const int split_width : {width, width * 3}) {
+        PrefillPassInputs in = inputs(pos, n, 1, width);
+        in.fresh = f;
+        in.limits = PrefillPassLimits{INT32_MAX, 0};
+        for (const int64_t a : at)
+          if (a > pos) in.add_cut(a);
+        PrefillPassSplit s;
+        CHECK(make_ok(in, shape(n - pos, split_width), &s));
+        bool ok = true;
+        for (const PrefillPass& p : all(s)) {
+          ok = ok && p.end() <= f.stretch_end(p.pos);
+          for (int64_t r = p.pos; r < p.end(); ++r) ok = ok && (round[size_t(r)] != 0) == (p.rows <= FLYX_MAX_ROWS);
+        }
+        if (!ok)
+          std::fprintf(stderr, "  n=%d width=%d pos=%d split=%d restarts=%d\n", n, width, pos, split_width, f.restarts);
+        CHECK(ok);
+      }
+    }
+  }
+  CHECK(positions > 100000 && served > positions / 4);
+  // A rollback 10 rows before a cut whose fresh pass is 40 rows long would run those 10 as a round: it goes back to 17
+  // rows before it.
+  const FreshPasses two = fresh_of(145, 64, {100, 140});
+  CHECK(!two.runs_from(130) && two.runs_from(123) && two.runs_from(100) && two.runs_from(142));
+  CHECK(two.first_round(0) == 140 && two.round_tail() == 140 && two.long_end(130) == 140);
+  // Two cuts 5 rows apart: those rows a round's, the prompt's last pass not.
+  const FreshPasses near = fresh_of(200, 64, {120, 125});
+  CHECK(near.first_round(0) == 120 && near.long_end(122) == 120 && near.runs_from(122) && near.round_tail() < 0);
+  // Passes of 20 rows: 50 split into none longer than a round's; the grid's last 10 are a round's.
+  const FreshPasses by20 = fresh_of(50, 20);
+  CHECK(by20.round_tail() == 40 && !by20.runs_from(35) && by20.runs_from(23) && !by20.runs_from(24));
+  const FreshPasses none = fresh_of(50, 16, {30});
+  CHECK(none.width == 0 && none.round_tail() < 0 && none.first_round(0) == 50 && none.runs_from(35));
 }
 
 // --prefill-chunk and seq_limits' max_rows (read only past the base pass).
@@ -465,47 +599,9 @@ void test_schedule_epoch() {
   CHECK(sched.next(&p) && p.pos == 3000 && p.rows == 4096 && p.index == 0);
 }
 
-// The pass's plan keeps the source walk whole; only the shape changes (the allocator's shape-change signal: the pass's
-// manifest request no longer equals the source's manifest_req).
-void test_projection_keeps_source_walk() {
-  UnifiedPlan solved;
-  solved.ok = true;
-  solved.cache_hit = true;
-  solved.layout_hash = 0xABCD;
-  solved.shape = shape(10000, 4096, ManifestOrder::layer_by_layer, 1024);
-  solved.walk_plan.keep = {Keep::resident, Keep::streamed, Keep::host_read};
-  solved.walk_plan.host_pageable = {0, 1, 0};
-  solved.walk_plan.pull_ahead = 3;
-  solved.walk_result.h2d_total = 12345;
-  solved.manifest = std::make_shared<const interfaces::ResourceManifest>();
-  solved.manifest_req.rows = 4096;
-  solved.manifest_req.pass_rows = 4096;
-  solved.manifest_req.pos_begin = 0;
-  solved.resident_keys = {1, 2};
-
-  PrefillPassInputs in = inputs(0, 10000, 1, 4096);
-  CHECK(in.add_cut(3000));
-  PrefillPassSplit s;
-  CHECK(make_ok(in, solved.shape, &s));
-  const auto ps = all(s);
-  CHECK(ps.size() == 3);
-  if (ps.size() != 3) return;
-  const UnifiedPlan p0 = project_prefill_pass(solved, ps[0]);
-  CHECK(!p0.cache_hit && p0.ok);
-  CHECK(p0.shape.rows == 3000 && p0.shape.pass_rows == 3000);
-  CHECK(p0.shape.order == ManifestOrder::layer_by_layer && p0.shape.sub_rows == 1024);
-  CHECK(p0.walk_plan.keep == solved.walk_plan.keep);
-  CHECK(p0.walk_plan.host_pageable == solved.walk_plan.host_pageable && p0.walk_plan.pull_ahead == 3);
-  CHECK(p0.walk_result.h2d_total == 12345);
-  CHECK(p0.manifest == solved.manifest && p0.layout_hash == 0xABCD);
-  CHECK(p0.manifest_req.rows == 4096 && p0.manifest_req.pos_begin == 0);  // the source walk's request
-  CHECK(p0.resident_keys == solved.resident_keys);
-  const UnifiedPlan p2 = project_prefill_pass(solved, ps[2]);
-  CHECK(p2.shape.rows == 2904 && p2.walk_plan.keep.size() == 3);
-}
-
 // ---- The unified prefill's own split before it was shared (Generation::unified_prepare_prefill_pass): its pass
-// widths at the solve, and each pass's crossed cut at execution.  The shared split must give the same passes.
+// widths at the solve, and each pass's crossed cut at execution, with the fresh prefill's long passes (FreshPasses).
+// The shared split must give the same passes.
 struct OldPass {
   int rows = 0;
   int crossed = -1;
@@ -536,15 +632,21 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
   size_t cidx = 0;
   while (cur < n) {
     int step_end = std::min(n, cur + capped_pass);
+    // As far as the fresh prefill's passes are longer than a round's rows, so are these; a cut that would end one
+    // shorter is passed over.
+    const int long_end = int(fresh.long_end(cur));
+    const bool long_rows = fresh.width > FLYX_MAX_ROWS && cur < long_end;
+    if (long_rows)
+      if (const int rows = first_long_pass(long_end - cur, capped_pass)) step_end = cur + rows;
     while (cidx < cuts.size() && cuts[cidx] <= cur) ++cidx;
-    if (cidx < cuts.size() && cuts[cidx] < step_end) {
-      const int c = cuts[cidx];
-      const bool alone = cidx + 1 >= cuts.size() || cuts[cidx + 1] >= step_end;
+    for (size_t i = cidx; i < cuts.size() && cuts[i] < step_end; ++i) {
+      const int c = cuts[i];
+      const bool alone = i + 1 >= cuts.size() || cuts[i + 1] >= step_end;
       const bool kept = c == step_end / align * align || (snapshot && alone);
-      if (!(kept && step_end - c <= get_limits().max_snap_lag)) step_end = c;
-    }
-    if (fresh.last >= 0 && n - fresh.last > FLYX_MAX_ROWS && cur >= fresh.cut) {
-      if (const int rows = Session::first_long_pass(n - cur, capped_pass)) step_end = std::min(step_end, cur + rows);
+      if (kept && step_end - c <= get_limits().max_snap_lag) continue;
+      if (long_rows && (c - cur <= FLYX_MAX_ROWS || first_long_pass(long_end - c, capped_pass) == 0)) continue;
+      step_end = c;
+      break;
     }
     if (step_end <= cur) step_end = std::min(n, cur + std::max(align, 1));
     passes.push_back(step_end - cur);
@@ -555,13 +657,12 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
   size_t cut = 0;
   for (const int rows : passes) {
     while (cut < cuts.size() && cuts[cut] <= pos) ++cut;
-    const int next_cut = cut < cuts.size() ? cuts[cut] : n;
     const int end = pos + rows;
     int crossed = -1;
-    if (next_cut < end) {
-      const bool alone = cut + 1 >= cuts.size() || cuts[cut + 1] >= end;
-      const bool kept = next_cut == end / align * align || (snapshot && alone);
-      if (kept && end - next_cut <= get_limits().max_snap_lag) crossed = next_cut;
+    for (size_t i = cut; i < cuts.size() && cuts[i] < end; ++i) {
+      const bool alone = i + 1 >= cuts.size() || cuts[i + 1] >= end;
+      const bool kept = cuts[i] == end / align * align || (snapshot && alone);
+      if (kept && end - cuts[i] <= get_limits().max_snap_lag) crossed = crossed < 0 ? cuts[i] : -2;
     }
     out.push_back({rows, crossed});
     pos = end;
@@ -581,21 +682,29 @@ void test_same_passes_as_old_unified_split() {
     const int explicit_chunk = pick({0, 0, 512, 2048, 3000});
     const int base = pick({0, 1024, 4096});
     flyx_seq_limits lim{pick({INT32_MAX, 2048, 8192, 0}), pick({INT32_MAX, 0, 100, 5000}), 0};
-    // admit(): checkpoints past the reused state, aligned down, at most the last two; fresh_passes() from them.
+    // admit(): checkpoints past the reused state, aligned down, at most the last two; fresh_passes() from those past 0,
+    // its passes restarting at them where the backend keeps no state inside a pass.
     std::vector<int> raw;
     for (int k = int(rng() % 4); k > 0; --k) raw.push_back(int(rng() % uint32_t(n + 1)));
-    std::vector<int> cuts;
+    auto last_two = [&](int from) {
+      std::vector<int> out;
+      for (int at : raw) {
+        at = at / align * align;
+        if (at > from && at < n) out.push_back(at);
+      }
+      std::sort(out.begin(), out.end());
+      out.erase(std::unique(out.begin(), out.end()), out.end());
+      if (out.size() > 2) out.erase(out.begin(), out.end() - 2);
+      return out;
+    };
+    const std::vector<int> cuts = last_two(reused);
     FreshPasses fresh;
-    for (int at : raw) {
-      if (at > 0 && at < n) fresh.cut = std::max(fresh.cut, at);
-      at = at / align * align;
-      if (at > reused && at < n) cuts.push_back(at);
+    fresh.n = n;
+    if (align == 1 && base > FLYX_MAX_ROWS) {  // base: prefill_base
+      fresh.width = base;
+      if ((snapshot ? lim.max_snap_lag : 0) <= 0)
+        for (const int at : last_two(0)) CHECK(fresh.add_restart(at));
     }
-    std::sort(cuts.begin(), cuts.end());
-    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-    if (cuts.size() > 2) cuts.erase(cuts.begin(), cuts.end() - 2);
-    const int chunk = base;  // prefill_base
-    if (align == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n - 1 - fresh.cut) / chunk * chunk;
     const int remaining = n - reused;
     const HandPlanShape sh =
         shape(remaining, pick({0, 512, 1000, 4096, 8192, 16384}),
@@ -608,8 +717,7 @@ void test_same_passes_as_old_unified_split() {
     PrefillPassInputs in = inputs(reused, n, align, base);
     in.explicit_chunk = explicit_chunk;
     in.prefill_snapshot = snapshot;
-    in.fresh_cut = fresh.cut;
-    in.fresh_last = fresh.last;
+    in.fresh = fresh;
     for (int c : cuts) CHECK(in.add_cut(c));
     Counted counted;
     counted.limits = {lim.max_rows, lim.max_snap_lag};
@@ -655,11 +763,12 @@ int main() {
   test_crossed_cut();
   test_every_cut_kept();
   test_short_tail();
+  test_first_long_pass();
+  test_fresh_passes_every_split();
   test_explicit_and_backend_caps();
   test_window_model_widths();
   test_refusals();
   test_schedule_epoch();
-  test_projection_keeps_source_walk();
   test_same_passes_as_old_unified_split();
   std::printf("prefill_passes_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;

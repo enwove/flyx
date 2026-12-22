@@ -10,8 +10,8 @@
 
 namespace flyx::cuda::paged {
 
-PagePool::PagePool(bool host, int device, size_t cap_bytes, BytesCallback on_bytes_changed)
-    : host_(host), on_bytes_changed_(std::move(on_bytes_changed)), cap_bytes_(cap_bytes) {
+PagePool::PagePool(bool host, int device, BytesCallback on_bytes_changed)
+    : host_(host), on_bytes_changed_(std::move(on_bytes_changed)) {
   if (device < 0) {
     CK(cudaGetDevice(&device_));
   } else {
@@ -160,13 +160,6 @@ void PagePool::prewarm(size_t bytes, VmmStats* stats) {
   const size_t want = vmm::round_up(bytes, granule_);
   if (want == 0) return;
   std::lock_guard<std::mutex> lock(mu_);
-  if (cap_bytes_ < std::numeric_limits<size_t>::max() && want > cap_bytes_) {
-    const std::string detail =
-        "paged PagePool::prewarm: target (" + std::to_string(want) + " B) exceeds cap (" + std::to_string(cap_bytes_) +
-        " B)";
-    if (host_) throw OutOfHostMemory(detail);
-    throw OutOfDeviceMemory(detail);
-  }
   size_t newly_created = 0;
   try {
     while (created_bytes_ < want) {
@@ -230,11 +223,6 @@ size_t PagePool::free_bytes() const {
 size_t PagePool::peak_lent_bytes() const {
   std::lock_guard<std::mutex> lock(mu_);
   return peak_lent_bytes_;
-}
-
-size_t PagePool::cap_bytes() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return cap_bytes_;
 }
 
 }  // namespace flyx::cuda::paged

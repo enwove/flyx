@@ -1,9 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The planner's CPU fast paths (pure CPU):
-//   - HostTierAllocator's prefill and decode splits against the allocator as it was before its sorts took integer
-//     ranks (embedded below), on random candidates whose densities are discrete, continuous, chained within the
-//     comparison tolerance, past 1 or all equal;
-//   - active_state_committed_bytes_all and active_state_committed_bytes against the one-object scan they replace;
+//   - WalkIndex's state spans and committed bytes against a scan of the steps for one object;
 //   - walk(), price_walk_pass() and project_pass_walk_plan() over seeded random manifests (partial and growing K/V,
 //     data + scale planes in one step, sliced rows, write-backs, pageable staging, refusals: a duplicate key, a use
 //     naming no object, a range past its object, a slice the object lacks), against a digest of their results
@@ -40,6 +37,7 @@
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
+#include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
@@ -427,19 +425,17 @@ void test_active_state_bytes_match_reference() {
       }
       m.steps.push_back(std::move(st));
     }
-    for (const uint64_t gran : {uint64_t(0), uint64_t(1), uint64_t(4096), uint64_t(65536), uint64_t(2) * kMiB}) {
-      const std::vector<uint64_t> all = active_state_committed_bytes_all(m, gran);
-      if (all.size() != m.objects.size()) ++mismatches;
-      for (int id = -1; id <= n_obj; ++id) {
-        const uint64_t want = ref_active_state_committed_bytes(m, id, gran);
-        if (active_state_committed_bytes(m, id, gran) != want) ++mismatches;
-        if (id >= 0 && id < n_obj && all[size_t(id)] != want) ++mismatches;
-        if (active_state_intervals(m, id) != ref_active_state_intervals(m, id)) ++mismatches;
+    const WalkIndex index(m);
+    for (int id = 0; id < n_obj; ++id) {
+      const auto spans = index.state_spans(size_t(id));
+      if (std::vector<ByteSpan>(spans.begin(), spans.end()) != ref_active_state_intervals(m, id)) ++mismatches;
+      for (const uint64_t gran : {uint64_t(0), uint64_t(1), uint64_t(4096), uint64_t(65536), uint64_t(2) * kMiB}) {
+        if (index.committed_bytes(size_t(id), gran) != ref_active_state_committed_bytes(m, id, gran)) ++mismatches;
         ++compared;
       }
     }
   }
-  check(mismatches == 0, "active state intervals and committed bytes match the one-object scan (" +
+  check(mismatches == 0, "a WalkIndex's state spans and committed bytes match the one-object scan (" +
                              std::to_string(mismatches) + " mismatches in " + std::to_string(compared) + ")");
 }
 
@@ -447,8 +443,9 @@ void test_active_state_bytes_match_reference() {
 
 // The digest of test_walk_digest's results as walk(), price_walk_pass() and project_pass_walk_plan() returned them
 // before their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim, staged-piece
-// chains); any change to what they return changes it.
-constexpr uint64_t kWalkDigest = 0x19080c5c1327e2c4ull;
+// chains); any change to what they return changes it.  Recorded again since for one change: a detailed walk of a
+// manifest broken in two ways names a missing object before a bad range, as any other walk always did.
+constexpr uint64_t kWalkDigest = 0xfbeb7a8a1e56ee78ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -933,7 +930,7 @@ void test_dflash2_host_codebooks_placement() {
   auto dense_rig = make_rig(/*sparse_codebooks=*/false);
 
   // 1. Tight VRAM budget (fits dense weights + dense drafter parts + ~half the experts, not all experts + codebooks):
-  //    default tree planner places selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
+  //    the placement search puts selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
   const uint64_t kTightVram = 2200 * kMiB;
   {
     UnifiedPlanner planner;
@@ -1174,6 +1171,159 @@ void test_shared_pool_repack_beats_stay_home() {
   }
 }
 
+// Multi-row stay-home prefill (FLYX_MAX_ROWS < rows < min_shape_rows): eval_stay_home prices upgrading cold pinned
+// expert_group weights to Keep::streamed alongside Keep::host_read under PrefillPricing, picking streamed when async
+// H2D overlap beats serial in-place reads and keeping host_read on narrow rounds (rows <= FLYX_MAX_ROWS) or when
+// mapped reads beat streaming under the cost model.
+void test_stay_home_streams_cold_experts_for_multi_row() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;  // 3 GiB experts + dense + head
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
+  rig.hw.host_read_bytes_per_ms = 35.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 35.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 120.0e9;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "stay-home stream experts: decode layout ok: " + dec.error);
+  check(!dec.host_read_keys.empty(), "stay-home stream experts: decode has cold host_read experts");
+
+  auto count_expert_keeps = [](const UnifiedPlan& p, int* res, int* hr, int* st) {
+    *res = *hr = *st = 0;
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      switch (p.walk_plan.keep[size_t(o.id)]) {
+        case Keep::resident: ++(*res); break;
+        case Keep::host_read: ++(*hr); break;
+        case Keep::streamed: ++(*st); break;
+        case Keep::lent: break;
+      }
+    }
+  };
+
+  // 1. Multi-row prompt (rows = 154, > FLYX_MAX_ROWS and < min_shape_rows = 512): streams cold experts.
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: 154-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(st > 0 && hr == 0,
+          "stay-home stream experts: 154-row prompt streams cold experts (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+
+  // 2. Narrow prompt (rows = 8 <= FLYX_MAX_ROWS): keeps cold experts in Keep::host_read (no narrow regression).
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 8;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: 8-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(hr > 0 && st == 0,
+          "stay-home stream experts: 8-row prompt keeps cold experts host_read (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+
+  // 3. Multi-row prompt where mapped reads strongly outrun H2D copies: cost model keeps Keep::host_read.
+  {
+    HardwareSpeeds fast_map = rig.hw;
+    fast_map.pcie_h2d_bytes_per_ms = 5.0e6;
+    fast_map.pcie_d2h_bytes_per_ms = 5.0e6;
+    fast_map.host_read_bytes_per_ms = 200.0e6;
+    fast_map.pcie_mapped_bytes_per_ms = 200.0e6;
+    UnifiedPlanner fast_map_planner;
+    PlanRequest pr = dr;
+    pr.speeds = &fast_map;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = fast_map_planner.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home stream experts: fast-mapped 154-row plan ok: " + pf.error);
+    int res = 0, hr = 0, st = 0;
+    count_expert_keeps(pf, &res, &hr, &st);
+    check(hr > 0 && st == 0,
+          "stay-home stream experts: keeps host_read when mapped beats H2D (res=" + std::to_string(res) +
+              ", hr=" + std::to_string(hr) + ", st=" + std::to_string(st) + ")");
+  }
+
+  // 4. Stay-home prefill preserves decode's keep_host_for_streaming on resident movable weights when
+  //    host_tiers_fixed is set and pinned/RAM budgets fit (avoiding Prompt 1 Step C host-backing teardown).
+  {
+    UnifiedPlanner keep_planner;
+    PlanRequest kdr = dr;
+    kdr.state.host_tiers_fixed = true;
+    kdr.state.single_copy_experts = false;
+    const UnifiedPlan kdec = keep_planner.solve_decode_layout(kdr, kdr.work.post_ctx(), /*use_cache=*/false);
+    check(kdec.ok && kdec.manifest, "stay-home dual-copy preserve: decode layout ok: " + kdec.error);
+    int dec_dual_res = 0;
+    for (const auto& o : kdec.manifest->objects) {
+      if (o.kind == ObjectKind::dense_weights && kdec.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+          kdec.walk_plan.ownership[size_t(o.id)] == OwnershipPolicy::keep_host_for_streaming) {
+        ++dec_dual_res;
+      }
+    }
+    check(dec_dual_res > 0, "stay-home dual-copy preserve: decode keeps dual-copy dense mirrors");
+    PlanRequest kpr = kdr;
+    kpr.state.decode_budgets = kdr.state.budgets;
+    kpr.state.weights_on_disk = false;
+    kpr.work.is_decode_round = false;
+    kpr.work.rows = 8;
+    kpr.work.pos_begin = 0;
+    const UnifiedPlan kpf = keep_planner.plan(kpr);
+    check(kpf.ok && kpf.manifest, "stay-home dual-copy preserve: prefill plan ok: " + kpf.error);
+    int pf_dual_res = 0, pf_single_res = 0;
+    for (const auto& o : kpf.manifest->objects) {
+      if (o.kind == ObjectKind::dense_weights && kpf.walk_plan.keep[size_t(o.id)] == Keep::resident) {
+        if (kpf.walk_plan.ownership[size_t(o.id)] == OwnershipPolicy::keep_host_for_streaming) ++pf_dual_res;
+        else ++pf_single_res;
+      }
+    }
+    check(pf_dual_res == dec_dual_res && pf_single_res == 0,
+          "stay-home dual-copy preserve: prefill retains decode dual-copy ownership (dual=" +
+              std::to_string(pf_dual_res) + ", single=" + std::to_string(pf_single_res) + ")");
+
+    // 5. Under tight prefill ram_bytes (pinned_bytes generous, but ram_bytes fits single_copy and NOT dual-copy),
+    //    eval_stay_home must keep the feasible single_copy plan rather than flipping to dual-copy and failing RAM.
+    const uint64_t dual_ram = kpf.walk_result.host_peak_bytes + kpf.walk_result.private_pageable_bytes;
+    PlanRequest tight_pr = kpr;
+    tight_pr.state.budgets.ram_bytes = dual_ram > 512 * kMiB ? (dual_ram - 512 * kMiB) : (dual_ram / 2);
+    const UnifiedPlan tight_pf = keep_planner.plan(tight_pr);
+    check(tight_pf.ok && tight_pf.manifest,
+          "stay-home dual-copy preserve: tight ram_bytes stays feasible via single_copy: " + tight_pf.error);
+    const uint64_t tight_ram = tight_pf.walk_result.host_peak_bytes + tight_pf.walk_result.private_pageable_bytes;
+    check(tight_ram <= tight_pr.state.budgets.ram_bytes,
+          "stay-home dual-copy preserve: tight ram_bytes respected (" + std::to_string(tight_ram) + " <= " +
+              std::to_string(tight_pr.state.budgets.ram_bytes) + ")");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1195,6 +1345,7 @@ int main(int argc, char** argv) {
   test_dflash2_host_codebooks_placement();
   test_default_trees_need_every_weight_on_device();
   test_shared_pool_repack_beats_stay_home();
+  test_stay_home_streams_cold_experts_for_multi_row();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   if (dump) std::fclose(dump);

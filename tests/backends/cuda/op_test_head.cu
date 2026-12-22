@@ -1,69 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Kernel tests: the output head: FP8 and the drafts' pick.
+// Kernel tests: the output head and the drafts' pick.
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
-
-// The FP8 output head (option head_fp8): codes as the host rounds them, the
-// product against float64 of the rounded weights, the same bits for a row
-// whatever rows run with it (1..16).
-void test_gemm_fp8(int N, int K) {
-  std::printf("FP8 head GEMM (%d x %d)\n", N, K);
-  seed("fp8 head", N, K);
-  Vec w = randv(size_t(N) * K, 0.05);
-  std::vector<uint16_t> wb(w.size());
-  for (size_t i = 0; i < w.size(); ++i) wb[i] = to_bf16(w[i]), w[i] = from_bf16(wb[i]);
-  bf16* dw = dev<bf16>(wb.size());
-  CK(cudaMemcpy(dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
-  uint8_t* dq = dev<uint8_t>(size_t(N) * K);
-  float* drs = dev<float>(N);
-  quantize_fp8_rows(dw, N, K, dq, drs, 0);
-  std::vector<uint8_t> q(size_t(N) * K);
-  std::vector<float> rs(N);
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(rs.data(), drs, N * 4, cudaMemcpyDeviceToHost));
-  bool same = true;
-  std::vector<double> wq(size_t(N) * K);
-  for (int n = 0; n < N; ++n) {
-    float amax = 0.f;
-    for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(float(w[size_t(n) * K + k])));
-    const float r = amax > 0.f ? amax / 448.f : 1.f;
-    same = same && std::memcmp(&r, &rs[n], 4) == 0;
-    for (int k = 0; k < K; ++k) {
-      const uint8_t c = uint8_t(__nv_cvt_float_to_fp8(float(w[size_t(n) * K + k]) / r, __NV_SATFINITE, __NV_E4M3));
-      same = same && c == q[size_t(n) * K + k];
-      const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(c), __NV_E4M3);
-      wq[size_t(n) * K + k] = double(__half2float(__half(hr))) * r;
-    }
-  }
-  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "codes and row scales as the host rounds them");
-  if (!same) ++g_fail;
-  Vec all;
-  for (int rows : {1, 5, 16}) {
-    Vec x = randv(size_t(rows) * K), want(size_t(rows) * N);
-    // where K % 256 == 0 the rows enter as bf16 (k_gemm_fp8_sliced), else as three bf16 parts (exact)
-    const bool bf_rows = K % 256 == 0;
-    for (int r = 0; r < rows; ++r)
-      for (int n = 0; n < N; ++n) {
-        double a = 0;
-        for (int k = 0; k < K; ++k) {
-          const double xv = bf_rows ? from_bf16(to_bf16(x[size_t(r) * K + k])) : x[size_t(r) * K + k];
-          a += xv * wq[size_t(n) * K + k];
-        }
-        want[size_t(r) * N + n] = a;
-      }
-    float *dx = up(x), *dy = dev<float>(want.size());
-    gemm_fp8_skinny(dx, K, dq, drs, N, K, dy, N, rows, false, TL);
-    const Vec got = down(dy, want.size());
-    expect("rows " + std::to_string(rows) + ": product of the rounded weights", got, want, 2e-5);
-    if (rows == 16) {  // row r alone gives the bits it got with 15 others
-      float* dy1 = dev<float>(N);
-      gemm_fp8_skinny(dx + size_t(5) * K, K, dq, drs, N, K, dy1, N, 1, false, TL);
-      expect("a row alone: the bits it gets among 16", down(dy1, N), Vec(got.begin() + 5 * N, got.begin() + 6 * N), 0);
-    }
-  }
-}
 
 // The drafts' two-stage head (draft_pick): the 1-bit copy as the host makes
 // it, rough scores against float64 of its weights, candidates scored exactly

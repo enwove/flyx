@@ -5,25 +5,43 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string_view>
 #include <tuple>
 
 #include "core/modelfile/modelfile.h"
+#include "utf8proc.h"
 
 namespace flyx::hub {
 
 namespace detail {
+
+namespace {
+std::string fold_fs_segment(std::string_view part) {
+  while (!part.empty() && (part.back() == ' ' || part.back() == '.')) part.remove_suffix(1);
+  if (std::all_of(part.begin(), part.end(), [](unsigned char c) { return c < 0x80; })) return lower(part);
+  utf8proc_uint8_t* mapped = nullptr;
+  // Full Unicode case folding (NTFS/APFS), canonical NFD decomposition + mark ordering (APFS/HFS+), and
+  // default-ignorable stripping (APFS/HFS+); invalid UTF-8 falls back to ASCII case folding.
+  const utf8proc_ssize_t len = utf8proc_map(
+      reinterpret_cast<const utf8proc_uint8_t*>(part.data()), static_cast<utf8proc_ssize_t>(part.size()), &mapped,
+      static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_DECOMPOSE | UTF8PROC_CASEFOLD | UTF8PROC_IGNORE));
+  if (len < 0 || !mapped) return lower(part);
+  std::string folded(reinterpret_cast<const char*>(mapped), static_cast<size_t>(len));
+  std::free(mapped);
+  while (!folded.empty() && (folded.back() == ' ' || folded.back() == '.')) folded.pop_back();
+  return folded;
+}
+}  // namespace
 
 std::string fs_key(const std::string& path) {
   std::string key;
   size_t start = 0;
   while (true) {
     const size_t end = std::min(path.find('/', start), path.size());
-    size_t keep = end;
-    while (keep > start && (path[keep - 1] == ' ' || path[keep - 1] == '.')) --keep;
-    key += lower(std::string_view(path).substr(start, keep - start));
+    key += fold_fs_segment(std::string_view(path).substr(start, end - start));
     if (end == path.size()) return key;
     key += '/';
     start = end + 1;
@@ -31,11 +49,11 @@ std::string fs_key(const std::string& path) {
 }
 
 std::vector<std::string> aliased_paths(const std::vector<RepoFile>& files) {
-  std::map<std::string, int> count;
-  for (const RepoFile& f : files) ++count[fs_key(f.path)];
+  std::map<std::string, std::set<std::string>> same;
+  for (const RepoFile& f : files) same[fs_key(f.path)].insert(f.path);
   std::vector<std::string> out;
   for (const RepoFile& f : files)
-    if (count[fs_key(f.path)] > 1) out.push_back(f.path);
+    if (same[fs_key(f.path)].size() > 1) out.push_back(f.path);
   return out;
 }
 
@@ -368,34 +386,6 @@ const RepoFile* mmproj_file(const Repo& r) {
     }
   }
   return best;
-}
-
-std::vector<CompanionFile> companion_files(const Repo& r) {
-  const RepoFile* def_mtp = mtp_file(r);
-  const RepoFile* def_mm = mmproj_file(r);
-  std::vector<RepoFile> drafters;
-  for (const auto& c : gguf_choices(r, /*include_companions=*/true))
-    if (c.complete && dspark_gguf_name(c.file.path)) drafters.push_back({c.file.path, c.total_size, "", ""});
-  const auto ranked = ranked_dspark_paths(drafters);
-  std::vector<CompanionFile> out;
-  for (const RepoFile& f : r.files) {
-    if (mtp_gguf_name(f.path)) {
-      out.push_back({f, "mtp", def_mtp && def_mtp->path == f.path});
-    } else if (dspark_gguf_name(f.path)) {
-      SplitGguf sp;
-      if (parse_split_gguf_name(f.path, &sp) && sp.part != 1) continue;
-      out.push_back({f, "dspark", !ranked.empty() && f.path == ranked.front()});
-    } else if (mmproj_gguf_name(f.path)) {
-      out.push_back({f, "mmproj", def_mm && def_mm->path == f.path});
-    }
-  }
-  auto order = [](const std::string& k) { return k == "mmproj" ? 1 : 0; };
-  std::sort(out.begin(), out.end(), [&](const CompanionFile& a, const CompanionFile& b) {
-    if (order(a.kind) != order(b.kind)) return order(a.kind) < order(b.kind);
-    if (a.is_default != b.is_default) return a.is_default > b.is_default;
-    return a.file.path < b.file.path;
-  });
-  return out;
 }
 
 namespace {

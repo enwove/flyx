@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill candidate pricing over a work's passes: definitions. See prefill_pricing.h.
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/walk_index.h"
 
 #include <algorithm>
 #include <cmath>
@@ -202,20 +203,6 @@ PrefillQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
   return k;
 }
 
-PrefillQuote quote_or_refuse(const PrefillQuoteFn& fn, const WalkSource& src, const WalkResult* walked,
-                             const WalkOptions* walked_with) {
-  if (!fn) return refused({}, -1, "prefill quote: no quote callback");
-  try {
-    std::optional<PrefillQuote> q = fn(src, walked, walked_with);
-    if (q) return std::move(*q);
-    return refused({}, -1, "prefill quote: the quote callback answered nothing");
-  } catch (const std::exception& e) {
-    return refused({}, -1, std::string("prefill quote: the quote callback threw: ") + e.what());
-  } catch (...) {
-    return refused({}, -1, "prefill quote: the quote callback threw");
-  }
-}
-
 PrefillPricing::PrefillPricing(const PrefillPricingInputs& in) {
   try {
     build(in);
@@ -407,7 +394,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      own = walk(m, proj.wp, pass_wopt);
+      std::call_once(pf.index->once, [&] { pf.index->value = std::make_shared<const WalkIndex>(m); });
+      own = walk(*pf.index->value, proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {

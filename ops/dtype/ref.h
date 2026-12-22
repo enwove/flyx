@@ -236,6 +236,50 @@ inline void round_nvfp4_terms(double* row, int K, int terms) {
   }
 }
 
+// Round a row as NVFP4 experts hold their inputs in prompt passes on one FP4 term a value (moe_quant_a4_4over6): the
+// row scale g = 6 * 256 / m; per 16 values the e4m3 scale of (b / 6) g or of (1.5 b / 6) g (b their largest magnitude),
+// whichever leaves the smaller sum of squares of x g - c s (the first where they tie), and the nearest e2m1 codes c
+// under it: the value is then c s * (1 / g).  Every step in float32 as the kernel computes it, each operation rounded
+// once (in double first: exact, or innocuously rounded twice), the squares added (e0 + e1) + (e2 + e3) over four
+// values, then over the fours.
+inline void round_nvfp4_4over6(double* row, int K) {
+  auto mul = [](float a, float b) { return static_cast<float>(double(a) * double(b)); };
+  auto add = [](float a, float b) { return static_cast<float>(double(a) + double(b)); };
+  std::vector<float> a(static_cast<size_t>(K));
+  float m = 0.f;
+  for (int k = 0; k < K; ++k) {
+    a[size_t(k)] = static_cast<float>(row[k]);
+    m = std::max(m, std::fabs(a[size_t(k)]));
+  }
+  const float g = m > 0.f ? (6.f * 256.f) / m : 1.f, inv = 1.f / g;
+  for (int b = 0; b < K / 16; ++b) {
+    const float* x = &a[size_t(16 * b)];
+    float bm = 0.f;
+    for (int e = 0; e < 16; ++e) bm = std::max(bm, std::fabs(x[e]));
+    float best = 0.f, value[16];
+    for (int cand = 0; cand < 2; ++cand) {
+      const float peak = cand ? mul(bm, 1.5f) : bm;
+      const float s = static_cast<float>(e4m3_to_double(e4m3_nearest(mul(peak / 6.f, g)))), f = s > 0.f ? g / s : 0.f;
+      float t[16], sum[4];
+      for (int q = 0; q < 4; ++q) {
+        float d2[4];
+        for (int e = 0; e < 4; ++e) {
+          t[4 * q + e] = static_cast<float>(e2m1_to_double(e2m1_nearest(mul(x[4 * q + e], f)))) * s;  // exact
+          const float d = add(mul(x[4 * q + e], g), -t[4 * q + e]);
+          d2[e] = mul(d, d);
+        }
+        sum[q] = add(add(d2[0], d2[1]), add(d2[2], d2[3]));
+      }
+      const float err = add(add(sum[0], sum[1]), add(sum[2], sum[3]));
+      if (cand == 0 || err < best) {
+        best = err;
+        std::copy(t, t + 16, value);
+      }
+    }
+    for (int e = 0; e < 16; ++e) row[16 * b + e] = double(value[e]) * double(inv);
+  }
+}
+
 // Round a row to 8-bit integers with a scale per 32 values: how GGML block linears hold their inputs
 // (FLYX_ACT_Q8). From the float32 values the kernels hold (one rounding, as llama.cpp's): per 32
 // values d = m / 127 (m their largest magnitude) and p = the nearest integer of value / d (ties to even), both in

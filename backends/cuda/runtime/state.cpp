@@ -1583,34 +1583,7 @@ uint64_t workspace_bytes(const flyx_bmodel* m, int rows, int sub) {
   return buffers;
 }
 
-uint64_t workspace_budget(const flyx_bmodel* m) {
-  size_t free = 0, total = 0;
-  if (!gpu_memory(&free, &total)) throw std::runtime_error("could not query prefill workspace room");
-  return free - std::min(free, pieces_floor()) + m->prefill_bytes;
-}
-
-int widest_prefill(const flyx_bmodel* m, int limit, int sub, uint64_t budget) {
-  // A layered group begins with two sub-passes. That allocation can exceed a single pass of the same width.
-  if (limit <= sub || workspace_bytes(m, sub + 1, sub) > budget) return 0;
-  int lo = sub + 1, hi = limit;
-  while (lo < hi) {
-    const int mid = hi - (hi - lo) / 2;
-    if (workspace_bytes(m, mid, sub) <= budget) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
 }  // namespace
-
-void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
-  std::lock_guard lock(m->prefill_mu);
-  const uint64_t budget = workspace_budget(m);
-  const int ctx_limit = m->max_ctx > 0 ? std::max(0, m->max_ctx - FLYX_MAX_ROWS) : m->prefill_launch_rows;
-  out.orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  out.prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
-  out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, out.prefill_launch_rows), 0, budget);
-}
 
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
@@ -1935,8 +1908,7 @@ size_t kv_row_bytes(const KvSpec& k) {
 // The caches a drafter reads apart from the pass (kv_storage::tier_candidate's drafter_reads), by index in
 // m->states.kv: a kv-shared MTP drafter's attention layers (KvSharedMtpBlock, blocks first_layer + 2 i; the drafter
 // whose traits say shares_target_kv) read the target's caches in its draft steps a row at a time, at the position
-// before the round's (stage_before(kb, -1, 1)).  The core reads the same blocks of the description (plan::
-// drafter_reads_state).
+// before the round's (stage_before(kb, -1, 1)).
 std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
   std::vector<bool> reads(m->states.kv.size());
   for (const Block& b : m->blocks) {
@@ -1960,7 +1932,6 @@ std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
 // head dim they take, 512 on the per-head kernel, attention_rows_mma and k_flash_prefill512 (whose windows of keys,
 // FlashWindow, op_test checks), and strata attention, which has no kernels of 512 (strata_supported), keeps no copy
 // of such a model's caches: auto reads its every position exactly, an explicit strata is refused (check_strata).
-// The rule is tier_candidate's, which the core prices a session by.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
   const std::vector<KvSpec>& kv = m->states.kv;
   const auto own = std::find_if(kv.begin(), kv.end(), [&](const KvSpec& c) { return &c == &k; });
@@ -2313,13 +2284,9 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.dry = true;
   probe.pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, &probe);
-  const auto want = paged::slot_request(layout->paged_kv, capture_only, m->paged != nullptr);
-  paged::SlotClaim<flyx_seq> anonymous(m->paged_kv_owner, m->active_seqs_mu, !layout->session_id && want.wanted);
-  if (!layout->session_id && want.required && !anonymous.held()) {
-    fail("seq_new: FLYX_PAGED_KV_OWNER anonymous paged K/V template is already bound");
-    return FLYX_ERR_BUSY;
-  }
-  const bool allow_paged_kv = layout->session_id ? want.wanted : anonymous.held();
+  const bool allow_paged_kv = paged::build_takes_slots(layout->paged_kv, capture_only, m->paged != nullptr);
+  if (allow_paged_kv && !layout->session_id)
+    return fail("seq_new: a FLYX_PAGED_KV_OWNER sequence needs a session id to bind paged K/V of its own");
   probe.allow_paged_kv = allow_paged_kv;
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
@@ -2331,7 +2298,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) {
       if (&seq == s.get() && !capture_only && m->paged) admit_session_arena(m, probe, layout->session_id);
       // The dry run sizes against the load template. Only a real sequence reserves private VAs.
-      if (&seq == s.get() && allow_paged_kv && layout->session_id) {
+      if (&seq == s.get() && allow_paged_kv) {
         m->paged->attach_session(layout->session_id);
         seq.session_id = layout->session_id;
       }
@@ -2348,8 +2315,8 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     s.reset();
     // The session's page-locked memory refused (OutOfHostMemory: its arena, its pinned buffers) is FLYX_ERR_HOST_OOM:
     // a server releases a session at rest for it, or answers a request it cannot serve now (503).  Not FLYX_ERR_OOM,
-    // which the load (its calibration's sequence) and a relayout's way back read as the device's room, keeping fewer
-    // experts on it, which asks more of the host; nor anywhere but here (fail_exception's -1 elsewhere).
+    // which the load (its elastic fit) reads as the device's room, keeping fewer experts on it, which asks more of the
+    // host; nor anywhere but here (fail_exception's -1 elsewhere).
     const int rc = fail_exception(e, "seq_new: ");
     return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
@@ -2359,7 +2326,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (!capture_only) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
-    if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());
   }
   *out = s.release();
   return 0;
@@ -2443,13 +2409,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
   s.dry_demand_end = layout->demand_end;
-  // Dry quotes use the load template independently of the number of live sessions.
-  bool busy = false;
-  if (!layout->session_id && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
-    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    busy = m->paged_kv_owner.claimed();
-  }
-  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, busy, vmm_supported());
+  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, vmm_supported());
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t lazy_device = 0;
@@ -2804,11 +2764,11 @@ SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
-// The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
+// The ring a LIVE quote of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
 // record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
 // manifests state its own ring, op_sizing::window_ring_slots of its kv_cap, rows_cap and wide_rows: kv_plane_fit.h), a
-// sequence that binds no slots (OFF, a LIVE build beside an owner, a capture: its ring in its own memory, sized by
-// nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
+// sequence that binds no slots (every OFF one and every LIVE build, a capture's too: its ring in its own memory, sized
+// by nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
 // layer.  alloc_state's allocation and checkpoint_slot_bytes' copy of it both read it here, so they take one count.
 namespace {
 int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, int visit) {
@@ -3329,7 +3289,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
     {
-      // Class 2 (paged K/V), LIVE: a bound window cache's ring is the manifest's slot count (bind_kv.h
+      // Class 2 (paged K/V), a LIVE quote: a bound window cache's ring is the manifest's slot count (bind_kv.h
       // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
       // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
       // ring. Slots at or past this sequence's cap stay linear (a slot a position).  An OWNER session's ring is
@@ -3445,13 +3405,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.paged_kv_hd = k.hd;
       b.device_positions = positions;
       b.cap = s->cap;
-      if (own_layout && !s->dry) {
-        // A fresh owner at position 0: host ranges a previous owner's write-backs committed are another session's,
-        // laid out for its slots (its scale plane elsewhere), and the first decode publish would replay them into this
-        // layout (bind_paged_kv), past this session's planes where the layouts differ.
-        m->paged->objects().clear_host_valid(planes.k_id);
-        m->paged->objects().clear_host_valid(planes.v_id);
-      }
       if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
             paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
@@ -3949,12 +3902,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.paged = true;
         b.paged_visit = sconv_visit[i];
         b.paged_obj_id = sc_tid;
-        if (s->paged_kv_mode == FLYX_PAGED_KV_OWNER && !s->dry) {
-          // A fresh owner at position 0, as its K/V planes above: the window's committed host copy is a previous
-          // owner's history.  Zeroed in place rather than dropped (a pass's pull of the window still finds a copy):
-          // a checkpoint of the unmapped window, a pull or a decode publish's replay then reads the zero state.
-          paged::paged_zero_host_valid(m, sc_tid, 0, win_bytes);
-        }
         if (s->dry) s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(win_bytes));
       } else {
         b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
@@ -4017,6 +3964,75 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   return box;
 }
 
+// Derive a wider session rows_cap for paged models with hosted QSA caches when no explicit --prefill-chunk
+// fixed the pass width (qsa_rows_cap != 0 and plan_rows is unset or the 256-row default base plan).
+// Bounded by each hosted QSA cache's remaining device-position headroom past sink + exact_window + 3*group
+// + min_slots*group (reserving at least half of that headroom for decode LRU slots so b.qsa_cells() never
+// overflows cache_dp and c.slots is never starved), max_ctx, a 64 MiB ceiling on extra ring memory, and 2048
+// rows (matching qsa_enc_cap), floored to a power of two >= 256. Runs identically in dry and live build_seq.
+int hosted_qsa_prefill_rows_cap(const flyx_bmodel* m, const flyx_seq* s) {
+  constexpr int kDefaultCap = 256;
+  constexpr int kMaxCap = 2048;
+  constexpr size_t kExtraRingBudget = size_t(64) << 20;
+  if (!m || !s || s->max_ctx <= kDefaultCap) return 0;
+
+  const TargetKvVisits kv_visit = target_kv_visits(m);
+  bool any_hosted_qsa = false;
+  int min_tail_budget = std::min(s->max_ctx, kMaxCap);
+  size_t bytes_per_row = 0;
+  size_t max_enc_k_row = 0;
+  size_t max_enc_v_row = 0;
+  int ord = 0;
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+    const KvSpec& k = m->states.kv[i];
+    const int ord_i = k.draft ? -1 : ord++;
+    const int cache_dp =
+        paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
+    const QsaShape qs = k.sparse ? qsa_shape(m, int(i)) : QsaShape{};
+    const int paged_v = kv_visit.of(i, ord_i);
+    const bool qsa = !qsa_uses_paged(m, s, int(i), paged_v) && qsa_hosted(m, s, qs, cache_dp);
+    const size_t layers = size_t(std::max(1, k.layers));
+    const size_t kv_row =
+        size_mul(layers, 2 * kv_row_bytes(k) + (k.scaled() ? 2 * size_t(k.nkv) * sizeof(float) : 0));
+    if (qsa) {
+      any_hosted_qsa = true;
+      const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+      const int64_t sink = kv_storage::qsa_sink(qs.group, qs.keep);
+      const int64_t exact_window = store ? int64_t(qs.keep) * qs.group : 0;
+      const int64_t min_slots = std::max(qs.keep, m->opt.qsa_slots > 0 ? m->opt.qsa_slots : qs.keep);
+      const int64_t fixed_overhead = sink + exact_window + 3ll * qs.group + min_slots * qs.group;
+      if (cache_dp >= 0 && cache_dp < s->max_ctx) {
+        const int64_t avail_tail = int64_t(cache_dp) > fixed_overhead ? (int64_t(cache_dp) - fixed_overhead) : 0;
+        const int layer_tail_cap = int(std::min<int64_t>(int64_t(kMaxCap), avail_tail / 2));
+        min_tail_budget = std::min(min_tail_budget, layer_tail_cap);
+      }
+      bytes_per_row = size_add(bytes_per_row, kv_row);
+      if (store != kQsaStoreExact) {
+        if (!(store == kQsaStoreK8V4 && k.fp8()))
+          max_enc_k_row = std::max(max_enc_k_row, size_t(qsa_host_k_row(store, k.nkv, k.hd, k.fmt)));
+        max_enc_v_row = std::max(max_enc_v_row, size_t(qsa_host_v_row(store, k.nkv, k.hd, k.fmt)));
+      }
+    } else if (k.window > 0 || k.draft || tiered_cache(m, k)) {
+      bytes_per_row = size_add(bytes_per_row, kv_row);
+    }
+  }
+  if (!any_hosted_qsa) return 0;
+
+  for (const IndexSpec& ix : m->states.index) {
+    bytes_per_row = size_add(bytes_per_row, size_mul(size_t(ix.dim + 3), sizeof(float)));
+  }
+  bytes_per_row = size_add(bytes_per_row, size_add(max_enc_k_row, max_enc_v_row));
+
+  const int mem_extra =
+      bytes_per_row > 0 ? int(std::min<size_t>(size_t(kMaxCap), kExtraRingBudget / bytes_per_row)) : kMaxCap;
+  const int mem_cap = std::min(kMaxCap, kDefaultCap + mem_extra);
+  const int upper = std::min({s->max_ctx, kMaxCap, min_tail_budget, mem_cap});
+  if (upper <= kDefaultCap) return kDefaultCap;
+  int cap = kDefaultCap;
+  while (cap <= upper / 2) cap *= 2;
+  return cap;
+}
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
@@ -4024,7 +4040,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
   const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
   const int sub_rows = m->layer_major.sub_rows;
-  const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
+  int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const int dflash_at = m->drafters.dflash_block(), dspark_at = m->drafters.block_of(DrafterKind::kDSpark);
   const DFlashBlock* d = dflash_at >= 0 ? &block<DFlashBlock>(m, dflash_at) : nullptr;
   const DSparkBlock* ds = dspark_at >= 0 ? &block<DSparkBlock>(m, dspark_at) : nullptr;
@@ -4032,6 +4048,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
   s->cap = max_ctx + std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->drafters.tree_slots()});
+  if (m->opt.qsa_rows_cap != 0 && (plan_rows == 0 || plan_rows == 256) && sub_rows == 0 &&
+      m->owned_prefill_widths.empty()) {
+    const int qsa_cap = hosted_qsa_prefill_rows_cap(m, s);
+    if (qsa_cap > prefill_rows) prefill_rows = qsa_cap;
+  }
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
   s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;
@@ -4428,7 +4449,7 @@ void seq_free(flyx_seq* s) {
       auto& v = bm->active_seqs;
       v.erase(std::remove(v.begin(), v.end(), s), v.end());
     }
-    if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
+    if (bm->paged && (s->session_id || !s->demand_bufs.empty())) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
         for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
@@ -4436,14 +4457,9 @@ void seq_free(flyx_seq* s) {
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
-        else if (s->binds_paged_slots()) paged::trim_paged_kv_tail(bm, s, 0);
       } catch (const std::exception& e) {
         if (bm->verbose) std::fprintf(stderr, "flyx-cuda: retiring session pages: %s\n", e.what());
       }
-    }
-    if (!s->session_id) {
-      std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
-      bm->paged_kv_owner.release(s);
     }
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;

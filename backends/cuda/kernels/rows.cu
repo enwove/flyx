@@ -1261,14 +1261,20 @@ void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L) {
     launch_dependent(k_scale_rows, dim3(std::min(ceil_div(n, 256), 32), rows), dim3(256), L, x, ld, n, s);
 }
 
+// A row a block in grid.y, which holds 65,535: longer calls (a prompt pass's expert pairs, its rows times top_k) go
+// in parts of that many rows.  Each value is its own, so the parts change no bit.
+constexpr int kRoundRowsGridY = 65535;
+
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {
-  if (rows > 0 && n > 0)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), rows), 256, 0, st>>>(x, ld, n, nullptr, 0);
+  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
+    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
+        x + size_t(r0) * ld, ld, n, nullptr, 0);
 }
 
 void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st) {
-  if (rows > 0 && n > 0)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), rows), 256, 0, st>>>(x, ld, n, y, ldy);
+  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
+    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
+        x + size_t(r0) * ld, ld, n, y + size_t(r0) * ldy, ldy);
 }
 
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8, float* also,

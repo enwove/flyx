@@ -718,9 +718,8 @@ bool file_of(const Repo& r, const RepoFile& f, fs::path* local, os::HttpGet* g, 
 std::string blob_name(const RepoFile& f) { return f.sha256.empty() ? f.blob_id : detail::lower(f.sha256); }
 
 // A snapshot entry that is this revision's file. From the Hub's listing it is the file's blob (a link to it, a hard
-// link): a length alone does not tell it from another of the same length that a case-insensitive file system's own
-// folding (Unicode's, which fs_key leaves alone) placed under its name.  From the cache, where nothing tells a
-// file's id, its length.
+// link): a length alone does not tell it from another of the same length left in the snapshot by an older run or
+// filesystem-specific folding.  From the cache, where nothing tells a file's id, its length.
 bool placed(const Repo& r, const fs::path& entry, const RepoFile& f, const fs::path& blob) {
   if (!detail::has_size(entry, f.size)) return false;
   std::error_code ec;
@@ -730,7 +729,7 @@ bool placed(const Repo& r, const fs::path& entry, const RepoFile& f, const fs::p
 // Why no file of path is served: a case-insensitive file system names it as another of r's paths.
 std::string aliased_why(const Repo& r, const std::string& path) {
   return r.id + ": " + path + " is the same name as another of its files on a case-insensitive file system (case, " +
-         "trailing spaces or dots): neither is served";
+         "Unicode normalization, trailing spaces or dots): neither is served";
 }
 
 // A read of f's bytes without fetching it (read_text, safetensors_header), as fetch would serve f: false, with *err,
@@ -878,8 +877,10 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
   Meter meter;
   meter.fn = progress;
   std::vector<Missing> missing;
-  std::set<std::string> aliased;  // the names a case-insensitive file system gives r.aliased
+  std::set<std::string> aliased;  // the names a case-insensitive file system gives r.aliased or colliding paths
   for (const std::string& p : r.aliased) aliased.insert(detail::fs_key(p));
+  for (const std::string& p : detail::aliased_paths(r.files)) aliased.insert(detail::fs_key(p));
+  for (const std::string& p : detail::aliased_paths(files)) aliased.insert(detail::fs_key(p));
   for (const RepoFile& f : files) {
     if (!detail::safe_path(f.path)) return paths->clear(), *err = r.id + ": unsafe file path: " + f.path, false;
     // One snapshot entry for both on a case-insensitive file system: either's bytes could be the other's.

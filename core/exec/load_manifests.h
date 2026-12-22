@@ -54,12 +54,26 @@ struct LoadManifests {
   interfaces::ResourceManifest prefill;  // pass by pass at the load's widest prefill
   bool stated = false;                   // prefill is stated: there is something to reserve and publish
   interfaces::ResourceManifest lbl;      // layer-by-layer prefill where asked (empty where refused)
+  int lbl_sub_rows = 0;                  // sub-batch rows asked of lbl (0: not asked)
   std::string lbl_refusal;               // why the asked layer-by-layer shape is not stated (optional: not an error)
   interfaces::ResourceManifest decode;   // the decode round load residency and the VA capacity take
   int decode_round_rows = 0;             // rows of decode's round (0: not asked)
   std::string capacity_refusal;          // why the capacity round was refused where the one-row round replaced it
   std::string error;                     // non-empty: a required manifest of the tree route is missing; fail the load
 };
+
+// Sub-batch width for the load's optional layer-by-layer prefill manifest (build_load_manifests):
+//   * When primary_rows < context (e.g. a hosted QSA ring's rows_cap or the backend's launch ceiling bounds a
+//     pass-by-pass pass below the session context), a layer-by-layer pass can still span up to `context` rows in
+//     sub-batches of at most `primary_rows`, so reserve row_result / feature_tap / workspace VAs for the full
+//     context with sub_rows = primary_rows (which stays within the ring / launch cap).
+//   * When primary_rows >= context, primary already covers the full context in pass_by_pass; keep the 8192-row
+//     sub-batch LBL probe above 8192 rows for load-time pinned headroom estimation.
+inline int load_lbl_sub_rows(int primary_rows, int64_t context) {
+  if (primary_rows <= 0) return 0;
+  if (int64_t(primary_rows) < context) return primary_rows;
+  return primary_rows > 8192 ? 8192 : 0;
+}
 
 using BuildManifestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
 
@@ -86,6 +100,7 @@ inline LoadManifests build_load_manifests(const interfaces::ManifestRequest& pri
     lbl_req.rows = lbl_rows;
     lbl_req.pass_rows = lbl_rows;
     lbl_req.sub_rows = std::min(lbl_sub_rows, lbl_rows);
+    out.lbl_sub_rows = lbl_req.sub_rows;
     out.lbl = build(lbl_req);
     if (!manifest_stated(out.lbl)) {
       out.lbl_refusal = manifest_unstated_reason(out.lbl);

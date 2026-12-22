@@ -112,17 +112,6 @@ void ThinkingBudget::refuse(uint32_t* mask, size_t words) const {
     }
 }
 
-std::vector<int32_t> ThinkingBudget::refused() const {
-  std::vector<int32_t> all;
-  if (!refusing()) return all;
-  const size_t n = size_t(std::max(refusals_->n_tokens, 0));
-  std::vector<uint32_t> mask((n + 31) / 32, ~0u);
-  refuse(mask.data(), mask.size());
-  for (size_t t = 0; t < n; ++t)
-    if (!(mask[t / 32] >> (t % 32) & 1u)) all.push_back(int32_t(t));
-  return all;
-}
-
 bool ThinkingBudget::allows(int32_t t) const {
   const int32_t f = forced();
   return (f < 0 || t == f) && !refuses(t);

@@ -1211,35 +1211,6 @@ void test_round_tail_checkpoint_error(const char* model, const flyx_backend_api*
   g_fail_ck_at = -1;
 }
 
-// Session::first_long_pass against every split: for each chunk of 17 to 160 rows and up to 700 rows, it gives a first
-// pass exactly where some passes of 17 rows to a chunk each hold the rows, one that leaves rows such passes still
-// hold, and the longest such pass.
-void test_first_long_pass() {
-  const int least = FLYX_MAX_ROWS + 1, most_rows = 700;
-  int wrong = 0;
-  std::string first_wrong;
-  for (int chunk = least; chunk <= 160; ++chunk) {
-    std::vector<char> fits(size_t(most_rows) + 1, 0);  // fits[r]: r rows go in such passes (0 rows: none needed)
-    fits[0] = 1;
-    for (int r = least; r <= most_rows; ++r)
-      for (int p = least; p <= std::min(chunk, r) && !fits[size_t(r)]; ++p) fits[size_t(r)] = fits[size_t(r - p)];
-    for (int r = 0; r <= most_rows; ++r) {
-      int longest = 0;
-      for (int p = least; p <= std::min(chunk, r); ++p)
-        if (fits[size_t(r - p)]) longest = p;
-      if (Session::first_long_pass(r, chunk) != (r > 0 && fits[size_t(r)] ? longest : 0) && wrong++ == 0)
-        first_wrong = std::to_string(r) + " rows in passes of " + std::to_string(chunk) + ": " +
-                      std::to_string(Session::first_long_pass(r, chunk)) + ", not " + std::to_string(longest);
-    }
-  }
-  check(wrong == 0 && Session::first_long_pass(33, 32) == 0 && Session::first_long_pass(65, 32) == 31 &&
-            Session::first_long_pass(34, 32) == 17 && Session::first_long_pass(140, 128) == 123 &&
-            Session::first_long_pass(16, 128) == 0 && Session::first_long_pass(40, 16) == 0,
-        "the first of passes longer than a round's rows, up to a chunk, is the longest that leaves rows such passes "
-        "hold, and there is one exactly where such passes hold the rows (" + std::to_string(wrong) + " wrong" +
-            (first_wrong.empty() ? "" : ", first " + first_wrong) + ")");
-}
-
 void test_replay_head_miss_falls_back(const char* model, const flyx_backend_api* cpu) {
   g_cpu = cpu;
   g_replay_miss_calls = 0;
@@ -2046,9 +2017,8 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   g_pass_prefill_rows.clear();
   g_pass_seq_limits_calls = 0;
 
-  // Part 1: 40-token prompt with prefill_chunk=32 and seq_limits.max_rows=8.
-  // It submits [32, 8], not [8, 8, 8, 8, 8], and
-  // never calls seq_limits while no message cut is crossed.
+  // Part 1: 40-token prompt with prefill_chunk=32 and seq_limits.max_rows=8: passes of more than a round's rows,
+  // [23, 17] (plan::first_long_pass), never [8, 8, 8, 8, 8], and no seq_limits call where no message cut is crossed.
   std::vector<int32_t> prompt(40, 1);
   GenerateRequest rq;
   rq.prompt = prompt;
@@ -2057,8 +2027,8 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   GenerateResult res;
   const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
   check(rc == 0, "a 40-token prompt generates cleanly (err=" + err + ")");
-  check(g_pass_prefill_rows == std::vector<int32_t>({32, 8}),
-        "a prompt without a cut submits [32, 8], never capped by seq_limits.max_rows=8");
+  check(g_pass_prefill_rows == std::vector<int32_t>({23, 17}),
+        "a prompt without a cut submits [23, 17], never capped by seq_limits.max_rows=8");
   check(g_pass_seq_limits_calls == 0,
         "a prompt without a cut never calls seq_limits on every pass");
 
@@ -2571,8 +2541,8 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
     return rc;
   };
 
-  // 1. Multi-pass unified prefill (100 tokens, chunk 32 -> 4 passes): each pass calls prefetch_inputs before
-  //    enter_prefill and prefill_ex with exact (pos, tokens, n, prev_tokens, n_prev).
+  // 1. Multi-pass unified prefill (100 tokens, chunk 32 -> 4 passes, each longer than a round's rows): each pass calls
+  //    prefetch_inputs before enter_prefill and prefill_ex with exact (pos, tokens, n, prev_tokens, n_prev).
   const std::vector<int32_t> p100 = prompt_of(100, 7);
   std::vector<int32_t> toks_with_hook;
   {
@@ -2607,8 +2577,8 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
     }
     check(order_ok && saw_enter_prefill && pass_execs == 4 && prefetches.size() == 4,
           "early_prefill_prefetch: prefetch_inputs fires strictly before enter_prefill and prefill_ex on all 4 passes");
-    const int32_t want_pos[4] = {0, 32, 64, 96};
-    const int32_t want_n[4] = {32, 32, 32, 4};
+    const int32_t want_pos[4] = {0, 32, 64, 83};
+    const int32_t want_n[4] = {32, 32, 19, 17};
     for (size_t i = 0; i < 4 && i < prefetches.size(); ++i) {
       const auto& pf = prefetches[i];
       const int32_t pos = want_pos[i], n = want_n[i];
@@ -2906,7 +2876,6 @@ int main(int argc, char** argv) {
   test_unaligned_prompt_end_replay(argv[1], cpu);
   test_kept_inside_pass_restart(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
-  test_first_long_pass();
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
   test_unified_pass_completion(argv[1], cpu);
