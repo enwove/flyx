@@ -302,6 +302,18 @@ EmbedDrafterReaders embed_drafter_readers(const flyx_bmodel* m, int embed) {
   return out;
 }
 
+bool drafter_context_reads_head(const flyx_bmodel* m) {
+  int target_head = -1;
+  for (size_t j = 0; j < m->blocks.size() && target_head < 0; ++j)
+    if (std::holds_alternative<HeadBlock>(m->blocks[j])) target_head = int(j);
+  if (target_head < 0) return false;
+  for (const Block& blk : m->blocks) {
+    if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk); g && g->target_head == target_head) return true;
+    if (const auto* t = std::get_if<MtpBlock>(&blk); t && !t->has_hc && t->head == target_head) return true;
+  }
+  return false;
+}
+
 int paged_mtp_part_block(const flyx_bmodel* m) { return mtp_part_block(m); }
 
 void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { delete p; }
