@@ -23,7 +23,8 @@
 //                  drafts, their margins near the copy's: mtp_rule); the oracle's accepted counts; gate 4: the MTP's
 //                  tokens are plain decoding's, greedy, sampled (three seeds) and after reuse; after reuse its rounds
 //                  are bit for bit a fresh session's (CUDA's after a rewind: a session's that stopped there); two
-//                  sessions launched together each give what they give alone;
+//                  sessions launched together each give what they give alone; CUDA's with mtp_window=16, past 8 of its
+//                  windows, the default load's bit for bit (a DSA MTP layer keeps its cache whole);
 //   test_state     rounds of given drafts accepted to each depth, chains and trees, then rewound, the MTP's round after
 //                  each the one after plain rounds; a checkpoint kept mid-prompt, at a prefill chunk's boundary and
 //                  inside one, and restored; continuing from an earlier point; an edited prompt; prompts below and past
@@ -734,6 +735,14 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
   check(std::string(mtp->drafter()) == "mtp" && mtp->width() == 3, set.label() + ": the MTP drafts 3 a round");
   const bool exact = backend != "cuda";
   const auto rounded = exact ? nullptr : load(set, options(set, backend, fused, Mode::kMtpRounded));
+  // A context past 8 of mtp_window's windows (256 positions, windows of 16): the MTP layer's DSA attention keeps its
+  // cache whole (state.cpp mtp_part), its selection reading any position, so its rounds are the default load's.
+  std::unique_ptr<Engine> windowed;
+  if (!exact) {
+    EngineOptions o = options(set, backend, fused, Mode::kMtp);
+    o.backend_options += ",mtp_window=16";
+    windowed = load(set, o);
+  }
   int k = 0;
   RoundTally all;
   all.margins.within = mtp_rule(set).within;
@@ -757,6 +766,15 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
     compare_rounds(trace, c.at("engine").at(set.name).at("mtp_rounds"), exact, P + common, &all);
     check(all.differs.empty() && (all.rounds > before || common == 0),
           what + ": the MTP's rounds the engine copy's (" + all.differs + ")");
+    if (windowed) {
+      Session w(windowed.get());
+      init(w);
+      std::vector<flyx_round_result> windowed_trace;
+      gen(w, prompt, N, {}, &windowed_trace);
+      check(windowed_trace.size() == trace.size() &&
+                std::equal(trace.begin(), trace.end(), windowed_trace.begin(), same_round),
+            what + ": with mtp_window=16, the MTP's rounds, margins included, the default load's bit for bit");
+    }
     // Oracle drafts (plain decoding's tokens, wrong at positions 3 mod 7): the accepted counts, which follow from the
     // positions, are the reference's.
     {
