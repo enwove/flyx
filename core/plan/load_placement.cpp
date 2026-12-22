@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/load_placement.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/sort_value.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -103,8 +103,8 @@ class ExpertOrder {
   bool hotter(int a, int b) const {
     const auto& x = in_.manifest.objects[size_t(a)];
     const auto& y = in_.manifest.objects[size_t(b)];
-    const double dx = density(x), dy = density(y);
-    if (std::fabs(dx - dy) > 1e-9 * std::max({1.0, dx, dy})) return dx > dy;
+    const float dx = sort_value(density(x)), dy = sort_value(density(y));
+    if (dx != dy) return dx > dy;
     if (x.expert_first != y.expert_first) return x.expert_first < y.expert_first;
     if (x.owner.index != y.owner.index) return x.owner.index < y.owner.index;
     return a < b;
