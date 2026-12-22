@@ -301,11 +301,11 @@ python tools/check_ptx.py ~/flyx-ptx --nvcc /usr/local/cuda-13.4/bin/nvcc   # an
 Each unit's compile command (`ninja -t commands`) runs with `-ptx` once for each architecture the unit is built for
 (`--arch 120`: that one alone; a unit of an architecture-specific target, sm_120a's, keeps its own), after the commands
 that generate the headers the units include; nothing else is built. A `dev` tree of the release's five architectures,
-the tests' and benchmarks' units with the backend's, is 77 units and 369 PTX files: about 3.5 minutes with CUDA 13.4
-on 64 cores, 3 with CUDA 13.0 (`-j`, every core by default). With nothing found it ends
+the tests' and benchmarks' units with the backend's, is 112 units and 532 PTX files: about 4 minutes with CUDA 13.5.79
+on 27 cores (`-j`, every core by default). With nothing found it ends
 
 ```text
-check_ptx: 0 findings in 369 PTX files of 77 units
+check_ptx: 0 findings in 532 PTX files of 112 units
 ```
 
 and exits 0. A finding is a line of its own (the PTX file and line, the function, the register, `read where no path has

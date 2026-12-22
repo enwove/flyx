@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #
-# Prepare a fresh Linux GPU machine (Ubuntu 24.04 with the CUDA 13 toolkit, e.g. nvidia/cuda:13.0.2-devel-ubuntu24.04)
+# Prepare a fresh Linux GPU machine (Ubuntu 24.04 with the CUDA 13 toolkit, e.g. nvidia/cuda:13.5.1-devel-ubuntu24.04)
 # for run_tiers.sh: build tools, the Hugging Face CLI, and flyx built from a source tarball of the commit to measure.
 #
 #   git archive --format=tar.gz -o flyx-src.tgz COMMIT          # on your machine
