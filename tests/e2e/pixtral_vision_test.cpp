@@ -240,6 +240,11 @@ struct Run {
   }
   bool cuda() const { return name == "cuda"; }
   std::string error(const char* what) const { return name + " " + what + ": " + api->last_error(); }
+  // A backend call's return held to 0, with the error the call left: read after it returns, which a require() whose
+  // message calls last_error() does not promise (MSVC builds its arguments right to left, the message first).
+  void succeeded(int rc, const char* what) const {
+    if (rc != 0) require(false, error(what));
+  }
   // CUDA's layout for the next pass: a prefill's or a round's.
   void publish(bool decode) {
     if (!cuda()) return;
@@ -265,17 +270,17 @@ std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t visio
   oo.options = r->options.c_str();
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = vision_quant;
-  require(r->api->open(&m.desc, &oo, &r->bm) == 0, r->error("open"));
+  r->succeeded(r->api->open(&m.desc, &oo, &r->bm), "open");
   if (r->cuda()) r->plans = test::materialize_tiny_vlm(r->api, r->bm, false, r->name);
   const flyx_program vp{FLYX_PHASE_VISION, 0, vision_rows, int32_t(m.tower.program.size()), m.tower.program.data()};
-  require(r->api->lower(r->bm, &vp, &r->vision) == 0, r->error("lower vision"));
+  r->succeeded(r->api->lower(r->bm, &vp, &r->vision), "lower vision");
   const flyx_node pre[] = {{FLYX_NODE_RUN, 0, 0, 0},
                            {FLYX_NODE_RUN, 1, 0, 0},
                            {FLYX_NODE_RUN, 2, 0, 0},
                            {FLYX_NODE_CONTEXT, 6, 0, 0},
                            {FLYX_NODE_RUN, 3, 1, 0}};
   const flyx_program pp{FLYX_PHASE_PREFILL, 0, 128, 5, pre};
-  require(r->api->lower(r->bm, &pp, &r->prefill) == 0, r->error("lower prefill"));
+  r->succeeded(r->api->lower(r->bm, &pp, &r->prefill), "lower prefill");
   for (const int width : {0, 3}) {
     std::vector<flyx_node> rn;
     if (width > 0) rn.push_back({FLYX_NODE_DRAFT, 6, width, 0});
@@ -287,7 +292,7 @@ std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t visio
                          {FLYX_NODE_COMMIT, 0, 0, 0},
                          {FLYX_NODE_CONTEXT, 6, 0, 0}});
     const flyx_program rp{FLYX_PHASE_ROUND, width, width + 1, int32_t(rn.size()), rn.data()};
-    require(r->api->lower(r->bm, &rp, width ? &r->mtp : &r->plain) == 0, r->error("lower round"));
+    r->succeeded(r->api->lower(r->bm, &rp, width ? &r->mtp : &r->plain), "lower round");
   }
   return r;
 }
@@ -313,7 +318,7 @@ std::vector<float> encode(Run& r, const std::vector<const PreparedMedia*>& image
   vi.n_segs = int32_t(cu.size() - 1);
   std::vector<float> out(size_t(embeds) * TinyVlm::kH);
   int32_t rows = 0;
-  require(r.api->encode_vision(r.vision, &vi, out.data(), embeds, &rows) == 0, r.error("encode_vision"));
+  r.succeeded(r.api->encode_vision(r.vision, &vi, out.data(), embeds, &rows), "encode_vision");
   require(rows == embeds, r.name + ": encode_vision gave " + std::to_string(rows) + " rows of " +
                               std::to_string(embeds));
   return out;
@@ -387,7 +392,7 @@ std::vector<int32_t> generate(Run& r, const Prompt& p, flyx_plan* round, int spl
   layout.device_positions = 128;
   layout.paged_kv = FLYX_PAGED_KV_OFF;
   flyx_seq* seq = nullptr;
-  require(r.api->seq_new_in(r.bm, &layout, &seq) == 0, r.error("seq_new_in"));
+  r.succeeded(r.api->seq_new_in(r.bm, &layout, &seq), "seq_new_in");
   flyx_gen_params g{};
   g.limit = 128;
   auto pass = [&](int from, int to, const flyx_gen_params* gp) {
@@ -405,17 +410,17 @@ std::vector<int32_t> generate(Run& r, const Prompt& p, flyx_plan* round, int spl
     in.embeds = rows.empty() ? nullptr : p.embeds.data() + first * TinyVlm::kH;
     in.embed_rows = rows.empty() ? nullptr : rows.data();
     r.publish(false);
-    require(r.api->prefill_ex(r.prefill, seq, &in, gp) == 0, r.error("prefill_ex"));
+    r.succeeded(r.api->prefill_ex(r.prefill, seq, &in, gp), "prefill_ex");
   };
   if (split > 0) pass(0, split, nullptr);
   pass(split, int(p.tokens.size()), &g);
   flyx_round_result rr{};
-  require(r.api->read(seq, &rr) == 0, r.error("read"));
+  r.succeeded(r.api->read(seq, &rr), "read");
   std::vector<int32_t> out = {rr.tokens[0]};
   while (out.size() < size_t(kTokens)) {
     r.publish(true);
-    require(r.api->launch(round, seq, &g) == 0, r.error("launch"));
-    require(r.api->read(seq, &rr) == 0, r.error("read"));
+    r.succeeded(r.api->launch(round, seq, &g), "launch");
+    r.succeeded(r.api->read(seq, &rr), "read");
     for (int i = 0; i < rr.n_tokens && out.size() < size_t(kTokens); ++i) out.push_back(rr.tokens[i]);
   }
   r.api->seq_free(seq);
