@@ -595,19 +595,19 @@ namespace {
 
 // Room for `bytes` more in the session's graphs.  A graph no round launches again goes first, its own before a batch
 // graph it is in, however lately it ran, once its last launch is read: one captured at an earlier opened_epoch of a
-// paged model (gather_gen: paged weights or K/V relayout), before the session's last restart (restart_gen) or on expert
-// group addresses that moved (expert_base_epoch), which the runner drops at its next lookup.  Then the graph it ran
-// least lately, its
-// own or a batch graph it is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds
-// alone gives way to them however few batches run since), once that launch was read (finished: what the graph holds
-// is the driver's pool's again at once, for the next graph) and it ran the graph in none of its last kGraphRecent
-// rounds (0: made ahead, launched by none yet: at once).  B: the model's, its lock held.  False: no room.
+// paged model (gather_gen: paged weights or K/V relayout), before the session's last restart and a publish
+// (graph_restarted) or on expert group addresses that moved (expert_base_epoch), which the runner drops at its next
+// lookup.  Then the graph it ran least lately, its own or a batch graph it is in alike (both by its own rounds' seq_no:
+// a batch graph a session left behind for rounds alone gives way to them however few batches run since), once that
+// launch was read (finished: what the graph holds is the driver's pool's again at once, for the next graph) and it ran
+// the graph in none of its last kGraphRecent rounds (0: made ahead, launched by none yet: at once).  B: the model's,
+// its lock held.  False: no room.
 bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   const size_t room = graph_keep(*s);
   const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
   const uint64_t bepoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
   auto stale_own = [&](const flyx_seq::RoundGraph& g) {
-    return g.gather_gen != ggen || g.restart_gen != s->restart_gen ||
+    return g.gather_gen != ggen || graph_restarted(s, g.restart_gen, g.layout_gen) ||
            (g.expert_base_epoch && g.expert_base_epoch != bepoch);
   };
   auto idle = [&](unsigned long long ran) {
@@ -634,7 +634,7 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
       for (auto g = B->graphs.begin(); g != B->graphs.end() && stale_batch == B->graphs.end(); ++g)
         for (int j = 0; j < g->first.n; ++j)
           if (g->first.seqs[j].seq == uintptr_t(s) && g->second.ran[j] <= s->read_no &&
-              (g->second.gather_gen != ggen || g->second.restart_gen[j] != s->restart_gen ||
+              (g->second.gather_gen != ggen || graph_restarted(s, g->second.restart_gen[j], g->second.layout_gen) ||
                (g->second.expert_base_epoch && g->second.expert_base_epoch != bepoch))) {
             stale_batch = g;
             break;

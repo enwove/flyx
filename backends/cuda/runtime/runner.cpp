@@ -682,6 +682,7 @@ void reset_state(flyx_seq* s, int anchor) {
   // history before it captured are captured again (restart_gen).  A session still at 0 with no failed call has run no
   // round since its last restart, so the graphs it holds (prewarm_round_graph's) were captured with no history.
   if (s->position > 0 || s->state_unknown()) ++s->restart_gen;
+  if (s->state_unknown()) s->failed_restart_gen = s->restart_gen;
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
@@ -2461,7 +2462,8 @@ bool prewarm_round_graph(flyx_seq* s) {
       if (!instantiate(c, &exec)) continue;
       if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
       s->graph.emplace(r.key,
-                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen});
+                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen,
+                                            m->layout_gen.load(std::memory_order_relaxed)});
       s->graph_held += size.bytes;
       note_graph(s, size);
       say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
@@ -2603,12 +2605,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
-    // since its capture (restart_gen) captures it again too, as a relayout of paged weights or K/V does.  The old
-    // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
-    // one's until they end.
+    // since its capture, with a publish since (graph_restarted), captures it again too, as a relayout of paged weights
+    // or K/V does.  The old graph goes once its launches are done: destroyed in flight, what it holds would stay the
+    // driver's beside the new one's until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
-         it->second.gather_gen != ggen || it->second.restart_gen != s->restart_gen ||
+         it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
          (it->second.expert_base_epoch &&
           it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)))) {
       if (it->second.used > s->read_no) sync_stream(s);
@@ -2660,7 +2662,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         } else if (instantiate(c, &exec)) {
           it = s->graph
                    .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
-                                                      s->restart_gen})
+                                                      s->restart_gen,
+                                                      s->m->layout_gen.load(std::memory_order_relaxed)})
                    .first;
           s->graph_held += size.bytes;
           note_graph(s, size);
@@ -3032,7 +3035,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it != B.graphs.end()) {
-      // A member restarted since its capture (restart_gen), or paged weights or K/V moved
+      // A member restarted since its capture with a publish since (graph_restarted), or paged weights or K/V moved
       // (gather_gen / expert_base_epoch):
       // drop and capture again, as submit_round does for solo rounds.  (A graph of rows alone: one made of other
       // kernels than these rows' too, BatchRounds::seq_kernels; its members are its holders.)
@@ -3040,7 +3043,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                    (it->second.expert_base_epoch &&
                     it->second.expert_base_epoch != m->expert_base_epoch.load(std::memory_order_relaxed)) ||
                    (rows_only && it->second.kernels != B.seq_kernels);
-      for (int i = 0; i < holders && !stale; ++i) stale = it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
+      for (int i = 0; i < holders && !stale; ++i)
+        stale = graph_restarted(seqs[ord[i]], it->second.restart_gen[i], it->second.layout_gen);
       if (stale) {
         bool synced = false;
         drop_batch_graph(B, it, &synced);
@@ -3084,6 +3088,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           cg.used = uint64_t(B.launched);
           cg.share = share;
           for (int i = 0; i < holders; ++i) cg.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          cg.layout_gen = m->layout_gen.load(std::memory_order_relaxed);
           cg.gather_gen = ggen;
           cg.expert_base_epoch = direct_expert_epoch;
           cg.drafted = drafted;

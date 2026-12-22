@@ -833,6 +833,7 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
+    uint64_t layout_gen = 0;                  // m->layout_gen at capture
     uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights or K/V relayout)
     uint64_t expert_base_epoch = 0;           // non-zero when a direct paged group loop baked host group bases
     DraftGroups drafted{};  // run_batch's of the round it holds (a graph of a whole round: its drafting too)
@@ -1313,6 +1314,10 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
+  // Moves at every call that may change what is bound (reserve_resources, place_weights, enter_prefill, enter_decode),
+  // failed ones included, with residency_mu held exclusively: a session's graphs captured before its restart are
+  // captured again only where it moved since (graph_restarted).
+  std::atomic<uint64_t> layout_gen{0};
   // Submissions keep this shared until every reader has been enqueued. The
   // residency writer then drains the streams before replacing backing.
   mutable std::shared_mutex residency_mu;
@@ -1766,14 +1771,20 @@ struct flyx_seq {
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
     uint64_t expert_base_epoch = 0;
     uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
+    uint64_t layout_gen = 0;      // the model's layout_gen when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Bumped where the session's history is replaced (reset_state, a rewind to before its last rounds, a whole
   // snapshot_load) after it held one: its round graphs and its batch graphs captured before are captured again at their
-  // next launch.  A graph captured in a session's last conversation and replayed in its next, far past the position it
-  // was captured at, lost the GPU's context under heavy expert offload with several sessions (illegal address), though
-  // no epoch had moved (#431).
+  // next launch where a resource plan was published or cleared since their capture (graph_restarted).  A graph
+  // captured in a session's last conversation and replayed in its next, after a long prompt's publishes, far past the
+  // position it was captured at, lost the GPU's context under heavy expert offload with several sessions (illegal
+  // address), though no epoch had moved (#431).  A prompt that runs on the bound layout publishes nothing: the
+  // session's next rounds replay the graphs it has.
   uint64_t restart_gen = 0;
+  // restart_gen at the last restart from a failed call (reset_state of a sequence whose state is unknown): what the
+  // failure left bound is not known, so the graphs captured before it are captured again, a publish since or not.
+  uint64_t failed_restart_gen = 0;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
   // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
   std::atomic<size_t> graph_held{0};
@@ -2295,6 +2306,15 @@ struct flyx_seq {
     return static_cast<T*>(p);
   }
 };
+
+// Whether a graph captured at a session's restart_gen and the model's layout_gen is captured again for a restart: the
+// session restarted since, and a resource plan was published or cleared since (#431's replay followed a long prompt's
+// publishes) or the restart followed a failed call.  A restart whose prompt ran on the bound layout replays the graphs
+// the session has.
+inline bool graph_restarted(const flyx_seq* s, uint64_t restart_gen, uint64_t layout_gen) {
+  return restart_gen != s->restart_gen &&
+         (layout_gen != s->m->layout_gen.load(std::memory_order_relaxed) || s->failed_restart_gen > restart_gen);
+}
 
 namespace flyx::cuda {
 

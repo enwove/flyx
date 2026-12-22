@@ -7457,21 +7457,43 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(bank_round() == bank_logits);
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
-    // A restart captures every graph again, though no epoch moved (restart_gen, #431), the one captured at position 0
-    // included: a rewind to 0, and a rewind to before the rollback window, which this model's K/V alone can serve.
+    // A restart with a publish since the capture captures every graph again, though no epoch moved (graph_restarted,
+    // #431), the one captured at position 0 included: a rewind to 0, the swap's publish since.
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
     EXPECT(s_gpu->graph_stats.captured == 2);
-    for (int i = 0; i < 4; ++i) run1(s_gpu.get(), 0, 0);  // positions 1..4: position 1 leaves the rollback window
-    EXPECT(s_gpu->position == 5 && s_gpu->graph_stats.captured == 2);
+    auto to_five = [&] {
+      for (int i = 0; i < 4; ++i) run1(s_gpu.get(), 0, 0);  // positions 1..4: position 1 leaves the rollback window
+      EXPECT(s_gpu->position == 5);
+    };
+    to_five();
+    EXPECT(s_gpu->graph_stats.captured == 2);
+    // A restart with none since (a prompt run on the bound layout) replays the graph, and its rounds give the logits a
+    // graph captured afresh gave: a rewind to before the rollback window, which this model's K/V alone can serve, then
+    // a rewind to 0.
+    EXPECT(api->rewind(s_gpu.get(), 1, 0) == 1 && s_gpu->position == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
+    EXPECT(s_gpu->graph_stats.captured == 2);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph_stats.captured == 2);
+    // A publish of the same layout is a publish all the same: the restart after it captures again.
+    place(2);
+    to_five();
     EXPECT(api->rewind(s_gpu.get(), 1, 0) == 1 && s_gpu->position == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(s_gpu->graph_stats.captured == 3);
-    // A session at 0 that has run nothing since its restart keeps its graphs (seq_commit's are such).
+    // A session at 0 that has run nothing since its restart moves no restart_gen (seq_commit's graphs are such).
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);  // from position 2: a restart
     const uint64_t gen = s_gpu->restart_gen;
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);  // at 0: none
     EXPECT(s_gpu->restart_gen == gen);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph_stats.captured == 3);
+    // A restart from a failed call captures again with no publish since: what the failure left bound is not known.
+    to_five();
+    s_gpu->unread_dropped = true;
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
     EXPECT(s_gpu->graph_stats.captured == 4);
     return;

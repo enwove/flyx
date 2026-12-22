@@ -2001,6 +2001,9 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   // residency_mu shared, and every other user of the direct K/V holds it gives back takes prefill_mu.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
   std::lock_guard lock(m->prefill_mu);
+  // Under the exclusive lock, so no graph captured beside the call (residency_mu shared) records the new value against
+  // the layout it replaces.  A call refused before this point changes nothing bound.
+  m->layout_gen.fetch_add(1, std::memory_order_relaxed);
   try {
     paged::ensure_runtime(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
@@ -2038,6 +2041,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
   // Both locks are held through the handler, as in reserve_resources.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
   std::lock_guard lock(m->prefill_mu);
+  m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // as in reserve_resources
   try {
     // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
     struct PackReads {
@@ -2092,6 +2096,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   // reclaims pinned memory, trims the device pool and reports the objects' live host tiers.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
   std::lock_guard lock(m->prefill_mu);
+  m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // published, or left unknown where it fails (reserve_resources)
   try {
     paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
