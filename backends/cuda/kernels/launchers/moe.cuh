@@ -147,13 +147,14 @@ bool moe_w4a4_supported();
 // [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
 size_t moe_a4_bytes(int rows, int K);
 // float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
-// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K a
-// multiple of 128 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
+// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a
+// multiple of 64 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
 // mact's activation (fuse; MoeAct, its biases by the tasks' experts) or both raw columns of each output; else
-// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
+// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0, or
+// K % 64 == 0 where it is not paired.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,

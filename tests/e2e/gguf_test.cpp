@@ -425,20 +425,22 @@ void packed(const std::string& dir, const std::string& backend) {
 // greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next
 // token at all but at most four of 24 places.
 void check_exact_stems(const std::string& dir, const std::string& backend,
-                       std::initializer_list<const char*> stems) {
+                       std::initializer_list<const char*> stems, const std::string& options = "") {
   for (const char* s : stems) {
     const std::string stem = s;
     std::ifstream f(dir + "/golden_" + stem + ".json");
     const json golden = json::parse(f);
     const std::string path = dir + "/tiny_" + stem + ".gguf";
-    auto exact = engine(path, backend, {.activations = "exact"});
-    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+    const std::string with = options.empty() ? "" : " (" + options + ")";
+    auto exact = engine(path, backend, {.options = options, .activations = "exact"});
+    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .options = options, .activations = "exact"});
     for (const auto& item : golden.at("cases")) {
       const auto p = item.at("prompt").get<std::vector<int32_t>>();
       const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny " + stem + ": transformers' tokens");
+      check(same_tokens(tokens_of(*exact, p, int(want.size())), want),
+            "tiny " + stem + ": transformers' tokens" + with);
       check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
-            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
+            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows" + with);
     }
   }
 }
@@ -636,57 +638,82 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
 
 // Nemotron-H with experts (tests/core/modelfile/tiny_nemotron_h.py): Mamba-2 mixers, attention without a rotary,
 // gateless experts beside a shared one, and mixers with no experts after them.  With exact inputs the file in the real
-// files' block types and the same in float32 give transformers' tokens on every golden case, through passes of up to
-// 16 and 64 rows.  As the real model runs (8-bit inputs): prompt lookup's rounds, which roll the SSM's state back to
-// the rows accepted, give plain decoding's tokens, greedy and seeded, so do two sessions' rounds launched together, a
-// session that goes on from a checkpoint or an edited prompt gives a fresh one's, and on CUDA fusion=0 the fused
-// kernels' and, teacher forced, the float64 backend's next token at all but at most four of 24 places.
-void nemotron_h(const std::string& dir, const std::string& backend) {
-  check_exact_stems(dir, backend, {"nemotron_h", "nemotron_h_f32"});
-  const std::string path = dir + "/tiny_nemotron_h.gguf";
-  std::ifstream f(dir + "/golden_nemotron_h.json");
+// files' block types, the same in float32 and a wider one in GGML's NVFP4 give transformers' tokens on every golden
+// case, through passes of up to 16 and 64 rows (the NVFP4 experts' inputs, which the option moe_nvfp4 chooses and not
+// the activations, in bf16 and in two FP4 terms: the default's one term is coarse enough to move a random model's
+// tokens).  As the real models run (8-bit inputs; one FP4 term in the NVFP4 file's passes of more than 16 rows):
+// prompt lookup's rounds, which roll the SSM's state back to the rows accepted, give plain decoding's tokens, greedy
+// and seeded, so do two sessions' rounds launched together, a session that goes on from a checkpoint or an edited
+// prompt gives a fresh one's, and on CUDA fusion=0 the fused kernels' and, teacher forced (NVFP4 experts with bf16
+// inputs in rounds, moe_nvfp4_rounds=mma: the float64 backend rounds no NVFP4 expert's inputs to 8 bits), the float64
+// backend's next token at all but at most four of 24 places.  In passes of up to 64 rows, where the NVFP4 experts take
+// FP4 inputs, fusion=0 gives the fused kernels' tokens both with the default bf16 activations (moe_act16=1) and with
+// float32 activations (moe_act16=0).
+void nemotron_h_as_run(const std::string& dir, const std::string& backend, const std::string& stem) {
+  const std::string what = "tiny " + stem, path = dir + "/tiny_" + stem + ".gguf";
+  std::ifstream f(dir + "/golden_" + stem + ".json");
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
-  std::unique_ptr<Engine> unfused, ref;
+  std::unique_ptr<Engine> unfused, ref, finer, fused_long, unfused_long, fused_long_act16, unfused_long_act16;
   if (backend != "cpu_ref") {
     unfused = engine(path, backend, {.options = "fusion=0"});
     ref = engine(path, "cpu_ref");
+    if (stem.ends_with("nvfp4")) finer = engine(path, backend, {.options = "moe_nvfp4_rounds=mma"});
+    fused_long = engine(path, backend, {.prefill_chunk = 64, .options = "moe_act16=0"});
+    unfused_long = engine(path, backend, {.prefill_chunk = 64, .options = "fusion=0,moe_act16=0"});
+    fused_long_act16 = engine(path, backend, {.prefill_chunk = 64});
+    unfused_long_act16 = engine(path, backend, {.prefill_chunk = 64, .options = "fusion=0"});
   }
   for (const auto& item : golden.at("cases")) {
     auto p = item.at("prompt").get<std::vector<int32_t>>();
     const size_t n = p.size();
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
     const auto want = tokens_of(*plain, p, 24);
-    check(tokens_of(*lookup, p, 24) == want, "tiny nemotron_h: prompt lookup's rounds give plain decoding's tokens");
+    check(tokens_of(*lookup, p, 24) == want, what + ": prompt lookup's rounds give plain decoding's tokens");
     check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
-          "tiny nemotron_h: prompt lookup preserves seeded sampling");
-    two_sessions(*plain, *plain, p, "tiny nemotron_h");
-    two_sessions(*plain, *plain, p, "tiny nemotron_h (sampled)", true);
-    two_sessions(*lookup, *plain, p, "tiny nemotron_h, prompt lookup's rounds");
-    if (unfused) two_sessions(*unfused, *plain, p, "tiny nemotron_h (fusion=0)");
+          what + ": prompt lookup preserves seeded sampling");
+    two_sessions(*plain, *plain, p, what);
+    two_sessions(*plain, *plain, p, what + " (sampled)", true);
+    two_sessions(*lookup, *plain, p, what + ", prompt lookup's rounds");
+    if (unfused) two_sessions(*unfused, *plain, p, what + " (fusion=0)");
     {  // one session: the reply, the conversation gone on with, then a prompt edited past its middle
       Session s(lookup.get());
       std::string err;
-      check(s.init(&err), "tiny nemotron_h: Session::init: " + err);
-      check(generate_tokens(s, p, 24) == want, "tiny nemotron_h: a session's first reply");
+      check(s.init(&err), what + ": Session::init: " + err);
+      check(generate_tokens(s, p, 24) == want, what + ": a session's first reply");
       std::vector<int32_t> on = p;
       on.insert(on.end(), want.begin(), want.end());
       on.insert(on.end(), {65, 66, 67});
       check(generate_tokens(s, on, 16) == tokens_of(*lookup, on, 16),
-            "tiny nemotron_h: a session that goes on gives a fresh one's tokens");
+            what + ": a session that goes on gives a fresh one's tokens");
       std::vector<int32_t> edited = p;
       edited[p.size() * 3 / 4] = (edited[p.size() * 3 / 4] + 1) % 256;
       check(generate_tokens(s, edited, 16) == tokens_of(*lookup, edited, 16),
-            "tiny nemotron_h: an edited prompt gives a fresh session's tokens");
+            what + ": an edited prompt gives a fresh session's tokens");
     }
     if (unfused) {
-      check(tokens_of(*unfused, p, 24) == want, "tiny nemotron_h: fusion=0 gives the fused kernels' tokens");
-      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
-      check(agree >= 20, "tiny nemotron_h: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
+      check(tokens_of(*unfused, p, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
+      check(tokens_of(*unfused_long, p, 24) == tokens_of(*fused_long, p, 24),
+            what + ": fusion=0 gives the fused kernels' tokens, prefill in passes of up to 64 rows (moe_act16=0)");
+      check(tokens_of(*unfused_long_act16, p, 24) == tokens_of(*fused_long_act16, p, 24),
+            what + ": fusion=0 gives the fused kernels' tokens, prefill in passes of up to 64 rows (moe_act16=1)");
+      const int agree = forced_agreement(finer ? *finer : *plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 20, what + ": teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 24 places (8-bit inputs)");
     }
   }
+}
+
+void nemotron_h(const std::string& dir, const std::string& backend) {
+  check_exact_stems(dir, backend, {"nemotron_h", "nemotron_h_f32"});
+  if (backend == "cpu_ref") {
+    check_exact_stems(dir, backend, {"nemotron_h_nvfp4"});
+  } else {
+    for (const char* inputs : {"moe_nvfp4=1", "moe_a4_gu_terms=2,moe_a4_dn_terms=2"})
+      check_exact_stems(dir, backend, {"nemotron_h_nvfp4"}, inputs);
+  }
+  for (const char* stem : {"nemotron_h", "nemotron_h_nvfp4"}) nemotron_h_as_run(dir, backend, stem);
 }
 
 // gpt-oss's thinking budget through the request path (core/exec/request.h: the prompt the template renders, the

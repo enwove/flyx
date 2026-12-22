@@ -376,6 +376,10 @@ inline MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
   msc.max_top_k = top_k;
   return msc;
 }
+// E NVFP4 experts [N][K] of random values as the loader holds a GGML NVFP4 file's (ExpertMat::q, s, rs: codes, e4m3
+// block scales, an expert's scale; each expert's scale a factor of its own), and their float64 values
+// (op_test_gpt_oss.cu).
+ExpertMat nvfp4_experts(int E, int N, int K, Vec* f64);
 inline void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
   for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
                   static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})

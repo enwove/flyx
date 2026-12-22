@@ -5014,7 +5014,7 @@ void MoeRun::direct_experts() {
 bool MoeRun::act16_pass(int rows) const {
   const auto& o = s->m->opt;
   return dn_by == GroupedMoe::nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && o.moe_act16 &&
-         f.gate_up.N == (f.separate_gate_up ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
+         f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
          (!f.separate_gate_up || (f.up.N == I && gt_up.group_base)) &&
          moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, H, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
 }

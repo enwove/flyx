@@ -40,7 +40,8 @@ void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* plane
 // [pairs][ld_out] into `out` (the float* points at the bf16 buffer; ld_out counts bf16 columns), each rounded once from
 // the float32 activation; the paired && fuse staging buffer then takes half the bytes.  gt_up (paired && fuse,
 // W.N == I_or_H): separately stored up experts, read beside W's gate ones in one launch (bit-identical to the gate and
-// up GEMMs run apart, then moe_act_rows).
+// up GEMMs run apart, then moe_act_rows).  Gateless experts (FLYX_MOE_RELU2: W.N == I_or_H, K % 128 == 0) pass fuse
+// and act16 without paired: up's relu^2 likewise.
 void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
                            const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
                            float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, int terms,
@@ -72,10 +73,11 @@ inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, 
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
                            int gu_terms, int dn_terms);
 
-// A fused gate|up grouped NVFP4 prefill pass writing its I activation columns in bf16 into `out` [pairs][ld_out], and
-// the down pass on those bf16 activation rows: terms == 1 quantizes with moe_quant_a4_4over6, terms == 2 with
-// moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep moe_bank_*_grouped_nvfp4's float32 activations as the
-// default: a caller takes these two together, as layers.cpp does its fused gate|up and down calls.
+// A fused gate|up (or gateless experts' up) grouped NVFP4 prefill pass writing its I activation columns in bf16 into
+// `out` [pairs][ld_out], and the down pass on those bf16 activation rows: terms == 1 quantizes with
+// moe_quant_a4_4over6, terms == 2 with moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep
+// moe_bank_*_grouped_nvfp4's float32 activations as the default: a caller takes these two together, as layers.cpp does
+// its fused gate|up and down calls.
 int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                          const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                          bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
