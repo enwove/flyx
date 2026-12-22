@@ -22,8 +22,8 @@ class Scratch {
         prefill_(prefill),
         chunk_(std::max(1, std::min(static_cast<int>(prompt.size()), chunk))),
         prompt_(prompt) {
-    // seq_new's layout (every position the device reads, READ_ALL, behind it), but never the model's single-sequence
-    // paged K/V slots (FLYX_PAGED_KV_OFF): the prompt and the rounds are sized from this context alone, not against
+    // seq_new's layout (every position the device reads, READ_ALL, behind it), quoted and built off the model's paged
+    // K/V slots (FLYX_PAGED_KV_OFF): the prompt and the rounds are sized from this context alone, not against
     // the manifest's slots (a 512-slot tiny model refused the 64-token prompt over 544 slots: 64 + 512 + 32 positions
     // needed).
     constexpr int kRoom = 512;  // four wide rounds and another after the prompt

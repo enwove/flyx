@@ -1,21 +1,20 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The per-sequence paged slots' owner on a real PagedRuntime (backends/cuda/runtime/paged/slot_owner.h, pass_hooks.cpp
-// build_active_lists): one visit's kv_exact K and V planes, kv_draft copy and recurrent_state window streamed through
-// the arena by a published prefill plan.  A pass maps them (binds them in the arena at its layer step) only when they
-// are its sequence's: with nobody holding them, a pass of no sequence (a test's synthetic pass) or of a sequence that
-// bound them by hand, as before; with an owner, only the owner's; beside a build in flight, or of a sequence built
-// beside an owner since freed, never.  Needs a GPU; each case on a fresh runtime.
+// The per-sequence paged slots on a real PagedRuntime (pass_hooks.cpp PagedPassScope::active_lists): one visit's
+// kv_exact K and V planes, kv_draft copy and recurrent_state window streamed through the arena by a published prefill
+// plan.  A pass maps them (binds them in the arena at its layer step) only when its sequence bound them, or when it is
+// a pass of no sequence (a test's synthetic pass); never a pass of a sequence built in its own memory.  Needs a GPU;
+// each case on a fresh runtime.
 // The roundtrips below then put real bytes through the publishes a mixed scheduler makes: a phase-1 plan with the
 // owner's visit K/V and ShortConv resident, a pure OFF publish (FLYX_PAGED_KV_OFF geometry: no visit object at all)
 // while the owner still holds kept state, and the owner's resident plan again; plus a streamed prefill whose
 // write-backs the decode publish reloads.  Nothing writes host_valid or host bytes by hand: load_plan's retire save
-// and bind_paged_kv's reload are the only migrations under test, and preserve comes from owner_state_to_keep.
+// and bind_paged_kv's reload are the only migrations under test, and preserve comes from publish_keeps_state.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/kept_state.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
-#include "backends/cuda/runtime/paged/slot_owner.h"
 #include "core/plan/resource_walk.h"
 #include "tests/common/keep_everything.h"
 
@@ -43,8 +42,7 @@ void expect(bool cond, const std::string& what) {
   }
 }
 
-// Who holds the slots when the pass runs, and whose pass it is.
-enum class Holder { nobody, owner_a, in_flight, freed_a };
+// Whose pass it is.
 enum class Runner { none, a_bound, b_private };
 
 struct Mapped {
@@ -52,7 +50,7 @@ struct Mapped {
   bool any() const { return k || v || draft || state; }
 };
 
-// A window binding establishes ownership, but the pass only maps the K/V planes
+// A window binding makes the slots the sequence's, but the pass only maps the K/V planes
 // explicitly bound by this sequence. Mirror the visit ids recorded by bind_kv.
 void bind_visit_slots(flyx_seq& seq, int k, int v, int draft) {
   KvBuf& cache = seq.kv.emplace_back();
@@ -62,9 +60,9 @@ void bind_visit_slots(flyx_seq& seq, int k, int v, int draft) {
   cache.paged_draft_id = draft;
 }
 
-// One pass of `runner` over one layer step that writes visit 0's per-sequence objects, with the slots held by
-// `holder`: which of them the step bound in the streaming arena.
-Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
+// One pass of `runner` over one layer step that writes visit 0's per-sequence objects: which of them the step bound in
+// the streaming arena.
+Mapped run_case(Runner runner, bool bind_kv = true) {
   flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
@@ -110,7 +108,7 @@ Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
   rt.enter_prefill(*flat.c_pass());
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
 
-  // a: bound the window by hand (as the owner's build does); b: its own buffers (built beside an owner).
+  // a: bound the slots by hand (as a session's build does); b: its own buffers.
   flyx_seq a, b;
   ShortConvBuf sb;
   sb.paged = true;
@@ -121,26 +119,6 @@ Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
   b.sconv.push_back(ShortConvBuf{});
   expect(a.binds_paged_slots() && !b.binds_paged_slots(), "flyx_seq::binds_paged_slots reads the bound window");
   if (bind_kv) bind_visit_slots(a, tid_of(kv_k), tid_of(kv_v), tid_of(kv_d));
-
-  {
-    std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
-    switch (holder) {
-      case Holder::nobody:
-        break;
-      case Holder::owner_a:
-        bm.paged_kv_owner.claim();
-        bm.paged_kv_owner.settle(&a, true);
-        break;
-      case Holder::in_flight:
-        bm.paged_kv_owner.claim();
-        break;
-      case Holder::freed_a:
-        bm.paged_kv_owner.claim();
-        bm.paged_kv_owner.settle(&a, true);
-        bm.paged_kv_owner.release(&a);
-        break;
-    }
-  }
 
   cudaStream_t compute = nullptr;
   CK(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
@@ -161,16 +139,6 @@ Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
   CK(cudaStreamSynchronize(compute));
   CK(cudaStreamDestroy(compute));
   return out;
-}
-
-const char* name(Holder h) {
-  switch (h) {
-    case Holder::nobody: return "nobody";
-    case Holder::owner_a: return "owner a";
-    case Holder::in_flight: return "a build in flight";
-    case Holder::freed_a: return "a freed owner";
-  }
-  return "?";
 }
 
 const char* name(Runner r) {
@@ -270,18 +238,35 @@ std::vector<uint8_t> rt_pattern(size_t n, uint32_t seed) {
   return v;
 }
 
-// set_resource_plan's preserve decision, for real: backend.cpp asks owner_state_to_keep (the owner's kept_state
+// enter_pass_plan's preserve decision, for real: backend.cpp asks publish_keeps_state (each live sequence's kept_state
 // under active_seqs_mu, quiescing its streams) before every publish.  The only stand-in here is stream ownership:
 // production writes on the owner's streams, this test on its own compute stream, synchronized below before the ask
-// (the quiesce lambda still runs owner's own streams, all null on a hand sequence).  The claim/settle/kept_state
-// the answer reads are set where production sets them (seq_new's settle, submit_round's kept_state=true).
+// (the quiesce lambda still runs owner's own streams, all null on a hand sequence).  The live list and the kept_state
+// the answer reads are set where production sets them (seq_new, submit_round's kept_state=true).
 bool preserve_decision(flyx_bmodel& bm, cudaStream_t test_stream) {
   CK(cudaStreamSynchronize(test_stream));
-  return owner_state_to_keep(bm.paged_kv_owner, bm.active_seqs_mu, [](const flyx_seq& owner) {
-    for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.gather_side.st})
+  std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
+  return publish_keeps_state(bm.active_seqs, /*session_id=*/0, bm.paged->direct_seq(), [](const flyx_seq& owner) {
+    for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.ahead_side.st, owner.gather_side.st})
       if (st) CK(cudaStreamSynchronize(st));
   });
 }
+
+// A hand-made sequence in the model's live list for the scope, as seq_new and seq_free put it there and take it out.
+struct Live {
+  flyx_bmodel& bm;
+  flyx_seq* seq;
+  Live(flyx_bmodel& m, flyx_seq* s) : bm(m), seq(s) {
+    std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
+    bm.active_seqs.push_back(seq);
+  }
+  Live(const Live&) = delete;
+  Live& operator=(const Live&) = delete;
+  ~Live() {
+    std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
+    std::erase(bm.active_seqs, seq);
+  }
+};
 
 // One real publish: walk + flatten + load_plan, then bind_paged_kv (the first hook of bind_active_class_objects,
 // which set_resource_plan runs after load_plan; weights/rows are absent on this bare model).  phase_override > 0
@@ -383,13 +368,8 @@ void run_owner_off_decode_roundtrip() {
   }
   const OwnerManifest owner = make_owner_manifest(1);
 
-  // The owner, as seq_new settles it: claimed before its build, settled live with slots bound.
-  flyx_seq a;
-  {
-    std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
-    expect(bm.paged_kv_owner.claim(), "roundtrip: the owner's claim is taken");
-    bm.paged_kv_owner.settle(&a, true);
-  }
+  flyx_seq a;  // the owner: the slots bound by hand below
+  const Live a_live(bm, &a);
   const int tid_k = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_k)].key);
   const int tid_v = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_v)].key);
   const int tid_d = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_draft)].key);
@@ -528,11 +508,7 @@ void run_streamed_prefill_to_decode_roundtrip() {
                        "prefill->decode streamed prefill publish");
   }
   flyx_seq a;
-  {
-    std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
-    expect(bm.paged_kv_owner.claim(), "prefill->decode: the owner's claim is taken");
-    bm.paged_kv_owner.settle(&a, true);
-  }
+  const Live a_live(bm, &a);
   const int tid_k = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_k)].key);
   const int tid_v = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_v)].key);
   const int tid_d = rt.find_object_by_key(owner.m.objects[size_t(owner.kv_draft)].key);
@@ -613,31 +589,23 @@ int main() {
     std::printf("slot_owner_cuda_test: SKIPPED (no CUDA device)\n");
     return 0;
   }
-  // The baseline: nobody holds the slots and the pass is a test's own; the plan streams them through the arena.
-  const Mapped window = run_case(Holder::owner_a, Runner::a_bound, /*bind_kv=*/false);
+  // The baseline: the pass is a test's own; the plan streams the slots through the arena.
+  const Mapped window = run_case(Runner::a_bound, /*bind_kv=*/false);
   expect(window.state && !window.k && !window.v && !window.draft,
-         "a window-only owner maps its window and none of the unbound K/V planes");
-  const Mapped base = run_case(Holder::nobody, Runner::none);
-  expect(base.k && base.v && base.state, "a synthetic pass with no owner maps the K/V planes and window, as before");
+         "a window-only sequence maps its window and none of the unbound K/V planes");
+  const Mapped base = run_case(Runner::none);
+  expect(base.k && base.v && base.state, "a synthetic pass maps the K/V planes and window");
   struct Case {
-    Holder holder;
     Runner runner;
     bool maps;
   };
   const Case cases[] = {
-      {Holder::nobody, Runner::a_bound, true},       // a test's hand-bound sequence, nobody else
-      {Holder::nobody, Runner::b_private, false},    // a private sequence never maps them
-      {Holder::owner_a, Runner::a_bound, true},      // the owner
-      {Holder::owner_a, Runner::b_private, false},   // beside the owner
-      {Holder::owner_a, Runner::none, false},        // a pass of no sequence beside the owner
-      {Holder::in_flight, Runner::b_private, false}, // beside a build in flight
-      {Holder::in_flight, Runner::none, false},
-      {Holder::freed_a, Runner::b_private, false},   // built beside an owner since freed: not promoted
-      {Holder::freed_a, Runner::none, true},         // the slots free again: a synthetic pass as before
+      {Runner::a_bound, true},     // the sequence that bound them
+      {Runner::b_private, false},  // a private sequence never maps them
   };
   for (const Case& c : cases) {
-    const Mapped got = run_case(c.holder, c.runner);
-    const std::string what = std::string("slots held by ") + name(c.holder) + ", a pass of " + name(c.runner) + ": ";
+    const Mapped got = run_case(c.runner);
+    const std::string what = std::string("a pass of ") + name(c.runner) + ": ";
     if (c.maps) {
       expect(got.k == base.k && got.v == base.v && got.draft == base.draft && got.state == base.state,
              what + "maps the slots");

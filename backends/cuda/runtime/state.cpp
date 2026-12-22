@@ -2284,13 +2284,9 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.dry = true;
   probe.pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, &probe);
-  const auto want = paged::slot_request(layout->paged_kv, capture_only, m->paged != nullptr);
-  paged::SlotClaim<flyx_seq> anonymous(m->paged_kv_owner, m->active_seqs_mu, !layout->session_id && want.wanted);
-  if (!layout->session_id && want.required && !anonymous.held()) {
-    fail("seq_new: FLYX_PAGED_KV_OWNER anonymous paged K/V template is already bound");
-    return FLYX_ERR_BUSY;
-  }
-  const bool allow_paged_kv = layout->session_id ? want.wanted : anonymous.held();
+  const bool allow_paged_kv = paged::build_takes_slots(layout->paged_kv, capture_only, m->paged != nullptr);
+  if (allow_paged_kv && !layout->session_id)
+    return fail("seq_new: a FLYX_PAGED_KV_OWNER sequence needs a session id to bind paged K/V of its own");
   probe.allow_paged_kv = allow_paged_kv;
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
@@ -2302,7 +2298,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) {
       if (&seq == s.get() && !capture_only && m->paged) admit_session_arena(m, probe, layout->session_id);
       // The dry run sizes against the load template. Only a real sequence reserves private VAs.
-      if (&seq == s.get() && allow_paged_kv && layout->session_id) {
+      if (&seq == s.get() && allow_paged_kv) {
         m->paged->attach_session(layout->session_id);
         seq.session_id = layout->session_id;
       }
@@ -2330,7 +2326,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (!capture_only) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
-    if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());
   }
   *out = s.release();
   return 0;
@@ -2414,13 +2409,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
   s.dry_demand_end = layout->demand_end;
-  // Dry quotes use the load template independently of the number of live sessions.
-  bool busy = false;
-  if (!layout->session_id && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
-    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    busy = m->paged_kv_owner.claimed();
-  }
-  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, busy, vmm_supported());
+  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, vmm_supported());
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t lazy_device = 0;
@@ -2775,11 +2764,11 @@ SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
-// The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
+// The ring a LIVE quote of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
 // record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
 // manifests state its own ring, op_sizing::window_ring_slots of its kv_cap, rows_cap and wide_rows: kv_plane_fit.h), a
-// sequence that binds no slots (OFF, a LIVE build beside an owner, a capture: its ring in its own memory, sized by
-// nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
+// sequence that binds no slots (every OFF one and every LIVE build, a capture's too: its ring in its own memory, sized
+// by nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
 // layer.  alloc_state's allocation and checkpoint_slot_bytes' copy of it both read it here, so they take one count.
 namespace {
 int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, int visit) {
@@ -3300,7 +3289,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
     {
-      // Class 2 (paged K/V), LIVE: a bound window cache's ring is the manifest's slot count (bind_kv.h
+      // Class 2 (paged K/V), a LIVE quote: a bound window cache's ring is the manifest's slot count (bind_kv.h
       // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
       // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
       // ring. Slots at or past this sequence's cap stay linear (a slot a position).  An OWNER session's ring is
@@ -3416,13 +3405,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.paged_kv_hd = k.hd;
       b.device_positions = positions;
       b.cap = s->cap;
-      if (own_layout && !s->dry) {
-        // A fresh owner at position 0: host ranges a previous owner's write-backs committed are another session's,
-        // laid out for its slots (its scale plane elsewhere), and the first decode publish would replay them into this
-        // layout (bind_paged_kv), past this session's planes where the layouts differ.
-        m->paged->objects().clear_host_valid(planes.k_id);
-        m->paged->objects().clear_host_valid(planes.v_id);
-      }
       if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
             paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
@@ -3920,12 +3902,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.paged = true;
         b.paged_visit = sconv_visit[i];
         b.paged_obj_id = sc_tid;
-        if (s->paged_kv_mode == FLYX_PAGED_KV_OWNER && !s->dry) {
-          // A fresh owner at position 0, as its K/V planes above: the window's committed host copy is a previous
-          // owner's history.  Zeroed in place rather than dropped (a pass's pull of the window still finds a copy):
-          // a checkpoint of the unmapped window, a pull or a decode publish's replay then reads the zero state.
-          paged::paged_zero_host_valid(m, sc_tid, 0, win_bytes);
-        }
         if (s->dry) s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(win_bytes));
       } else {
         b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
@@ -4399,7 +4375,7 @@ void seq_free(flyx_seq* s) {
       auto& v = bm->active_seqs;
       v.erase(std::remove(v.begin(), v.end(), s), v.end());
     }
-    if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
+    if (bm->paged && (s->session_id || !s->demand_bufs.empty())) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
         for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
@@ -4407,14 +4383,9 @@ void seq_free(flyx_seq* s) {
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
-        else if (s->binds_paged_slots()) paged::trim_paged_kv_tail(bm, s, 0);
       } catch (const std::exception& e) {
         if (bm->verbose) std::fprintf(stderr, "flyx-cuda: retiring session pages: %s\n", e.what());
       }
-    }
-    if (!s->session_id) {
-      std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
-      bm->paged_kv_owner.release(s);
     }
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;

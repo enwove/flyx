@@ -2771,8 +2771,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &actual_obj_bytes);
   }
   unified_manifest_ready_ = true;
-  // The published plan made the paged K/V slots an OWNER build binds: B1 is priced again (before it, OWNER built as
-  // LIVE does where there are no slots, at Bn).
+  // The published plan made the paged K/V slots an OWNER quote binds: the bills are priced again (before it, the quote
+  // found none).
   invalidate_session_bills();
 
   if (!packs_experts) {

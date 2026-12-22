@@ -429,10 +429,6 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     const uint64_t device = free.device, host = free.host, host_pg = free.pageable;
     const bool fits = free.holds(plan.size);
     bool backend_oom = false;
-    // The build's own bill where init refused an OFF reservation (kOffBudget): what room is measured against below,
-    // in place of the requested (OWNER) bill the fits pre-check used.
-    bool off_budget = false;
-    plan::SessionPlan refused;
     if (size() < max_ && fits) {
       preferred = by_id(previous);
       // Park the growing history before the new host lease shrinks the cache. Keep its sequence live
@@ -441,7 +437,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       if (!cache_room(plan.size.host, plan.size.host_mapped, restore())) invalidate_restore();
       auto session = std::make_unique<Session>(e_);
       Session::InitFailure failure;
-      if (session->init(plan, err, &failure, &refused)) {
+      if (session->init(plan, err, &failure)) {
         if (preferred != slots_.end()) release(preferred);
         share_instructions();
         session->set_store(store_);
@@ -454,12 +450,8 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       if (!cache_room(0, 0, restore())) invalidate_restore();
       if (failure == Session::InitFailure::kError) return nullptr;
       backend_oom = failure == Session::InitFailure::kBackendOom || failure == Session::InitFailure::kHostOom;
-      off_budget = failure == Session::InitFailure::kOffBudget;
-      // A plain kBudget is a concurrent reservation winning room the pre-check saw: wait for it.  An OFF bill's
-      // refusal is no race (the slots are held, the build takes its own memory): fall through to the idle reuse
-      // below, measured at that bill, so a qualified idle session serves where a new one cannot be leased.
-      if (!backend_oom && !off_budget)
-        return wait(device, host < plan.size.host ? host : host_pg, plan.size);
+      // kBudget is a concurrent reservation winning room the pre-check saw: wait for it.
+      if (!backend_oom) return wait(device, host < plan.size.host ? host : host_pg, plan.size);
     }
 
     auto sibling = by_id(choice->sibling);
@@ -502,10 +494,9 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       }
       return take_over(*by_id(id), choice->sibling ? "shares a prefix" : "least recently used");
     }
-    // Measure what the idle sessions could yield against the bill this build needs: the OFF bill where its
-    // reservation was refused, else the requested one.  Below it, wait with every idle session intact; at or
-    // above it, release a victim and retry (each release shrinks the slots, so the retry ends).
-    const flyx_seq_size& need = off_budget ? refused.size : plan.size;
+    // Measure what the idle sessions could yield against the bill this build needs.  Below it, wait with every idle
+    // session intact; at or above it, release a victim and retry (each release shrinks the slots, so the retry ends).
+    const flyx_seq_size& need = plan.size;
     const uint64_t need_pg = unmapped_bytes(need.host, need.host_mapped);
     if (possible_device < need.device || possible_host < need.host || possible_pg < need_pg)
       return wait(possible_device, possible_host < need.host ? possible_host : possible_pg, need);

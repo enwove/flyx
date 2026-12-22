@@ -37,7 +37,6 @@
 #include <utility>
 #include <vector>
 
-#include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/drafter_family.h"
@@ -1257,8 +1256,6 @@ struct flyx_bmodel : ModelAllocations {
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;
-  // Anonymous ABI probes share template zero. Named sessions never compete for it.
-  flyx::cuda::paged::SlotOwner<flyx_seq> paged_kv_owner;
   // Cached machine rates for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1602,10 +1599,10 @@ struct flyx_seq {
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
   // Whether this sequence's state on the paged slots (K/V, recurrent windows) is worth keeping across a resource
-  // publish (set_resource_plan's preserve_resident_kv): set before a pass, a round, a restore or a snapshot load writes
+  // publish (enter_pass_plan's preserve_resident_kv): set before a pass, a round, a restore or a snapshot load writes
   // any of it, cleared only when the position goes back to 0 (set_params).  Unlike `position` (which read_result moves
   // on without residency_mu while a publish may run) it is written only under residency_mu shared by the sequence's
-  // own calls and read under it exclusive (paged::owner_state_to_keep), so a publish between a round's launch and its
+  // own calls and read under it exclusive (paged::publish_keeps_state), so a publish between a round's launch and its
   // read, or after a restore, sees the state the slots really hold.
   bool kept_state = false;
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
@@ -1757,8 +1754,8 @@ struct flyx_seq {
   // capture_only: a sequence whose rounds are captured, never run (graphs.cpp count_round_graphs): its device arena
   // one piece of physical memory under all its addresses (device_alias), not zeroed.
   bool capture_only = false;
-  // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's single-sequence paged objects
-  // (decided once before dry-run + real allocation so both passes match).
+  // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's paged objects, its session's own
+  // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;
   // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
   // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.

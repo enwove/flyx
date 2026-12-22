@@ -1281,24 +1281,24 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_STRATA_INHERIT 0
 #define FLYX_STRATA_AT_ZERO (-1)
 #define FLYX_STRATA_ADVISE (-2)
-/* paged_kv: the model's single-sequence paged K/V slots (CUDA: the resource plan's per-visit kv_exact,
- * kv_draft and recurrent_state objects, which at most one live sequence binds, its owner).  Values past OWNER are
- * refused (seq_new_in, seq_size, seq_kv_geometry: -1).
- *   FLYX_PAGED_KV_LIVE (0): the slots where nobody holds them now (no owner, no build in flight),
- *     else the sequence's own memory; seq_size prices whichever of the two a seq_new_in now would take.
- *   FLYX_PAGED_KV_OFF (1): never the slots: every cache in the sequence's own memory or tiers (the non-owner's cost).
- *   FLYX_PAGED_KV_OWNER (2): the slots, required.  seq_size and seq_kv_geometry price a build that finds them free
- *     (an owner or a build in flight changes nothing there: the owner's cost); seq_new_in claims them and returns
- *     FLYX_ERR_BUSY while an owner or another build holds them, never building in its own memory instead.  It binds
- *     the slots' objects that exist (flyx_seq_size::paged says whether any did); where the backend has no slots (no
- *     resource plan made them, or a backend without paging) there is nothing to claim or be busy over, and it builds
- *     as LIVE does there.
+/* paged_kv: the paged K/V slots (CUDA: the resource plan's per-visit kv_exact, kv_draft and recurrent_state objects,
+ * the load template's, of which each session_id has its own set in the shared pools).  Quotes (seq_size,
+ * seq_kv_geometry) price the template, however many sessions are live.  Values past OWNER are refused (seq_new_in,
+ * seq_size, seq_kv_geometry: -1).
+ *   FLYX_PAGED_KV_LIVE (0): a sizing outside any session (the load's, a request's estimate): the slots where the model
+ *     has them now, each cache's in the layout the resource plan states.  seq_new_in builds in the sequence's own
+ *     memory, as OFF.
+ *   FLYX_PAGED_KV_OFF (1): never the slots: every cache in the sequence's own memory or tiers.
+ *   FLYX_PAGED_KV_OWNER (2): a session's.  seq_size and seq_kv_geometry price a build that binds the slots in the
+ *     layout's own geometry; seq_new_in binds the set of its session_id, which must be nonzero where the model has
+ *     slots (else -1: nothing made).  It binds the slots' objects that exist (flyx_seq_size::paged says whether any
+ *     did); where the backend has no slots (no resource plan made them, or a backend without paging) it builds in its
+ *     own memory.
  * A capture-only sequence (the round graphs' count) never takes the slots. */
 #define FLYX_PAGED_KV_LIVE 0
 #define FLYX_PAGED_KV_OFF 1
 #define FLYX_PAGED_KV_OWNER 2
-/* With a nonzero session_id each sequence binds its own state in the shared pools.
- * LIVE/OFF/anonymous OWNER remain for unscoped backend probes only. */
+/* What every live session is quoted and built with. */
 #define FLYX_PAGED_KV_SESSION FLYX_PAGED_KV_OWNER
 typedef struct {
   int32_t max_ctx;
@@ -1315,8 +1315,8 @@ typedef struct {
   const int32_t* device_positions_per_cache;
   int32_t n_copy_host;
   const int32_t* copy_host_per_cache;
-  int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE, as a layout written before the field) */
-  uint64_t session_id; /* 0 for the load template and anonymous probes, nonzero for live scoped sessions */
+  int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE) */
+  uint64_t session_id; /* 0 for the load template and sequences that bind no slots, nonzero for live sessions */
   int64_t demand_end; /* seq_size only: quote demand_device at this token end (0 = full capacity). */
 } flyx_seq_layout;
 
@@ -1440,15 +1440,10 @@ typedef struct {
  * (an engine that does not know it treats it as any other error).  CUDA makes
  * seq_size's counting sequence (seq_new_capture, for the round graphs' size)
  * the same way, and seq_size returns that sequence's host refusal as any other
- * error (-1), not FLYX_ERR_HOST_OOM.  FLYX_ERR_BUSY (-5, ABI 113): seq_new_in
- * of a FLYX_PAGED_KV_OWNER layout while another sequence owns the paged K/V
- * slots or another build holds them: nothing was made, and the call may be
- * repeated once they are given back (seq_free of the owner, or that build's
- * end); no other call returns it. */
+ * error (-1), not FLYX_ERR_HOST_OOM. */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
-#define FLYX_ERR_BUSY (-5)
 
 /* narrow startup measurement probe result (event overhead and PCIe/HBM bandwidth). */
 typedef struct {
@@ -1842,8 +1837,8 @@ typedef struct flyx_backend_api {
    * Waits for the device; 0, or negative on error. */
   int (*logits)(flyx_seq* s, int32_t row, float* out);
   /* seq_new and sizing for a layout of the K/V caches; seq_new(m, n) is the layout
-   * {n, n, FLYX_KV_READ_ALL}.  The layout's paged_kv says whether it takes the paged K/V slots: seq_new_in
-   * of OWNER returns FLYX_ERR_BUSY while they are held; seq_size prices OWNER as if they were free. */
+   * {n, n, FLYX_KV_READ_ALL}, in its own memory.  The layout's paged_kv says whether it takes the paged K/V slots:
+   * only a FLYX_PAGED_KV_OWNER build does. */
   int (*seq_new_in)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
   int (*seq_size)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
   /* A sequence's round graphs (flyx_graph_stats); NULL, or non-zero: the backend keeps none. */

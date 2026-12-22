@@ -385,13 +385,14 @@ flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
 # plan bound, so a drafter's bytes that change the placement change no read (Gate 4) (pure CPU).
 flyx_add_unit_test(strata_phase_test backends/cuda/runtime/strata_phase_test.cpp)
 flyx_register_test(strata_phase strata_phase_test)
-flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
-flyx_register_test(slot_owner slot_owner_test)
+# Which sequences' state a plan's publish keeps, and the residency lock around it (pure CPU).
+flyx_add_unit_test(kept_state_test backends/cuda/runtime/paged/kept_state_test.cpp)
+flyx_register_test(kept_state kept_state_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
 flyx_add_unit_test(kv_plane_fit_test backends/cuda/runtime/paged/kv_plane_fit_test.cpp)
 flyx_register_test(kv_plane_fit kv_plane_fit_test)
-# ABI 113 paged_kv over the slots' one owner: OFF/LIVE/OWNER claims, FLYX_ERR_BUSY, dry pricing, homes (pure CPU).
-flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp Threads::Threads)
+# ABI 113 paged_kv: which builds and which dry sizings take the slots, and each cache's home (pure CPU).
+flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp)
 flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
@@ -1124,23 +1125,23 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
-  # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
+  # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
-  # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
+  # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, sessions' own slots.
   add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
-  # ABI 113's claims raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
-  # published as the load's VA reservation (real kv_exact slots): two OWNERs one made one FLYX_ERR_BUSY, OFF private,
-  # two LIVEs one owner, the owner freed and claimed again, each build's bindings and arena checked.  Runs alone so
+  # Sessions' own slots raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
+  # published as the load's VA reservation (real kv_exact slots): two OWNERs each on their session's objects, OFF
+  # private, a freed session's set taken over by the next, each build's bindings and arena checked.  Runs alone so
   # its builds overlap on an idle device (the assertions hold in any interleaving); 77 without a device or CUDA VMM.
-  # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
-  # session's plan (its windows folded in their host copies) is tested on it.
+  # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under a plan
+  # stating none of its planes (its windows folded in their host copies) is tested on it.
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
