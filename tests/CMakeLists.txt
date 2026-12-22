@@ -422,9 +422,9 @@ flyx_register_test(restore_pacing restore_pacing_test)
 # Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)
-# A pass's transfers as one fence program: 10,000+ random passes against a brute-force hazard oracle and a jittered
-# device model driving TransferEngine, cycle injection, lane arbitration, the executor's fences, online batches and the
-# background lane on a model device (pure CPU, no CUDA).
+# A pass's copies as one fence program: 10,000+ random passes against a brute-force hazard oracle, cycle injection, the
+# executor's fences; then TransferEngine's online batches, single copies and background lane on a jittered model of the
+# device's streams (pure CPU, no CUDA).
 flyx_add_unit_test(fence_program_test backends/cuda/runtime/paged/fence_program_test.cpp Threads::Threads)
 target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
 flyx_register_test(fence_program fence_program_test)
@@ -1123,10 +1123,9 @@ if(TARGET flyx-cuda)
   target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
-  # TransferEngine on the device through CudaTransferBackend (copy, tail and d2h streams, pooled events, host
-  # workers): 300 random passes of pinned, pageable and disk-sourced pulls, write-backs, evictions, chunked tail
-  # restores, offers, run_now and a bounced move, every byte checked; dropped fences caught.  Then the phase switch's
-  # swaps as online batches (with a failure and recover) and the background lane's restores beside critical copies.
+  # TransferEngine on the device through CudaTransferBackend (copy, tail and d2h streams, pooled events): the phase
+  # switch's swaps as online batches (with a failure and recover) and the background lane's restores beside critical
+  # copies, every word checked.
   add_executable(cuda_transfer_backend_test backends/cuda/runtime/paged/cuda_transfer_backend_test.cpp
                  backends/cuda/runtime/paged/cuda_transfer_backend_test.cu
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)

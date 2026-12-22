@@ -4,7 +4,7 @@
 // unsorted input: prepare_tail_decode_preload's per-slot questions, the release/pull check of translate_plan, and
 // phase-0 validity and high-zone collision checks.  No GPU.
 #include "backends/cuda/runtime/paged/span_overlap.h"
-#include "backends/cuda/runtime/paged/transfer_arbiter.h"
+#include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -269,8 +269,8 @@ void fuzz_release_pull(size_t cases) {
   check(conflicts > cases / 10 && conflicts < cases - cases / 10, "the random steps both pass and fail the check");
 }
 
-// RangeReaders (transfer_arbiter.h: TransferEngine's online batches) keeps both endpoints of a partly reused range and refuses a wrapped one. A
-// pass's own fences are checked against a byte scoreboard in fence_program_test.
+// RangeReaders (transfer_engine.h: the online batches) keeps both endpoints of a partly reused range and refuses a
+// wrapped one.  A pass's own fences are checked against a byte scoreboard in fence_program_test.
 void check_range_readers() {
   paged::RangeReaders r;
   r.read(2, 4, 1);
