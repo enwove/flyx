@@ -81,6 +81,11 @@ uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wd
 // ABI 106); before, or where the backend reports no such part, its whole device bill.
 uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready);
 
+// Unspent decode pool fragmentation room the pool may still grow into past `live_paged_device`.
+// Bytes `live_paged_device` already holds past `decode_budget` have already reduced `live.free`.
+uint64_t remaining_decode_pool_fragment_room(uint64_t frag_room, uint64_t live_paged_device,
+                                             uint64_t decode_budget);
+
 // Saturating bytes still pending for `committed` sessions, reusable per tier (device, pinned, host) with that tier's
 // `first_bytes` and `additional_bytes`: only the first session can be paged, a later one may cost far more than the
 // first.  With N = max(1, committed) and pending r = max(0, N - max(0, allocated)): r == 0 pays 0, `owner_taken`

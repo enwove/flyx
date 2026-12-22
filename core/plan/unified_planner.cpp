@@ -6,6 +6,7 @@
 #include "core/plan/pool_layout.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/sort_value.h"
 #include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_projection.h"
@@ -112,11 +113,11 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
         if (!std::is_sorted(ids.begin(), ids.end())) std::sort(ids.begin(), ids.end());
         return;
       }
-      std::vector<std::pair<int, double>> scores;
+      std::vector<std::pair<int, float>> scores;
       scores.reserve(ids.size());
-      for (int id : ids) scores.emplace_back(id, score_of(id));
+      for (int id : ids) scores.emplace_back(id, sort_value(score_of(id)));
       std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) {
-        if (std::fabs(a.second - b.second) > 1e-12) return a.second > b.second;
+        if (a.second != b.second) return a.second > b.second;
         return a.first < b.first;
       });
       for (size_t i = 0; i < ids.size(); ++i) ids[i] = scores[i].first;
@@ -1314,18 +1315,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         return s;
       };
       // Heat and swap cost are constant for this request. Evaluate once per group.
-      std::vector<double> score(any_heat_signal ? m.objects.size() : 0);
+      std::vector<float> score(any_heat_signal ? m.objects.size() : 0);
       data.bonus.assign(N, 0.0);
       for (auto& [p, vec] : layer_expert_groups) {
         for (int id : vec) {
           const double sc = expert_sort_score(m.objects[size_t(id)]);
           data.bonus[size_t(id)] = std::max(0.0, sc - data.share[size_t(id)]);
-          if (any_heat_signal) score[size_t(id)] = sc;
+          if (any_heat_signal) score[size_t(id)] = sort_value(sc);
         }
         std::sort(vec.begin(), vec.end(), [&](int a, int b) {
           if (any_heat_signal) {
-            const double sa = score[size_t(a)], sb = score[size_t(b)];
-            if (std::fabs(sa - sb) > 1e-12 * std::max({1.0, sa, sb})) return sa > sb;
+            const float sa = score[size_t(a)], sb = score[size_t(b)];
+            if (sa != sb) return sa > sb;
           }
           if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
             return m.objects[size_t(a)].expert_first < m.objects[size_t(b)].expert_first;
@@ -3547,12 +3548,13 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
           if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
         }
-        std::vector<double> density(sm.objects.size());
+        std::vector<float> density(sm.objects.size());
         for (int id : trim_ids) {
           const auto& o = sm.objects[size_t(id)];
           const double visits = std::max(1, phys_visits[o.owner.index]);
           const double share = o.kind == ObjectKind::expert_group ? stay_share(o) : 1.0;
-          density[size_t(id)] = visits * share * double(1ull << 30) / double(std::max<uint64_t>(o.bytes, 1));
+          density[size_t(id)] =
+              sort_value(visits * share * double(1ull << 30) / double(std::max<uint64_t>(o.bytes, 1)));
         }
         // Only the evicted prefix needs ordering. Put the least valuable group at the root.
         // Prefer evicting pinned dual-copy residents (0 D2H, 0 staging) before pinned single-copy (fast D2H,
@@ -3572,8 +3574,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           if (a_exp != b_exp) return a_exp;  // trim cold expert groups before dense layer weights
           const int ta = evict_tier(a), tb = evict_tier(b);
           if (ta != tb) return ta < tb;  // evict pinned dual-copy before single-copy before pageable
-          const double da = density[size_t(a)], db = density[size_t(b)];
-          if (std::fabs(da - db) > 1e-12 * std::max({1.0, da, db})) return da < db;  // lowest heat density trimmed first
+          const float da = density[size_t(a)], db = density[size_t(b)];
+          if (da != db) return da < db;  // lowest heat density trimmed first
           if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
           if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
           return a > b;

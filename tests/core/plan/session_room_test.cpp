@@ -451,6 +451,83 @@ void check_multi_bill() {
   check(plan::session_room(huge).need == UINT64_MAX, "session_room's additional product saturates");
 }
 
+void check_remaining_decode_pool_fragment_room() {
+  constexpr uint64_t kFrag = 205 * kMiB;
+  constexpr uint64_t kBudget = 13000 * kMiB;
+
+  // Boundary cases: zero frag, zero budget, zero live_paged, at/below budget, partial, full, and overshoot.
+  check(plan::remaining_decode_pool_fragment_room(0, kBudget + 50 * kMiB, kBudget) == 0,
+        "zero fragment room always leaves zero remaining");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget + 50 * kMiB, 0) == kFrag,
+        "zero decode budget conservatively keeps full fragment room");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, 0, kBudget) == kFrag,
+        "zero live paged_device keeps full fragment room");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget - 100 * kMiB, kBudget) == kFrag,
+        "live paged_device below decode budget preserves 100% of swap fragment room");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget, kBudget) == kFrag,
+        "live paged_device exactly at decode budget preserves 100% of swap fragment room");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget + 1, kBudget) == kFrag - 1,
+        "one byte past decode budget reduces remaining fragment room by one byte");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget + 80 * kMiB, kBudget) == 125 * kMiB,
+        "partial occupancy past decode budget deducts only the unspent remainder");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget + kFrag, kBudget) == 0,
+        "full occupancy of fragment room past decode budget leaves zero remaining");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, kBudget + kFrag + 64 * kMiB, kBudget) == 0,
+        "overshoot past decode budget + fragment room saturates at zero");
+  check(plan::remaining_decode_pool_fragment_room(kFrag, UINT64_MAX, 1) == 0,
+        "extreme live paged_device saturates at zero without wrapping");
+
+  // Realistic 16 GB WDDM auto post-gather retry scenario reproducing the -29 MiB false refusal under
+  // unconditional `-frag` (double-charging fragment bytes already spent out of live.free) and passing cleanly
+  // under remaining_decode_pool_fragment_room.
+  constexpr uint64_t kTotal = 15995 * kMiB;
+  constexpr uint64_t kUsable = 14758 * kMiB;
+  constexpr uint64_t kFloor = 256 * kMiB;
+  constexpr uint64_t kSession = 480 * kMiB;
+  constexpr uint64_t kOverhead = 80 * kMiB;
+  const bool wddm = plan::wddm_device_memory(/*gpu_paged=*/false, kFloor);
+  const uint64_t kept = live_reserve(kTotal, kNoReserveFlag, kFloor, kGranule);
+  const uint64_t tail_reserve = plan::session_room_device_reserve(kept, wddm);
+  const uint64_t pad = plan::steady_headroom_pad(kept, wddm, /*decode_shape=*/true);
+  check(wddm && kept == kFloor && tail_reserve == 768 * kMiB && pad == 768 * kMiB,
+        "16 GB WDDM auto: 256 MiB floor, 768 MiB session-room reserve, 768 MiB steady pad");
+
+  plan::PrefillBudgetInputs bin{};
+  bin.device_total_bytes = kTotal;
+  bin.device_free_bytes = kUsable;
+  bin.device_reserve_floor_bytes = kFloor;
+  bin.device_reserve_override_bytes = kNoReserveFlag;
+  bin.device_granularity_bytes = kGranule;
+  bin.pending_unpaged_session_device_bytes = kSession + pad + kFrag;
+  const uint64_t b2 = plan::compute_prefill_budgets(bin).device_bytes;
+  check(b2 == kUsable - (768 + 256 + 480 + 205) * kMiB, "16 GB WDDM auto steady decode budget B2");
+
+  // Pool occupies B2 + kFrag (all 205 MiB of fragment room already subtracted from live_free), plus 80 MiB overhead.
+  const uint64_t live_paged_full = b2 + kFrag;
+  const uint64_t live_free_full = kUsable - live_paged_full - kOverhead;
+  const plan::SessionRoom buggy = plan::session_room(inputs(live_free_full - kFrag, tail_reserve, kSession));
+  check(!buggy.fits() && buggy.shortfall == 29 * kMiB,
+        "unconditional -frag double-charges already-occupied pool room and falsely refuses by 29 MiB");
+
+  const uint64_t rem_full = plan::remaining_decode_pool_fragment_room(kFrag, live_paged_full, b2);
+  const plan::SessionRoom fixed = plan::session_room(inputs(live_free_full - rem_full, tail_reserve, kSession));
+  check(rem_full == 0 && fixed.fits() && fixed.room == kSession + 176 * kMiB &&
+            live_free_full - kSession > tail_reserve,
+        "remaining_decode_pool_fragment_room avoids double-charging and admits with 176 MiB margin above 768 MiB floor");
+
+  // Partial occupancy past B2 (125 MiB used, 80 MiB unspent) with 150 MiB overhead: still protects the unspent 80 MiB
+  // while admitting cleanly (unconditional -frag would falsely fail by 19 MiB).
+  const uint64_t live_paged_part = b2 + 125 * kMiB;
+  const uint64_t live_free_part = kUsable - live_paged_part - 150 * kMiB;
+  const plan::SessionRoom buggy_part = plan::session_room(inputs(live_free_part - kFrag, tail_reserve, kSession));
+  check(!buggy_part.fits() && buggy_part.shortfall == 19 * kMiB,
+        "partial occupancy: unconditional -frag falsely refuses by 19 MiB");
+  const uint64_t rem_part = plan::remaining_decode_pool_fragment_room(kFrag, live_paged_part, b2);
+  const plan::SessionRoom fixed_part = plan::session_room(inputs(live_free_part - rem_part, tail_reserve, kSession));
+  check(rem_part == 80 * kMiB && fixed_part.fits() && fixed_part.room == kSession + 106 * kMiB,
+        "partial occupancy: keeps unspent 80 MiB swap headroom while admitting cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -466,5 +543,6 @@ int main() {
   check_no_gpu_and_zero();
   check_bounds();
   check_multi_bill();
+  check_remaining_decode_pool_fragment_room();
   return flyx::test::finish("session_room_test");
 }
