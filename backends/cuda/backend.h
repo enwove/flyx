@@ -1148,9 +1148,6 @@ struct flyx_bmodel : ModelAllocations {
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
   int prefill_launch_rows = 65535;
-  bool can_place_dense_layers = false;
-  bool can_place_experts = false;
-  bool can_place_embed = false;
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's row buffers for rounds hold this many rows (build_seq); its GDN and ShortConv
@@ -1247,8 +1244,6 @@ struct flyx_bmodel : ModelAllocations {
   // graph_mu): a round graph captured before the last of them is counted again (PlanGraph::gather_flips).  Added
   // with release and read with acquire: a capture past a read of a publish's add reads the flags it wrote.
   std::atomic<uint64_t> gather_flips{0};
-  // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
-  std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
   // close_model's verbose report.
   std::atomic<uint64_t> late_copies{0};
@@ -1264,13 +1259,12 @@ struct flyx_bmodel : ModelAllocations {
   std::vector<flyx_seq*> active_seqs;
   // Anonymous ABI probes share template zero. Named sessions never compete for it.
   flyx::cuda::paged::SlotOwner<flyx_seq> paged_kv_owner;
-  // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
+  // Cached machine rates for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
   bool plan_q4k_rates_ready = false;
   flyx::cuda::Q4KPanelRates plan_q4k_rates{};
-  uint64_t plan_machine = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -2450,8 +2444,6 @@ bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
 // "adapters"); nullptr where it may.  The load keeps it as flyx_bmodel::layer_major_model_refusal.
 const char* layer_major_refusal(const flyx_model_desc& d);
 int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
-int loaded_cold_path(const flyx_bmodel* m);
-void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
 // node leaves to the next in its slot (LayerMajor).
 RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row);

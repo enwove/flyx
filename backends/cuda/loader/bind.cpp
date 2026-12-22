@@ -3515,9 +3515,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
     describe_skeleton_profile(m, d, sk);
   }
   m->layer_major_model_refusal = layer_major_refusal(sd);
-  m->can_place_dense_layers = !sk.phys_wls.empty();
-  m->can_place_embed = sk.embed_wl >= 0;
-  m->can_place_experts = !sk.expert_layers.empty();
   m->skeleton = std::move(sk_ptr);
 }
 

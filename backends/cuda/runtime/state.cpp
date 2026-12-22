@@ -1583,34 +1583,7 @@ uint64_t workspace_bytes(const flyx_bmodel* m, int rows, int sub) {
   return buffers;
 }
 
-uint64_t workspace_budget(const flyx_bmodel* m) {
-  size_t free = 0, total = 0;
-  if (!gpu_memory(&free, &total)) throw std::runtime_error("could not query prefill workspace room");
-  return free - std::min(free, pieces_floor()) + m->prefill_bytes;
-}
-
-int widest_prefill(const flyx_bmodel* m, int limit, int sub, uint64_t budget) {
-  // A layered group begins with two sub-passes. That allocation can exceed a single pass of the same width.
-  if (limit <= sub || workspace_bytes(m, sub + 1, sub) > budget) return 0;
-  int lo = sub + 1, hi = limit;
-  while (lo < hi) {
-    const int mid = hi - (hi - lo) / 2;
-    if (workspace_bytes(m, mid, sub) <= budget) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
 }  // namespace
-
-void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
-  std::lock_guard lock(m->prefill_mu);
-  const uint64_t budget = workspace_budget(m);
-  const int ctx_limit = m->max_ctx > 0 ? std::max(0, m->max_ctx - FLYX_MAX_ROWS) : m->prefill_launch_rows;
-  out.orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  out.prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
-  out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, out.prefill_launch_rows), 0, budget);
-}
 
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;

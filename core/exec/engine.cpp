@@ -1958,7 +1958,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (opt_.prefill_chunk > 0) {
     std::string width_why;
-    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, /*allow_layered=*/true, &width_why)) {
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, &width_why)) {
       return fail_load(width_why);
     }
     prefill_chunk_ = std::max(actual_align, opt_.prefill_chunk / actual_align * actual_align);

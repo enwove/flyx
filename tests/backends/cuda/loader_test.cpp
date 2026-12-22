@@ -2661,25 +2661,13 @@ void backend_abilities_report() {
   flyx_bmodel model;
   model.hidden = 32;
   model.vocab = 64;
-  model.max_ctx = 32768 + FLYX_MAX_ROWS;
   flyx_backend_abilities abilities{};
-  // The widest pass-by-pass pass this synthetic model fits is its context bound capped by the
-  // backend's reported launch limit (its workspace is a few megabytes against the whole budget).
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
-              abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
-              abilities.max_pass_by_pass_rows ==
-                  std::min(model.max_ctx - FLYX_MAX_ROWS, abilities.prefill_launch_rows) &&
-              abilities.n_graph_widths == 0,
-          "workspace can reach the context bound (capped by the launch limit) and no graph width is invented");
-  model.max_ctx = 4096 + FLYX_MAX_ROWS;
-  flyx_backend_abilities shorter{};
-  require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
-              shorter.max_pass_by_pass_rows ==
-                  std::min(model.max_ctx - FLYX_MAX_ROWS, shorter.prefill_launch_rows) &&
-              shorter.n_prefill_widths == abilities.n_prefill_widths &&
-              std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
-                         abilities.prefill_widths),
-          "a lower workspace fit limit leaves the kernel measurement ladder intact");
+              abilities.prefill_launch_rows == kMaxPrefillRows,
+          "a grid of more rows than a pass may hold: the pass's limit");
+  model.prefill_launch_rows = 4096;
+  require(flyx_backend_query_abilities(api, &model, &abilities) == 0 && abilities.prefill_launch_rows == 4096,
+          "a model whose kernels launch fewer rows: theirs");
 }
 
 // The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared

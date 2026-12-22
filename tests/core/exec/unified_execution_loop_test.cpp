@@ -1503,7 +1503,6 @@ int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*
     out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
   }
   out->max_ms = out->min_ms;
-  out->sample_count = 3;
   return 0;
 }
 
@@ -1556,7 +1555,6 @@ int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
   out->ok = 1;
   out->min_ms = 0.008;
   out->max_ms = 0.008;
-  out->sample_count = 5;
   return 0;
 }
 
