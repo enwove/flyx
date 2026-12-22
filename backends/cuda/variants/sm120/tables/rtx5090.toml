@@ -765,10 +765,11 @@ mxfp4_bf16_pass = [
 # least 3% faster in each run and 5% on average over the band (GB/s, the mean of the two runs, the pick before in
 # brackets): the DFlash2 fc (6656 x 33280, beyond fp4cfgs's scratch before #548) on the wide-tile TMA GEMM at every
 # row count, the down projection's 9..10 rows back on its plain kernel, the DFlash2 q|k|v and the attention out on
-# (128, 4) tiles of 2 at most row counts.  The weights-as-A configurations (#554, 35..38) lost at every row count of
-# 1..8 on every shape (0.1-31% slower than the pick), the multi-tile TMA ones (#550, 26..34) everywhere (within 1% on
-# the head, 1-55% slower elsewhere), so no rule names them.  The head and the gate|up at 3..4 rows ran 5-7% faster on
-# their plain kernel here (550 W) where the TMA GEMM was 5-6% faster at the 400 W cap (rules above): left as they were.
+# (128, 4) tiles of 2 at most row counts.  The weights-as-A configurations (wa = 1) lost at every row count of
+# 1..8 on every shape (0.1-31% slower than the pick), so no rule names them; TMA tiles of 2 or 4 MMA tiles a consumer
+# warp lost everywhere (within 1% on the head, 1-55% slower elsewhere) and are no candidates.  The head and the
+# gate|up at 3..4 rows ran 5-7% faster on their plain kernel here (550 W) where the TMA GEMM was 5-6% faster at the
+# 400 W cap (rules above): left as they were.
 [[gemm]]  # attn_q+k+v (x5)
 format = "nvfp4"
 n = 6144
