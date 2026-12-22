@@ -34,7 +34,8 @@
 //   test_offload   CUDA, gate 4 across residency, in a run of its own: the experts read in place from host memory
 //                  (expert_path=mapped) and in paged groups, and the dense and head weights streamed, in prompt passes
 //                  and in rounds, give the resident ones' tokens, the logits of each pass's last row and of the rounds,
-//                  and the MTP rounds bit for bit, each pass placed as its rules ask;
+//                  and the MTP rounds bit for bit, each pass placed as its rules ask; with an expert an object and a
+//                  few of a layer's in rounds, the decode expert cache's rounds too, and the same with the cache off;
 //   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
@@ -1123,11 +1124,14 @@ void test_fusion(const FileSet& set) {
 
 // ---- expert offload (CUDA, gate 4 across residency)
 
-// Where an engine keeps the target's routed experts in its prompt passes: a hand plan's rules (experts in groups of 8)
-// and the backend options beside the set's own.
+// Where an engine keeps the target's routed experts in its prompt passes: a hand plan's rules (experts in groups of
+// `group`: 1, an expert an object, the decode expert cache's layers) and the backend options beside the set's own;
+// `few`: its rounds keep a few of a layer's experts on the device (EngineOptions::decode_experts).
 struct Residency {
   std::string name, options;
   Json rules = Json::array();
+  int group = 8;
+  bool few = false;
 };
 
 // A prompt and its passes: `rows` each, run whole, or layer by layer in sub-batches of `sub_rows`.
@@ -1279,12 +1283,11 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
   return out;
 }
 
-// What a placement's rules (test::PlacementPlan's: experts in groups of 8, a later rule over an earlier one) make of
-// the plan its first pass runs under, empty where it holds: the hand plan, layer by layer where asked; each MoE
-// layer's experts all resident, none, or the one group kept; each layer's dense weights and the head's on the device
-// or streamed; experts off the device read in place from host memory (mapped: host_read) or streamed (paged).
-std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, bool layer_by_layer) {
-  constexpr int kGroup = 8;
+// What a placement's rules (test::PlacementPlan's: experts in groups of `group`, a later rule over an earlier one)
+// make of the plan its first pass runs under, empty where it holds: the hand plan, layer by layer where asked; each
+// MoE layer's experts all resident, none, or the one group kept; each layer's dense weights and the head's on the
+// device or streamed; experts off the device read in place from host memory (mapped: host_read) or streamed (paged).
+std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, bool layer_by_layer, int group) {
   bool experts_off = false, one_group = false, mapped = false, dense = false, head = false;
   for (const Json& r : rules) {
     const std::string kind = r.at("kind"), keep = r.at("keep");
@@ -1306,7 +1309,7 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
     const plan::LayerResidency2D& l = p.layers[i];
     const std::string layer = "layer " + std::to_string(i - 1) + ": ";
     if (l.dense_on_device == dense) return layer + "its dense weights " + (dense ? "on the device" : "streamed");
-    const int want = l.total_experts == 0 || !experts_off ? l.total_experts : one_group ? kGroup : 0;
+    const int want = l.total_experts == 0 || !experts_off ? l.total_experts : one_group ? group : 0;
     if (l.resident_experts != want)
       return layer + std::to_string(l.resident_experts) + " of " + std::to_string(l.total_experts) +
              " experts resident, not " + std::to_string(want);
@@ -1326,7 +1329,13 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // for the passes, as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a
 // layout little to save beside the stage its rounds copy them through: their rounds find experts off the device in
 // some of the set's layouts, not in each.  The budgets each layout was raised past are printed: those the planner
-// found no layout in, and those whose layout the backend's enter_decode refused.
+// found no layout in, and those whose layout the backend's enter_decode refused.  With the experts mapped an expert an
+// object (groups of 1) and rounds that keep a few of a layer's experts on the device (decode_experts: 6 of Nano's 16,
+// 8 of Flash's 24, as expert_cache_test's; the budgets' layouts alone may leave a layer fewer than a round routes to),
+// every layout's rounds leave experts off the device, and the BF16 and MXFP4 sets' layers (MXFP4 experts, which rounds
+// read through the layer's group tables) take the decode expert cache: its rounds copy the cold experts they route to
+// over resident ones, and give the same bits, and so do the same placements with the cache off (expert_cache_mb=0),
+// whose rounds copy none.  The F32 sets' rounds read each expert at its own address: no layer of theirs takes it.
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1344,7 +1353,12 @@ void test_offload(const FileSet& set) {
       {"paged but for a group a layer", "", Json::array({streamed, one})},
       {"paged, fusion=0", "fusion=0", Json::array({streamed})},
       {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
+      {"mapped, an expert an object, a few in rounds (the decode expert cache)", "expert_path=mapped",
+       Json::array({host}), 1, true},
+      {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache_mb=0",
+       Json::array({host}), 1, true},
   };
+  const int few = set.flavour == "nano" ? 6 : 8;  // of 16 and 24 experts, 4 and 6 of them a token's
   const auto start = ints(long_case(set).at("prompt"));
   SamplingParams sampling;
   sampling.temperature = 0.8f;
@@ -1360,13 +1374,14 @@ void test_offload(const FileSet& set) {
       const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
       try {
-        test::PlacementPlan plan(passes.rows, r.rules, /*group=*/8, passes.sub_rows);
+        test::PlacementPlan plan(passes.rows, r.rules, r.group, passes.sub_rows);
         EngineOptions o = options(set, "cuda", true, passes.sub_rows ? Mode::kGiven : Mode::kGivenMtp);
         if (passes.sub_rows) o.drafter_files.clear();
         o.backend_options = r.options;
         o.prefill_chunk = passes.rows;
         o.max_ctx = 512;
         o.resource_plan_file = plan.path();
+        if (r.few) o.decode_experts = few;
         auto e = load(set, o);
         check((mtp_round(e.get()) != nullptr) == !passes.sub_rows, what + ": the MTP's rounds pass by pass alone");
         const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
@@ -1388,7 +1403,7 @@ void test_offload(const FileSet& set) {
             std::printf("%s: from %llu bytes, %d budgets without a layout, %d layouts enter_decode refused\n",
                         home.c_str(), static_cast<unsigned long long>(from), got.refused.planner,
                         got.refused.backend);
-          const std::string placement = placement_refusal(r.rules, got.first_pass, passes.sub_rows > 0);
+          const std::string placement = placement_refusal(r.rules, got.first_pass, passes.sub_rows > 0, r.group);
           check(placement.empty(), home + ": its passes placed as its rules ask" +
                                        (placement.empty() ? "" : " (" + placement + ")"));
           size_t differ = got.logits.size() != want.logits.size(), rounds = 0;
@@ -1397,10 +1412,12 @@ void test_offload(const FileSet& set) {
           for (size_t i = 0; i < got.drafted.size() && i < want.drafted.size(); ++i)
             rounds += same_round(got.drafted[i], want.drafted[i]);
           pageable_cold += from_pageable && got.cold_in_rounds > 0;
-          // Its rounds: every expert on the device given room for them; from a granule, some off it (but where they
-          // are pageable: see above); from half the room, wherever the layout found puts them.
+          // Its rounds: every expert on the device given room for them (with a few kept, some off it from any room);
+          // from a granule, some off it (but where they are pageable: see above); from half the room, wherever the
+          // layout found puts them.
           check((got.cold_in_passes > 0) == experts_off &&
-                    (from == kRoomy     ? got.cold_in_rounds == 0
+                    (r.few              ? got.cold_in_rounds > 0
+                     : from == kRoomy   ? got.cold_in_rounds == 0
                      : from == kGranule ? got.cold_in_rounds > 0 || from_pageable || !experts_off
                                         : true),
                 home + ": placed as asked (" + std::to_string(got.cold_in_passes) +
@@ -1415,6 +1432,27 @@ void test_offload(const FileSet& set) {
         std::printf("%s: the resident experts' bits, the rounds on (resident of each layer's experts, * its dense "
                     "weights not)%s\n",
                     what.c_str(), homes.c_str());
+        if (r.few) {
+          // The layers the backend names for the cache (expert_cache_layers): with it on, the BF16 and MXFP4 sets'
+          // MoE layers, none of the F32 sets'; off, none.  The rounds since the load (expert_cache_stats waits for
+          // them): where layers take it, experts copied into its slots; elsewhere, none found or copied.
+          uint32_t named = 0;
+          require(e->api()->expert_cache_layers &&
+                      e->api()->expert_cache_layers(e->bmodel(), nullptr, 0, &named) == 0,
+                  "expert_cache_layers");
+          flyx_expert_cache_stats cache{};
+          require(e->api()->expert_cache_stats && e->api()->expert_cache_stats(e->bmodel(), &cache) == 0,
+                  "expert_cache_stats");
+          const bool on = r.options.find("expert_cache_mb=0") == std::string::npos;
+          std::printf("%s: %u layers take the decode expert cache; it found %llu experts and copied %llu\n",
+                      what.c_str(), named, static_cast<unsigned long long>(cache.hits),
+                      static_cast<unsigned long long>(cache.fills));
+          check((named > 0) == (on && set.name != "F32"),
+                what + ": " + std::to_string(named) + " layers take the cache");
+          check(named > 0 ? cache.fills > 0 : cache.hits + cache.fills == 0,
+                what + (named > 0 ? ": its rounds copied cold experts into the cache's slots"
+                                  : ": no round found or copied an expert in a cache"));
+        }
       } catch (const std::exception& err) {
         check(false, what + ": " + err.what());
       }
