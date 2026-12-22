@@ -218,9 +218,9 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
-//   strata_profile=auto|off|nocache  the core's per-machine disk caches under FLYX_STRATA_PROFILE_DIR (host-keep
-//                         records, plan caches: interfaces::strata_cache_enabled) read and written (auto) or neither
-//                         (off, nocache); the backend keeps no cache of its own there
+//   strata_profile=auto|off|nocache  the core's per-machine disk cache under FLYX_STRATA_PROFILE_DIR (plan_cache:
+//                         interfaces::strata_cache_enabled) read and written (auto) or neither (off, nocache);
+//                         the backend keeps no cache of its own there
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
@@ -246,6 +246,9 @@ struct BackendOptions {
   // bits are the same.
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
+  // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
+  // same bits (false: on every row)
+  bool sampled_last = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool stage_dma = true;
@@ -355,7 +358,7 @@ struct BackendOptions {
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
   int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto: qsa_store_resolve)
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
-  std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's disk caches read; none here
+  std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's plan_cache reads; none here
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
@@ -380,13 +383,6 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
 // GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
-// Whether every MoE block of `desc` is one, and there is one: bind's RowNeeds::moe_mxfp4 for the description.
-bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks);
-// The automatic prefill passes wider than the engine's own that the options' tuning table names for the model
-// (reported through the load estimate from ABI 88 until ABI 129 removed it): only for a model of MXFP4 pass experts
-// (mxfp4_pass_model) whose MoE blocks are of one shape, by the rows an expert gets (gemm_tuning_wide_prefill); false:
-// none, the engine's own rule.
-bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
 // the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
@@ -1532,7 +1528,7 @@ struct flyx_seq {
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
   float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
-  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c][0])
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_blocks[c][0])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
@@ -1554,7 +1550,8 @@ struct flyx_seq {
   // slot is free again by the time the ring comes back to it.
   static constexpr int kDraftSlots = 4;
   int* drafts_host = nullptr;
-  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows
+  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows, the last
+  // rows a pass runs the blocks only the head reads on (params_at)
   flyx::cuda::DevParams* P_shift = nullptr;
   int drafts_slot = 0;
   int test_oracle_len = 0;             // set_oracle's length: restored after a round with gen.drafts
@@ -1658,6 +1655,7 @@ struct flyx_seq {
   // hidden ring (the MTP and DSpark drafters' input, its last kHring rows).
   bool holds_position(int pos) const;
   double round_wait_us = 0;            // moving average of the waits for round results
+  double round_kept = 1;               // moving average of the rows a round committed
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -1789,11 +1787,17 @@ struct flyx_seq {
   // upfront for budgeting, allocated on first checkpoint(c) so sessions that never fill all slots avoid
   // pinning hundreds of MB of host RAM at session creation.
   size_t ckp_slot_bytes = 0;  // a slot's most (checkpoint_slot_bytes)
-  struct CkpArena {
+  struct CkpBlock {
     unsigned char* at = nullptr;
     int positions = -1;  // the furthest checkpoint it has room for; -1: not laid out yet
+    size_t bytes = 0;
   };
-  CkpArena ckp_arena[FLYX_CHECKPOINTS][2]{};  // CkpPart::now's, CkpPart::late's (ensure_checkpoint_slot)
+  std::vector<CkpBlock> ckp_blocks[FLYX_CHECKPOINTS];  // runtime/runner.cpp: checkpoint_blocks
+  // The blocks no slot holds, of each kind (a slot's block index): one a slot gave up for a wider one, kept for the next
+  // checkpoint it has room for (runtime/runner.cpp: ensure_checkpoint_block).  ckp_pinned: the bytes of every block,
+  // in slots and spare, within the FLYX_CHECKPOINTS * ckp_slot_bytes dry_host_bytes counts.
+  std::vector<std::vector<CkpBlock>> ckp_spare;
+  size_t ckp_pinned = 0;
   // A checkpoint whose rings' sinks and windows are still the rings' alone (runtime/runner.cpp: late_*): checkpoint()
   // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
   // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +

@@ -1,8 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The planner's CPU fast paths (pure CPU):
-//   - HostTierAllocator's prefill and decode splits against the allocator as it was before its sorts took integer
-//     ranks (embedded below), on random candidates whose densities are discrete, continuous, chained within the
-//     comparison tolerance, past 1 or all equal;
 //   - WalkIndex's state spans and committed bytes against a scan of the steps for one object;
 //   - walk(), price_walk_pass() and project_pass_walk_plan() over seeded random manifests (partial and growing K/V,
 //     data + scale planes in one step, sliced rows, write-backs, pageable staging, refusals: a duplicate key, a use

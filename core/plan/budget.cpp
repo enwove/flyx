@@ -59,6 +59,13 @@ uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready) {
   return manifest_ready && size.unpaged_device > 0 ? size.unpaged_device : size.device;
 }
 
+uint64_t remaining_decode_pool_fragment_room(uint64_t frag_room, uint64_t live_paged_device,
+                                             uint64_t decode_budget) {
+  if (frag_room == 0 || decode_budget == 0 || live_paged_device <= decode_budget) return frag_room;
+  const uint64_t used_past_budget = live_paged_device - decode_budget;
+  return frag_room > used_past_budget ? frag_room - used_past_budget : 0;
+}
+
 uint64_t pending_session_bytes(int committed, int allocated, bool owner_taken, uint64_t first_bytes,
                                uint64_t additional_bytes) {
   const uint64_t sessions = uint64_t(std::max(1, committed));

@@ -422,8 +422,8 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   free_experts(w_dn);
 }
 
-// E NVFP4 experts [N][K] of random values as the loader holds a GGML NVFP4 file's (ExpertMat::q, s, rs: codes, e4m3
-// block scales, an expert's scale; each expert's scale a factor of its own), and their float64 values.
+}  // namespace
+
 ExpertMat nvfp4_experts(int E, int N, int K, Vec* f64) {
   std::vector<uint8_t> q(size_t(E) * N * (K / 2)), s(size_t(E) * N * (K / 16));
   std::vector<float> rs(static_cast<size_t>(E));
@@ -470,14 +470,17 @@ ExpertMat nvfp4_experts(int E, int N, int K, Vec* f64) {
   return W;
 }
 
+namespace {
+
 // gpt-oss's experts on NVFP4 planes (a GGML NVFP4 file's) at (E, top_k, H, I): each expert's gate|up and down biases
 // and the clamped activation, in the NVFP4 kernels' instances of their own.  On the tensor cores (bf16 inputs, option
 // moe_nvfp4=1), on the vector kernels (option moe_vec=1 with moe_nvfp4=1, float32 inputs) and, where sm_120a's FP4
-// tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; a GEMM of K % 128 == 0, the other bf16 inputs):
-// a round's row, a round of 5 rows and a pass of 37, each against float64 with its inputs' rounding, and the
-// activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor cores' and the vector kernels' rows
-// also each row's alone.  Without a scratch: the gate|up GEMM and the vector kernels' down GEMM (k_moe_nvfp4_vec_sum:
-// the down biases in the GEMM's own sum) as with one, the tensor cores' down GEMM refused.
+// tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; down of K % 64 == 0, and a fused gate|up of
+// K % 128 == 0, another taking bf16 inputs): a round's row, a round of 5 rows and a pass of 37, each against float64
+// with its inputs' rounding, and the activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor
+// cores' and the vector kernels' rows also each row's alone.  Without a scratch: the gate|up GEMM and the vector
+// kernels' down GEMM (k_moe_nvfp4_vec_sum: the down biases in the GEMM's own sum) as with one, the tensor cores' down
+// GEMM refused.
 void nvfp4_case(int E, int top_k, int H, int I) {
   const float alpha = 1.702f, limit = 7.f;
   constexpr int kR = 37;  // the most rows a call below takes
@@ -507,7 +510,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   float* d_y2 = dev<float>(size_t(kR) * H);
   MoeScratch msc = gpt_oss_scratch(kR, top_k, E, H, I);
   msc.mxfp4_passes = false;
-  const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 128 == 0);
+  const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 64 == 0);
   if (fp4_inputs) {
     msc.a4_bytes = std::max(moe_a4_bytes(kR, H), moe_a4_bytes(kR * top_k, I));
     msc.a4 = dev<uint8_t>(msc.a4_bytes);
@@ -517,6 +520,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   mma_opts.moe_nvfp4 = vec_opts.moe_nvfp4 = 1;
   vec_opts.moe_vec = true;
   a4_opts.moe_nvfp4 = 2;
+  a4_opts.moe_a4_half = true;
   auto f32 = [](double v) { return double(float(v)); };
   enum class Mode { tensor_cores, vector, fp4_inputs };
   for (Mode mode : {Mode::tensor_cores, Mode::vector, Mode::fp4_inputs}) {
@@ -524,10 +528,10 @@ void nvfp4_case(int E, int top_k, int H, int I) {
     Launch L = TL;
     L.opt = mode == Mode::vector ? &vec_opts : mode == Mode::fp4_inputs ? &a4_opts : &mma_opts;
     // a GEMM's inputs of K as the kernels take them: bf16 on the tensor cores, NVFP4's two terms in a pass of FP4
-    // inputs (K % 128 == 0), float32 on the vector kernels
-    auto rounded = [&](double* row, int K) {
+    // inputs (K % span == 0), float32 on the vector kernels
+    auto rounded = [&](double* row, int K, int span) {
       if (mode == Mode::vector) return;
-      if (mode == Mode::fp4_inputs && K % 128 == 0) {
+      if (mode == Mode::fp4_inputs && K % span == 0) {
         ops::round_nvfp4_terms(row, K, kMoeA4Terms);
         return;
       }
@@ -542,7 +546,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       for (int r = 0; r < R; ++r) {
         Vec xr(static_cast<size_t>(H));
         for (int c = 0; c < H; ++c) xr[size_t(c)] = f32(x[size_t(r) * H + c]);
-        rounded(xr.data(), H);
+        rounded(xr.data(), H, 128);
         for (int k = 0; k < top_k; ++k) {
           const int e = eidx[size_t(r) * top_k + k];
           Vec g(size_t(2) * I);
@@ -565,7 +569,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
         for (int k = 0; k < top_k; ++k) {
           const int e = eidx[size_t(r) * top_k + k];
           Vec a(fused.begin() + ptrdiff_t(r * top_k + k) * I, fused.begin() + ptrdiff_t(r * top_k + k + 1) * I);
-          rounded(a.data(), I);
+          rounded(a.data(), I, 64);
           Vec y(static_cast<size_t>(H));
           ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
           for (int c = 0; c < H; ++c)

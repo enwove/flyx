@@ -46,6 +46,7 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   hits_.assign(size_t(n), {});
   rounds_.assign(size_t(n), {});
   idle_.assign(size_t(n), 0);
+  in_flight_.assign(size_t(n), 0);
   untried_.clear();
   for (int d = 0; d < n; ++d) untried_.push_back(d);
   retry_ms_ = 0;
@@ -61,18 +62,51 @@ double SpecController::load_cost(size_t i, int context) const {
   return (*cost_)[i] + more;
 }
 
-double SpecController::accept_at(int drafter, int i, bool drafter_estimate) const {
+void SpecController::posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const {
   const size_t d = size_t(drafter), k = size_t(i);
-  if (!drafter_estimate) return accept_[d][k];
-  const double n = kPrior + rounds_[d][k], m = (kPrior * prior(i) + hits_[d][k]) / n;
-  return std::min(1.0, m + kUcb * std::sqrt(m * (1 - m) / n));
+  const double n = kPrior + rounds_[d][k];
+  const double p0 = std::min(prior(i), prev_m);
+  const double m = (kPrior * p0 + hits_[d][k]) / n;
+  *mean = m;
+  *var = m * (1.0 - m) / n;
 }
 
 double SpecController::expected_tokens(int drafter, int width, bool drafter_estimate, int hopeful_from) const {
-  double e = 1, p = 1;
-  for (int i = 0; drafter >= 0 && i < width && i < kPositions; ++i) {
-    const double a = accept_at(drafter, i, drafter_estimate);
-    p *= i < hopeful_from ? a : std::max(a, accept_at(drafter, i, !drafter_estimate));
+  if (drafter < 0 || width <= 0) return 1.0;
+  const int n = std::min(width, kPositions);
+  if (drafter_estimate) {
+    // Propagate per-position posterior uncertainty to expected tokens via the delta method:
+    // E = 1 + sum_k prod_{j<=k} m_j, so dE/dm_i = P_{i-1} * (1 + m_{i+1} + m_{i+1}*m_{i+2} + ...).
+    std::array<double, kPositions> m{}, v{}, p_prev{};
+    double prev_m = 1.0, prod = 1.0, e = 1.0;
+    for (int i = 0; i < n; ++i) {
+      posterior_at(drafter, i, prev_m, &m[size_t(i)], &v[size_t(i)]);
+      prev_m = m[size_t(i)];
+      p_prev[size_t(i)] = prod;
+      prod *= m[size_t(i)];
+      e += prod;
+    }
+    double tail = 1.0, var_e = 0.0;
+    for (int i = n - 1; i >= 0; --i) {
+      const double dE = p_prev[size_t(i)] * tail;
+      var_e += dE * dE * v[size_t(i)];
+      tail = 1.0 + m[size_t(i)] * tail;
+    }
+    return std::min(double(n + 1), e + kUcb * std::sqrt(std::max(0.0, var_e)));
+  }
+  double e = 1.0, p = 1.0, prev_m = 1.0;
+  for (int i = 0; i < n; ++i) {
+    double a = accept_[size_t(drafter)][size_t(i)];
+    if (hopeful_from < n) {
+      double mi = 0.0, vi = 0.0;
+      posterior_at(drafter, i, prev_m, &mi, &vi);
+      prev_m = mi;
+      if (i >= hopeful_from) {
+        const double ucb = std::min(1.0, mi + kUcb * std::sqrt(std::max(0.0, vi)));
+        a = std::max(a, ucb);
+      }
+    }
+    p *= a;
     e += p;
   }
   return e;
@@ -105,16 +139,40 @@ double SpecController::tree_tokens(size_t i, bool drafter_estimate) const {
   const int trunk = std::min((*trunks_)[i], kPositions);
   std::array<double, kPositions + 1> reach0{}, bonus0{};
   shared_->tree_means(i, trunk + 1, bonus, kGuessRounds, reach0.data(), bonus0.data());
-  double e = 0, p = 1;  // p: the trunk's first k accepted
+  std::array<double, kPositions + 1> reach{}, gain{}, m{}, v{}, p_prev{};
+  double prev_m = 1.0, e = 0.0, p = 1.0;  // p: the trunk's first k accepted
   for (int k = 0; k <= trunk; ++k) {
     const size_t at = size_t(k);
-    const double reach = (kGuessRounds * reach0[at] + reach_sum_[i][at]) / (kGuessRounds + reach_n_[i][at]);
-    const double next = k < trunk && d >= 0 ? reach * accept_at(d, k, drafter_estimate) : 0.0;
+    reach[at] = (kGuessRounds * reach0[at] + reach_sum_[i][at]) / (kGuessRounds + reach_n_[i][at]);
     const double b = (kGuessRounds * bonus0[at] + bonus_at_sum_[i][at]) / (kGuessRounds + bonus_at_n_[i][at]);
-    e += p * (1 - next) * (1 + k + b);
+    gain[at] = 1.0 + k + b;
+    double acc = 0.0;
+    if (k < trunk && d >= 0) {
+      if (drafter_estimate) {
+        posterior_at(d, k, prev_m, &m[at], &v[at]);
+        prev_m = acc = m[at];
+      } else {
+        acc = accept_[size_t(d)][at];
+      }
+    }
+    p_prev[at] = p;
+    const double next = k < trunk && d >= 0 ? reach[at] * acc : 0.0;
+    e += p * (1.0 - next) * gain[at];
     p *= next;
   }
-  return e;
+  if (!drafter_estimate || d < 0) return e;
+  // Exact Jacobian via backward value recursion: V[k] = (1 - next_k) * gain[k] + next_k * V[k+1],
+  // so dE/dm_k = P_{k-1} * reach[k] * (V[k+1] - gain[k]).
+  double val = gain[size_t(trunk)], var_e = 0.0;
+  for (int k = trunk - 1; k >= 0; --k) {
+    const size_t at = size_t(k);
+    const double dE = p_prev[at] * reach[at] * (val - gain[at]);
+    var_e += dE * dE * v[at];
+    const double next = reach[at] * m[at];
+    val = (1.0 - next) * gain[at] + next * val;
+  }
+  const double cap = std::max(e, double(1 + (*widths_)[i]));
+  return std::min(cap, e + kUcb * std::sqrt(std::max(0.0, var_e)));
 }
 
 int SpecController::best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width,
@@ -187,9 +245,12 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
     if (best < 0) best = best_round(kAnyDrafter, true, false, context);  // a pinned width past max_width
     if (best >= 0 && (*drafters_)[size_t(best)] >= 0) {
       // Drafted: by the drafter whose best round the drafter estimate rates highest, at its best width.
+      // Do not launch a second UCB probe of a non-preferred drafter while one is already in flight.
+      const int ema_drafter = (*drafters_)[size_t(best)];
       int pick = -1;
       double pick_rate = 0;
       for (int d = 0; d < static_cast<int>(idle_.size()); ++d) {
+        if (d != ema_drafter && in_flight_[size_t(d)] > 0) continue;
         const int i = best_round(d, false, true, context, max_width, allow_trees);
         if (i < 0) continue;
         const double rate = round_tokens(size_t(i), true) / cost(size_t(i), context);
@@ -253,6 +314,7 @@ void SpecController::commit(size_t round, int context) {
   if (drafter >= 0) {
     auto it = std::find(untried_.begin(), untried_.end(), drafter);
     if (it != untried_.end()) untried_.erase(it);
+    if (size_t(drafter) < in_flight_.size()) ++in_flight_[size_t(drafter)];
   }
   for (size_t i = 0; i < widths_->size(); ++i) {
     if (tree(i) && (*drafters_)[i] == drafter) shared_->tree_launched(i, i == round);
@@ -271,12 +333,21 @@ void SpecController::commit(size_t round, int context) {
   }
 }
 
+void SpecController::release(size_t round) {
+  if (!drafters_ || round >= drafters_->size()) return;
+  const int drafter = (*drafters_)[round];
+  if (drafter >= 0 && size_t(drafter) < in_flight_.size() && in_flight_[size_t(drafter)] > 0)
+    --in_flight_[size_t(drafter)];
+}
+
 void SpecController::observe(size_t round, int accepted, int trunk_accepted, int trunk) {
   const int drafter = (*drafters_)[round];
   if (drafter < 0) {
     if (!idle_.empty()) ++plain_seen_;
     return;
   }
+  const size_t d = size_t(drafter);
+  if (d < in_flight_.size() && in_flight_[d] > 0) --in_flight_[d];
   double keep = kAcceptKeep;
   if (plain_seen_ > 0) {
     // The EWMA retains keep/(1-keep) observations before incorporating the
@@ -286,7 +357,6 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted, int
     keep = n / (1 + n);
     plain_seen_ = 0;
   }
-  const size_t d = size_t(drafter);
   int width = (*widths_)[round];
   if (tree(round)) {  // the trunk teaches the chain; the rest is the branches'
     const double more = accepted - trunk_accepted;

@@ -3,12 +3,14 @@
 // window (and the ring's sink) to host memory (KvBuf::swa_ring: the target's and DSpark's sliding-window layers, and
 // past 8 of option mtp_window's windows DSpark's Full layer and the MTP layer): how many slots they take, from which
 // position on they still hold the window a row reads, which positions and slots a checkpoint's copy holds, and how
-// many rows later that copy may be made; and the pass ring a pass wider than a sliding-window layer's ring takes past
+// many rows later that copy may be made, and the page-locked blocks it goes to; and the pass ring a pass wider than a sliding-window layer's ring takes past
 // its window writes and reads that layer's cache through.  Host only (tests/backends/cuda/window_ring_test.cpp).
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "core/interfaces/op_sizing.h"
@@ -67,6 +69,39 @@ inline int window_ring_room(int ring, int sink, int64_t window) {
 // Whether rings of that room still hold what a checkpoint at `pos` keeps of them once the rows up to `end` (one past
 // the last) are written.
 inline bool window_ring_keeps(int64_t pos, int room, int64_t end) { return end <= pos + room; }
+// How many of the `left` page-locked blocks that such a copy, and those due before it, still need are made beside a
+// round, where a round keeps `kept` rows and `rows_left` more may be written before the copy is due: the round's share
+// of them, so none until it takes one a round to have them all by then, for the reply may end before.
+inline int late_blocks_due(int left, double kept, int64_t rows_left) {
+  return double(rows_left) <= kept ? left : int(left * kept / double(rows_left));
+}
+// How a checkpoint slot comes by a page-locked block with room for a checkpoint at `pos` (flyx_seq::ckp_spare): the
+// narrowest of the sequence's spare blocks of its kind with room (`spares`: the furthest checkpoint each has room for);
+// else a new one of `bytes`, where the blocks pinned stay within `most`; else, where the caller waits for the device
+// anyway, a new one once the spares (`spare_bytes`, all kinds), and then the slot's own narrower block (`own` bytes),
+// are unpinned, for unpinning waits for every stream's work; else none now.
+struct BlockPick {
+  int spare = -1;                                // the spare taken
+  bool pin = false;                              // a new one
+  bool unpin_spares = false, unpin_own = false;  // before it
+};
+inline BlockPick pick_checkpoint_block(std::span<const int> spares, int pos, size_t bytes, size_t pinned,
+                                       size_t spare_bytes, size_t own, size_t most, bool may_wait) {
+  BlockPick pick;
+  for (size_t i = 0; i < spares.size(); ++i)
+    if (spares[i] >= pos && (pick.spare < 0 || spares[i] < spares[size_t(pick.spare)])) pick.spare = int(i);
+  if (pick.spare >= 0) return pick;
+  if (pinned + bytes <= most || !may_wait) {
+    pick.pin = pinned + bytes <= most;
+    return pick;
+  }
+  pick.unpin_spares = spare_bytes > 0;
+  pinned -= std::min(pinned, spare_bytes);
+  pick.unpin_own = pinned + bytes > most && own > 0;
+  if (pick.unpin_own) pinned -= std::min(pinned, own);
+  pick.pin = pinned + bytes <= most;
+  return pick;
+}
 
 // The slots of a ring that hold positions [lo, lo + n) past its sink (KvRef::slot_of), n no more than the ring's
 // slots past the sink: one run of slots, or two where the positions wrap.

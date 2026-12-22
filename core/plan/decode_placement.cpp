@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <unordered_map>
 
@@ -60,6 +61,7 @@ bool routed_expert(const ResourceObject& o) {
 uint64_t slot(uint64_t bytes) { return (bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
 
 // Sorts the group by its experts' shares and bonuses.  The order is unique (ids differ), whatever it was before.
+// NaN keys sort deterministically after all non-NaN keys by id so std::sort always sees a strict weak ordering.
 void sort_experts(Group& g) {
   struct Key {
     double per_byte;
@@ -67,9 +69,13 @@ void sort_experts(Group& g) {
   };
   std::vector<Key> keys;
   keys.reserve(g.experts.size());
-  for (const Expert& e : g.experts) keys.push_back({(e.share + e.bonus) / double(e.bytes), &e});
+  for (const Expert& e : g.experts)
+    keys.push_back({e.bytes > 0 ? (e.share + e.bonus) / double(e.bytes) : 0.0, &e});
   const auto before = [](const Key& a, const Key& b) {
-    return a.per_byte != b.per_byte ? a.per_byte > b.per_byte : a.e->id < b.e->id;
+    const bool na = std::isnan(a.per_byte), nb = std::isnan(b.per_byte);
+    if (na != nb) return !na;
+    if (!na && a.per_byte != b.per_byte) return a.per_byte > b.per_byte;
+    return a.e->id < b.e->id;
   };
   if (std::is_sorted(keys.begin(), keys.end(), before)) return;
   std::sort(keys.begin(), keys.end(), before);
@@ -82,20 +88,23 @@ void sort_experts(Group& g) {
 // Takes the step's shares and bonuses into the group: its order, and what the order and the shares fix.  False where
 // they are the last round's.
 bool order_experts(Group& g, std::span<const double> share, std::span<const double> bonus) {
+  if (g.experts.empty()) return false;
   bool same = true;
   for (const Expert& e : g.experts) same = same && share[size_t(e.id)] == e.heat && bonus[size_t(e.id)] == e.bonus;
   if (same) return false;
   double sum = 0.0;
   for (Expert& e : g.experts) {
-    e.heat = share[size_t(e.id)];
+    const double h = share[size_t(e.id)];
+    e.heat = std::isfinite(h) && h > 0.0 ? h : 0.0;
     e.bonus = bonus[size_t(e.id)];
     sum += e.heat;
   }
+  const bool valid_sum = std::isfinite(sum) && sum > 0.0;
   for (Expert& e : g.experts) {
-    e.share = sum > 0.0 ? e.heat / sum : 1.0 / double(g.experts.size());
+    e.share = valid_sum ? e.heat / sum : 1.0 / double(g.experts.size());
     // One row's top_k routes are independent draws: it misses an expert with (1 - p)^top_k, so touches it with
     // p sum_{i < top_k} (1 - p)^i, which keeps a small chance's relative precision.
-    const double p = std::min(e.share / double(e.count), 0.999999), q = 1.0 - p;
+    const double p = std::clamp(e.share / double(e.count), 0.0, 0.999999), q = 1.0 - p;
     double geo = 1.0;
     for (int i = 1; i < g.top_k; ++i) geo = 1.0 + q * geo;
     e.touch = p * geo;
@@ -131,9 +140,11 @@ Rates round_rates(const HardwareSpeeds& sp, int rows, bool pageable_experts) {
   r.gather_ms = sp.gather_overhead_ms;
   r.gather_save_ms = sp.gather_save_per_cold_ms;
   // Linear between the measured curve's values at powers of two.
+  rows = std::max(rows, 1);
   const int lo = int(std::bit_floor(unsigned(rows)));
+  const int hi = lo <= std::numeric_limits<int>::max() / 2 ? 2 * lo : std::numeric_limits<int>::max();
   const double at_lo = std::max(sp.effective_flops_per_ms(lo), 1.0);
-  const double at_hi = std::max(sp.effective_flops_per_ms(2 * lo), 1.0);
+  const double at_hi = std::max(sp.effective_flops_per_ms(hi), 1.0);
   r.gemm_flops_per_ms = at_lo + double(rows - lo) / double(lo) * (at_hi - at_lo);
   return r;
 }
@@ -161,6 +172,7 @@ struct ColdExperts {
 // t_{r+1} = t_r + (1 - t_r) t_1 up to 16 rows; past those it is known at the powers of two (t_{2r} = t_r (2 - t_r)),
 // the sums between them linear in log2(rows).
 void cold_experts(const Group& g, int rows, const Rates& r, std::vector<ColdExperts>& cold) {
+  rows = std::max(rows, 1);
   constexpr int kExactRows = 16;
   const bool exact = rows <= kExactRows;
   const double grid = exact ? 0.0 : 11.0 + std::log2(double(rows));  // 15: 16 rows, then one a doubling
@@ -251,7 +263,11 @@ void price_segments(PlacementIndex& index) {
   Buffers buffers;
   for (size_t g = 0; g < index.groups.size(); ++g)
     add_group_segments(index.groups[g], ~int(g), index.priced_rows, index.priced_rates, buffers, out);
-  std::stable_sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) { return a.density > b.density; });
+  std::stable_sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
+    const bool na = std::isnan(a.density), nb = std::isnan(b.density);
+    if (na != nb) return !na;
+    return !na && a.density > b.density;
+  });
 }
 
 // ---- the fill ----
@@ -346,10 +362,16 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
       g.experts = std::move(layer_experts[layer]);
       // Until a step gives its shares the group keeps the order of the manifest's prior ones.
       double sum = 0.0;
-      for (const Expert& e : g.experts) sum += std::max(m.objects[size_t(e.id)].prior_heat, 0.0);
-      for (Expert& e : g.experts)
-        e.share = (sum > 0.0 ? std::max(m.objects[size_t(e.id)].prior_heat, 0.0) : 1.0) /
-                  (sum > 0.0 ? sum : double(g.experts.size()));
+      for (const Expert& e : g.experts) {
+        const double h = m.objects[size_t(e.id)].prior_heat;
+        if (std::isfinite(h) && h > 0.0) sum += h;
+      }
+      const bool valid_sum = std::isfinite(sum) && sum > 0.0;
+      for (Expert& e : g.experts) {
+        const double h = m.objects[size_t(e.id)].prior_heat;
+        const double clean = std::isfinite(h) && h > 0.0 ? h : 0.0;
+        e.share = valid_sum ? clean / sum : 1.0 / double(g.experts.size());
+      }
       sort_experts(g);
       out.groups.push_back(std::move(g));
     }
@@ -378,6 +400,9 @@ PlacementIndex& PlacementIndexCache::get(const std::shared_ptr<const ResourceMan
 
 DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& step) {
   DecodePlacement out;
+  if (!step.speeds) return out;
+  const int rows = std::max(step.rows, 1);
+  const uint64_t granule = std::max<uint64_t>(step.granule_bytes, 1ull);
   const auto pageable = [&](int id) { return step.host_pageable[size_t(id)] != 0; };
   bool pageable_experts = false;
   for (Group& g : index.groups) {
@@ -388,7 +413,7 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
   Fill held;
   held.weight_held.assign(index.weights.size(), 0);
   held.experts_held.assign(index.groups.size(), 0);
-  held.left = step.room_bytes / step.granule_bytes * step.granule_bytes;
+  held.left = step.room_bytes / granule * granule;
   std::vector<double> reads;
   for (size_t i = 0; i < index.weights.size(); ++i) {
     const Weight& w = index.weights[i];
@@ -399,10 +424,10 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
       held.weight_held[i] = 1;
     }
   }
-  const Rates rates = round_rates(*step.speeds, step.rows, pageable_experts);
-  if (step.rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads) {
+  const Rates rates = round_rates(*step.speeds, rows, pageable_experts);
+  if (rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads) {
     index.priced_rates = rates;
-    index.priced_rows = step.rows;
+    index.priced_rows = rows;
     index.priced_reads = std::move(reads);
     price_segments(index);
   }

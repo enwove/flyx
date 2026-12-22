@@ -41,12 +41,12 @@ std::optional<os::HostMemory> HostKeepMonitor::begin(const plan::SessionPlan& pl
   return read_();
 }
 
-void HostKeepMonitor::allocated(const plan::SessionPlan& plan, const os::HostMemory& before) {
+void HostKeepMonitor::allocated(const plan::SessionPlan& plan, const os::HostMemory& before, uint64_t snapshots) {
   if (!keeps_kv_on_host(plan)) return;
   const os::HostMemory after = read_();
   std::lock_guard lock(mu_);
   if (done_.load(std::memory_order_relaxed) || host_.used() != plan.size.host) return;
-  Session s{before, plan.size.host, plan.size.host_mapped, {}};
+  Session s{before, plan.size.host, plan.size.host_mapped, snapshots, {}};
   if (plan::observe_first_session(&profile_, before, after, s.host, s.host_mapped, /*allow_decrease=*/false, 0, 0,
                                   &s.at_alloc))
     say("session alloc");
@@ -61,11 +61,17 @@ void HostKeepMonitor::first_request_done(uint64_t snapshots) {
   const Session s = *session_;
   session_.reset();
   done_.store(true, std::memory_order_release);
-  // Another session, or a parked conversation, changed the host memory meanwhile.
-  if (host_.used() != s.host || snapshots > 0) return;
+  // Another session, or the snapshot store, changed the host memory meanwhile.
+  if (host_.used() != s.host || snapshots != s.snapshots) return;
   if (plan::observe_first_session(&profile_, s.before, after, s.host, s.host_mapped, /*allow_decrease=*/true,
                                   s.at_alloc.extra, s.at_alloc.pin_overhead_ppm))
     say("measured");
+}
+
+bool HostKeepMonitor::pending() const {
+  if (done_.load(std::memory_order_acquire)) return false;
+  std::lock_guard lock(mu_);
+  return session_.has_value();
 }
 
 void HostKeepMonitor::say(const char* what) const {

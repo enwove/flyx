@@ -1586,7 +1586,9 @@ void Engine::initialize_load_prices() {
   hpr.step_work = step_work_model_.get();
   hpr.vmm_cost = resource_vmm_cost_;
   hpr.plain_round_ms = prices_.first_timed_ms();
-  hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
+  const std::string profile_dir = os::strata_profile_dir();
+  if (interfaces::strata_cache_enabled(profile_dir, opt_.backend_options))
+    hpr.cache_dir = profile_dir + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
   rebuild_dense_cpu_fits();
 }
@@ -2317,7 +2319,7 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   auto& shapes = out.shapes;
   shapes = exec::build_load_manifests(
       req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
-      width > 8192 ? 8192 : 0, capacity_rows,
+      exec::load_lbl_sub_rows(width, req.context), capacity_rows,
       [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
   if (!shapes.error.empty()) return refuse(shapes.error);
   if (!shapes.stated) return true;
@@ -2423,8 +2425,12 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
                                               const exec::SessionCounts& counts) const {
   plan::SessionRoomInputs base;
   base.total = live.total;
-  // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a session's.
-  base.free = live.free - std::min(live.free, decode_pool_fragment_room());
+  // Less the unspent room the decode pool may still grow into past `live.paged_device` (bytes already held past
+  // `decode_budget` have already reduced `live.free`): an expert swap's, not a session's.
+  const uint64_t decode_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  const uint64_t rem_frag =
+      plan::remaining_decode_pool_fragment_room(decode_pool_fragment_room(), live.paged_device, decode_budget);
+  base.free = live.free - std::min(live.free, rem_frag);
   base.reserve =
       session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity).session;
   base.leased = ledger_.used();
@@ -2686,7 +2692,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       hr_req.order = interfaces::ManifestOrder::layer_by_layer;
       hr_req.rows = hr_rows;
       hr_req.pass_rows = hr_rows;
-      hr_req.sub_rows = std::min(8192, hr_rows);
+      const int sub_cap = shapes.lbl_sub_rows > 0 ? shapes.lbl_sub_rows : std::max(primary_req.rows, 1);
+      hr_req.sub_rows = std::min(sub_cap, hr_rows);
       lbl_headroom_manifest = build_adjusted_manifest(hr_req);
       if (exec::manifest_stated(lbl_headroom_manifest) && !lbl_headroom_manifest.steps.empty()) {
         load.lbl_manifest = &lbl_headroom_manifest;
@@ -2980,7 +2987,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           return false;
         }
         if (!sync_post_decode_solve()) return false;
-        if (!publish_load_decode()) return false;
+        {
+          // Compact the post-gather retry decode layout strictly within its new budget (<= B2 - P_stage)
+          // without retaining stale pass-1 holes in swap fragment headroom; restore on scope exit so
+          // steady-state expert swaps keep their headroom and request 0 still hits matches_active.
+          struct RestoreDecodePoolFragment {
+            exec::PlanAllocator& alloc;
+            uint64_t bytes;
+            ~RestoreDecodePoolFragment() { alloc.set_decode_pool_fragment_bytes(bytes); }
+          } restore_frag{plan_allocator_, decode_pool_fragment_room()};
+          plan_allocator_.set_decode_pool_fragment_bytes(0);
+          if (!publish_load_decode()) return false;
+        }
         invalidate_session_bills();
       }
     }
@@ -3500,20 +3518,26 @@ int Engine::compute_unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
-uint64_t Engine::compute_decode_pool_fragment_room() const {
-  if (!model_) return 0;
-  const flyx_model_desc& d = model_->desc();
-  std::vector<uint64_t> largest;  // per routed block: an expert's bytes (its share of each expert tensor)
+uint64_t Engine::compute_decode_pool_fragment_room(const flyx_model_desc& d) {
+  if (!d.blocks || d.n_blocks <= 0 || !d.weights || d.n_weights <= 0) return 0;
+  std::vector<uint64_t> largest;  // per physical routed bank: an expert's bytes (its share of each expert tensor)
+  std::unordered_set<int> seen_weights;
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 1) continue;
     uint64_t bytes = 0;
-    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
-      if (w >= 0 && w < d.n_weights && d.weights[w].t)
+    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down}) {
+      if (w >= 0 && w < d.n_weights && d.weights[w].t && seen_weights.insert(w).second)
         bytes += (uint64_t(d.weights[w].t->nbytes) + uint64_t(b.moe.n_experts) - 1) / uint64_t(b.moe.n_experts);
-    largest.push_back(bytes);
+    }
+    if (bytes > 0) largest.push_back(bytes);
   }
   return plan::decode_pool_fragment_bytes(largest);
+}
+
+uint64_t Engine::compute_decode_pool_fragment_room() const {
+  if (decode_pool_fragment_room_override_) return *decode_pool_fragment_room_override_;
+  return model_ ? compute_decode_pool_fragment_room(model_->desc()) : 0;
 }
 
 uint64_t Engine::decode_pool_fragment_room() const { return decode_shape_.pool_fragment_room; }

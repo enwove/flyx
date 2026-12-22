@@ -1,58 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/host_tier_allocator.h"
 
+#include "core/plan/sort_value.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <unordered_map>
 
 namespace flyx::plan {
-
-namespace {
-
-// The allocator's sorts compare densities with a tolerance: `a` beats `b` when |a - b| > 1e-12 * max(1, a, b) and
-// a > b, else the tie falls through.  These are integer ranks ordering `values` exactly that way (equal rank: neither
-// beats the other), or empty when the values do not split into such ranks with a wide margin.  The ranks exist when
-// the distinct values form runs whose spread is well inside the smallest tolerance a pair of them can have, separated
-// by gaps well past the largest tolerance any pair can have: then the comparison is a strict weak order here and these
-// ranks reproduce it.  Otherwise (no such margin, or a value that is not finite) the caller sorts with it directly.
-std::vector<uint32_t> fuzzy_ranks(const std::vector<double>& values) {
-  if (values.empty()) return {};
-  std::vector<double> distinct(values);
-  std::sort(distinct.begin(), distinct.end());
-  distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
-  if (!std::isfinite(distinct.front()) || !std::isfinite(distinct.back())) return {};
-  const double widest = 1e-12 * std::max(1.0, distinct.back());  // no pair's tolerance is larger
-  std::vector<uint32_t> distinct_rank(distinct.size(), 0);
-  uint32_t rank = 0;
-  double run_start = distinct.front();
-  for (size_t i = 1; i < distinct.size(); ++i) {
-    if (distinct[i] - distinct[i - 1] > 4.0 * widest) {
-      ++rank;
-      run_start = distinct[i];
-    } else if (!(distinct[i] - run_start <= 0.25e-12 * std::max(1.0, run_start))) {
-      return {};
-    }
-    distinct_rank[i] = rank;
-  }
-  std::vector<uint32_t> out(values.size());
-  for (size_t i = 0; i < values.size(); ++i) {
-    out[i] = distinct_rank[size_t(std::lower_bound(distinct.begin(), distinct.end(), values[i]) - distinct.begin())];
-  }
-  return out;
-}
-
-// Whether every candidate names a distinct object (a sort's tie-break by id then leaves no two candidates equal).
-bool distinct_ids(const std::vector<HostTierCandidate>& cands, size_t num_objects) {
-  std::vector<uint8_t> seen(num_objects, 0);
-  for (const HostTierCandidate& c : cands) {
-    if (c.id < 0 || size_t(c.id) >= num_objects || seen[size_t(c.id)]) return false;
-    seen[size_t(c.id)] = 1;
-  }
-  return true;
-}
-
-}  // namespace
 
 uint64_t HostTierAllocator::round_up_granule(uint64_t bytes, uint64_t granule) noexcept {
   if (bytes == 0 || granule <= 1ull) return bytes;
@@ -99,63 +55,40 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
   //   (c) highest access density (access_bytes_per_pass / logical_bytes);
   //   (d) larger byte size (fewer staging ops & lower ring fragmentation);
   //   (e) earlier first_use_step, then deterministic tie_key / id.
-  // When both densities fall into ranks (fuzzy_ranks) and every id is distinct, the comparator below is a strict total
-  // order on these candidates, so its sorted order is unique and an integer-key sort returns it; otherwise std::sort
-  // runs with the comparator itself.
-  std::vector<double> density(eligible.size());
-  std::vector<double> access(eligible.size());
+  struct PinKey {
+    bool startup_critical = false;
+    float density = 0.0f;
+    float access = 0.0f;
+    uint64_t bytes = 0;
+    int first_use_step = -1;
+    int tie_key = 0;
+    int id = -1;
+    size_t index = 0;
+  };
+  std::vector<PinKey> pin_order(eligible.size());
   for (size_t i = 0; i < eligible.size(); ++i) {
     const HostTierCandidate& c = eligible[i];
-    density[i] = c.pinned_benefit_ms / double(std::max<uint64_t>(c.logical_bytes, 1));
-    access[i] = double(c.access_bytes_per_pass) / double(std::max<uint64_t>(c.logical_bytes, 1));
+    pin_order[i] = {c.startup_critical,
+                    sort_value(c.pinned_benefit_ms / double(c.logical_bytes)),
+                    sort_value(double(c.access_bytes_per_pass) / double(c.logical_bytes)),
+                    c.logical_bytes,
+                    c.first_use_step,
+                    c.tie_key,
+                    c.id,
+                    i};
   }
-  std::vector<size_t> pin_order(eligible.size());
-  for (size_t i = 0; i < eligible.size(); ++i) pin_order[i] = i;
-  const std::vector<uint32_t> density_rank = fuzzy_ranks(density);
-  const std::vector<uint32_t> access_rank = density_rank.empty() ? std::vector<uint32_t>{} : fuzzy_ranks(access);
-  if (!access_rank.empty() && distinct_ids(eligible, req.num_objects)) {
-    struct PinKey {
-      uint64_t rank = 0;  // startup-critical first, then higher density rank, then higher access rank
-      uint64_t bytes = 0;
-      int first_use_step = -1;
-      int tie_key = 0;
-      int id = -1;
-      uint32_t index = 0;
-    };
-    std::vector<PinKey> keys(eligible.size());
-    for (size_t i = 0; i < eligible.size(); ++i) {
-      const HostTierCandidate& c = eligible[i];
-      keys[i] = {(uint64_t(c.startup_critical ? 1 : 0) << 63) | (uint64_t(density_rank[i]) << 31) | access_rank[i],
-                 c.logical_bytes, c.first_use_step, c.tie_key, c.id, uint32_t(i)};
-    }
-    std::sort(keys.begin(), keys.end(), [](const PinKey& a, const PinKey& b) {
-      if (a.rank != b.rank) return a.rank > b.rank;
-      if (a.bytes != b.bytes) return a.bytes > b.bytes;
-      if (a.first_use_step != b.first_use_step) return a.first_use_step < b.first_use_step;
-      if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
-      return a.id < b.id;
-    });
-    for (size_t i = 0; i < keys.size(); ++i) pin_order[i] = keys[i].index;
-  } else {
-    std::sort(pin_order.begin(), pin_order.end(), [&](size_t ia, size_t ib) {
-      const auto& a = eligible[ia];
-      const auto& b = eligible[ib];
-      if (a.startup_critical != b.startup_critical) return a.startup_critical > b.startup_critical;
-      const double da = density[ia];
-      const double db = density[ib];
-      if (std::fabs(da - db) > 1e-12 * std::max({1.0, da, db})) return da > db;
-      const double ra = access[ia];
-      const double rb = access[ib];
-      if (std::fabs(ra - rb) > 1e-12 * std::max({1.0, ra, rb})) return ra > rb;
-      if (a.logical_bytes != b.logical_bytes) return a.logical_bytes > b.logical_bytes;
-      if (a.first_use_step != b.first_use_step) return a.first_use_step < b.first_use_step;
-      if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
-      return a.id < b.id;
-    });
-  }
+  std::sort(pin_order.begin(), pin_order.end(), [](const PinKey& a, const PinKey& b) {
+    if (a.startup_critical != b.startup_critical) return a.startup_critical;
+    if (a.density != b.density) return a.density > b.density;
+    if (a.access != b.access) return a.access > b.access;
+    if (a.bytes != b.bytes) return a.bytes > b.bytes;
+    if (a.first_use_step != b.first_use_step) return a.first_use_step < b.first_use_step;
+    if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
+    return a.id < b.id;
+  });
 
   out.priority_order.reserve(pin_order.size());
-  for (size_t idx : pin_order) out.priority_order.push_back(eligible[idx].id);
+  for (const PinKey& k : pin_order) out.priority_order.push_back(k.id);
 
   if (req.locked_max_pageable_piece > 0) {
     distinct_sizes = {req.locked_max_pageable_piece};
@@ -186,8 +119,8 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
     for (const auto& c : eligible) {
       if (c.logical_bytes <= max_pg_piece) cand_pg[size_t(c.id)] = 1;
     }
-    for (size_t idx : pin_order) {
-      const auto& c = eligible[idx];
+    for (const PinKey& k : pin_order) {
+      const auto& c = eligible[k.index];
       if (c.logical_bytes > max_pg_piece) continue;
       if (c.logical_bytes <= room) {
         cand_pg[size_t(c.id)] = 0;
@@ -343,56 +276,35 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
   }
 
   // Spill needed: sort hottest / highest benefit-per-byte first so the most valuable cold objects stay in direct-PCIe
-  // Pinned RAM and the coldest spill to PageablePool.  With density ranks (fuzzy_ranks) and distinct ids the
-  // comparator is a strict total order here and an integer-key sort returns its unique order; otherwise std::sort runs
-  // with the comparator itself (an index sort sees the same outcomes as sorting the candidates).
+  // Pinned RAM and the coldest spill to PageablePool.
   out.all_fit_pinned = false;
-  std::vector<double> density(list.size());
+  struct SpillKey {
+    bool must_be_pinned = false;
+    float density = 0.0f;
+    int tie_key = 0;
+    int arena_group = -1;
+    int id = -1;
+    size_t index = 0;
+  };
+  std::vector<SpillKey> order(list.size());
   for (size_t i = 0; i < list.size(); ++i) {
-    density[i] = list[i].pinned_benefit_ms / double(std::max<uint64_t>(list[i].logical_bytes, 1));
+    const HostTierCandidate& c = list[i];
+    order[i] = {c.must_be_pinned, sort_value(c.pinned_benefit_ms / double(std::max<uint64_t>(c.logical_bytes, 1))),
+                c.tie_key, c.arena_group, c.id, i};
   }
-  std::vector<size_t> order(list.size());
-  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-  const std::vector<uint32_t> density_rank = fuzzy_ranks(density);
-  if (!density_rank.empty() && distinct_ids(list, req.num_objects)) {
-    struct SpillKey {
-      uint64_t rank = 0;  // must-pin first, then higher density rank
-      int tie_key = 0;
-      int arena_group = -1;
-      int id = -1;
-      uint32_t index = 0;
-    };
-    std::vector<SpillKey> keys(list.size());
-    for (size_t i = 0; i < list.size(); ++i) {
-      const HostTierCandidate& c = list[i];
-      keys[i] = {(uint64_t(c.must_be_pinned ? 1 : 0) << 32) | density_rank[i], c.tie_key, c.arena_group, c.id,
-                 uint32_t(i)};
-    }
-    std::sort(keys.begin(), keys.end(), [](const SpillKey& a, const SpillKey& b) {
-      if (a.rank != b.rank) return a.rank > b.rank;
-      if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
-      if (a.arena_group != b.arena_group) return a.arena_group < b.arena_group;
-      return a.id < b.id;
-    });
-    for (size_t i = 0; i < keys.size(); ++i) order[i] = keys[i].index;
-  } else {
-    std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
-      const HostTierCandidate& a = list[ia];
-      const HostTierCandidate& b = list[ib];
-      if (a.must_be_pinned != b.must_be_pinned) return a.must_be_pinned > b.must_be_pinned;
-      const double da = density[ia];
-      const double db = density[ib];
-      if (std::fabs(da - db) > 1e-12 * std::max({1.0, da, db})) return da > db;
-      if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
-      if (a.arena_group != b.arena_group) return a.arena_group < b.arena_group;
-      return a.id < b.id;
-    });
-  }
+  std::sort(order.begin(), order.end(), [](const SpillKey& a, const SpillKey& b) {
+    if (a.must_be_pinned != b.must_be_pinned) return a.must_be_pinned;
+    if (a.density != b.density) return a.density > b.density;
+    if (a.tie_key != b.tie_key) return a.tie_key < b.tie_key;
+    if (a.arena_group != b.arena_group) return a.arena_group < b.arena_group;
+    return a.id < b.id;
+  });
 
   std::vector<GroupAcc> pinned_groups(static_cast<size_t>(n_slots), GroupAcc{});
   uint64_t used_pinned = req.non_candidate_pinned_bytes;
 
-  for (const size_t i : order) {
+  for (const SpillKey& k : order) {
+    const size_t i = k.index;
     const HostTierCandidate& c = list[i];
     uint64_t delta = 0;
     if (c.arena_group >= 0) {

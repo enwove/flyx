@@ -466,6 +466,14 @@ class Engine {
   // blocks), for the expert swaps that trade it; 0 for a model without routed experts.  Neither the steady decode
   // budget nor the sessions' room counts it.
   uint64_t decode_pool_fragment_room() const;
+  // Computes the decode pool fragmentation room for a model description, deduplicating shared physical expert
+  // weight tensors across unfolded visits (e.g., looped MoE architectures).
+  static uint64_t compute_decode_pool_fragment_room(const flyx_model_desc& desc);
+  // Tests: override the computed decode pool fragment room (applies during load() and refreshes the cached value).
+  void set_decode_pool_fragment_room_for_test(uint64_t bytes) {
+    decode_pool_fragment_room_override_ = bytes;
+    decode_shape_.pool_fragment_room = bytes;
+  }
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
@@ -779,6 +787,7 @@ class Engine {
   mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
+  std::optional<uint64_t> decode_pool_fragment_room_override_;
   bool unified_manifest_ready_ = false;
   // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
   // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.

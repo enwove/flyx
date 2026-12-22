@@ -15,6 +15,12 @@ outputs for it.
                               its k-th and (k+1)-th experts by (an engine's rounding then moves no token and no expert)
     tiny_nemotron_h_f32.gguf, golden_nemotron_h_f32.json
                               the same with every tensor float32 (write's quant False)
+    tiny_nemotron_h_nvfp4.gguf, golden_nemotron_h_nvfp4.json
+                              wider (NVFP4_WIDTHS) with the mixers', experts' and shared expert's matrices in GGML's
+                              NVFP4 as llama.cpp's converter writes NVIDIA's Nemotron-3-Nano NVFP4: NAME.scale beside
+                              each, one value a matrix and one an expert; the attention, embedding and head in bf16.
+                              Every matrix's columns are whole stages of 128 values, but the down experts' 1.5, as the
+                              real file's 14.5
 
 Its vocabulary: the 256 bytes as GPT-2 writes them, ChatML's and the text's control tokens, reserved ones up to 512;
 its pre-tokenizer tekken, with add_bos_token as the real files have it.
@@ -31,25 +37,29 @@ import numpy as np
 
 from fixture_common import byte_tokens, inputs_digest, quantized
 
-H, NH, NKV, HD, E, TOP_K, INTER, SHARED, VOCAB = 64, 4, 2, 32, 8, 2, 96, 160, 512
+WIDTHS = (64, 96, 160)  # the hidden size, an expert's and the shared one's
+NH, NKV, HD, E, TOP_K, VOCAB = 4, 2, 32, 8, 2, 512
 GROUPS, HEADS, CH, STATE, CONV = 2, 8, 16, 32, 4  # Mamba-2
 INNER = HEADS * CH
 EPS, ROUTE_SCALE = 1e-5, 2.5
 PATTERN = "MEM*EMEMEM*E"  # M Mamba-2, E experts, * attention: mixers with and without experts after them
+NVFP4_WIDTHS = (128, 192, 256)  # the hidden size, an expert's and the shared one's, in place of H, INTER, SHARED
 SPECIALS = ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"]
 MIN_MARGIN, MIN_ROUTER_GAP, NEW_TOKENS, CASES = 0.15, 0.002, 12, 8
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized) and the
-    packages that make them."""
+    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized),
+    make_gguf.py (nvfp4_blocks) and the packages that make them."""
     return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
-                         files=(Path(__file__).resolve().parent / "fixture_common.py",))
+                         files=tuple(Path(__file__).resolve().parent / n for n in ("fixture_common.py", "make_gguf.py")))
 
 
-def write(out: Path, quant: bool = True, stem: str = "nemotron_h"):
-    """quant False: every tensor float32 (no input rounding anywhere).  Skipped where the files are there, made from
-    the same inputs (their stamp)."""
+def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4=None):
+    """quant False: every tensor float32 (no input rounding anywhere).  nvfp4: the writer of GGML's NVFP4 blocks
+    (make_gguf.py's nvfp4_blocks), for the file in them.  Skipped where the files are there, made from the same inputs
+    (their stamp)."""
+    H, INTER, SHARED = NVFP4_WIDTHS if nvfp4 else WIDTHS
     stamp = out / f"tiny_{stem}.stamp"
     digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     if stamp.exists() and stamp.read_text() == digest and (out / f"tiny_{stem}.gguf").exists() and \
@@ -94,7 +104,28 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h"):
         sd[hf] = torch.from_numpy(np.ascontiguousarray(v))
         filled.add(hf)
 
-    Q8, Q5 = (gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q5_0) if quant else (None, None)
+    def put_nvfp4(name, a, hf):
+        """a [N, K] or [E, N, K] into the file as GGML NVFP4 blocks over a scale a matrix or an expert, NAME.scale."""
+        stack = a if a.ndim == 3 else a[None]
+        s = (np.abs(stack).reshape(len(stack), -1).max(axis=1) / (6 * 448) *
+             rng.uniform(1.0, 4.0, size=len(stack))).astype(np.float32)
+        blocks = nvfp4(np.ascontiguousarray((stack / s[:, None, None]).reshape(-1, a.shape[-1]), np.float32))
+        nv = gguf.GGMLQuantizationType.NVFP4
+        tensors.append((name, blocks.reshape(*a.shape[:-1], -1), nv))
+        tensors.append((name.removesuffix(".weight") + ".scale", s, None))
+        held = gguf.quants.dequantize(blocks, nv).reshape(stack.shape) * s[:, None, None]
+        assert sd[hf].shape == a.shape, (hf, sd[hf].shape, a.shape)
+        sd[hf] = torch.from_numpy(held.reshape(a.shape).astype(np.float32))
+        filled.add(hf)
+
+    def put_main(name, a, hf):
+        """A mixer's, an expert stack's or the shared expert's matrix: the file's main type."""
+        if nvfp4:
+            put_nvfp4(name, a, hf)
+        else:
+            put(name, a, gguf.GGMLQuantizationType.Q5_0 if quant else None, hf)
+
+    Q8 = None if not quant else gguf.GGMLQuantizationType.BF16 if nvfp4 else gguf.GGMLQuantizationType.Q8_0
     put("token_embd.weight", rnd((VOCAB, H), 1.0), Q8, "model.embeddings.weight")
     put("output_norm.weight", 1 + rnd((H,), 0.1), None, "model.norm_f.weight")
     put("output.weight", rnd((VOCAB, H), 4 / np.sqrt(H)), Q8, "lm_head.weight")  # logits far apart
@@ -109,14 +140,14 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h"):
         elif kind == "E":
             put(b + "ffn_gate_inp.weight", rnd((E, H), 2 / np.sqrt(H)), None, m + "gate.weight")  # no score at 0 or 1
             put(b + "exp_probs_b.bias", rnd((E,), 0.1), None, m + "gate.e_score_correction_bias")
-            put(b + "ffn_up_exps.weight", rnd((E, INTER, H), 1 / np.sqrt(H)), Q5, m + "experts.up_proj")
-            put(b + "ffn_down_exps.weight", rnd((E, H, INTER), 1 / np.sqrt(INTER)), Q5, m + "experts.down_proj")
-            put(b + "ffn_up_shexp.weight", rnd((SHARED, H), 1 / np.sqrt(H)), Q5, m + "shared_experts.up_proj.weight")
-            put(b + "ffn_down_shexp.weight", rnd((H, SHARED), 1 / np.sqrt(SHARED)), Q5,
-                m + "shared_experts.down_proj.weight")
+            put_main(b + "ffn_up_exps.weight", rnd((E, INTER, H), 1 / np.sqrt(H)), m + "experts.up_proj")
+            put_main(b + "ffn_down_exps.weight", rnd((E, H, INTER), 1 / np.sqrt(INTER)), m + "experts.down_proj")
+            put_main(b + "ffn_up_shexp.weight", rnd((SHARED, H), 1 / np.sqrt(H)), m + "shared_experts.up_proj.weight")
+            put_main(b + "ffn_down_shexp.weight", rnd((H, SHARED), 1 / np.sqrt(SHARED)),
+                     m + "shared_experts.down_proj.weight")
         else:
             C = INNER + 2 * GROUPS * STATE
-            put(b + "ssm_in.weight", rnd((INNER + C + HEADS, H), 1 / np.sqrt(H)), Q5, m + "in_proj.weight")
+            put_main(b + "ssm_in.weight", rnd((INNER + C + HEADS, H), 1 / np.sqrt(H)), m + "in_proj.weight")
             put(b + "ssm_conv1d.weight", rnd((C, CONV), 0.6), None, m + "conv1d.weight", lambda w: w[:, None, :])
             put(b + "ssm_conv1d.bias", rnd((C,), 0.2), None, m + "conv1d.bias")
             put(b + "ssm_dt.bias", rnd((HEADS,), 0.5) - 1, None, m + "dt_bias")
@@ -125,11 +156,11 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h"):
             put(b + "ssm_d", 1 + rnd((HEADS, 1), 0.3), None, m + "D", lambda d: d[:, 0])
             put(b + "ssm_norm.weight", 1 + rnd((GROUPS, INNER // GROUPS), 0.1), None, m + "norm.weight",
                 lambda w: w.reshape(-1))
-            put(b + "ssm_out.weight", rnd((H, INNER), 1 / np.sqrt(INNER)), Q5, m + "out_proj.weight")
+            put_main(b + "ssm_out.weight", rnd((H, INNER), 1 / np.sqrt(INNER)), m + "out_proj.weight")
     assert filled == set(sd), f"tensors of transformers' model the file does not hold: {sorted(set(sd) - filled)}"
     model.load_state_dict(sd)
     model = model.double()
-    special = gguf_file(out / f"tiny_{stem}.gguf", tensors)
+    special = gguf_file(out / f"tiny_{stem}.gguf", tensors, (H, INTER, SHARED))
 
     eos = [special["</s>"], special["<|im_end|>"]]
     cases = []
@@ -200,9 +231,10 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h"):
     stamp.write_text(digest)
 
 
-def gguf_file(path: Path, tensors) -> dict:
-    """The file at path: Nemotron-H's keys for these sizes, the vocabulary, the tensors (name, data, raw dtype or
-    None); the special tokens' ids."""
+def gguf_file(path: Path, tensors, widths) -> dict:
+    """The file at path: Nemotron-H's keys for these sizes (widths: WIDTHS' or NVFP4_WIDTHS'), the vocabulary, the
+    tensors (name, data, raw dtype or None); the special tokens' ids."""
+    H, INTER, SHARED = widths
     arch = "nemotron_h_moe"
     w = gguf.GGUFWriter(str(path), arch)
     w.add_name("tiny-nemotron-h")
@@ -256,3 +288,5 @@ if __name__ == "__main__":
     import sys
     write(Path(sys.argv[1]))
     write(Path(sys.argv[1]), quant=False, stem="nemotron_h_f32")
+    from make_gguf import nvfp4_blocks
+    write(Path(sys.argv[1]), stem="nemotron_h_nvfp4", nvfp4=nvfp4_blocks)

@@ -1889,6 +1889,10 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
   // FLYX_BENCH_ROWS_MMA=0: rounds' rows on the float32 kernels (head dim 512: the per-head one) at every length
   if (const char* e = std::getenv("FLYX_BENCH_ROWS_MMA")) g_bench_opts.rows_mma = std::string(e) != "0";
+  // FLYX_BENCH_WINDOW=W: the short contexts' rows over their last W keys alone (a sliding-window layer's)
+  const int window = std::getenv("FLYX_BENCH_WINDOW") ? std::atoi(std::getenv("FLYX_BENCH_WINDOW")) : 0;
+  // FLYX_BENCH_FLUSH=0: the short contexts' caches left in L2 (no write between the layers)
+  const bool flushes = !std::getenv("FLYX_BENCH_FLUSH") || std::atoi(std::getenv("FLYX_BENCH_FLUSH")) != 0;
   flyx::kv_storage::KvFormat kv_fmt = flyx::kv_storage::KvFormat::binary16;
   if (const char* e = std::getenv("FLYX_BENCH_KV")) {
     const std::string v = e;
@@ -2023,7 +2027,7 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
     DevParams hp{};
     hp.position = ctx - 4;  // rows 4: the last row sees ctx keys
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-    const double base = graph_us([&] {
+    const double base = !flushes ? 0. : graph_us([&] {
       for (int i = 0; i < layers; ++i) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
     });
     std::printf("  ctx %5d |", ctx);
@@ -2031,9 +2035,9 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
       if (only_ctx && rows != 1) break;
       const double t = graph_us([&] {
         for (int i = 0; i < layers; ++i) {
-          CK(cudaMemsetAsync(flush, i, flush_bytes, st));
+          if (flushes) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
           attention(q4, refs[i], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
-                    BL(st), 0);
+                    BL(st), 0, window);
         }
       });
       std::printf(" %6.1f us", t - base);
@@ -2043,7 +2047,7 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
       std::printf("  checksum");
       for (int rows : {1, 4}) {
         attention(q4, refs[0], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
-                  BL(st), 0);
+                  BL(st), 0, window);
         CK(cudaStreamSynchronize(st));
         std::vector<uint8_t> o(size_t(rows) * nh * hd * 4);
         CK(cudaMemcpy(o.data(), out4, o.size(), cudaMemcpyDeviceToHost));

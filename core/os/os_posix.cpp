@@ -751,6 +751,7 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
     return false;
   }
   close(p[1]);  // standard error is now the pipe's only writer
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
   fcntl(saved, F_SETFD, FD_CLOEXEC);
   fcntl(p[0], F_SETFD, FD_CLOEXEC);
   g_original_stderr = saved;

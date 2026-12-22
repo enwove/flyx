@@ -11,6 +11,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/plan/prefill_passes.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 #include "tests/e2e/e2e_common.h"
@@ -54,16 +55,15 @@ inline Turn turn(Session& s, const std::vector<int32_t>& prompt, int n, std::vec
 inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int ring, const std::string& what) {
   constexpr int kShared = 40, kPrompt = 70, kReply = 16;
   const bool deep = by_position(e) && !e.options().speculative;
-  // Where a fresh prefill ends in a pass longer than a round's rows (a backend that keeps states inside its passes), so
-  // does the rest after a rollback; where its last pass is a round's rows (chunk > FLYX_MAX_ROWS without
-  // prefill_snapshot), a rollback stops at that pass's start rather than reuse Class K rows inside it.
+  // Where a rollback goes (Session::rewind_target): back to where passes can follow a fresh prefill's, none of a
+  // round's rows where its are longer (FreshPasses::runs_from).  These prompts have no cuts, so their passes run from
+  // the start to the end, as wide as the engine's.
   const int chunk = e.prefill_chunk();
-  const int fresh_last = (kPrompt - 1) / chunk * chunk;
-  const int tail = chunk <= FLYX_MAX_ROWS
-                       ? 5
-                       : (e.api()->prefill_snapshot || kPrompt - fresh_last > FLYX_MAX_ROWS
-                              ? FLYX_MAX_ROWS + 1
-                              : std::max(5, kPrompt - fresh_last));
+  plan::FreshPasses fresh_passes;
+  fresh_passes.n = kPrompt;
+  fresh_passes.width = e.prefill_align() == 1 && chunk > FLYX_MAX_ROWS ? chunk : 0;
+  int reach = kPrompt - 5;  // where `late` parts from b
+  while (!fresh_passes.runs_from(reach)) --reach;
   const int vocab = e.model().desc().vocab;
   auto prompt = [&](int own) {
     std::vector<int32_t> p;
@@ -86,12 +86,21 @@ inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int rin
               std::to_string(p.size()) + " reused" +
               (reused < 0 || got.reused == reused ? "" : ", not " + std::to_string(reused)) + "; " + got.how + ")");
   };
-  Session s(&e);
   std::string err;
+  if (!by_position(e) && !ring) {
+    // A state that is not K/V by position alone (a drafter's hidden ring, a recurrent state) goes back no further than
+    // the last rounds (backend_abi.h: rewind): before them it is reset.
+    Session r(&e);
+    require(r.init(&err), err);
+    turn(r, a, 48, {});
+    check(e.api()->rewind(r.seq(), kShared, a[kShared]) == 0,
+          what + ": a rewind before the last rounds resets the state");
+  }
+  Session s(&e);
   require(s.init(&err), err);
   turn(s, a, 48, {});
   same(turn(s, b, 48, {}), b, deep ? kShared : -1, "a prompt that shares 40 tokens with the last one");
-  same(turn(s, late, 48, {}), late, deep ? kPrompt - tail : -1, "one that shares all but 5");
+  same(turn(s, late, 48, {}), late, deep ? reach : -1, "one that shares all but 5");
   same(turn(s, late, kReply, {}), late, deep ? kPrompt : -1, "the same one again");
   if (!ring) return;
   same(turn(s, a, ring, {}), a, deep ? kShared : -1, "the first one again");

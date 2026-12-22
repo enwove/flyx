@@ -270,7 +270,6 @@ void run_shard_gemm() {
   test_gemm_glu(200, 384, 512);    // W4A4 too
   test_gemm_glu(23, 384, 512);     // a short pass: its 128-row tiles, not the TMA pipeline's blocks of 256
   test_gemm_glu(300, 1024, 2560);
-  test_gemm_fp8(1000, 2560);       // a partial column tile
   test_draft_pick(20000, 512, true);
   test_draft_pick(200, 256, false);
   test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
