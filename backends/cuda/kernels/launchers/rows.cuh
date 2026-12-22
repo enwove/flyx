@@ -52,7 +52,8 @@ void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const fl
 // == 0 and either n up to kSandwichQ8 (the fused kernel's one block a row writes the row's codes 512 values after
 // 512; the two launches give a wider row a block every 512 values, side by side), or a round of one row (round_rows;
 // 0: a prompt pass's) up to round_most wide (KernelOptions::round_sandwich_q8, the GPU's own table's: one row has
-// few blocks to run and a launch's start to save).
+// few blocks to run and a launch's start to save).  The table's width was timed on the main model's layers one row
+// a round: a drafter's layers and a round of several sequences ask with round_rows 0.
 inline constexpr int kSandwichQ8 = 2048;
 bool sandwich_q8_takes(int n, int round_rows, int round_most);
 // x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
