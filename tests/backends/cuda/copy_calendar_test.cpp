@@ -2,12 +2,15 @@
 // The copy ring's calendar (backends/cuda/runtime/copy_calendar.h, option copy_calendar): the ring's positions in the
 // bytes four fixed buffers took; chunks placed in read order, a copy's next chunk continuing its positions (those the
 // two share once in the ring), the others first-in first-out; each item of a pass's stage order waiting for the last
-// earlier one whose readers read what it writes; the lane starting items strictly in read order.  Checked against a brute-force ring that tags every position with the copy and position it holds over
-// random passes (every chunk's reader finds its own positions there, no deadlock), and on the RTX 5070 Ti's 1M layout
-// (Inkling-2-Mini, 4 of 8 copies in host memory) at 300K and 900K.
+// earlier one whose readers read what it writes; the lane starting items strictly in read order, or each as soon as
+// what it waits for is given back (Walk).  Checked against a brute-force ring that tags every position with the copy
+// and position it holds over random passes (every chunk's reader finds its own positions there, no deadlock), on the
+// RTX 5070 Ti's 1M layout (Inkling-2-Mini, 4 of 8 copies in host memory) at 300K and 900K, and against the schedules
+// of a QSA prompt pass's two staging slots and of the fixed buffers (copy_calendar=0).
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "tests/common/check.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <random>
 #include <string>
@@ -132,12 +135,12 @@ void five070ti() {
 }
 
 // A brute-force ring: every position tagged with the copy and position the lane last wrote there.  The lane starts
-// items strictly in read order as the calendar allows (a chunk writes [from, hi) at its place); the reader takes
-// items in order once started and checks every position of each chunk holds its own copy's, then gives it back.
-// Every item must start (no deadlock) and every read hold.
-void random_passes() {
+// items as the calendar allows, strictly in read order or as each is free to (a chunk writes [from, hi) at its place);
+// the reader takes items in order once started and checks every position of each chunk holds its own copy's, then gives
+// it back.  Every item must start once (no deadlock) and every read hold.
+void random_passes(bool read_order) {
   std::mt19937 rng(1234);
-  bool reads_hold = true, all_started = true, in_ring = true;
+  bool reads_hold = true, all_started = true, in_ring = true, waits_hold = true, in_order = true;
   int joined = 0;
   for (int trial = 0; trial < 3000; ++trial) {
     const int64_t ring = cal::kTile * int64_t(16 + rng() % 400);
@@ -176,22 +179,26 @@ void random_passes() {
     }
     std::vector<std::pair<int, int64_t>> tag(size_t(ring), {INT32_MIN, -1});
     std::vector<std::pair<int, int>> slot_tag(3, {INT32_MIN, -1});
-    size_t started = 0, released = 0;
+    std::vector<int> started(n, 0);
+    size_t last = 0;
+    cal::Walk walk(w, read_order);
     auto start_more = [&] {
-      const size_t to = size_t(cal::startable(w, int(started), int(released)));
-      for (size_t j = started; j < to; ++j) {
+      walk.start([&](size_t j, int after) {
+        waits_hold = waits_hold && after == w[j] && after < int(walk.next());
+        in_order = in_order && (!read_order || j >= last);
+        last = j;
+        ++started[j];
         if (staging[j] >= 0) {
           slot_tag[size_t(staging[j])] = {chunks[j].copy, int(j)};
-          continue;
+          return;
         }
         const cal::Chunk& c = chunks[j];
         for (int64_t x = places[j].from; x < c.hi; ++x) tag[size_t(places[j].at + (x - c.lo))] = {c.copy, x};
-      }
-      started = std::max(started, to);
+      });
     };
     start_more();
     for (size_t j = 0; j < n; ++j) {
-      if (started <= j) {
+      if (!walk.reading() || walk.next() != j || started[j] != 1) {
         all_started = false;
         break;
       }
@@ -202,14 +209,36 @@ void random_passes() {
         for (int64_t x = c.lo; x < c.hi; ++x)
           reads_hold = reads_hold && tag[size_t(places[j].at + (x - c.lo))] == std::make_pair(c.copy, x);
       }
-      released = j + 1;
+      walk.give_back();
       start_more();
     }
+    all_started = all_started && !walk.reading() && std::count(started.begin(), started.end(), 1) == int64_t(n);
   }
-  check(in_ring, "random passes: every chunk inside the ring at a whole tile");
-  check(all_started, "random passes: every item starts before its reader needs it (no deadlock)");
-  check(reads_hold, "random passes: every chunk's reader finds its own copy's positions, shared ones included");
-  check(joined > 0, "random passes: chunks continuing the one before (" + std::to_string(joined) + ")");
+  const std::string of = read_order ? "random passes: " : "random passes, each item as soon as it may: ";
+  check(in_ring, of + "every chunk inside the ring at a whole tile");
+  check(all_started, of + "every item starts once, before its reader needs it (no deadlock)");
+  check(waits_hold && in_order, of + "none before what it waits for is given back" +
+                                    (read_order ? ", nor before an item read sooner" : ""));
+  check(reads_hold, of + "every chunk's reader finds its own copy's positions, shared ones included");
+  check(joined > 0, of + "chunks continuing the one before (" + std::to_string(joined) + ")");
+}
+
+// The items a walk starts at once, then after each item given back, "item(the one it waits for)" of each.
+std::string schedule(const std::vector<int>& waits, bool read_order) {
+  std::string out;
+  cal::Walk walk(waits, read_order);
+  auto start = [&] {
+    walk.start([&](size_t j, int after) {
+      out += std::to_string(j) + (after >= 0 ? "(" + std::to_string(after) + ")" : "") + " ";
+    });
+  };
+  start();
+  while (walk.reading()) {
+    out += "| ";
+    walk.give_back();
+    start();
+  }
+  return out;
 }
 
 void lane_order() {
@@ -218,8 +247,9 @@ void lane_order() {
   const std::vector<cal::Use> uses = {{0, 0, 32, 0}, {0, 32, 64, 32}, {0, 64, 96, 64}, {0, 0, 32, 0}, {1, 0, 1, 0}};
   const auto w = cal::waits(uses);
   check(w == std::vector<int>({-1, -1, -1, 0, -1}), "a ring of 3 chunks: the 4th waits for the 1st");
-  check(cal::startable(w, 0, 0) == 3 && cal::startable(w, 3, 1) == 5,
+  check(schedule(w, true) == "0 1 2 | 3(0) 4 | | | | ",
         "the lane: 3 at once; the staging waits behind the 4th chunk, both once the 1st is given back");
+  check(schedule(w, false) == "0 1 2 4 | 3(0) | | | | ", "  out of read order the staging starts at once");
   // Two chunks of one copy sharing positions [64, 96): the second continues the first in the ring and copies only
   // what it adds; its readers' positions overlap the first's, its copy does not, so it waits for no one.
   const std::vector<cal::Chunk> c = {{0, 0, 96}, {0, 64, 160}, {1, 0, 64}};
@@ -240,6 +270,27 @@ void lane_order() {
         "  in a ring of 128 the second chunk does not fit after the first: at 0, all of it, after the first");
 }
 
+// Items that take whole stagings: item i's is staging[i].
+std::vector<int> staging_waits(const std::vector<int>& staging) {
+  std::vector<cal::Use> uses;
+  for (int s : staging) uses.push_back(cal::staging_use(s));
+  return cal::waits(uses);
+}
+
+void stagings() {
+  // A QSA prompt pass: a layer an item, two slots in turn, two layers' copies ahead of the attention, each after the
+  // layer that last held its slot.
+  check(schedule(staging_waits({0, 1, 0, 1, 0}), true) == "0 1 | 2(0) | 3(1) | 4(2) | | ",
+        "two slots in turn: two copies at once, then one a layer, after the slot's last reader");
+  check(schedule(staging_waits({0, 0, 0}), true) == "0 | 1(0) | 2(1) | ", "  one slot: a copy at a time");
+  check(schedule({}, true).empty() && schedule({}, false).empty(), "  nothing staged: nothing starts");
+  // The fixed buffers: every staging's first copy at once, whatever is read before it; then each as its staging is
+  // given back.  The same items in read order: staging 2 behind the second copy to staging 0.
+  const std::vector<int> w = staging_waits({0, 1, 0, 2, 1, 2});
+  check(schedule(w, false) == "0 1 3 | 2(0) | 4(1) | | 5(3) | | ", "fixed buffers: each staging's first copy at once");
+  check(schedule(w, true) == "0 1 | 2(0) 3 | 4(1) | | 5(3) | | ", "  in read order, not");
+}
+
 void pieces() {
   check(cal::dma_cap(27.9e9, 150) == 4184832, "the cap at 27.9 GB/s (PCIe 4.0 x16) and 150 us: 4,184,832 bytes");
   check(cal::dma_cap(45.7e9, 150) == 6854912, "  at 45.7 GB/s (PCIe 5.0 x16): 6,854,912 bytes");
@@ -257,7 +308,9 @@ int main() {
   geometry();
   five070ti();
   lane_order();
-  random_passes();
+  random_passes(/*read_order=*/true);
+  random_passes(/*read_order=*/false);
+  stagings();
   pieces();
   return flyx::test::finish("copy_calendar_test");
 }
