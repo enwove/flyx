@@ -549,6 +549,16 @@ if text:
     check(least == ["4", "0", "2"], "rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
           least)
 
+# The widest 8-bit row of which a one-row round's sandwich norm is one launch: a table's own, else none (0: a prompt
+# pass's width): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nround_sandwich_q8 = 2816\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nround_sandwich_q8 = 4096\n'})
+check(text is not None, "tables that say round_sandwich_q8 generate", err)
+if text:
+    widest = entries(text, "kRoundSandwichQ8")[0].split(", ")
+    check(widest == ["2816", "0", "4096"],
+          "round_sandwich_q8: the table's own, none inherited, an inheriting table's own", widest)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1271,6 +1281,8 @@ refusals = {
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
+    "round_sandwich_q8 that is no count": ('round_sandwich_q8 = true\n', "round_sandwich_q8 takes a count"),
+    "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),

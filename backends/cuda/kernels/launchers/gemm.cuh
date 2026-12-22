@@ -260,6 +260,11 @@ int gemm_tuning_round_wide(int tuning);
 // in kernels/rel_attention.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  It is
 // for the GPUs the table names (take_table_counts).
 int gemm_tuning_rel_round_wide_least(int tuning);
+// The widest row of 8-bit inputs of which a one-row round's sandwich norm is one launch on the GPUs tuning table
+// `tuning` names (the table's own round_sandwich_q8, which no table inherits: KernelOptions::round_sandwich_q8,
+// sandwich_q8_takes in launchers/rows.cuh); 0 without a table or where it says none: a prompt pass's width.  It is
+// for the GPUs the table names (take_table_counts).
+int gemm_tuning_round_sandwich_q8(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

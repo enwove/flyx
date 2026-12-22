@@ -181,6 +181,10 @@ struct KernelOptions {
                               // and KV head, as many as kRelRoundWaves waves of the blocks the GPU runs at once
                               // hold; 0: the rule of a round of 16 rows or fewer.  The backend and cuda_bench: the
                               // GPU's own table's (gemm_tuning_rel_round_wide_least).  Same bits
+  int round_sandwich_q8 = 0;  // a one-row round's sandwich norm with 8-bit staged rows (sandwich_q8_takes in
+                              // rows.cuh): the widest row one launch takes (norm_add_rmsnorm_split); 0: a prompt
+                              // pass's width (kSandwichQ8).  The backend: the GPU's own table's
+                              // (gemm_tuning_round_sandwich_q8).  Same bits
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits

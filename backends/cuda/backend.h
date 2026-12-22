@@ -2510,8 +2510,9 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // The counts of the options' table into the options, where the options name none: its guessed experts (guess_experts,
 // prefetch_experts), its far key tiles of relative-position attention (attn_round_far, a round's row; and
 // attn_far_pairs, a prompt pass), the rows a launch of a wide round's packed GEMMs takes (blocks_round_wide), the
-// least blocks a wide round's relative attention gives a row and KV head (rel_round_wide_least), the rule for the
-// loop gate's outputs (loop_gate_two, loop_gate_four) and the blocks that ask L2 ahead (ahead_blocks).  A count is
+// least blocks a wide round's relative attention gives a row and KV head (rel_round_wide_least), the widest 8-bit
+// row of which a one-row round's sandwich norm is one launch (round_sandwich_q8), the rule for the loop gate's
+// outputs (loop_gate_two, loop_gate_four) and the blocks that ask L2 ahead (ahead_blocks).  A count is
 // the measurement of the GPUs the table names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a
 // GPU that runs the table as its architecture's takes the accessors' answers for no table (the options' defaults:
 // round_wide 16): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every

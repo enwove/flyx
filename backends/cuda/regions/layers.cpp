@@ -233,8 +233,9 @@ bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool 
   if (nf->body_only || nf->lora || nf->hidden != H || !nf->norm.w || (ps.round && nf->paged_cpu_mlp)) return false;
   const bool q8 = nf->w_gu.q8_inputs();
   // Single-CTA norm_add_rmsnorm_split serializes put_q8 across ceil(H/512) chunks on 1 SM; for large-H Q8
-  // (H > 2048), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs.
-  if (q8 && (H > 2048 || H % 32 != 0)) return false;
+  // (H > kSandwichQ8), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs, but
+  // for a one-row round up to the width the GPU's table names (sandwich_q8_takes).
+  if (q8 && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return false;
   *out_norm = &nf->norm;
   *out_q8 = q8;
   if (out_hi_only) *out_hi_only = lin_hi_only(nf->w_gu);
@@ -248,7 +249,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   const AttnBlock* na = ps.next_fused_attn;
   if (!na || na != std::get_if<AttnBlock>(ps.next_block)) return nullptr;
   if (na->body_only || na->lora || na->hidden != H || !na->norm.w) return nullptr;
-  if (na->w_in.q8_inputs() && (H > 2048 || H % 32 != 0)) return nullptr;
+  if (na->w_in.q8_inputs() && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return nullptr;
   return na;
 }
 
