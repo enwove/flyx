@@ -203,12 +203,14 @@ the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the 
 least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
 a host copy keeps its place. Other layers run as [routed experts](#routed-experts) do.
 
-**A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the
-layer's slots, gives each missing one the slot whose expert was routed to longest ago, never one the round
-itself needs, and rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped
-host memory, one launch for all of them. Both are nodes of the round's captured graph, whose addresses do not
-change. Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory.
-Rounds of one session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
+**A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the layer's
+slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
+rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
+for all of them. Both are nodes of the round's captured graph, whose addresses do not change; the room kept for the
+round graphs counts them for every MoE block whose layer may take the cache, also in a graph counted before a layout
+gave its layer one (at load, say). Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are
+read from host memory. Rounds of one session or of several at once, and prompt passes, follow one another on the GPU
+while a cache is live.
 
 **Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
 for the rounds and brings its object table to what the slots hold: two experts that changed places swap names, keys

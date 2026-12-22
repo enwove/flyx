@@ -98,6 +98,12 @@ class ExpertCacheTurn {
   cudaStream_t st_ = nullptr;
   std::unique_lock<std::mutex> lock_;
 };
+
+// The MoE blocks whose decode rounds may run the cache (its plan and fill kernels, kExpertCacheKernels of them, ahead of
+// their GEMMs): those of every layer a plan may give a cache, or only those of the layers the bound plan gives one.
+constexpr size_t kExpertCacheKernels = 2;
+size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only);
+
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept;
 

@@ -331,6 +331,19 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->route_reads = c.route_reads;
 }
 
+size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
+  if (!m || !m->paged_weights) return 0;
+  const PagedWeightsState& st = *m->paged_weights;
+  const ExpertCacheState& c = st.expert_cache;
+  size_t n = 0;
+  for (size_t li = 0; li < c.layers.size() && li < st.expert_layers.size(); ++li) {
+    const ExpertCacheLayer& l = c.layers[li];
+    if (live_only ? l.live : l.tables.head && layer_takes_cache(m, st.expert_layers[li]))
+      n += st.expert_layers[li].moe_blocks.size();
+  }
+  return n;
+}
+
 ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   if (!m || !m->paged_weights || !m->paged_weights->expert_cache.live_layers) return;
   ExpertCacheState& c = m->paged_weights->expert_cache;

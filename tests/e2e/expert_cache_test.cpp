@@ -6,7 +6,8 @@
 // rounds of several sessions at once, rewinds, checkpoints, lookup and MTP rounds, with and without graphs and fused
 // layers, with each expert read at its own address, and beside residents without a host copy.  The backend's counters
 // say that the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
-// (the scheduler's sessions) publish about as many layouts as with every expert on the device.
+// (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
+// rounds run from their graph.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
 #include <cstdint>
 #include <cstdio>
@@ -383,6 +384,28 @@ void served(const Model& m, const std::string& what) {
             " with every expert on the device; " + counted(cache) + ")");
 }
 
+// A reply's rounds run from their graph: the room a session keeps for its graphs counts the cache's kernels ahead of
+// each cached block's GEMMs, which the rounds the load counted ran without (no decode plan was bound yet).  Plain
+// rounds alone (no lookup), so the room holds their graph and no other; no gathers, whose flags would have the rounds
+// counted again.
+void graphed(const Model& m, const std::string& what) {
+  EngineOptions o = options("expert_gather=0", m.experts);
+  o.lookup = false;
+  o.lookup_given = true;
+  auto engine = load(m, o, what);
+  Engine& e = *engine;
+  auto s = std::make_unique<Session>(&e);
+  std::string err;
+  require(s->init(&err), err);
+  (void)reply(*s, request(prompt_of(16, 44, 9), 32, false));
+  flyx_graph_stats g{};
+  require(e.api()->graph_stats && e.api()->graph_stats(s->seq(), &g) == 0, what + ": graph_stats");
+  check(g.from_graph > 2 * g.without_graph,
+        what + ": a reply's rounds from their graph: " + std::to_string(g.from_graph) + " from it, " +
+            std::to_string(g.without_graph) + " without (" + std::to_string(g.held) + " of " +
+            std::to_string(g.room) + " bytes held)");
+}
+
 struct Case {
   std::string options;
   enum { kCache, kNone, kEither } layers;  // whether its decode layout's layers have a cache
@@ -424,6 +447,7 @@ void model_cases(const Model& m, const char* only) {
     const auto got = conversations(*e);
     const auto s = stats_of(*e);
     check(same_replies(got, want), what + ": the replies of every expert on the device");
+    if (c.options.empty()) graphed(m, what);
     if (c.layers == Case::kCache)
       check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0 &&
                 (s.pinned > 0) == (c.options == "expert_cache_static=34"),

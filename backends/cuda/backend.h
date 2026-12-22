@@ -733,6 +733,7 @@ constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
+  size_t cached_at_count = 0;     // MoE blocks whose rounds ran the expert cache when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
