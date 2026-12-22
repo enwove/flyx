@@ -780,7 +780,8 @@ void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size
 }
 
 // The load template describes maximum VA sizes. Clone only mutable state, never weights or
-// transient workspaces. A recycled set is empty of physical pages and has no published key.
+// transient workspaces. A recycled set lends no physical pages (its device granules are the pool's, at rest) and has
+// no published key.
 void PagedRuntime::attach_session(uint64_t id) {
   if (!id || sessions_.count(id)) throw std::logic_error("invalid or duplicate paged session");
   auto& objects = sessions_[id];
@@ -854,7 +855,7 @@ void PagedRuntime::detach_session(uint64_t id) {
   forget(decode_resident_specs_);
   rebuild_resident_bytes_index();
   for (const auto& [base, tid] : it->second) {
-    table_.unmap_device(tid, &load_vmm_stats_);
+    table_.rest_device(tid);  // the session that takes this set wants the same granules at the same addresses
     table_.release_host_backing(tid, &load_vmm_stats_);
     table_.clear_host_valid(tid);
     host_read_tids_.erase(tid);
