@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -309,6 +310,10 @@ class PrefillPricing {
   const PrefillBudgets& budgets(int k) const { return passes_[size_t(k)].budgets; }
 
  private:
+  struct LazyIndex {
+    std::once_flag once;
+    std::shared_ptr<const WalkIndex> value;
+  };
   struct PassFacts {
     PrefillPass pass;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
@@ -318,6 +323,9 @@ class PrefillPricing {
     // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
     HostedFetchAttribution hosted;
     double hosted_serial_ms = 0.0;
+    // `manifest`'s WalkIndex, built once by the first quote that walks this pass; paired with its once_flag in a
+    // shared cell so quote() is thread-safe and PassFacts / PrefillPricing remain safely copyable and movable.
+    std::shared_ptr<LazyIndex> index = std::make_shared<LazyIndex>();
     ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
   void build(const PrefillPricingInputs& in);

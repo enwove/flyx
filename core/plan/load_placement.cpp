@@ -2,6 +2,7 @@
 #include "core/plan/load_placement.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/sort_value.h"
+#include "core/plan/walk_index.h"
 
 #include <algorithm>
 #include <limits>
@@ -126,9 +127,9 @@ class ExpertOrder {
   std::unordered_map<int, int> visits_;
 };
 
-bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& order, uint64_t pin_cap,
-                             uint64_t lbl_headroom, LoadPlacement& out) {
-  const auto& m = in.manifest;
+bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& index, const ExpertOrder& order,
+                             uint64_t pin_cap, uint64_t lbl_headroom, LoadPlacement& out) {
+  const auto& m = index.manifest();
   std::vector<int> priority, protected_ids;
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
@@ -156,7 +157,7 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& or
     WalkPlan trial = out.plan;
     trial.host_pageable.resize(m.objects.size(), 0);
     for (size_t i = 0; i < priority.size(); ++i) trial.host_pageable[size_t(priority[i])] = i >= keep ? 1 : 0;
-    auto result = walk(m, trial, wopt);
+    auto result = walk(index, trial, wopt);
     if (!result.valid) return false;
     // Persistent pinned weights live across both pass-by-pass and LBL passes; pass-by-pass's transient pinned
     // objects (e.g., feature_tap) never coexist with LBL's own pinned objects inside reserve_lbl.
@@ -212,6 +213,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   auto in = input;
   in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
   const auto& m = in.manifest;
+  const WalkIndex index(m);
   const size_t N = m.objects.size();
 
   LoadPlacement out;
@@ -242,7 +244,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       }
     }
     if (!hand.pageable.empty()) apply_pinned_object_keys(m, in.pinned, &out.plan);
-    out.walk = walk(m, out.plan, walk_opts);
+    out.walk = walk(index, out.plan, walk_opts);
     if (!out.walk.valid) {
       out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid walk");
       return out;
@@ -419,7 +421,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       dual_assigned.push_back(s.object_id);
     }
 
-    out.walk = walk(m, out.plan, walk_opts);
+    out.walk = walk(index, out.plan, walk_opts);
     const uint64_t active_lbl = (pin_cap > 0 && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap) ? h.lbl_pinned : 0;
     auto pin_over = [&](const WalkPlan& wp, const WalkResult& wr) {
       if (!wr.valid) return true;
@@ -451,7 +453,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       while (lo < hi) {
         const size_t mid = lo + (hi - lo + 1) / 2;
         WalkPlan trial = set_prefix(mid);
-        WalkResult twr = walk(m, trial, walk_opts);
+        WalkResult twr = walk(index, trial, walk_opts);
         if (!host_over(trial, twr)) {
           lo = mid;
           best_plan = std::move(trial);
@@ -462,7 +464,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       }
       if (lo == 0) {
         out.plan = set_prefix(0);
-        out.walk = walk(m, out.plan, walk_opts);
+        out.walk = walk(index, out.plan, walk_opts);
         tag_dual_copy(out.pool_layout, 0);
       } else {
         out.plan = std::move(best_plan);
@@ -472,11 +474,11 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       }
     }
     if (pin_cap > 0 && pin_over(out.plan, out.walk)) {
-      (void)spill_host_only_weights(in, order, pin_cap, active_lbl, out);
+      (void)spill_host_only_weights(in, index, order, pin_cap, active_lbl, out);
     }
   }
 
-  out.walk = walk(m, out.plan, walk_opts);
+  out.walk = walk(index, out.plan, walk_opts);
   if (!out.walk.valid) {
     out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid resource walk");
     return out;
