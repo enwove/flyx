@@ -4241,7 +4241,6 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
 // consumer or the norm after Gemma 4's experts (moe_layer: the MLP beside them) reads the sum alone.
 static bool moe_sum_adds(const MoeBlock& f) { return !f.post_conv && !f.body_only && f.mlp < 0; }
 
-// A gathered round on a sequence's own stream: only the host-resident experts are copied, on the gather stream, while
 namespace {
 
 // One call of moe_layer: run()'s steps in the order they are taken.  Each group of members is what the step named

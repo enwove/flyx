@@ -68,7 +68,7 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
 // profile file (bind_weights.cpp).  No-op unless migrated with profiles on; never throws: a failure stops recording.
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
 
-// A migrated paged MoE block whose gate and up are stored apart, as paged_gather.h's functions take it (its
+// A migrated paged MoE block (stacked gate|up or gate and up stored apart), as paged_gather.h's functions take it (its
 // bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer
 // (moe_layer), the probe and the flags build it here alone.
 PagedGatherLayer paged_gather_layer(const MoeBlock& moe);
