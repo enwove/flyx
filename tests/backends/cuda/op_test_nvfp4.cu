@@ -639,9 +639,11 @@ void test_fp4() {
                   same ? "ok" : "FAIL", tag.c_str());
       g_fail += !same;
     }
-    if (s.rows > 16 && s.K % 64 == 0) {  // a round of many rows: the bits of 16 rows at a time, every configuration
+    if (s.rows > 16) {  // a round of many rows (a K that is no multiple of 64: through gemm_fp4, 16 rows at a time)
       gemm_fp4_rows(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, s.rows, false, TL);
       expect("nvfp4 many-row round path " + tag, down(dy, want.size()), want, 2e-5);
+    }
+    if (s.rows > 16 && s.K % 64 == 0) {  // ... and the bits of 16 rows at a time, every configuration
       bool same = true;
       int tried = 0;
       for (int cfg = 0; cfg < kFp4ConfigCount; ++cfg) {

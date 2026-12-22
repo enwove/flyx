@@ -812,7 +812,8 @@ void test_gemm_fp4_glu() {
 void test_gemm_round() {
   std::printf("a round's GEMM of more than 16 rows\n");
   struct S { int N, K; };
-  // MiniCPM5-1B's q|k|v and down projections, and K not a multiple of 64 (bf16 only: NVFP4's skinny kernel needs it)
+  // MiniCPM5-1B's q|k|v and down projections, and K not a multiple of 64 (NVFP4: gemm_fp4's kernel for such rows,
+  // which the 1..16-row configurations do not take, 16 rows at a time)
   for (S s : {S{2560, 1536}, S{1536, 4608}, S{333, 96}}) {
     seed("gemm round", s.N, s.K);
     const int most = 240;  // FLYX_MAX_WIDE_ROWS, and DSpine's walk past it (15 rows of 16 candidates)
@@ -874,12 +875,11 @@ void test_gemm_round() {
       same_as_one("gemm_rows", rows,
                   [&](int n, bool acc) { gemm_rows(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, 0); },
                   [&](int r, bool acc) { gemm_rows(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, 0); });
-      if (s.K % 64 == 0)
-        same_as_one("nvfp4 (gemm_fp4_rows)", rows,
-                    [&](int n, bool acc) { gemm_fp4_rows(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, n, acc, LR); },
-                    [&](int r, bool acc) {
-                      gemm_fp4(dx + size_t(r) * s.K, s.K, dq, ds, drs, s.N, s.K, d1, s.N, 1, acc, TL);
-                    });
+      same_as_one("nvfp4 (gemm_fp4_rows)", rows,
+                  [&](int n, bool acc) { gemm_fp4_rows(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, n, acc, LR); },
+                  [&](int r, bool acc) {
+                    gemm_fp4(dx + size_t(r) * s.K, s.K, dq, ds, drs, s.N, s.K, d1, s.N, 1, acc, TL);
+                  });
     }
     for (int rows : {65, 100, 240}) {
       if (s.K % 32) break;  // k_gemm_skinny_mt's spans
