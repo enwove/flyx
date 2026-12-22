@@ -8,20 +8,22 @@ commands, then one table.
         [--steps V3 V3b V4 V5 V6 V7 V9 V10] [--index32-bin BUILD32/bin] [--before-bin BEFORE/bin] \
         [--qwen Qwen3.5-4B.gguf --main-bin MAIN/bin] [--llama-args "-ngl 99 --n-cpu-moe 24"]
     python tests/e2e/check_nemochonk.py --bin ... --llama ... --work DIR --model Flash-MXFP4.gguf \
-        --mtp mtp-Flash-MXFP4.gguf --texts T1 T2 T3 T4 --llama-chunks 1 --steps V8 V9
+        --mtp mtp-Flash-MXFP4.gguf --texts T1 T2 T3 T4 --steps V8 V9
 
 Every command line and its output go to WORK/<step>/<name>.log.  The table has a row a number: the step, what it
 measured, the number, its bar, and ok, FAIL, recorded (no bar: the number goes to the docs) or not run (why: an input
 it needs was not given).  ALL OK when no row failed.  Both engines run at their defaults unless a step says otherwise;
---llama-args go after every llama.cpp command (-ngl 99, and --n-cpu-moe N where the model does not fit).
+--llama-args go after every llama.cpp command (-ngl 99, and --n-cpu-moe N where the model does not fit).  llama.cpp's
+references (V3, V7, V8) run its experts on the CPU, prompt batches included (-cmoe --no-op-offload after them): its
+CUDA MXFP4 experts take 4-bit activations, whose own KL against that path (0.038 on Nano) is past V3's bar.
 
 V3   KL against llama.cpp: for each --texts file, llama-perplexity -m MODEL -f TEXT -c 512 --chunks C (--llama-chunks,
-     default 2: 510 positions a text) --kl-divergence-base WORK/V3/<text>.kld, then one kld MODEL --ref-llama-cpp ...
-     over them all.  Bars: mean KL D(llama.cpp || flyx) <= 0.01, p99 <= 0.1, the same top-1 >= 97%.  Each text at
-     least 2 x 512 tokens long.
-V3b  GDP prefill, pseudo-row chunks against the recurrence: kld MODEL --text (the --texts) --start S --tokens N
-     --save (the default prefill), then the same with --prefill-chunk 16 --ref: the same top-1 >= 99.5%, mean KL
-     <= 1e-3.
+     default 2: 510 positions a text) --kl-divergence-base WORK/V3/<text>.kld -cmoe --no-op-offload, then one kld
+     MODEL --ref-llama-cpp ... over them all.  Bars: mean KL D(llama.cpp || flyx) <= 0.01, p99 <= 0.1, the same top-1
+     >= 97%.  Each text at least 2 x 512 tokens long.
+V3b  passes of 16 rows against the default's: kld MODEL --text (the --texts) --start S --tokens N --save (the default
+     prefill), then the same with --prefill-chunk 16 --ref.  The gated delta product's chunks keep one grid of
+     pseudo-rows whatever the pass, so the bits are the default's: mean KL 0, the same top-1 100%.
 V4   the MTP: flyx bench MODEL --drafter-file MTP --prompts SET --limit P -n 256 --json on chat_short and code_short,
      greedy and seeded (--temperature 0.7 --top-p 0.95 --seed 7); plain (--no-spec), then MTP chains
      (--no-draft-trees) and MTP trees (--draft-trees): every prompt's tokens must be plain decoding's; tokens a round
@@ -30,21 +32,23 @@ V5   precision: kld --save with --index32-bin's build (the model's index_key_bit
      on --long-texts at positions 8K and 32K: mean KL <= 1e-3.  llama.cpp's KL of binary16 K/V against float32 on the
      same file (llama-perplexity -c 8192 --chunks 1 -ctk f32 -ctv f32 --kl-divergence-base, then the default caches
      with --kl-divergence; a --long-texts file of 16K tokens or more): <= 1e-3.  llama.cpp's index-key cache type,
-     read from --llama-src: the model's 16 must be its default (F16).
+     read from --llama-src (the indexer's cache made with the attention's type_k, the context's, and that type's
+     default): the model's 16 must be its default (GGML_TYPE_F16).
 V6   speed (recorded): flyx bench on moe_offload and code_short, -n 128, plain and MTP; prefill of prompt_6k.txt;
      llama-bench -fa 1 -p 512 -n 128 -r 2.  --qwen with --main-bin: Qwen3.5-4B with this build and main's, the same
      flags, within 2%.
-V7   vision: llama-server MODEL --mmproj MMPROJ -c 8192 --reasoning-format none answers each --images file (PNG or
-     JPEG) greedily (64 tokens, the top 20 log-probabilities a token); kld --mmproj --image --text (that answer)
-     --ctx 8192 --save teacher forces flyx on it, and the KL over llama.cpp's top 20 (both renormalized over those
+V7   vision: llama-server MODEL --mmproj MMPROJ -c 8192 --reasoning-format none -cmoe --no-op-offload answers each
+     --images file (PNG or JPEG) greedily (64 tokens, the top 20 log-probabilities a token), every image before flyx
+     runs on any (the server stopped first: a card need not hold the model twice); kld --mmproj --image --text (that
+     answer) --ctx 8192 --save teacher forces flyx on it, and the KL over llama.cpp's top 20 (both renormalized over those
      tokens) is computed here: mean <= 0.02, the same top-1 >= 95%.  The answer's tokens must be flyx's tokens of its
      text.  flyx run --image answers each image (a smoke test).  Images pre-sized to whole 28-pixel tiles (long side
      <= 1540), so neither engine resamples: llama.cpp takes each at its own size, and flyx's image budget at kld's
      context of 8192 (Engine::image_token_budget_for: 3080 tokens) takes up to 1540 x 1540 whole.  kld's line an image
      must show its tokens at its own size, or the image is not compared (FAIL); the prompts' lengths in both engines
      are recorded.
-V8   Flash: V3's KL on the texts given (four texts with --llama-chunks 1: 4 x 255 positions), and flyx bench on
-     code_short with --drafter none and --drafter mtp (R7: which is faster, recorded).
+V8   Flash: V3's KL on the texts given (four texts of 2 x 512 tokens or more at the default --llama-chunks 2: 4 x 510
+     positions), and flyx bench on code_short with --drafter none and --drafter mtp (R7: which is faster, recorded).
 V9   scans: every MXFP4 block's E8M0 scale in MODEL, MTP and the --scan files is not 0xFF; the sidecar's token_embd
      and output equal to the trunk's (sha256).  A finding is recorded (R15, R14), not a failure.
 V10  performance units: V6's flyx bench with --before-bin's build and this one, the change recorded (each unit's own
@@ -69,6 +73,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 STEPS = ("V3", "V3b", "V4", "V5", "V6", "V7", "V8", "V9", "V10")
+# llama.cpp's reference runs: the experts on the CPU, prompt batches included.  Its CUDA MXFP4 experts take 4-bit
+# activations, whose own KL against this path (0.038 on Nano) is past V3's bar.
+LLAMA_EXACT = ["-cmoe", "--no-op-offload"]
 GGML_MXFP4, MXFP4_BLOCK_BYTES = 39, 17  # a block: one E8M0 scale, then 32 four-bit values
 SEEDED = ["--temperature", "0.7", "--top-p", "0.95", "--seed", "7"]
 # kld's totals line: positions, mean KL, p90, p99, the same top-1
@@ -178,7 +185,7 @@ def kl_against_llama(r: Runner, a, t: Table, step: str, model: Path):
         base = r.dir(step) / f"{text.stem}.kld"
         r.run(step, f"llama-perplexity-{text.stem}",
               [exe(a.llama, "llama-perplexity"), "-m", model, "-f", text, "-c", "512", "--chunks", a.llama_chunks,
-               "--kl-divergence-base", base, *r.llama_args])
+               "--kl-divergence-base", base, *r.llama_args, *LLAMA_EXACT])
         bases.append(base)
     s = kld_totals(r.run(step, "kld", [exe(a.bin, "kld"), model] + [x for b in bases for x in ("--ref-llama-cpp", b)]))
     what = f"{len(bases)} texts, {s['n']} positions"
@@ -190,15 +197,15 @@ def kl_against_llama(r: Runner, a, t: Table, step: str, model: Path):
 def v3b(r: Runner, a, t: Table):
     step = "V3b"
     if not a.texts:
-        return t.not_run(step, "pseudo-row prefill against the recurrence", "no --texts")
+        return t.not_run(step, "passes of 16 rows against the default's", "no --texts")
     ref = r.dir(step) / "default.bin"
     texts = [x for text in a.texts for x in ("--text", text)]
     common = [exe(a.bin, "kld"), a.model, *texts, "--start", a.kld_start, "--tokens", a.kld_tokens]
     r.run(step, "save", [*common, "--save", ref])
     s = kld_totals(r.run(step, "ref", [*common, "--prefill-chunk", "16", "--ref", ref]))
     what = f"--prefill-chunk 16 against the default, {s['n']} positions"
-    t.held(step, f"the same top-1, {what}", f"{s['top1']:.2f}%", ">= 99.5%", s["top1"] >= 99.5)
-    t.held(step, "mean KL", f"{s['mean']:.6f}", "<= 1e-3", s["mean"] <= 1e-3)
+    t.held(step, f"the same top-1, {what}", f"{s['top1']:.2f}%", "100%", s["top1"] >= 100)
+    t.held(step, "mean KL", f"{s['mean']:.6f}", "0 (the same bits)", s["mean"] == 0)
 
 
 # -- V4: the MTP's output is plain decoding's
@@ -262,13 +269,55 @@ def v5(r: Runner, a, t: Table):
                float(m[1]) <= 1e-3)
     if not a.llama_src:
         return t.not_run(step, "llama.cpp's index-key cache type", "no --llama-src")
-    source = a.llama_src / "src" / "llama-memory-hybrid-idx.cpp"
-    lines = source.read_text(encoding="utf-8").splitlines() if source.is_file() else []
-    found = [n for n, line in enumerate(lines, 1) if "hparams_idx" in line and "type_k" in line]
-    if not found:
-        return t.not_run(step, "llama.cpp's index-key cache type", f"not found in {source}: read it by hand")
-    t.held(step, "llama.cpp's index-key cache type", f"type_k ({source.name}:{found[0]}): F16 by default",
-           "the model's 16", True)
+    read, why = llama_index_key_type(a.llama_src)
+    if not read:
+        return t.not_run(step, "llama.cpp's index-key cache type", f"{why}: read it by hand")
+    t.held(step, "llama.cpp's index-key cache type, by default", read, "GGML_TYPE_F16 (the model's 16)",
+           why == "GGML_TYPE_F16")
+
+
+def call_arguments(text: str, call: str) -> list[str]:
+    """The arguments of the first `call(` in C++ `text`, comments dropped, each stripped; [] where there is none."""
+    at = text.find(call + "(")
+    if at < 0:
+        return []
+    depth, args, part = 0, [], ""
+    for ch in re.sub(r"/\*.*?\*/", "", text[at + len(call):], flags=re.S):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and ch == ")":
+            return args + [part.strip()]
+        if depth == 1 and ch == ",":
+            args.append(part.strip())
+            part = ""
+        elif depth > 1 or ch != "(":
+            part += ch
+    return []
+
+
+def llama_index_key_type(src: Path) -> tuple[str, str]:
+    """llama.cpp's index-key cache type by default, read from its source at `src`: (what was read, the type), or ("",
+    why) where the source does not say it in the shape read here.  The indexer's cache is made with the memory's
+    attention type_k (llama-memory-hybrid-idx.cpp), which llama-model.cpp gives it from the context's type_k, whose
+    default is llama_context_default_params' and common's cache_type_k (-ctk)."""
+    def read(path: str) -> str:
+        f = src / path
+        return f.read_text(encoding="utf-8") if f.is_file() else ""
+
+    idx = call_arguments(read("src/llama-memory-hybrid-idx.cpp"), "new llama_kv_cache")
+    if idx[2:3] == ["hparams_idx"] and idx[3:4] and idx[3].startswith("GGML_TYPE_"):
+        return f"{idx[3]}, the indexer's llama_kv_cache's own", idx[3]
+    if idx[2:4] != ["hparams_idx", "type_k"]:
+        return "", "the indexer's llama_kv_cache not made with hparams_idx and type_k"
+    model = call_arguments(read("src/llama-model.cpp"), "new llama_memory_hybrid_idx")
+    if model[2:3] != ["params.type_k"]:
+        return "", "llama_memory_hybrid_idx not given the context's type_k"
+    context = re.search(r"/\*\.type_k\s*=\*/\s*(GGML_TYPE_\w+)", read("src/llama-context.cpp"))
+    common = re.search(r"ggml_type\s+cache_type_k\s*=\s*(GGML_TYPE_\w+)", read("common/common.h"))
+    if not context or not common:
+        return "", "no default type_k in llama-context.cpp or cache_type_k in common.h"
+    if context[1] != common[1]:
+        return f"llama_context_default_params' {context[1]}, common's {common[1]}", "two defaults"
+    return f"the attention's type_k, {context[1]} by default (llama_context_default_params, common's -ctk)", context[1]
 
 
 # -- V6, V10: speed
@@ -379,7 +428,8 @@ def v7(r: Runner, a, t: Table):
     log = (r.dir(step) / "llama-server.log").open("w", encoding="utf-8")
     server = subprocess.Popen([str(c) for c in [exe(a.llama, "llama-server"), "-m", a.model, "--mmproj", a.mmproj,
                                                 "--port", port, "-c", V7_CTX, "--reasoning-format", "none",
-                                                *r.llama_args]], stdout=log, stderr=subprocess.STDOUT)
+                                                *r.llama_args, *LLAMA_EXACT]], stdout=log, stderr=subprocess.STDOUT)
+    replies = {}
     kls, same, positions = [], 0, 0
     try:
         for _ in range(900):
@@ -402,40 +452,7 @@ def v7(r: Runner, a, t: Table):
                     {"type": "text", "text": a.v7_prompt}]}],
                 "max_tokens": 64, "temperature": 0, "logprobs": True, "top_logprobs": 20})
             (r.dir(step) / f"{image.stem}.llama.json").write_text(json.dumps(reply), encoding="utf-8")
-            entries = reply["choices"][0]["logprobs"]["content"]
-            if reply["choices"][0]["finish_reason"] == "stop":
-                entries = entries[:-1]  # the end token, which the answer's text does not hold
-            answer = r.dir(step) / f"{image.stem}.txt"
-            answer.write_text(reply["choices"][0]["message"]["content"], encoding="utf-8", newline="")
-            ids = [e["id"] for e in entries]
-            saved = r.dir(step) / f"{image.stem}.bin"
-            taken, own, prompt = kld_image(r.run(step, f"kld-{image.stem}",
-                                                 v7_kld_command(a, image, answer, len(ids) - 1, saved)))
-            t.record(step, f"{image.name}: prompt tokens, flyx / llama.cpp",
-                     f"{prompt} / {reply.get('usage', {}).get('prompt_tokens', '-')}")
-            t.held(step, f"{image.name}: flyx's image tokens of its own size's", f"{taken} of {own}", "all",
-                   taken == own)
-            if taken != own:  # flyx shrank it: another image than llama.cpp's
-                continue
-            tokens, rows = read_kld_save(saved)
-            if tokens != ids:
-                t.held(step, f"{image.name}: flyx's tokens of llama.cpp's answer", "other tokens", "llama.cpp's",
-                       False)
-                continue
-            # row k: flyx's distribution after token k; llama.cpp's entry k + 1 the distribution its token k + 1
-            # came from
-            for k, row in enumerate(rows):
-                top = entries[k + 1]["top_logprobs"]
-                p = np.exp(np.array([e["logprob"] for e in top], dtype=np.float64))
-                q = np.exp(np.array([row[e["id"]] for e in top], dtype=np.float64))
-                p, q = p / p.sum(), q / q.sum()
-                kls.append(float(np.sum(p * (np.log(p) - np.log(q)))))
-                same += int(np.argmax(row)) == top[0]["id"]
-                positions += 1
-            smoke = r.run(step, f"run-{image.stem}", [exe(a.bin, "flyx"), "run", a.model, "--mmproj", a.mmproj,
-                                                      "--image", image, "-p", a.v7_prompt, "-n", "32"])
-            t.held(step, f"{image.name}: flyx run --image answers", f"{len(smoke.strip())} characters", "some",
-                   bool(smoke.strip()))
+            replies[image] = reply
     finally:
         server.terminate()
         try:
@@ -443,6 +460,41 @@ def v7(r: Runner, a, t: Table):
         except subprocess.TimeoutExpired:
             server.kill()
         log.close()
+    for image, reply in replies.items():  # the server gone, so that both models never share the GPU
+        entries = reply["choices"][0]["logprobs"]["content"]
+        if reply["choices"][0]["finish_reason"] == "stop":
+            entries = entries[:-1]  # the end token, which the answer's text does not hold
+        answer = r.dir(step) / f"{image.stem}.txt"
+        answer.write_text(reply["choices"][0]["message"]["content"], encoding="utf-8", newline="")
+        ids = [e["id"] for e in entries]
+        saved = r.dir(step) / f"{image.stem}.bin"
+        taken, own, prompt = kld_image(r.run(step, f"kld-{image.stem}",
+                                             v7_kld_command(a, image, answer, len(ids) - 1, saved)))
+        t.record(step, f"{image.name}: prompt tokens, flyx / llama.cpp",
+                 f"{prompt} / {reply.get('usage', {}).get('prompt_tokens', '-')}")
+        t.held(step, f"{image.name}: flyx's image tokens of its own size's", f"{taken} of {own}", "all",
+               taken == own)
+        if taken != own:  # flyx shrank it: another image than llama.cpp's
+            continue
+        tokens, rows = read_kld_save(saved)
+        if tokens != ids:
+            t.held(step, f"{image.name}: flyx's tokens of llama.cpp's answer", "other tokens", "llama.cpp's",
+                   False)
+            continue
+        # row k: flyx's distribution after token k; llama.cpp's entry k + 1 the distribution its token k + 1
+        # came from
+        for k, row in enumerate(rows):
+            top = entries[k + 1]["top_logprobs"]
+            p = np.exp(np.array([e["logprob"] for e in top], dtype=np.float64))
+            q = np.exp(np.array([row[e["id"]] for e in top], dtype=np.float64))
+            p, q = p / p.sum(), q / q.sum()
+            kls.append(float(np.sum(p * (np.log(p) - np.log(q)))))
+            same += int(np.argmax(row)) == top[0]["id"]
+            positions += 1
+        smoke = r.run(step, f"run-{image.stem}", [exe(a.bin, "flyx"), "run", a.model, "--mmproj", a.mmproj,
+                                                  "--image", image, "-p", a.v7_prompt, "-n", "32"])
+        t.held(step, f"{image.name}: flyx run --image answers", f"{len(smoke.strip())} characters", "some",
+               bool(smoke.strip()))
     if positions:
         mean = sum(kls) / positions
         t.held(step, f"top-20 KL D(llama.cpp || flyx), {positions} positions of {len(images)} images",
