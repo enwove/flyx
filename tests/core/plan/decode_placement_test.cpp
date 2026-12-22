@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -622,6 +623,102 @@ void test_qwen_scale() {
               reps, steady_ms, update_ms, steady.resident.size());
 }
 
+// Defensive guards: rows <= 0, granule_bytes == 0, null speeds, and NaN/Inf in expert_bonus / expert_share /
+// prior_heat (total strict weak ordering in sort_experts without UB).
+void test_defensive_guards() {
+  const Fixture x = fixture();
+  PlacementIndex t = plan::index_placement(x.m, all_weights(x.m), moe_of);
+
+  // rows <= 0 clamps to 1 without dividing by zero in bit_floor(rows) or leaving NaN rates.
+  Round r1(x.m, 30 * kMiB);
+  r1.rows = 1;
+  const DecodePlacement at1 = r1.place(t);
+  for (int bad_rows : {0, -1, -64}) {
+    Round r = r1;
+    r.rows = bad_rows;
+    const DecodePlacement got = r.place(t);
+    check(got.ok && got.resident == at1.resident && got.density == at1.density,
+          "rows <= 0 clamps cleanly to 1 without NaN or overflow");
+  }
+  // Subsequent valid round still prices cleanly after clamped calls.
+  Round r4 = r1;
+  r4.rows = 4;
+  PlacementIndex fresh = plan::index_placement(x.m, all_weights(x.m), moe_of);
+  check(alike(r4.place(t), r4.place(fresh)), "subsequent round after rows <= 0 matches a fresh index");
+
+  // granule_bytes == 0 clamps to 1 without integer division by zero.
+  Round g0 = r1;
+  g0.granule = 0;
+  const DecodePlacement at_g0 = g0.place(t);
+  check(at_g0.ok && at_g0.resident == at1.resident && at_g0.density == at1.density,
+        "granule_bytes == 0 clamps cleanly to 1");
+
+  // Null speeds fails cleanly.
+  {
+    plan::DecodeStep st;
+    st.speeds = nullptr;
+    st.room_bytes = 30 * kMiB;
+    st.granule_bytes = 0;
+    st.rows = 0;
+    check(!plan::place_decode_weights(t, st).ok, "null speeds returns ok == false");
+  }
+
+  // NaN / Inf in prior_heat, expert_share, and expert_bonus over 32 experts (exercises std::sort partitioning).
+  constexpr int kExperts = 32;
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+  ResourceManifest m;
+  ResourceStep st = step_of(StepKind::layer, 0);
+  std::vector<int> ids;
+  for (int e = 0; e < kExperts; ++e) {
+    const double prior = (e % 7 == 0) ? kNaN : (e == 11 ? kInf : double((e * 5) % 13 + 1));
+    const int id = add(m, "e" + std::to_string(e), ObjectKind::expert_group, OwnerKind::layer, 0,
+                       2 * kMiB + uint64_t(e) * 256, uint32_t(e), 1, prior);
+    ids.push_back(id);
+    st.uses.push_back(use(m, id));
+  }
+  m.steps.push_back(st);
+  PlacementIndex nt = plan::index_placement(m, all_weights(m), moe_of);
+  check(nt.groups.size() == 1 && nt.groups[0].experts.size() == kExperts,
+        "index_placement survives NaN and Inf prior_heat");
+
+  // NaN in expert_bonus: non-NaN experts sort before NaN experts, and NaN experts sort by ascending id.
+  Round rn(m, 1ull << 30);
+  for (int e = 0; e < kExperts; ++e) {
+    rn.share[size_t(ids[size_t(e)])] = double(1 + (e % 5));
+    rn.bonus[size_t(ids[size_t(e)])] = (e % 4 == 0) ? kNaN : double(e % 3) * 0.1;
+  }
+  const DecodePlacement ans_bonus = rn.place(nt);
+  bool all_finite = ans_bonus.ok && ans_bonus.resident.size() == kExperts;
+  for (double d : ans_bonus.density) all_finite = all_finite && std::isfinite(d) && d >= 0.0;
+  bool nan_tail_ordered = true;
+  bool seen_nan = false;
+  int prev_nan_id = -1;
+  for (const PlacementIndex::Expert& e : nt.groups[0].experts) {
+    const bool is_nan = std::isnan(e.bonus);
+    if (is_nan) {
+      if (seen_nan && e.id <= prev_nan_id) nan_tail_ordered = false;
+      seen_nan = true;
+      prev_nan_id = e.id;
+    } else if (seen_nan) {
+      nan_tail_ordered = false;
+    }
+  }
+  check(all_finite && seen_nan && nan_tail_ordered,
+        "NaN expert_bonus sorts deterministically after finite keys by id with finite densities");
+
+  // NaN and Inf in expert_share produce finite placement without UB.
+  Round rs(m, 30 * kMiB);
+  for (int e = 0; e < kExperts; ++e) {
+    rs.share[size_t(ids[size_t(e)])] = (e % 5 == 0) ? kNaN : (e == 3 ? kInf : double(e + 1));
+    rs.bonus[size_t(ids[size_t(e)])] = 0.0;
+  }
+  const DecodePlacement ans_share = rs.place(nt);
+  bool share_ok = ans_share.ok && !ans_share.resident.empty() && rs.held_bytes(ans_share) <= rs.room;
+  for (double d : ans_share.density) share_ok = share_ok && std::isfinite(d) && d >= 0.0;
+  check(share_ok, "NaN and Inf expert_share produce finite valid placement");
+}
+
 }  // namespace
 
 int main() {
@@ -633,5 +730,6 @@ int main() {
   test_expert_savings();
   test_pageable();
   test_qwen_scale();
+  test_defensive_guards();
   return flyx::test::finish("decode_placement_test");
 }

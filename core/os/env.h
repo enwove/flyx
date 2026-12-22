@@ -24,7 +24,7 @@ inline constexpr const char* kDraftTrees = "FLYX_DRAFT_TREES";
 inline constexpr const char* kAdaptive = "FLYX_ADAPTIVE";
 inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
 inline constexpr const char* kSpecTrace = "FLYX_SPEC_TRACE";
-// The per-machine load measurements (host-keep records, plan caches): the directory they are kept in ("" or unset:
+// The per-machine load measurements (plan_cache): the directory they are kept in ("" or unset:
 // the user's cache's flyx/strata_profile_cache; "off": none kept or read).
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";

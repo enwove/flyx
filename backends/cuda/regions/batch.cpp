@@ -201,7 +201,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
 void head_logits_rows(const BatchPass& bp, const HeadBlock& h) {
   const RowView& v = bp.v;
   flyx_bmodel* m = bp.seq[0].s->m;
-  head_logits(h, v, 0, bp.rows, m->opt.kernels, false, m->opt.fusion);
+  head_logits(h, v, 0, bp.rows, false, m->opt.fusion);
   if (h.softcap > 0.f || h.logit_scale != 1.f)
     softcap_rows(v.logits, h.vocab, h.vocab, bp.rows, h.softcap, v.L.st, h.logit_scale);
 }

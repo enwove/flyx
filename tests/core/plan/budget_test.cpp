@@ -2,17 +2,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <map>
 #include <string>
-#include <thread>
 #include <vector>
 
-#include "core/os/cgroup_memory.h"
-#include "core/os/path.h"
 #include "core/exec/budget.h"
 #include "core/interfaces/op_sizing.h"
+#include "core/interfaces/options.h"
+#include "core/os/cgroup_memory.h"
 #include "core/plan/budget.h"
 #include "core/plan/host_keep.h"
 #include "flyx/kv_storage.h"
@@ -520,134 +517,16 @@ int main() {
             "observe_first_session ignores GPU-only session (planned_host_bytes == 0)");
     }
 
-    // Atomic per-machine persistence round-trip, v2 key differentiation (driver + backend build), strict read/write
-    // validation of corrupt/truncated/out-of-range files, concurrent writes, and cache opt-out checks.
-    const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / ("flyx_hk_test_" + std::to_string(os::process_id()));
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-    const std::string key = plan::host_keep_key("Linux 7.0.0-43-generic", "570.124.06", "cuda",
-                                                "libflyx-cuda.so 100 200", "RTX 5060 Ti", cg_before);
-    const std::string key_other_drv = plan::host_keep_key("Linux 7.0.0-43-generic", "580.00.01", "cuda",
-                                                          "libflyx-cuda.so 100 200", "RTX 5060 Ti", cg_before);
-    const std::string key_other_bld = plan::host_keep_key("Linux 7.0.0-43-generic", "570.124.06", "cuda",
-                                                          "libflyx-cuda.so 100 201", "RTX 5060 Ti", cg_before);
-    check(key.rfind("v2|", 0) == 0 && key != key_other_drv && key != key_other_bld,
-          "v2 host_keep_key distinguishes driver version and backend build");
-    check(plan::host_keep_cache_enabled(tmp_dir.string(), "") &&
-              plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto") &&
-              plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off,strata_profile=auto") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "STRATA_PROFILE=OFF") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "fusion=0, strata_profile=nocache") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto,strata_profile=nocache") &&
-              !plan::host_keep_cache_enabled("", ""),
-          "host_keep_cache_enabled honors empty/off dir, case-insensitive strata_profile=off|nocache, and last-wins");
-    check(plan::write_host_keep(tmp_dir.string(), key, measured, m128.host_total / 2),
-          "write_host_keep writes atomically");
-    int file_count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
-      (void)entry;
-      ++file_count;
-    }
-    check(file_count == 1, "write_host_keep leaves no stray temp files beside the record");
-    const auto reloaded = plan::read_host_keep(tmp_dir.string(), key, m128.host_total / 2);
-    check(reloaded.has_value() && reloaded->has_measurement && reloaded->measured_extra == measured.measured_extra &&
-              reloaded->pin_overhead_ppm == measured.pin_overhead_ppm &&
-              reloaded->cgroup_kernel_accounted == measured.cgroup_kernel_accounted,
-          "read_host_keep round-trips measured_extra, pin_overhead_ppm, and cgroup_kernel_accounted");
-
-    // Out-of-range write rejected; corrupt/truncated/out-of-range files on disk rejected by read_host_keep.
-    plan::HostKeepProfile insane = measured;
-    insane.measured_extra = 20 * kGiB;
-    check(!plan::write_host_keep(tmp_dir.string(), key, insane, 8 * kGiB),
-          "write_host_keep refuses out-of-range measured_extra");
-    const std::filesystem::path rec_path = os::to_path(plan::host_keep_path(tmp_dir.string(), key));
-    auto write_raw = [&](const std::string& content) {
-      std::ofstream out(rec_path, std::ios::binary | std::ios::trunc);
-      out << content;
-    };
-    write_raw(key + "\nmeasured_extra=12345\n");  // truncated: missing ppm & cg
-    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-          "read_host_keep rejects truncated record missing required fields");
-    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\ngarbage\n");
-    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-          "read_host_keep rejects record containing malformed line");
-    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=999999\ncgroup_kernel_accounted=0\n");
-    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-          "read_host_keep rejects out-of-range pin_overhead_ppm");
-    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=2\n");
-    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-          "read_host_keep rejects cgroup_kernel_accounted outside {0, 1}");
-    write_raw(key + "\nmeasured_extra=" + std::to_string(10 * kGiB) +
-              "\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\n");
-    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-          "read_host_keep rejects measured_extra above max_measured_extra");
-    {
-      std::string oversize = key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\n";
-      oversize.append((64u << 10) + 16, '\n');
-      write_raw(oversize);
-      check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
-            "read_host_keep rejects oversize file (> 64 KiB)");
-    }
-
-    // Concurrent writers leave a valid record and zero stray staging files, and leave any pre-existing .part alone.
-    {
-      auto fixed_part = rec_path;
-      fixed_part += ".part";
-      {
-        std::ofstream pf(fixed_part, std::ios::binary | std::ios::trunc);
-        pf << "sentinel";
-      }
-      std::filesystem::permissions(fixed_part,
-                                   std::filesystem::perms::owner_read | std::filesystem::perms::group_read |
-                                       std::filesystem::perms::others_read,
-                                   std::filesystem::perm_options::replace, ec);
-      std::vector<std::thread> writers;
-      for (int t = 0; t < 4; ++t) {
-        writers.emplace_back([&, t]() {
-          for (int iter = 0; iter < 15; ++iter) {
-            plan::HostKeepProfile p = measured;
-            p.measured_extra = uint64_t(t * 100 + iter + 1) * kMiB;
-            plan::write_host_keep(tmp_dir.string(), key, p, 8 * kGiB);
-          }
-        });
-      }
-      for (auto& w : writers) w.join();
-      int after_files = 0;
-      for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
-        (void)entry;
-        ++after_files;
-      }
-      std::string part_text;
-      {
-        std::ifstream pf(fixed_part, std::ios::binary);
-        std::getline(pf, part_text);
-      }
-      std::filesystem::permissions(fixed_part, std::filesystem::perms::owner_all,
-                                   std::filesystem::perm_options::replace, ec);
-      std::filesystem::remove(fixed_part, ec);
-      const auto final_rec = plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB);
-      check(after_files == 2 && part_text == "sentinel" && final_rec.has_value() && final_rec->has_measurement,
-            "concurrent write_host_keep leaves one valid record, zero temp files, and read-only .part untouched");
-    }
-    // Non-ASCII nested missing directory round-trips cleanly via write_file_atomic.
-    {
-      const std::filesystem::path uni_root =
-          std::filesystem::temp_directory_path() / std::u8string(u8"flyx_host_keep_测试_日本語");
-      const std::filesystem::path uni_dir = uni_root / std::u8string(u8"子目录");
-      std::filesystem::remove_all(uni_root, ec);
-      const std::string uni_utf8 = os::from_path(uni_dir);
-      check(plan::write_host_keep(uni_utf8, key, measured, m128.host_total / 2),
-            "write_host_keep creates missing nested non-ASCII directory");
-      const auto uni_rec = plan::read_host_keep(uni_utf8, key, m128.host_total / 2);
-      check(uni_rec.has_value() && uni_rec->measured_extra == measured.measured_extra &&
-                uni_rec->pin_overhead_ppm == measured.pin_overhead_ppm &&
-                uni_rec->cgroup_kernel_accounted == measured.cgroup_kernel_accounted,
-            "read_host_keep reads back record from non-ASCII directory");
-      std::filesystem::remove_all(uni_root, ec);
-    }
-    std::filesystem::remove_all(tmp_dir, ec);
+    // strata_cache_enabled honors empty/off dir, case-insensitive strata_profile=off|nocache, and last-wins.
+    check(interfaces::strata_cache_enabled("/tmp/flyx_cache", "") &&
+              interfaces::strata_cache_enabled("/tmp/flyx_cache", "strata_profile=auto") &&
+              interfaces::strata_cache_enabled("/tmp/flyx_cache", "strata_profile=off,strata_profile=auto") &&
+              !interfaces::strata_cache_enabled("/tmp/flyx_cache", "strata_profile=off") &&
+              !interfaces::strata_cache_enabled("/tmp/flyx_cache", "STRATA_PROFILE=OFF") &&
+              !interfaces::strata_cache_enabled("/tmp/flyx_cache", "fusion=0, strata_profile=nocache") &&
+              !interfaces::strata_cache_enabled("/tmp/flyx_cache", "strata_profile=auto,strata_profile=nocache") &&
+              !interfaces::strata_cache_enabled("", ""),
+          "strata_cache_enabled honors empty/off dir, case-insensitive strata_profile=off|nocache, and last-wins");
   }
 
   {

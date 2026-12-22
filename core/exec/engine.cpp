@@ -1584,7 +1584,9 @@ void Engine::initialize_load_prices() {
   hpr.step_work = step_work_model_.get();
   hpr.vmm_cost = resource_vmm_cost_;
   hpr.plain_round_ms = prices_.first_timed_ms();
-  hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
+  const std::string profile_dir = os::strata_profile_dir();
+  if (interfaces::strata_cache_enabled(profile_dir, opt_.backend_options))
+    hpr.cache_dir = profile_dir + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
   rebuild_dense_cpu_fits();
 }

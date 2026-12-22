@@ -218,9 +218,9 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
-//   strata_profile=auto|off|nocache  the core's per-machine disk caches under FLYX_STRATA_PROFILE_DIR (host-keep
-//                         records, plan caches: interfaces::strata_cache_enabled) read and written (auto) or neither
-//                         (off, nocache); the backend keeps no cache of its own there
+//   strata_profile=auto|off|nocache  the core's per-machine disk cache under FLYX_STRATA_PROFILE_DIR (plan_cache:
+//                         interfaces::strata_cache_enabled) read and written (auto) or neither (off, nocache);
+//                         the backend keeps no cache of its own there
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
@@ -358,7 +358,7 @@ struct BackendOptions {
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
   int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto: qsa_store_resolve)
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
-  std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's disk caches read; none here
+  std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's plan_cache reads; none here
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
@@ -383,13 +383,6 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
 // GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
-// Whether every MoE block of `desc` is one, and there is one: bind's RowNeeds::moe_mxfp4 for the description.
-bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks);
-// The automatic prefill passes wider than the engine's own that the options' tuning table names for the model
-// (reported through the load estimate from ABI 88 until ABI 129 removed it): only for a model of MXFP4 pass experts
-// (mxfp4_pass_model) whose MoE blocks are of one shape, by the rows an expert gets (gemm_tuning_wide_prefill); false:
-// none, the engine's own rule.
-bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
 // the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.

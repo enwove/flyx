@@ -100,11 +100,6 @@ int gemm_w4a4_cfg(int tuning, int M, int K);
 // [[i8_row_tma]] rules, any of them; without any from 512 rows): that path requantizes the weights per row on each call
 // and rounds the rows otherwise than the Q8_0 kernels.
 bool gemm_i8_row_takes(int tuning, int rows, int N, int K);
-// Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
-// GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
-// (rows * top_k / n_experts on average), its passes' rows and the device memory the weights must leave for them, in
-// bytes.  false: none.
-bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes);
 // The bf16 MXFP4 expert passes' tasks on the GPU of this table (its mxfp4_bf16_pass rules, inherited as a family, else
 // the defaults'), for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows: 32, 64 or 128 rows a task
 // for every expert, 0 the two classes (moe_mxfp4_bf16_pass_plan); and whether a pass of `rows` rows or fewer may take
@@ -248,12 +243,6 @@ bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const floa
 // (and an even cw); false, launching nothing, where it cannot run (gemm_fp4_glu then runs the plain kernel's GLU).
 bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
                       int rows, int act, bool exact, const Fp4Config& c, const Launch& L);
-// FP8 weights for the output head (opt-in, KernelOptions::head_fp8): W [N, K] e4m3 codes, the nearest of
-// w / RS[n], RS [N] = max|w[n]| / 448.
-// gemm_fp8_skinny: 1..16 rows, K % 32 == 0. The sliced kernel reads only the bf16 high part of x.
-__host__ __device__ constexpr bool gemm_fp8_skinny_rounds_input(int K) { return K % 256 == 0; }
-void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
-                     int rows, bool accumulate, const Launch& L);
 int gemm_tuning_round_wide(int tuning);
 // The least blocks a wide round's relative attention launch gives a row and KV head on the GPUs tuning table `tuning`
 // names (the table's own rel_round_wide_least, which no table inherits: KernelOptions::rel_wide_least, rel_round_ctas

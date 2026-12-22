@@ -687,7 +687,6 @@ const std::vector<OptionSpec>& option_specs() {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
       kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
-      kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       {"wait",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"poll", "spin", "auto"}, err)) return false;
@@ -1215,36 +1214,6 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
   };
   return packed_blocks && f.act == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up &&
          (f.gate_up >= 0 ? mxfp4(f.gate_up) : mxfp4(f.gate) && mxfp4(f.up)) && mxfp4(f.down);
-}
-
-bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks) {
-  bool any = false;
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    if (desc.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-    if (!mxfp4_pass_moe(desc, desc.blocks[i].moe, packed_blocks)) return false;
-    any = true;
-  }
-  return any;
-}
-
-bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes) {
-  *rows = 0;
-  *free_bytes = 0;
-  if (!mxfp4_pass_model(desc, o.packed_blocks)) return false;
-  int top_k = 0, experts = 0;  // the MoE blocks' one shape
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    const flyx_block& b = desc.blocks[i];
-    if (b.kind != FLYX_BLOCK_MOE) continue;
-    if (top_k && (b.moe.top_k != top_k || b.moe.n_experts != experts)) return false;
-    top_k = b.moe.top_k;
-    experts = b.moe.n_experts;
-  }
-  int wide = 0;
-  uint64_t free = 0;
-  if (!gemm_tuning_wide_prefill(o.kernels.tuning, top_k, experts, &wide, &free)) return false;
-  *rows = wide;
-  *free_bytes = free;
-  return true;
 }
 
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {

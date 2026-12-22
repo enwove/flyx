@@ -942,49 +942,6 @@ moe_down = [
         check(all((dn_reach[i][0][q8_i] == ((1 << original) | ((1 << moe[(2, 2)]) if i >= 5 else 0))) and
                   (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
               "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
-# Automatic prefill passes wider than the engine's own (wide_prefill): a GPU's rules by the rows an expert gets, in
-# bytes; a table that inherits takes them from its parent (rules_sku); the defaults have none.
-WIDE = """
-sku = "a"
-[rules]
-wide_prefill = [
-  { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
-  { expert_rows = [1024, 1024], rows = 8192, free_gb = 17.75 },
-]
-"""
-text, err = generate({"a": WIDE, "b": INHERITS})
-check(text is not None, "a table with wide_prefill rules generates", err)
-if text and base:
-    wide_bit = 1 << list(gen.FAMILIES).index("wide_prefill")
-    check(entries(text, "kWidePrefill") ==
-          ["{0, 256, 256, 8192, 24690000000ull}", "{0, 1024, 1024, 8192, 17750000000ull}"],
-          "the GPU's wide_prefill rules: expert rows, the passes' rows and the memory in bytes (rounded)",
-          entries(text, "kWidePrefill"))
-    check("kWidePrefillCount = 2;" in text, "two rules counted")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, {NO_FLAGS}, 0}}' and
-          entries(text, "kSkus")[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
-          "the table says it has the family; the one that inherits has none of its own and names its parent",
-          entries(text, "kSkus")[:2])
-    check(entries(base, "kWidePrefill") == ["{-2, 0, 0, 0, 0ull}"] and "kWidePrefillCount = 0;" in base,
-          "the defaults name no wider passes (a placeholder no sku reaches)", entries(base, "kWidePrefill"))
-wide_refusals = {
-    "a wide_prefill rule without its memory": ("{ expert_rows = [256, 256], rows = 8192 }", "names expert_rows"),
-    "a wide_prefill rule with a key it does not take": (
-        "{ expert_rows = [256, 256], rows = 8192, free_gb = 30, types = [\"MXFP4\"] }", "names expert_rows"),
-    "passes that are no whole 256 rows": (
-        "{ expert_rows = [256, 256], rows = 8000, free_gb = 30 }", "a multiple of 256"),
-    "passes past the backend's limit": (
-        "{ expert_rows = [256, 256], rows = 32768, free_gb = 30 }", "a multiple of 256"),
-    "no memory named": ("{ expert_rows = [256, 256], rows = 8192, free_gb = 0 }", "free_gb above 0"),
-    "memory as true": ("{ expert_rows = [256, 256], rows = 8192, free_gb = true }", "free_gb above 0"),
-    "expert rows backwards": ("{ expert_rows = [512, 256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
-    "expert rows of one number": ("{ expert_rows = [256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
-    "overlapping expert rows": ("{ expert_rows = [128, 512], rows = 8192, free_gb = 30 }, "
-                                "{ expert_rows = [256, 1024], rows = 16384, free_gb = 60 }", "overlap"),
-}
-for what, (rules, says) in wide_refusals.items():
-    _, err = generate({"a": f'sku = "a"\n[rules]\nwide_prefill = [{rules}]\n'})
-    check(err is not None and says in err, "refused: " + what, err)
 # The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
 # a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
 # rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
