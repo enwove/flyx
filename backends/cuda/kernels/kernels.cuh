@@ -1746,10 +1746,12 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
                             QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
-                            bool stage_q8 = false);
+                            bool stage_q8 = false, int total_rows = 0);
 // stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4): the rows
-// [first, first + n) also in 8 bits where split_out(*L, first + n, nh hd, true) puts them, k_stage_q8's bits (the
-// BlockUnion kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
+// [first, first + n) of an enclosing pass of eff_rows = total_rows > 0 ? total_rows : first + n rows also in 8 bits
+// where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place
+// of `out`, which is then scratch; the others write `out` and stage it).  Tiled callers (e.g. hosted-QSA kQsaCacheTile
+// chunks or multi-tile qsa_stage) pass the enclosing pass's row count in total_rows so split_out selects pass layout.
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).
