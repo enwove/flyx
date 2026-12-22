@@ -24,14 +24,14 @@ inline size_t moe_a4_fast_bytes(int rows, int K, int terms) {
   return (codes + 255) / 256 * 256 + (scales + 255) / 256 * 256 + size_t(rows) * sizeof(float);
 }
 
-// bf16 rows x [rows][ldx] (K % 16 == 0) -> two-term planes: the exact bytes moe_quant_a4 writes for the float32 values
-// each bf16 holds.  The coalesced kernel is used where K % 128 == 0 and the rows are aligned; else the generic one.
+// bf16 rows x [rows][ldx] -> two-term planes: the exact bytes moe_quant_a4 writes for the float32 values each bf16
+// holds, under its contract (a boundary of four values is 8 bytes here).
 void moe_quant_a4_bf16(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 
 // 4over6, one FP4 term per 16-value block: row scale gs = 6 * 256 / max|x|; for each block the candidate e4m3 scales
 // s6 = scale(bmax / 6 * gs) and s4 = scale(1.5 bmax / 6 * gs) are both quantized and reconstructed, and whichever has
 // the smaller squared error over the 16 values supplies the codes and scale.  Planes: codes [1][rows][K/2], scales
-// [1][rows][K/16], inv [rows].  K % 16 == 0; coalesced where K % 128 == 0 and the rows are aligned, else generic.
+// [1][rows][K/16], inv [rows].  moe_quant_a4's contract on x, ldx and K.
 void moe_quant_a4_4over6(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 

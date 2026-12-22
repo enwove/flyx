@@ -4431,8 +4431,8 @@ void env_aliases() {
         "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
         "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
         "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
-        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "paged_skeleton=1",
-        "prefill_layer_major=64"}) {
+        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "moe_w4a4_fast=1",
+        "paged_skeleton=1", "prefill_layer_major=64"}) {
     BackendOptions o;
     std::string err;
     const std::string key(retired, std::strchr(retired, '='));

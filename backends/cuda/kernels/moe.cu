@@ -2706,9 +2706,10 @@ int nvfp4_group_rows(const MoeScratch* sc, int top_k) {
 }
 
 // Whether a group of `a_rows` input rows of K takes NVFP4 inputs (moe_w4a4): option moe_nvfp4=2 where the build and
-// device have the FP4 tensor cores, K % 128 and the scratch's room for the rows' planes; else bf16 inputs.
+// device have the FP4 tensor cores, a K its quantizers take and the scratch's room for the rows' planes; else bf16
+// inputs.
 bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc, int terms = kMoeA4Terms) {
-  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && sc->a4 &&
+  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && K <= kMoeA4MaxK && sc->a4 &&
          moe_a4_fast_bytes(a_rows, K, terms) <= sc->a4_bytes && moe_w4a4_supported();
 }
 
