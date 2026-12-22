@@ -340,12 +340,15 @@ void test_prefill_shapes() {
   check("an rtx5080 table", rtx5080 >= 0);
   check("q4_0_pass rules choose their own shapes on rtx5080, and no unruled table takes them",
         q4_0_pass(rtx5080, 30720, 3840, 1024) && q4_0_pass(rtx5080, 2816, 2112, 1024) &&
+            q4_0_pass(rtx5080, 1536, 12288, 384) && !q4_0_pass(rtx5080, 1536, 12288, 383) &&
             !q4_0_pass(rtx5080, 30720, 3712, 1024) && !q4_0_pass(rtx5080, 4224, 2816, 127) &&
             !q4_0_pass(rtx5090, 30720, 3840, 1024) && !q4_0_pass(tuned, 30720, 3840, 1024) &&
             !q4_0_pass(-1, 30720, 3840, 1024));
   // (K 2112: a last span of two blocks)
   test_packed_pass(rtx5080, FLYX_DT_GGML_Q4_0, "q4_0_pass(5080)",
-                   {{8192, 3840, 96}, {3840, 4096, 96}, {4224, 2816, 128}, {2816, 2112, 128}}, engine, scratch);
+                   {{8192, 3840, 96}, {3840, 4096, 96}, {4224, 2816, 128}, {2816, 2112, 128}, {3072, 2560, 128},
+                    {1536, 2048, 192}},
+                   engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }
