@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -50,6 +51,7 @@
 #include "core/plan/stream_arena.h"
 #include "core/speculation/calibrate.h"
 #include "ops/dtype/ggml.h"
+#include "models/common/decoder_tree.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
@@ -4108,6 +4110,94 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
 }
 
+// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
+// from its own description: the manifest's workspace of a prompt pass (models' target_workspace, op_sizing's sizing)
+// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no MXFP4 pass
+// experts (mxfp4_pass_block takes gpt-oss's gated ones alone): their stage keeps a bf16 view of up to 256 rows, which
+// the manifest counts too.
+void latent_mxfp4_stage_bounded() {
+  static const uint8_t payload[16] = {};
+  struct Shape {
+    const char* name;
+    int hidden, latent, inter;
+  };
+  constexpr int kExperts = 512, kTopK = 10;
+  for (const Shape& s : {Shape{"Nano", 3072, 768, 4096}, Shape{"Flash", 5632, 1536, 7168}}) {
+    auto experts = [&](int N) {
+      ExpertMat w;
+      w.n_experts = kExperts;
+      w.N = N;
+      w.blk.data = payload;
+      w.blk.dtype = FLYX_DT_GGML_MXFP4;
+      w.blk.q8 = true;
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = s.hidden;
+    f.inter = s.inter;
+    f.n_experts = kExperts;
+    f.top_k = kTopK;
+    f.act.kind = FLYX_MOE_RELU2;
+    f.latent = s.latent;
+    f.gate_up = experts(s.inter);  // up alone: squared-ReLU experts have no gate
+    f.down = experts(s.latent);
+    flyx_bmodel m;
+    m.hidden = s.hidden;
+    m.blocks = {f};
+    m.need = row_needs(&m);
+
+    std::deque<flyx_tensor_view> tensors;
+    std::vector<flyx_weight> weights;
+    auto weight = [&](int32_t dtype, std::initializer_list<int64_t> shape, uint64_t bytes) {
+      flyx_tensor_view t{};
+      t.dtype = dtype;
+      for (int64_t n : shape) t.shape[t.ndim++] = n;
+      t.nbytes = bytes;
+      tensors.push_back(t);
+      weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int(weights.size()) - 1;
+    };
+    const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& e = b.moe;
+    e.hidden = s.hidden, e.inter = s.inter, e.n_experts = kExperts, e.top_k = kTopK;
+    e.act = FLYX_MOE_RELU2, e.act_limit = 8.f;
+    e.norm = {weight(FLYX_DT_BF16, {s.hidden}, 2 * uint64_t(s.hidden)), 0, 0.0, 1e-6};
+    e.router = weight(FLYX_DT_BF16, {kExperts, s.hidden}, 2 * uint64_t(kExperts) * s.hidden);
+    e.router_bias = weight(FLYX_DT_F32, {kExperts}, 4 * uint64_t(kExperts));
+    e.gate = e.up = -1;  // up alone in gate_up: squared-ReLU experts have no gate
+    e.gate_up = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.inter, s.latent}, bank);
+    e.down = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.latent, s.inter}, bank);
+    e.post_conv = e.res_query = e.sconv = e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
+    e.loop_ctrl_down = e.loop_ctrl_gain = e.loop_ctrl_forget = -1;
+    e.shared_gate = e.shared_up = e.shared_down = e.shared_router = -1;
+    e.router_in = e.expert_scale = e.out_scale = e.mlp = -1;
+    e.latent = s.latent;
+    e.latent_down = weight(FLYX_DT_BF16, {s.latent, s.hidden}, 2 * uint64_t(s.latent) * s.hidden);
+    e.latent_up = weight(FLYX_DT_BF16, {s.hidden, s.latent}, 2 * uint64_t(s.hidden) * s.latent);
+    e.latent_norm = {weight(FLYX_DT_BF16, {s.latent}, 2 * uint64_t(s.latent)), 0, 0.0, 1e-6};
+    flyx_model_desc d{};
+    d.hidden = s.hidden;
+    d.n_weights = int(weights.size());
+    d.weights = weights.data();
+    d.n_blocks = 1;
+    d.blocks = &b;
+    const interfaces::op_sizing::GenericWorkspaceDims dims = models::common::target_workspace(d);
+
+    for (const int rows : {40, 195, 256, 372}) {
+      const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, dims, /*prefill=*/true);
+      const size_t carve = prefill_max_workspace_bytes(&m, rows, 0);
+      if (manifest < carve)
+        std::fprintf(stderr, "%s, %d rows: the manifest's %llu B, the carve's %zu B\n", s.name, rows,
+                     static_cast<unsigned long long>(manifest), carve);
+      require(manifest >= carve, (std::string(s.name) + "'s MoE layer, a pass of " + std::to_string(rows) +
+                                  " rows: the manifest's workspace bounds the carve")
+                                     .c_str());
+    }
+  }
+}
+
 // A prefill pass's generic carve of a MoE model (carve_prefill_workspace): the experts' execution buffers (gate|up then
 // down rows, activations, pairs, tasks, task classes, input stage) overlay slots p, a and b, h taken apart from slot b,
 // and what lives across the experts (h, post_raw, the routes' ids and weights) stays outside the overlay.  On a
@@ -7282,6 +7372,7 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     mxfp4_pass_needs();
     moe_stage_views();
+    latent_mxfp4_stage_bounded();
     generic_prefill_moe_overlay();
     generic_prefill_hc_ple_slots();
     layer_major_carried_enclosing_rows();

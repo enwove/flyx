@@ -1882,6 +1882,38 @@ int main() {
                                              std::to_string(more) + " bytes at 64 rows");
   }
 
+  // The experts' input stage (op_sizing::MoeStageFormats) as the CUDA backend keeps it: gpt-oss's gated MXFP4 experts
+  // are its MXFP4 pass experts (state.cpp mxfp4_pass_block), a pass staged in 8 bits without a bf16 view; MXFP4
+  // experts of another activation, NemoChonk's latent squared-ReLU ones, run as GGML blocks, whose stage keeps a bf16
+  // view of up to 256 rows, an MTP layer's among them where the target's layers have no experts.
+  {
+    const auto stage = [](const Desc& d) { return models::common::target_workspace(d.view()).moe_stage; };
+    Model oss;
+    make_oss(&oss, false);
+    for (int b : oss.ffns) {
+      flyx_moe_block& e = oss.d.blocks[size_t(b)].moe;
+      e.act = FLYX_MOE_SWIGLU_OAI;
+      for (int wi : {e.gate, e.up, e.down}) {
+        flyx_tensor_view& t = oss.d.tensors[size_t(wi)];
+        t.dtype = FLYX_DT_GGML_MXFP4;
+        t.nbytes = t.nbytes / 2 / 32 * 17;
+      }
+    }
+    const op_sizing::MoeStageFormats o = stage(oss.d);
+    check(o.mxfp4_only && o.pass_view, "gpt-oss's MXFP4 experts: the MXFP4 pass experts' stage, no bf16 view");
+    Model chonk;
+    make_chonk(&chonk);
+    const op_sizing::MoeStageFormats c = stage(chonk.d);
+    check(!c.mxfp4_only && !c.pass_view,
+          "NemoChonk's squared-ReLU MXFP4 experts: a GGML blocks' stage, a bf16 view of up to 256 rows");
+    Model mtp;
+    make(&mtp, 0, false);
+    latent_moe(mtp.d, relu2_mlp(mtp.d, I));  // an MTP layer's FFN: in the description, in no layer of the target
+    const op_sizing::MoeStageFormats t = stage(mtp.d);
+    check(!t.mxfp4_only && !t.pass_view && models::common::target_workspace(mtp.d.view()).moe_experts == kExperts,
+          "an MTP layer's squared-ReLU MXFP4 experts alone: their stage keeps the bf16 view too");
+  }
+
   // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
   // READ, extras for some layers alone, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
   for (const char* what :

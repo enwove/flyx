@@ -16,6 +16,7 @@
 
 #include "core/interfaces/layer_work.h"
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::models::common {
@@ -65,6 +66,10 @@ struct DecoderTreeSpec {
   // alone).
   std::span<const int> head_extras;
 };
+
+// The workspace every layer of the target (and the drafters' attention, MLP and MoE blocks) shares, `force_q8` with
+// 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
+interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
 
 // Throws std::invalid_argument where mixers and ffns differ in length, layer_extras is neither empty nor one list a
 // layer, or a block is of another kind than its place takes (an extra that is no wide residual's READ or WRITE, a head

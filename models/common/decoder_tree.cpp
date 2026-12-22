@@ -100,7 +100,8 @@ void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::in
   flush_run();
 }
 
-// The workspace every layer of the target (and the MTP layer's attention and MLP blocks) shares.
+}  // namespace
+
 GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   GenericWorkspaceDims ws{};
   ws.hidden = d.hidden;
@@ -210,7 +211,9 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       }
       const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
       const int32_t gu_dt = dtype(d, gu), up_dt = dtype(d, e.up), dn_dt = dtype(d, e.down);
-      const bool mxfp4 = gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
+      // The MXFP4 pass experts are gpt-oss's gated ones (CUDA's mxfp4_pass_block): others, squared-ReLU experts among
+      // them, run as GGML blocks, whose scratch keeps a bf16 view of up to kMoeDefaultChunkRows rows.
+      const bool mxfp4 = e.act == FLYX_MOE_SWIGLU_OAI && gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
       moe_mxfp4 = moe_mxfp4 && mxfp4;
       ws.moe_stage.nvfp4 |= is_nvfp4(gu_dt) || is_nvfp4(up_dt) || is_nvfp4(dn_dt);
       ws.moe_stage.pass_view |= mxfp4 || is_float(gu_dt) || is_float(up_dt) || is_float(dn_dt);
@@ -232,6 +235,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   ws.moe_stage.mxfp4_only = ws.moe_experts > 0 && moe_mxfp4;
   return ws;
 }
+
+namespace {
 
 // MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it, the layer's
 // scalar and its per-layer input stage (the gate, the projection and the norm after it).
