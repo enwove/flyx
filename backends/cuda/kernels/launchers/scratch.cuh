@@ -145,6 +145,15 @@ Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts =
 // The scratch whose 8-bit rows are the GLU a gate|up GEMM left (Launch::glu): the down GEMM's input.  Its
 // q8_round_cap is those rows' room (Scratch::q8_glu_cap).
 Scratch glu_inputs(const Scratch& s);
+// A pass's rows in 8 bits kept outside the scratch, in `mem` (on 16 bytes, pass_rows_bytes of it: the codes
+// [rows][K], then on 16 bytes again a scale a group of 32): the scratch as their producer and the one GEMM that reads
+// them see it, while that GEMM writes the scratch's own (gemm_q8_0_pass_glu: an MLP's normed rows, read while the
+// activated ones are written).  Only q8 and q8_scale move: no kernel that takes room past the scratch's rows
+// (the row-scaled TMA pass) may run on it.
+inline size_t pass_rows_bytes(int rows, int K) {
+  return (size_t(rows) * K + 15) / 16 * 16 + size_t(rows) * (K / 32) * sizeof(float);
+}
+Scratch pass_rows_at(const Scratch& s, void* mem, int rows, int K);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
 // The scratch whose three planes (Scratch::plane) are `rows` rows of K values from `planes`, one plane after the other

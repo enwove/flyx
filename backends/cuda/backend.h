@@ -474,6 +474,15 @@ bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch
 // rows in proj, and the down GEMM on them: the same bits, a launch and the float32 rows fewer.
 void mlp_glu_down(const float* x, int ldx, const Lin& w_gu, const Lin& w_down, int H, int I, float* proj, int ld_proj,
                   float* y, int ldy, int rows, bool accumulate, int act, bool exact, const Launch& L);
+// A fused MLP's pass (more than 16 rows) on block weights that take 8-bit inputs on both sides, where the gate|up
+// GEMM goes to gemm_q8_0_pass's tiles: the GLU in that GEMM's epilogue (gemm_q8_0_pass_glu), which writes the
+// activated rows in 8 bits where the down GEMM reads a pass's, in the launch's scratch, and no float32 gate|up rows:
+// the bits of gemm_presplit and swiglu_split.  The GEMM reads its own input while it writes those, so the norm's
+// 8-bit rows go into proj instead (free then; pass_rows_at: the scratch as the norm's launch and the GEMM's reads
+// see it, `in` below), which a caller whose rows are staged already cannot do.
+bool mlp_pass_glu_takes(const Lin& w_gu, const Lin& w_down, int H, int I, const float* proj, int ld_proj, int rows,
+                        bool exact, const Launch& L);
+void mlp_pass_glu(const Lin& w_gu, int H, int I, int rows, int act, const Launch& in, const Launch& L);
 // A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
 // one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked = false);

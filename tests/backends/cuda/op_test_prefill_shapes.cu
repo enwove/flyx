@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's [[rel_flash_heads]],
 // [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]; rtx5090's [[q5_0_pass]]; rtx5080's [[q4_0_pass]]) give a row the
-// bits the kernel without the rule gives, at every band's edges.
+// bits the kernel without the rule gives, at every band's edges; and an MLP's gate|up pass on the pass tiles with its
+// activation in their epilogue (gemm_q8_0_pass_glu) the bits of the tiles then swiglu_split.
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
 
@@ -283,6 +284,76 @@ void test_packed_pass(int tuned, int dtype, const char* label, std::initializer_
   }
 }
 
+// An MLP's pass with the activation in the gate|up tiles' epilogue, as the fused MLP runs it (the norm's 8-bit rows
+// outside the scratch, pass_rows_at, in the gate|up rows' memory), against the tiles then swiglu_split: the activated
+// rows in 8 bits, their scales and the down projection of them, bit for bit, for SiLU and GELU (tanh), either
+// hand-over of the stages and the tiles in each order.  The gate|up sums are one run of K under `tuned` (more runs
+// keep the GEMM and swiglu_split); ruled: its table takes the pass so.
+struct PassGluShape {
+  int inter, hidden, rows;
+};
+void test_pass_glu(int tuned, int dtype, const char* label, bool ruled, std::initializer_list<PassGluShape> shapes,
+                   const KernelOptions& base, const Scratch& scratch) {
+  for (const PassGluShape& s : shapes) {
+    const int I = s.inter, H = s.hidden, rows = s.rows;
+    seed(label, I, H);
+    const BlockType& bt = block_type(dtype);
+    BlockMat gu = up_blocks(bt.dtype, random_blocks(bt, size_t(2 * I) * H / 32), 2 * I);
+    BlockMat down = up_blocks(bt.dtype, random_blocks(bt, size_t(H) * I / 32), H);
+    gu.q8 = down.q8 = true;
+    float* x = up(randv(size_t(rows) * H));
+    float* gain = up(randv(size_t(H), 1.0));
+    float* proj = dev<float>(size_t(rows) * 2 * I);
+    float* y = dev<float>(size_t(rows) * H);
+    KernelOptions o = base;
+    o.tuning = tuned;
+    Launch L;
+    L.scratch = &scratch;
+    L.opt = &o;
+    const std::string tag = std::string(label) + " " + std::to_string(2 * I) + "x" + std::to_string(H) + " rows " +
+                            std::to_string(rows);
+    check(tag + ": one run of K", gemm_blocks_q8_runs(tuned, 2 * I, H) == 1);
+    if (ruled)
+      check(tag + ": the tiles take the gate|up pass with its activation, a round's rows do not",
+            gemm_blocks_pass_glu_takes(gu, H, I, rows, L) && !gemm_blocks_pass_glu_takes(gu, H, I, 16, L));
+    const size_t codes = size_t(rows) * I, groups = codes / 32;
+    std::vector<int> handovers{0};
+    if (sm90_or_newer()) handovers.push_back(1);
+    for (const int act : {int(FLYX_MOE_SWIGLU), int(FLYX_MOE_GELU_TANH)}) {
+      rmsnorm_split(x, H, gain, 0.f, 1e-6f, rows, H, L, true);
+      gemm_blocks_staged(gu, H, proj, 2 * I, rows, false, L);
+      swiglu_split(proj, 2 * I, I, rows, L, true, nullptr, {}, act, false);
+      const auto want_q = bytes_of(scratch.q8, codes), want_d = bytes_of(scratch.q8_scale, groups);
+      gemm_blocks_staged(down, I, y, H, rows, false, L);
+      const auto want_y = bytes_of(y, size_t(rows) * H);
+      bool same = true;
+      for (const int mbar : handovers)
+        for (const int band : {0, 1, 2}) {
+          CK(cudaMemset(scratch.q8, 0x55, codes));
+          CK(cudaMemset(scratch.q8_scale, 0xFF, groups * sizeof(float)));
+          CK(cudaMemset(y, 0xFF, size_t(rows) * H * sizeof(float)));
+          const Scratch normed = pass_rows_at(scratch, proj, rows, H);
+          Launch in = L;
+          in.scratch = &normed;
+          rmsnorm_split(x, H, gain, 0.f, 1e-6f, rows, H, in, true);
+          gemm_q8_0_pass_glu(gu, H, I, scratch.q8, scratch.q8_scale, rows, act, in, mbar, band);
+          same = same && bytes_of(scratch.q8, codes) == want_q && bytes_of(scratch.q8_scale, groups) == want_d;
+          gemm_blocks_staged(down, I, y, H, rows, false, L);
+          same = same && bytes_of(y, size_t(rows) * H) == want_y;
+        }
+      check(tag + (act == FLYX_MOE_SWIGLU ? ", SiLU" : ", GELU (tanh)") +
+                ": the tiles' and swiglu_split's rows in 8 bits, and down's of them",
+            same);
+    }
+    for (void* p : {static_cast<void*>(x), static_cast<void*>(gain), static_cast<void*>(proj), static_cast<void*>(y),
+                    static_cast<void*>(const_cast<uint8_t*>(gu.data)),
+                    static_cast<void*>(const_cast<uint16_t*>(gu.scales)),
+                    static_cast<void*>(const_cast<uint8_t*>(down.data)),
+                    static_cast<void*>(const_cast<uint16_t*>(down.scales))})
+      CK(cudaFree(p));
+  }
+}
+
 }  // namespace
 
 void test_prefill_shapes() {
@@ -349,6 +420,14 @@ void test_prefill_shapes() {
                    {{8192, 3840, 96}, {3840, 4096, 96}, {4224, 2816, 128}, {2816, 2112, 128}, {3072, 2560, 128},
                     {1536, 2048, 192}},
                    engine, scratch);
+  // Gemma 4 26B-A4B's dense MLP (one tile of rows, and a last one part full; down's last span of two blocks) and a
+  // gate|up of 8192 x 3840; the other block types' instances under the defaults' runs, Q8_0's with K no whole
+  // windows (the passes option q8_tma leaves to the tiles).
+  test_pass_glu(rtx5080, FLYX_DT_GGML_Q4_0, "pass_glu(5080)", true,
+                {{2112, 2816, 128}, {2112, 2816, 333}, {4096, 3840, 200}}, engine, scratch);
+  test_pass_glu(-1, FLYX_DT_GGML_Q5_0, "pass_glu(Q5_0)", false, {{1856, 2688, 300}}, engine, scratch);
+  test_pass_glu(-1, FLYX_DT_GGML_IQ4_NL, "pass_glu(IQ4_NL)", false, {{2304, 2688, 300}}, engine, scratch);
+  test_pass_glu(-1, FLYX_DT_GGML_Q8_0, "pass_glu(Q8_0)", false, {{1344, 2944, 600}}, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }
