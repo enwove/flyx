@@ -22,7 +22,8 @@ so they are printed and not held.
   first llama.cpp with NemoChonk takes a file with an MTP block for a draft model only), and every `logits` entry's
   prompt twice: in one decode, and a token a decode.  Each run's logits [T][vocab] against `reference64`: the largest
   difference over the largest |reference64| at most 1e-3, and the same argmax in every row.  llama.cpp's MTP is not
-  compared.
+  compared.  Where the reference's indexer had a tie and llama.cpp's own indexer_score ties there too, llama.cpp is
+  given the reference's positions (see Llama), so those rows stay held.
 
 --automodel SRC: NVIDIA NeMo Automodel's NemoChonk (SRC a checkout of github.com/NVIDIA-NeMo/Automodel; its
   nemo_automodel/components/models/nemochonk), on the CPU in float32 (SRC's requirements installed: torch,
@@ -143,9 +144,9 @@ class TensorHead(ctypes.Structure):
 GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32 = 0, 1, 26
 LOG_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
 EVAL_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p)
-# llama.cpp's names for what a block selects: an attention block's positions (nemochonk.cpp), an MoE's experts
-# (llama-graph.cpp's build_moe_ffn)
-SELECTION = re.compile(rb"(indexer_top_k|ffn_moe_topk)-(\d+)")
+# llama.cpp's names for what a block selects: an attention block's positions and the indexer scores they are the best
+# of (nemochonk.cpp), an MoE's experts (llama-graph.cpp's build_moe_ffn)
+SELECTION = re.compile(rb"(indexer_top_k|indexer_score|ffn_moe_topk)-(\d+)")
 
 
 def library(libdir: Path, name: str) -> ctypes.CDLL:
@@ -158,7 +159,12 @@ def library(libdir: Path, name: str) -> ctypes.CDLL:
 class Llama:
     """The few llama.cpp calls a whole-prompt evaluation needs, and what each block selects: the positions an
     attention block's indexer keeps and the experts an MoE routes to, read from the graph's `indexer_top_k-<block>`
-    and `ffn_moe_topk-<block>` tensors through the scheduler's eval callback."""
+    and `ffn_moe_topk-<block>` tensors through the scheduler's eval callback.
+
+    Ties, as Automodel's: where the reference's indexer boundary fell between equal scores (`ties`) and llama.cpp kept
+    other positions, the callback writes the reference's positions into `indexer_top_k-<block>` before the graph goes
+    on when llama.cpp's own `indexer_score-<block>` of every position the two differ in are equal (counted in
+    `aligned`): either set is the indexer's answer there, and the rows after stay comparable."""
 
     def __init__(self, libdir: Path, threads: int):
         if hasattr(os, "add_dll_directory"):
@@ -168,9 +174,13 @@ class Llama:
         ggml.ggml_get_name.argtypes = [ctypes.c_void_p]
         ggml.ggml_get_name.restype = ctypes.c_char_p
         ggml.ggml_backend_tensor_get.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        ggml.ggml_backend_tensor_set.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
         self.threads = threads
         self.log: list[str] = []
         self.selected: dict[tuple[str, int, int], tuple[int, ...]] = {}  # (kind, block, position) -> chosen
+        self.ties: dict[tuple[int, int], tuple[int, ...]] = {}  # (block, position) -> the reference's at a tie
+        self.aligned = 0
+        self._scores: dict[int, np.ndarray] = {}  # block -> the decode's indexer scores [row][cell]
         self._first, self._error = 0, None
         self._log_cb = LOG_CALLBACK(lambda level, text, _: self.log.append(text.decode("utf-8", "replace")))
         self._eval_cb = EVAL_CALLBACK(self._observe)
@@ -219,22 +229,59 @@ class Llama:
                              "as llama.h has them at 80ca635e1 and 075e6c75d (defaults read as: "
                              + ", ".join(bad) + ")")
 
+    def expect(self, trace) -> None:
+        """The next run's reference trace: its index ties."""
+        self.aligned = 0
+        self.ties = {(block, position): tuple(sorted(chosen)) for block, position, chosen, gap in trace.index
+                     if gap == 0.0}
+
+    def note(self) -> str:
+        return f"{self.aligned} tie(s) at equal llama.cpp scores given the reference's positions" \
+            if self.aligned else ""
+
+    def _rows(self, tensor, name: bytes, ggml_type: int, dtype) -> tuple[list[int], np.ndarray]:
+        """A tensor's rows (runs along its first dimension, each contiguous) as the backend holds them, and each row's
+        byte offset in it."""
+        head = TensorHead.from_address(tensor)
+        if head.type != ggml_type or head.nb[0] != 4:
+            raise ValueError(f"llama.cpp's {name.decode()} is not a {np.dtype(dtype).name} tensor here")
+        k, ne, nb = head.ne[0], tuple(head.ne)[1:], tuple(head.nb)[1:]
+        size = 4 * k + sum((n - 1) * b for n, b in zip(ne, nb))
+        raw = np.empty(size, dtype=np.uint8)
+        self.ggml.ggml_backend_tensor_get(tensor, raw.ctypes.data, 0, size)
+        offsets = [i3 * nb[2] + i2 * nb[1] + i1 * nb[0]
+                   for i3 in range(ne[2]) for i2 in range(ne[1]) for i1 in range(ne[0])]
+        return offsets, np.array([raw[o:o + 4 * k].view(dtype) for o in offsets])
+
+    def _kept(self, tensor, block: int, position: int, row: int, offset: int, kept: tuple[int, ...]):
+        """What block's indexer keeps at a row: llama.cpp's choice, or at a tie of the reference's where llama.cpp's
+        own scores of the positions the two differ in are equal, the reference's, written over llama.cpp's."""
+        want, scores = self.ties.get((block, position)), self._scores.get(block)
+        if want is None or kept == want or scores is None or len(want) != len(kept):
+            return kept
+        if len({float(scores[row][i]) for i in set(kept) ^ set(want)}) != 1:
+            return kept
+        ids = np.array(want, dtype=np.int32)
+        self.ggml.ggml_backend_tensor_set(tensor, ids.ctypes.data, offset, ids.nbytes)
+        self.aligned += 1
+        return want
+
     def _observe(self, tensor, ask, _):
         name = SELECTION.fullmatch(self.ggml.ggml_get_name(tensor) or b"")
         if ask or not name:
             return bool(name) if ask else True
         try:
-            head = TensorHead.from_address(tensor)
-            k, ne, nb = head.ne[0], tuple(head.ne)[1:], tuple(head.nb)[1:]
-            if head.type != GGML_TYPE_I32 or head.nb[0] != 4:
-                raise ValueError(f"llama.cpp's {name[0].decode()} is not an int32 tensor here")
-            size = 4 * k + sum((n - 1) * b for n, b in zip(ne, nb))
-            raw = np.empty(size, dtype=np.uint8)
-            self.ggml.ggml_backend_tensor_get(tensor, raw.ctypes.data, 0, size)
-            rows = np.lib.stride_tricks.as_strided(raw.view(np.int32), (ne[2], ne[1], ne[0], k), nb[::-1] + (4,))
+            block = int(name[2])
+            if name[1] == b"indexer_score":  # before its top_k in the graph
+                self._scores[block] = self._rows(tensor, name[0], GGML_TYPE_F32, np.float32)[1]
+                return True
+            offsets, rows = self._rows(tensor, name[0], GGML_TYPE_I32, np.int32)
             kind = "index" if name[1] == b"indexer_top_k" else "experts"
-            for r, ids in enumerate(rows.reshape(-1, k)):
-                self.selected[(kind, int(name[2]), self._first + r)] = tuple(sorted(int(i) for i in ids))
+            for r, ids in enumerate(rows):
+                kept, position = tuple(sorted(int(i) for i in ids)), self._first + r
+                if kind == "index":
+                    kept = self._kept(tensor, block, position, r, offsets[r], kept)
+                self.selected[(kind, block, position)] = kept
         except Exception as e:  # an exception cannot cross the C caller: kept, raised after the decode
             self._error = e
         return True
@@ -259,6 +306,7 @@ class Llama:
         params.offload_kqv = params.op_offload = False
         params.cb_eval = ctypes.cast(self._eval_cb, ctypes.c_void_p)
         self.selected.clear()
+        self._scores.clear()
         ctx = self.lib.llama_init_from_model(model, params)
         if not ctx:
             raise SystemExit("llama.cpp could not make a context:\n" + "".join(self.log[-30:]))
@@ -388,8 +436,10 @@ def check_llama_cpp(libdir: Path, directory: Path, threads: int) -> bool:
                         raise SystemExit(f"{directory}'s goldens are not this tree's reference's: make them again")
                     for step, how in ((len(prompt), "one decode"), (1, "a token a decode")):
                         what = f"{len(prompt)} tokens, {how}"
+                        llama.expect(trace)
                         got = llama.logits(model, prompt, step)
-                        report.rows(what, got, want, LLAMA_BOUND, selections(llama.selected, trace, what, report))
+                        cut = selections(llama.selected, trace, what, report, note=llama.note())
+                        report.rows(what, got, want, LLAMA_BOUND, cut)
             finally:
                 llama.lib.llama_model_free(model)
     return report.ok
