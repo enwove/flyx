@@ -1,11 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Backend ABI 142 (include/flyx/backend_abi.h) leaves every existing model as it was:
-//   * the extended structs' sizes, pinned so that a later edit is deliberate;
-//   * a block built zeroed, as every builder builds them, means what it meant before: a zeroed gated delta net or GDN
+// Backend ABI 142's modes and fields (include/flyx/backend_abi.h), each off in a block built zeroed:
+//   * the extended structs' sizes, pinned so that an edit of them is deliberate;
+//   * a block built zeroed, as every builder builds them, keeps its kind's meaning: a zeroed gated delta net or GDN
 //     state convolves 2 nk dk + nv dv channels (flyx_gdn_channels, flyx_gdn_state_channels: one update), an attention
 //     indexer is QSA's, an MLP SwiGLU without act_limit, an MoE without latent experts, side input or a bias on the
 //     logits, an MTP without side rows, and core/interfaces/abi_checks.h's gate finds no ABI 142 mode in any of them;
-//   * each new mode or field, set alone, is what the gate names ("<kind> block N: <mode> is not implemented by this
+//   * each mode or field, set alone, is what the gate names ("<kind> block N: <mode> is not implemented by this
 //     backend"), and a backend that runs it lets it through.
 // CPU only, headers only.
 #include <functional>
@@ -19,13 +19,13 @@
 namespace ac = flyx::interfaces::abi_checks;
 using flyx::test::check;
 
-static_assert(sizeof(flyx_hc_block) == 96, "flyx_hc_block: 56 bytes before ABI 142");
-static_assert(sizeof(flyx_gdn_block) == 256, "flyx_gdn_block: 224 bytes before ABI 142");
-static_assert(sizeof(flyx_attn_block) == 504, "flyx_attn_block: 424 bytes before ABI 142");
-static_assert(sizeof(flyx_mlp_block) == 192, "flyx_mlp_block: 184 bytes before ABI 142");
-static_assert(sizeof(flyx_moe_block) == 416, "flyx_moe_block: 368 bytes before ABI 142");
-static_assert(sizeof(flyx_mtp_block) == 144, "flyx_mtp_block: 112 bytes before ABI 142");
-static_assert(sizeof(flyx_state) == 64, "flyx_state: 60 bytes before ABI 142");
+static_assert(sizeof(flyx_hc_block) == 96, "flyx_hc_block: 96 bytes");
+static_assert(sizeof(flyx_gdn_block) == 256, "flyx_gdn_block: 256 bytes");
+static_assert(sizeof(flyx_attn_block) == 504, "flyx_attn_block: 504 bytes");
+static_assert(sizeof(flyx_mlp_block) == 192, "flyx_mlp_block: 192 bytes");
+static_assert(sizeof(flyx_moe_block) == 416, "flyx_moe_block: 416 bytes");
+static_assert(sizeof(flyx_mtp_block) == 144, "flyx_mtp_block: 144 bytes");
+static_assert(sizeof(flyx_state) == 64, "flyx_state: 64 bytes");
 static_assert(alignof(flyx_hc_block) == 8 && alignof(flyx_gdn_block) == 8 && alignof(flyx_attn_block) == 8 &&
               alignof(flyx_mlp_block) == 8 && alignof(flyx_moe_block) == 8 && alignof(flyx_mtp_block) == 8);
 static_assert(FLYX_ACT_F32 == 6 && FLYX_HC_READ == 4 && FLYX_HC_WRITE == 5 && FLYX_MOE_RELU2 == 4);
@@ -34,7 +34,7 @@ static_assert(FLYX_INDEX_QSA == 0 && FLYX_INDEX_DSA == 1);
 namespace {
 
 // One description of a zeroed block of each extended kind (an MTP layer's attention and MLP its own), a GDN state and
-// a weight: what a builder makes of today's shapes.
+// a weight, as a builder makes them.
 struct Zeroed {
   enum { kHc, kGdn, kAttn, kMlp, kMoe, kMtpAttn, kMtpMlp, kMtp, kBlocks };
   std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
@@ -82,8 +82,8 @@ int main() {
     check(why.empty(), "the gate passes a zeroed block of each extended kind, its GDN state and weight (" + why + ")");
   }
   {
-    // An MTP block over an MoE without hyper-connections names no new field: the backends' own rules take it as before
-    // (cpu_ref refuses it, CUDA's open takes it: tests/backends/cuda/loader_test.cpp drafter_oom_names_drafter).
+    // An MTP block over an MoE without hyper-connections names no new field: the gate passes it, and the backends'
+    // rules take it (kMtpFfn, kMtpMoeNorm; tests/backends/cpu_ref/one_block.h mtp_cases).
     Zeroed z;
     z.blocks[Zeroed::kMtpMlp].kind = FLYX_BLOCK_MOE;
     z.blocks[Zeroed::kMtpMlp].moe.act = FLYX_MOE_SWIGLU;

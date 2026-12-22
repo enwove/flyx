@@ -6,7 +6,7 @@
 #   ops/activation/      NemoChonk's squared ReLU vs values worked out apart
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
-#   ops/moe/             the router's bias on its logits vs selections written out, and today's on its scores
+#   ops/moe/             the router's bias on its logits vs selections written out, and the bias on its scores
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree

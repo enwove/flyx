@@ -89,10 +89,10 @@ struct OneBlock {
   OneBlock& operator=(const OneBlock&) = delete;
 };
 
-// A zeroed block of each kind backend ABI 142 extends (HC, GDN, attention, MLP, MoE, MTP), of today's shapes, in one
-// description with what they need (an embedding and a head, the MTP layer's attention and MLP, the K/V, GDN and ring
-// states): what both backends open as before ABI 142 (tests/backends/cpu_ref/open_test.cpp; CUDA's gate in
-// tests/backends/cuda/loader_test.cpp).  Opened, never run.
+// A zeroed block of each kind backend ABI 142 extends (HC, GDN, attention, MLP, MoE, MTP), in one description with
+// what they need (an embedding and a head, the MTP layer's attention and MLP, the K/V, GDN and ring states): what
+// both backends open (tests/backends/cpu_ref/open_test.cpp; CUDA's gate in tests/backends/cuda/loader_test.cpp).
+// Opened, never run.
 struct ExtendedKinds : OneBlock {
   enum { kEmbed, kHc, kGdn, kAttn, kMlp, kMoe, kMtpAttn, kMtpMlp, kHead, kMtp, kBlocks };
   enum { kKv, kGdnState, kMtpKv, kRing, kStates };
@@ -258,7 +258,7 @@ inline const std::vector<MtpCase>& mtp_cases() {
   return cases;
 }
 
-// One ABI 142 mode or field set alone on ExtendedKinds, and what a backend that does not run it yet refuses it with
+// One ABI 142 mode or field set alone on ExtendedKinds, and what a backend that does not run it refuses it with
 // (core/interfaces/abi_checks.h's gate).
 struct Abi140Case {
   const char* what;

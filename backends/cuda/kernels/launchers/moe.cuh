@@ -197,7 +197,7 @@ bool blocks_ahead(const L2Ranges& r, const Launch& L);
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
 // normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (ABI 142's router_bias_on_logits,
 // NemoChonk's Flash; not beside logit_bias): the selection adds bias to the logits, not to the gated scores, the
-// weights from the gated scores as before (ops::moe_route's bias_on_logits).
+// weights from the gated scores without it (ops::moe_route's bias_on_logits).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
                const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr,

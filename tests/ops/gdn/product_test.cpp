@@ -139,7 +139,7 @@ void decays() {
         "gdn_decay: decay_min -0 is no floor: -30");
   check(gdn_decay(15.0, 5.0, -1.0, FLYX_GDN_DECAY_NEG_EXP, -20.0) == -20.0,
         "gdn_decay: a 15, dt_bias 5 (A softplus(20) just below -20), floor -20: -20");
-  // above the floor, and with none: A softplus(a + dt_bias), the bits every gated delta net had before ABI 142
+  // above the floor, and with none: A softplus(a + dt_bias), the plain gated delta net's bits
   bool same = true;
   for (const double a : {-3.0, -0.4, 0.0, 0.7, 2.5, 19.0, 25.0})
     for (const double dt : {-1.0, 0.0, 0.3})
@@ -219,7 +219,7 @@ void channels() {
       }
   check(same, "gdn_channels: nk dk + u (nk dk + nv dv), u = max(updates, 1), the ABI's block and state helpers'");
   check(gdn_channels(16, 32, 128, 128, 0) == 2 * 16 * 128 + 32 * 128,
-        "gdn_channels at updates 0: 2 nk dk + nv dv (every gated delta net before ABI 142)");
+        "gdn_channels at updates 0: 2 nk dk + nv dv (the plain gated delta net)");
   check(gdn_channels(24, 24, 128, 64, 3) == 16896 && gdn_channels(40, 40, 128, 64, 3) == 28160,
         "gdn_channels at updates 3, 24 and 40 heads of 128 and 64: 704 a head (16,896; 28,160)");
 }

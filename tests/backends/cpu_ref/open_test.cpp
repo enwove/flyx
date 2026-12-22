@@ -6,8 +6,8 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each one the reference does not run yet
-// refused as not implemented, beside blocks built zeroed of the kinds it extends, which open as before (one_block.h
+// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each one the reference does not run
+// refused as not implemented, beside blocks built zeroed of the kinds it extends, which open (one_block.h
 // ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
 // rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases);
 // the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
@@ -266,9 +266,9 @@ int main() {
       api->close(bm);
     }
   }
-  // Backend ABI 142: blocks built zeroed of each kind it extends open as before; each of its modes and fields, set
-  // alone, is refused in core/interfaces/abi_checks.h's words where the reference does not run it yet, and held to
-  // its rules where it does (below), never refused as not implemented.
+  // Backend ABI 142: blocks built zeroed of each kind it extends open; each of its modes and fields, set alone, is
+  // refused in core/interfaces/abi_checks.h's words where the reference does not run it, and held to its rules where
+  // it does (below), never refused as not implemented.
   {
     namespace rules = flyx::interfaces::abi_checks;
     using flyx::test::cpu_ref::ExtendedKinds;

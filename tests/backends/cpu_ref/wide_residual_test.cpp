@@ -5,7 +5,7 @@
 // of three streams; per body, the READ's weighted sum of the streams RMS-normed, the SwiGLU body on it and the WRITE
 // X_s = r_s X_s + w_s x, r_s the retention's diagonal; the head's READ (no norm), then the head.  The same forward
 // reading each retention whole gives other logits, so the check tells the two apart.  The side read (has_side) needs
-// an MoE that reads the side rows, which the reference does not run yet: ops/hc's test covers its arithmetic.
+// an MoE that reads the side rows, which this model has not: ops/hc's test covers its arithmetic.
 #include <algorithm>
 #include <bit>
 #include <cmath>

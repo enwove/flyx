@@ -4,10 +4,10 @@
 // cpu_ref and CUDA refuse a description in the same words:
 //   * the refusal's form, "<kind> block <index>: <reason>";
 //   * the gate both backends run first at open, which names the first ABI 142 mode or field a description uses that
-//     the backend does not run yet ("... is not implemented by this backend"; a block built zeroed passes it: every
-//     new field's zero is the meaning the block had before ABI 142);
+//     the backend does not run ("... is not implemented by this backend"; a block built zeroed passes it: every new
+//     field's zero keeps the block's kind's meaning);
 //   * every rule's reason (the design's 2.3-2.8), which a backend that runs a mode checks in place of the gate's line.
-// Each unit's commit sets its feature in a backend's Implemented and adds that backend's rules with these strings.
+// A backend's Implemented names the features it runs, and its rules use these strings.
 #pragma once
 
 #include <cstdint>
@@ -57,23 +57,22 @@ inline std::string state_refusal(int32_t state_kind, int index, std::string_view
 // "weight <index>: <reason>".
 inline std::string weight_refusal(int index, std::string_view reason) { return named("", "weight", index, reason); }
 
-// ---- the gate: what a backend does not run yet ------------------------------------------------------------------
+// ---- the gate: what a backend does not run --------------------------------------------------------------------------
 
 inline constexpr const char* kNotImplemented = " is not implemented by this backend";
 
-// What a backend runs of ABI 142's modes and fields; open refuses the rest (unimplemented).  Each is set, backend by
-// backend, by the commit that implements it (the design's units).
+// What a backend runs of ABI 142's modes and fields; open refuses the rest (unimplemented).
 struct Implemented {
-  bool hc_read_write = false;          // HC READ and WRITE and their fields (U1)
+  bool hc_read_write = false;          // HC READ and WRITE and their fields
   bool gated_delta_product = false;    // a GDN block's updates, q, k and v apart, decay_min, gate_first and
-                                       // out_norm_heads; a state's updates (U2)
-  bool dsa = false;                    // an attention block's index_mode DSA and its index_* fields (U3)
-  bool act_f32 = false;                // FLYX_ACT_F32 weights (U4)
-  bool router_bias_on_logits = false;  // an MoE block's router_bias_on_logits (U4)
-  bool relu2 = false;                  // an MLP's FLYX_MOE_RELU2, and RELU2's act_limit there and on experts (U4)
+                                       // out_norm_heads; a state's updates
+  bool dsa = false;                    // an attention block's index_mode DSA and its index_* fields
+  bool act_f32 = false;                // FLYX_ACT_F32 weights
+  bool router_bias_on_logits = false;  // an MoE block's router_bias_on_logits
+  bool relu2 = false;                  // an MLP's FLYX_MOE_RELU2, and RELU2's act_limit there and on experts
   bool latent_moe = false;             // an MoE block's latent, latent_down, latent_up, latent_norm and
-                                       // routed_from_side (U4)
-  bool mtp_moe_side = false;           // an MTP block's has_side and side_norm (U5)
+                                       // routed_from_side
+  bool mtp_moe_side = false;           // an MTP block's has_side and side_norm
 };
 
 inline bool norm_set(const flyx_norm& n) { return n.w != 0 || n.pad0 != 0 || n.offset != 0.0 || n.eps != 0.0; }
@@ -81,8 +80,8 @@ inline bool vnorm_set(const flyx_vnorm& n) {
   return n.kind != 0 || n.w != 0 || n.b != 0 || n.pad0 != 0 || n.offset != 0.0 || n.eps != 0.0;
 }
 
-// The first ABI 142 mode or non-zero ABI 142 field of a block, by name; null where it has none (it means what it
-// meant before ABI 142).
+// The first ABI 142 mode or non-zero ABI 142 field of a block, by name; null where it has none (it keeps its kind's
+// meaning).
 inline const char* hc_new_mode(const flyx_hc_block& b) {
   if (b.phase == FLYX_HC_READ) return "HC READ";
   if (b.phase == FLYX_HC_WRITE) return "HC WRITE";
@@ -118,7 +117,7 @@ inline const char* mlp_new_mode(const flyx_mlp_block& b) {
   if (b.act_limit != 0.f) return "act_limit";
   return nullptr;
 }
-// RELU2 experts are ABI 138's; their limit is new.
+// RELU2 experts are ABI 138's (Nemotron-H); their act_limit is ABI 142's.
 inline const char* moe_relu2_mode(const flyx_moe_block& b) {
   return b.act == FLYX_MOE_RELU2 && b.act_limit != 0.f ? "RELU2's act_limit" : nullptr;
 }

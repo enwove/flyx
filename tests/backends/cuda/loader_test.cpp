@@ -1749,12 +1749,12 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
 }
 
 // Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its gate passes blocks built zeroed of each kind
-// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes: tests/backends/cpu_ref/one_block.h
-// ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone that this backend does not run
-// yet (kRuns) before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one
-// it runs is never refused as not implemented, and its rules decide (below; wide_residual_rules,
-// gated_delta_product_open, dsa_rules).  Whole models of those kinds open here and in the GPU golden tests
-// (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
+// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
+// cpu_ref opens), and open refuses each mode or field set alone that this backend does not run (kRuns) before any
+// device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one it runs is never
+// refused as not implemented, and its rules decide (below; wide_residual_rules, gated_delta_product_open, dsa_rules).
+// Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
+// qwen4exp_cuda).
 void abi142_modes_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
   namespace ac = interfaces::abi_checks;

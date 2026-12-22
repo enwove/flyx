@@ -494,8 +494,8 @@ void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), each refused in
 // core/interfaces/abi_checks.h's words.  The target's blocks are those of no drafter (an MTP's layer and HC blocks, a
-// kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor WRITE is taken
-// as before.  A weight layer (the CUDA backend's weight_layers) runs from a body up to the next mixer, the FFN after
+// kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor WRITE is held
+// to none.  A weight layer (the CUDA backend's weight_layers) runs from a body up to the next mixer, the FFN after
 // an FFN, or the head.  Then, READ or WRITE anywhere, no block beside them that reads the dynamic hyper-connections'
 // rows (hc_dynamic_beside_refusal), as the CUDA backend refuses them.
 void check_hc_read_write(const flyx_model_desc& d) {
@@ -731,7 +731,7 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
 // ABI 142: a gated delta product of u = max(updates, 1) delta steps a token (u > 1: nk == nv, no adapters, a SiLU
 // gate; check_gated_delta_product), its channels [q | k (u nk dk) | v (u nv dv)] with k's, v's and b's rows
 // update-major; q, k and v projected apart where qkv is -1; a decay floor; the gate before the norm; a norm per head.
-// At u = 1 with none of them, the gated delta net as before ABI 142, step for step.
+// At u = 1 with none of them, the plain gated delta net, step for step.
 void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   if (B.rule == FLYX_GDN_RULE_SSM) return ssm_mixer(s, B, verify);
   const auto* M = s->m;
@@ -2835,7 +2835,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
-    // ABI 142's modes and fields this backend does not run yet, before anything else reads the description.
+    // ABI 142's modes and fields this backend does not run (the gate), before anything else reads the description.
     if (const std::string why = flyx::interfaces::abi_checks::unimplemented(*desc, kImplemented); !why.empty())
       throw std::runtime_error(why);
     check_hc_read_write(*desc);  // and the rules of those it runs: HC READ and WRITE

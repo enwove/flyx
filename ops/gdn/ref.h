@@ -130,7 +130,7 @@ inline void gdn_product_row(double* S, const double* q, const double* k, const d
 }
 
 // A value head's output with its gate (ABI 142): gate_first: y = rmsnorm(o act(z); w, eps); else rmsnorm(o; w, eps)
-// act(z) (the gate after the norm, every gated delta net before ABI 142).  act silu, or sigmoid where sigmoid_gate;
+// act(z) (the gate after the norm, gate_first 0).  act silu, or sigmoid where sigmoid_gate;
 // w the head's dv weights (null: no norm, y = o act(z)).  y may be o.
 inline void gdn_out_norm(const double* o, const double* z, const double* w, int dv, double eps, bool gate_first,
                          bool sigmoid_gate, double* y) {
