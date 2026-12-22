@@ -204,12 +204,7 @@ inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSe
       const MoeQ8Out q8_out = moe_q8_out_in(r.act, R * K, I, moe_q8_mins(l.down));
       grouped = moe_bank_gate_up_q8out(r.x, H, l.gate, r.ids, R, K, I, H, l.act, q8_out, r.sc, r.L,
                                        /*q8_ready=*/false, BankRange{}, &l.up, &gt_gate, &gt_up);
-      dn_q8_sc = *r.sc;
-      dn_q8_sc.q8_a = q8_out.q8_a;
-      dn_q8_sc.q8_d = q8_out.q8_d;
-      dn_q8_sc.q8_s = q8_out.q8_s;
-      dn_q8_sc.stage_elems = size_t(R) * size_t(K) * size_t(I);
-      dn_q8_sc.prompt_q8_elems = 0;
+      dn_q8_sc = moe_down_scratch(*r.sc, q8_out, R * K, I);
       dn_sc = &dn_q8_sc;
       down_q8_ready = true;
     } else {
@@ -298,12 +293,7 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
     copy_beside(gu_planes, r.copied);
     if (r.act && moe_dp4a_q8out_takes(l.gate, R, K, I, H, r.sc, r.L, &l.up)) {
       const MoeQ8Out q8_out = moe_q8_out_in(r.act, M, I, moe_q8_mins(l.down));
-      MoeScratch dn_q8_sc = *r.sc;
-      dn_q8_sc.q8_a = q8_out.q8_a;
-      dn_q8_sc.q8_d = q8_out.q8_d;
-      dn_q8_sc.q8_s = q8_out.q8_s;
-      dn_q8_sc.stage_elems = size_t(M) * size_t(I);
-      dn_q8_sc.prompt_q8_elems = 0;
+      MoeScratch dn_q8_sc = moe_down_scratch(*r.sc, q8_out, M, I);
       // Overlap both resident gate+up and resident down with cold gate+up copies (2:1 copy/compute balance) while
       // reusing {0, E} grouped tasks with no extra group_tasks launch.
       const int grouped_res = moe_bank_gate_up_q8out(

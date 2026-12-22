@@ -301,12 +301,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
         copy_beside(w.gate_planes, M, gather_gate);
         if (use_q8out) {
           const MoeQ8Out q8_out = moe_q8_out_in(act, M, I, moe_q8_mins(moe.down));
-          MoeScratch dn_q8_sc = sc;
-          dn_q8_sc.q8_a = q8_out.q8_a;
-          dn_q8_sc.q8_d = q8_out.q8_d;
-          dn_q8_sc.q8_s = q8_out.q8_s;
-          dn_q8_sc.stage_elems = size_t(M) * size_t(I);
-          dn_q8_sc.prompt_q8_elems = 0;
+          MoeScratch dn_q8_sc = moe_down_scratch(sc, q8_out, M, I);
           const int grouped_res = moe_bank_gate_up_q8out(x, H, moe.gate_up, gather_ids, R, K, I, H, moe.act, q8_out,
                                                          &sc, L, false, BankRange{0, E, &gu_staged}, nullptr, &gt_gu);
           moe_bank_down_grouped(act, I, moe.down, gt_dn, gather_ids, weights, R, K, H, I, y, H, false, &dn_q8_sc, L,
@@ -338,12 +333,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
         moe_sum_slots(sc.down_buf, weights, R, K, H, y, false, pst);
       } else if (use_q8out) {
         const MoeQ8Out q8_out = moe_q8_out_in(act, M, I, moe_q8_mins(moe.down));
-        MoeScratch dn_q8_sc = sc;
-        dn_q8_sc.q8_a = q8_out.q8_a;
-        dn_q8_sc.q8_d = q8_out.q8_d;
-        dn_q8_sc.q8_s = q8_out.q8_s;
-        dn_q8_sc.stage_elems = size_t(M) * size_t(I);
-        dn_q8_sc.prompt_q8_elems = 0;
+        MoeScratch dn_q8_sc = moe_down_scratch(sc, q8_out, M, I);
         const int grouped = moe_bank_gate_up_q8out(x, H, moe.gate_up, ids, R, K, I, H, moe.act, q8_out, &sc, L, false,
                                                    BankRange{}, nullptr, &gt_gu);
         moe_bank_down_grouped(act, I, moe.down, gt_dn, ids, weights, R, K, H, I, y, H, false, &dn_q8_sc, L, nullptr,
