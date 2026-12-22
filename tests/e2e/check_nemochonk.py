@@ -40,10 +40,10 @@ V6   speed (recorded): flyx bench on moe_offload and code_short, -n 128, plain a
 V7   vision: llama-server MODEL --mmproj MMPROJ -c 8192 --reasoning-format none -cmoe --no-op-offload answers each
      --images file (PNG or JPEG) greedily (64 tokens, the top 20 log-probabilities a token), every image before flyx
      runs on any (the server stopped first: a card need not hold the model twice); kld --mmproj --image --text (that
-     answer) --ctx 8192 --save teacher forces flyx on it, and the KL over llama.cpp's top 20 (both renormalized over those
-     tokens) is computed here: mean <= 0.02, the same top-1 >= 95%.  The answer's tokens must be flyx's tokens of its
-     text.  flyx run --image answers each image (a smoke test).  Images pre-sized to whole 28-pixel tiles (long side
-     <= 1540), so neither engine resamples: llama.cpp takes each at its own size, and flyx's image budget at kld's
+     answer) --ctx 8192 --save teacher forces flyx on it, and the KL over llama.cpp's top 20 (both renormalized over
+     those tokens) is computed here: mean <= 0.02, the same top-1 >= 95%.  The answer's tokens must be flyx's tokens
+     of its text.  flyx run --image answers each image (a smoke test).  Images pre-sized to whole 28-pixel tiles (long
+     side <= 1540), so neither engine resamples: llama.cpp takes each at its own size, and flyx's image budget at kld's
      context of 8192 (Engine::image_token_budget_for: 3080 tokens) takes up to 1540 x 1540 whole.  kld's line an image
      must show its tokens at its own size, or the image is not compared (FAIL); the prompts' lengths in both engines
      are recorded.

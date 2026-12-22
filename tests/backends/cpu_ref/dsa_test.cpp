@@ -163,8 +163,8 @@ int main(int argc, char** argv) {
   };
   // A model's rows for tokens, prefilled in passes of each split's sizes, against expected()'s: every row's logits, or
   // (last_only: passes of more than FLYX_MAX_ROWS rows, whose rows the CUDA backend's logits do not all hold) each
-  // pass's last row's, which CUDA gives as row 0 and cpu_ref as its own, the row picking the pass's token.  attends: its rows past the budget read fewer
-  // positions than dense attention's (not where V is zero: every position gives 0).
+  // pass's last row's, which CUDA gives as row 0 and cpu_ref as its own, the row picking the pass's token.  attends:
+  // its rows past the budget read fewer positions than dense attention's (not where V is zero: every position gives 0).
   auto test_model = [&](const DsaModel& model, const std::vector<int32_t>& tokens, const std::string& with,
                         bool attends, bool last_only, const std::vector<std::vector<int>>& splits) {
     const int T = int(tokens.size());
