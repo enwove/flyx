@@ -563,6 +563,38 @@ inline const std::vector<HcRuleCase>& hc_rule_cases() {
        },
        "mtp block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
        "drafter's included)"},
+      // a drafter's blocks, which the target's rules (kHcFamilies among them) leave out: its MIX beside the target's
+      // READ and WRITE, and its READ and WRITE (an MTP layer's attention and MLP here) beside a target of MIXes alone
+      {"an MTP layer's MIX beside the target's READs and WRITEs",
+       [](M& m) {
+         m.blocks.push_back(m.hc(FLYX_HC_MIX));
+         flyx_block t{};
+         t.kind = FLYX_BLOCK_MTP;
+         t.mtp.has_hc = 1;
+         t.mtp.embed = t.mtp.head = t.mtp.attn = t.mtp.mlp = -1;
+         t.mtp.hc_attn = t.mtp.hc_ffn = t.mtp.hc_head = M::kBlocks;
+         m.blocks.push_back(t);
+         m.desc.blocks = m.blocks.data();
+         m.desc.n_blocks = int(m.blocks.size());
+       },
+       "hc block 10: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"a drafter's READ and WRITE beside a target of MIXes",
+       [](M& m) {
+         m.blocks[M::kRead2] = m.hc(FLYX_HC_MIX);
+         m.blocks[M::kWrite2] = m.hc(FLYX_HC_MIX);
+         m.blocks[M::kReadHead] = m.hc(FLYX_HC_COLLAPSE);
+         flyx_block t{};
+         t.kind = FLYX_BLOCK_MTP;
+         t.mtp.embed = t.mtp.head = t.mtp.hc_attn = t.mtp.hc_ffn = t.mtp.hc_head = -1;
+         t.mtp.attn = M::kRead1;
+         t.mtp.mlp = M::kWrite1;
+         m.blocks.push_back(t);
+         m.desc.blocks = m.blocks.data();
+         m.desc.n_blocks = int(m.blocks.size());
+       },
+       "hc block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
   };
   return cases;
 }
