@@ -31,15 +31,16 @@
 // Q4_K blocks, and the Q8_0 one under moe_situ=exact), a gated delta net beside attention (the tiny Qwen3.5, its NVFP4
 // copy and the one of 128-wide heads), experts beside attention (the tiny gpt-oss at gpt-oss's head dimension), Gemma
 // 4 (the tiny Gemma 4 E, the tiny Gemma 4's NVFP4 copy, whose MLPs' down projections read a K that is no multiple of
-// 64, and the tiny Gemma 4 MoE), drafters drafting (the tiny Qwen3.5's MTP layer and its DFlash2 drafter, EAGLE-4
-// beside bf16 linears and beside NVFP4 ones, DSpine, DFlash, a DFlash2 drafter of blocks of 8 whose chains are drafted
-// in groups, Gemma 4's assistant on the tiny Gemma 4 E and on the NVFP4 copy), and adapters beside the linears (a
-// PEFT adapter on the tiny Qwen3.5's attention, MLP and gated delta nets; the tiny Llama's NVFP4 copy with the file's
-// own).  A head of packed blocks with binary16 inputs scores 16 rows at a time (wide_head_test.cpp): its model's
-// rounds of several sequences hold FLYX_MAX_ROWS rows in all, and a batch of more runs one sequence after the other,
-// each what it is alone.  So do an NVFP4 model's without the wide option, whether or not its sequences' own rounds
-// are wide (default_rounds, the tiny Qwen3.5's NVFP4 copy).  Each model's backend says those rows
-// (flyx_backend_api::batch_rows), and its engine plans by them.
+// 64, and the tiny Gemma 4 MoE), Mamba-2 mixers and gateless experts beside attention without a rotary (the tiny
+// Nemotron-H, its mixers' and experts' matrices Q5_0 blocks), drafters drafting (the tiny Qwen3.5's MTP layer and its
+// DFlash2 drafter, EAGLE-4 beside bf16 linears and beside NVFP4 ones, DSpine, DFlash, a DFlash2 drafter of blocks of
+// 8 whose chains are drafted in groups, Gemma 4's assistant on the tiny Gemma 4 E and on the NVFP4 copy), and
+// adapters beside the linears (a PEFT adapter on the tiny Qwen3.5's attention, MLP and gated delta nets; the tiny
+// Llama's NVFP4 copy with the file's own).  A head of packed blocks with binary16 inputs scores 16 rows at a time
+// (wide_head_test.cpp): its model's rounds of several sequences hold FLYX_MAX_ROWS rows in all, and a batch of more
+// runs one sequence after the other, each what it is alone.  So do an NVFP4 model's without the wide option, whether or
+// not its sequences' own rounds are wide (default_rounds, the tiny Qwen3.5's NVFP4 copy).  Each model's backend says
+// those rows (flyx_backend_api::batch_rows), and its engine plans by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
 #include <cstdint>
@@ -255,6 +256,9 @@ int main(int argc, char** argv) {
         .drafter_file = "tiny_gemma4_assistant",
         .activations = "exact"}},
       {{.what = "Gemma 4 with experts beside every MLP (the tiny Gemma 4 MoE)", .file = "tiny_gemma4_moe.gguf"}},
+      // Nemotron-H (tests/e2e/gguf_test.cpp loads the file so): its mixers' and experts' matrices Q5_0 blocks.
+      {{.what = "Mamba-2 mixers and gateless experts beside attention without a rotary (the tiny Nemotron-H)",
+        .file = "tiny_nemotron_h.gguf"}},
       {{.what = "a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)",
         .file = "quant_Q8_0.gguf",
         .activations = "exact"},
