@@ -14,7 +14,7 @@
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
-#include "backends/cuda/regions/paged_separate_gather.h"
+#include "backends/cuda/regions/paged_gather.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -3834,7 +3834,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     uint8_t* res_d = dev<uint8_t>(E);
     CK(cudaMemcpy(res_d, res_h.data(), E, cudaMemcpyHostToDevice));
 
-    PagedSeparateLayer l{};
+    PagedGatherLayer l{};
     l.gate = gate;
     l.up = upm;
     l.down = downm;
@@ -3878,12 +3878,12 @@ void test_nvfp4_moe_q8_mma_and_gather() {
 
     const std::string tag = "NVFP4 sep_gather (" + std::to_string(H) + "x" + std::to_string(I) +
                             (gc.has_rs ? " rs)" : ")");
-    const bool gate_ok = paged_separate_gather_shape_refusal(l) != nullptr &&
-                         paged_separate_gather_shape_refusal(l, &ko_mma) != nullptr &&
-                         paged_separate_gather_shape_refusal(l, &ko_vec) != nullptr &&
-                         paged_separate_gather_shape_refusal(l, &ko_q8) == nullptr &&
-                         paged_separate_gather_refusal(l, Rmax, &sc, RL) == nullptr &&
-                         paged_separate_gather_refusal(l, Rmax, &sc, RL_mma) != nullptr;
+    const bool gate_ok = paged_gather_shape_refusal(l) != nullptr &&
+                         paged_gather_shape_refusal(l, &ko_mma) != nullptr &&
+                         paged_gather_shape_refusal(l, &ko_vec) != nullptr &&
+                         paged_gather_shape_refusal(l, &ko_q8) == nullptr &&
+                         paged_gather_refusal(l, Rmax, &sc, RL) == nullptr &&
+                         paged_gather_refusal(l, Rmax, &sc, RL_mma) != nullptr;
     std::printf("  %-4s %-56s\n", gate_ok ? "ok" : "FAIL", (tag + " admits q8 only, refuses default/mma/vec").c_str());
     if (!gate_ok) ++g_fail;
 
@@ -3893,8 +3893,8 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     float* gu = dev<float>(size_t(Mmax) * 2 * I);
     float* act = dev<float>(size_t(Mmax) * I);
     float* out = dev<float>(size_t(Rmax) * H);
-    const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax, /*fuse=*/true);
-    PagedSeparateRound r{};
+    const size_t scratch_bytes = paged_layer_gather_bytes(l, Mmax, /*fuse=*/true);
+    PagedGatherRound r{};
     r.x = x;
     r.ids = ids;
     r.weights = w;
@@ -3958,29 +3958,29 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       }
       r1_ref = snap_out(R);
       poison();
-      run_paged_separate_direct(l, r, /*fuse=*/false);
+      run_paged_direct(l, r, /*fuse=*/false);
       const auto dir_u = snap_out(R);
       poison();
-      run_paged_separate_direct(l, r, /*fuse=*/true);
+      run_paged_direct(l, r, /*fuse=*/true);
       const auto dir_f = snap_out(R);
       poison();
       CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
       int cb_hits = 0;
-      run_paged_separate_gather(l, r, [&]() { ++cb_hits; }, /*fuse=*/false);
+      run_paged_gather(l, r, [&]() { ++cb_hits; }, /*fuse=*/false);
       const auto gath = snap_out(R);
       poison();
       CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
       int cb_hits_f = 0;
-      run_paged_separate_gather(l, r, [&]() { ++cb_hits_f; }, /*fuse=*/true);
+      run_paged_gather(l, r, [&]() { ++cb_hits_f; }, /*fuse=*/true);
       const auto gath_f = snap_out(R);
       // Verify capped copy_slots (max_copies < M) and defer_reduce + moe_sum_slots stay 0-ULP bit-exact.
       poison();
       CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
-      PagedSeparateRound rc = r;
+      PagedGatherRound rc = r;
       rc.max_copies = std::max(1, (R * top_k) / 2);
       rc.defer_reduce = true;
       int cb_hits_c = 0;
-      run_paged_separate_gather(l, rc, [&]() { ++cb_hits_c; }, /*fuse=*/true);
+      run_paged_gather(l, rc, [&]() { ++cb_hits_c; }, /*fuse=*/true);
       moe_sum_slots(sc.down_buf, w, R, top_k, H, out, false, RL.st);
       const auto gath_c = snap_out(R);
       const bool ok = cb_hits == 1 && cb_hits_f == 1 && cb_hits_c == 1 &&
@@ -4000,23 +4000,23 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       r.rows = Rmax;
       CK(cudaMemcpy(ids, r_full.data(), r_full.size() * sizeof(int), cudaMemcpyHostToDevice));
       poison();
-      run_paged_separate_direct(l, r, /*fuse=*/false);
+      run_paged_direct(l, r, /*fuse=*/false);
       const auto plain_g = snap_out(Rmax);
       cudaStream_t gst = nullptr;
       CK(cudaStreamCreateWithFlags(&gst, cudaStreamNonBlocking));
-      PagedSeparateRound gr = r;
+      PagedGatherRound gr = r;
       gr.rows = Rmax;
       gr.L = RL;
       gr.L.st = gst;
       poison();
       CK(cudaDeviceSynchronize());
-      run_paged_separate_gather(l, gr, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);  // warm-up outside capture
+      run_paged_gather(l, gr, paged_gather_detail::NoopDownWait{}, /*fuse=*/true);  // warm-up outside capture
       CK(cudaStreamSynchronize(gst));
       CK(cudaDeviceSynchronize());
       cudaGraph_t cap = nullptr;
       cudaGraphExec_t exec = nullptr;
       CK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal));
-      run_paged_separate_gather(l, gr, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);
+      run_paged_gather(l, gr, paged_gather_detail::NoopDownWait{}, /*fuse=*/true);
       CK(cudaStreamEndCapture(gst, &cap));
       CK(cudaGraphInstantiate(&exec, cap, 0));
       CK(cudaGraphDestroy(cap));
@@ -4707,7 +4707,7 @@ void test_inkling2_moe() {
   // experts across independent fixed-VA buffers (first half on device, second half in mapped pinned host memory
   // simulating host_read) at any group size G (default E/4, and G=1 for per-expert objects, B2) and verify exact
   // bit-identity against unified moe_gate_up / moe_down for R=1 (DIRECT_R1), R=4 (!DIRECT_R1), fused & unfused,
-  // and gathered decode (gather_copy_grouped + grouped in-place + copied scratch).
+  // and the paged layer's direct and gathered rounds.
   auto check_grouped_experts = [&](const std::string& tag, const ExpertMat& w_gu, const ExpertMat& w_dn,
                                    const Launch& L, int force_G = 0) {
     if (!moe_grouped_dp4a_takes(w_gu, 4, top_k, H, &msc, L) || !moe_grouped_dp4a_takes(w_dn, 4, top_k, I, &msc, L))
@@ -4823,8 +4823,8 @@ void test_inkling2_moe() {
         cudaFree(q);
     }
 
-    // 2. Gathered grouped decode: resident groups 0..1 in VRAM, cold groups 2..3 on mapped host (copies=2 gathered
-    // via gather_copy_grouped, remaining cold experts read in place via host_read).
+    // 2. The paged layer's rounds (paged_gather.h) of a gate|up matrix: resident groups 0..1 in VRAM, cold groups 2..3
+    // on mapped host, read in place or gathered (copies=2: the other cold experts in place; 0: every one gathered).
     {
       const int rows = 4, pairs = rows * top_k, copies = 2;
       int r0 = 0;
@@ -4847,71 +4847,70 @@ void test_inkling2_moe() {
       for (int e = 0; e < dev_groups_n * G; ++e) resident[size_t(e)] = 1;
       auto* d_resident = dev<uint8_t>(E);
       CK(cudaMemcpy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
-      int* d_ids = dev<int>(pairs);
-      int* d_slot = dev<int>(pairs);
-      gather_plan(d_eidx + pair0, pairs, d_resident, E, copies, d_ids, d_slot, L.st);
-      auto build_gather = [&](const ExpertMat& w, const PlaneInfo& pi, size_t data_off, size_t scales_off,
-                              size_t rs_off, uint8_t** buf, GroupedGatherPlanes* planes) {
-        ExpertMat c = w;
-        *planes = {};
-        planes->group_experts = G;
-        const size_t b_data = align256(pi.data_stride * copies);
-        const size_t b_scales = align256(pi.scales_stride * copies);
-        const size_t b_rs = align256(pi.rs_stride * copies);
-        *buf = dev<uint8_t>(b_data + b_scales + b_rs + 256);
-        size_t at = 0;
-        auto add_plane = [&](size_t group_off, size_t stride, auto& dst_ptr) {
-          if (!stride) return;
-          const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
-          planes->plane[planes->count++] = {d_hosts, group_off, *buf + at, stride, blocks};
-          planes->blocks += blocks;
-          dst_ptr = reinterpret_cast<std::remove_reference_t<decltype(dst_ptr)>>(*buf + at);
-          at += align256(stride * copies);
-        };
-        if (w.packed()) {
-          add_plane(data_off, pi.data_stride, c.blk.data);
-          add_plane(scales_off, pi.scales_stride, c.blk.scales);
-          c.blk.rows = copies * c.N;
-        } else {
-          add_plane(data_off, pi.data_stride, c.q);
-          add_plane(scales_off, pi.scales_stride, c.s);
-        }
-        add_plane(rs_off, pi.rs_stride, c.rs);
-        c.n_experts = copies;
-        return c;
-      };
-      uint8_t *gu_buf = nullptr, *dn_buf = nullptr;
-      GroupedGatherPlanes gu_gp, dn_gp;
-      const ExpertMat gu_copies = build_gather(w_gu, gu_p, gu_data_off, gu_scales_off, gu_rs_off, &gu_buf, &gu_gp);
-      const ExpertMat dn_copies = build_gather(w_dn, dn_p, dn_data_off, dn_scales_off, dn_rs_off, &dn_buf, &dn_gp);
-      gather_copy_grouped(gu_gp, d_eidx + pair0, d_slot, pairs, L.st);
-      gather_copy_grouped(dn_gp, d_eidx + pair0, d_slot, pairs, L.st);
+      PagedGatherLayer l;
+      l.gate = w_gu;
+      l.down = w_dn;
+      l.gate_planes = {gu_data_off, gu_scales_off, gu_rs_off, gu_p.data_stride, gu_p.scales_stride};
+      l.down_planes = {dn_data_off, dn_scales_off, dn_rs_off, dn_p.data_stride, dn_p.scales_stride};
+      l.group_bases = d_bases;
+      l.group_hosts = d_hosts;
+      l.resident = d_resident;
+      l.group_experts = G;
+      l.has_rs = w_gu.rs || w_dn.rs;
+      l.hidden = H;
+      l.inter = I;
+      l.n_experts = E;
+      l.top_k = top_k;
+      l.act = MoeAct{FLYX_MOE_SITU, beta, lb};
+      if (const char* why = paged_gather_refusal(l, rows, &msc, L))
+        throw std::runtime_error("grouped gathered round test refused: " + std::string(why));
       float* act_one = dev<float>(size_t(pairs) * I);
-      float* act_grp = dev<float>(size_t(pairs) * I);
       float* y_one = dev<float>(size_t(rows) * H);
-      float* y_grp = dev<float>(size_t(rows) * H);
-      moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
-                  true, act_one, I, &msc, L);
+      moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, l.act, true, act_one, I, &msc, L);
       moe_down(act_one, I, w_dn, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_one, H, false, &msc, L);
-      const BankRange in_place{0, E}, copied{E, copies};
-      moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_ids, rows, top_k, I, H,
-                               MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_grp, I, &msc, L, false, nullptr, in_place);
-      moe_bank_gate_up(d_x + size_t(r0) * H, H, gu_copies, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
-                       true, act_grp, I, &msc, L, true, nullptr, copied);
-      moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_ids, d_ew + pair0, rows, top_k, H, I, y_grp, H, false, &msc, L,
-                            nullptr, 0, {in_place, true}, false);
-      moe_bank_down(act_grp, I, dn_copies, d_ids, d_ew + pair0, rows, top_k, H, I, y_grp, H, false, &msc, L, nullptr, 0,
-                    {copied, true}, nullptr, true);
-      moe_sum_slots(msc.down_buf, d_ew + pair0, rows, top_k, H, y_grp, false, L.st);
-      const std::vector<int> planned = down_i(d_ids, pairs);
-      if (std::none_of(planned.begin(), planned.end(), [&](int id) { return id >= E; }))
-        throw std::runtime_error("grouped gathered round test copies no expert");
-      expect_bits("grouped gathered gate|up == unified " + gtag, down(act_grp, size_t(pairs) * I),
-                  down(act_one, size_t(pairs) * I));
-      expect_bits("grouped gathered down == unified " + gtag, down(y_grp, size_t(rows) * H),
-                  down(y_one, size_t(rows) * H));
-      for (void* q : {(void*)d_resident, (void*)d_ids, (void*)d_slot, (void*)gu_buf, (void*)dn_buf, (void*)act_one,
-                      (void*)act_grp, (void*)y_one, (void*)y_grp})
+      const auto want = down(y_one, size_t(rows) * H);
+      PagedGatherRound r;
+      r.x = d_x + size_t(r0) * H;
+      r.ids = d_eidx + pair0;
+      r.weights = d_ew + pair0;
+      r.rows = rows;
+      r.gu = dev<float>(size_t(pairs) * 2 * I);
+      r.act = dev<float>(size_t(pairs) * I);
+      r.out = dev<float>(size_t(rows) * H);
+      r.sc = &msc;
+      r.L = L;
+      r.exact_situ = moe_situ_exact(L, rows, w_gu);
+      r.gather_ids = dev<int>(pairs);
+      r.gather_slot = dev<int>(pairs);
+      r.gathered_bytes = paged_layer_gather_bytes(l, pairs);
+      r.gathered = dev<uint8_t>(r.gathered_bytes);
+      CK(cudaStreamCreateWithFlags(&r.side.st, cudaStreamNonBlocking));
+      for (cudaEvent_t* e : {&r.side.fork, &r.side.join, &r.copied})
+        CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+      for (const bool fuse : {true, false}) {
+        const std::string rtag = gtag + (fuse ? " fused" : " unfused");
+        run_paged_direct(l, r, fuse);
+        expect_bits("paged direct == unified " + rtag, down(r.out, size_t(rows) * H), want);
+        for (const int max_copies : {copies, 0}) {
+          int waits = 0;
+          r.max_copies = max_copies;
+          r.defer_reduce = max_copies == 0;
+          CK(cudaMemset(r.gathered, 0xee, r.gathered_bytes));
+          CK(cudaMemset(r.out, 0x7f, size_t(rows) * H * sizeof(float)));
+          run_paged_gather(l, r, [&] { ++waits; }, fuse);
+          if (r.defer_reduce) moe_sum_slots(msc.down_buf, r.weights, rows, top_k, H, r.out, false, L.st);
+          expect_bits("paged gather == unified " + rtag + " copies=" + std::to_string(max_copies),
+                      down(r.out, size_t(rows) * H), want);
+          const std::vector<int> planned = down_i(r.gather_ids, pairs);
+          if (waits != 1 || std::none_of(planned.begin(), planned.end(), [&](int id) { return id >= E; }))
+            throw std::runtime_error("grouped gathered round test copies no expert, or skips the caller's wait");
+        }
+      }
+      CK(cudaDeviceSynchronize());
+      for (cudaEvent_t e : {r.side.fork, r.side.join, r.copied}) CK(cudaEventDestroy(e));
+      CK(cudaStreamDestroy(r.side.st));
+      for (void* q : {(void*)d_resident, (void*)r.gather_ids, (void*)r.gather_slot, (void*)r.gathered, (void*)act_one,
+                      (void*)y_one, (void*)r.gu, (void*)r.act, (void*)r.out})
         cudaFree(q);
     }
 
