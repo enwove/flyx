@@ -414,7 +414,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   verify_scales_with_width_ = true;
   // Default FP8 KV cache (matches Qwen3.8-27B default path; verified in docs/design/numerics.md).
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
+  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 

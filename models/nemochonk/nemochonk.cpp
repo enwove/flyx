@@ -379,7 +379,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(o, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
+  if (!choose_drafters(o, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, &err))
     throw std::runtime_error(err);
 

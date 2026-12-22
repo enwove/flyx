@@ -745,7 +745,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
+  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
   drafters_reg_.validate_selected(file, requested, target);
   if (!tables_.set_activations(options.activations, declared_activations(file), options.fp4_inputs, &err))
     throw std::runtime_error(err);
