@@ -60,6 +60,12 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const f
   return g_cpu->prefill(p, s, t, n, g);
 }
 
+int hook_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  const int rc = g_cpu->prefill_ex(p, s, in, g);
+  if (rc == 0 && in) g_tracked_pos += in->n;
+  return rc;
+}
+
 int hook_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!flyx_room(g_tracked_pos, g_max_ctx)) {
     g_oob_launch = true;
@@ -90,6 +96,7 @@ void test_grammar_rollback_near_max_ctx(const char* model, const flyx_backend_ap
 
   auto delegated = *cpu;
   delegated.prefill = hook_prefill;
+  delegated.prefill_ex = hook_prefill_ex;
   delegated.launch = hook_launch;
   delegated.read = hook_read;
   delegated.rewind = hook_rewind;
@@ -222,6 +229,7 @@ void test_prepare_failure_resets_session(const char* model, const flyx_backend_a
 
   auto delegated = *cpu;
   delegated.prefill = hook_prefill;
+  delegated.prefill_ex = hook_prefill_ex;
   delegated.launch = hook_launch;
   delegated.read = hook_read;
   delegated.rewind = hook_rewind;
@@ -2742,6 +2750,248 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
   flyx_test_delegate(nullptr);
 }
 
+// Regression test: when Pass 1 succeeds (advancing device position) and Pass 2's next_prefill_pass() fails,
+// Generation resets the session so the next request on the same Session starts from 0 rather than appending at a stale
+// device position. Conversely, failing Pass 1 before any prefill_ex ran preserves prior idle session state.
+const flyx_backend_api* g_p2_cpu = nullptr;
+flyx_seq* g_p2_target_seq = nullptr;
+int g_p2_fail_enter_on = -1;
+int g_p2_enter_calls = 0;
+int g_p2_prefill_ex_calls = 0;
+int g_p2_rewind_zero_calls = 0;
+int32_t g_p2_device_pos = 0;
+int32_t g_p2_first_prefill_pos = -1;
+bool g_p2_armed = false;
+bool g_p2_injected_err = false;
+
+int p2_enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+  if (g_p2_armed) {
+    ++g_p2_enter_calls;
+    if (g_p2_enter_calls == g_p2_fail_enter_on) {
+      g_p2_injected_err = true;
+      return -1;
+    }
+  }
+  return g_p2_cpu->enter_prefill(m, plan);
+}
+
+int p2_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  if (g_p2_armed && s == g_p2_target_seq) {
+    if (g_p2_first_prefill_pos < 0) g_p2_first_prefill_pos = g_p2_device_pos;
+    ++g_p2_prefill_ex_calls;
+  }
+  const int rc = g_p2_cpu->prefill_ex(p, s, in, g);
+  if (rc == 0 && in && s == g_p2_target_seq) g_p2_device_pos += in->n;
+  return rc;
+}
+
+int p2_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  const int rc = g_p2_cpu->rewind(s, pos, anchor);
+  if (s == g_p2_target_seq) {
+    if (rc == 1) {
+      g_p2_device_pos = pos;
+      if (g_p2_armed && pos == 0) ++g_p2_rewind_zero_calls;
+    } else if (rc == 0) {
+      g_p2_device_pos = 0;
+    }
+  }
+  return rc;
+}
+
+int p2_read(flyx_seq* s, flyx_round_result* r) {
+  const int rc = g_p2_cpu->read(s, r);
+  if (rc == 0 && r && s == g_p2_target_seq) g_p2_device_pos = r->position;
+  return rc;
+}
+
+int p2_restore(flyx_seq* s, int32_t slot, int32_t anchor) {
+  const int rc = g_p2_cpu->restore(s, slot, anchor);
+  if (rc >= 0 && s == g_p2_target_seq) g_p2_device_pos = rc;
+  return rc;
+}
+
+const char* p2_last_error() {
+  if (g_p2_injected_err) {
+    g_p2_injected_err = false;
+    return "injected pass plan failure";
+  }
+  return g_p2_cpu->last_error();
+}
+
+void test_pass2_plan_failure_resets_session(const char* model, const flyx_backend_api* cpu) {
+  g_p2_cpu = cpu;
+  g_p2_target_seq = nullptr;
+  g_p2_fail_enter_on = -1;
+  g_p2_enter_calls = 0;
+  g_p2_prefill_ex_calls = 0;
+  g_p2_rewind_zero_calls = 0;
+  g_p2_device_pos = 0;
+  g_p2_first_prefill_pos = -1;
+  g_p2_armed = false;
+  g_p2_injected_err = false;
+
+  auto delegated = *cpu;
+  delegated.enter_prefill = p2_enter_prefill;
+  delegated.prefill_ex = p2_prefill_ex;
+  delegated.rewind = p2_rewind;
+  delegated.read = p2_read;
+  delegated.restore = p2_restore;
+  delegated.last_error = p2_last_error;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    g_p2_cpu = nullptr;
+    flyx_test_delegate(nullptr);
+    check(false, "pass2_plan_failure: load engine: " + err);
+    return;
+  }
+  check(engine.unified_loop_available(), "pass2_plan_failure: CPU engine runs unified loop");
+
+  auto prompt_of = [](int n, int salt) {
+    std::vector<int32_t> p(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) p[size_t(i)] = 3 + (i * 7 + salt) % 50;
+    return p;
+  };
+  // 20-token canonical prefix (> FLYX_MAX_ROWS) + 50 remaining tokens -> Pass 1 [20, 52) (32 rows), Pass 2 [52, 70) (18).
+  const std::vector<int32_t> p_long = prompt_of(70, 13);
+  const std::vector<int32_t> p_prefix(p_long.begin(), p_long.begin() + 20);
+  const std::vector<int32_t> p_next = prompt_of(40, 29);
+
+  std::vector<int32_t> want_next;
+  {
+    Session fresh(&engine);
+    check(fresh.init(&err), "pass2_plan_failure: fresh session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = p_next;
+    rq.max_new_tokens = 6;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    check(generate(fresh, rq,
+                   [&](std::string_view, const int32_t* t, int nt) {
+                     want_next.insert(want_next.end(), t, t + nt);
+                     return true;
+                   },
+                   &res, &err) == 0,
+          "pass2_plan_failure: fresh reference generation: " + err);
+  }
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    g_p2_cpu = nullptr;
+    flyx_test_delegate(nullptr);
+    check(false, "pass2_plan_failure: session init: " + err);
+    return;
+  }
+  g_p2_target_seq = s.seq();
+  g_p2_device_pos = 0;
+
+  // Populate idle session state at position 20.
+  {
+    GenerateRequest rq0;
+    rq0.prompt = p_prefix;
+    rq0.prefill_only = true;
+    GenerateResult r0;
+    err.clear();
+    const int rc0 = generate(s, rq0, [](std::string_view, const int32_t*, int) { return true; }, &r0, &err);
+    check(rc0 == 0 && s.state_pos() == 20 && g_p2_device_pos == 20,
+          "pass2_plan_failure: initial prefill_only establishes idle state at 20 (state_pos=" +
+              std::to_string(s.state_pos()) + ", dev_pos=" + std::to_string(g_p2_device_pos) + ")");
+  }
+
+  // 1. Pass 1 plan failure (before any prefill_ex runs) preserves prior idle session state.
+  {
+    g_p2_enter_calls = 0;
+    g_p2_prefill_ex_calls = 0;
+    g_p2_rewind_zero_calls = 0;
+    g_p2_first_prefill_pos = -1;
+    g_p2_fail_enter_on = 1;
+    g_p2_armed = true;
+
+    GenerateRequest rq1;
+    rq1.prompt = p_long;
+    rq1.max_new_tokens = 4;
+    rq1.ignore_eos = true;
+    GenerateResult r1;
+    const int rc1 = generate(s, rq1, [](std::string_view, const int32_t*, int) { return true; }, &r1, &err);
+    g_p2_armed = false;
+    g_p2_fail_enter_on = -1;
+
+    check(rc1 != 0 && g_p2_enter_calls == 1 && g_p2_prefill_ex_calls == 0 && g_p2_rewind_zero_calls == 0 &&
+              s.state_pos() == 20 && g_p2_device_pos == 20,
+          "pass2_plan_failure: Pass 1 failure preserves prior idle state at 20 (rc=" + std::to_string(rc1) +
+              ", enter=" + std::to_string(g_p2_enter_calls) + ", prefill=" + std::to_string(g_p2_prefill_ex_calls) +
+              ", rewind0=" + std::to_string(g_p2_rewind_zero_calls) + ", state_pos=" + std::to_string(s.state_pos()) +
+              ", dev_pos=" + std::to_string(g_p2_device_pos) + ")");
+  }
+
+  // 2. Pass 1 succeeds (advancing device position to 52) and Pass 2's plan fails -> session resets to 0.
+  {
+    g_p2_enter_calls = 0;
+    g_p2_prefill_ex_calls = 0;
+    g_p2_rewind_zero_calls = 0;
+    g_p2_first_prefill_pos = -1;
+    g_p2_fail_enter_on = 2;
+    g_p2_armed = true;
+
+    GenerateRequest rq2;
+    rq2.prompt = p_long;
+    rq2.max_new_tokens = 4;
+    rq2.ignore_eos = true;
+    GenerateResult r2;
+    const int rc2 = generate(s, rq2, [](std::string_view, const int32_t*, int) { return true; }, &r2, &err);
+    g_p2_armed = false;
+    g_p2_fail_enter_on = -1;
+
+    check(rc2 != 0 && g_p2_prefill_ex_calls == 1 && g_p2_first_prefill_pos == 20 && g_p2_enter_calls == 2 &&
+              g_p2_rewind_zero_calls == 1 && s.state_pos() == 0 && s.tokens().empty() && g_p2_device_pos == 0,
+          "pass2_plan_failure: Pass 2 failure resets advanced device state (rc=" + std::to_string(rc2) +
+              ", enter=" + std::to_string(g_p2_enter_calls) + ", prefill=" + std::to_string(g_p2_prefill_ex_calls) +
+              ", first_pos=" + std::to_string(g_p2_first_prefill_pos) +
+              ", rewind0=" + std::to_string(g_p2_rewind_zero_calls) + ", state_pos=" + std::to_string(s.state_pos()) +
+              ", dev_pos=" + std::to_string(g_p2_device_pos) + ")");
+  }
+
+  // 3. The next request on the same Session starts cleanly from position 0 and matches a fresh session.
+  {
+    g_p2_first_prefill_pos = -1;
+    g_p2_prefill_ex_calls = 0;
+    g_p2_fail_enter_on = -1;
+    g_p2_armed = true;
+
+    GenerateRequest rq3;
+    rq3.prompt = p_next;
+    rq3.max_new_tokens = 6;
+    rq3.ignore_eos = true;
+    GenerateResult r3;
+    std::vector<int32_t> got_next;
+    err.clear();
+    const int rc3 = generate(s, rq3,
+                             [&](std::string_view, const int32_t* t, int nt) {
+                               got_next.insert(got_next.end(), t, t + nt);
+                               return true;
+                             },
+                             &r3, &err);
+    g_p2_armed = false;
+
+    check(rc3 == 0 && r3.usage.reused_tokens == 0 && g_p2_first_prefill_pos == 0 && got_next == want_next,
+          "pass2_plan_failure: next request starts cleanly at pos 0 and matches fresh session (rc=" +
+              std::to_string(rc3) + ", reused=" + std::to_string(r3.usage.reused_tokens) +
+              ", first_pos=" + std::to_string(g_p2_first_prefill_pos) + ", err=" + err + ")");
+  }
+
+  g_p2_target_seq = nullptr;
+  g_p2_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
 }  // namespace
 
 // A stop string that completes inside a round of several tokens: the reply's tokens (usage.new_tokens, what a server
@@ -2883,6 +3133,7 @@ int main(int argc, char** argv) {
   test_return_to_decode_last_pass_only(argv[1], cpu);
   test_replay_binds_own_decode_plan(argv[1], cpu);
   test_early_prefill_prefetch(argv[1], cpu);
+  test_pass2_plan_failure_resets_session(argv[1], cpu);
   test_stop_string_usage_under_drafts(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

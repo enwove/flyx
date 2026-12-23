@@ -115,7 +115,7 @@ std::vector<CheckpointTake> PrefillCheckpoints::before(const plan::PrefillPass& 
   const bool crossed_one = align > 1 && ran.crossed.count > 0;
   const int at = crossed_one ? int(ran.crossed.at[0]) : pos;
   const bool cut = holds(cuts, at);
-  const bool tail_starts = tail == pos;
+  const bool tail_starts = next && next->last && tail == pos;
   Session::Anchor anchor = Session::Anchor::None;
   bool last_start = false;
   if (next) {

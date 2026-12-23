@@ -146,6 +146,26 @@ void test_one_state_a_pass() {
   t.divergences = {576};
   t.keep = -1;
   TABLE(table(t, {512, 1200}), "0-512\n512-1200 keeps 576\ntake divergence\n");
+
+  // keeps_last_start with align > 1: only when n is a multiple of align.
+  t = prompt(1200);
+  t.align = 64;
+  t.keeps_last_start = true;
+  TABLE(table(t, {512, 1024, 1200}), "0-512\n512-1024\n1024-1200 keeps 1152\ntake end\n");
+  t = prompt(1216);
+  t.align = 64;
+  t.keeps_last_start = true;
+  TABLE(table(t, {512, 1024, 1216}), "0-512\n512-1024\ntake end\n1024-1216\ntake end\n");
+
+  // at_end() with align > 1: a cache_prefixes mark in [at, n) promotes the end checkpoint to a prefix anchor.
+  t = prompt(1200, {576});
+  t.align = 64;
+  const std::vector<int32_t> in_tail{700};
+  t.cache_prefixes = in_tail;
+  TABLE(table(t, {1200}), "0-1200 keeps 576\ntake end, prefix anchor\n");
+  const std::vector<int32_t> before_cut{575};
+  t.cache_prefixes = before_cut;
+  TABLE(table(t, {1200}), "0-1200 keeps 576\ntake end\n");
 }
 
 void test_anchors() {
@@ -173,6 +193,17 @@ void test_anchors() {
   TABLE(table(t, {8192, 16384, 24576, 25000}),
         "0-8192\ntake message, prefix anchor\n8192-16384\ntake message, prefix anchor\n16384-24576\n"
         "24576-25000\ntake end, prefix anchor\n");
+
+  // Multi-cut crossed() (ran.crossed.count >= 2): cache_prefixes between cuts and share_system_prefix matching a cut.
+  t = prompt(1200, {200, 500, 900});
+  t.divergences = {500};
+  t.keep = 900;
+  t.share_system_prefix = 500;
+  const std::vector<int32_t> between_cuts{350, 1050};
+  t.cache_prefixes = between_cuts;
+  TABLE(table(t, {1200}),
+        "0-1200\ntake message at 200, prefix anchor\ntake divergence at 500, shared\n"
+        "take message at 900, prefix anchor, kept\ntake end\n");
 }
 
 void test_round_tail() {
@@ -191,6 +222,23 @@ void test_round_tail() {
   // One that began before the pass has its restore point already.
   t = prompt(1034, {}, 1024);
   TABLE(table(t, {1034}, {.tail = 1020}), "1024-1034\ntake end\n");
+  // before(): tail == pos on a cancelled or non-last pass does not trigger tail_starts.
+  t = prompt(1200, {512});
+  t.keep = 1200;
+  t.disk_cache = true;
+  PrefillPass ran0, mid1;
+  ran0.pos = 0;
+  ran0.rows = 512;
+  mid1.pos = 512;
+  mid1.rows = 512;
+  mid1.last = false;
+  auto fmt = [](const std::vector<CheckpointTake>& takes) {
+    std::string out;
+    for (const auto& take : takes) out += text_of(take) + "\n";
+    return out;
+  };
+  TABLE(fmt(t.before(ran0, nullptr, 512)), "take message\n");
+  TABLE(fmt(t.before(ran0, &mid1, 512)), "take message\n");
 }
 
 void test_images() {
@@ -207,6 +255,25 @@ void test_images() {
   t.cuts.clear();
   TABLE(table(t, {600, 1300}), "0-600 keeps 448\n600-1300 keeps 1280\ntake end\n");
   TABLE(table(t, {600, 1300}, {.max_snap_lag = 100}), "0-600 keeps none\n600-1300 keeps 1280\ntake end\n");
+
+  // align > 1 + crossed_one + in_media(pos): the cut before the image is taken, but share stays false while pos is in
+  // media (whereas without media, share is true).
+  const auto span = images({{500, 100}});
+  t = prompt(1200, {448});
+  t.align = 64;
+  t.share_system_prefix = 512;
+  t.media = &span;
+  TABLE(table(t, {512, 1024, 1200}), "0-512 keeps 448\ntake message\n512-1024\n1024-1200 keeps 1152\ntake end\n");
+  t.media = nullptr;
+  TABLE(table(t, {512, 1024, 1200}),
+        "0-512 keeps 448\ntake message, shared\n512-1024\n1024-1200 keeps 1152\ntake end\n");
+
+  // inside() with align > 1 where media walkback reaches at == 0 must return FLYX_PREFILL_SNAP_NONE, not 0.
+  const auto early = images({{10, 140}});
+  t = prompt(300);
+  t.align = 64;
+  t.media = &early;
+  TABLE(table(t, {150, 300}), "0-150 keeps none\n150-300 keeps 256\ntake end\n");
 }
 
 void test_whole_and_cancelled() {
@@ -247,6 +314,14 @@ void test_cuts() {
   // As many as a prefill takes beside the message's, the last ones.
   const std::vector<int> many{100, 200, 300, 400, 500, 600};
   CUTS(divergence_cuts(many, cuts, 0, 1200, 1, 512, 0, none), 400, 500, 600);
+  // after < n remainder rejection: 380 leaves 520 = 512 + 8 (<= FLYX_MAX_ROWS) before cut 900, so it is dropped,
+  // while 370 (530 = 512 + 18) and 388 (512 exact) stay; with after == n (no cut after), 680 (1200 - 680 = 520) stays.
+  CUTS(divergence_cuts(std::vector<int>{370, 380, 388}, cuts, 0, 1200, 1, 512, 0, none), 370, 388);
+  CUTS(divergence_cuts(std::vector<int>{680}, {}, 0, 1200, 1, 512, 0, none), 680);
+  // Reverse-spacing filter from the last match back: drops 690 (gap 10 <= FLYX_MAX_ROWS to 700) and 180 (gap 520 =
+  // 512 + 8 <= FLYX_MAX_ROWS to 700), keeping 100 (gap 600 = 512 + 88) and 700; an exact multiple of base also stays.
+  CUTS(divergence_cuts(std::vector<int>{100, 180, 690, 700}, {}, 0, 1600, 1, 512, 0, none), 100, 700);
+  CUTS(divergence_cuts(std::vector<int>{180, 1204}, {}, 0, 1600, 1, 512, 0, none), 180, 1204);
 }
 
 }  // namespace

@@ -635,7 +635,8 @@ bool Generation::deliver(const flyx_round_result& r) {
 bool Generation::take_checkpoints(const std::vector<CheckpointTake>& takes) {
   bool ok = true;
   for (const CheckpointTake& t : takes) {
-    if (t.inside >= 0 && api_->prefill_snapshot(s_->seq(), t.inside) != 0) continue;  // the backend holds it no more
+    if (t.inside >= 0 && (!api_->prefill_snapshot || api_->prefill_snapshot(s_->seq(), t.inside) != 0))
+      continue;  // the backend holds it no more
     if (!s_->take_checkpoint(req_.prompt, pos_, t.keep, t.anchor, t.share, media(), t.kind) && !t.optional) ok = false;
   }
   return ok;
@@ -1291,6 +1292,9 @@ exec::PreparedStep Generation::plan_remaining_prefill(exec::PrefillPreview* prev
 }
 
 bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
+  // Pass 1 has not moved device state yet, so failing it preserves prior idle session state; Pass 2+ already advanced
+  // the device sequence, so any failure resets the session to avoid desyncing state_pos_ from device position.
+  const bool reset = ran_.has_value();
   plan::PrefillPassSchedule& sched = prefill_schedule_;
   if (!unified_active_) {
     // The load published no resource plan, so there is nothing to solve or publish: passes of the session's own width,
@@ -1303,12 +1307,12 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
       std::string err;
       if (plan::PrefillPassSplit::make(prefill_pass_inputs(), shape, pass_limits_reader(), &split, &err) !=
           plan::PrefillSplitStatus::ok)
-        return fail(err, false);
+        return fail(err, reset);
       sched.begin(std::move(split));
     }
     *pass_plan = e_->prefill_plan();
-    if (!*pass_plan) return fail("prefill refused: no lowered prefill plan handle", false);
-    return sched.next(out) || fail("prefill pass schedule exhausted", false);
+    if (!*pass_plan) return fail("prefill refused: no lowered prefill plan handle", reset);
+    return sched.next(out) || fail("prefill pass schedule exhausted", reset);
   }
 
   const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
@@ -1321,7 +1325,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     std::string low_err;
     *pass_plan = e_->acquire_unified_prefill_plan(prep.shape, &low_err);
     if (!*pass_plan) {
-      return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, false);
+      return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, reset);
     }
     return true;
   };
@@ -1337,11 +1341,11 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
   }
   for (;;) {
     if (sched.split) {
-      if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", false);
+      if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
       const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false),
                                                            unified_prefill_plan_, *out);
       if (prep.ok) return adopt(prep);
-      if (prep.failure != exec::PrepareFailure::rejected || recomputed) return fail(prep.error, false);
+      if (prep.failure != exec::PrepareFailure::rejected || recomputed) return fail(prep.error, reset);
       recomputed = true;
       sched.clear();
       continue;
@@ -1371,11 +1375,11 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
       if (recomputed ||
           (prep.failure == exec::PrepareFailure::rejected && !narrowed && !budget_drift) ||
           (prep.failure != exec::PrepareFailure::rejected && !oom_reclaimed))
-        return fail(prep.error, false);
+        return fail(prep.error, reset);
       recomputed = true;
       continue;
     }
-    if (!prep.passes) return fail("unified prefill: the solve came back without its passes", false);
+    if (!prep.passes) return fail("unified prefill: the solve came back without its passes", reset);
     if (e_->options().verbose) {
       const auto& sh = prep.plan.shape;
       const std::string home_tail =
@@ -1406,7 +1410,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     unified_prefill_host_read_bytes_ = one_pass ? prep.plan.walk_result.host_read_total : 0;
     unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
-    if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", false);
+    if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
     return adopt(prep.allocated);
   }
 }

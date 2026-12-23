@@ -2076,7 +2076,7 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
         check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
                                             " passes: the device table's last logits bit for bit");
       // Also exercise prefill_ex with prev_tokens (host-hashed whole-pass PLE prefetch on continuation passes).
-      if (tier != FLYX_PLE_GPU && api->prefill_ex && passes.size() > 1) {
+      if (tier != FLYX_PLE_GPU && passes.size() > 1) {
         Session s_ex(&engine);
         std::string err_ex;
         require(s_ex.init(&err_ex), where + " (prefill_ex): session init: " + err_ex);

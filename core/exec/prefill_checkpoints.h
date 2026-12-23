@@ -62,7 +62,7 @@ struct PrefillCheckpoints {
   std::vector<int> divergences;  // those of them that are divergences
   int keep = -1;                // the one the session keeps (-1: none)
   int system_end = 0;           // what the template opens every conversation with ends here
-  int share_system_prefix = 0;  // the client's system prompt: a checkpoint in it is shared at once
+  int share_system_prefix = -1; // the client's system prompt: a checkpoint in it is shared at once
   std::span<const int32_t> cache_prefixes;  // the client's cache marks, ascending
   const std::vector<interfaces::MediaSpan>* media = nullptr;  // the prompt's images; no checkpoint inside one
   bool disk_cache = false;      // the session's checkpoints go to disk

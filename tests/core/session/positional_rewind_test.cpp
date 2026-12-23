@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
   auto api = *g.cpu;
   api.seq_new_in = seq_new_in;
   api.prefill = prefill;
-  api.prefill_ex = g.cpu->prefill_ex ? prefill_ex : nullptr;
+  api.prefill_ex = prefill_ex;
   api.prefill_snapshot = prefill_snapshot;
   api.seq_limits = seq_limits;
   api.launch = launch;
