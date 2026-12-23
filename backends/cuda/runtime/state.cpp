@@ -4496,6 +4496,14 @@ void* ensure_capture_scratch(flyx_seq* s, size_t bytes) {
   return p;
 }
 
+void free_capture_scratch(flyx_seq* s) {
+  if (!s || !s->capture_buf) return;
+  cudaStreamSynchronize(s->st);
+  cudaFree(s->capture_buf);
+  s->capture_buf = nullptr;
+  s->capture_buf_bytes = 0;
+}
+
 void ensure_logprobs_scratch(flyx_seq* s) {
   if (!s || s->dry || s->lp_row_dev) return;
   const size_t row_bytes = size_t(FLYX_MAX_WIDE_ROWS) * sizeof(flyx_token_logprob);

@@ -199,6 +199,12 @@ def main():
                                                "positions": [9999]}),
                 ("position out of range (-)", {"prompt_tokens": [1, 2, 3], "layers": [0], "projections": ["gdn.out"],
                                                "positions": [-9999]}),
+                ("uint64 max position wrap", {"prompt_tokens": [1, 2, 3], "layers": [0], "projections": ["gdn.out"],
+                                              "positions": [18446744073709551615]}),
+                ("uint64 max layer wrap", {"prompt_tokens": [1, 2, 3], "layers": [18446744073709551615],
+                                           "projections": ["gdn.out"]}),
+                ("uint64 max token wrap", {"prompt_tokens": [18446744073709551615], "layers": [0],
+                                           "projections": ["gdn.out"]}),
                 ("invalid sides", {"prompt": "hi", "layers": [0], "projections": ["gdn.out"], "sides": ["middle"]}),
                 ("invalid format", {"prompt": "hi", "layers": [0], "projections": ["gdn.out"], "format": "npz"}),
             ]

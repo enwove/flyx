@@ -1069,11 +1069,12 @@ int cmd_capture(const Args& a) {
     const size_t dash = tok.find('-', 1);
     if (dash != std::string::npos) {
       int32_t lo = 0, hi = 0;
-      if (!parse_i32(tok.substr(0, dash), &lo) || !parse_i32(tok.substr(dash + 1), &hi) || lo > hi) {
+      if (!parse_i32(tok.substr(0, dash), &lo) || !parse_i32(tok.substr(dash + 1), &hi) || lo < 0 || hi < lo ||
+          (int64_t(hi) - int64_t(lo)) >= 4096) {
         std::fprintf(stderr, "error: invalid --layers range '%s'\n", tok.c_str());
         return 2;
       }
-      for (int32_t l = lo; l <= hi; ++l) layers.push_back(l);
+      for (int64_t l = lo; l <= hi; ++l) layers.push_back(static_cast<int32_t>(l));
     } else {
       int32_t l = 0;
       if (!parse_i32(tok, &l)) {
@@ -1081,6 +1082,10 @@ int cmd_capture(const Args& a) {
         return 2;
       }
       layers.push_back(l);
+    }
+    if (layers.size() > kMaxCaptureHooks) {
+      std::fprintf(stderr, "error: --layers exceeds maximum count of %zu\n", kMaxCaptureHooks);
+      return 2;
     }
   }
   const std::vector<std::string> projs = split_csv(a.cap_projections);
@@ -1193,26 +1198,30 @@ int cmd_capture(const Args& a) {
   }
   if (!res.capture) return std::fprintf(stderr, "error: activation capture produced no result\n"), 1;
 
-  const ActivationCaptureResult cap_res = res.capture->to_result(res.usage.prompt_tokens, res.usage.reused_tokens);
+  const ActivationCapturePlan& plan = *res.capture;
+  const std::vector<CapturedTensorView> views = plan.views();
   std::vector<modelfile::SafetensorsF32Tensor> st_tensors;
-  st_tensors.reserve(cap_res.tensors.size());
-  for (const CapturedTensor& t : cap_res.tensors) {
-    st_tensors.push_back({t.name, {t.rows, t.cols}, t.data.data(), t.data.size()});
+  st_tensors.reserve(views.size());
+  for (const CapturedTensorView& v : views) {
+    st_tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
   }
   std::map<std::string, std::string> meta;
-  meta["prompt_tokens"] = std::to_string(cap_res.prompt_tokens);
-  meta["reused_tokens"] = std::to_string(cap_res.reused_tokens);
-  meta["positions"] = ojson(cap_res.positions).dump();
+  meta["prompt_tokens"] = std::to_string(res.usage.prompt_tokens);
+  meta["reused_tokens"] = std::to_string(res.usage.reused_tokens);
+  meta["positions"] = ojson(plan.positions).dump();
   meta["model"] = a.model;
   meta["lora"] = a.engine.lora_file;
-  const std::string bytes = modelfile::serialize_safetensors_f32(st_tensors, meta);
+  std::string bytes;
+  if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &bytes, &err)) {
+    return std::fprintf(stderr, "error: %s\n", err.empty() ? "failed to serialize safetensors" : err.c_str()), 1;
+  }
 
   std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
   ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   ofs.close();
   if (!ofs) return std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str()), 1;
   std::fprintf(stderr, "captured %zu tensors (%zu positions, %d prompt tokens, %d reused) -> %s\n",
-               cap_res.tensors.size(), cap_res.positions.size(), cap_res.prompt_tokens, cap_res.reused_tokens,
+               views.size(), plan.positions.size(), res.usage.prompt_tokens, res.usage.reused_tokens,
                a.out_file.c_str());
   return 0;
 }

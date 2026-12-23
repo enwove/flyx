@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -242,6 +243,62 @@ void test_projection_resolver() {
     check(!ActivationCapturePlan::build(model, spec, 10, &plan, &err),
           "unknown projection is rejected even with skip_missing_on_layer (" + err + ")");
   }
+  {
+    ActivationCaptureSpec spec;
+    spec.hooks.assign(kMaxCaptureHooks + 1, {0, "gdn.out", true, false, false});
+    std::shared_ptr<ActivationCapturePlan> plan;
+    std::string err;
+    check(!ActivationCapturePlan::build(model, spec, 10, &plan, &err) && !err.empty(),
+          "exceeding kMaxCaptureHooks is rejected cleanly (" + err + ")");
+  }
+  {
+    ActivationCaptureSpec spec;
+    spec.hooks = {{0, "gdn.out", true, false, false}};
+    spec.positions.assign(kMaxCapturePositions + 1, 0);
+    std::shared_ptr<ActivationCapturePlan> plan;
+    std::string err;
+    check(!ActivationCapturePlan::build(model, spec, 10, &plan, &err) && !err.empty(),
+          "exceeding kMaxCapturePositions is rejected cleanly (" + err + ")");
+  }
+  {
+    // Verify total capture byte budget (kMaxCaptureBytes = 512 MiB) is rejected before allocation.
+    class WideMlpModel final : public interfaces::Model {
+     public:
+      WideMlpModel() {
+        desc_.hidden = 16;
+        desc_.vocab = 64;
+        blk_.kind = FLYX_BLOCK_MLP;
+        blk_.mlp.hidden = 16;
+        blk_.mlp.inter = 8192;
+        desc_.blocks = &blk_;
+        desc_.n_blocks = 1;
+      }
+      const flyx_model_desc& desc() const override { return desc_; }
+      int target_layers() const override { return 1; }
+      interfaces::LayerBlocks layer_blocks(int layer) const override { return layer == 0 ? interfaces::LayerBlocks{-1, 0} : interfaces::LayerBlocks{}; }
+      int drafters() const override { return 0; }
+      const char* drafter_name(int) const override { return "none"; }
+      const char* drafter() const override { return "none"; }
+      std::vector<int> draft_widths(int) const override { return {}; }
+      int block_drafts(int) const override { return 0; }
+      int trained_ctx() const override { return 32768; }
+      kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::binary16; }
+      std::vector<flyx_node> prefill_program() const override { return {}; }
+      std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+
+     private:
+      flyx_model_desc desc_{};
+      flyx_block blk_{};
+    } wide_model;
+    ActivationCaptureSpec spec;
+    spec.hooks = {{0, "mlp.down", true, false, false}};
+    spec.positions.resize(17000);  // 17000 * 8192 * 4 B = 557 MB > 512 MiB
+    for (int32_t i = 0; i < 17000; ++i) spec.positions[size_t(i)] = i;
+    std::shared_ptr<ActivationCapturePlan> plan;
+    std::string err;
+    check(!ActivationCapturePlan::build(wide_model, spec, 20000, &plan, &err) && !err.empty(),
+          "exceeding kMaxCaptureBytes is rejected before allocation (" + err + ")");
+  }
 }
 
 void test_positions() {
@@ -369,7 +426,45 @@ void test_safetensors_roundtrip() {
       {"model", "tiny"},
       {"lora", "peft_qwen35"},
   };
-  const std::string blob = modelfile::serialize_safetensors_f32(tensors, meta);
+  std::string blob;
+  std::string serr;
+  check(modelfile::serialize_safetensors_f32(tensors, meta, &blob, &serr),
+        "serialize_safetensors_f32 succeeds on valid tensors (" + serr + ")");
+
+  // Negative checks: duplicate tensor names, reserved '__metadata__', empty name, and count overflow.
+  {
+    std::string bad_blob, bad_err;
+    const std::vector<modelfile::SafetensorsF32Tensor> dup = {
+        {"layers.0.gdn.out.in", {2, 3}, t0.data(), t0.size()},
+        {"layers.0.gdn.out.in", {2, 2}, t1.data(), t1.size()},
+    };
+    check(!modelfile::serialize_safetensors_f32(dup, {}, &bad_blob, &bad_err) && !bad_err.empty(),
+          "serialize_safetensors_f32 rejects duplicate tensor name (" + bad_err + ")");
+  }
+  {
+    std::string bad_blob, bad_err;
+    const std::vector<modelfile::SafetensorsF32Tensor> reserved = {
+        {"__metadata__", {2, 2}, t1.data(), t1.size()},
+    };
+    check(!modelfile::serialize_safetensors_f32(reserved, {}, &bad_blob, &bad_err) && !bad_err.empty(),
+          "serialize_safetensors_f32 rejects '__metadata__' tensor name (" + bad_err + ")");
+  }
+  {
+    std::string bad_blob, bad_err;
+    const std::vector<modelfile::SafetensorsF32Tensor> empty_name = {
+        {"", {2, 2}, t1.data(), t1.size()},
+    };
+    check(!modelfile::serialize_safetensors_f32(empty_name, {}, &bad_blob, &bad_err) && !bad_err.empty(),
+          "serialize_safetensors_f32 rejects empty tensor name (" + bad_err + ")");
+  }
+  {
+    std::string bad_blob, bad_err;
+    const std::vector<modelfile::SafetensorsF32Tensor> ovf = {
+        {"ovf", {1}, t0.data(), std::numeric_limits<size_t>::max()},
+    };
+    check(!modelfile::serialize_safetensors_f32(ovf, {}, &bad_blob, &bad_err) && !bad_err.empty(),
+          "serialize_safetensors_f32 rejects byte-size overflow (" + bad_err + ")");
+  }
 
   // Verify 8-byte aligned header length prefix.
   uint64_t hdr_len = 0;
