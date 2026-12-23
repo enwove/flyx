@@ -58,6 +58,10 @@ void drain_paged_weight_streams(flyx_bmodel* m);
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
 
+// The MoE block of the drafter's own routed layer (PagedWeightsState::drafter_expert_layer: an MTP's experts), which a
+// round's drafts alone run, one sequence at a time (a skeleton load's before its pack); -1: none paged.
+int drafter_expert_block(const flyx_bmodel* m);
+
 // The MTP block whose layer is two drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal:
 // hyper-connections, the model's only embedding and head), -1 for none.  Its prefill context is a drafter context
 // step (regions/plan.cpp), whatever the weights' migration: the manifest names that step whenever it names the parts.

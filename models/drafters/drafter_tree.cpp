@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <span>
 #include <string>
 
 #include "models/common/decoder_tree.h"
@@ -78,6 +79,20 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
   if (kind_of(m.embed) != FLYX_BLOCK_EMBED || kind_of(m.head) != FLYX_BLOCK_HEAD)
     return "an MTP layer without valid embedding and head blocks";
   return {};
+}
+
+bool mtp_routed_experts(const flyx_model_desc& d, int b) {
+  if (!mtp_weight_parts_refusal(d, b).empty()) return false;
+  const flyx_block& f = d.blocks[d.blocks[b].mtp.mlp];
+  if (f.kind != FLYX_BLOCK_MOE || f.moe.n_experts <= 0 || f.moe.top_k <= 0) return false;
+  const auto mxfp4_bank = [&d](int w) {
+    if (w < 0 || w >= d.n_weights) return false;
+    const flyx_weight& x = d.weights[w];
+    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
+  };
+  const flyx_moe_block& e = f.moe;
+  return mxfp4_bank(e.down) &&
+         (e.gate_up >= 0 ? mxfp4_bank(e.gate_up) : mxfp4_bank(e.gate) && (e.up < 0 || mxfp4_bank(e.up)));
 }
 
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
@@ -223,8 +238,11 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         const flyx_moe_block& f = d.blocks[m.mlp].moe;
         l.blocks.push_back(m.mlp);
         l.bytes += norm(f.norm) +
-                   sum({f.router, f.router_bias, f.router_logit_b, f.gate_up, f.gate, f.up, f.down, f.gate_b, f.up_b,
-                        f.down_b, f.post_conv, f.res_query});
+                   sum({f.router, f.router_bias, f.router_logit_b, f.gate_b, f.up_b, f.down_b, f.post_conv,
+                        f.res_query});
+        // The routed experts are an expert layer of their own (mtp_routed_experts, paged_drafter_node), else the
+        // part's.
+        if (!mtp_routed_experts(d, b)) l.bytes += sum({f.gate_up, f.gate, f.up, f.down});
         if (f.loop_rank > 0) l.bytes += sum({f.loop_ctrl_down, f.loop_ctrl_gain, f.loop_ctrl_forget});
         if (f.has_shared) l.bytes += sum({f.shared_gate, f.shared_up, f.shared_down, f.shared_router});
         if (f.has_router_norm) l.bytes += norm(f.router_norm) + bytes(f.router_in);
@@ -376,6 +394,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
 // with a window, that window (its row-independent context keeps only a prefill pass's last ring of rows), else 0.
 bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws, int vocab_out,
                         flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, ModuleNode* node) {
+  const int expert_layer = tb.layers();  // the drafter's routed experts' physical layer: one past the target's
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   bool any = false;
   bool generic_ctx = false;
@@ -427,6 +446,26 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       generic_ctx = true;
       merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
                  vocab_out);
+      if (mtp_routed_experts(d, b)) {
+        const flyx_moe_block& e = f.moe;
+        const std::string at = "drafter " + std::to_string(b) + " MTP";
+        ModuleNode mn = tb.make_node(at + ".moe", ModuleKind::moe, expert_layer);
+        mn.dims.hidden = e.hidden;
+        mn.dims.n_experts = e.n_experts;
+        mn.dims.top_k = e.top_k;
+        mn.dims.expert_inter = e.inter;
+        const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
+        const uint64_t experts = common::tensor_bytes(d, gu) + common::tensor_bytes(d, e.gate_up >= 0 ? -1 : e.up) +
+                                 common::tensor_bytes(d, e.down);
+        if (e.n_experts > 0) mn.dims.moe_expert_one_bytes = double(experts) / double(e.n_experts);
+        const flyx_tensor_view* gu_t = d.weights[gu].t;
+        const flyx_dtype expert_dt = gu_t ? static_cast<flyx_dtype>(gu_t->dtype) : FLYX_DT_GGML_Q8_0;
+        const std::span<const uint16_t> prior = e.expert_prior
+                                                    ? std::span<const uint16_t>(e.expert_prior, size_t(e.n_experts))
+                                                    : std::span<const uint16_t>();
+        tb.add_packed_experts(mn, expert_layer, at, e.n_experts, e.top_k, experts, expert_dt, prior);
+        dr.children.push_back(std::move(mn));
+      }
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
       const auto& g = blk.kv_shared_mtp;
       window_ctx_only = false;

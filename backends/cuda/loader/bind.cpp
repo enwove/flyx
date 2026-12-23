@@ -1705,6 +1705,28 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
   return out;
 }
 
+// The MoE block of an MTP layer of mtp_part_blocks_of whose routed experts are an expert layer of their own in the
+// manifest, -1: none.  The models' rule (models/drafters/drafter_tree.h, mtp_routed_experts): experts and top_k, every
+// bank 3-D MXFP4 blocks without scale planes.
+int mtp_routed_moe_block(const flyx_model_desc& d) {
+  const auto mxfp4_bank = [&d](int w) {
+    if (w < 0 || w >= d.n_weights) return false;
+    const flyx_weight& x = d.weights[w];
+    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
+  };
+  const std::vector<char> parts = mtp_part_blocks_of(d);
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MTP || !parts[size_t(i)]) continue;
+    const int mb = d.blocks[i].mtp.mlp;
+    if (d.blocks[mb].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[mb].moe;
+    if (f.n_experts > 0 && f.top_k > 0 && mxfp4_bank(f.down) &&
+        (f.gate_up >= 0 ? mxfp4_bank(f.gate_up) : mxfp4_bank(f.gate) && (f.up < 0 || mxfp4_bank(f.up))))
+      return mb;
+  }
+  return -1;
+}
+
 DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
   const size_t n = size_t(std::max(d.n_blocks, 0));
   DrafterBlocks out{std::vector<char>(n, 0), std::vector<char>(n, 0)};
@@ -3485,6 +3507,9 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
   m->skeleton_profile = std::make_unique<DecodeExpertProfile>();
   DecodeExpertProfile& profile = *m->skeleton_profile;
   auto t = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr; };
+  // The target's layers alone: the drafter's own routed layer (an MTP's experts, SkeletonData::drafter_expert_layer)
+  // is not the model's, so a load with or without its drafter, and a mapped load, name the same file; that layer's
+  // seed is the model's prior.
   for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
     if (!sk.expert_layers.count(int(p))) continue;
     const flyx_moe_block* moe = nullptr;
@@ -3702,6 +3727,30 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   for (int i = 0; i < sd.n_blocks; ++i)
     if (sd.blocks[i].kind == FLYX_BLOCK_MOE) any_moe_block = true;
 
+  // A MoE block's routed experts as expert layer `p` where they pack (sk.expert_layers[p] and its keys); false where
+  // they cannot be paged.  expert_into packs NVFP4 and GGML blocks without E8M0 exponent planes.  Gate and up stored
+  // apart (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert biases
+  // stay with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's paged groups).
+  const auto page_experts = [&](int p, const flyx_moe_block& moe) {
+    try {
+      auto layer = std::make_shared<PagedExpertLayer>(
+          paged_expert_layer(sd.weights, sd.n_weights, moe, m->opt.packed_blocks));
+      layer->group(1);  // the geometry's refusals: what a group cannot hold
+      layer->group(moe.n_experts);
+      for (const PagedExpertProjection* pr :
+           {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
+        if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) return false;
+        if (pr->shape.e8) return false;
+      }
+      sk.expert_layers[p] = std::move(layer);
+      sk.expert_weight_keys[p] = {moe.gate_up >= 0 ? moe.gate_up : moe.gate, moe.down};
+      if (moe.expert_prior && moe.n_experts > 0)
+        sk.expert_priors[p].assign(moe.expert_prior, moe.expert_prior + moe.n_experts);
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
   for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
     bool packable_moe_checked = false;
     bool packable_moe_ok = true;
@@ -3710,34 +3759,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
         const flyx_block& b = sd.blocks[bi];
         if (b.kind == FLYX_BLOCK_MOE && !packable_moe_checked) {
           packable_moe_checked = true;
-          try {
-            auto layer = std::make_shared<PagedExpertLayer>(
-                paged_expert_layer(sd.weights, sd.n_weights, b.moe, m->opt.packed_blocks));
-            layer->group(1);  // the geometry's refusals: what a group cannot hold
-            layer->group(b.moe.n_experts);
-            // expert_into packs NVFP4 and GGML blocks without E8M0 exponent planes.  Gate and up stored apart
-            // (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert
-            // biases stay with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's
-            // paged groups).
-            bool ok = true;
-            for (const PagedExpertProjection* pr :
-                 {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
-              if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) ok = false;
-              if (pr->shape.e8) ok = false;
-            }
-            if (ok) {
-              sk.expert_layers[int(p)] = std::move(layer);
-              const int gate = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
-              sk.expert_weight_keys[int(p)] = {gate, b.moe.down};
-              if (b.moe.expert_prior && b.moe.n_experts > 0) {
-                sk.expert_priors[int(p)].assign(b.moe.expert_prior, b.moe.expert_prior + b.moe.n_experts);
-              }
-            } else {
-              packable_moe_ok = false;
-            }
-          } catch (const std::exception&) {
-            packable_moe_ok = false;
-          }
+          packable_moe_ok = page_experts(int(p), b.moe);
         }
         if (b.kind == FLYX_BLOCK_MOE && !packable_moe_ok) {
           sk.block_is_paged[size_t(bi)] = 0;  // e.g. bf16_rows MoE in tiny golden_test: bind fixed on GPU
@@ -3746,6 +3768,16 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
         }
       }
     }
+  }
+  // An MTP's routed experts that the manifest groups (the models' drafters::mtp_routed_experts): the expert layer past
+  // the target's, packed as a target layer's.  The MTP's layer part leaves their bytes out, so they have no other home.
+  // (No draft-only requantization reaches them: MXFP4 is as few bits as its types.)
+  if (const int mb = mtp_routed_moe_block(sd); mb >= 0) {
+    if (!page_experts(int(sk.phys_wls.size()), sd.blocks[mb].moe))
+      throw std::logic_error("bind_skeleton: the MTP's routed experts (block " + std::to_string(mb) +
+                             ") are an expert layer of the manifest but do not pack in expert groups");
+    sk.drafter_expert_layer = int(sk.phys_wls.size());
+    sk.drafter_expert_block = mb;
   }
   // Force EVERY in-model drafter block (MTP, KV-shared MTP, DFlash2, DSpine, DSpark, EAGLE-4 and all of their
   // layer/child/dedicated-IO blocks) into paged drafter_weights: zero silent fallback to fixed VRAM.
@@ -3878,7 +3910,8 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
         fill_lin_w(f->shared_gu, x.shared_gate >= 0 ? x.shared_gate : x.shared_up);
         fill_lin_w(f->shared_down, x.shared_down);
       }
-      // Attach described_experts for packable target layers.
+      // Attach described_experts for packable target layers and the MTP's paged experts.
+      if (i == sk.drafter_expert_block) f->described_experts = sk.expert_layers.at(sk.drafter_expert_layer);
       for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
         auto it = sk.expert_layers.find(int(p));
         if (it == sk.expert_layers.end()) continue;

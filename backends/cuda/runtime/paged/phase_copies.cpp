@@ -397,8 +397,10 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       ready_step = last_embed_step;
     } else if (rec.kind == ObjectClass::head_weights) {
       ready_step = last_head_step;
-    } else if (rec.kind == ObjectClass::drafter_weights) {
-      ready_step = last_drafter_step;
+    } else if (rec.kind == ObjectClass::drafter_weights ||
+               (rec.kind == ObjectClass::expert_group && rec.owner_kind == FLYX_RES_OWNER_LAYER &&
+                rec.owner_index == st.drafter_expert_layer)) {
+      ready_step = last_drafter_step;  // a drafter's weights, its own routed experts among them
     } else if ((rec.kind == ObjectClass::dense_weights || rec.kind == ObjectClass::expert_group) &&
                rec.owner_kind == FLYX_RES_OWNER_LAYER) {
       if (auto pit = last_phys_step.find(rec.owner_index); pit != last_phys_step.end()) ready_step = pit->second;

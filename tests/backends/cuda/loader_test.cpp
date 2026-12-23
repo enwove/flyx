@@ -2497,7 +2497,10 @@ void mtp_moe_beside_mlp_is_drafter() {
             "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
     require(n.fp4, "the target's NVFP4 stack leaves out the MLP beside an MTP layer's experts");
   }
-  {  // a load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in
+  // A load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in.  The MTP's
+  // routed experts as Q5_K blocks are the part's too; as MXFP4 blocks they are the drafter's expert layer, the
+  // physical layer past the target's (models/drafters/drafter_tree.h, mtp_routed_experts).
+  for (const bool mxfp4 : {false, true}) {
     enum { kEmbed, kMtpAttn, kMtpMoe, kBeside, kHead, kMtp, kBlocks };
     enum { wSquare, wGate, wUp, wDown, wRouter, wTable, wNorm, wFc, kWeights };
     constexpr int E = 4, MH = 256, MI = 256, V = 64;
@@ -2517,13 +2520,24 @@ void mtp_moe_beside_mlp_is_drafter() {
     std::vector<uint16_t> table(size_t(V) * MH, 0x3C00u);    // the embedding's, the head's
     std::vector<uint16_t> norm_w(MH, 0x3F80u);
     std::vector<float> router(size_t(E) * MH, 0.f);
-    const std::vector<uint8_t> gate = q5k(size_t(E) * MI * MH / 256, 701u), up = q5k(size_t(E) * MI * MH / 256, 702u),
-                               down = q5k(size_t(E) * MH * MI / 256, 703u);
+    // MXFP4: 17 bytes a 32 values, each block's E8M0 scale 2^-8 and codes at random.
+    auto mxfp4_blocks = [](size_t count, uint32_t seed) {
+      std::mt19937 rng(seed);
+      std::vector<uint8_t> b(count * 17);
+      for (size_t k = 0; k < b.size(); ++k) b[k] = k % 17 == 0 ? uint8_t(119) : uint8_t(rng());
+      return b;
+    };
+    const auto bank = [&](size_t values, uint32_t seed) {
+      return mxfp4 ? mxfp4_blocks(values / 32, seed) : q5k(values / 256, seed);
+    };
+    const int bank_dt = mxfp4 ? FLYX_DT_GGML_MXFP4 : FLYX_DT_GGML_Q5_K;
+    const std::vector<uint8_t> gate = bank(size_t(E) * MI * MH, 701u), up = bank(size_t(E) * MI * MH, 702u),
+                               down = bank(size_t(E) * MH * MI, 703u);
     const flyx_tensor_view views[kWeights] = {
         {"square", FLYX_DT_BF16, 2, {MH, MH}, square.data(), square.size() * 2},
-        {"gate", FLYX_DT_GGML_Q5_K, 3, {E, MI, MH}, gate.data(), gate.size()},
-        {"up", FLYX_DT_GGML_Q5_K, 3, {E, MI, MH}, up.data(), up.size()},
-        {"down", FLYX_DT_GGML_Q5_K, 3, {E, MH, MI}, down.data(), down.size()},
+        {"gate", bank_dt, 3, {E, MI, MH}, gate.data(), gate.size()},
+        {"up", bank_dt, 3, {E, MI, MH}, up.data(), up.size()},
+        {"down", bank_dt, 3, {E, MH, MI}, down.data(), down.size()},
         {"router", FLYX_DT_F32, 2, {E, MH}, router.data(), router.size() * 4},
         {"table", FLYX_DT_BF16, 2, {V, MH}, table.data(), table.size() * 2},
         {"norm", FLYX_DT_BF16, 1, {MH}, norm_w.data(), norm_w.size() * 2},
@@ -2610,8 +2624,15 @@ void mtp_moe_beside_mlp_is_drafter() {
             "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
     require(sk.block_is_paged.at(kBeside),
             "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
-    require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty(),
-            "an MTP layer's experts are the drafter's too (its layer part, whole), never a layer of cold experts");
+    if (!mxfp4)
+      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
+                  sk.drafter_expert_layer < 0 && sk.drafter_expert_block < 0,
+              "an MTP layer's Q5_K experts are the drafter's too (its layer part, whole), never a layer of experts");
+    else
+      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
+                  sk.drafter_expert_layer == int(sk.phys_wls.size()) && sk.expert_layers.size() == 1 &&
+                  sk.expert_layers.count(sk.drafter_expert_layer) == 1,
+              "an MTP layer's MXFP4 experts are the drafter's expert layer, the one past the target's");
     const std::vector<::flyx::models::drafters::DrafterWeightPart> named =
         ::flyx::models::drafters::drafter_weight_parts(
             desc, [&](int w) -> uint64_t { return w >= 0 && w < kWeights ? views[w].nbytes : 0; });

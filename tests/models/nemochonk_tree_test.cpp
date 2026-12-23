@@ -8,8 +8,10 @@
 //     retentions and side read among them; the head's: output, output_norm and hc_head_read; the embedding's:
 //     token_embd; expert groups of 8 over the banks of the layers with experts, and of no other;
 //   - the drafter's two parts: its context (attention with its indexer, the nextn tensors, Nano's ffn_pre_exp_norm)
-//     and its layer (the experts, their latent weights and the shared expert beside them).  The MTP's experts are the
-//     drafter's: no expert group holds them, so neither the planner's cold layers nor an expert path ever sees them;
+//     and its layer (the router, the experts' latent weights and the shared expert beside them).  The MTP's routed
+//     experts in MXFP4 are an expert layer of their own, one past the trunk's: expert groups of 8 over its banks, which
+//     the drafting round's step alone reads (a prompt's manifest holds them unread, as it holds the drafter's parts);
+//     in any other type they are the layer part's;
 //   - so every weight of the description is in one object, and opened without the MTP's sidecar none is past the
 //     layers, which are the arrays' blocks with it or without;
 //   - the manifests of a prompt's passes and of rounds with and without the MTP state those objects, K and V objects of
@@ -64,13 +66,14 @@ struct Named {
     bool attention = false, dense_ffn = false;
   };
   std::vector<Layer> layers;
-  uint64_t embed = 0, head = 0, drafter_context = 0, drafter_layer = 0;
+  uint64_t embed = 0, head = 0, drafter_context = 0, drafter_layer = 0, drafter_experts = 0;
   std::set<std::string> drafter_names, unknown;
 };
 
 bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 
-Named by_name(const flyx_model_desc& d, int n_layers) {
+// `routed`: the MTP's routed experts are an expert layer of their own (drafters::mtp_routed_experts).
+Named by_name(const flyx_model_desc& d, int n_layers, bool routed) {
   Named n;
   n.layers.resize(size_t(n_layers));
   for (int w = 0; w < d.n_weights; ++w) {
@@ -97,6 +100,10 @@ Named by_name(const flyx_model_desc& d, int n_layers) {
       l.dense_ffn |= name == "ffn_up.weight";
     } else if (layer == n_layers) {
       n.drafter_names.insert(name);
+      if (routed && has(name, "_exps.")) {
+        n.drafter_experts += models::common::tensor_bytes(d, w);
+        continue;
+      }
       const bool of_layer = (name.starts_with("ffn_") && name != "ffn_pre_exp_norm.weight") || has(name, "exp_probs_b");
       // ffn_norm norms the experts' rows and the shared expert's: a weight of both blocks, packed with each.
       (of_layer ? n.drafter_layer : n.drafter_context) += name == "ffn_norm.weight" ? 2 * packed : packed;
@@ -148,13 +155,17 @@ struct Totals {
   uint64_t dense = 0, experts = 0, drafter = 0, kv = 0;
 };
 
-// The manifest's objects and steps against the names' (`n`), the MTP's parts where the request drafts.
-Totals check_manifest(const std::string& what, const ResourceManifest& m, const Named& n, int keep, bool drafts) {
+// The manifest's objects and steps against the names' (`n`), the MTP's parts and expert layer where the request drafts.
+// `prompt`: the manifest is a prompt's passes, which hold the drafter's objects without a drafting round to read them.
+Totals check_manifest(const std::string& what, const ResourceManifest& m, const Named& n, int keep, bool drafts,
+                      bool prompt) {
   Totals t;
   check(m.refusal.empty() && !m.objects.empty() && !m.steps.empty(), what + "a manifest (" + m.refusal + ")");
   check(interfaces::fixed_objects_refusal(m).empty(), what + "its keys are distinct");
-  std::vector<uint64_t> dense(n.layers.size(), 0), experts(n.layers.size(), 0);
-  std::vector<uint32_t> next_expert(n.layers.size(), 0);
+  // The trunk's layers, then the drafter's expert layer (index n.layers.size()).
+  const size_t drafter_layer = n.layers.size();
+  std::vector<uint64_t> dense(n.layers.size(), 0), experts(n.layers.size() + 1, 0);
+  std::vector<uint32_t> next_expert(n.layers.size() + 1, 0);
   std::vector<uint64_t> drafter;
   uint64_t embed = 0, head = 0;
   std::vector<uint64_t> kv(n.layers.size(), 0);
@@ -166,13 +177,15 @@ Totals check_manifest(const std::string& what, const ResourceManifest& m, const 
         owned = owned && of_layer && dense[size_t(o.owner.index)] == 0;
         if (of_layer) dense[size_t(o.owner.index)] += o.bytes;
         break;
-      case ObjectKind::expert_group:
-        owned = owned && of_layer;
-        if (!of_layer) break;
+      case ObjectKind::expert_group: {
+        const bool of_drafter = drafts && o.owner.kind == OwnerKind::layer && size_t(o.owner.index) == drafter_layer;
+        owned = owned && (of_layer || of_drafter);
+        if (!of_layer && !of_drafter) break;
         grouped = grouped && o.expert_first == next_expert[size_t(o.owner.index)] && o.expert_count == kExpertGroup;
         next_expert[size_t(o.owner.index)] += o.expert_count;
         experts[size_t(o.owner.index)] += o.bytes;
         break;
+      }
       case ObjectKind::embed_weights: embed += o.bytes; break;
       case ObjectKind::head_weights: head += o.bytes; break;
       case ObjectKind::drafter_weights: drafter.push_back(o.bytes); break;
@@ -184,7 +197,7 @@ Totals check_manifest(const std::string& what, const ResourceManifest& m, const 
       default: break;
     }
   }
-  check(owned, what + "a dense object a layer, and expert groups of layers");
+  check(owned, what + "a dense object a layer, and expert groups of layers (the drafter's past them where it drafts)");
   check(grouped, what + "expert groups of 8, one after another");
   // One K/V head of 256 in binary16: K's rows and V's.
   const uint64_t kv_bytes = uint64_t(kContext + 2 * FLYX_MAX_ROWS) * 256 * 2 * 2;
@@ -202,8 +215,11 @@ Totals check_manifest(const std::string& what, const ResourceManifest& m, const 
   check(cached, what + "each attention layer's K and V, " + std::to_string(kv_bytes) + " bytes, and no other layer's");
   if (drafts)
     check(drafter == std::vector<uint64_t>{n.drafter_context, n.drafter_layer},
-          what + "the MTP's context and layer parts, its experts in the second");
+          what + "the MTP's context and layer parts, its routed experts in neither");
+  check(experts[drafter_layer] == (drafts ? n.drafter_experts : 0),
+        what + "the MTP's routed experts: expert groups of a layer past the trunk's, where it drafts");
   for (uint64_t b : drafter) t.drafter += b;
+  t.drafter += experts[drafter_layer];
 
   check(m.kv_indexers.size() == 1 && m.kv_indexers[0].native && m.kv_indexers[0].valid() &&
             m.kv_indexers[0].block_tokens == 1 && m.kv_indexers[0].keep_blocks == keep &&
@@ -213,8 +229,18 @@ Totals check_manifest(const std::string& what, const ResourceManifest& m, const 
   for (size_t i = 0, next = 0; i < n.layers.size(); ++i)
     if (n.layers[i].attention) cache[i] = int(next++);
   std::vector<int> layer_steps(n.layers.size(), 0);
-  bool stamped = true, no_draft_groups = true;
+  bool stamped = true, own_groups = true;
+  int drafter_group_reads = 0;
   for (const interfaces::ResourceStep& s : m.steps) {
+    // A layer's step reads its own layer's expert groups, the drafting round's the drafter's, and no other step any.
+    const int reads = s.kind == StepKind::layer ? s.physical_layer :
+                      s.kind == StepKind::drafter_round ? int(drafter_layer) : -2;
+    for (const interfaces::StepUse& u : s.uses) {
+      const ResourceObject& o = m.objects[size_t(u.object)];
+      if (o.kind != ObjectKind::expert_group) continue;
+      own_groups = own_groups && o.owner.index == reads;
+      drafter_group_reads += size_t(o.owner.index) == drafter_layer;
+    }
     if (s.kind == StepKind::layer && s.physical_layer >= 0 && size_t(s.physical_layer) < n.layers.size()) {
       ++layer_steps[size_t(s.physical_layer)];
       const int c = cache[size_t(s.physical_layer)];
@@ -222,12 +248,13 @@ Totals check_manifest(const std::string& what, const ResourceManifest& m, const 
       continue;
     }
     stamped = stamped && s.kind != StepKind::layer && s.kv_indexer == -1;
-    for (const interfaces::StepUse& u : s.uses)
-      no_draft_groups = no_draft_groups && m.objects[size_t(u.object)].kind != ObjectKind::expert_group;
   }
   check(stamped && std::all_of(layer_steps.begin(), layer_steps.end(), [](int k) { return k > 0; }),
         what + "every layer has steps, each attention layer's naming its selection and its cache");
-  check(no_draft_groups, what + "no step but a layer's reads an expert group (the MTP's experts are its own part's)");
+  check(own_groups, what + "a layer's step reads its own expert groups, the drafting round's the MTP's, no other any");
+  const bool rounds = drafts && !prompt;
+  check(rounds ? drafter_group_reads == int(next_expert[drafter_layer] / kExpertGroup) : drafter_group_reads == 0,
+        what + "the drafting round reads each of the MTP's expert groups once; a prompt's steps none");
   return t;
 }
 
@@ -242,7 +269,10 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
   const ModuleNode* drafter = child(*tree, ModuleKind::drafter);
   check(body != nullptr && (drafter != nullptr) == mtp, what + "its layers, and a drafter's node where it drafts");
   if (!body) return t;
-  const Named n = by_name(d, int(body->children.size()));
+  int block = 0;
+  while (block < d.n_blocks && d.blocks[block].kind != FLYX_BLOCK_MTP) ++block;
+  const bool routed = mtp && block < d.n_blocks && models::drafters::mtp_routed_experts(d, block);
+  const Named n = by_name(d, int(body->children.size()), routed);
   check(n.unknown.empty(), what + "every weight's name is a layer's, the MTP's, the embedding's or the head's" +
                                (n.unknown.empty() ? "" : ": not " + *n.unknown.begin()));
   // Without the MTP no weight is past the layers: a tree a layer short would leave the last one's there.
@@ -257,11 +287,10 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
   }
   check(kinds == want, what + "each layer's mixer, then its FFN where it has one: " + kinds + "for " + want);
 
-  // The MTP's parts name its blocks: the attention and the MTP block, then the experts and the MLP beside them.
+  // The MTP's parts name its blocks: the attention and the MTP block, then the experts and the MLP beside them; its
+  // routed experts in MXFP4 are the drafter's ModuleKind::moe child, at the layer past the trunk's.
   if (mtp) {
     const auto parts = models::drafters::drafter_weight_parts(d, [&](int w) { return packed_weight_bytes(d, w); });
-    int block = 0;
-    while (block < d.n_blocks && d.blocks[block].kind != FLYX_BLOCK_MTP) ++block;
     const flyx_mtp_block& b = d.blocks[block].mtp;
     std::vector<int> layer_blocks{b.mlp, d.blocks[b.mlp].moe.mlp};
     std::sort(layer_blocks.begin(), layer_blocks.end());
@@ -273,6 +302,14 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
       check(n.drafter_names.count(name) == 1, what + "the MTP's weights: " + name);
     check(int(n.drafter_names.count("ffn_pre_exp_norm.weight")) == b.has_side,
           what + "the MTP's side norm, where it has one");
+    const ModuleNode* routed_node = child(*drafter, ModuleKind::moe);
+    const flyx_tensor_view* bank = d.weights[d.blocks[b.mlp].moe.gate_up].t;
+    check(routed == (bank->dtype == FLYX_DT_GGML_MXFP4),
+          what + "the MTP's routed experts an expert layer of their own exactly where they are MXFP4");
+    check(routed ? routed_node != nullptr && routed_node->physical_layer == int(n.layers.size()) &&
+                       int(routed_node->children.size()) == d.blocks[b.mlp].moe.n_experts
+                 : routed_node == nullptr,
+          what + "the MTP's routed experts: the drafter's expert layer, one past the trunk's, where they are one");
   }
 
   int keep = 0, attention_layers = 0;
@@ -282,9 +319,9 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
   const auto manifest = [&](ManifestPhase phase, int rows, bool speculation) {
     return m.generate_tree_manifest(request(phase, rows, speculation, attention_layers)).manifest;
   };
-  t = check_manifest(what + "a prompt: ", manifest(ManifestPhase::prefill, 0, mtp), n, keep, mtp);
-  check_manifest(what + "one row a round: ", manifest(ManifestPhase::decode, 1, false), n, keep, false);
-  if (mtp) check_manifest(what + "drafting rounds: ", manifest(ManifestPhase::decode, 4, true), n, keep, true);
+  t = check_manifest(what + "a prompt: ", manifest(ManifestPhase::prefill, 0, mtp), n, keep, mtp, true);
+  check_manifest(what + "one row a round: ", manifest(ManifestPhase::decode, 1, false), n, keep, false, false);
+  if (mtp) check_manifest(what + "drafting rounds: ", manifest(ManifestPhase::decode, 4, true), n, keep, true, false);
   return t;
 }
 

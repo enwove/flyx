@@ -1920,8 +1920,16 @@ static std::span<const WeightLayer> target_layers(const flyx_bmodel* m) {
   return all.subspan(1, all.size() - 2);
 }
 
+// The MoE block of target layer `layer`; at the count of target layers, the drafter's own routed layer's (an MTP's
+// experts where they are an expert layer: router_hits' addressing).
 static const MoeBlock* target_moe(const flyx_bmodel* m, int layer, int* block = nullptr) {
   const auto layers = target_layers(m);
+  if (size_t(layer) == layers.size()) {
+    const int index = paged::drafter_expert_block(m);
+    if (index < 0) return nullptr;
+    if (block) *block = index;
+    return std::get_if<MoeBlock>(&m->blocks[size_t(index)]);
+  }
   if (size_t(layer) >= layers.size()) return nullptr;
   for (int index : layers[size_t(layer)].blocks) {
     if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(index)])) {

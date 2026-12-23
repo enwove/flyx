@@ -1854,23 +1854,29 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           const double share = req.work.draft_share;
           return share + (1.0 - share) / double(req.work.context_kept_rows);
         }();
-        // The routed experts a layer's row picks: the model's top_k, else what its in-place reads say.
+        // The routed experts a layer's row picks: the model's top_k (its layer step's work, else the model tree's MoE
+        // node of it: a drafter's own routed layer's), else what the in-place reads of the first step that reads its
+        // experts say (its layer step; a drafter's own routed layer's, the drafter's round).
         auto layer_top_k = [&](int p) {
           int top_k = 1;
           if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
             top_k = std::max(wit->second.moe_top_k, 1);
             if (wit->second.moe_flops_per_route > 0.0) return top_k;
           }
+          if (const int k = tree_routed_top_k(req.bound_model ? req.bound_model->tree : nullptr, p); k > 0) return k;
           double total_full = 0.0, total_read = 0.0;
           for (const auto& st : m.steps) {
-            if (st.physical_layer != p) continue;
+            // Another layer's step reads that layer's experts alone.
+            if (st.kind == interfaces::StepKind::layer && st.physical_layer != p) continue;
             for (const auto& u : st.uses) {
               if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-              if (m.objects[size_t(u.object)].kind != ObjectKind::expert_group) continue;
+              const ResourceObject& o = m.objects[size_t(u.object)];
+              if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || o.owner.index != p)
+                continue;
               total_full += double(u.bytes);
               total_read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
             }
-            break;
+            if (total_full > 0.0) break;
           }
           if (total_full > 0.0 && total_read > 0.0 && total_read < total_full * 0.99) {
             const int tot_e = std::max(layer_total_experts[p], 1);
@@ -1955,6 +1961,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           DecodeStep step;
           step.speeds = &dp_sp;
           step.rows = dec_rows;
+          step.draft_share = req.work.speculation ? req.work.draft_share : 0.0;
           step.expert_share = data.share;
           step.expert_bonus = data.bonus;
           step.read_bytes = read_bytes;
@@ -2024,6 +2031,13 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           // 5. MoE layers: exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)] as Multiple-Choice groups!
           for (const auto& [p, vec] : layer_expert_groups) {
+            // A drafter's own routed experts (an expert layer no layer step reads: an MTP's, its draft round's) save
+            // that in the rounds that draft alone.
+            const auto pv = phys_visit_count.find(p);
+            const double group_reads = pv != phys_visit_count.end() && pv->second > 0 ? 1.0
+                                       : req.work.speculation                       ? req.work.draft_share
+                                                                                    : 0.0;
+            if (group_reads <= 0.0) continue;
             MoeLayerCurveInput lc;
             lc.physical_layer = p;
             lc.visits = std::max(1, phys_visit_count[p]);
@@ -2037,24 +2051,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               lc.hidden = wit->second.moe_hidden;
               lc.flops_per_route = wit->second.moe_flops_per_route;
             }
-            if (lc.flops_per_route <= 0.0 && !vec.empty()) {
-              double total_full = 0.0, total_read = 0.0;
-              for (const auto& st : m.steps) {
-                if (st.physical_layer != p) continue;
-                for (const auto& u : st.uses) {
-                  if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-                  if (m.objects[size_t(u.object)].kind != ObjectKind::expert_group) continue;
-                  total_full += double(u.bytes);
-                  total_read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
-                }
-                break;
-              }
-              if (total_full > 0.0 && total_read > 0.0 && total_read < total_full * 0.99) {
-                const int tot_e = std::max(layer_total_experts[p], 1);
-                lc.top_k = std::clamp(int(std::llround((total_read / total_full) * double(tot_e) / double(dec_rows))), 1,
-                                      tot_e);
-              }
-            }
+            // A layer step's work gives no FLOPs: the search's top_k (a drafter's own routed layer: its MoE node's).
+            if (lc.flops_per_route <= 0.0) lc.top_k = layer_top_k(p);
             lc.object_ids.reserve(vec.size());
             lc.object_bytes.reserve(vec.size());
             lc.object_prob.reserve(vec.size());
@@ -2068,7 +2066,12 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               lc.object_expert_count.push_back(std::max<int>(int(o.expert_count), 1));
             }
             if (!lc.object_ids.empty()) {
-              dp_groups.push_back(build_moe_knapsack_group(lc, dec_rows, dp_sp));
+              KnapsackGroup group = build_moe_knapsack_group(lc, dec_rows, dp_sp);
+              if (group_reads < 1.0) {
+                for (KnapsackChoice& choice : group.choices) choice.gain_ms *= group_reads;
+                for (double& gain : group.full_gain_curve) gain *= group_reads;
+              }
+              dp_groups.push_back(std::move(group));
             }
           }
 

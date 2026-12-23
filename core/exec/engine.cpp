@@ -695,6 +695,7 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   round_model.speeds = &hardware_speeds_;
   round_model.dense_cpu = &dense_cpu_fits_;
   round_model.cache_layers = &cache_layers;
+  round_model.tree = model_->model_tree();
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
@@ -708,8 +709,10 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
   // context step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps
   // the taps (context_kept_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
-  // every part in each of its steps.  A manifest with none (a drafter whose weights the target's description holds):
-  // its MoE MTP's from the description, from device memory.
+  // every part in each of its steps, and each step the routed experts of a drafter's own expert layer (an MTP's) it
+  // touches.
+  // A manifest with none (a drafter whose weights the target's description holds): its MoE MTP's from the
+  // description, from device memory.
   plan::DrafterReadPrice drafter = plan::price_drafter_reads(round_model);
   if (drafter.bytes <= 0.0) {
     double bytes = 0.0;
@@ -727,12 +730,14 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   auto predict_draft_ms = [&](int drafter_idx, int width) -> double {
     if (drafter_idx < 0 || width <= 0) return 0.0;
     const bool seq = model_->drafts_sequentially(drafter_idx);
-    // A step of a sequential MoE MTP reads its attention and ~top_k/E of its experts; a block drafter's pass, all of
-    // its weights once, and each row more of its block costs 4% of a pass from device memory.
-    const double share = seq ? 0.12 : 1.0;
+    // A step of a sequential MoE MTP reads its attention and ~top_k/E of its experts where they are among its parts;
+    // where they are an expert layer of their own, its parts whole and the experts it touches (experts_ms).  A block
+    // drafter's pass reads all of its weights once, and each row more of its block costs 4% of a pass from device
+    // memory.
+    const double share = seq && !drafter.own_experts ? 0.12 : 1.0;
     const double least_ms = double(8ull << 20) / hbm_bpms;
     const double step_ms = std::max(drafter.draft_ms * share, least_ms) + 12.0 * launch_ms;
-    if (seq) return double(width) * step_ms;
+    if (seq) return double(width) * (step_ms + drafter.experts_ms);
     return step_ms + 0.04 * double(width) * (std::max(drafter.draft_hbm_ms * share, least_ms) + 12.0 * launch_ms);
   };
 
@@ -2278,9 +2283,11 @@ void Engine::seed_expert_heat(const interfaces::ResourceManifest& manifest) {
   if (!expert_heat_.has_any_signal()) {
     expert_heat_.seed_from_manifest(manifest);
   }
+  int target_visits = 0;
   for (const auto& st : manifest.steps) {
     if (st.kind == interfaces::StepKind::layer && st.physical_layer >= 0 && st.visit >= 0) {
       phys_to_first_visit_.try_emplace(st.physical_layer, st.visit);
+      target_visits = std::max(target_visits, st.visit + 1);
     }
   }
   for (const auto& o : manifest.objects) {
@@ -2289,6 +2296,11 @@ void Engine::seed_expert_heat(const interfaces::ResourceManifest& manifest) {
       int& cnt = phys_expert_count_[o.owner.index];
       cnt = std::max(cnt, int(o.expert_first + o.expert_count));
     }
+  }
+  // A drafter's routed layer (an MTP's experts, which no layer step reads) answers router_hits and expert_prior_scores
+  // at the count of target visits, past the target's layers.
+  for (const auto& [phys, count] : phys_expert_count_) {
+    if (count > 0 && phys_to_first_visit_.try_emplace(phys, target_visits).second) break;
   }
   // This machine's decode expert profile (expert_prior_scores, ABI 113): where the backend holds routes its earlier
   // user requests decoded through a layer, their blend with the model's prior (the backend's own, mixed there once)

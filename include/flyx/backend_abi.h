@@ -2042,7 +2042,8 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
-  /* optional, read-only router hit counters for target MoE layer `layer` (0-based). On success
+  /* optional, read-only router hit counters for target MoE layer `layer` (0-based; the count of target layers names
+   * the drafter's own routed layer, an MTP's experts where the backend pages them as an expert layer). On success
    * (0) fills *out_distinct (distinct non-resident experts touched) and *out_rows (non-resident rows), plus the
    * per-expert hit counts into per_expert[0..n_per_expert) where per_expert != NULL and n_per_expert covers the
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */

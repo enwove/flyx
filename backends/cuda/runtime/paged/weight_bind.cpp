@@ -1227,6 +1227,16 @@ bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {
   return st.dense_objs[it->second].currently_resident;
 }
 
+int drafter_expert_block(const flyx_bmodel* m) {
+  if (!m) return -1;
+  if (!has_paged_weights(m)) return m->skeleton ? m->skeleton->drafter_expert_block : -1;  // before the pack
+  const auto& st = *m->paged_weights;
+  const auto it = st.phys_to_expert.find(st.drafter_expert_layer);
+  if (st.drafter_expert_layer < 0 || it == st.phys_to_expert.end()) return -1;
+  const auto& blocks = st.expert_layers[it->second].moe_blocks;
+  return blocks.empty() ? -1 : blocks.front();
+}
+
 void release_pageable_stage(flyx_bmodel* m) {
   if (m && m->paged_weights) {
     hold_pageable_stage(m, *m->paged_weights, 0);

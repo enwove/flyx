@@ -101,6 +101,10 @@ struct SkeletonData {
   std::unordered_map<int, std::shared_ptr<const PagedExpertLayer>> expert_layers;
   std::unordered_map<int, std::vector<double>> expert_priors;
   std::unordered_map<int, std::pair<int, int>> expert_weight_keys;
+  // An MTP's MoE block whose routed experts are expert layer drafter_expert_layer (one past phys_wls: the drafter's own
+  // routed layer of the manifest); -1 both: the MoE binds its experts inside the MTP's layer part.
+  int drafter_expert_layer = -1;
+  int drafter_expert_block = -1;
   std::vector<char> block_is_paged;
   std::shared_ptr<void> adapter_carve;
 };

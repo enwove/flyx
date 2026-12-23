@@ -2,8 +2,9 @@
 // The decode placement search (core/plan/decode_placement.h) on synthetic manifests: a manifest's movable weights
 // indexed (a tied read a second visit, an unread weight worth nothing), the index cache (a new session's manifest hits
 // it; another movable set does not), the chosen sets against every subset of small manifests priced here from the
-// routing chances themselves, the answer's order, pageable weights, an index's later rounds against a fresh one's, and
-// the search timed at 40 layers x 256 experts.  Pure CPU.
+// routing chances themselves, the answer's order, pageable weights, a drafter's own routed experts held for the rounds
+// that draft, an index's later rounds against a fresh one's, and the search timed at 40 layers x 256 experts.  Pure
+// CPU.
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -132,6 +133,7 @@ struct Round {
   std::vector<double> share, bonus, read;
   std::vector<uint8_t> pageable;
   int rows = 1;
+  double draft_share = 1.0;
   uint64_t room = 0, granule = 1;
 
   explicit Round(const ResourceManifest& manifest, uint64_t room_bytes) : m(&manifest), room(room_bytes) {
@@ -150,6 +152,7 @@ struct Round {
     plan::DecodeStep st;
     st.speeds = &sp;
     st.rows = rows;
+    st.draft_share = draft_share;
     st.expert_share = share;
     st.expert_bonus = bonus;
     st.read_bytes = read;
@@ -481,6 +484,41 @@ void test_expert_savings() {
   check(near(saved(4), exact(4, 50e6)), "a copy shares host memory with the staging of pageable experts");
 }
 
+// An MTP's own routed experts: layer 3's, read by the drafter's round alone.  They save what a layer's do in the rounds
+// that draft, and nothing where none does.
+void test_drafter_experts() {
+  Fixture x = fixture();
+  ResourceManifest& m = x.m;
+  ResourceStep& layer3 = m.steps[size_t(kLayers)];
+  layer3.uses.erase(std::remove_if(layer3.uses.begin(), layer3.uses.end(),
+                                   [&](const StepUse& u) { return m.objects[size_t(u.object)].owner.index == 3 &&
+                                                                  m.objects[size_t(u.object)].kind ==
+                                                                      ObjectKind::expert_group; }),
+                    layer3.uses.end());
+  ResourceStep round = step_of(StepKind::drafter_round);
+  for (int id : x.experts[3]) round.uses.push_back(use(m, id));
+  m.steps.push_back(round);
+  PlacementIndex t = plan::index_placement(m, all_weights(m), moe_of);
+  bool flags = t.groups.size() == size_t(kLayers);
+  for (const PlacementIndex::Group& g : t.groups)
+    flags = flags && g.drafter == (m.objects[size_t(g.experts[0].id)].owner.index == 3);
+  check(flags, "the group only the drafter's round reads is the drafter's");
+  Round r(m, 1ull << 30);
+  const DecodePlacement all = r.place(t);
+  r.draft_share = 0.5;
+  const DecodePlacement half = r.place(t);
+  r.draft_share = 0.0;
+  const DecodePlacement none = r.place(t);
+  bool ok = all.ok && half.ok && none.ok;
+  for (int id : x.experts[3]) {
+    ok = ok && holds(all, id) && holds(half, id) && !holds(none, id) &&
+         std::abs(density_of(half, id) - 0.5 * density_of(all, id)) <= 1e-12 * density_of(all, id);
+  }
+  for (int id : x.experts[2]) ok = ok && density_of(none, id) == density_of(all, id);
+  check(ok, "the drafter's experts save their share of the rounds (half: half the density), none where no round "
+            "drafts; a layer's as before");
+}
+
 // ---- pageable weights ----
 
 void test_pageable() {
@@ -728,6 +766,7 @@ int main() {
   test_whole_weights();
   test_against_every_subset();
   test_expert_savings();
+  test_drafter_experts();
   test_pageable();
   test_qwen_scale();
   test_defensive_guards();

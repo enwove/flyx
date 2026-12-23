@@ -268,6 +268,9 @@ struct PagedWeightsState {
   std::unordered_map<int, size_t> block_to_dense;     // block index -> dense_objs index
   std::unordered_map<int, size_t> phys_to_dense;      // physical layer -> dense_objs index
   std::unordered_map<int, size_t> phys_to_expert;     // physical layer -> expert_layers index
+  // The drafter's own routed layer (an MTP's experts, SkeletonData::drafter_expert_layer): its drafter's round reads
+  // it, no layer step does (-1: none paged).
+  int drafter_expert_layer = -1;
   int embed_obj_idx = -1;
   int head_obj_idx = -1;
   // Tied heads and drafters also read the embedding outside its own step. Check residency for each reader.

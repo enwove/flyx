@@ -123,6 +123,8 @@ class ModelTreeBuilder {
  public:
   interfaces::ModuleNode make_node(std::string name, interfaces::ModuleKind kind, int physical_layer = -1,
                                    int expert_index = -1);
+  // One past the highest physical layer of the nodes made so far (0: none).
+  int layers() const { return layers_; }
 
   interfaces::ModuleNode make_embed(int hidden, int vocab_padded, uint64_t bytes,
                                     flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
@@ -189,6 +191,7 @@ class ModelTreeBuilder {
 
  private:
   int next_id_ = 0;
+  int layers_ = 0;
 };
 
 // Utility: find first direct child of `node` with matching kind (nullptr if none).

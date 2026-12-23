@@ -1587,6 +1587,88 @@ void test_drafter_weights_by_draft_share() {
         "draft share: a cached layout of one share or kept rows is not served for another");
 }
 
+// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack
+// fallback (a forced CPU split, which the search leaves to it): valued at the experts a row routes to by its MoE node,
+// as the search values them.  The model's 8 layers route to 2 of 32 experts, the MTP to 8 of 32: a round's rows touch
+// more of the MTP's than of a layer's, so on a device that holds part of the experts the MTP's come first, and at
+// draft share 0 none of them is held.
+void test_drafter_experts_in_the_fallback() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 2;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 37);
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = 2048;
+  WeightBlock part;
+  part.name = "drafter 0 layer weights";
+  part.kind = ObjectKind::drafter_weights;
+  part.bytes = 32 * kMiB;
+  drafter.weights.push_back(std::move(part));
+  const int own = sh.layers;
+  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
+  moe.dims.hidden = 2048;
+  moe.dims.n_experts = 32;
+  moe.dims.top_k = 8;
+  moe.dims.expert_inter = 512;
+  tb.add_packed_experts(moe, own, "drafter 0 MTP", 32, 8, 256 * kMiB, FLYX_DT_GGML_Q4_K);
+  drafter.children.push_back(std::move(moe));
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+  // Bound to its tree: the planner reads the MTP's top_k from its MoE node.
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  bound.session.session_id = rig.req.work.session_id;
+  bound.session.pos_begin = 2048;
+  bound.session.context_cap = 8192;
+  bound.session.speculation = true;
+  bound.session.expert_group_size = rig.req.work.expert_group_size;
+  rig.req.bound_model = &bound;
+
+  auto request = [&](double share) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 2 * kGiB;
+    r.state.budgets.pinned_bytes = 6 * kGiB;
+    r.state.budgets.ram_bytes = 16 * kGiB;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.force_host_compute = true;
+    r.work.round_width = 3;
+    r.work.rows = 4;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    return r;
+  };
+  // Of a layer's expert bytes, the share the plan holds on the device.
+  auto held_share = [](const UnifiedPlan& p, bool drafters) {
+    uint64_t held = 0, all = 0;
+    for (size_t i = 0; i < p.manifest->objects.size(); ++i) {
+      const auto& o = p.manifest->objects[i];
+      if (o.kind != ObjectKind::expert_group || (o.owner.index == 8) != drafters) continue;
+      all += o.bytes;
+      if (p.walk_plan.keep[i] == Keep::resident) held += o.bytes;
+    }
+    return all ? double(held) / double(all) : -1.0;
+  };
+
+  UnifiedPlanner planner;
+  const PlanRequest drafting = request(1.0), plain = request(0.0);
+  const UnifiedPlan one = planner.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/false);
+  const UnifiedPlan zero = planner.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/false);
+  check(one.ok && one.manifest && zero.ok && zero.manifest, "fallback: both shares solved: " + one.error + zero.error);
+  if (!one.manifest || !zero.manifest) return;
+  const double mtp = held_share(one, true), layers = held_share(one, false);
+  check(mtp == 1.0 && layers > 0.0 && layers < 1.0,
+        "fallback, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
+            " of the MTP's, " + std::to_string(layers) + " of the layers')");
+  check(held_share(zero, true) == 0.0 && held_share(zero, false) > layers,
+        "fallback, share 0: none of the MTP's held, their room to the layers' (" +
+            std::to_string(held_share(zero, false)) + ")");
+}
+
 // Draft trees on by default stay only where the decode layout holds every weight on the device
 // (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
 // experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
@@ -2502,6 +2584,7 @@ int main(int argc, char** argv) {
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
   test_drafter_weights_by_draft_share();
+  test_drafter_experts_in_the_fallback();
   test_default_trees_need_every_weight_on_device();
   test_settled_decode_layout();
   test_settled_decode_layout_guards();

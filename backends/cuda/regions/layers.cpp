@@ -963,6 +963,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     mp.v = rows_of(s);
     mp.v.L = L;
     mp.res = &mres;
+    mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
     for (int i = start; i < width; ++i) {
       if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);
       mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
@@ -1041,6 +1042,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   mp.v = rows_of(s);
   mp.v.L = L;
   mp.v.b.x = own.mx;
+  mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
   for (int i = start; i < width; ++i) {
     if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,

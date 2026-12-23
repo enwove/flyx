@@ -919,34 +919,93 @@ int main() {
               tdm.children[2].dims.top_k == 1 && tdm.children[2].dims.n_experts == 1,
           "the drafter node: the MTP layer's two parts, no state (its K/V and ring the session's), a row a step");
 
-    // An MoE body: part 1 holds its two HC blocks plus its full MoE FFN weights (paged and evicted during prefill).
+    // An MoE body of BF16 experts: part 1 holds its two HC blocks and the whole MoE FFN, its routed experts with it.
+    {
+      Model moe16;
+      make(&moe16, 0, false);
+      const MtpFixture x16 = add_mtp(&moe16, true, true, false);
+      const flyx_model_desc d16 = moe16.d.view();
+      const auto pb16 = [&](int w) { return models::common::packed_weight_bytes(d16, w); };
+      const auto parts16 = models::drafters::drafter_weight_parts(d16, pb16);
+      const flyx_moe_block& f16 = d16.blocks[size_t(x16.mlp)].moe;
+      const uint64_t whole = pb16(f16.norm.w) + pb16(f16.router) + pb16(f16.gate_up) + pb16(f16.down) +
+                             pb16(f16.shared_gate) + pb16(f16.shared_up) + pb16(f16.shared_down) +
+                             pb16(f16.shared_router);
+      bool expert_layer = false;
+      for (const auto& c : tree(moe16).children[2].children) expert_layer = expert_layer || c.kind == ModuleKind::moe;
+      check(!models::drafters::mtp_routed_experts(d16, x16.block) && parts16.size() == 2 &&
+                parts16[1].bytes == hc_bytes(d16, x16.hc_ffn) + hc_bytes(d16, x16.hc_head) + whole && !expert_layer,
+            "an MoE body of BF16 experts: part 1 holds both HC blocks and the whole MoE FFN, no expert layer");
+    }
+    // An MoE body of MXFP4 experts (17 bytes a 32 values): part 1 holds its two HC blocks and the MoE FFN beside its
+    // routed experts (the router, the shared expert); the routed experts are an expert layer of their own, one past
+    // the target's.
     Model moe;
     make(&moe, 0, false);
     const MtpFixture xm = add_mtp(&moe, true, true, false);
+    for (int w : {moe.d.blocks[size_t(xm.mlp)].moe.gate_up, moe.d.blocks[size_t(xm.mlp)].moe.down}) {
+      flyx_tensor_view& t = moe.d.tensors[size_t(w)];
+      t.dtype = FLYX_DT_GGML_MXFP4;
+      t.nbytes = t.nbytes / 2 / 32 * 17;
+    }
     const flyx_model_desc md = moe.d.view();
     const auto pbm = [&](int w) { return models::common::packed_weight_bytes(md, w); };
     const auto mparts = models::drafters::drafter_weight_parts(md, pbm);
     const flyx_moe_block& mf = md.blocks[size_t(xm.mlp)].moe;
-    const uint64_t moe_bytes = pbm(mf.norm.w) + pbm(mf.router) + pbm(mf.gate_up) + pbm(mf.down) + pbm(mf.shared_gate) +
-                               pbm(mf.shared_up) + pbm(mf.shared_down) + pbm(mf.shared_router);
+    const uint64_t moe_bytes = pbm(mf.norm.w) + pbm(mf.router) + pbm(mf.shared_gate) + pbm(mf.shared_up) +
+                               pbm(mf.shared_down) + pbm(mf.shared_router);
+    const uint64_t routed_bytes =
+        models::common::tensor_bytes(md, mf.gate_up) + models::common::tensor_bytes(md, mf.down);
     std::vector<int> want_p1{xm.hc_ffn, xm.mlp, xm.hc_head};
     std::sort(want_p1.begin(), want_p1.end());
-    check(mparts.size() == 2 && mparts[1].blocks == want_p1 &&
+    check(models::drafters::mtp_routed_experts(md, xm.block) && mparts.size() == 2 && mparts[1].blocks == want_p1 &&
               mparts[1].bytes == hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) + moe_bytes &&
               mparts[0].bytes == context_bytes(md, xm),
-          "an MoE body: part 1 holds both HC blocks and the paged MoE FFN, part 0 as with a dense MLP");
+          "an MoE body: part 1 holds both HC blocks and the MoE FFN beside its routed experts, part 0 as with a dense "
+          "MLP");
     uint64_t all_parts = 0;
     for (const auto& p : mparts) all_parts += p.bytes;
-    check(moe_bytes > 0 &&
+    check(moe_bytes > 0 && routed_bytes > 0 &&
               all_parts == context_bytes(md, xm) + hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) + moe_bytes,
-          "MTP MoE parts count the full MoE FFN inside part 1");
+          "MTP MoE parts leave the routed experts out");
 
     // The parts' bytes (zero when the checks above failed, so the rest fails rather than reads past the end).
     const uint64_t p0 = mparts.size() == 2 ? mparts[0].bytes : 0, p1 = mparts.size() == 2 ? mparts[1].bytes : 0;
     // Through the manifest generator: a prompt's context steps read part 0 alone, a round both parts, each whole.
     const ModuleNode tm = tree(moe);
+    // The drafter node's ModuleKind::moe child: kExperts expert leaves at the physical layer past the target's.
+    int target_layers = 0, routed_layer = -1, routed_leaves = 0;
+    for (const auto& layer : tm.children[1].children) target_layers = std::max(target_layers, layer.physical_layer + 1);
+    for (const auto& c : tm.children[2].children)
+      if (c.kind == ModuleKind::moe) {
+        routed_layer = c.physical_layer;
+        for (const auto& e : c.children)
+          routed_leaves += e.kind == ModuleKind::expert && e.physical_layer == c.physical_layer;
+      }
+    check(target_layers > 0 && routed_layer == target_layers && routed_leaves == kExperts,
+          "the drafter node: the MTP's routed experts, an expert layer one past the target's");
+    // An object of that layer, and how many bytes of them a manifest holds (all the MTP's when it drafts).
+    const auto routed_held = [&](const ResourceManifest& m) {
+      uint64_t b = 0;
+      for (const auto& o : m.objects)
+        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && o.owner.index == routed_layer)
+          b += o.bytes;
+      return b;
+    };
+    // The steps that read the MTP's expert groups, by kind, and how many reads.
+    const auto routed_reads = [&](const ResourceManifest& m) {
+      std::map<StepKind, int> r;
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses) {
+          const auto& o = m.objects[size_t(u.object)];
+          if (o.kind == ObjectKind::expert_group && o.owner.index == routed_layer) ++r[st.kind];
+        }
+      return r;
+    };
     ManifestRequest pr = prompt;
     const ResourceManifest mpm = models::common::generate_tree_manifest(tm, pr, opts).manifest;
+    check(routed_held(mpm) == routed_bytes && routed_reads(mpm).empty(),
+          "a prompt's manifest holds the MTP's routed experts (the load places them) and no step reads them");
     std::vector<int> ids;
     for (const auto& o : mpm.objects)
       if (o.kind == ObjectKind::drafter_weights) ids.push_back(o.id);
@@ -997,6 +1056,10 @@ int main() {
     }
     check(rounds == 1 && reads.size() == 2 && reads[0] == p0 && reads[1] == p1,
           "an MTP round reads both parts, each whole");
+    const int routed_groups = (kExperts + rr.expert_group - 1) / rr.expert_group;
+    check(routed_held(mdm) == routed_bytes &&
+              routed_reads(mdm) == std::map<StepKind, int>{{StepKind::drafter_round, routed_groups}},
+          "an MTP round's drafter step reads each of its routed experts' groups once, and no other step any");
     plan::WalkPlan wp = plan::floor_plan(mdm);
     for (const auto& o : mdm.objects)
       if (o.kind == ObjectKind::drafter_weights && o.part == 0) wp.keep[size_t(o.id)] = plan::Keep::resident;
@@ -1036,7 +1099,8 @@ int main() {
     int unspec = 0;
     for (const auto& o : models::common::generate_tree_manifest(tm, plain_prompt, opts).manifest.objects)
       unspec += o.kind == ObjectKind::drafter_weights;
-    check(unspec == 0, "without speculation: no MTP part");
+    check(unspec == 0 && routed_held(models::common::generate_tree_manifest(tm, plain_prompt, opts).manifest) == 0,
+          "without speculation: no MTP part, nor its routed experts");
 
     // Non-HC plain MTP and MTP with its own head are both objectified into two paged drafter_weights parts.
     Model plain_mtp;
@@ -1941,8 +2005,9 @@ int main() {
 
   // NemoChonk's MTP layer: no hyper-connections, DSA attention, latent experts beside an ungated MLP routed from the
   // side rows its block's side_norm makes (Nano's; Flash's has none).  Its context part holds the MTP block, the side
-  // norm among its weights, and the attention with its indexer; its layer part the experts' block, their latent
-  // projections and the MLP beside them, a block of the part.
+  // norm among its weights, and the attention with its indexer; its layer part the experts' block, their router and
+  // latent projections and the MLP beside them, a block of the part; its routed experts (MXFP4) are an expert layer of
+  // their own, the one past the target's.
   for (bool side : {true, false}) {
     Model mm;
     make(&mm, 0, false);
@@ -1971,8 +2036,9 @@ int main() {
                                   a.index_q, a.index_k, a.index_w, a.index_q_in.w, a.index_q_in.b, a.index_k_out.w,
                                   a.index_k_out.b}) +
                              (side ? pb(t.side_norm.w) : 0);
-    const uint64_t layer = sum({e.norm.w, e.router, e.router_bias, e.gate_up, e.down, e.latent_down, e.latent_up,
-                                e.latent_norm.w, f.norm.w, f.up, f.down});
+    const uint64_t layer = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w,
+                                f.norm.w, f.up, f.down});
+    const uint64_t routed = models::common::tensor_bytes(md, e.gate_up) + models::common::tensor_bytes(md, e.down);
     std::vector<int> want_context{attn, mtp}, want_layer{beside, moe};
     std::sort(want_context.begin(), want_context.end());
     std::sort(want_layer.begin(), want_layer.end());
@@ -1985,13 +2051,28 @@ int main() {
           at + "its context part: the MTP block's weights" + (side ? " (its side norm among them)" : "") +
               " and the DSA attention's");
     check(parts.size() == 2 && parts[1].blocks == want_layer && !parts[1].read_by_context && parts[1].bytes == layer,
-          at + "its layer part: the latent experts' block with their latent projections and the ungated MLP beside "
-               "them, a block of the part");
+          at + "its layer part: the latent experts' block with their router and latent projections and the ungated "
+               "MLP beside them, a block of the part");
     const ModuleNode tm = tree(mm);
     check(tm.children.size() == 4 && tm.children[2].kind == ModuleKind::drafter &&
               tm.children[2].weights.size() == 2 && tm.children[2].weights[0].bytes == context &&
               tm.children[2].weights[1].bytes == layer,
           at + "the drafter node's two weight blocks");
+    int target_layers = 0;
+    for (const auto& l : tm.children[1].children) target_layers = std::max(target_layers, l.physical_layer + 1);
+    uint64_t leaves = 0;
+    int n_leaves = 0;
+    bool at_layer = true;
+    for (const auto& c : tm.children.size() == 4 ? tm.children[2].children : std::vector<ModuleNode>{})
+      if (c.kind == ModuleKind::moe)
+        for (const auto& x : c.children) {
+          at_layer = at_layer && x.kind == ModuleKind::expert && x.physical_layer == target_layers &&
+                     x.weights.size() == 1 && x.weights[0].kind == ObjectKind::expert_group;
+          leaves += x.weights.empty() ? 0 : x.weights[0].bytes;
+          ++n_leaves;
+        }
+    check(models::drafters::mtp_routed_experts(md, mtp) && n_leaves == kExperts && at_layer && leaves == routed,
+          at + "its MXFP4 routed experts: an expert layer of the drafter's node, the one past the target's");
   }
 
   // What the builder refuses.

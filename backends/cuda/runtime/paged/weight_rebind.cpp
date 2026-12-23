@@ -107,8 +107,30 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
     if (wst.embed_kept && wst.embed_tied_heads > 0) bind_embed_for_reader(wst, rt, tbl, "a head tied to it");
     return;
   }
+  // A layer's expert groups' bases where the step's plan holds them.
+  const auto rebind_experts = [&](int layer) {
+    const auto eit = wst.phys_to_expert.find(layer);
+    if (eit == wst.phys_to_expert.end()) return;
+    ExpertLayer& el = wst.expert_layers[eit->second];
+    const int n_groups = int(el.groups.size());
+    std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
+    for (int gi = 0; gi < n_groups; ++gi) {
+      const auto& ge = el.groups[size_t(gi)];
+      cur_bases[size_t(gi)] = resolve_step_weight_base(rt, tbl, ge.tid, ge.packed_bytes, ge.gpu_accessible);
+    }
+    if (cur_bases != el.last_bases) {
+      if (!st) {
+        throw std::invalid_argument(
+            "paged rebind_step_weight_pointers: null compute stream for expert dev_bases upload");
+      }
+      apply_expert_bases(m, el, cur_bases, st);
+    }
+  };
   if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
     for (int idx : wst.drafter_obj_idx) rebind_dense_obj(wst.dense_objs[size_t(idx)], rt, tbl, wst.from_test);
+    // The drafter's own routed experts, which its round alone reads.
+    if (step_kind == FLYX_RES_STEP_DRAFTER_ROUND && wst.drafter_expert_layer >= 0)
+      rebind_experts(wst.drafter_expert_layer);
     const bool context = step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT;
     if (wst.embed_kept && (context ? wst.embed_drafters.context : wst.embed_drafters.rounds))
       bind_embed_for_reader(wst, rt, tbl, context ? "a drafter's context" : "a drafter's round");
@@ -125,23 +147,7 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
   if (auto dit = wst.phys_to_dense.find(physical_layer); dit != wst.phys_to_dense.end()) {
     rebind_dense_obj(wst.dense_objs[dit->second], rt, tbl, wst.from_test);
   }
-  if (auto eit = wst.phys_to_expert.find(physical_layer); eit != wst.phys_to_expert.end()) {
-    ExpertLayer& el = wst.expert_layers[eit->second];
-    const int n_groups = int(el.groups.size());
-    std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
-    for (int gi = 0; gi < n_groups; ++gi) {
-      const auto& ge = el.groups[size_t(gi)];
-      cur_bases[size_t(gi)] =
-          resolve_step_weight_base(rt, tbl, ge.tid, ge.packed_bytes, ge.gpu_accessible);
-    }
-    if (cur_bases != el.last_bases) {
-      if (!st) {
-        throw std::invalid_argument(
-            "paged rebind_step_weight_pointers: null compute stream for expert dev_bases upload");
-      }
-      apply_expert_bases(m, el, cur_bases, st);
-    }
-  }
+  rebind_experts(physical_layer);
 }
 
 void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st) {

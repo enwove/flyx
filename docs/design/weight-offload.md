@@ -92,7 +92,12 @@ A drafter's weights are worth their room by the rounds that read them. The parts
 plain or a lookup round too. The parts its draft step alone reads are read by the rounds that draft: each step of a
 sequential drafter, one pass of a block drafter (`WorkBatch::draft_steps`), in the share of rounds that draft
 (`WorkBatch::draft_share`). A sparse part (DFlash2's selector codebooks) is worth what its uses say a round of drafts
-reads of it.
+reads of it. An MTP's own routed experts (`drafters::mtp_routed_experts`: an expert layer past the target's, which
+only its draft round reads) are held as a layer's are, hottest per byte first, and save what a layer's would in the
+rounds that draft alone (`DecodeStep::draft_share`), at the top_k its MoE node names (`plan::tree_routed_top_k`) in
+the search and its knapsack fallback alike. Each draft step is a MoE call of its own: the round priors price what one
+step touches of them where they are held, as a layer's groups are priced (pinned ones read in place, a pageable group
+copied whole in a step that hits it), once for each draft of the round (`DrafterReadPrice::experts_ms`).
 
 A block drafter's context step (DFlash2's, DSpine's) reads a row's taps alone (`WeightBlock::context_may_wait`). Where
 the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`; CUDA: four of the widest rounds,
