@@ -383,9 +383,9 @@ struct Out {
   float* f32 = nullptr;
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
   // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
-  // Written by put, put_q8 and put_q8_pairs where their ALSO is true: the producers handed it (rmsnorm_split,
-  // swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other kernel leaves the
-  // store out of its code.
+  // Written by put, put_q8, put_q8_groups and put_q8_pairs where their ALSO is true: the producers handed it
+  // (rmsnorm_split, swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other
+  // kernel leaves the store out of its code.
   float* also = nullptr;
 };
 
@@ -458,10 +458,16 @@ __device__ __forceinline__ uint32_t mxfp8_of(float v, int s) {
 // A warp's U groups of 32 values of the row side by side, so that one group's shuffles do not wait for the one
 // before it: group u at grp0 + grp_step u (in[u]: the row holds it), v[u] this lane's value of it (every lane of
 // the warp calls it).  put_q8 is its one-group case.
-template <bool CONTIGUOUS, int U>
+template <bool CONTIGUOUS, int U, bool ALSO = false>
 __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, int grp_step, const float (&v)[U],
                                               const bool (&in)[U]) {
   const int lane = threadIdx.x & 31;
+  if constexpr (ALSO)
+    if (o.also) {
+#pragma unroll
+      for (int u = 0; u < U; ++u)
+        if (in[u]) o.also[size_t(row) * o.q8_k + 32 * (grp0 + grp_step * u) + lane] = v[u];
+    }
   float m[U], dg[U];
   int p[U], s16[U];
 #pragma unroll
@@ -500,11 +506,9 @@ __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, i
 // A warp's 32 values, lane l value 32 grp + l of the row (every lane of the warp calls it).
 template <bool CONTIGUOUS = false, bool ALSO = false>
 __device__ __forceinline__ void put_q8(const Out& o, int row, int grp, float v) {
-  if constexpr (ALSO)
-    if (o.also) o.also[size_t(row) * o.q8_k + 32 * grp + (threadIdx.x & 31)] = v;
   const float vs[1] = {v};
   const bool in[1] = {true};
-  put_q8_groups<CONTIGUOUS, 1>(o, row, grp, 0, vs, in);
+  put_q8_groups<CONTIGUOUS, 1, ALSO>(o, row, grp, 0, vs, in);
 }
 // A warp's 64 values in pairs, lane l values 2 l and 2 l + 1 from 64 pair_group of the row: lanes 0..15 the group
 // 2 pair_group, lanes 16..31 the next (every lane of the warp calls it).  Not named grp2: <windows.h> (dlgs.h), which

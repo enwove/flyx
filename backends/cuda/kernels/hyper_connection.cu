@@ -11,7 +11,6 @@
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/norm.cuh"
-#include <cooperative_groups.h>
 
 namespace flyx::cuda {
 namespace {
@@ -109,21 +108,29 @@ __global__ void __launch_bounds__(512, 2)
   pdl_wait();
   pdl_trigger();
 
+  // The row's reads all in flight at once, then its stores: the compiler cannot tell wide, wide_copy and x_scat apart,
+  // and would otherwise hold each element's reads behind the stores of the element before.
   const float* xr = x_scat ? (x_scat + size_t(r) * hidden) : nullptr;
-  const float inj_scale = xr ? (2.f / (1.f + expf(-inject[size_t(r) * streams + c] / streams))) : 0.f;
-
-  float xv[Cache];
+  const float inj = xr ? inject[size_t(r) * streams + c] : 0.f;
+  float xv[Cache], sv[Cache];
 #pragma unroll
   for (int u = 0; u < Cache; ++u) {
     const int i = threadIdx.x + u * 512;
-    if (i < hidden) {
-      float v = wide[base + i];
-      if (xr) {
-        v += inj_scale * xr[i];
+    xv[u] = i < hidden ? wide[base + i] : 0.f;
+    sv[u] = xr && i < hidden ? xr[i] : 0.f;
+  }
+  const float inj_scale = xr ? (2.f / (1.f + expf(-inj / streams))) : 0.f;
+  if (xr) {
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) {
+      const int i = threadIdx.x + u * 512;
+      if (i < hidden) {
+        float v = xv[u];
+        v += inj_scale * sv[u];
         wide[base + i] = v;
         if (wide_copy) wide_copy[base + i] = v;
+        xv[u] = v;
       }
-      xv[u] = v;
     }
   }
   float ss = 0.f;
@@ -144,11 +151,16 @@ __global__ void __launch_bounds__(512, 2)
   const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
   if (inv_rms_out && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
+    // put_q8's groups side by side (put_q8_groups): element threadIdx.x + 512 u is in group grp0 + 16 u.
+    float yv[Cache];
+    bool in[Cache];
 #pragma unroll
     for (int u = 0; u < Cache; ++u) {
       const int i = threadIdx.x + u * 512;
-      if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xv[u] * inv, offset + wv[u]));
+      in[u] = i < hidden;
+      yv[u] = in[u] ? __fmul_rn(xv[u] * inv, offset + wv[u]) : 0.f;
     }
+    put_q8_groups<false, Cache, true>(o, r, (c * hidden + int(threadIdx.x)) >> 5, 16, yv, in);
     if constexpr (Cache >= kNormCache) {
       for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
         put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
@@ -259,11 +271,33 @@ __global__ void __launch_bounds__(512, 2)
   __shared__ float s_x[2048];
   if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
 
+  // Every read of the row in flight before the first barrier (a read after it would wait for it): the gate's input,
+  // the first kAhead experts' rows, the shared expert's, the inject and this stream's slice of wide.
+  constexpr int kAhead = 8;
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
   const size_t row4 = size_t(r) * H4;
-  const float4* in4 = reinterpret_cast<const float4*>(moe_input) + row4;
+  const size_t db_at = size_t(r) * top_k * H4 + tid;
+  const float4* down4 = reinterpret_cast<const float4*>(down_buf);
+  float4 iv = zero, ev = zero, dv[kAhead];
+#pragma unroll
+  for (int k = 0; k < kAhead; ++k) dv[k] = zero;
+  if (tid < H4) {
+    iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
+    ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
+#pragma unroll
+    for (int k = 0; k < kAhead; ++k)
+      if (k < top_k) dv[k] = down4[db_at + size_t(k) * H4];
+  }
+  const float inj = inject[size_t(r) * streams + c];
+  float xv[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = tid + u * 512;
+    xv[u] = i < hidden ? wide[base + i] : 0.f;
+  }
+
   float dot = 0.f;
   if (tid < H4) {
-    const float4 iv = in4[tid];
     dot = __fmaf_rn(iv.x, r0.x, dot);
     dot = __fmaf_rn(iv.y, r0.y, dot);
     dot = __fmaf_rn(iv.z, r0.z, dot);
@@ -272,30 +306,29 @@ __global__ void __launch_bounds__(512, 2)
   // block512_sum synchronizes the CTA, making s_w visible to all threads before weighted accumulation.
   const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   if (tid < H4) {
-    const size_t db_at = size_t(r) * top_k * H4 + tid;
-    float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (int k = 0; k < top_k; ++k) {
-      const float wk = s_w[k];
-      const float4 v = reinterpret_cast<const float4*>(down_buf)[db_at + size_t(k) * H4];
+    float4 total = zero;
+    const auto add = [&](float wk, float4 v) {
       total.x = __fmaf_rn(wk, v.x, total.x);
       total.y = __fmaf_rn(wk, v.y, total.y);
       total.z = __fmaf_rn(wk, v.z, total.z);
       total.w = __fmaf_rn(wk, v.w, total.w);
-    }
-    const float4 ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
+    };
+#pragma unroll
+    for (int k = 0; k < kAhead; ++k)
+      if (k < top_k) add(s_w[k], dv[k]);
+    for (int k = kAhead; k < top_k; ++k) add(s_w[k], down4[db_at + size_t(k) * H4]);
     reinterpret_cast<float4*>(s_x)[tid] = make_float4(
         __fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y), __fmaf_rn(gate, ev.z, total.z),
         __fmaf_rn(gate, ev.w, total.w));
   }
   __syncthreads();
 
-  const float inj_scale = 2.f / (1.f + expf(-inject[size_t(r) * streams + c] / streams));
-  float xv[4];
+  const float inj_scale = 2.f / (1.f + expf(-inj / streams));
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     const int i = tid + u * 512;
     if (i < hidden) {
-      float v = wide[base + i];
+      float v = xv[u];
       v += inj_scale * s_x[i];
       wide[base + i] = v;
       if (wide_copy) wide_copy[base + i] = v;
@@ -309,11 +342,16 @@ __global__ void __launch_bounds__(512, 2)
   const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
   if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
+    // put_q8's groups side by side (put_q8_groups): element tid + 512 u is in group grp0 + 16 u.
+    float yv[4];
+    bool in[4];
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       const int i = tid + u * 512;
-      if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xv[u] * inv, offset + wv[u]));
+      in[u] = i < hidden;
+      yv[u] = in[u] ? __fmul_rn(xv[u] * inv, offset + wv[u]) : 0.f;
     }
+    put_q8_groups<false, 4, true>(o, r, (c * hidden + tid) >> 5, 16, yv, in);
     return;
   }
 #pragma unroll
@@ -487,32 +525,51 @@ __global__ void __launch_bounds__(256, 2)
       const int g1 = g + 128;
       const bool has1 = g1 < nblk;
       const int offa = round_q8_at(g, nblk, h), offb = has1 ? round_q8_at(g1, nblk, h) : 0;
+      // The staged rows four at a time, each four's reads all in flight before their products (rows one after another
+      // would wait for each row's reads in turn).
+      constexpr int kRowsAhead = RB < 4 ? RB : 4;
 #pragma unroll
-      for (int rb = 0; rb < RB; ++rb) {
-        if (rb < nb) {
-          const int8_t* xr = q8_a + size_t(r0 + rb) * W;
-          const float* dr = q8_d + size_t(r0 + rb) * nblk;
-          const uint4 xa = *reinterpret_cast<const uint4*>(xr + offa);
-          const float da = dr[g];
-          const uint4 xb = has1 ? *reinterpret_cast<const uint4*>(xr + offb) : make_uint4(0u, 0u, 0u, 0u);
-          const float db = has1 ? dr[g1] : 0.f;
+      for (int rb0 = 0; rb0 < RB; rb0 += kRowsAhead) {
+        uint4 xa[kRowsAhead], xb[kRowsAhead];
+        float da[kRowsAhead], db[kRowsAhead];
 #pragma unroll
-          for (int n = 0; n < NC; ++n) {
-            int dp = 0;
-            dp = __dp4a(int(wa[n].x), int(xa.x), dp);
-            dp = __dp4a(int(wa[n].y), int(xa.y), dp);
-            dp = __dp4a(int(wa[n].z), int(xa.z), dp);
-            dp = __dp4a(int(wa[n].w), int(xa.w), dp);
-            float a = __fmaf_rn(float(dp), sa[n] * da, acc[n * RB + rb]);
+        for (int j = 0; j < kRowsAhead; ++j) {
+          const int rb = rb0 + j;
+          xa[j] = xb[j] = make_uint4(0u, 0u, 0u, 0u);
+          da[j] = db[j] = 0.f;
+          if (rb < nb) {
+            const int8_t* xr = q8_a + size_t(r0 + rb) * W;
+            const float* dr = q8_d + size_t(r0 + rb) * nblk;
+            xa[j] = *reinterpret_cast<const uint4*>(xr + offa);
+            da[j] = dr[g];
             if (has1) {
-              int dq = 0;
-              dq = __dp4a(int(wb[n].x), int(xb.x), dq);
-              dq = __dp4a(int(wb[n].y), int(xb.y), dq);
-              dq = __dp4a(int(wb[n].z), int(xb.z), dq);
-              dq = __dp4a(int(wb[n].w), int(xb.w), dq);
-              a = __fmaf_rn(float(dq), sb[n] * db, a);
+              xb[j] = *reinterpret_cast<const uint4*>(xr + offb);
+              db[j] = dr[g1];
             }
-            acc[n * RB + rb] = a;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < kRowsAhead; ++j) {
+          const int rb = rb0 + j;
+          if (rb < nb) {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) {
+              int dp = 0;
+              dp = __dp4a(int(wa[n].x), int(xa[j].x), dp);
+              dp = __dp4a(int(wa[n].y), int(xa[j].y), dp);
+              dp = __dp4a(int(wa[n].z), int(xa[j].z), dp);
+              dp = __dp4a(int(wa[n].w), int(xa[j].w), dp);
+              float a = __fmaf_rn(float(dp), sa[n] * da[j], acc[n * RB + rb]);
+              if (has1) {
+                int dq = 0;
+                dq = __dp4a(int(wb[n].x), int(xb[j].x), dq);
+                dq = __dp4a(int(wb[n].y), int(xb[j].y), dq);
+                dq = __dp4a(int(wb[n].z), int(xb[j].z), dq);
+                dq = __dp4a(int(wb[n].w), int(xb[j].w), dq);
+                a = __fmaf_rn(float(dq), sb[n] * db[j], a);
+              }
+              acc[n * RB + rb] = a;
+            }
           }
         }
       }
@@ -601,9 +658,21 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// The 2-CTA cluster barrier's halves for k_hc_up_mix_q8 (sm_90+): every thread of both CTAs arrives once at the
+// kernel's start, without ordering anything, and waits once before its first store into the peer's shared memory
+// (which needs the peer running).
+__device__ __forceinline__ void hc_cluster_arrive_relaxed() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+  __cluster_barrier_arrive_relaxed();
+#endif
+}
+
 // 2-CTA cluster Q8 epilogue for 16-column k_hc_up_mix_q8 (sm_90+): each CTA holds 16 consecutive outputs of a
-// 32-element Q8 group (rank 0: lanes 0..15, rank 1: lanes 16..31).  Both CTAs reduce their 16-lane max into s_max,
-// exchange the single peer max across DSMEM, and write identical q8 / q8_d / q8_sums to 32-lane put_q8 (0-ULP).
+// 32-element Q8 group (rank 0: lanes 0..15, rank 1: lanes 16..31).  Each CTA reduces its 16-lane max, stores it into
+// the peer's s_max across DSMEM, and after one cluster barrier (its release orders those stores; the CTA has no
+// global store outstanding yet, so it waits on nothing else) reads the peer's from its own s_max and writes identical
+// q8 / q8_d / q8_sums to 32-lane put_q8 (0-ULP).  Nothing reads the peer's shared memory after the barrier, so either
+// CTA may exit at once.  Every thread of both CTAs calls it, after hc_cluster_arrive_relaxed.
 __device__ __forceinline__ void hc_up_mix_cluster_q8(float v, int nb, int r0, const Out& o, const Out& moe_o,
                                                      float* s_max) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
@@ -615,21 +684,21 @@ __device__ __forceinline__ void hc_up_mix_cluster_q8(float v, int nb, int r0, co
   (void)s_max;
   __trap();
 #else
-  namespace cg = cooperative_groups;
-  cg::cluster_group cluster = cg::this_cluster();
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+  const unsigned rank = static_cast<unsigned>(blockIdx.x) & 1u;
   float m_half = 0.f;
   if (warp < nb) {
     m_half = lane < 16 ? fabsf(v) : 0.f;
 #pragma unroll
     for (int s = 8; s; s >>= 1) m_half = fmaxf(m_half, __shfl_xor_sync(0xffffffffu, m_half, s));
-    if (lane == 0) s_max[warp] = m_half;
   }
-  cluster.sync();
+  __cluster_barrier_wait();  // the peer runs (its arrival at the start)
+  if (warp < nb && lane == 0) *static_cast<float*>(__cluster_map_shared_rank(&s_max[warp], rank ^ 1u)) = m_half;
+  __cluster_barrier_arrive();
+  __cluster_barrier_wait();
   if (warp < nb) {
-    const unsigned rank = static_cast<unsigned>(blockIdx.x) & 1u;
-    const float m_peer = *cluster.map_shared_rank(&s_max[warp], rank ^ 1u);
+    const float m_peer = s_max[warp];
     const float dg = fmaxf(m_half, m_peer) / 127.f;
     const int p = lane < 16 ? q8_of(v, dg) : 0;
     int s16 = p;
@@ -645,7 +714,6 @@ __device__ __forceinline__ void hc_up_mix_cluster_q8(float v, int nb, int r0, co
       if (moe_o.q8) q8_store<true>(moe_o, r, grp, at, p, dg, s16, first16, first);
     }
   }
-  cluster.sync();
 #endif
 }
 
@@ -692,6 +760,8 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   const int g0 = sub >> 1;    // 0..3
   const int h = sub & 1;      // 0..1
 
+  if constexpr (CLUSTER_Q8) hc_cluster_arrive_relaxed();
+
   // Preload static weights for column t = 0 (both b = 0 and b = 4 for SINGLE_C) while the previous kernel finishes.
   const int i_t0 = i0 + warp;
   const bool valid_t0 = i_t0 < hidden;
@@ -716,21 +786,46 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   pdl_wait();
   pdl_trigger();
 
-  const int total_blks = nb * nblk;
-  for (int idx = warp; idx < total_blks; idx += NW) {
-    const int rb = idx / nblk;
-    const int g = idx - rb * nblk;
-    const float v = act[size_t(r0 + rb) * rank + 32 * g + lane];
-    float m = fabsf(v);
+  // SINGLE_C: the hc_norm values the mix reads (warp rb's lane: column i0 + lane of row r0 + rb in each stream), in
+  // flight with act's.
+  const int W = streams * hidden;
+  const int out_i = i0 + lane;
+  const bool mixes = warp < nb && lane < COLS && out_i < hidden;
+  float nrm[4] = {0.f, 0.f, 0.f, 0.f};
+  if constexpr (SINGLE_C) {
+    if (mixes) {
+      const float* nr = hc_norm + size_t(r0 + warp) * W + out_i;
 #pragma unroll
-    for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
-    const float dg = m / 127.f;
-    s_q[size_t(rb) * rank + 32 * g + lane] = int8_t(q8_of(v, dg));
-    if (lane == 0) s_d[rb * nblk + g] = dg;
+      for (int c = 0; c < 4; ++c)
+        if (c < streams) nrm[c] = nr[size_t(c) * hidden];
+    }
+  }
+
+  // act in 8 bits, group idx (row idx / nblk, its 32 values from 32 (idx % nblk)) a warp's, two groups at a time with
+  // both reads in flight.
+  const int total_blks = nb * nblk;
+  const float* act_r0 = act + size_t(r0) * rank;
+  for (int idx = warp; idx < total_blks; idx += 2 * NW) {
+    const int idx1 = idx + NW;
+    const bool has1 = idx1 < total_blks;
+    const float v0 = act_r0[32 * idx + lane];
+    const float v1 = has1 ? act_r0[32 * idx1 + lane] : 0.f;
+    float m0 = fabsf(v0), m1 = fabsf(v1);
+#pragma unroll
+    for (int s = 16; s; s >>= 1) {
+      m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, s));
+      m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, s));
+    }
+    const float dg0 = m0 / 127.f, dg1 = m1 / 127.f;
+    s_q[32 * idx + lane] = int8_t(q8_of(v0, dg0));
+    if (lane == 0) s_d[idx] = dg0;
+    if (has1) {
+      s_q[32 * idx1 + lane] = int8_t(q8_of(v1, dg1));
+      if (lane == 0) s_d[idx1] = dg1;
+    }
   }
   __syncthreads();
 
-  const int W = streams * hidden;
   if constexpr (SINGLE_C) {
     float* s_gain = s_tail;  // [RB][4][GAIN_STRIDE] padded to avoid bank conflicts across streams and lanes
     const int c = c0;
@@ -789,30 +884,28 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
     __syncthreads();
 
     float v = 0.f;
-    if (warp < nb) {
-      const int r = r0 + warp;
-      const int out_i = i0 + lane;
-      if (lane < COLS && out_i < hidden) {
-        const float* nr = hc_norm + size_t(r) * W + out_i;
-        const float p0 = 0 < streams ? (nr[0] / (1.f + expf(-s_gain[(warp * 4 + 0) * GAIN_STRIDE + lane]))) : 0.f;
-        const float p1 =
-            1 < streams ? (nr[size_t(hidden)] / (1.f + expf(-s_gain[(warp * 4 + 1) * GAIN_STRIDE + lane]))) : 0.f;
-        const float p2 =
-            2 < streams ? (nr[size_t(2) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 2) * GAIN_STRIDE + lane]))) : 0.f;
-        const float p3 =
-            3 < streams ? (nr[size_t(3) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 3) * GAIN_STRIDE + lane]))) : 0.f;
-        v = ((p0 + p1) + (p2 + p3)) / float(streams);
-        const size_t at = size_t(r) * hidden + out_i;
-        x[at] = v;
-        if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
-      }
-      if constexpr (!CLUSTER_Q8 && COLS == 32) {
-        // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
-        if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
-        if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+    if (mixes) {
+      const float* gain = s_gain + warp * 4 * GAIN_STRIDE + lane;
+      const float p0 = 0 < streams ? (nrm[0] / (1.f + expf(-gain[0]))) : 0.f;
+      const float p1 = 1 < streams ? (nrm[1] / (1.f + expf(-gain[GAIN_STRIDE]))) : 0.f;
+      const float p2 = 2 < streams ? (nrm[2] / (1.f + expf(-gain[2 * GAIN_STRIDE]))) : 0.f;
+      const float p3 = 3 < streams ? (nrm[3] / (1.f + expf(-gain[3 * GAIN_STRIDE]))) : 0.f;
+      v = ((p0 + p1) + (p2 + p3)) / float(streams);
+    }
+    // The cluster's exchange before this kernel's first global store (its barrier's release would wait for them).
+    if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
+    if (mixes) {
+      const size_t at = size_t(r0 + warp) * hidden + out_i;
+      x[at] = v;
+      if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
+    }
+    if constexpr (!CLUSTER_Q8 && COLS == 32) {
+      // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
+      if (warp < nb) {
+        if (o.q8) put_q8<false, false>(o, r0 + warp, i0 >> 5, v);
+        if (moe_o.q8) put_q8<true, false>(moe_o, r0 + warp, i0 >> 5, v);
       }
     }
-    if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
     return;
   }
 
@@ -874,25 +967,22 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   }
   __syncthreads();
 
-  float v = 0.f;
-  if (warp < nb) {
-    const int r = r0 + warp;
-    const int out_i = i0 + lane;
-    if (lane < COLS) {
-      v = s_out[warp * COLS + lane];
-      if (out_i < hidden) {
-        const size_t at = size_t(r) * hidden + out_i;
-        x[at] = v;
-        if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
-      }
-    }
-    if constexpr (!CLUSTER_Q8 && COLS == 32) {
-      // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
-      if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
-      if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+  const bool owns = warp < nb && lane < COLS;
+  const float v = owns ? s_out[warp * COLS + lane] : 0.f;
+  // The cluster's exchange before this kernel's first global store (its barrier's release would wait for them).
+  if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
+  if (owns && out_i < hidden) {
+    const size_t at = size_t(r0 + warp) * hidden + out_i;
+    x[at] = v;
+    if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
+  }
+  if constexpr (!CLUSTER_Q8 && COLS == 32) {
+    // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
+    if (warp < nb) {
+      if (o.q8) put_q8<false, false>(o, r0 + warp, i0 >> 5, v);
+      if (moe_o.q8) put_q8<true, false>(moe_o, r0 + warp, i0 >> 5, v);
     }
   }
-  if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
 }
 
 // router null: the shared expert's rows added as they are (weight 1)
