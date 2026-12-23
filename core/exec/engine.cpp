@@ -3145,6 +3145,7 @@ void Engine::clear_unified_runtime() {
   unified_prefill_plan_ws_bytes_ = 0;
   steady_decode_budgets_.reset();
   expert_heat_.clear();
+  publish_overhead_ = {};
   phys_to_first_visit_.clear();
   phys_expert_count_.clear();
   last_router_hits_by_phys_.clear();
@@ -3264,6 +3265,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.speeds = &hardware_speeds_;
   ctx.feedback_queue = &speed_feedback_;
   ctx.expert_heat = &expert_heat_;
+  ctx.publish_overhead = &publish_overhead_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
   ctx.dense_cpu_fits = dense_cpu_fits_;

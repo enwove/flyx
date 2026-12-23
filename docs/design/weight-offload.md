@@ -279,8 +279,11 @@ cost at the heat it was solved for), and once the rounds have paid what the move
 publish and the graphs' recapture), the next prompt solves its own layout and the decode layout of the heat after it.
 So short replies and batched rounds, which the mid-decode heat check does not see (it runs solo, with 64 tokens or
 more to go and the cache off), keep a stale layout no longer than one move's worth of rounds. The mid-decode check
-still moves experts within a reply where its own price says the move pays; with the decode expert cache on the rent is
-0, the rounds bringing in the experts they route to. A longer prompt, another session's layout, or a position past the
+still moves experts within a reply where its own price says the move pays: the move's copies at the measured rates,
+plus what the publishes of the moves before it cost past their copies (`exec::PublishOverhead`, the engine's, so a
+reply's first move is priced on the replies before it: a publish that unmaps and maps granules costs seconds on a
+large model where its copies cost a fraction of one). With the decode expert cache on the rent is 0, the rounds
+bringing in the experts they route to. A longer prompt, another session's layout, or a position past the
 layout's K/V bucket solves and publishes as before. So does a prompt on a decode layout that leaves a weight where a
 pass would not read it as the rounds do: experts in pageable host memory (the rounds stage the ones they route to
 through a buffer of their own, and their group tables hold a placeholder in between), experts or dense layers the CPU

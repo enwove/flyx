@@ -43,6 +43,14 @@ struct DecodeRoutes {
   plan::RouterHits since(const DecodeRoutes& prefix) const;
 };
 
+// What a decode layout's publish costs past the transfers it was priced for (plan, bind, the backend's mappings): the
+// first swap's solve until a swap has run, then the mean residual of the swaps run.  Each request's loop binds anew,
+// so the engine keeps it for every request after the swaps that measured it.
+struct PublishOverhead {
+  double ms = 0.0;
+  int observed_swaps = 0;
+};
+
 struct LoopContext {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
@@ -52,6 +60,7 @@ struct LoopContext {
   plan::HardwareSpeeds* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
+  PublishOverhead* publish_overhead = nullptr;  // the engine's (null: the loop's own, reset when it binds)
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
@@ -150,7 +159,7 @@ class UnifiedExecutionLoop {
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass);
 
-  // Observe only actual expert swaps in this request, never a prefill return or a KV bucket change.
+  // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
 
   // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
@@ -234,8 +243,11 @@ class UnifiedExecutionLoop {
   interfaces::BoundModelTree bound_model_;
   SteadyDecodeCache steady_decode_;
   DecodeCadenceController decode_cadence_;
-  double publish_overhead_ms_ = 0.0;
-  int observed_swaps_ = 0;
+  PublishOverhead own_publish_overhead_;
+  PublishOverhead& publish_overhead() { return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_; }
+  const PublishOverhead& publish_overhead() const {
+    return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_;
+  }
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   bool decode_drain_due_ = false;    // a sampled round was pushed, or the reply is over: the next drain takes it

@@ -3061,6 +3061,25 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   loop.bind(ctx, {});
   CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(backend.set_plan_calls == 1);
+
+  // The engine's overhead outlives a request: the next request's loop, bound anew, prices its first swap on what the
+  // swaps before it measured, until the engine clears its runtime.
+  PublishOverhead engine_overhead;
+  ctx.publish_overhead = &engine_overhead;
+  loop.bind(ctx, {});
+  CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
+  sample.plan_ms = expensive / 4;
+  sample.allocate_ms = swap.transfer_ms + expensive - sample.plan_ms;
+  loop.observe_rebalance(swap.transfer_ms, sample);
+  CHECK(engine_overhead.observed_swaps == 1);
+  UnifiedExecutionLoop next_request;
+  next_request.bind(ctx, {});
+  const auto next_quote = next_request.evaluate_mid_decode_rebalance(req_cur.work, prefix, now, 200.0);
+  CHECK(std::abs(next_quote.swap_cost_ms - ev_go.swap_cost_ms - expensive) < 1e-9 && !next_quote.worth_swapping);
+  loop.bind(ctx, {});
+  CHECK(std::abs(quote().swap_cost_ms - ev_go.swap_cost_ms - expensive) < 1e-9);
+  engine_overhead = {};
+  CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
 }
 
 // Seeded multinomial counts: n draws from p by inverse CDF on mt19937_64's fully specified stream (no

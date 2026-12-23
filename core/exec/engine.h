@@ -851,6 +851,7 @@ class Engine {
   std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
   plan::SpeedFeedbackQueue speed_feedback_;
   plan::ExpertHeatTable expert_heat_;
+  exec::PublishOverhead publish_overhead_;  // every request's loop learns a swap's price from the ones before it
   std::map<int, int> phys_to_first_visit_;
   std::map<int, int> phys_expert_count_;
   plan::RouterHits read_router_hits(bool commit);

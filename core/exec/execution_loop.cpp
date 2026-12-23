@@ -164,8 +164,7 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   steady_decode_ = {};
   decode_round_counter_ = 0;
   decode_drain_due_ = false;
-  publish_overhead_ms_ = 0.0;
-  observed_swaps_ = 0;
+  own_publish_overhead_ = {};
 }
 
 bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) const {
@@ -302,7 +301,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_bound_decode_launch(c
   if (allocated.already_active) ++steady_fast_path_hits_;
   // The rounds after it ask for the layout of the heat and prices as the prompt left them (active_decode): this one.
   ctx_.planner->keep_decode_layout(preq, ctx_.allocator->active_decode_resident_hash(work.session_id), kept,
-                                   publish_overhead_ms_);
+                                   publish_overhead().ms);
   record_steady_decode(work, preq.state);
   return allocated;
 }
@@ -514,8 +513,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
   // The first swap also needs a solve. Until a swap has run, use the last decode solve
   // without charging it for the unrelated prefill-to-decode migration.
-  if (work.is_decode_round && !out.allocated.already_active && observed_swaps_ == 0)
-    publish_overhead_ms_ = out.plan_ms;
+  if (work.is_decode_round && !out.allocated.already_active && publish_overhead().observed_swaps == 0)
+    publish_overhead().ms = out.plan_ms;
   if (out.plan.cache_hit && out.allocated.already_active) {
     ++steady_fast_path_hits_;
   }
@@ -590,7 +589,8 @@ void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedS
   // Only the residual is reusable. The next exchange has its own byte counts and transfer rates.
   const double extra = step.plan_ms + step.allocate_ms - transfer_ms;
   if (!std::isfinite(extra)) return;
-  publish_overhead_ms_ += (extra - publish_overhead_ms_) / ++observed_swaps_;
+  PublishOverhead& po = publish_overhead();
+  po.ms += (extra - po.ms) / ++po.observed_swaps;
 }
 
 plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
@@ -641,7 +641,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
                                              ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead_ms_, prefix.validated_ms,
+                                             remaining_rounds_cap, publish_overhead().ms, prefix.validated_ms,
                                              cache_layers);
 }
 
