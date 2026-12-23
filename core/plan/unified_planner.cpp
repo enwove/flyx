@@ -719,6 +719,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.draft_steps)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.context_kept_rows)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   h = fnv1a_mix(h, k.expert_heat_version);
@@ -888,6 +889,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.speculation = req.work.speculation;
   ckey.draft_share = req.work.draft_share;
   ckey.draft_steps = req.work.draft_steps;
+  ckey.context_kept_rows = req.work.context_kept_rows;
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
@@ -1479,6 +1481,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double draft_reads =
             req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
         const double spec_reads = 1.0 + draft_reads;
+        // A context part's reads a round: every round's, but a part whose context may wait for a round that drafts
+        // where the backend keeps the taps: the rounds that draft, and a flush of the others' rows once in kept rows
+        // (a round of no drafts takes a row or a few).
+        const double context_reads = [&] {
+          if (!req.work.speculation || req.work.context_kept_rows == 0) return 1.0;
+          const double share = req.work.draft_share;
+          return share + (1.0 - share) / double(req.work.context_kept_rows);
+        }();
         // The routed experts a layer's row picks: the model's top_k, else what its in-place reads say.
         auto layer_top_k = [&](int p) {
           int top_k = 1;
@@ -1516,9 +1526,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           return read;
         };
         // Drafter weights, by what a round reads of them: the parts its context step reads, every round (a plain one
-        // too: ResourceObject::read_by_context), and each part whole in every draft step (draft_reads), but a sparse
-        // lookup part (DFlash2's selector codebooks), whose uses state what a round of drafts reads of it
-        // (read_in_place_bytes < bytes), in the rounds that draft.
+        // too: ResourceObject::read_by_context) unless that step may wait (context_reads), and each part whole in
+        // every draft step (draft_reads), but a sparse lookup part (DFlash2's selector codebooks), whose uses state
+        // what a round of drafts reads of it (read_in_place_bytes < bytes), in the rounds that draft.
         auto drafter_read_bytes = [&](int id) -> double {
           if (!req.work.speculation) return 0.0;
           const ResourceObject& o = m.objects[size_t(id)];
@@ -1534,7 +1544,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             }
           }
           if (any_sparse) return req.work.draft_share * double(sparse_read);
-          return ((o.read_by_context ? 1.0 : 0.0) + draft_reads) * double(o.bytes);
+          const double context = !o.read_by_context ? 0.0 : o.context_may_wait ? context_reads : 1.0;
+          return (context + draft_reads) * double(o.bytes);
         };
 
         // The placement search (core/plan/decode_placement.h) chooses the steady residency: every movable weight's

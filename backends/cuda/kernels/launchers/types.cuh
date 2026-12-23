@@ -37,6 +37,9 @@ struct DevParams {
   int rope_delta;    // scalar MRoPE offset for decode / text turns after multimodal prefill
   int oracle_len;
   int last_round;    // round index that started at last_slot (for replay slot indexing)
+  // A block drafter whose rounds keep their taps (flyx_seq::KeptTaps): the position below which its context step ran
+  // (set_params leaves it to kept_context_below, past the bytes it uploads).
+  int context_end;
 };
 
 struct DevGen {
@@ -74,7 +77,8 @@ enum SlotSel : int { kSlotCur = 0, kSlotLast = 1, kSlotAfterLast = 2, kSlotNext 
 // it must not write a ring slot the rewind window still holds).
 enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2 };
 // Where a kernel takes its base position from.
-enum PosSel : int { kPosPosition = 0, kPosStart = 1 };
+// kPosKept: P->position + r as kPosPosition, the rows below P->context_end left as they are.
+enum PosSel : int { kPosPosition = 0, kPosStart = 1, kPosKept = 2 };
 // The most block rows of a group of drafting sequences whose kernels run together (DSpark in a round of several
 // sequences, regions/batch_rel.cpp): the rows a launch of the drafter's projections takes with a row's own bits (the
 // 1..16-row kernels).  A drafting sequence has two of them and more (its anchor's and a draft's), so a group has

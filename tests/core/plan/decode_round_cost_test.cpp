@@ -266,7 +266,8 @@ void kv_follows_the_step_work() {
         "K/V read in place from host memory: dearer (" + ms(hosted.ms) + " against " + ms(d32) + ")");
 }
 
-// A drafter of a context part (64 MiB), a draft part (256 MiB) and a sparse codebook (128 MiB, 1 MiB a round).
+// A drafter of a context part (64 MiB, its context step may wait), a draft part (256 MiB) and a sparse codebook
+// (128 MiB, 1 MiB a round).
 void drafter_reads_where_they_live() {
   const HardwareSpeeds sp = speeds();
   Model x = make();
@@ -275,6 +276,7 @@ void drafter_reads_where_they_live() {
   const int draft = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 256 * kMiB, 1);
   const int book = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 128 * kMiB, 2);
   m.objects[size_t(ctx)].read_by_context = true;
+  m.objects[size_t(ctx)].context_may_wait = true;
   ResourceStep d;
   d.kind = StepKind::drafter_round;
   d.rows = 1;
@@ -288,7 +290,8 @@ void drafter_reads_where_they_live() {
   const double hbm = sp.gpu_hbm_bytes_per_ms;
   check(std::fabs(held.bytes - 448.0 * double(kMiB)) < 1.0 &&
             std::fabs(held.draft_ms - 321.0 * double(kMiB) / hbm) < 1e-9 &&
-            std::fabs(held.context_ms - 64.0 * double(kMiB) / hbm) < 1e-9 && held.draft_hbm_ms == held.draft_ms,
+            std::fabs(held.context_ms - 64.0 * double(kMiB) / hbm) < 1e-9 && held.waiting_ms == held.context_ms &&
+            held.draft_hbm_ms == held.draft_ms,
         "held on the device: every part at its rate, the codebook by what a round reads of it (" + ms(held.draft_ms) +
             ", context " + ms(held.context_ms) + ")");
   wp.keep[size_t(draft)] = Keep::host_read;
@@ -305,8 +308,8 @@ void drafter_reads_where_they_live() {
         "from pageable memory: copied over the link (" + ms(pageable.draft_ms) + ")");
   wp.keep[size_t(ctx)] = Keep::host_read;
   const DrafterReadPrice ctx_off = price();
-  check(ctx_off.context_ms > held.context_ms, "the context part off the device: every round pays more (" +
-                                                  ms(ctx_off.context_ms) + ")");
+  check(ctx_off.context_ms > held.context_ms && ctx_off.waiting_ms == ctx_off.context_ms,
+        "the context part off the device: its step pays more (" + ms(ctx_off.context_ms) + ")");
 }
 
 void nothing_without_inputs() {

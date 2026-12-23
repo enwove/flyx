@@ -722,6 +722,8 @@ class Engine {
   flyx_bmodel* bm_ = nullptr;
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
   mutable int cached_prefill_launch_rows_ = 0;
+  // The rows of taps a sequence keeps for its drafter's context step to wait on (flyx_backend_abilities, 0: none).
+  int context_kept_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;

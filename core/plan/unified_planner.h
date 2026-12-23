@@ -66,9 +66,13 @@ struct WorkBatch {
   bool speculation = false;
   // Of the decode rounds, the share that draft (draft_steps steps of a drafter each: a block drafter's one pass, a
   // sequential drafter's step a draft): what the drafter's weights its draft step alone reads save a round held on the
-  // device.  Its context step runs every round, a plain one too (ResourceObject::read_by_context).
+  // device.  Its context step runs every round, a plain one too (ResourceObject::read_by_context), but where the
+  // backend keeps a round's taps for a later round (context_kept_rows > 0, flyx_backend_abilities): a part whose
+  // context may wait (ResourceObject::context_may_wait) is read by the rounds that draft, and by one of the others
+  // in context_kept_rows rows.
   double draft_share = 1.0;
   int draft_steps = 1;
+  int context_kept_rows = 0;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
   bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_hybrid=1)
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
@@ -444,8 +448,9 @@ class UnifiedPlanner {
     uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
     bool prev_kv_indexed = false;
     bool speculation = false;
-    double draft_share = 1.0;  // WorkBatch::draft_share
-    int draft_steps = 1;       // WorkBatch::draft_steps
+    double draft_share = 1.0;    // WorkBatch::draft_share
+    int draft_steps = 1;         // WorkBatch::draft_steps
+    int context_kept_rows = 0;   // WorkBatch::context_kept_rows
     bool allow_host_compute = false;
     bool force_host_compute = false;
     bool host_tiers_fixed = false;

@@ -1023,7 +1023,8 @@ void test_dflash2_host_codebooks_placement() {
 // every round, its draft parts the rounds that draft, a block drafter once a round.  The model of 2 GiB of experts
 // beside 1.2 GiB of dense weights and a block drafter of 576 MiB on 3 GiB: every round drafting keeps the drafter on
 // the device; none drafting leaves its draft parts in host memory, their room to the experts, and its context part
-// held.  The share is part of the decode layout's cache key.
+// held, but where the backend keeps the taps its context step may wait on (WorkBatch::context_kept_rows), read once
+// in so many rows, that part leaves too.  The share and the kept rows are part of the decode layout's cache key.
 void test_drafter_weights_by_draft_share() {
   MoeShape sh;
   sh.layers = 8;
@@ -1047,12 +1048,14 @@ void test_drafter_weights_by_draft_share() {
   add_part(0, "drafter 0 shared weights", 64 * kMiB, true);
   add_part(1, "drafter 0 layer 0", 256 * kMiB, false);
   add_part(2, "drafter 0 layer 1", 256 * kMiB, false);
+  drafter.weights[0].context_may_wait = true;
   auto& kids = rig.tree.children;
   kids.insert(kids.end() - 1, std::move(drafter));
 
-  auto request = [&](double share) {
+  auto request = [&](double share, int kept_rows = 0, uint64_t device_bytes = 3 * kGiB) {
     PlanRequest r = rig.req;
-    r.state.budgets.device_bytes = 3 * kGiB;
+    r.work.context_kept_rows = kept_rows;
+    r.state.budgets.device_bytes = device_bytes;
     r.state.budgets.pinned_bytes = 6 * kGiB;
     r.state.budgets.ram_bytes = 16 * kGiB;
     r.work.is_decode_round = true;
@@ -1072,6 +1075,11 @@ void test_drafter_weights_by_draft_share() {
   auto context_flag = [](const UnifiedPlan& p, int part) {
     for (const auto& o : p.manifest->objects)
       if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.read_by_context;
+    return false;
+  };
+  auto waits = [](const UnifiedPlan& p, int part) {
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.context_may_wait;
     return false;
   };
   auto expert_bytes_held = [](const UnifiedPlan& p) {
@@ -1101,11 +1109,29 @@ void test_drafter_weights_by_draft_share() {
         "draft share 0: the drafter's room goes to experts (" + std::to_string(expert_bytes_held(read) / kMiB) +
             " MiB against " + std::to_string(expert_bytes_held(held) / kMiB) + ")");
 
+  // On 2.5 GiB the experts no longer all fit beside the dense weights.
+  const PlanRequest tight = request(0.0, 0, 2560 * kMiB), kept = request(0.0, /*kept_rows=*/64, 2560 * kMiB);
+  const UnifiedPlan eager = planner.solve_decode_layout(tight, tight.work.post_ctx(), /*use_cache=*/false);
+  const UnifiedPlan parked = planner.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/false);
+  check(eager.ok && eager.manifest && parked.ok && parked.manifest,
+        "draft share 0 on 2.5 GiB: solved: " + eager.error + parked.error);
+  if (!eager.manifest || !parked.manifest) return;
+  check(waits(parked, 0) && !waits(parked, 1) && !waits(parked, 2),
+        "draft share: the manifest marks the context part whose step may wait");
+  check(keep_of(eager, 0) == Keep::resident && keep_of(parked, 0) != Keep::resident &&
+            keep_of(parked, 1) != Keep::resident && keep_of(parked, 2) != Keep::resident &&
+            expert_bytes_held(parked) > expert_bytes_held(eager),
+        "draft share 0 on 2.5 GiB: the context part read every round stays, read once in 64 rows it leaves, its "
+        "room to the experts (" + std::to_string(expert_bytes_held(parked) / kMiB) + " MiB against " +
+            std::to_string(expert_bytes_held(eager) / kMiB) + ")");
+
   UnifiedPlanner cached;
   const UnifiedPlan c1 = cached.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/true);
   const UnifiedPlan c0 = cached.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/true);
-  check(c1.ok && c0.ok && c1.layout_hash == held.layout_hash && c0.layout_hash == read.layout_hash,
-        "draft share: a cached layout of one share is not served for the other");
+  const UnifiedPlan ck = cached.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/true);
+  check(c1.ok && c0.ok && ck.ok && c1.layout_hash == held.layout_hash && c0.layout_hash == read.layout_hash &&
+            ck.layout_hash == parked.layout_hash,
+        "draft share: a cached layout of one share or kept rows is not served for another");
 }
 
 // Draft trees on by default stay only where the decode layout holds every weight on the device

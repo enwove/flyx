@@ -112,6 +112,10 @@ struct ResourceObject {
   // A drafter's weights its context step reads (WeightBlock::read_by_context): every decode round reads them, a plain
   // one too, where the parts its draft step alone reads are read by the rounds that draft.
   bool read_by_context = false;
+  // ... unless a round's context step of them may wait for a later round that drafts (WeightBlock::context_may_wait):
+  // where the backend keeps a round's taps for it (flyx_backend_abilities::context_kept_rows), the rounds that draft
+  // read them, and a round of no drafts once in so many rows.
+  bool context_may_wait = false;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {

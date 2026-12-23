@@ -247,6 +247,7 @@ void Engine::close_model() {
   }
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
+  context_kept_rows_ = 0;
   draft_share_ = 1.0;
   draft_layouts_apart_ = false;
   draft_layouts_[0] = draft_layouts_[1] = {};
@@ -673,9 +674,10 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   };
 
   // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
-  // context step reads, a plain or a lookup round too, and a drafted round every part in each of its steps.  A
-  // manifest with none (a drafter whose weights the target's description holds): its MoE MTP's from the description,
-  // from device memory.
+  // context step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps
+  // the taps (context_kept_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
+  // every part in each of its steps.  A manifest with none (a drafter whose weights the target's description holds):
+  // its MoE MTP's from the description, from device memory.
   plan::DrafterReadPrice drafter = plan::price_drafter_reads(round_model);
   if (drafter.bytes <= 0.0) {
     double bytes = 0.0;
@@ -702,12 +704,18 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
     return step_ms + 0.04 * double(width) * (std::max(drafter.draft_hbm_ms * share, least_ms) + 12.0 * launch_ms);
   };
 
+  auto undrafted_context_ms = [&](int rows) {
+    if (context_kept_rows_ <= 0) return drafter.context_ms;
+    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_kept_rows_);
+  };
   LayoutRoundPrices out;
   for (size_t i = 0; i < plans_.widths.size(); ++i) {
     const int w = plans_.widths[i];
-    out.ms.push_back(std::max(0.05, target(w + 1) + drafter.context_ms + predict_draft_ms(plans_.drafters[i], w)));
+    const bool drafts = plans_.drafters[i] >= 0 && w > 0;
+    const double context_ms = drafts ? drafter.context_ms : undrafted_context_ms(w + 1);
+    out.ms.push_back(std::max(0.05, target(w + 1) + context_ms + predict_draft_ms(plans_.drafters[i], w)));
   }
-  for (const int k : plans_.given_widths) out.lookup_ms.push_back(target(k + 1) + drafter.context_ms);
+  for (const int k : plans_.given_widths) out.lookup_ms.push_back(target(k + 1) + undrafted_context_ms(k + 1));
   return out;
 }
 
@@ -1894,6 +1902,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (opened != 0) return fail_load(backend_message("unified backend open failed"));
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
+  if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
+    context_kept_rows_ = ab.context_kept_rows;
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -3446,6 +3456,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.draft_share = draft_share_.load();
+  wb.context_kept_rows = context_kept_rows_;
   // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
   for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
     if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, wb.round_width);

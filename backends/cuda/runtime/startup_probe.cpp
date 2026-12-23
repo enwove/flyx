@@ -51,6 +51,7 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) {
   if (!m || !out) return fail("backend_abilities: null argument");
   *out = {};
   out->prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
+  out->context_kept_rows = m->kept_tap_rows;
   return 0;
 }
 

@@ -446,6 +446,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       drafter_w.push_back(add_obj(w.name.empty() ? "drafter weights" : w.name, ObjectKind::drafter_weights,
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k)));
       m.objects[size_t(drafter_w.back())].read_by_context = w.read_by_context;
+      m.objects[size_t(drafter_w.back())].context_may_wait = w.context_may_wait;
       any_drafter_context_part = any_drafter_context_part || w.read_by_context;
       drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);

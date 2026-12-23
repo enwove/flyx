@@ -276,6 +276,7 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
     out.draft_ms += ms;
     out.draft_hbm_ms += double(read) / hbm_rate;
     if (o.read_by_context) out.context_ms += ms;
+    if (o.context_may_wait) out.waiting_ms += ms;
   }
   return out;
 }

@@ -69,6 +69,8 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
 struct DrafterReadPrice {
   double context_ms = 0.0;    // the parts the drafters' context step reads (ResourceObject::read_by_context): every
                               // round, a plain one too
+  double waiting_ms = 0.0;    // ... of them, those whose context step may wait for a round that drafts
+                              // (ResourceObject::context_may_wait)
   double draft_ms = 0.0;      // every part, as a drafter's draft step reads them (StepKind::drafter_round)
   double draft_hbm_ms = 0.0;  // ... from device memory
   double bytes = 0.0;         // the drafters' weights in the manifest

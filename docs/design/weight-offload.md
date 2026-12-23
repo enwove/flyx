@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 140. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 141. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -80,6 +80,15 @@ plain or a lookup round too. The parts its draft step alone reads are read by th
 sequential drafter, one pass of a block drafter (`WorkBatch::draft_steps`), in the share of rounds that draft
 (`WorkBatch::draft_share`). A sparse part (DFlash2's selector codebooks) is worth what its uses say a round of drafts
 reads of it.
+
+A block drafter's context step (DFlash2's, DSpine's) reads a row's taps alone (`WeightBlock::context_may_wait`). Where
+the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`; CUDA: four of the widest rounds,
+`flyx_seq::KeptTaps`), a round of the sequence keeps its rows' taps in place of the step, and the next round that
+drafts from the block runs the step on every kept row before it drafts. A round whose rows would overrun the rows
+kept, a prompt pass, a checkpoint and a round of several sequences run it on the kept rows first, then their own step
+on their rows. The drafter's K and V rows are the bits the step writes a round at a time (`kept_taps_like_each_round`).
+Its context part is then read by the rounds that draft and once in `context_kept_rows` rows of the others
+(`WorkBatch::context_kept_rows`): a plain or a lookup round reads none of the drafter's weights.
 
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
 differ: with the draft parts held (share 1), the model's layers or experts give up the room, and every round, a plain
