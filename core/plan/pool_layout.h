@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -79,6 +80,11 @@ struct BoundPool {
   void seal();        // puts the slots in order and hashes them
   bool operator==(const BoundPool& o) const { return hash == o.hash && end_bytes == o.end_bytes && slots == o.slots; }
 };
+
+// Whether two bound pools hold the same slots; unknown (nullptr) equals only unknown.
+inline bool same_bound_pool(const std::shared_ptr<const BoundPool>& a, const std::shared_ptr<const BoundPool>& b) {
+  return a == b || (a && b && *a == *b);
+}
 
 // `pool`'s slots on `manifest`, by key, as PlanAllocator::prepare places a prompt's arena against them: `known` holds the
 // slots of the weights the manifest has with the same bytes, `taken` every slot, object -1 for the others (a weight

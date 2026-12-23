@@ -2179,9 +2179,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             std::erase_if(promoted, [&](const PromotedItem& pi) { return housed[size_t(pi.obj_id)] == 2; });
             for (const Share& s : shares) {
               cached_layers.emplace(s.layer, layer_top_k(s.layer));
-              // (Room taken back comes off every layer's coldest experts alike.)
+              // (Room taken back comes off every layer's coldest experts alike: a share's densities fall from the
+              // least of those it took over by up to kShareDensityFall of it, its coldest expert lowest.)
+              constexpr double kShareDensityFall = 0.5;
               for (size_t i = 0; i < s.n; ++i)
-                promoted.push_back({s.ids[i], least * (1.0 - 0.5 * double(i) / double(s.ids.size()))});
+                promoted.push_back({s.ids[i], least * (1.0 - kShareDensityFall * double(i) / double(s.ids.size()))});
             }
           }
         }
@@ -3869,12 +3871,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // layout re-solves (never re-uses the old winner or the old move-in price).  Its shape must still have a budget,
   // and the plan must still serve under that budget (wide_entry_serves); so must every pass shape of its split, each
   // pass's peaks under that pass shape's live budgets (never the first pass's alone).
-  const auto same_pool = [](const std::shared_ptr<const BoundPool>& a, const std::shared_ptr<const BoundPool>& b) {
-    return a == b || (a && b && *a == *b);
-  };
   if (auto it = wide_cache_.find(wkey); it != wide_cache_.end() && req.candidate_shapes.empty() &&
                                         same_weight_layout(it->second.source, req.state.active_weights) &&
-                                        same_pool(it->second.pool, req.state.decode_pool)) {
+                                        same_bound_pool(it->second.pool, req.state.decode_pool)) {
     const WideCacheEntry& entry = it->second;
     const uint64_t band = held_granule_of(req.state);
     const std::optional<PrefillBudgets> live_b = budgets_of(req, entry.plan.shape);
@@ -5845,7 +5844,9 @@ RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& he
     std::vector<uint64_t>& counts = shares[p];
     if (counts.empty()) {
       counts.resize(size_t(n));
-      for (int e = 0; e < n; ++e) counts[size_t(e)] = uint64_t(std::llround(heat.expert_share(p, e, n) * 1e6));
+      constexpr double kHitsPerShare = 1e6;  // a share as RouterHits counts, to a millionth
+      for (int e = 0; e < n; ++e)
+        counts[size_t(e)] = uint64_t(std::llround(heat.expert_share(p, e, n) * kHitsPerShare));
     }
     const size_t keep = std::min(l.resident_expert_ids.size(), size_t(n));
     if (keep == 0) continue;

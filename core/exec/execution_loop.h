@@ -200,7 +200,9 @@ class UnifiedExecutionLoop {
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
 
   // Bring the allocator's facts up to what decode rounds left on the device (PlanAllocator::exchange_residents); waits
-  // for the rounds.  Returns whether any changed.
+  // for the rounds.  Returns whether any changed.  It reads kExpertMovesRead moves a call of expert_cache_moves and
+  // calls again while more are left.
+  static constexpr size_t kExpertMovesRead = 256;
   bool learn_expert_moves();
   // Stage 0 of every prepare: queued feedback into HardwareSpeeds.  Before a wide pass: everything, committing any
   // version bump.  On a decode round: only after this loop pushed a sampled round (<= 1% of rounds; the others pay one

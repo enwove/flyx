@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -182,9 +183,9 @@ struct RuntimeStateSnapshot {
   // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
   // not packed yet).
   struct ExpertCacheLayer {
-    int layer = -1;               // physical
-    int most_slots = 0x7fffffff;  // the most of its residents rounds may replace
-    int fixed_percent = 0;        // the part of its residents, the hottest, that keeps its place
+    int layer = -1;                                     // physical
+    int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
+    int fixed_percent = 0;                              // the part of its residents, the hottest, that keeps its place
     bool operator==(const ExpertCacheLayer&) const = default;
   };
   std::vector<ExpertCacheLayer> expert_cache_layers;

@@ -89,7 +89,7 @@ struct WalkSource {
 struct HostTierFacts {
   const KeySet* session_pinned_keys = nullptr;       // read in place by another phase
   const KeySet* other_phase_off_gpu_keys = nullptr;  // moved off the device by another phase
-  bool fixed = false;                                                      // host tiers fixed at load
+  bool fixed = false;                                // host tiers fixed at load
   const KeySet* fixed_pageable_keys = nullptr;       // ... these in pageable RAM
 };
 

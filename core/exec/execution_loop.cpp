@@ -569,7 +569,7 @@ bool UnifiedExecutionLoop::learn_expert_moves() {
   if (!api || !api->expert_cache_moves || !ctx_.bmodel || !ctx_.allocator->expert_cache_live() ||
       ctx_.allocator->active_phase() == 0)
     return false;
-  std::vector<flyx_expert_move> moves(256);
+  std::vector<flyx_expert_move> moves(kExpertMovesRead);
   bool any = false;
   for (int more = 1; more > 0;) {
     uint32_t n = 0;
