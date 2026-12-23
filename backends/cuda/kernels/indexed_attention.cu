@@ -1902,14 +1902,23 @@ __global__ void k_qsa_attend_combine(const float* __restrict__ part, const float
   __syncthreads();
   const float top = s_top, total = s_total;
   for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+    // Every split's partial read before the first is added (a split past `splits` reads the last one, then dropped),
+    // as the gate: the same additions in the same order, without a wait on each read in turn.
+    float pv[kQsaDecodeSplits];
+#pragma unroll
+    for (int s = 0; s < kQsaDecodeSplits; ++s) pv[s] = base[size_t(min(s, splits - 1)) * (hd + 2) + 2 + d];
+    const float g = gate ? gate[size_t(r) * ld + h * hd + d] : 0.f;
     float output = 0.f;
     if (top != -INFINITY) {
-      for (int s = 0; s < splits; ++s) {
-        const float f = s_f[s];
-        if (f >= 0.f) output += base[size_t(s) * (hd + 2) + 2 + d] * f;
+#pragma unroll
+      for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        if (s < splits) {
+          const float f = s_f[s];
+          if (f >= 0.f) output += pv[s] * f;
+        }
       }
     }
-    const float gval = gate ? 1.f / (1.f + expf(-gate[size_t(r) * ld + h * hd + d])) : 1.f;
+    const float gval = gate ? 1.f / (1.f + expf(-g)) : 1.f;
     const float v = (output / total) * gval;
     if (out.q8) {
       put_q8(out, r, (h * hd + d) >> 5, v);
