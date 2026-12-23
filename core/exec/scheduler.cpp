@@ -552,8 +552,15 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     *status = 400;
     return nullptr;
   }
+  // PrefixCache routes slots by decoded prompt text (matching Session::history_text_); keep render_request()
+  // unchanged for callers passing token IDs directly, and populate the routing text for Scheduler here.
+  if (!in.chat && !in.tokens.empty() && job->prompt_.text.empty()) {
+    job->prompt_.text = tok_.decode(in.tokens);
+    job->prompt_.conversation_end = job->prompt_.text.size();
+  }
   job->in_ = std::move(in);
-  const bool prewarm = job->in_.gen.prefill_only;
+  const bool is_capture = job->in_.capture.has_value();
+  const bool prewarm = job->in_.gen.prefill_only && !is_capture;
   // The reply's grammar, compiled on the caller, outside the thread serving other requests' rounds.  Whether a reply
   // has one is its format's to say (tools, a JSON answer, thinking switched off where only a grammar keeps it out):
   // warm_request asks it, and compiles nothing for a reply that has none.
@@ -561,7 +568,7 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
     return engine_ ? warm_request(*engine_, job->in_, job->prompt_) : GrammarWarmup{};
   };
-  if (!prewarm) job->grammar_warmup_ = warm();
+  if (!prewarm && !is_capture) job->grammar_warmup_ = warm();
   job->queued_at_ = os::now_ms();
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -587,6 +594,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     auto same = [&](const std::shared_ptr<Job>& other) {
       const Request& a = other->in_;
       const Request& b = job->in_;
+      // Activation capture jobs never cancel or get cancelled by chat, completion, or other capture jobs.
+      if (a.capture.has_value() || b.capture.has_value()) return false;
       const bool identified = !a.conversation_id.empty() && !b.conversation_id.empty();
       if (identified && a.conversation_id != b.conversation_id) return false;
       if (b.gen.prefill_only && !a.gen.prefill_only) return false;
@@ -762,7 +771,7 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     if (how == Start::kWaits || how == Start::kPressure) {
       // A busy history blocks only its continuations. Once a request needs memory,
       // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
-      waiting_for_bytes = how == Start::kPressure && !job->in_.gen.prefill_only;
+      waiting_for_bytes = how == Start::kPressure && (!job->in_.gen.prefill_only || job->in_.capture.has_value());
       if (stop_) return;
       ++i;
       continue;

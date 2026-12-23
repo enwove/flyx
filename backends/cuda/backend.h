@@ -1732,6 +1732,11 @@ struct flyx_seq {
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
     ple_prefetch.release();  // its reads into the session's host buffers end before those are freed
+    if (capture_buf) {
+      cudaFree(capture_buf);
+      capture_buf = nullptr;
+      capture_buf_bytes = 0;
+    }
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
@@ -2019,6 +2024,9 @@ struct flyx_seq {
   size_t index_scores_bytes = 0, index_select_scratch_bytes = 0;
   size_t qsa_spill_kv_bytes = 0, qsa_spill_scale_bytes = 0;
   size_t transient_pool_bytes = 0;                  // shared transient pool bytes without own.gathered
+  // Lazy device staging for prefill activation capture (0 bytes when unused; freed in ~flyx_seq).
+  void* capture_buf = nullptr;
+  size_t capture_buf_bytes = 0;
   std::vector<flyx::cuda::QsaCtl> qsa_seen;         // their counts as qsa_collect last added them to the model's
   // The QSA caches' reuse distances since the last call, added to the model's (flyx_bmodel::qsa_reuse).
   void qsa_collect();
@@ -2304,6 +2312,52 @@ struct ResState {
   } pending_moe{};
 };
 
+struct CaptureHookDev {
+  int32_t block = -1;
+  int32_t proj = FLYX_PROJ_NONE;
+  int32_t in_dim = 0;
+  int32_t out_dim = 0;
+  float* in_dev = nullptr;   // [n_matched, in_dim] if want_in, else nullptr
+  float* out_dev = nullptr;  // [n_matched, out_dim] if want_out, else nullptr
+  float* in_host = nullptr;  // caller in_dst + k_lo * in_dim if want_in
+  float* out_host = nullptr; // caller out_dst + k_lo * out_dim if want_out
+};
+
+struct CaptureSubSlice {
+  const int32_t* src_rows = nullptr;  // device [n_rows]: local row index within this sub-pass
+  const int32_t* dst_rows = nullptr;  // device [n_rows]: destination row index within [0, n_matched)
+  int32_t dst_off = 0;                // contiguous offset in [0, n_matched) (dst_rows[i] == dst_off + i)
+  int32_t n_rows = 0;
+};
+
+struct CaptureRun {
+  int32_t k_lo = 0;
+  int32_t n_matched = 0;
+  std::vector<CaptureHookDev> hooks;
+  std::vector<CaptureSubSlice> subs;
+  std::unordered_map<int32_t, std::vector<size_t>> by_block;
+
+  bool has_block(int32_t blk) const { return blk >= 0 && by_block.find(blk) != by_block.end(); }
+  const CaptureSubSlice& slice(int sub) const { return subs[size_t(sub >= 0 ? sub : 0)]; }
+  template <class Fn>
+  void for_each(int32_t blk, int32_t proj, Fn&& fn) const {
+    const auto it = by_block.find(blk);
+    if (it == by_block.end()) return;
+    for (size_t idx : it->second)
+      if (hooks[idx].proj == proj) fn(hooks[idx]);
+  }
+  bool wants_in(int32_t blk, int32_t proj) const {
+    bool yes = false;
+    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.in_dev != nullptr; });
+    return yes;
+  }
+  bool wants_out(int32_t blk, int32_t proj) const {
+    bool yes = false;
+    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.out_dev != nullptr; });
+    return yes;
+  }
+};
+
 struct BatchPass;
 struct Pass {
   flyx_plan* p;
@@ -2355,6 +2409,8 @@ struct Pass {
   // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
   bool return_to_decode = false;
   uint64_t* direct_expert_epoch = nullptr;  // shared by every branch of a round graph during capture
+  const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
+  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2541,6 +2597,8 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 int request_boundary(flyx_seq* s, int32_t begin);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
+// Lazy device staging for prefill activation capture (0 bytes when capture is off; freed in ~flyx_seq).
+void* ensure_capture_scratch(flyx_seq* s, size_t bytes);
 
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);

@@ -886,7 +886,7 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
                      const std::vector<interfaces::MediaSpan>* media, bool allow_replay, plan::FreshPasses fresh,
-                     bool allow_reuse, bool allow_divergence) {
+                     bool allow_reuse, bool allow_divergence, int max_reuse) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
@@ -913,6 +913,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     needs_reset_ = false;
   }
   const int n = static_cast<int>(prompt.size());
+  if (max_reuse < n) allow_replay = false;
   const int shared = static_cast<int>(common_prefix(prompt, &pm));
   const bool observe_div = allow_divergence && allow_replay;
   if (observe_div) {
@@ -1006,10 +1007,11 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     }
   }
 
-  const int L = std::min(common, n - 1);  // the last prompt token must run to produce the first output
+  const int snap_cap = std::max(0, std::min(n - 1, max_reuse));
+  const int L = std::max(0, std::min({common, n - 1, max_reuse}));  // the last prompt token (and any capture pos) must run
   if (!device_reset && state_pos_ <= L) {
-    // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
-    if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, fresh, tail_again, observe_div))
+    // A stored snapshot may hold more of the prompt than the live state (up to snap_cap).
+    if (auto got = load_snapshot(prompt, snap_cap, state_pos_, pm, how, err, false, fresh, tail_again, observe_div))
       return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
     sync_prefix(state_pos_);
@@ -1027,7 +1029,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       cut_checkpoints(to);
       sync_prefix(to);
       // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
-      if (auto got = load_snapshot(prompt, n - 1, to, pm, how, err, false, fresh, tail_again, observe_div)) {
+      if (auto got = load_snapshot(prompt, snap_cap, to, pm, how, err, false, fresh, tail_again, observe_div)) {
         if (*got > 0) *how += at;
         return *got;
       }
@@ -1039,7 +1041,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, tail_again);
   state_pos_ = 0;
   // A stored snapshot may hold more of the prompt than any checkpoint here.
-  if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, fresh, tail_again, observe_div)) {
+  if (auto got = load_snapshot(prompt, snap_cap, best_pos, pm, how, err, false, fresh, tail_again, observe_div)) {
     if (*got > 0) *how += at;
     return *got;
   }

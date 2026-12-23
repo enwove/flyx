@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/activations.h"
 #include "core/exec/engine.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/prefill_checkpoints.h"
@@ -139,6 +140,8 @@ struct GenerateRequest {
   bool has_mrope = false;
   std::string rendered_text;                 // unexpanded template text (for multimodal history_text_)
   std::vector<interfaces::RenderedImage> rendered_images;  // for multimodal PrefixCache routing
+  // Optional prefill-only intermediate activation readout plan (null = disabled, zero overhead).
+  std::shared_ptr<ActivationCapturePlan> capture;
 };
 
 struct GenerateResult {
@@ -169,6 +172,8 @@ struct GenerateResult {
   // Rounds of each of the engine's rounds to choose from (Engine::widths(), round_name()), and the drafts they
   // accepted: what the speculation controller chose (lookup rounds apart).
   std::vector<int> round_choices, round_accepted;
+  // Populated after host canonicalization when GenerateRequest::capture was active.
+  std::shared_ptr<const ActivationCapturePlan> capture;
 };
 
 // The longest prompt a context of max_ctx positions takes (flyx_room keeps a round's room after it), and what a

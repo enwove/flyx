@@ -163,6 +163,7 @@ void stream_events(httplib::Response& res, const std::shared_ptr<Job>& job, std:
 }
 
 void add_openai_chat_routes(httplib::Server& http, Server* s);
+void add_activations_routes(httplib::Server& http, Server* s);
 void add_anthropic_messages_routes(httplib::Server& http, Server* s);
 void add_openai_responses_routes(httplib::Server& http, Server* s);
 void add_telemetry_routes(httplib::Server& http, Server* s);

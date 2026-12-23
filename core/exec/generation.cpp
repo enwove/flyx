@@ -205,8 +205,10 @@ bool Generation::start() {
   started_ms_ = os::now_ms();
   std::string err;
   fresh_ = fresh_passes();
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse,
-                           req_.divergence_checkpoints);
+  const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
+  const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse);
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/!req_.capture, fresh_, allow_reuse,
+                           req_.divergence_checkpoints, max_reuse);
   if (reused < 0) return fail(err, true);
   if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
@@ -299,8 +301,10 @@ bool Generation::admit(bool wait) {
       return true;
     }
     std::string err;
-    reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, req_.prefix_reuse,
-                         /*allow_divergence=*/false);
+    const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
+    const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, allow_reuse,
+                         /*allow_divergence=*/false, max_reuse);
     if (reused < 0) return fail(err, true);
     if (!encode_held(reused)) return false;
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
@@ -452,6 +456,7 @@ flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int 
   // can fetch the ones on disk ahead of it.
   in.n_prev_tokens = std::min(pos, input_prep::kMaxPrevTokens);
   if (in.n_prev_tokens > 0) in.prev_tokens = in.tokens - in.n_prev_tokens;
+  in.capture = req_.capture ? &req_.capture->abi : nullptr;
 
   const auto& rows = held_from_ == SIZE_MAX ? req_.prompt_embed_rows : held_rows_;
   const auto& embeds = held_from_ == SIZE_MAX ? req_.prompt_embeds : held_embeds_;
@@ -659,6 +664,10 @@ bool Generation::checkpoint_prompt_end() {
 }
 
 bool Generation::finish_prefill() {
+  if (req_.capture) {
+    req_.capture->canonicalize(e_->model().desc());
+    result_.capture = req_.capture;
+  }
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released

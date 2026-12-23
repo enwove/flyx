@@ -40,11 +40,35 @@ struct ModelOptions {
   bool vision = true;       // false: skip loading any vision encoder / mmproj companion (--no-vision)
 };
 
+struct LayerBlocks {
+  int32_t mixer = -1;
+  int32_t ffn = -1;
+};
+
+struct ResolvedHook {
+  int32_t block = -1;
+  flyx_proj_kind proj = FLYX_PROJ_NONE;
+  int32_t in_dim = 0;
+  int32_t out_dim = 0;
+  std::string canonical;
+};
+
+enum class ProjectionResolveStatus {
+  kOk = 0,
+  kInvalidLayer,
+  kUnknownProjection,
+  kNotOnLayer,
+};
+
 class Model {
  public:
   virtual ~Model() = default;
   virtual const char* load_note() const { return nullptr; }
   virtual const flyx_model_desc& desc() const = 0;
+  virtual int target_layers() const { return 0; }
+  virtual LayerBlocks layer_blocks(int /*layer*/) const { return {}; }
+  bool resolve_projection(int layer, std::string_view name, ResolvedHook* out, std::string* err = nullptr,
+                          ProjectionResolveStatus* status = nullptr) const;
   // The drafters the model holds, numbered 0.. drafters - 1.
   virtual int drafters() const = 0;
   // Drafter d's name, and all of them ("mtp+dflash2"; "none" without one): for logs and reports.

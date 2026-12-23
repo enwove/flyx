@@ -400,6 +400,23 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   // A question: keep the checkpoint where it ends through the tool calls that follow.
   if (rq.chat && !rq.messages.empty() && rq.messages.back().role == "user" && !gen.checkpoints.empty())
     gen.keep_checkpoint = gen.checkpoints.back();
+  if (rq.capture) {
+    const int32_t vocab = e.model().desc().vocab;
+    for (int32_t id : gen.prompt) {
+      if (id < 0 || id >= vocab) {
+        out->invalid = true;
+        *err = "prompt token " + std::to_string(id) + " out of range [0, " + std::to_string(vocab) + ")";
+        return false;
+      }
+    }
+    if (!ActivationCapturePlan::build(e.model(), *rq.capture, static_cast<int32_t>(gen.prompt.size()), &gen.capture,
+                                      err)) {
+      out->invalid = true;
+      return false;
+    }
+    gen.prefill_only = true;
+    return true;
+  }
   if (!rq.chat || gen.prefill_only) return true;
   // A thinking budget of 0: the request's fault, refused before anything is made ready, for every API's chat request
   // (the server's, the C API's and the CLI's come this way) and whether the format has thinking markers or not.

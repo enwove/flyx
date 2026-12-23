@@ -764,6 +764,164 @@ std::vector<std::string> vision_architectures() {
 
 namespace flyx::interfaces {
 
+bool Model::resolve_projection(int layer, std::string_view name, ResolvedHook* out, std::string* err,
+                               ProjectionResolveStatus* status) const {
+  auto fail = [&](ProjectionResolveStatus st, std::string msg) {
+    if (status) *status = st;
+    if (err) *err = std::move(msg);
+    return false;
+  };
+  const int n_layers = target_layers();
+  if (layer < 0 || layer >= n_layers) {
+    return fail(ProjectionResolveStatus::kInvalidLayer,
+                "layer " + std::to_string(layer) + " out of range [0, " + std::to_string(n_layers) + ")");
+  }
+
+  struct Spec {
+    std::string_view canonical;
+    std::string_view alias;
+    flyx_proj_kind proj;
+    int group;  // 0 = attn, 1 = gdn, 2 = mlp
+  };
+  static constexpr Spec kSpecs[] = {
+      {"gdn.out", "linear_attn.out_proj", FLYX_PROJ_GDN_OUT, 1},
+      {"gdn.qkv", "linear_attn.in_proj_qkv", FLYX_PROJ_GDN_QKV, 1},
+      {"gdn.z", "linear_attn.in_proj_z", FLYX_PROJ_GDN_Z, 1},
+      {"gdn.b", "linear_attn.in_proj_b", FLYX_PROJ_GDN_B, 1},
+      {"gdn.a", "linear_attn.in_proj_a", FLYX_PROJ_GDN_A, 1},
+      {"attn.o", "self_attn.o_proj", FLYX_PROJ_ATTN_O, 0},
+      {"attn.q", "self_attn.q_proj", FLYX_PROJ_ATTN_Q, 0},
+      {"attn.k", "self_attn.k_proj", FLYX_PROJ_ATTN_K, 0},
+      {"attn.v", "self_attn.v_proj", FLYX_PROJ_ATTN_V, 0},
+      {"attn.gate", "self_attn.gate_proj", FLYX_PROJ_ATTN_GATE, 0},
+      {"mlp.down", "mlp.down_proj", FLYX_PROJ_MLP_DOWN, 2},
+      {"mlp.gate", "mlp.gate_proj", FLYX_PROJ_MLP_GATE, 2},
+      {"mlp.up", "mlp.up_proj", FLYX_PROJ_MLP_UP, 2},
+  };
+  const Spec* spec = nullptr;
+  for (const Spec& s : kSpecs) {
+    if (name == s.canonical || name == s.alias) {
+      spec = &s;
+      break;
+    }
+  }
+  if (!spec) {
+    return fail(ProjectionResolveStatus::kUnknownProjection, "unknown projection '" + std::string(name) + "'");
+  }
+
+  const LayerBlocks lb = layer_blocks(layer);
+  const flyx_model_desc& d = desc();
+  const int32_t blk_idx = spec->group == 2 ? lb.ffn : lb.mixer;
+  if (blk_idx < 0 || blk_idx >= d.n_blocks || !d.blocks) {
+    return fail(ProjectionResolveStatus::kNotOnLayer,
+                "layer " + std::to_string(layer) + " has no block for projection '" + std::string(name) + "'");
+  }
+  const flyx_block& blk = d.blocks[blk_idx];
+
+  ResolvedHook r{};
+  r.block = blk_idx;
+  r.proj = spec->proj;
+  r.canonical = std::string(spec->canonical);
+
+  if (spec->group == 0) {
+    if (blk.kind != FLYX_BLOCK_ATTN) {
+      return fail(ProjectionResolveStatus::kNotOnLayer,
+                  "layer " + std::to_string(layer) + " is not an attention layer (cannot hook '" + std::string(name) +
+                      "')");
+    }
+    const flyx_attn_block& a = blk.attn;
+    switch (spec->proj) {
+      case FLYX_PROJ_ATTN_Q:
+        r.in_dim = a.hidden;
+        r.out_dim = a.n_heads * a.head_dim;
+        break;
+      case FLYX_PROJ_ATTN_K:
+        if (a.kv_shared)
+          return fail(ProjectionResolveStatus::kNotOnLayer,
+                      "layer " + std::to_string(layer) + " shares K/V (no '" + std::string(name) + "' projection)");
+        r.in_dim = a.hidden;
+        r.out_dim = a.n_kv * a.head_dim;
+        break;
+      case FLYX_PROJ_ATTN_V:
+        if (a.kv_shared || a.v_from_k)
+          return fail(ProjectionResolveStatus::kNotOnLayer,
+                      "layer " + std::to_string(layer) + " has no separate V projection ('" + std::string(name) + "')");
+        r.in_dim = a.hidden;
+        r.out_dim = a.n_kv * a.head_dim;
+        break;
+      case FLYX_PROJ_ATTN_O:
+        r.in_dim = a.n_heads * a.head_dim;
+        r.out_dim = a.hidden;
+        break;
+      case FLYX_PROJ_ATTN_GATE:
+        if (a.gate == FLYX_GATE_NONE)
+          return fail(ProjectionResolveStatus::kNotOnLayer,
+                      "layer " + std::to_string(layer) + " has no attention output gate ('" + std::string(name) + "')");
+        r.in_dim = a.hidden;
+        r.out_dim = a.n_heads * a.head_dim;
+        break;
+      default: break;
+    }
+  } else if (spec->group == 1) {
+    if (blk.kind != FLYX_BLOCK_GDN) {
+      return fail(ProjectionResolveStatus::kNotOnLayer,
+                  "layer " + std::to_string(layer) + " is not a GDN layer (cannot hook '" + std::string(name) + "')");
+    }
+    const flyx_gdn_block& g = blk.gdn;
+    const int32_t cdim = 2 * g.nk * g.dk + g.nv * g.dv;
+    const int32_t vdim = g.nv * g.dv;
+    switch (spec->proj) {
+      case FLYX_PROJ_GDN_QKV:
+        r.in_dim = g.hidden;
+        r.out_dim = cdim;
+        break;
+      case FLYX_PROJ_GDN_Z:
+        r.in_dim = g.hidden;
+        r.out_dim = vdim;
+        break;
+      case FLYX_PROJ_GDN_B:
+        r.in_dim = g.hidden;
+        r.out_dim = g.nv;
+        break;
+      case FLYX_PROJ_GDN_A:
+        if (g.rule == FLYX_GDN_RULE_SSM || g.a < 0)
+          return fail(ProjectionResolveStatus::kNotOnLayer,
+                      "layer " + std::to_string(layer) + " has no GDN 'a' projection ('" + std::string(name) + "')");
+        r.in_dim = g.hidden;
+        r.out_dim = g.nv;
+        break;
+      case FLYX_PROJ_GDN_OUT:
+        r.in_dim = vdim;
+        r.out_dim = g.hidden;
+        break;
+      default: break;
+    }
+  } else {
+    if (blk.kind != FLYX_BLOCK_MLP) {
+      return fail(ProjectionResolveStatus::kNotOnLayer,
+                  "layer " + std::to_string(layer) + " has no dense MLP block (cannot hook '" + std::string(name) +
+                      "')");
+    }
+    const flyx_mlp_block& f = blk.mlp;
+    switch (spec->proj) {
+      case FLYX_PROJ_MLP_GATE:
+      case FLYX_PROJ_MLP_UP:
+        r.in_dim = f.hidden;
+        r.out_dim = f.inter;
+        break;
+      case FLYX_PROJ_MLP_DOWN:
+        r.in_dim = f.inter;
+        r.out_dim = f.hidden;
+        break;
+      default: break;
+    }
+  }
+
+  if (out) *out = std::move(r);
+  if (status) *status = ProjectionResolveStatus::kOk;
+  return true;
+}
+
 const flyx_tensor_view* ple_table(const ModelFile& file) {
   const models::ArchEntry* entry = models::find_architecture(file.arch());
   return entry && entry->ple_table ? file.tensor(entry->ple_table) : nullptr;

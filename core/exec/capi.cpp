@@ -28,6 +28,71 @@ void set_err(flyx_error* err, const std::string& msg) {
   if (err) std::snprintf(err->message, sizeof(err->message), "%s", msg.c_str());
 }
 
+bool build_capi_request(flyx_session* s, const flyx_request* req, flyx::Request* out, std::string* msg) {
+  using namespace flyx;
+  Request& rq = *out;
+  rq = Request{};
+  rq.chat = false;
+  rq.label = "api";
+  rq.gen.max_new_tokens = req->max_new_tokens;
+  rq.gen.ignore_eos = req->ignore_eos != 0;
+  rq.gen.sampling = {req->temperature, req->top_p, req->top_k, req->seed, req->presence_penalty,
+                     req->frequency_penalty};
+  if (req->n_stop < 0) return *msg = "n_stop must be non-negative", false;
+  for (int i = 0; i < req->n_stop; ++i)
+    if (req->stop && req->stop[i]) rq.gen.stop.push_back(req->stop[i]);
+
+  std::vector<ojson>& tools = rq.tools;
+  ReplyRules& rules = rq.rules;
+  if (req->tokens) {
+    if (req->n_tokens < 0) return *msg = "n_tokens must be non-negative", false;
+    rq.tokens.assign(req->tokens, req->tokens + req->n_tokens);
+  } else if (req->messages || req->messages_json) {
+    rq.chat = true;
+    rq.split_output = req->split_output != 0;
+    rq.chat_options.enable_thinking = req->enable_thinking != 0;
+    std::vector<ChatMessage>& msgs = rq.messages;
+    if (req->messages_json) {
+      ojson j = interfaces::parse_json(req->messages_json);
+      document::Options docs;
+      docs.vision = s->engine->has_vision();  // a scanned PDF page as its image for a model that reads images
+      if (j.is_discarded() || !messages_from_openai(j, &msgs, msg, docs)) {
+        if (j.is_discarded()) *msg = "messages_json is not valid JSON";
+        return false;
+      }
+    } else {
+      if (req->n_messages < 0) return *msg = "n_messages must be non-negative", false;
+      for (int i = 0; i < req->n_messages; ++i) {
+        const auto& m = req->messages[i];
+        ChatMessage cm{m.role ? m.role : "", m.content ? m.content : "", std::nullopt, {}, ""};
+        if (m.reasoning) cm.reasoning = m.reasoning;
+        msgs.push_back(std::move(cm));
+      }
+    }
+    if (req->tools_json) {
+      ojson j = interfaces::parse_json(req->tools_json);
+      if (j.is_discarded() || !tools_from_openai(j, &tools, msg)) {
+        if (j.is_discarded()) *msg = "tools_json is not valid JSON";
+        return false;
+      }
+    }
+    ojson fields = ojson::object();
+    const std::pair<const char*, const char*> rule_fields[] = {{"tool_choice", req->tool_choice_json},
+                                                               {"response_format", req->response_format_json}};
+    for (const auto& [name, text] : rule_fields) {
+      if (!text) continue;
+      fields[name] = interfaces::parse_json(text);
+      if (fields[name].is_discarded()) return *msg = std::string(name) + "_json is not valid JSON", false;
+    }
+    if (req->single_tool_call) fields["parallel_tool_calls"] = false;
+    if (!rules_from_openai(fields, tools, &rules, msg)) return false;
+    if (rules.tools == ReplyRules::kNone) tools.clear();
+  } else if (req->text) {
+    rq.text = req->text;
+  }
+  return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -151,82 +216,11 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
   }
   try {
     using namespace flyx;
-    // The request as every entry point states it (core/exec/request.h).
     Request rq;
-    rq.chat = false;
-    rq.label = "api";
-    rq.gen.max_new_tokens = req->max_new_tokens;
-    rq.gen.ignore_eos = req->ignore_eos != 0;
-    rq.gen.sampling = {req->temperature, req->top_p, req->top_k, req->seed, req->presence_penalty,
-                       req->frequency_penalty};
-    if (req->n_stop < 0) {
-      set_err(err, "n_stop must be non-negative");
-      return -1;
-    }
-    for (int i = 0; i < req->n_stop; ++i)
-      if (req->stop && req->stop[i]) rq.gen.stop.push_back(req->stop[i]);
-
-    std::vector<ojson>& tools = rq.tools;
-    ReplyRules& rules = rq.rules;
     std::string msg;
-    if (req->tokens) {
-      if (req->n_tokens < 0) {
-        set_err(err, "n_tokens must be non-negative");
-        return -1;
-      }
-      rq.tokens.assign(req->tokens, req->tokens + req->n_tokens);
-    } else if (req->messages || req->messages_json) {
-      rq.chat = true;
-      rq.split_output = req->split_output != 0;
-      rq.chat_options.enable_thinking = req->enable_thinking != 0;
-      std::vector<ChatMessage>& msgs = rq.messages;
-      if (req->messages_json) {
-        ojson j = interfaces::parse_json(req->messages_json);
-        document::Options docs;
-        docs.vision = s->engine->has_vision();  // a scanned PDF page as its image for a model that reads images
-        if (j.is_discarded() || !messages_from_openai(j, &msgs, &msg, docs)) {
-          set_err(err, j.is_discarded() ? "messages_json is not valid JSON" : msg);
-          return -1;
-        }
-      } else {
-        if (req->n_messages < 0) {
-          set_err(err, "n_messages must be non-negative");
-          return -1;
-        }
-        for (int i = 0; i < req->n_messages; ++i) {
-          const auto& m = req->messages[i];
-          ChatMessage cm{m.role ? m.role : "", m.content ? m.content : "", std::nullopt, {}, ""};
-          if (m.reasoning) cm.reasoning = m.reasoning;
-          msgs.push_back(std::move(cm));
-        }
-      }
-      if (req->tools_json) {
-        ojson j = interfaces::parse_json(req->tools_json);
-        if (j.is_discarded() || !tools_from_openai(j, &tools, &msg)) {
-          set_err(err, j.is_discarded() ? "tools_json is not valid JSON" : msg);
-          return -1;
-        }
-      }
-      // The reply rules, read as the OpenAI fields they are.
-      ojson fields = ojson::object();
-      const std::pair<const char*, const char*> rule_fields[] = {{"tool_choice", req->tool_choice_json},
-                                                                 {"response_format", req->response_format_json}};
-      for (const auto& [name, text] : rule_fields) {
-        if (!text) continue;
-        fields[name] = interfaces::parse_json(text);
-        if (fields[name].is_discarded()) {
-          set_err(err, std::string(name) + "_json is not valid JSON");
-          return -1;
-        }
-      }
-      if (req->single_tool_call) fields["parallel_tool_calls"] = false;
-      if (!rules_from_openai(fields, tools, &rules, &msg)) {
-        set_err(err, msg);
-        return -1;
-      }
-      if (rules.tools == ReplyRules::kNone) tools.clear();  // as if none were offered
-    } else if (req->text) {
-      rq.text = req->text;
+    if (!build_capi_request(s, req, &rq, &msg)) {
+      set_err(err, msg);
+      return -1;
     }
 
     RenderedChat rc;
@@ -278,6 +272,118 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
     set_err(err, "internal error");
     return -1;
   }
+}
+
+int flyx_capture_activations(flyx_session* s, const flyx_request* req, const flyx_capture_req* cap,
+                             flyx_capture_result** out, flyx_usage* usage, flyx_error* err) {
+  if (out) *out = nullptr;
+  if (!s || !s->s || !s->engine || !req || !cap || !out) {
+    set_err(err, "null session, request, capture spec, or output pointer");
+    return -1;
+  }
+  if (cap->n_hooks <= 0 || !cap->hooks) {
+    set_err(err, "activation capture requires at least one hook");
+    return -1;
+  }
+  if (cap->n_positions < 0 || (cap->n_positions > 0 && !cap->positions)) {
+    set_err(err, "invalid capture positions array");
+    return -1;
+  }
+  try {
+    using namespace flyx;
+    Request rq;
+    std::string msg;
+    if (!build_capi_request(s, req, &rq, &msg)) {
+      set_err(err, msg);
+      return -1;
+    }
+    ActivationCaptureSpec spec;
+    spec.no_prefix_reuse = cap->no_prefix_reuse != 0;
+    spec.hooks.reserve(static_cast<size_t>(cap->n_hooks));
+    for (int32_t i = 0; i < cap->n_hooks; ++i) {
+      const flyx_capture_hook& h = cap->hooks[i];
+      if (!h.proj || !*h.proj) {
+        set_err(err, "capture hook projection name is null or empty");
+        return -1;
+      }
+      spec.hooks.push_back({h.layer, h.proj, h.want_in != 0, h.want_out != 0});
+    }
+    if (cap->n_positions > 0) {
+      spec.positions.assign(cap->positions, cap->positions + cap->n_positions);
+    }
+    rq.capture = std::move(spec);
+
+    RenderedChat rc;
+    PreparedRequest prepared;
+    if (!render_request(s->engine->chat(), s->engine->tokenizer(), rq, &rc, &msg) ||
+        !prepare_request(*s->engine, *s->s, rq, rc, &prepared, &msg)) {
+      set_err(err, msg);
+      return -1;
+    }
+    GenerateResult res;
+    if (generate(*s->s, prepared.gen, {}, &res, &msg) != 0) {
+      set_err(err, msg);
+      return -1;
+    }
+    if (!res.capture) {
+      set_err(err, "internal error: activation capture produced no result");
+      return -1;
+    }
+    const ActivationCaptureResult cap_res = res.capture->to_result(res.usage.prompt_tokens, res.usage.reused_tokens);
+
+    auto result = std::unique_ptr<flyx_capture_result, decltype(&flyx_capture_result_free)>(
+        new flyx_capture_result{}, &flyx_capture_result_free);
+    result->prompt_tokens = cap_res.prompt_tokens;
+    result->reused_tokens = cap_res.reused_tokens;
+    const size_t n_pos = cap_res.positions.size();
+    result->n_positions = static_cast<int32_t>(n_pos);
+    if (n_pos > 0) {
+      auto* pos = new int32_t[n_pos];
+      std::memcpy(pos, cap_res.positions.data(), n_pos * sizeof(int32_t));
+      result->positions = pos;
+    }
+    const size_t n_t = cap_res.tensors.size();
+    result->n_tensors = static_cast<int32_t>(n_t);
+    if (n_t > 0) {
+      auto* tensors = new flyx_capture_tensor[n_t]{};
+      result->tensors = tensors;
+      for (size_t i = 0; i < n_t; ++i) {
+        const CapturedTensor& src = cap_res.tensors[i];
+        auto* name = new char[src.name.size() + 1];
+        std::memcpy(name, src.name.c_str(), src.name.size() + 1);
+        tensors[i].name = name;
+        tensors[i].rows = src.rows;
+        tensors[i].cols = src.cols;
+        if (!src.data.empty()) {
+          auto* data = new float[src.data.size()];
+          std::memcpy(data, src.data.data(), src.data.size() * sizeof(float));
+          tensors[i].data = data;
+        }
+      }
+    }
+    if (usage) *usage = res.usage;
+    *out = result.release();
+    return 0;
+  } catch (const std::exception& ex) {
+    set_err(err, ex.what());
+    return -1;
+  } catch (...) {
+    set_err(err, "internal error");
+    return -1;
+  }
+}
+
+void flyx_capture_result_free(flyx_capture_result* r) {
+  if (!r) return;
+  if (r->tensors) {
+    for (int32_t i = 0; i < r->n_tensors; ++i) {
+      delete[] r->tensors[i].name;
+      delete[] r->tensors[i].data;
+    }
+    delete[] r->tensors;
+  }
+  delete[] r->positions;
+  delete r;
 }
 
 int32_t flyx_tokenize(flyx_engine* e, const char* text, int32_t* out, int32_t cap) {

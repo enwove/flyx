@@ -222,6 +222,7 @@ add_library(flyx_core STATIC
   core/exec/plan_allocator.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
+  core/exec/activations.cpp
   core/exec/input_prep.cpp
   core/exec/prefill_checkpoints.cpp
   core/exec/request_plans.cpp
@@ -321,7 +322,7 @@ target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 # Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
-    apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp
+    apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp

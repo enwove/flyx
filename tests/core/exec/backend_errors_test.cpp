@@ -40,7 +40,7 @@ int main() {
   expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
                ": no NVIDIA driver found");
 
-  // An ABI-141 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
+  // An ABI-142 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
   flyx_backend_api no_prefill_ex{};
   no_prefill_ex.abi_version = FLYX_BACKEND_ABI_VERSION;
   no_prefill_ex.struct_size = sizeof(no_prefill_ex);

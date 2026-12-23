@@ -5,6 +5,7 @@
 // required together with a JSON answer is refused, the reader's words for it.
 //
 //   capi_test TINY.flyx BACKEND
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -157,7 +158,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: capi_test TINY.flyx BACKEND\n");
     return 2;
   }
-  check(flyx_api_version() == FLYX_API_VERSION, "the library answers the header's API version");
+  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 7u,
+        "the library answers the header's API version (7)");
   {
     flyx_load_options o{};
     o.max_ctx = 64;
@@ -209,5 +211,73 @@ int main(int argc, char** argv) {
   check(over.tokens > 0 && over.tokens == over.override_ids && over.tokens != own.tokens,
         "chat_template in the load options renders the request (" + std::to_string(over.tokens) +
             " prompt tokens, the override's text " + std::to_string(over.override_ids) + ") " + err);
+  // API v7: flyx_capture_activations + flyx_capture_result_free
+  {
+    flyx_load_options o{};
+    o.max_ctx = 256;
+    o.backend = argv[2];
+    o.speculative = 0;
+    flyx_error e{};
+    flyx_engine* eng = flyx_load(argv[1], &o, &e);
+    check(eng != nullptr, std::string("capture C API load: ") + e.message);
+    if (eng) {
+      flyx_session* s = flyx_session_new(eng);
+      check(s != nullptr, "capture C API session");
+      if (s) {
+        const flyx_capture_hook hooks[3] = {
+            {0, "linear_attn.out_proj", 1, 1},
+            {3, "self_attn.o_proj", 1, 1},
+            {0, "mlp.down_proj", 0, 1},
+        };
+        const int32_t positions[2] = {-2, -1};
+        flyx_capture_req cap{};
+        cap.hooks = hooks;
+        cap.n_hooks = 3;
+        cap.positions = positions;
+        cap.n_positions = 2;
+        cap.no_prefix_reuse = 0;
+
+        flyx_request rq{};
+        rq.text = "The quick brown fox jumps over the lazy dog";
+        flyx_capture_result* res = nullptr;
+        flyx_usage u{};
+        const int rc = flyx_capture_activations(s, &rq, &cap, &res, &u, &e);
+        check(rc == 0 && res != nullptr, std::string("flyx_capture_activations succeeds: ") + e.message);
+        if (res) {
+          check(res->n_tensors == 5 && res->n_positions == 2 && res->prompt_tokens >= 2 &&
+                    res->positions[0] == res->prompt_tokens - 2 && res->positions[1] == res->prompt_tokens - 1 &&
+                    u.new_tokens == 0 && u.prompt_tokens == res->prompt_tokens,
+                "capture C API returns 5 tensors at [-2,-1] with 0 decoded tokens");
+          bool all_finite = true, any_nonzero = false;
+          for (int32_t i = 0; i < res->n_tensors; ++i) {
+            const flyx_capture_tensor& t = res->tensors[i];
+            check(t.rows == 2 && t.cols > 0 && t.data != nullptr && t.name != nullptr,
+                  std::string("capture C API tensor ") + (t.name ? t.name : "<null>"));
+            for (int32_t k = 0; k < t.rows * t.cols; ++k) {
+              if (!std::isfinite(t.data[k])) all_finite = false;
+              if (t.data[k] != 0.f) any_nonzero = true;
+            }
+          }
+          check(all_finite && any_nonzero, "capture C API tensors are finite and non-zero");
+          flyx_capture_result_free(res);
+        }
+        // Invalid requests: null args, unknown projection, out-of-range position
+        flyx_capture_result* bad = nullptr;
+        check(flyx_capture_activations(nullptr, &rq, &cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects null session");
+        const flyx_capture_hook bad_hk = {0, "no_such_proj", 1, 0};
+        flyx_capture_req bad_cap{&bad_hk, 1, positions, 2, 0};
+        check(flyx_capture_activations(s, &rq, &bad_cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects unknown projection");
+        const int32_t bad_pos = 9999;
+        flyx_capture_req bad_pos_cap{hooks, 1, &bad_pos, 1, 0};
+        check(flyx_capture_activations(s, &rq, &bad_pos_cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects out-of-range position");
+        flyx_capture_result_free(nullptr);
+        flyx_session_free(s);
+      }
+      flyx_unload(eng);
+    }
+  }
   return flyx::test::finish("capi_test");
 }

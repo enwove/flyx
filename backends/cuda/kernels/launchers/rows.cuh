@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -163,5 +164,11 @@ void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float
 // In-place logit scaling and softcapping: z = scale * z, then z = cap * tanh(z / cap) where cap > 0, for finite z
 // (leaves -inf untouched).
 void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale = 1.f);
+
+// Copy `n_rows` float32 row slices (`cols` floats starting at `col_off` in each source row of stride `ld_src`) from
+// `src[src_rows[i]]` into `dst[dst_rows[i]]` (stride `cols`). Exact bit copy (0 ULP), used by prefill activation
+// capture (flyx_activation_capture).
+void gather_f32_rows(const float* src, int ld_src, int col_off, int cols, const int32_t* src_rows,
+                     const int32_t* dst_rows, int n_rows, float* dst, cudaStream_t st);
 
 }  // namespace flyx::cuda
