@@ -154,9 +154,10 @@ inline void destroy_side(SideStream& s) {
 //                         rank's 8-element steps), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (ranks <= 32)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
-//   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches, 128 rows or more): the
-//                         BlockUnion kernel on e4m3 tensor cores where its code is sm_90's, else the per-row kernels
-//                         (auto, e4m3); on binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
+//   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
+//                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
+//                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
+//                         binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
 //   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
 //                         ~1/4 memory; fp16: half memory; fp32: exact); a DSA indexer's keys are kept at their own
 //                         bits whatever it says (binary16 at index_key_bits 16, float32 at 32)

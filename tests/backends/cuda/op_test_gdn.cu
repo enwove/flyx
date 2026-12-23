@@ -837,6 +837,73 @@ void test_sparse_index_prefill_tc() {
                     (void*)dq, (void*)dg})
       if (p) cudaFree(p);
   }
+
+  // A pass's rows in one launch against launches of 512 rows and of 264 (the union kernel's blocks of 8 from the pass's
+  // first row, its last chunk of 512 on the per-row kernels where it is short), and against the pass as a hosted QSA
+  // layer attends it (its K/V in a QSA cache's cells, qsa_cells: kQsaCacheTile rows a launch, the pass's rows in
+  // total_rows): bit for bit, where the last chunk is short (1100 rows: 76) and where it is not (1300: 276), in each
+  // form of the union kernel (e4m3 from sm_90, binary16 on every GPU).
+  for (const int RW : {1100, 1300})
+    for (const int form : {kQsaUnionE4m3, kQsaUnionF16}) {
+      if (form == kQsaUnionE4m3 && !sm90_or_newer()) continue;
+      constexpr int nh = 16, nkv = 2, hd = 256, keep_u = 64;
+      seed("qsa prefill union launches", nh, nkv, hd, RW, form);
+      const int positions = base + RW, max_groups = positions / G + 2, ld = nh * hd;
+      const SparseIndex ixu{D, Q, G, keep_u, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones,
+                            1e-6f, 0.f};
+      std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+      Vec packed = randv(size_t(RW) * (Q + 1) * D);
+      for (double& x : packed) x = double(float(x));
+      const Vec q = randv(size_t(RW) * nh * hd), gate = randv(size_t(RW) * ld);
+      const TestKv tkv = make_test_kv(positions, nkv, hd, true);
+      KernelOptions ko = opts(TL);
+      ko.qsa_union = form;
+      Launch RL = TL;
+      RL.opt = &ko;
+      const std::string tag =
+          "qsa prefill R=" + std::to_string(RW) + " union=" + (form == kQsaUnionE4m3 ? "e4m3" : "f16");
+      float* scores = dev<float>(size_t(kIndexTile) * max_groups);
+      int* selected = dev<int>(size_t(RW) * keep_u);
+      float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
+      float *dq = up(q), *dg = up(gate);
+      DevParams* pb = params(base);
+      const int launches[] = {RW, 512, 264};
+      Vec got[3];
+      std::vector<int> sel;  // every row's selections: the one launch's
+      for (int l = 0; l < 3; ++l) {
+        IndexCache c = make_index_cache(max_groups, 2048, D, kIndexFp32);
+        upload_index_prefix(ixu, c, raw_keys, base);
+        float* out = dev<float>(size_t(RW) * nh * hd);
+        float* dp = up(packed);
+        indexed_attention(ixu, dp, c, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out, RW, pb,
+                          nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, launches[l],
+                          &RL);
+        got[l] = down(out, size_t(RW) * nh * hd);
+        if (l == 0) sel = down_i(selected, size_t(RW) * keep_u);
+        for (void* p : {(void*)out, (void*)dp}) cudaFree(p);
+      }
+      for (int l = 1; l < 3; ++l)
+        expect(tag + ": one launch against launches of " + std::to_string(launches[l]) + " rows", got[0], got[l], 0);
+      // Hosted (the exact store: the union kernel and the per-row kernels read the cells through group_to_slot).
+      const QsaCells cells = qsa_cells(tkv, nkv, hd, G, (keep_u + 1) * G, 2 * G, base, RW, sel);
+      int* dsel = up_plane(sel);
+      float* out_h = dev<float>(size_t(RW) * nh * hd);
+      for (int at = 0; at < RW; at += kQsaCacheTile)
+        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, dq, cells.kv, nh, nkv, hd, dg, ld, out_h, at,
+                               std::min(kQsaCacheTile, RW - at), pb, nullptr, 0, part, kQsaDecodeSplits, true,
+                               cells.map, cells.far, {}, 0, &RL, false, RW);
+      expect(tag + ": one launch against hosted ones of " + std::to_string(kQsaCacheTile) + " rows (" +
+                 std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
+                 std::to_string(cells.ringed) + " ring)",
+             down(out_h, size_t(RW) * nh * hd), got[0], 0);
+      if (!cells.slotted || !cells.spilled) {
+        std::printf("  FAIL %s hosted: no group in slots or in spill\n", tag.c_str());
+        ++g_fail;
+      }
+      for (void* p : {(void*)scores, (void*)selected, (void*)part, (void*)dq, (void*)dg, (void*)pb, (void*)dsel,
+                      (void*)out_h})
+        cudaFree(p);
+    }
 }
 
 void test_qsa_dynamic_tiling() {
@@ -860,6 +927,15 @@ void test_qsa_dynamic_tiling() {
     check("qsa_pass_tiling 32K under 815K cap restores tile=512",
           p32k.stride == 8064 && (p32k.stride & 1) == 0 && p32k.score_tile == kIndexTileMax &&
               p32k.attend_tile == kIndexTileMax && size_t(p32k.score_tile) * size_t(p32k.stride) * sizeof(float) <= sb815);
+    check("qsa_attend_rows: the larger of a score tile and kQsaAttendRowsMax or the capacity, rounded down to 8s",
+          qsa_attend_rows(127, 262176) == kQsaAttendRowsMax && qsa_attend_rows(127, 1000) == 1000 &&
+              qsa_attend_rows(127, 300) == 296 && qsa_attend_rows(299, 256) == 296 &&
+              qsa_attend_rows(512, 300) == 512 && qsa_attend_rows(16, 20) == 16);
+    const QsaPassTiling p32k_wide = qsa_pass_tiling(stride815, st815, sb815, kQsaAttendRowsMax, 4, 32252, true);
+    check("qsa_pass_tiling 32K under 815K cap: tile=512 scored, kQsaAttendRowsMax rows attended",
+          p32k_wide.stride == 8064 && p32k_wide.score_tile == kIndexTileMax &&
+              p32k_wide.attend_tile == kQsaAttendRowsMax &&
+              size_t(p32k_wide.score_tile) * size_t(p32k_wide.stride) * sizeof(float) <= sb815);
 
     const QsaPassTiling p512k = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 524288, true);
     check("qsa_pass_tiling 512K under 815K cap splits score_tile with full attend_tile",

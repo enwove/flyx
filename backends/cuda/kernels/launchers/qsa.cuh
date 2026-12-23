@@ -14,11 +14,14 @@
 namespace flyx::cuda {
 
 // QSA (qsa_*, indexed_attention): rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
-// scores' buffer takes them), the splits of the decode attention, and the chunks of the 2-stage select (past
+// scores' buffer takes them), rows a launch of a prompt pass's attention takes at most (kQsaAttendRowsMax, a multiple
+// of kQsaAttendAlign: qsa_attend_rows), the splits of the decode attention, and the chunks of the 2-stage select (past
 // kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
 // misses and the session's spill cells hold that many rows' groups.
 constexpr int kIndexTile = 64;
 constexpr int kIndexTileMax = 512;
+constexpr int kQsaAttendRowsMax = 4096;
+constexpr int kQsaAttendAlign = 8;
 constexpr size_t kQsaScoreBudget = 32ull << 20;
 constexpr int kQsaCacheTile = 8;
 constexpr int kQsaDecodeSplits = 32;
@@ -33,6 +36,14 @@ inline int qsa_static_score_tile(int cap_stride) {
   return std::clamp(int(std::min<size_t>(fit, size_t(kIndexTileMax))), FLYX_MAX_ROWS, kIndexTileMax);
 }
 
+// The rows a session's prompt passes' QSA attention takes a launch (index_selected_cap: its selections hold that many
+// rows), so that the union kernel's blocks of 8 rows fill the GPU: the larger of a score tile's (static_tile, at least
+// FLYX_MAX_ROWS) and kQsaAttendRowsMax or the capacity where smaller, rounded down to a multiple of kQsaAttendAlign (a
+// launch's first row starts a union block, so the bits do not depend on where launches start).
+inline int qsa_attend_rows(int static_tile, int cap) {
+  return std::max(static_tile, std::min(kQsaAttendRowsMax, cap)) / kQsaAttendAlign * kQsaAttendAlign;
+}
+
 struct QsaPassTiling {
   int stride = 1;       // score matrix row stride in floats
   int score_tile = 1;   // rows per qsa_score_and_select launch
@@ -43,8 +54,9 @@ struct QsaPassTiling {
 // and index_selected_cap. When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
 // across replays), keeps full-capacity stride and static_tile. When dynamic_pos is true (direct prefill pass at known
 // host pos_end = position + rows), shrinks stride to the pass's actual group count (even-aligned when below cap_stride
-// for 8-byte stores) so large-context sessions keep wide tiles at short/medium positions, while attend_tile stays up to
-// selected_cap so qsa_selected_attention saturates SMs even when score_tile shrinks at very long contexts.
+// for 8-byte stores) so large-context sessions keep wide score tiles (kIndexTileMax rows at most) at short/medium
+// positions, while attend_tile stays selected_cap so qsa_selected_attention fills the SMs even when score_tile shrinks
+// at very long contexts.
 inline QsaPassTiling qsa_pass_tiling(int cap_stride, int static_tile, size_t scores_bytes, int selected_cap, int group,
                                      int pos_end, bool dynamic_pos) {
   const int cap_s = std::max(1, cap_stride);
@@ -55,7 +67,7 @@ inline QsaPassTiling qsa_pass_tiling(int cap_stride, int static_tile, size_t sco
   const int need = std::max(1, std::max(0, pos_end) / group + 1);
   const int stride = std::min(cap_s, (need + 1) & ~1);
   const size_t row_bytes = size_t(stride) * sizeof(float);
-  const int fit = int(std::min<size_t>(size_t(att), scores_bytes / row_bytes));
+  const int fit = int(std::min<size_t>(size_t(std::min(att, kIndexTileMax)), scores_bytes / row_bytes));
   return {stride, std::clamp(fit, 1, att), att};
 }
 
@@ -265,11 +277,13 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
                             QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
                             bool stage_q8 = false, int total_rows = 0);
-// stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4): the rows
-// [first, first + n) of an enclosing pass of eff_rows = total_rows > 0 ? total_rows : first + n rows also in 8 bits
-// where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place
-// of `out`, which is then scratch; the others write `out` and stage it).  Tiled callers (e.g. hosted-QSA kQsaCacheTile
-// chunks or multi-tile qsa_stage) pass the enclosing pass's row count in total_rows so split_out selects pass layout.
+// total_rows: the rows of the pass that rows [first, first + n) belong to (eff_rows; 0: first + n), passed by callers
+// that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
+// rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
+// first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
+// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4):
+// the rows also in 8 bits where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion
+// kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).

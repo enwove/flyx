@@ -587,7 +587,7 @@ void bench_qsa(int argc, char** argv) {
     k_fill_group_keys<<<1024, 256>>>(cache, max_groups, dim, 53u);
     k_fill_index_raw<<<256, 256>>>(cache.raw, raw_ring, dim, 55u);
     void* sel_scratch = nullptr;
-    const int att_tile = std::max(tile, kIndexTileMax);
+    const int att_tile = qsa_attend_rows(tile, ctx);
     float* scores = here.alloc<float>(size_t(tile) * stride);
     int* selected = here.alloc<int>(size_t(att_tile) * keep);
     float* part = here.alloc<float>(size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2));
@@ -688,7 +688,7 @@ void bench_qsa(int argc, char** argv) {
                                if (!qsa_ptr) {
                                  qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
                                                         nullptr, st, part, kQsaDecodeSplits, prefill_tc, nullptr, {},
-                                                        {}, tc_parts);
+                                                        {}, tc_parts, nullptr, false, rows);
                                } else {
                                  for (int at = 0; at < n; at += kQsaCacheTile) {
                                    const int m = std::min(kQsaCacheTile, n - at);
@@ -696,7 +696,8 @@ void bench_qsa(int argc, char** argv) {
                                    qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
                                    qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m,
                                                           P, nullptr, st, part, kQsaDecodeSplits, prefill_tc,
-                                                          qsa_ptr->map, qsa_ptr->spill, ew, tc_parts);
+                                                          qsa_ptr->map, qsa_ptr->spill, ew, tc_parts, nullptr, false,
+                                                          rows);
                                  }
                                }
                              }

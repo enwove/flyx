@@ -2864,10 +2864,13 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // binary16 with a power-of-two scale a tile and head.
 //
 // Not Contract K: a row's tiles, the order of its sums and its probabilities' scales follow the rows beside it (the
-// owner accepts this for prompt passes of kQsaUnionMinRows rows or more on KL; fewer rows, rounds and every other
-// shape keep k_qsa_attend_prefill_tc_cols).
+// owner accepts this for prompt passes on KL: a pass's chunks of kQsaUnionMinRows rows or more; a short last chunk,
+// rounds and every other shape keep k_qsa_attend_prefill_tc_cols).
 constexpr int kQsaUnionRows = 8;       // a block's rows, a warp each
-constexpr int kQsaUnionMinRows = 128;  // a pass's rows from which launch_prefill_tc takes the union kernel
+constexpr int kQsaUnionChunk = 512;    // a pass's rows in chunks of this many from its first (launch_prefill_tc)
+constexpr int kQsaUnionMinRows = 128;  // a chunk's rows from which launch_prefill_tc takes the union kernel
+static_assert(kQsaAttendAlign % kQsaUnionRows == 0, "a launch's first row starts a union block");
+static_assert(kQsaCacheTile % kQsaUnionRows == 0, "a hosted pass's tiles of kQsaCacheTile rows start union blocks");
 constexpr int kQsaUnionGroup = 4;      // positions a group
 constexpr int kQsaUnionWindow = 256;   // group IDs a merge window spans (a bitmap word, two groups, a thread)
 constexpr int kQsaUnionRing = 1024;    // union entries kept: a window's 2 * 256 past the tile being resolved
@@ -3997,7 +4000,8 @@ void launch_union(bool q8_out, dim3 grid, cudaStream_t st, SparseIndex ix, const
 template <int HD, kv_storage::KvFormat F>
 void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRef kv, const int* group_to_slot,
                        const KvRef& far, int nh, int nkv, const float* gate, int ld, float* out, int first, int n,
-                       const DevParams* p, QsaExactWindow ew, cudaStream_t st, int union_option, const Out& q8) {
+                       int total, const DevParams* p, QsaExactWindow ew, cudaStream_t st, int union_option,
+                       const Out& q8) {
   constexpr size_t kUnitBytes = qsa_prefill_tc_unit_bytes<HD, F>();
   const int G = nh / nkv;
   const int HT = (G + 7) / 8;
@@ -4006,17 +4010,24 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
   if (HT == 1) {
     if constexpr (HD == 256 && F == kv_storage::KvFormat::fp8) {
       // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union: not Contract K), on
-      // the e4m3 tensor cores where the loaded code is sm_90's, or the binary16 ones by option (qsa_union_form).
+      // the e4m3 tensor cores where the loaded code is sm_90's, or the binary16 ones by option (qsa_union_form).  The
+      // pass's `total` rows in chunks of kQsaUnionChunk from its first: the union kernel takes every chunk but a last
+      // one of fewer than kQsaUnionMinRows rows, which the kernels below take, whichever launches take the rows.
       const int form = qsa_union_form(union_option);
-      if (n >= kQsaUnionMinRows && ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
-        const dim3 grid((n + kQsaUnionRows - 1) / kQsaUnionRows, nkv);
+      const int short_from = total % kQsaUnionChunk < kQsaUnionMinRows ? total - total % kQsaUnionChunk : total;
+      const int union_rows = std::clamp(short_from - first, 0, n);
+      if (union_rows > 0 && ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
+        const dim3 grid((union_rows + kQsaUnionRows - 1) / kQsaUnionRows, nkv);
         if (form == kQsaUnionE4m3)
           launch_union<HD, true>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                 first, n, p, q8);
+                                 first, union_rows, p, q8);
         else
           launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                  first, n, p, q8);
-        return;
+                                  first, union_rows, p, q8);
+        if (union_rows == n) return;
+        selected += size_t(union_rows) * ix.keep;
+        first += union_rows;
+        n -= union_rows;
       }
     }
     if constexpr (HD >= 128) {
@@ -4040,11 +4051,11 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
 template <kv_storage::KvFormat F>
 void launch_prefill_tc_hd(int hd, SparseIndex ix, const int* selected, const float* q, KvRef kv,
                           const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
-                          float* out, int first, int n, const DevParams* p, QsaExactWindow ew, cudaStream_t st,
-                          int union_option, const Out& q8) {
+                          float* out, int first, int n, int total, const DevParams* p, QsaExactWindow ew,
+                          cudaStream_t st, int union_option, const Out& q8) {
   auto run = [&](auto hd_tag) {
     launch_prefill_tc<decltype(hd_tag)::value, F>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                                  first, n, p, ew, st, union_option, q8);
+                                                  first, n, total, p, ew, st, union_option, q8);
   };
   if (hd == 32) run(std::integral_constant<int, 32>{});
   else if (hd == 64) run(std::integral_constant<int, 64>{});
@@ -4322,13 +4333,13 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     const int union_option = L ? opts(*L).qsa_union : kQsaUnionAuto;
     if (fmt == KvFormat::nvfp4)
       launch_prefill_tc_hd<KvFormat::nvfp4>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first,
-                                            n, p, exact_win, st, union_option, q8);
+                                            n, eff_rows, p, exact_win, st, union_option, q8);
     else if (fmt == KvFormat::fp8)
       launch_prefill_tc_hd<KvFormat::fp8>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n,
-                                          p, exact_win, st, union_option, q8);
+                                          eff_rows, p, exact_win, st, union_option, q8);
     else
       launch_prefill_tc_hd<KvFormat::binary16>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                               first, n, p, exact_win, st, union_option, q8);
+                                               first, n, eff_rows, p, exact_win, st, union_option, q8);
     return;
   }
   // The decode / narrow kernel: its splits by the layer's keep alone, and FLYX_MAX_ROWS rows a launch where it splits
