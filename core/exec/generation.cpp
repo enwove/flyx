@@ -731,7 +731,13 @@ bool Generation::checkpoint_prompt_end() {
 bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp) {
   int cur = start_pos;
   while (cur < n_) {
-    if (cancelled()) return false;
+    if (cancelled()) {
+      if (cur > start_pos) {
+        if (ckpts_.in_media(cur)) s_->reset_after_error();
+        else s_->advanced(req_.prompt, cur, media());
+      }
+      return false;
+    }
     std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
     flyx_plan* pass_plan = nullptr;
     int chunk_rows = 0;
@@ -797,7 +803,14 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
   if (total <= 0) return true;
   int off = 0;
   while (off < total) {
-    if (cancelled()) return false;
+    if (cancelled()) {
+      if (off > 0) {
+        std::vector<int32_t> partial = req_.prompt;
+        partial.insert(partial.end(), cont.begin(), cont.begin() + off);
+        s_->advanced(partial, static_cast<int>(partial.size()), media());
+      }
+      return false;
+    }
     std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
     flyx_plan* pass_plan = nullptr;
     int chunk_rows = 0;
@@ -860,6 +873,23 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
 }
 
 bool Generation::run_score() {
+  struct UnifiedScoreReplyGuard {
+    Generation* g = nullptr;
+    ~UnifiedScoreReplyGuard() {
+      if (g && g->unified_active_) {
+        std::lock_guard<std::recursive_mutex> rlock(g->e_->resource_plan_mu());
+        g->unified_loop_.reply_ended();
+      }
+    }
+  } reply_guard{this};
+  auto cancel_score = [&]() -> bool {
+    result_.usage.prefill_ms = os::now_ms() - started_ms_;
+    result_.usage.finish_reason = FLYX_FINISH_CANCEL;
+    restore_forced_width();
+    phase_ = Phase::kDone;
+    return false;
+  };
+
   const ScoreSpec& spec = *req_.score;
   const int top_k = spec.top_logprobs;
   if (result_.usage.reused_tokens < n_) {
@@ -876,13 +906,7 @@ bool Generation::run_score() {
 
   const size_t M = spec.continuations.size();
   for (size_t k = 0; k < M; ++k) {
-    if (cancelled()) {
-      result_.usage.prefill_ms = os::now_ms() - started_ms_;
-      result_.usage.finish_reason = FLYX_FINISH_CANCEL;
-      restore_forced_width();
-      phase_ = Phase::kDone;
-      return false;
-    }
+    if (cancelled()) return cancel_score();
     const std::vector<int32_t>& cont = spec.continuations[k];
     const size_t C = cont.size();
     std::vector<flyx_token_logprob> lps(C);
@@ -902,6 +926,10 @@ bool Generation::run_score() {
         first_done = (rc == 0);
       }
       if (!first_done) {
+        if (unified_active_) {
+          std::string dec_err;
+          if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
+        }
         std::string how, err;
         int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
                                /*allow_divergence=*/false, INT_MAX);
@@ -923,13 +951,10 @@ bool Generation::run_score() {
           }
         }
         if (!first_done) {
+          if (!encode_held(rpos)) return false;
           if (!run_score_prompt_tail(rpos, cont[0], top_k, &lps[0])) {
             if (failed_) return false;
-            result_.usage.prefill_ms = os::now_ms() - started_ms_;
-            result_.usage.finish_reason = FLYX_FINISH_CANCEL;
-            restore_forced_width();
-            phase_ = Phase::kDone;
-            return false;
+            return cancel_score();
           }
         }
       }
@@ -937,11 +962,7 @@ bool Generation::run_score() {
     if (C > 1) {
       if (!run_score_continuation(cont, top_k, lps.data(), /*return_to_decode=*/k + 1 == M)) {
         if (failed_) return false;
-        result_.usage.prefill_ms = os::now_ms() - started_ms_;
-        result_.usage.finish_reason = FLYX_FINISH_CANCEL;
-        restore_forced_width();
-        phase_ = Phase::kDone;
-        return false;
+        return cancel_score();
       }
     }
     ScoreContinuationResult cr;
@@ -953,22 +974,23 @@ bool Generation::run_score() {
     }
     cr.sum_logprob = sum;
     cr.mean_logprob = C > 0 ? sum / static_cast<double>(C) : 0.0;
+    if (C > static_cast<size_t>(INT32_MAX - out.scored_tokens))
+      return fail("score: total scored token count overflow", false);
     out.scored_tokens += static_cast<int>(C);
     out.results[k] = std::move(cr);
   }
 
+  // Ensure decode KV/ShortConv pins are resident BEFORE restoring to prompt end on paged backends.
+  if (unified_active_) {
+    std::string dec_err;
+    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
+  }
   // Leave the session cleanly positioned at prompt end so follow-up score requests reuse 100% of the prompt.
   if (s_->state_pos() > n_) {
     std::string how, err;
     const int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
                                  /*allow_divergence=*/false, INT_MAX);
     if (rpos < 0) return fail(err, true);
-  }
-  if (unified_active_) {
-    std::string dec_err;
-    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
-    std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
-    unified_loop_.reply_ended();
   }
   result_.score = std::move(out);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;

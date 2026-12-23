@@ -256,7 +256,8 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
       if (cb(&ev, user) != 0) stop_cb = true;
     };
     auto send_parsed = [&](const std::vector<OutputEvent>& evs) {
-      for (const auto& e : evs) {
+      for (size_t idx = 0; idx < evs.size(); ++idx) {
+        const auto& e = evs[idx];
         if (e.kind == OutputEvent::kReasoning) {
           if (prepared.gen.logprobs) (void)lp_aligner.match_slice(e.text, /*collect=*/false);
           send(FLYX_EVENT_REASONING, e.text, nullptr, 0, nullptr);
@@ -276,7 +277,24 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
           } else {
             send(FLYX_EVENT_TEXT, e.text, nullptr, 0, nullptr);
           }
+        } else if (e.kind == OutputEvent::kToolCallStart) {
+          if (prepared.gen.logprobs && !e.call.name.empty())
+            (void)lp_aligner.match_slice(e.call.name, /*collect=*/false);
+        } else if (e.kind == OutputEvent::kToolCallDelta) {
+          if (prepared.gen.logprobs && !e.text.empty()) (void)lp_aligner.match_slice(e.text, /*collect=*/false);
         } else if (e.kind == OutputEvent::kToolCall) {
+          if (prepared.gen.logprobs) {
+            std::string_view next_slice;
+            for (size_t j = idx + 1; j < evs.size(); ++j) {
+              if ((evs[j].kind == OutputEvent::kContent || evs[j].kind == OutputEvent::kReasoning) &&
+                  !evs[j].text.empty()) {
+                next_slice = evs[j].text;
+                break;
+              }
+            }
+            if (next_slice.empty()) lp_aligner.skip_to_end();
+            else lp_aligner.skip_before_tail(next_slice);
+          }
           send(FLYX_EVENT_TOOL_CALL,
                ojson{{"name", e.call.name}, {"arguments", e.call.arguments}}.dump(-1, ' ', false,
                                                                                   ojson::error_handler_t::replace),
@@ -495,14 +513,14 @@ int flyx_score(flyx_session* s, const flyx_request* prompt_req, const flyx_score
     result->sum_logprob = cr.sum_logprob;
     result->mean_logprob = cr.mean_logprob;
     if (n > 0) {
-      auto* ids = new int32_t[n];
-      auto* lps = new flyx_token_logprob[n];
+      auto ids = std::make_unique<int32_t[]>(n);
+      auto lps = std::make_unique<flyx_token_logprob[]>(n);
       for (size_t i = 0; i < n; ++i) {
         ids[i] = cr.tokens[i].token_id;
         lps[i] = cr.tokens[i].lp;
       }
-      result->token_ids = ids;
-      result->logprobs = lps;
+      result->token_ids = ids.release();
+      result->logprobs = lps.release();
     }
     if (usage) *usage = res.usage;
     *out = result.release();

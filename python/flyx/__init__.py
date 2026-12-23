@@ -505,6 +505,8 @@ class Session:
             raise ValueError("pass exactly one of continuation or continuation_tokens")
         req, keep = _Req(), []
         if tokens is not None:
+            if isinstance(tokens, (str, bytes)) or hasattr(tokens, "keys"):
+                raise TypeError("tokens must be a sequence of token ids (got %s)" % type(tokens).__name__)
             tlist = [int(t) for t in tokens]
             arr = (C.c_int32 * len(tlist))(*tlist)
             keep.append(arr)
@@ -526,6 +528,9 @@ class Session:
             keep.append(craw)
             sreq.continuation = craw
         else:
+            if isinstance(continuation_tokens, (str, bytes)) or hasattr(continuation_tokens, "keys"):
+                raise TypeError(
+                    "continuation_tokens must be a sequence of token ids (got %s)" % type(continuation_tokens).__name__)
             clist = [int(t) for t in continuation_tokens]
             carr = (C.c_int32 * len(clist))(*clist)
             keep.append(carr)

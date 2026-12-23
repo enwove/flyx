@@ -67,16 +67,16 @@ void test_logprobs_ref_basic() {
     const float base[4] = {0.1f, 1.3f, -2.0f, 0.7f};
     float pos[4], neg[4];
     for (int i = 0; i < 4; ++i) {
-      pos[i] = base[i] + 10000.f;
-      neg[i] = base[i] - 10000.f;
+      pos[i] = base[i] + 1000000.f;
+      neg[i] = base[i] - 1000000.f;
     }
     flyx_token_logprob lb{}, lp{}, ln{};
     ops::logprobs_ref(base, 4, 2, 4, &lb);
     ops::logprobs_ref(pos, 4, 2, 4, &lp);
     ops::logprobs_ref(neg, 4, 2, 4, &ln);
-    check(std::isfinite(lp.logprob) && std::isfinite(ln.logprob), "logprobs_ref handles +/-1e4 shifts");
-    check(std::fabs(lp.logprob - lb.logprob) < 1e-3f && std::fabs(ln.logprob - lb.logprob) < 1e-3f,
-          "logprobs_ref is shift-invariant");
+    check(std::isfinite(lp.logprob) && std::isfinite(ln.logprob), "logprobs_ref handles +/-1e6 shifts");
+    check(std::fabs(lp.logprob - lb.logprob) < 1e-2f && std::fabs(ln.logprob - lb.logprob) < 1e-2f,
+          "logprobs_ref is shift-invariant at +/-1e6");
   }
 
   // -inf entries, all-(-inf) row, NaN entries.
@@ -167,6 +167,16 @@ void test_validate_score_spec() {
   ScoreSpec overflow;
   overflow.continuations = {std::vector<int32_t>(size_t(limit - 10 + 2), 1)};
   check(!validate_score_spec(overflow, 100, 10, 64, &err), "validate_score_spec rejects context overflow");
+
+  // Cap checks: max continuations & max total tokens
+  ScoreSpec too_many;
+  too_many.continuations.assign(kMaxScoreContinuations + 1, {1});
+  check(!validate_score_spec(too_many, 100, 10, 64, &err), "validate_score_spec rejects > kMaxScoreContinuations");
+
+  ScoreSpec too_many_toks;
+  too_many_toks.continuations.assign(512, std::vector<int32_t>(257, 1));  // 512 * 257 = 131584 > 131072
+  check(!validate_score_spec(too_many_toks, 100, 10, 100000, &err),
+        "validate_score_spec rejects > kMaxScoreTotalTokens");
 }
 
 flyx_token_logprob make_lp(int idx) {
@@ -323,6 +333,38 @@ void test_reply_text_and_aligner(const Tokenizer& tok) {
     for (size_t i = 0; content_ok && i < ids_ans.size(); ++i)
       content_ok = c_lps[i].token_id == ids_ans[i] && c_lps[i].lp.logprob == make_lp(300 + int(i)).logprob;
     check(content_ok, "ContentLogprobAligner preserves exact content token ids and logprobs across <think> tags");
+
+    // Tool call skipping: subsequent content matching text inside tool call arguments must NOT match the tool call!
+    {
+      ContentLogprobAligner tc_align;
+      const auto ids_tc = tok.encode(R"(<tool_call>{"name":"echo","arguments":{"msg":"ok"}}</tool_call>)");
+      const auto ids_tail = tok.encode("ok");
+      auto feed_tc = [&](ContentLogprobAligner& dst, const std::vector<int32_t>& ids, int base_idx) {
+        std::string s;
+        std::vector<flyx_token_logprob> lps(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+          s += tok.token_bytes(ids[i]);
+          lps[i] = make_lp(base_idx + int(i));
+        }
+        dst.feed(tok, s, ids.data(), lps.data(), int(ids.size()));
+      };
+      // Case A: separate feed chunks (kToolCall uses skip_to_end)
+      feed_tc(tc_align, ids_tc, 500);
+      tc_align.skip_to_end();
+      feed_tc(tc_align, ids_tail, 600);
+      const auto got_a = tc_align.match_slice("ok", true);
+      check(got_a.size() == ids_tail.size() && !got_a.empty() && got_a[0].lp.logprob == make_lp(600).logprob,
+            "ContentLogprobAligner skip_to_end prevents content from matching inside earlier tool call");
+
+      // Case B: single combined chunk (kToolCall followed by kContent in same batch uses skip_before_tail)
+      ContentLogprobAligner tc_same;
+      feed_tc(tc_same, ids_tc, 700);
+      feed_tc(tc_same, ids_tail, 800);
+      tc_same.skip_before_tail("ok");
+      const auto got_b = tc_same.match_slice("ok", true);
+      check(got_b.size() == ids_tail.size() && !got_b.empty() && got_b[0].lp.logprob == make_lp(800).logprob,
+            "ContentLogprobAligner skip_before_tail aligns trailing content after tool call in same batch");
+    }
 
     // Long stream (> 8 KB) compaction test.
     const auto chunk_ids = tok.encode("abcdefgh ");

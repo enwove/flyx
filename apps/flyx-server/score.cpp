@@ -14,24 +14,29 @@ namespace {
 
 bool parse_int32_value(const ojson& v, int32_t* out) {
   if (v.is_boolean()) return false;
-  if (v.is_number_integer()) {
-    const int64_t x = v.get<int64_t>();
-    if (x < INT32_MIN || x > INT32_MAX) return false;
-    *out = static_cast<int32_t>(x);
-    return true;
-  }
   if (v.is_number_unsigned()) {
     const uint64_t x = v.get<uint64_t>();
     if (x > static_cast<uint64_t>(INT32_MAX)) return false;
     *out = static_cast<int32_t>(x);
     return true;
   }
+  if (v.is_number_integer()) {
+    const int64_t x = v.get<int64_t>();
+    if (x < INT32_MIN || x > INT32_MAX) return false;
+    *out = static_cast<int32_t>(x);
+    return true;
+  }
   return false;
 }
 
-bool parse_token_array(const ojson& arr, const char* name, std::vector<int32_t>* out, std::string* err) {
+bool parse_token_array(const ojson& arr, const char* name, size_t max_len, std::vector<int32_t>* out,
+                       std::string* err) {
   if (!arr.is_array() || arr.empty()) {
     *err = std::string(name) + " must be a non-empty array of non-negative integers";
+    return false;
+  }
+  if (max_len > 0 && arr.size() > max_len) {
+    *err = std::string(name) + " exceeds maximum length of " + std::to_string(max_len);
     return false;
   }
   out->clear();
@@ -107,7 +112,7 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
   if (has_prompt_tokens) {
     input_what = "prompt_tokens";
     in.chat = false;
-    if (!parse_token_array(body["prompt_tokens"], "prompt_tokens", &in.tokens, &err)) {
+    if (!parse_token_array(body["prompt_tokens"], "prompt_tokens", 0, &in.tokens, &err)) {
       return send_openai_error(res, 400, err);
     }
   } else if (has_prompt) {
@@ -149,7 +154,7 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
     in.score_text_continuations.push_back(body["continuation"].get<std::string>());
   } else if (has_cont_tokens) {
     std::vector<int32_t> c;
-    if (!parse_token_array(body["continuation_tokens"], "continuation_tokens", &c, &err)) {
+    if (!parse_token_array(body["continuation_tokens"], "continuation_tokens", kMaxScoreTotalTokens, &c, &err)) {
       return send_openai_error(res, 400, err);
     }
     spec.continuations.push_back(std::move(c));
@@ -157,6 +162,10 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
     const ojson& arr = body["continuations"];
     if (!arr.is_array() || arr.empty()) {
       return send_openai_error(res, 400, "continuations must be a non-empty array of non-empty strings");
+    }
+    if (arr.size() > kMaxScoreContinuations) {
+      return send_openai_error(
+          res, 400, "continuations supports at most " + std::to_string(kMaxScoreContinuations) + " entries");
     }
     in.score_text_continuations.reserve(arr.size());
     for (const auto& elem : arr) {
@@ -170,12 +179,18 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
     if (!arr.is_array() || arr.empty()) {
       return send_openai_error(res, 400, "continuation_tokens_list must be a non-empty array of token arrays");
     }
+    if (arr.size() > kMaxScoreContinuations) {
+      return send_openai_error(
+          res, 400, "continuation_tokens_list supports at most " + std::to_string(kMaxScoreContinuations) + " entries");
+    }
     spec.continuations.reserve(arr.size());
+    size_t total_cont_tokens = 0;
     for (const auto& elem : arr) {
       std::vector<int32_t> c;
-      if (!parse_token_array(elem, "continuation_tokens_list[]", &c, &err)) {
+      if (!parse_token_array(elem, "continuation_tokens_list[]", kMaxScoreTotalTokens - total_cont_tokens, &c, &err)) {
         return send_openai_error(res, 400, err);
       }
+      total_cont_tokens += c.size();
       spec.continuations.push_back(std::move(c));
     }
   }
@@ -201,24 +216,28 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
 
   const ScoreResult& sr = *c.result.score;
   const Tokenizer& tok = ad.served.sched->tokenizer();
-  ojson usage = {{"prompt_tokens", sr.prompt_tokens},
-                 {"cached_tokens", sr.cached_tokens},
-                 {"scored_tokens", sr.scored_tokens}};
+  try {
+    ojson usage = {{"prompt_tokens", sr.prompt_tokens},
+                   {"cached_tokens", sr.cached_tokens},
+                   {"scored_tokens", sr.scored_tokens}};
 
-  if (!is_batch) {
-    ojson out = continuation_result_json(tok, sr.results[0]);
-    ojson resp = {{"model", ad.served.name},
-                  {"usage", std::move(usage)},
-                  {"sum_logprob", out["sum_logprob"]},
-                  {"mean_logprob", out["mean_logprob"]},
-                  {"tokens", std::move(out["tokens"])}};
+    if (!is_batch) {
+      ojson out = continuation_result_json(tok, sr.results[0]);
+      ojson resp = {{"model", ad.served.name},
+                    {"usage", std::move(usage)},
+                    {"sum_logprob", out["sum_logprob"]},
+                    {"mean_logprob", out["mean_logprob"]},
+                    {"tokens", std::move(out["tokens"])}};
+      return send_json(res, 200, resp);
+    }
+
+    ojson results = ojson::array();
+    for (const auto& cr : sr.results) results.push_back(continuation_result_json(tok, cr));
+    ojson resp = {{"model", ad.served.name}, {"usage", std::move(usage)}, {"results", std::move(results)}};
     return send_json(res, 200, resp);
+  } catch (const std::bad_alloc&) {
+    return send_openai_error(res, 500, "out of memory serializing score response", "server_error");
   }
-
-  ojson results = ojson::array();
-  for (const auto& cr : sr.results) results.push_back(continuation_result_json(tok, cr));
-  ojson resp = {{"model", ad.served.name}, {"usage", std::move(usage)}, {"results", std::move(results)}};
-  return send_json(res, 200, resp);
 }
 
 }  // namespace

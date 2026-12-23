@@ -11,6 +11,7 @@
 //
 //   logprobs_score_test ASSETS BACKEND
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -361,6 +362,69 @@ void run_all(const std::string& dir, const std::string& backend) {
                 q_shift.max_lp, m_shift.max_lp);
     check(q_shift.max_lp > 1e-3, "(3e) Qwen3.5 --lora shifts scored logprobs vs base");
     check(m_shift.max_lp > 1e-3, "(3e) Muse Glimmer --lora shifts scored logprobs vs base");
+
+    // (3f) Mid-score cancel cleanliness: cancelling during prompt prefill or right at run_score entry
+    // leaves session token history synced with state_pos and a subsequent score matches cold scores.
+    {
+      auto eng = load_engine(gguf_path, backend, false, "none", "", "", 64);
+      Session s(eng.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("cancel score session init: " + err);
+
+      // Cancel during multi-chunk prompt prefill (prefill_chunk_override = 2).
+      {
+        std::atomic<bool> cancel{false};
+        GenerateRequest req;
+        req.prompt = q_prompt;
+        req.ignore_eos = true;
+        req.prefill_chunk_override = 2;
+        req.prefix_reuse = false;
+        req.cancel = &cancel;
+        req.on_prefill = [&](int done, int total) {
+          if (done > 0 && done < total) cancel.store(true);
+        };
+        auto spec = std::make_shared<ScoreSpec>();
+        spec->continuations = {qwen_base_toks};
+        spec->top_logprobs = 5;
+        spec->no_prefix_reuse = true;
+        req.score = spec;
+        GenerateResult res;
+        const int rc = generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+        check(rc == 0 && res.usage.finish_reason == FLYX_FINISH_CANCEL && !res.score.has_value() &&
+                  s.tokens().size() == size_t(s.state_pos()),
+              "(3f) mid-prompt score cancel keeps session synced");
+      }
+
+      // Cancel right when prompt prefill completes (triggers cancel_score inside run_score).
+      {
+        std::atomic<bool> cancel{false};
+        GenerateRequest req;
+        req.prompt = q_prompt;
+        req.ignore_eos = true;
+        req.prefix_reuse = false;
+        req.cancel = &cancel;
+        req.on_prefill = [&](int done, int total) {
+          if (done >= total) cancel.store(true);
+        };
+        auto spec = std::make_shared<ScoreSpec>();
+        spec->continuations = {qwen_base_toks};
+        spec->top_logprobs = 5;
+        spec->no_prefix_reuse = true;
+        req.score = spec;
+        GenerateResult res;
+        const int rc = generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+        check(rc == 0 && res.usage.finish_reason == FLYX_FINISH_CANCEL && !res.score.has_value() &&
+                  s.tokens().size() == size_t(s.state_pos()),
+              "(3f) run_score entry cancel keeps session synced");
+      }
+
+      // Follow-up normal score on the same pooled session must still match cold reference scores.
+      const ScoreResult after = run_score(s, q_prompt, {qwen_base_toks}, 5, false);
+      const LpDiff d_after = compare_logprobs(qwen_base_lps, extract_lps(after.results[0]));
+      check(d_after.len_mism == 0 && d_after.max_lp <= (backend == "cpu_ref" ? 1e-6 : 1e-4) &&
+                s.tokens().size() == size_t(s.state_pos()),
+            "(3f) post-cancel score on same session matches cold logprobs");
+    }
   }
 }
 

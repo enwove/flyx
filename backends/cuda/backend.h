@@ -2673,9 +2673,11 @@ void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
 // and in ~flyx_seq).
 void* ensure_capture_scratch(flyx_seq* s, size_t bytes);
 void free_capture_scratch(flyx_seq* s);
-// Lazy per-session logprobs ring & teacher-forcing scoring scratch (0 bytes when unused; freed in ~flyx_seq).
+// Lazy per-session logprobs ring (freed in ~flyx_seq) and temporary teacher-forcing scoring scratch (0 bytes when
+// unused; released on prefill_ex/score_head exit and in ~flyx_seq).
 void ensure_logprobs_scratch(flyx_seq* s);
 void ensure_score_scratch(flyx_seq* s, size_t rows);
+void free_score_scratch(flyx_seq* s) noexcept;
 
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);

@@ -250,6 +250,12 @@ def check_score(model, library):
     assert abs(r_warm["sum_logprob"] - r_cold["sum_logprob"]) < 1e-6, (r_warm, r_cold)
     r_text = session.score(text="hello", continuation=" world", top_logprobs=3)
     assert len(r_text["tokens"]) > 0 and r_text["mean_logprob"] <= 0.0, r_text
+    raises = TestCase().assertRaisesRegex
+    for bad in ("123", b"123", {0: 1}):
+        with raises(TypeError, "tokens must be a sequence of token ids"):
+            session.score(tokens=bad, continuation_tokens=[1])
+        with raises(TypeError, "continuation_tokens must be a sequence of token ids"):
+            session.score(text="hello", continuation_tokens=bad)
     session.close()
     engine.close()
 

@@ -1484,7 +1484,9 @@ __global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
   __shared__ int sh_has[8];
   __shared__ float sh_v[8];
   __shared__ int sh_i[8];
-  __shared__ float sh_lse;
+  __shared__ float sh_max;
+  __shared__ float sh_log_ws;
+  __shared__ int sh_win;
   __shared__ int sh_finite;
   __shared__ int sh_any;
 
@@ -1525,13 +1527,13 @@ __global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
       }
     }
     if (lane == 0) {
-      sh_f[0] = wm;
+      sh_max = wm;
       sh_any = wh;
       sh_finite = (wh && isfinite(wm)) ? 1 : 0;
     }
   }
   __syncthreads();
-  const float m = sh_f[0];
+  const float m = sh_max;
   const bool any_non_nan = sh_any != 0;
   const bool finite_m = sh_finite != 0;
 
@@ -1577,11 +1579,20 @@ __global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
     for (int o = 4; o > 0; o >>= 1) ws += __shfl_down_sync(0xffffffffu, ws, o);
     if (lane == 0) {
       const float qnan = __int_as_float(0x7fc00000);
-      sh_lse = finite_m ? (m + logf(ws)) : (any_non_nan ? m : qnan);
+      const float log_ws_val = finite_m ? logf(ws) : 0.f;
+      sh_log_ws = log_ws_val;
       flyx_token_logprob* dst = out + r;
       if (target >= 0 && target < V) {
         const float zt = L[target];
-        dst->logprob = finite_m ? (zt - sh_lse) : (any_non_nan && m == -INFINITY ? -INFINITY : qnan);
+        if (isnan(zt)) {
+          dst->logprob = qnan;
+        } else if (finite_m) {
+          dst->logprob = (zt - m) - log_ws_val;
+        } else if (any_non_nan && m == -INFINITY) {
+          dst->logprob = -INFINITY;
+        } else {
+          dst->logprob = qnan;
+        }
       } else {
         dst->logprob = 0.f;
       }
@@ -1593,7 +1604,7 @@ __global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
     }
   }
   __syncthreads();
-  const float lse = sh_lse;
+  const float log_ws = sh_log_ws;
 
   // Pass 3: K rounds of deterministic block-wide best extraction (descending logit, ascending ID tie-break).
   int cur = 0;
@@ -1628,14 +1639,22 @@ __global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
       }
       if (lane == 0) {
         const float qnan = __int_as_float(0x7fc00000);
-        sh_i[0] = wi;
+        sh_win = wi;
         flyx_token_logprob* dst = out + r;
         dst->top_ids[j] = wi;
-        dst->top_logprobs[j] = finite_m ? (wv - lse) : (any_non_nan && m == -INFINITY ? -INFINITY : qnan);
+        if (isnan(wv)) {
+          dst->top_logprobs[j] = qnan;
+        } else if (finite_m) {
+          dst->top_logprobs[j] = (wv - m) - log_ws;
+        } else if (any_non_nan && m == -INFINITY) {
+          dst->top_logprobs[j] = -INFINITY;
+        } else {
+          dst->top_logprobs[j] = qnan;
+        }
       }
     }
     __syncthreads();
-    if (cur < local_n && local_i[cur] == sh_i[0]) ++cur;
+    if (cur < local_n && local_i[cur] == sh_win) ++cur;
   }
 }
 

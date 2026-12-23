@@ -16,13 +16,25 @@ bool validate_score_spec(const ScoreSpec& spec, int32_t vocab, int32_t prompt_le
     if (err) *err = "score requires at least one continuation";
     return false;
   }
+  if (spec.continuations.size() > kMaxScoreContinuations) {
+    if (err)
+      *err = "score supports at most " + std::to_string(kMaxScoreContinuations) + " continuations per request";
+    return false;
+  }
   const int limit = max_ctx - FLYX_MAX_ROWS;
+  size_t total_tokens = 0;
   for (size_t i = 0; i < spec.continuations.size(); ++i) {
     const auto& c = spec.continuations[i];
     if (c.empty()) {
       if (err) *err = "continuation " + std::to_string(i) + " is empty";
       return false;
     }
+    if (c.size() > kMaxScoreTotalTokens - total_tokens) {
+      if (err)
+        *err = "total continuation tokens exceed maximum of " + std::to_string(kMaxScoreTotalTokens) + " per request";
+      return false;
+    }
+    total_tokens += c.size();
     const int64_t total_prefill = int64_t(prompt_len) + int64_t(c.size()) - 1;
     if (total_prefill > limit) {
       if (err)
@@ -121,6 +133,36 @@ std::vector<TokenLogprobEntry> ContentLogprobAligner::match_slice(std::string_vi
     raw_base_ += drop;
   }
   return out;
+}
+
+void ContentLogprobAligner::skip_to_end() {
+  raw_cur_ = raw_base_ + raw_.size();
+  spans_.clear();
+  if (raw_cur_ > raw_base_ + 4096) {
+    raw_.clear();
+    raw_base_ = raw_cur_;
+  }
+}
+
+void ContentLogprobAligner::skip_before_tail(std::string_view tail) {
+  if (tail.empty()) {
+    skip_to_end();
+    return;
+  }
+  const size_t search_from = raw_cur_ >= raw_base_ ? (raw_cur_ - raw_base_) : 0;
+  const size_t pos = raw_.rfind(tail);
+  if (pos == std::string::npos || pos < search_from) {
+    skip_to_end();
+    return;
+  }
+  const size_t at = raw_base_ + pos;
+  raw_cur_ = at;
+  while (!spans_.empty() && spans_.front().end <= at) spans_.pop_front();
+  if (raw_cur_ > raw_base_ + 4096) {
+    const size_t drop = raw_cur_ - raw_base_;
+    raw_.erase(0, drop);
+    raw_base_ += drop;
+  }
 }
 
 }  // namespace flyx

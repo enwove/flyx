@@ -122,6 +122,8 @@ def main():
                 ("top_logprobs without logprobs", dict(chat_base, top_logprobs=5)),
                 ("top_logprobs=21", dict(chat_base, logprobs=True, top_logprobs=21)),
                 ("top_logprobs=-1", dict(chat_base, logprobs=True, top_logprobs=-1)),
+                ("top_logprobs=UINT64_MAX", dict(chat_base, logprobs=True, top_logprobs=18446744073709551615)),
+                ("top_logprobs=2^63", dict(chat_base, logprobs=True, top_logprobs=9223372036854775808)),
                 ("logprobs string", dict(chat_base, logprobs="yes")),
             ]:
                 code, resp = cl.post("/v1/chat/completions", bad)
@@ -173,6 +175,8 @@ def main():
             for label, bad in [
                 ("logprobs=21", dict(comp_base, logprobs=21)),
                 ("logprobs=-1", dict(comp_base, logprobs=-1)),
+                ("logprobs=UINT64_MAX", dict(comp_base, logprobs=18446744073709551615)),
+                ("logprobs=2^63", dict(comp_base, logprobs=9223372036854775808)),
                 ("logprobs=true (bool)", dict(comp_base, logprobs=True)),
             ]:
                 code, resp = cl.post("/v1/completions", bad)
@@ -299,6 +303,12 @@ def main():
                 ("empty continuation", {"prompt": "a", "continuation": ""}),
                 ("empty continuation_tokens", {"prompt_tokens": [1, 2], "continuation_tokens": []}),
                 ("top_logprobs=21", {"prompt": "a", "continuation": "b", "top_logprobs": 21}),
+                ("top_logprobs=UINT64_MAX", {"prompt": "a", "continuation": "b", "top_logprobs": 18446744073709551615}),
+                ("prompt_tokens UINT64_MAX", {"prompt_tokens": [18446744073709551615], "continuation_tokens": [1]}),
+                ("continuation_tokens UINT64_MAX", {"prompt_tokens": [1, 2], "continuation_tokens": [18446744073709551615]}),
+                ("over-cap continuations (>1024)", {"prompt": "a", "continuations": ["x"] * 1025}),
+                ("over-cap continuation_tokens_list (>1024)", {"prompt_tokens": [1, 2], "continuation_tokens_list": [[1]] * 1025}),
+                ("over-cap total scored tokens (>131072)", {"prompt_tokens": [1, 2], "continuation_tokens_list": [[1] * 257] * 512}),
             ]:
                 code, resp = cl.post("/v1/score", bad)
                 check(code == 400, f"POST /v1/score 400 ({label})", f"got {code} {resp}")

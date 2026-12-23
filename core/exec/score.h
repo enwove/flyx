@@ -25,6 +25,10 @@ class ContentLogprobAligner {
   void feed(const Tokenizer& tok, std::string_view text, const int32_t* toks, const flyx_token_logprob* lps, int n);
   // Matches a reasoning (collect=false) or content (collect=true) text slice against the raw stream.
   std::vector<TokenLogprobEntry> match_slice(std::string_view text, bool collect);
+  // Advances past non-content output (e.g., tool calls) so subsequent content cannot falsely match inside it.
+  void skip_to_end();
+  // Advances past non-content output up to a trailing slice emitted in the same parser batch.
+  void skip_before_tail(std::string_view tail);
 
  private:
   struct Span {
@@ -37,6 +41,9 @@ class ContentLogprobAligner {
   size_t raw_cur_ = 0;
   std::deque<Span> spans_;
 };
+
+inline constexpr size_t kMaxScoreContinuations = 1024;
+inline constexpr size_t kMaxScoreTotalTokens = 131072;
 
 struct ScoreSpec {
   // One or more token continuations to score against the same prompt (at least one, each non-empty).

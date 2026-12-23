@@ -1546,12 +1546,21 @@ void test_stop_decide() {
 
 // Per-row log_softmax + deterministic top-K extraction (logprobs_rows) and accepted-path gather
 // (gather_accepted_logprobs) against ops::logprobs_ref: vocab sizes 64/1024/32000, rows 1/4/16, top_k 0/1/5/20,
-// equal-logit ties (lower ID wins), -inf entries, large +/-5000 shifts, skipped target_id=-1 rows, generation mode
-// (want_logprobs=0 no-op and want_logprobs=1), 0-ULP immutability of logits, and chain/tree/single_row gather into
-// both device and mapped pinned host ring buffers.
+// equal-logit ties (lower ID wins), -inf/NaN edge rows, large +/-1e6 shifts (zero float32 cancellation), skipped
+// target_id=-1 rows, generation mode (want_logprobs=0 no-op and want_logprobs=1), 0-ULP immutability of logits,
+// and chain/tree/single_row gather into both device and mapped pinned host ring buffers.
 void test_logprobs_rows() {
   std::printf("logprobs_rows + gather_accepted_logprobs\n");
   seed("logprobs_rows");
+  constexpr double kTol = 1e-5;
+  auto lp_match = [](float got, float ref, double tol, double* worst) -> bool {
+    if (std::isnan(ref)) return std::isnan(got);
+    if (std::isinf(ref)) return std::isinf(got) && ((got < 0.f) == (ref < 0.f));
+    if (!std::isfinite(got)) return false;
+    const double d = std::fabs(double(got) - double(ref));
+    if (worst && d > *worst) *worst = d;
+    return d <= tol;
+  };
   int bad = 0;
   double worst_lp = 0.0;
   double worst_top = 0.0;
@@ -1567,13 +1576,13 @@ void test_logprobs_rows() {
       // Plant edge cases across rows:
       // Row 0: equal-logit tie across distant indices (lower ID must win).
       lg[7] = lg[V / 2] = lg[V - 1] = 12.5;
-      // Row 1 (if present): large positive shift +5000.
+      // Row 1 (if present): large positive shift +1e6 (guards against z - (m + log_ws) float32 cancellation).
       if (rows > 1) {
-        for (int v = 0; v < V; ++v) lg[size_t(V) + size_t(v)] += 5000.0;
+        for (int v = 0; v < V; ++v) lg[size_t(V) + size_t(v)] += 1e6;
       }
-      // Row 2 (if present): large negative shift -5000 and -inf entries.
+      // Row 2 (if present): large negative shift -1e6 and -inf entries.
       if (rows > 2) {
-        for (int v = 0; v < V; ++v) lg[size_t(2) * size_t(V) + size_t(v)] -= 5000.0;
+        for (int v = 0; v < V; ++v) lg[size_t(2) * size_t(V) + size_t(v)] -= 1e6;
         lg[size_t(2) * size_t(V) + 0] = -INFINITY;
         lg[size_t(2) * size_t(V) + size_t(V - 1)] = -INFINITY;
       }
@@ -1614,15 +1623,11 @@ void test_logprobs_rows() {
           }
           flyx_token_logprob ref{};
           ops::logprobs_ref(h_logits.data() + size_t(r) * size_t(V), V, h_targets[size_t(r)], top_k, &ref);
-          const double dlp = std::fabs(double(got[size_t(r)].logprob) - double(ref.logprob));
-          worst_lp = std::max(worst_lp, dlp);
-          if (!std::isfinite(got[size_t(r)].logprob) || dlp > 1e-4) ++bad;
+          if (!lp_match(got[size_t(r)].logprob, ref.logprob, kTol, &worst_lp)) ++bad;
           if (got[size_t(r)].n_top != ref.n_top) ++bad;
           for (int k = 0; k < ref.n_top; ++k) {
             if (got[size_t(r)].top_ids[k] != ref.top_ids[k]) ++bad;
-            const double dtk = std::fabs(double(got[size_t(r)].top_logprobs[k]) - double(ref.top_logprobs[k]));
-            worst_top = std::max(worst_top, dtk);
-            if (dtk > 1e-4) ++bad;
+            if (!lp_match(got[size_t(r)].top_logprobs[k], ref.top_logprobs[k], kTol, &worst_top)) ++bad;
           }
         }
       }
@@ -1659,14 +1664,11 @@ void test_logprobs_rows() {
         for (int r = 0; r < rows; ++r) {
           flyx_token_logprob ref{};
           ops::logprobs_ref(h_logits.data() + size_t(r) * size_t(V), V, gen_targets[size_t(r)], 5, &ref);
-          const double dlp = std::fabs(double(got[size_t(r)].logprob) - double(ref.logprob));
-          worst_lp = std::max(worst_lp, dlp);
-          if (dlp > 1e-4 || got[size_t(r)].n_top != ref.n_top) ++bad;
+          if (!lp_match(got[size_t(r)].logprob, ref.logprob, kTol, &worst_lp) || got[size_t(r)].n_top != ref.n_top)
+            ++bad;
           for (int k = 0; k < ref.n_top; ++k) {
             if (got[size_t(r)].top_ids[k] != ref.top_ids[k]) ++bad;
-            const double dtk = std::fabs(double(got[size_t(r)].top_logprobs[k]) - double(ref.top_logprobs[k]));
-            worst_top = std::max(worst_top, dtk);
-            if (dtk > 1e-4) ++bad;
+            if (!lp_match(got[size_t(r)].top_logprobs[k], ref.top_logprobs[k], kTol, &worst_top)) ++bad;
           }
         }
         CK(cudaFree(dG));
@@ -1676,6 +1678,67 @@ void test_logprobs_rows() {
       CK(cudaFree(d_targets));
       CK(cudaFree(d_out));
     }
+  }
+
+  // Dedicated degenerate / extreme-shift edge-case rows:
+  //   Row 0: all -INFINITY
+  //   Row 1: partial NaN with finite target
+  //   Row 2: partial NaN with NaN target and fewer than top_k non-NaN entries
+  //   Row 3: all NaN
+  //   Row 4: +/-1e6 shift with equal-logit ties and -INFINITY + NaN entries mixed in
+  {
+    const int V = 256;
+    const int rows = 5;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> h_logits(size_t(rows) * size_t(V), 0.f);
+    // Row 0: all -INFINITY
+    for (int v = 0; v < V; ++v) h_logits[size_t(v)] = -INFINITY;
+    // Row 1: mostly finite, scattered NaNs; finite target
+    for (int v = 0; v < V; ++v) h_logits[size_t(V) + size_t(v)] = -1.5f + 0.01f * float(v);
+    h_logits[size_t(V) + 0] = qnan;
+    h_logits[size_t(V) + 77] = qnan;
+    h_logits[size_t(V) + 255] = qnan;
+    // Row 2: mostly NaN, only 3 finite values (tests mixed finite + NaN top-K ordering & NaN target)
+    for (int v = 0; v < V; ++v) h_logits[size_t(2) * size_t(V) + size_t(v)] = qnan;
+    h_logits[size_t(2) * size_t(V) + 19] = 2.0f;
+    h_logits[size_t(2) * size_t(V) + 42] = 2.0f;
+    h_logits[size_t(2) * size_t(V) + 200] = -1.0f;
+    // Row 3: all NaN
+    for (int v = 0; v < V; ++v) h_logits[size_t(3) * size_t(V) + size_t(v)] = qnan;
+    // Row 4: +1e6 shifted logits with equal-logit tie, -INFINITY, and NaN
+    for (int v = 0; v < V; ++v) h_logits[size_t(4) * size_t(V) + size_t(v)] = 1e6f - 0.125f * float(v % 16);
+    h_logits[size_t(4) * size_t(V) + 11] = 1e6f + 2.0f;
+    h_logits[size_t(4) * size_t(V) + 131] = 1e6f + 2.0f;
+    h_logits[size_t(4) * size_t(V) + 5] = -INFINITY;
+    h_logits[size_t(4) * size_t(V) + 99] = qnan;
+
+    const std::vector<int32_t> h_targets = {7, 5, 10, 3, 42};
+    float* d_logits = dev<float>(h_logits.size());
+    int32_t* d_targets = dev<int32_t>(size_t(rows));
+    flyx_token_logprob* d_out = dev<flyx_token_logprob>(size_t(rows));
+    CK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_targets, h_targets.data(), h_targets.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (int top_k : top_ks) {
+      logprobs_rows(d_logits, V, V, rows, d_targets, top_k, d_out, 0, nullptr);
+      CK(cudaDeviceSynchronize());
+      std::vector<flyx_token_logprob> got(size_t(rows));
+      CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
+      for (int r = 0; r < rows; ++r) {
+        flyx_token_logprob ref{};
+        ops::logprobs_ref(h_logits.data() + size_t(r) * size_t(V), V, h_targets[size_t(r)], top_k, &ref);
+        if (!lp_match(got[size_t(r)].logprob, ref.logprob, kTol, &worst_lp)) ++bad;
+        if (got[size_t(r)].n_top != ref.n_top) ++bad;
+        for (int k = 0; k < ref.n_top; ++k) {
+          if (got[size_t(r)].top_ids[k] != ref.top_ids[k]) ++bad;
+          if (!lp_match(got[size_t(r)].top_logprobs[k], ref.top_logprobs[k], kTol, &worst_top)) ++bad;
+        }
+      }
+    }
+
+    CK(cudaFree(d_logits));
+    CK(cudaFree(d_targets));
+    CK(cudaFree(d_out));
   }
 
   // gather_accepted_logprobs: chain, tree, and single_row into device ring & mapped pinned host ring.

@@ -819,7 +819,8 @@ void Scheduler::failed(Running& r, JobEvent ev) {
 }
 
 void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogprobAligner* aligner) {
-  for (auto& e : events) {
+  for (size_t idx = 0; idx < events.size(); ++idx) {
+    auto& e = events[idx];
     JobEvent je{};
     switch (e.kind) {
       case OutputEvent::kReasoning: je.kind = JobEvent::kReasoning; break;
@@ -829,8 +830,26 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogpro
       case OutputEvent::kToolCall: je.kind = JobEvent::kToolCall; break;
     }
     if (aligner) {
-      if (e.kind == OutputEvent::kContent) je.logprobs = aligner->match_slice(e.text, /*collect=*/true);
-      else if (e.kind == OutputEvent::kReasoning) (void)aligner->match_slice(e.text, /*collect=*/false);
+      if (e.kind == OutputEvent::kContent) {
+        je.logprobs = aligner->match_slice(e.text, /*collect=*/true);
+      } else if (e.kind == OutputEvent::kReasoning) {
+        (void)aligner->match_slice(e.text, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCallDelta) {
+        if (!e.text.empty()) (void)aligner->match_slice(e.text, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCallStart) {
+        if (!e.call.name.empty()) (void)aligner->match_slice(e.call.name, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCall) {
+        std::string_view next_slice;
+        for (size_t j = idx + 1; j < events.size(); ++j) {
+          if ((events[j].kind == OutputEvent::kContent || events[j].kind == OutputEvent::kReasoning) &&
+              !events[j].text.empty()) {
+            next_slice = events[j].text;
+            break;
+          }
+        }
+        if (next_slice.empty()) aligner->skip_to_end();
+        else aligner->skip_before_tail(next_slice);
+      }
     }
     je.text = std::move(e.text);
     je.call = std::move(e.call);

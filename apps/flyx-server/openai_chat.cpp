@@ -119,15 +119,15 @@ ojson tool_call_json(const ToolCall& c, int index, bool with_index) {
 
 bool parse_int_in_range(const ojson& v, int lo, int hi, int* out) {
   if (v.is_boolean()) return false;
-  if (v.is_number_integer()) {
-    const int64_t x = v.get<int64_t>();
-    if (x < lo || x > hi) return false;
+  if (v.is_number_unsigned()) {
+    const uint64_t x = v.get<uint64_t>();
+    if (hi < 0 || x < static_cast<uint64_t>(std::max(0, lo)) || x > static_cast<uint64_t>(hi)) return false;
     *out = static_cast<int>(x);
     return true;
   }
-  if (v.is_number_unsigned()) {
-    const uint64_t x = v.get<uint64_t>();
-    if (x > static_cast<uint64_t>(hi)) return false;
+  if (v.is_number_integer()) {
+    const int64_t x = v.get<int64_t>();
+    if (x < lo || x > hi) return false;
     *out = static_cast<int>(x);
     return true;
   }

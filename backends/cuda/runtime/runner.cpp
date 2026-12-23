@@ -1155,6 +1155,15 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     ps.want_logprobs = sample && sample->want_logprobs != 0;
     ScoreRun score_run{};
     bool score_active = false;
+    // Declared BEFORE ScoreScratchGuard so any unwind after launching async D2H into score_host synchronizes s->st
+    // inside ~ScoreScratchGuard() before score_host is destroyed.
+    std::vector<flyx_token_logprob> score_host;
+    struct ScoreScratchGuard {
+      flyx_seq* seq = nullptr;
+      ~ScoreScratchGuard() {
+        if (seq) free_score_scratch(seq);
+      }
+    } score_guard{};
     if (in->score) {
       for (int32_t r = 0; r < n; ++r) {
         if (in->score->targets[r] >= 0) {
@@ -1164,6 +1173,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       }
       if (score_active) {
         ensure_score_scratch(s, size_t(n));
+        score_guard.seq = s;
         CK(cudaMemcpyAsync(s->score_targets_dev, in->score->targets, size_t(n) * sizeof(int32_t),
                            cudaMemcpyHostToDevice, s->st));
         score_run = {in->score->targets, s->score_targets_dev, s->score_out_dev, n, in->score->top_logprobs};
@@ -1368,7 +1378,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                              cudaMemcpyDeviceToHost, s->st));
       }
     }
-    std::vector<flyx_token_logprob> score_host;
     if (score_active) {
       score_host.resize(size_t(n));
       CK(cudaMemcpyAsync(score_host.data(), s->score_out_dev, size_t(n) * sizeof(flyx_token_logprob),
@@ -4644,7 +4653,14 @@ int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprob
     const int V = hb->vocab;
     if (target_id < 0 || target_id >= V) return fail("score_head: target_id out of range");
     leave_lead(s);
+    struct ScoreScratchGuard {
+      flyx_seq* seq = nullptr;
+      ~ScoreScratchGuard() {
+        if (seq) free_score_scratch(seq);
+      }
+    } score_guard{};
     ensure_score_scratch(s, 1);
+    score_guard.seq = s;
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     head_gemm(*hb, rv, 1);

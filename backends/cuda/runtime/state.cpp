@@ -4557,6 +4557,20 @@ void ensure_score_scratch(flyx_seq* s, size_t rows) {
   s->score_cap_rows = rows;
 }
 
+void free_score_scratch(flyx_seq* s) noexcept {
+  if (!s || (!s->score_targets_dev && !s->score_out_dev)) return;
+  cudaStreamSynchronize(s->st);
+  if (s->score_targets_dev) {
+    cudaFree(s->score_targets_dev);
+    s->score_targets_dev = nullptr;
+  }
+  if (s->score_out_dev) {
+    cudaFree(s->score_out_dev);
+    s->score_out_dev = nullptr;
+  }
+  s->score_cap_rows = 0;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {

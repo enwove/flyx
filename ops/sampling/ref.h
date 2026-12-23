@@ -122,18 +122,19 @@ inline void logprobs_ref(const double* logits, int vocab, int target_id, int top
     }
   }
   const bool finite_m = any_non_nan && std::isfinite(m);
-  double lse = any_non_nan ? m : std::numeric_limits<double>::quiet_NaN();
+  double log_sum_exp = 0.0;
   if (finite_m) {
     double sum_exp = 0.0;
     for (int v = 0; v < vocab; ++v) {
       const double z = logits[v];
       if (!std::isnan(z)) sum_exp += std::exp(z - m);
     }
-    lse = m + std::log(sum_exp);
+    log_sum_exp = std::log(sum_exp);
   }
 
   auto to_lp = [&](double z) -> float {
-    if (finite_m) return static_cast<float>(z - lse);
+    if (std::isnan(z)) return std::numeric_limits<float>::quiet_NaN();
+    if (finite_m) return static_cast<float>((z - m) - log_sum_exp);
     if (any_non_nan && m == -INFINITY) return -INFINITY;
     return std::numeric_limits<float>::quiet_NaN();
   };
