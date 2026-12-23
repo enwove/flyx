@@ -23,21 +23,22 @@ struct AreaTap {
   float alpha;
 };
 
-// The area table of an axis of ssize source cells shrinking to dsize: each destination cell (scale source cells wide,
-// the last one cut at the image's edge) with each source cell it overlaps and the overlap as a fraction of the cell's
-// width; a sliver of a thousandth of a cell or less at either end counts for nothing.
+// A sliver of a source cell this thin or thinner where a destination cell begins or ends counts for nothing.
+constexpr double kSliver = 1e-3;
+
+// The area table of an axis of ssize source cells shrinking to dsize (scale >= 1 source cells a destination cell):
+// destination cell d spans [d scale, d scale + scale), cut at the image's edge; each source cell s it overlaps, in
+// order, weighs the overlap of [s, s + 1) with that span over the span's width.
 std::vector<AreaTap> area_taps(int ssize, int dsize, int cn, double scale) {
   std::vector<AreaTap> tab;
   tab.reserve(size_t(ssize) * 2);
   for (int d = 0; d < dsize; ++d) {
-    const double f1 = d * scale, f2 = f1 + scale;
-    const double cell = std::min(scale, ssize - f1);
-    int s1 = int(std::ceil(f1)), s2 = int(std::floor(f2));
-    s2 = std::min(s2, ssize - 1);
-    s1 = std::min(s1, s2);
-    if (s1 - f1 > 1e-3) tab.push_back({d * cn, (s1 - 1) * cn, float((s1 - f1) / cell)});
-    for (int s = s1; s < s2; ++s) tab.push_back({d * cn, s * cn, float(1.0 / cell)});
-    if (f2 - s2 > 1e-3) tab.push_back({d * cn, s2 * cn, float(std::min(std::min(f2 - s2, 1.), cell) / cell)});
+    const double begin = d * scale, end = begin + scale;
+    const double width = std::min(scale, ssize - begin);
+    for (int s = int(std::floor(begin)); s < ssize && s < end; ++s) {
+      const double overlap = std::min<double>(s + 1, end) - std::max<double>(s, begin);
+      if (overlap > kSliver) tab.push_back({d * cn, s * cn, float(overlap / width)});
+    }
   }
   return tab;
 }
@@ -96,50 +97,45 @@ void area_tables(const uint8_t* src, int sw, int sh, int dw, int dh, double scal
   }
 }
 
-// An axis that grows (and then the other one too, whichever way it goes): two taps an axis, the source cell under the
-// destination cell's start and the next, weighted 1 - f and f with f the part of the destination cell past the first
-// source cell's end (OpenCV's linear path in area mode); past the last source cell a single tap.
-struct LinearTaps {
-  std::vector<int> s;      // the first source cell
-  std::vector<float> f;    // the second's weight
-  int two = 0;             // the cells before this one take two taps (x only: the rows clamp the second instead)
+// An axis of the linear path, which area mode takes where an axis grows (for both axes, whichever way the other goes):
+// destination cell d, [d, d + 1) in destination units, starts in source cell first = floor(d scale), which ends at
+// (first + 1) inv_scale; the source cell after it weighs the part of d past that end, as a fraction of a cell (none
+// where d ends inside first), and first weighs the rest.  The image's last source cell has no cell after it.
+struct LinearAxis {
+  std::vector<int> first;
+  std::vector<float> next_weight;
 };
 
-LinearTaps linear_taps(int ssize, int dsize, double scale, double inv_scale, bool x_axis) {
-  LinearTaps t;
-  t.s.resize(size_t(dsize));
-  t.f.resize(size_t(dsize));
-  t.two = dsize;
+LinearAxis linear_axis(int dsize, double scale, double inv_scale) {
+  LinearAxis a{std::vector<int>(size_t(dsize)), std::vector<float>(size_t(dsize))};
   for (int d = 0; d < dsize; ++d) {
-    int s = int(std::floor(d * scale));
-    float f = float((d + 1) - (s + 1) * inv_scale);
-    f = f <= 0 ? 0.f : f - float(int(std::floor(f)));
-    if (x_axis && s + 1 >= ssize) {
-      t.two = std::min(t.two, d);
-      if (s >= ssize - 1) f = 0.f, s = ssize - 1;
-    }
-    t.s[size_t(d)] = s;
-    t.f[size_t(d)] = f;
+    const int first = int(std::floor(d * scale));
+    const float past = float((d + 1) - (first + 1) * inv_scale);
+    a.first[size_t(d)] = first;
+    a.next_weight[size_t(d)] = past <= 0 ? 0.f : past - float(int(std::floor(past)));
   }
-  return t;
+  return a;
 }
 
 void area_linear(const uint8_t* src, int sw, int sh, int dw, int dh, double scale_x, double scale_y, double inv_x,
                  double inv_y, float* out) {
-  const LinearTaps xt = linear_taps(sw, dw, scale_x, inv_x, true);
-  const LinearTaps yt = linear_taps(sh, dh, scale_y, inv_y, false);
+  const LinearAxis xa = linear_axis(dw, scale_x, inv_x);
+  const LinearAxis ya = linear_axis(dh, scale_y, inv_y);
   const size_t width = size_t(dw) * kChannels;
   std::vector<float> rows[2] = {std::vector<float>(width), std::vector<float>(width)};
   int held[2] = {-1, -1};  // the source row each buffer holds
   auto horizontal = [&](int sy, std::vector<float>* h) {
     const uint8_t* s = src + size_t(sy) * size_t(sw) * kChannels;
     for (int dx = 0; dx < dw; ++dx) {
-      const size_t sx = size_t(xt.s[size_t(dx)]) * kChannels;
+      const int first = xa.first[size_t(dx)];
       float* d = h->data() + size_t(dx) * kChannels;
-      if (dx < xt.two) {
-        const float a1 = xt.f[size_t(dx)], a0 = 1.f - a1;
-        for (int c = 0; c < kChannels; ++c) d[c] = float(s[sx + size_t(c)]) * a0 + float(s[sx + kChannels + size_t(c)]) * a1;
-      } else {
+      if (first + 1 < sw) {
+        const size_t sx = size_t(first) * kChannels;
+        const float a1 = xa.next_weight[size_t(dx)], a0 = 1.f - a1;
+        for (int c = 0; c < kChannels; ++c)
+          d[c] = float(s[sx + size_t(c)]) * a0 + float(s[sx + kChannels + size_t(c)]) * a1;
+      } else {  // the last source cell, alone
+        const size_t sx = size_t(std::min(first, sw - 1)) * kChannels;
         for (int c = 0; c < kChannels; ++c) d[c] = float(s[sx + size_t(c)]);
       }
     }
@@ -153,8 +149,8 @@ void area_linear(const uint8_t* src, int sw, int sh, int dw, int dh, double scal
     return rows[slot].data();
   };
   for (int dy = 0; dy < dh; ++dy) {
-    const int sy = yt.s[size_t(dy)];
-    const float b1 = yt.f[size_t(dy)], b0 = 1.f - b1;
+    const int sy = ya.first[size_t(dy)];
+    const float b1 = ya.next_weight[size_t(dy)], b0 = 1.f - b1;
     const int y0 = std::clamp(sy, 0, sh - 1), y1 = std::clamp(sy + 1, 0, sh - 1);
     const float* r1 = row(y1);
     const float* r0 = row(y0);
