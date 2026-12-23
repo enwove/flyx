@@ -1185,13 +1185,17 @@ struct DsaKey {
   }
 };
 
+// Steps a sweep reads at once where a row's keys do not fit in registers.
+constexpr int kSweepBatch = 8;
+
 // Select the `want` largest of `n` keys (fetch(i): key i, of Key's encoding), ties to the earliest index, and emit
 // them in ascending index order: emit(out_i, i) for the out_i-th kept index i.
 //
 // Warp w of the block takes the contiguous run of 32 * steps keys from w * 32 * steps (steps = ceil(n / THREADS)),
 // its lanes reading 32 consecutive keys at a time: every read is coalesced, and a warp's ballots rank its keys in the
 // block's ascending order without shared memory.  Where steps <= MAXJ each lane reads its keys once into registers
-// and every sweep after that runs out of them; otherwise every sweep reads them again.
+// and every sweep after that runs out of them; otherwise every sweep reads them again, kSweepBatch steps' reads issued
+// before the first of them is used (a sweep that waits on each read in turn is bound by L2 latency, not bandwidth).
 //
 // The kth key comes from a radix select over Key's three runs of bits (QsaKey: 30..20, 19..10, 9..0; DsaKey:
 // 31..21, 20..10, 9..0) on shared-memory histograms (the bins scanned by every thread, descending).  It stops early
@@ -1226,9 +1230,17 @@ __device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
       for (int j = 0; j < MAXJ; ++j)
         if (j < steps) body(first_i + 32 * j, keys[j]);
     } else {
-      for (int j = 0; j < steps; ++j) {
-        const int i = first_i + 32 * j;
-        body(i, i < n ? fetch(i) : Key::kNoKey);
+      for (int j0 = 0; j0 < steps; j0 += kSweepBatch) {
+        // Unconditional reads (an index past the row reads its last key, then dropped): a read under a branch waits
+        // for the one before it.
+        unsigned batch[kSweepBatch];
+#pragma unroll
+        for (int u = 0; u < kSweepBatch; ++u) batch[u] = fetch(min(first_i + 32 * (j0 + u), n - 1));
+#pragma unroll
+        for (int u = 0; u < kSweepBatch; ++u) {
+          const int i = first_i + 32 * (j0 + u);
+          if (j0 + u < steps) body(i, i < n ? batch[u] : Key::kNoKey);
+        }
       }
     }
   };
