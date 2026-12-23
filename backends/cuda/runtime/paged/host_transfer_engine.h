@@ -151,6 +151,12 @@ class HostTransferEngine {
   void ensure_workers();
   void stop_workers() noexcept;
 
+  // The CPU stripes a staging copy may take while the GPU's DMA reads host memory: the machine's DDR envelope's
+  // threads_beside_gpu_reads, kept for the process (one machine); 0 until it is measured.  Two or fewer: the DDR
+  // contends with the DMA, and a stage beside it backs off (StepExecutor::submit_stage_copy).
+  static void set_stripes_beside_dma(size_t stripes) noexcept;
+  static size_t stripes_beside_dma() noexcept;
+
   // Cap maximum concurrent async copy worker threads active on host DDR simultaneously (0 = uncapped = worker_count()).
   // Prevents N separate 1-stripe tasks from waking all workers at once and collapsing concurrent PCIe DMA on DDR5.
   void set_async_concurrency_limit(size_t limit) noexcept;

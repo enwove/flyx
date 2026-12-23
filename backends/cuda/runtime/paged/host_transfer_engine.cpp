@@ -18,6 +18,17 @@
 #endif
 
 namespace flyx::cuda::paged {
+namespace {
+std::atomic<size_t> g_stripes_beside_dma{0};
+}  // namespace
+
+void HostTransferEngine::set_stripes_beside_dma(size_t stripes) noexcept {
+  g_stripes_beside_dma.store(stripes, std::memory_order_relaxed);
+}
+
+size_t HostTransferEngine::stripes_beside_dma() noexcept {
+  return g_stripes_beside_dma.load(std::memory_order_relaxed);
+}
 
 HostTransferEngine::HostTransferEngine(BytesCallback on_pinned_bytes, bool use_write_combined)
     : on_pinned_bytes_(std::move(on_pinned_bytes)), use_write_combined_(use_write_combined) {
@@ -469,7 +480,8 @@ void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_
     const size_t chunk = std::min(bytes - off, kWcRingChunkBytes);
     if (parallel) {
       // DDR5 contention backoff (Design C): when other ring slots have active H2D DMA in flight, 1-thread WC copy
-      // saturates pipelined DDR5 without colliding with the PCIe root complex (4-thread contention drops GPU DMA).
+      // saturates pipelined DDR5 without colliding with the PCIe root complex (4-thread contention drops GPU DMA),
+      // unless the machine's DDR envelope keeps the GPU's reads at their rate beside more threads.
       bool dma_inflight = false;
       for (int s = 0; s < n_slots; ++s) {
         if (wc_pending_[s]) {
@@ -477,7 +489,9 @@ void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_
           break;
         }
       }
-      const size_t eff_stripes = (max_stripes > 0) ? max_stripes : (dma_inflight ? size_t(1) : size_t(0));
+      const size_t beside = stripes_beside_dma();
+      const size_t eff_stripes =
+          (max_stripes > 0) ? max_stripes : (dma_inflight ? (beside > 2 ? beside : size_t(1)) : size_t(0));
       parallel_memcpy(wc_buf_[slot], host_src + off, chunk, /*dst_write_combined=*/true, eff_stripes);
     } else {
       std::memcpy(wc_buf_[slot], host_src + off, chunk);

@@ -3,6 +3,7 @@
 // for every candidate choice (one expert_path probe, cached per machine) and the shared DDR envelope where the load
 // probed it.  It reads; nothing here changes what runs.
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -18,6 +19,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/q4k_panel.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 
 namespace flyx::cuda {
 namespace {
@@ -155,6 +157,11 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
       if (has_paged_moe && m->ddr.points.empty()) {
         m->ddr = machine_ddr_envelope(m->opt, m->verbose);
+        const int beside = threads_beside_gpu_reads(m->ddr);
+        paged::HostTransferEngine::set_stripes_beside_dma(size_t(std::max(beside, 0)));
+        if (m->verbose && beside > 0)
+          std::fprintf(stderr, "flyx-cuda: staging copies beside the GPU's DMA take up to %d threads (DDR envelope)\n",
+                       beside);
       }
       r = m->plan_rates;
       out->cold_worker_threads = effective_hybrid_threads(m->opt);

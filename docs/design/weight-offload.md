@@ -248,6 +248,14 @@ apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_byt
 `moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters, whose
 GEMMs run without the tables, is priced as the in-place read it runs.
 
+A prompt layout streams the experts it keeps in pageable host memory through the arena: the transfer engine's threads
+copy each group into a page-locked ring and the GPU's DMA takes it from there (`StepExecutor::submit_stage_copy`). On a
+desktop's two memory channels CPU threads reading beside the DMA slow its reads of host memory, so while a DMA is in
+flight the copies take two threads (one beside a write-back). Where the machine's DDR envelope (measured once per
+machine, `runtime/offload/ddr_envelope.h`) shows the GPU keeping 95% of its read rate alone beside more threads, as a
+server's memory channels do, the copies take that many, up to the engine's workers (`threads_beside_gpu_reads`): two
+threads there leave the pass waiting on its copies.
+
 ### Prompt passes on the decode layout
 
 Below the first wide kernel width (`min_shape_rows`) the planner keeps the decode layout for a prompt: its prompt
