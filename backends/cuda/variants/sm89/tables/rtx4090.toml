@@ -598,33 +598,34 @@ k = 6144
 min_rows = 192
 
 # Muse-Glimmer-1.5-30B INT4-Q4_K's Q4_K matrices decoded once a pass, from the row counts each was ahead at every larger
-# width measured (`cuda_bench passtiles Q4_K 39936x6656 8704x6656 6656x4096 6656x19968`, 2026-12-22, RTX 4090 24 GB
-# (450 W), driver 595.112.13, CUDA 13.5.79, medians of 7, the same bits at every width).
+# width measured (`cuda_bench decode_once Q4_K 39936x6656 8704x6656 6656x4096 6656x19968 --rows 192,256,320,384,448,512,
+# 588,640,704,768,832,896,960,1024,1152,1280,1536,2048,4096,8192 --samples 7`, 2026-12-23, RTX 4090 24 GB (450 W),
+# driver 595.112.13, CUDA 13.5.79, medians of 7, the same bits at every width).
 # blocks_q8 / decoded once, us:
-# - mlp gate|up (39936 x 6656), from 1025 rows: 1024 3128.2 / 3495.9, 2048 6452.2 / 6306.2, 8192 26114.9 / 23270.8.
-# - attention q|k|v (8704 x 6656), from 2049 rows: 2048 1407.0 / 1428.1, 4096 2779.0 / 2723.2, 8192 5671.1 / 5273.2.
-# - attention out (6656 x 4096), from 1025 rows: 1024 345.9 / 354.7, 2048 676.1 / 670.0, 8192 2657.0 / 2538.0.
-# - mlp down (6656 x 19968), from 2049 rows: 2048 3157.9 / 3288.3, 4096 6472.0 / 6132.8, 8192 13164.4 / 11706.7.
+# - mlp gate|up (39936 x 6656), from 641 rows: 640 2040.9 / 2149.1, 704 2281.5 / 2243.8, 8192 26809.5 / 20441.9.
+# - attention q|k|v (8704 x 6656), from 449 rows: 448 405.0 / 410.0, 512 426.6 / 419.9, 8192 5864.9 / 4579.5.
+# - attention out (6656 x 4096), from 589 rows: 588 238.2 / 251.3, 640 267.6 / 253.4, 8192 2692.8 / 2208.8.
+# - mlp down (6656 x 19968), from 769 rows: 768 1256.6 / 1294.1, 832 1456.6 / 1263.1, 8192 13469.3 / 10262.6.
 [[blocks_decode_once]]
 types = ["Q4_K"]
 n = 39936
 k = 6656
-min_rows = 1025
+min_rows = 641
 
 [[blocks_decode_once]]
 types = ["Q4_K"]
 n = 8704
 k = 6656
-min_rows = 2049
+min_rows = 449
 
 [[blocks_decode_once]]
 types = ["Q4_K"]
 n = 6656
 k = 4096
-min_rows = 1025
+min_rows = 589
 
 [[blocks_decode_once]]
 types = ["Q4_K"]
 n = 6656
 k = 19968
-min_rows = 2049
+min_rows = 769
