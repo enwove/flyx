@@ -18,6 +18,9 @@
 //             change, the count made at load, before any decode plan.  No room for a layer no plan can give one: the
 //             options leave it fewer than top-k slots, or the last decode plan left its cold experts to other reads
 //             than the GPU's of pinned memory.
+//   subsumed: a drafter's chain no wider than its counted adaptive plan runs in that plan's graph (subsuming_drafter,
+//             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
+//             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <cstdio>
 #include <stdexcept>
@@ -320,6 +323,51 @@ void cached() {
   }
 }
 
+void subsumed() {
+  BackendOptions options;
+  options.graphs = true;
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  m.blocks.resize(6);  // blocks 0..3 run by the plans, 4 and 5 two drafters
+  m.blocks[4].emplace<DFlashBlock>();
+  m.blocks[5].emplace<DFlashBlock>();
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel, count = size_t(1) << 20;
+  auto chain = [&](flyx_plan& p, int drafter, int width) {
+    p.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, drafter, width, 0});
+    p.block.push_back(&m.blocks[size_t(drafter)]);
+    p.impl.push_back(nullptr);
+    make_round(p, &m, 4);
+    p.width = width;
+    p.has_draft = true;
+  };
+  flyx_plan adaptive{}, narrow{}, wide{}, other{};
+  chain(adaptive, 4, 7);
+  adaptive.checkpoints = {1, 3, 7};
+  chain(narrow, 4, 3);
+  chain(wide, 4, 15);
+  chain(other, 5, 3);
+  for (flyx_plan* p : {&adaptive, &narrow, &wide, &other}) {
+    plan_lowered(&m, p);
+    plan_counted(&m, p, count, m.gather_flips.load());
+  }
+  auto subsumer = [&](const flyx_plan* p) {
+    std::lock_guard<std::mutex> lock(m.graph_mu);
+    return subsuming_drafter(s, p);
+  };
+  require(subsumer(&narrow) == 4, "subsumed: a chain no wider than its drafter's adaptive plan runs in its graph");
+  require(subsumer(&wide) < 0 && subsumer(&other) < 0 && subsumer(&adaptive) < 0,
+          "subsumed: a wider chain, another drafter's and the adaptive plan run in their own");
+  require(graph_keep(s, false) == (count + 3 * heads) + 2 * (count + heads),
+          "subsumed: room for the adaptive graph (a branch a checkpoint), the wider chain and the other drafter's");
+  // Rounds that may not stop on the device run fixed widths: the narrower chain's graph, no adaptive one.
+  s.stop_graph_failed = true;
+  require(subsumer(&narrow) < 0, "subsumed: none where the rounds do not stop on the device");
+  require(graph_keep(s, false) == 3 * (count + heads), "subsumed: the three chains' room, the adaptive plan's none");
+  for (flyx_plan* p : {&adaptive, &narrow, &wide, &other}) forget_graphs(&m, p);
+}
+
 void refusals() {
   flyx_bmodel m;
   m.hidden = m.vocab = m.need.k_max = 64;
@@ -344,6 +392,7 @@ int main() {
     flipped();
     ceiling_shapes();
     cached();
+    subsumed();
     refusals();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

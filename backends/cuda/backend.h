@@ -2886,6 +2886,10 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
+// The drafter block whose adaptive graph runs flat plan p's rounds on s (a chain of its drafts no wider than a counted
+// adaptive plan of the same drafter, where s's rounds may stop on the device), -1 for none: graph_keep keeps no room
+// for p's own graph beside that one.  m->graph_mu held.
+int subsuming_drafter(const flyx_seq& s, const flyx_plan* p);
 // What the session's graphs may hold (graph_keep_parts: its own rounds' graphs, its share of a batch graph; graph_keep:
 // both), and with the pool's part beside each (graph_room: what seq_bytes counts, flyx_seq_size's graph_device and
 // graph_batch_device).

@@ -2701,13 +2701,15 @@ namespace {
 
 // The round plans whose graphs a session is to hold ahead of its first round, the likeliest first: those the model's
 // sessions ran, by how often.  Before any ran, all: the adaptive ones, the drafted trees, the lookups with the plain
-// round, the drafted chains, the widest of each first.
+// round, the drafted chains, the widest of each first.  None whose rounds run in its drafter's adaptive graph: the
+// session keeps no room for its graph (subsuming_drafter), and the prewarm stops at the first graph without room.
 std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   std::vector<std::tuple<uint64_t, int, int, flyx_plan*>> order;  // rounds, kind, width
   {
     std::lock_guard<std::mutex> lock(s->m->graph_mu);
     for (const auto& [plan, g] : s->m->round_graphs) {
       if (plan->adaptive() && !adaptive_graph::can_stop(s, plan)) continue;
+      if (subsuming_drafter(*s, plan) >= 0) continue;
       const int kind = plan->adaptive() ? 3 : plan->drafted_tree ? 2 : !plan->has_draft ? 1 : 0;
       order.emplace_back(g.rounds, kind, plan->width, const_cast<flyx_plan*>(plan));
     }

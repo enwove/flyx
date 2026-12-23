@@ -415,7 +415,28 @@ bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
   return true;
 }
 
+// Whether the session's rounds may stop on the device: an adaptive plan's graph is then its conditional graph
+// (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
+// the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
+bool may_stop_on_device(const flyx_seq& s) {
+  const flyx_bmodel* m = s.m;
+  return s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
+         !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode;
+}
+
 }  // namespace
+
+int subsuming_drafter(const flyx_seq& s, const flyx_plan* plan) {
+  if (!may_stop_on_device(s) || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty() ||
+      plan->nodes[0].kind != FLYX_NODE_DRAFT)
+    return -1;
+  const int dblk = plan->nodes[0].block;
+  for (const auto& [other, og] : s.m->round_graphs)
+    if (og.bytes && other && other->adaptive() && other->has_draft && !other->tree && !other->nodes.empty() &&
+        other->nodes[0].kind == FLYX_NODE_DRAFT && other->nodes[0].block == dblk && plan->width <= other->width)
+      return dblk;
+  return -1;
+}
 
 GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   auto* m = const_cast<flyx_bmodel*>(s.m);
@@ -464,29 +485,11 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   auto counted_bytes = [&](const flyx_plan* plan, const PlanGraph& g) -> size_t {
     return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
   };
-  // An adaptive plan's graph is its conditional graph, held only where the session's rounds may stop on the device
-  // (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
-  // the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
-  const bool may_stop_on_device = s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
-                                  !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode &&
-                                  !m->paged_any_cpu_dense_decode;
-  // When a drafter has a counted on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans
-  // for the same drafter within that width are subsumed.  With page_spill_auto off, only the adaptive graph is kept
+  // An adaptive plan's graph is held only where the session's rounds may stop on the device.  Where a drafter's adaptive
+  // graph runs a flat plan's rounds (subsuming_drafter), with page_spill_auto off only the adaptive graph is kept
   // (make_room evicts it if stopping ever stops); with page_spill_auto on, pinned mode runs the adaptive graph and
   // pageable mode evicts it for the flat plans, so a session never holds both simultaneously.
-  auto subsuming_drafter = [&](const flyx_plan* plan) -> int {
-    if (!may_stop_on_device || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty() ||
-        plan->nodes[0].kind != FLYX_NODE_DRAFT)
-      return -1;
-    const int dblk = plan->nodes[0].block;
-    for (const auto& [other, og] : m->round_graphs) {
-      if (og.bytes && other && other->adaptive() && other->has_draft && !other->tree && !other->nodes.empty() &&
-          other->nodes[0].kind == FLYX_NODE_DRAFT && other->nodes[0].block == dblk && plan->width <= other->width) {
-        return dblk;
-      }
-    }
-    return -1;
-  };
+  const bool stops_on_device = may_stop_on_device(s);
   const bool batch_ok = model_supports_batch_graphs(m);
   const bool hybrid_down = m->hybrid_down();
   size_t room = 0, batch_most = 0;
@@ -495,8 +498,8 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     // Not counted yet (nor pending its pack), a capture that failed, or an adaptive plan that cannot stop on device.
     // A plan priced at its provisional estimate subsumes none: subsuming_drafter reads real counts (og.bytes) alone.
     const size_t bytes = counted_bytes(plan, g);
-    if (!bytes || (plan->adaptive() && !may_stop_on_device)) continue;
-    const int dblk_subsumed = subsuming_drafter(plan);
+    if (!bytes || (plan->adaptive() && !stops_on_device)) continue;
+    const int dblk_subsumed = subsuming_drafter(s, plan);
     const bool batch_plan = batch_ok && plan_batch_eligible(m, plan);
     if (dblk_subsumed >= 0 && !s.page_spill_auto && !batch_plan) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
