@@ -22,9 +22,11 @@ using kv_storage::KvFormat;
 // a query is computed alone in its warp, so its bits depend neither on its pass's rows nor on where they start.
 //
 // The tiles: a tile's bytes (K and V, codes and block scales) are read by cp.async a tile ahead.  The block converts
-// K, then V, once for its warps into the one binary16 tile of its shared memory (exact); the row scales stay out of
-// it: a key's multiplies its score, a value's goes into P.  They are read from shared memory where they are used, for a
-// lane's queries and output leave few registers free.  Two such blocks fit an SM.
+// K and V once for its warps into binary16 tiles of its shared memory (exact): NVFP4's at head dim 128 into two, both
+// before the scores, the next tile's bytes read once every warp is done with the last's (two barriers a tile); the
+// others into one, V's after the softmax (four barriers; the blocks an SM holds fit only so).  The row scales stay out
+// of them: a key's multiplies its score, a value's goes into P.  They are read from shared memory where they are used,
+// for a lane's queries and output leave few registers free.
 //
 // Sum16: Q K^T and P V are summed in binary16, which GeForce tensor cores do at twice the rate of float32 sums
 // (tensor_cores_halve_f32); the sums go into float32 every 64 dims of a score and every 32 keys of an output.  Each
@@ -66,8 +68,12 @@ constexpr int kProbTop = Sum16 ? binary16_room(kKeys * tile_most<F, Sum16>()) : 
 
 template <int HD, KvFormat F>
 constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's codes, then its chunk of block scales
+// binary16 tiles: K's and V's apart (NVFP4 at head dim 128: three blocks an SM still fit), or one for both in turn
 template <int HD, KvFormat F>
-constexpr size_t kSmem = size_t(kKeys) * HD * sizeof(kv16) + size_t(2) * 2 * kKeys * (kRowBytes<HD, F> + sizeof(float));
+constexpr int kTiles = HD == 128 && F == KvFormat::nvfp4 ? 2 : 1;
+template <int HD, KvFormat F>
+constexpr size_t kSmem = size_t(kTiles<HD, F>) * kKeys * HD * sizeof(kv16) +
+                         size_t(2) * 2 * kKeys * (kRowBytes<HD, F> + sizeof(float));
 
 __device__ __forceinline__ float pow2_f32(int e) { return __int_as_float((e + 127) << 23); }
 // 2^e for e <= 0, subnormal results too.
@@ -124,8 +130,9 @@ __global__ void __launch_bounds__(32 * kWarps)
   constexpr int ROW = HD * int(sizeof(kv16));  // bytes of a tile's row, its 16-byte chunks swizzled by row & 7
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* const tile = smem;
-  unsigned char* const raw = smem + size_t(kKeys) * ROW;  // [2 buffers][K, V][kKeys][RS]
+  constexpr bool APART = kTiles<HD, F> == 2;  // V's tile beside K's
+  unsigned char* const tile = smem;             // K's, then (one tile) V's
+  unsigned char* const raw = smem + size_t(kTiles<HD, F>) * kKeys * ROW;  // [2 buffers][K, V][kKeys][RS]
   auto row_scales = reinterpret_cast<float (*)[2][kKeys]>(raw + size_t(2) * 2 * kKeys * RS);  // [buffer][K, V][key]
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int group = nh / nkv, kvh = blockIdx.x;
@@ -191,7 +198,7 @@ __global__ void __launch_bounds__(32 * kWarps)
       uint32_t w[8];
       if constexpr (NV) convert16<F, Sum16>(src + 8 * b, src[HD / 2 + (scales_at & 15) + b], w);
       else convert16<F, Sum16>(src + 16 * b, 0, w);
-      unsigned char* to = tile + size_t(r) * ROW;
+      unsigned char* to = tile + (APART && v ? size_t(kKeys) * ROW : 0) + size_t(r) * ROW;
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b) ^ (r & 7))) = make_uint4(w[0], w[1], w[2], w[3]);
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b + 1) ^ (r & 7))) = make_uint4(w[4], w[5], w[6], w[7]);
     }
@@ -259,14 +266,22 @@ __global__ void __launch_bounds__(32 * kWarps)
   const uint32_t tile_s = static_cast<uint32_t>(__cvta_generic_to_shared(tile));
   for (int k0 = key0; k0 < kwin; k0 += kKeys) {
     const int buf = (k0 - key0) / kKeys & 1;
-    if (k0 + kKeys < kwin) {
-      load(buf ^ 1, k0 + kKeys);  // the tile before is converted: its buffer is free
-      cp_async_wait<1>();
-    } else {
+    if constexpr (APART) {
       cp_async_wait<0>();
+      __syncthreads();  // the tile is in; every warp is done with the tile before (its row scales too) and the tiles
+      if (k0 + kKeys < kwin) load(buf ^ 1, k0 + kKeys);
+      convert(buf, 0);
+      convert(buf, 1);
+    } else {
+      if (k0 + kKeys < kwin) {
+        load(buf ^ 1, k0 + kKeys);  // the tile before is converted: its buffer is free
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      __syncthreads();
+      convert(buf, 0);
     }
-    __syncthreads();
-    convert(buf, 0);
     __syncthreads();
     const bool sees = row0 < rows && base + min(row1, rows - 1) >= k0;  // some query of the warp a key of the tile
     uint32_t pa[2][4];
@@ -373,11 +388,14 @@ __global__ void __launch_bounds__(32 * kWarps)
         pa[i][3] = pack_f16(s[2 * i + 1][2], s[2 * i + 1][3]);
       }
     }
-    __syncthreads();
-    convert(buf, 1);
-    __syncthreads();
+    if constexpr (!APART) {
+      __syncthreads();
+      convert(buf, 1);
+      __syncthreads();
+    }
     if (sees) {
-      const uint32_t row = tile_s + (lane & 15) * ROW, swizzle = 16u * ((lane >> 4) ^ (lane & 7));
+      const uint32_t row = tile_s + (APART ? kKeys * ROW : 0) + (lane & 15) * ROW,
+                     swizzle = 16u * ((lane >> 4) ^ (lane & 7));
 #pragma unroll
       for (int n = 0; n < NT; n += 2) {  // value columns 8 n to 8 n + 15
         uint32_t c[2][2] = {{0u, 0u}, {0u, 0u}};
