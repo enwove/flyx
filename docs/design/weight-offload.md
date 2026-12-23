@@ -305,13 +305,12 @@ still moves experts within a reply where its own price says the move pays: the m
 plus what the publishes of the moves before it cost past their copies (`exec::PublishOverhead`, the engine's, so a
 reply's first move is priced on the replies before it: a publish that unmaps and maps granules costs seconds on a
 large model where its copies cost a fraction of one). With the decode expert cache on the rent is 0, the rounds
-bringing in the experts they route to. A longer prompt or a position past the layout's K/V bucket solves and
-publishes as before (a session the layout was not walked for joins it, below). So does a prompt on a decode layout
-that leaves a weight where a
-pass would not read it as the rounds do: experts or dense layers the CPU computes, dense layers streamed through the
-decode dense ring, which serves rounds alone. A prompt's own layout streams such weights through its arena. The
-planner checks the bound layout's placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under such a layout.
-The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
+bringing in the experts they route to. A longer prompt or a position past the layout's K/V bucket solves and publishes
+its own layout (a session the layout was not walked for joins it, below). So does a prompt on a decode layout that
+leaves a weight where a pass would not read it as the rounds do: experts or dense layers the CPU computes, dense layers
+streamed through the decode dense ring, which serves rounds alone. A prompt's own layout streams such weights through
+its arena. The planner checks the bound layout's placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under
+such a layout. The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
 prompt takes the bound layout only where every weight is where its own layout would put it, so a dense layer the
 rounds read in place from host memory turns away a pass wider than a round (`FLYX_MAX_ROWS` rows), which would read it
 once per tile of rows where its own layout streams it. Cold experts the rounds read in place the pass reads in place
@@ -429,7 +428,7 @@ the walk's peaks are its own; the walk is checked against the live budgets as an
 is not bound already, the allocator publishes it as the decode home of the round after the prompt: one decode
 publish that keeps every other session's entry (the same weights, pool and layers) and binds the session's objects.
 The pass is priced as any prompt on the bound layout, the publish on its side (`bound_pass_stage.h`). Where the walk
-does not fit the budgets, or the prompt would not take the bound layout, it publishes its own layout as before. A
+does not fit the budgets, or the prompt would not take the bound layout, it solves and publishes its own layout. A
 session the layout serves already, whose walk the planner last replaced, is walked again the same way: its own walk
 is bound, so nothing is published. On Flash, a server forced to a new session for each conversation (the chat set,
 a 1K prompt of another session before each), the join publishes in 0.45 to 0.52 s (no weight moved; most of it
@@ -525,8 +524,8 @@ FLYX_DECODE_EXPERTS=400 flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --n
 ```
 
 Without the cache the layout gives its hot layers up to 400 experts, where the cache gives every layer the same part.
-With `expert_overlap=0` a latent block's missing experts are copied in line, before its experts' first GEMM; the
-default, with the copies beside the block's projections, is not measured on that card yet.
+With `expert_overlap=0`, as measured here, a latent block's missing experts are copied in line, before its experts'
+first GEMM; by default the copies run beside the block's projections.
 
 `cuda_op_test --filter expert_cache_rate` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from

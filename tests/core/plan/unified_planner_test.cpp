@@ -452,11 +452,11 @@ void test_active_state_bytes_match_reference() {
 
 // ---- walk, price_walk_pass and project_pass_walk_plan over random manifests: a digest recorded before ----
 
-// The digest of test_walk_digest's results as walk(), price_walk_pass() and project_pass_walk_plan() returned them
-// before their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim, staged-piece
-// chains); any change to what they return changes it.  Recorded again since for two changes: a detailed walk of a
-// manifest broken in two ways names a missing object before a bad range, as any other walk always did; a weight kept
-// off the device counts its host copy whether a step pulls it or none does.
+// The digest of test_walk_digest's results, what walk(), price_walk_pass() and project_pass_walk_plan() return over its
+// random manifests: their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim,
+// staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
+// detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
+// device counts its host copy whether a step pulls it or none does.
 constexpr uint64_t kWalkDigest = 0x87f6dddfb392c001ull;
 
 uint64_t mix_float(uint64_t h, double d) {

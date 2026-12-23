@@ -315,7 +315,8 @@ flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_widt
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
-# ABI 142's struct sizes, and every zeroed block keeping its old meaning (include/flyx/backend_abi.h).
+# ABI 142's struct sizes, and a block built zeroed of each extended kind meaning its kind without ABI 142's fields
+# (include/flyx/backend_abi.h).
 flyx_add_unit_test(abi_defaults_test include/flyx/abi_defaults_test.cpp)
 add_test(NAME abi_defaults COMMAND abi_defaults_test)
 flyx_add_unit_test(relu2_test ops/activation/relu2_test.cpp)

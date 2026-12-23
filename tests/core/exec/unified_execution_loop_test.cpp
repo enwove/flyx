@@ -4729,7 +4729,8 @@ void test_wide_prompt_on_bound_decode_within_its_room() {
 // A session the bound decode layout was not walked for (another context: other K/V) joins it with its first short
 // prompt: the layout walked for its objects with every weight where it is, one publish as the decode home of the round
 // after the prompt, and the prompt runs on it.  The first session stays served (nothing it holds moved), neither
-// session's later prompts or rounds publish, and where the walk does not fit the budget the prompt solves as before.
+// session's later prompts or rounds publish, and where the walk does not fit the budget the prompt solves its own
+// layout.
 void test_new_session_joins_bound_decode_layout() {
   auto model = make_synthetic_model();
   HardwareSpeeds speeds = make_test_speeds();
@@ -4819,7 +4820,7 @@ void test_new_session_joins_bound_decode_layout() {
   CHECK(loop2.prompt_on_bound_decode(work(2, 45, 40, false), &next2) && loop2.prompt_join_ms() < 0.0);
   CHECK(mock_bm.set_plan_calls == publishes + 1 && loop2.bound_layout_joins() == 1);
 
-  // A session whose walk does not fit the budget solves its prompt as before.
+  // A session whose walk does not fit the budget solves its own layout for its prompt.
   device_bytes = 64ull << 20;
   const WorkBatch first3 = work(3, 40, 1, true);
   CHECK(!loop3.prompt_on_bound_decode(work(3, 0, 40, false), &first3));

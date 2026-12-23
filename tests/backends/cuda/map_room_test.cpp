@@ -31,8 +31,8 @@ void test_reserve() {
 }
 
 // One mapping a 2 MiB granule: on Linux's default limit, with 152 other mappings (a Flash load's before its pinned
-// experts), the host pools may hold 61282 granules, 119.7 GiB, and not the 165 GB the placement asked for (82690
-// granules), which the driver refused.
+// experts), the host pools may hold 61282 granules, 119.7 GiB, and not 165 GB (82690 granules), which the driver
+// refuses.
 void test_cap_default_limit() {
   const uint64_t cap = pinned_map_cap(65530, 152, 2 * MiB);
   check(cap == (65530ull - 152 - 4096) * 2 * MiB, "the granules the limit leaves past the others and the reserve");
