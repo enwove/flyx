@@ -121,29 +121,24 @@ bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
 
 uint64_t device_need(const plan::WalkResult& w) { return plan::walk_device_need(w); }
 
-// Finds objects (ResourceObject or flyx_res_object) by key, looking first where the caller expects one: a model's
-// weights keep their ids from one of its manifests to the next, so the index is built only once that fails.
-template <class Object>
+// Finds a flat manifest's objects by key, looking first where the caller expects one: a model's weights keep their ids
+// from one of its manifests to the next, so the index is built only once that fails.
 class ObjectsByKey {
  public:
-  explicit ObjectsByKey(std::span<const Object> objects) : objects_(objects) {}
+  explicit ObjectsByKey(std::span<const flyx_res_object> objects) : objects_(objects) {}
 
   // The place of the object with `key`, or -1.
   int find(uint64_t key, int expected) {
-    if (expected >= 0 && size_t(expected) < objects_.size() && key_of(objects_[size_t(expected)]) == key)
-      return expected;
+    if (expected >= 0 && size_t(expected) < objects_.size() && objects_[size_t(expected)].key == key) return expected;
     if (!index_) {
       index_.emplace(objects_.size());
-      for (size_t i = 0; i < objects_.size(); ++i) index_->insert(key_of(objects_[i]), int(i));
+      for (size_t i = 0; i < objects_.size(); ++i) index_->insert(objects_[i].key, int(i));
     }
     return index_->find(key);
   }
 
  private:
-  static uint64_t key_of(const flyx_res_object& o) { return o.key; }
-  static uint64_t key_of(const interfaces::ResourceObject& o) { return exec::key_of(o); }
-
-  std::span<const Object> objects_;
+  std::span<const flyx_res_object> objects_;
   std::optional<plan::ManifestKeyIndex> index_;
 };
 
@@ -816,28 +811,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // The decode pool's slots on this pass's manifest, by key (ids may differ across manifests): `cur_decode_layout`
     // holds those of the weights this pass knows, `decode_slots_taken` every slot (object -1: only the decode reads it).
     plan::PoolLayout cur_decode_layout, decode_slots_taken;
-    if (decode_pool_ && !decode_pool_->slots.empty()) {
-      ObjectsByKey<interfaces::ResourceObject> by_key(manifest.objects);
-      cur_decode_layout.slots.reserve(decode_pool_->slots.size());
-      decode_slots_taken.slots.reserve(decode_pool_->slots.size());
-      uint64_t prev_end = 0;
-      for (const DecodePool::Slot& s : decode_pool_->slots) {
-        int id = by_key.find(s.key, s.object);
-        if (id >= 0) {
-          const auto& o = manifest.objects[size_t(id)];
-          if (!is_weight_kind(o.kind) || o.bytes == 0 || o.bytes != s.bytes || s.offset < prev_end) id = -1;
-        }
-        decode_slots_taken.slots.push_back({id, s.offset, s.bytes, s.dual_copy});
-        if (id < 0) continue;
-        cur_decode_layout.slots.push_back(decode_slots_taken.slots.back());
-        prev_end = s.offset + s.bytes;
-        if (s.dual_copy) {
-          cur_decode_layout.dual_copy_bytes += s.bytes;
-          cur_decode_layout.dual_copy_boundary = prev_end;
-        }
-      }
-      cur_decode_layout.end_bytes = prev_end;
-    }
+    if (decode_pool_) plan::bound_pool_on(manifest, *decode_pool_, &cur_decode_layout, &decode_slots_taken);
 
     plan::StreamArenaOptions arena_opt;
     arena_opt.object_kind_mask = req.active_classes_mask;
@@ -874,7 +848,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     plan::PoolLayout active_pool_layout;
-    const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_ ? decode_pool_->end_bytes : 0);
+    const uint64_t prev_end = decode_slots_taken.end_bytes;  // the decode pool's end, or its last known slot's
     const uint64_t floor_aligned = p.phase == 0
         ? (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1)
         : 0;
@@ -1225,7 +1199,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
       if (sets_last_decode) {
         std::shared_ptr<DecodePool> reconciled_pool;
-        ObjectsByKey<flyx_res_object> by_key(entry->flat.objects);
+        ObjectsByKey by_key(entry->flat.objects);
         for (size_t i = 0; i < next_decode_pool->slots.size(); ++i) {
           const DecodePool::Slot& s = next_decode_pool->slots[i];
           const int id = by_key.find(s.key, s.object);
