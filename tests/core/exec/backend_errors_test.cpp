@@ -40,7 +40,7 @@ int main() {
   expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
                ": no NVIDIA driver found");
 
-  // An ABI-143 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
+  // An ABI-144 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
   flyx_backend_api no_prefill_ex{};
   no_prefill_ex.abi_version = FLYX_BACKEND_ABI_VERSION;
   no_prefill_ex.struct_size = sizeof(no_prefill_ex);
@@ -49,13 +49,25 @@ int main() {
   flyx_test_delegate(&no_prefill_ex);
   expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
                ": backend does not provide prefill_ex");
+
+  // An ABI-144 backend that provides prefill_ex but omits read_logprobs or score_head is also rejected cleanly.
+  flyx_backend_api no_logprobs = no_prefill_ex;
+  no_logprobs.prefill_ex = [](flyx_plan*, flyx_seq*, const flyx_prefill_input*, const flyx_gen_params*) { return 0; };
+  flyx_test_delegate(&no_logprobs);
+  expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
+               ": backend does not provide read_logprobs/score_head");
   flyx_test_delegate(nullptr);
 
-  // Built-in backends apply the same prefill_ex requirement after probe succeeds.
+  // Built-in backends apply the same prefill_ex and read_logprobs/score_head requirements after probe succeeds.
   static flyx_backend_api builtin_no_prefill_ex = no_prefill_ex;
   register_builtin_backend("no-prefill-ex", []() -> const flyx_backend_api* { return &builtin_no_prefill_ex; });
   opt.backend = "no-prefill-ex";
   expect_error("no usable backend\n  built-in no-prefill-ex: backend does not provide prefill_ex");
+
+  static flyx_backend_api builtin_no_logprobs = no_logprobs;
+  register_builtin_backend("no-logprobs", []() -> const flyx_backend_api* { return &builtin_no_logprobs; });
+  opt.backend = "no-logprobs";
+  expect_error("no usable backend\n  built-in no-logprobs: backend does not provide read_logprobs/score_head");
 
   const auto tmp = fs::temp_directory_path() / ("flyx-backend-errors-" + std::to_string(os::process_id()));
   fs::create_directories(tmp / "bin");

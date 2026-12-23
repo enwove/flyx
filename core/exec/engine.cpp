@@ -366,6 +366,11 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
           if (want.empty() && n == names.front()) return unusable(n);
           continue;
         }
+        if (!api->read_logprobs || !api->score_head) {
+          tried += "\n  built-in " + n + ": backend does not provide read_logprobs/score_head";
+          if (want.empty() && n == names.front()) return unusable(n);
+          continue;
+        }
         *out_lib = nullptr;
         *out_api = api;
         *out_info = info;
@@ -400,6 +405,10 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       }
       if (!api->prefill_ex) {
         failures += "\n  " + path + ": backend does not provide prefill_ex";
+        continue;
+      }
+      if (!api->read_logprobs || !api->score_head) {
+        failures += "\n  " + path + ": backend does not provide read_logprobs/score_head";
         continue;
       }
       *out_lib = std::move(lib);

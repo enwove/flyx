@@ -314,6 +314,9 @@ struct RefSeq {
   std::unordered_map<int, const float*> embed_override;
   const int32_t* pos_3d = nullptr;
   const flyx_activation_capture* capture = nullptr;  // ABI 143: active during prefill_ex only
+  const flyx_score_spec* score = nullptr;            // ABI 144: active during prefill_ex only
+  std::vector<flyx_token_logprob> row_logprobs;      // per-row logprobs from head_rows / head_sample_one
+  std::unordered_map<uint64_t, std::vector<flyx_token_logprob>> ring_logprobs;  // keyed by seq_no (bounded)
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
   Vec pli;  // ABI 91: the pass's per-layer inputs (FLYX_BLOCK_PER_LAYER_INPUT), rows x layers x dim
@@ -357,6 +360,7 @@ void reset_state(RefSeq* s) {
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
   s->stopped = false;
+  s->ring_logprobs.clear();
 }
 
 // What an embedding multiplies each row by (flyx_embed_block.scale, 0: 1).
@@ -1330,6 +1334,18 @@ void scale_and_cap(const flyx_head_block& B, double* logits, int V) {
   }
 }
 
+// Keep only recent seq_nos in ring_logprobs so long-lived sessions never accumulate unbounded memory.
+void record_ring_logprobs(RefSeq* s, uint64_t seq_no, std::vector<flyx_token_logprob> lps) {
+  s->ring_logprobs[seq_no] = std::move(lps);
+  constexpr uint64_t kKeep = 16;
+  if (s->ring_logprobs.size() > kKeep) {
+    for (auto it = s->ring_logprobs.begin(); it != s->ring_logprobs.end();) {
+      if (it->first + kKeep <= seq_no) it = s->ring_logprobs.erase(it);
+      else ++it;
+    }
+  }
+}
+
 // Evaluate a single post-norm pre-head hidden vector through the output head and sampler.
 int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, int dst_row, int64_t sample_pos) {
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
@@ -1339,23 +1355,36 @@ int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, i
   scale_and_cap(B, logits.data(), V);
   if (s->head_logits.size() < size_t(dst_row + 1) * V) s->head_logits.resize(size_t(dst_row + 1) * V);
   std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(dst_row) * V);
-  std::vector<int> counts;
+  const double* eval = logits.data();
+  Vec pen_logits;
   if (penalized(s->gen)) {
-    counts = s->counts;
-    counts.resize(size_t(V), 0);
+    pen_logits = logits;
+    const int n_cnt = std::min(V, int(s->counts.size()));
+    for (int v = 0; v < n_cnt; ++v)
+      if (s->counts[size_t(v)] > 0)
+        pen_logits[size_t(v)] -=
+            penalty(double(s->gen.presence_penalty), double(s->gen.frequency_penalty), s->counts[size_t(v)]);
+    eval = pen_logits.data();
   }
-  return sample_token(logits.data(), V, s->gen, sample_pos, s->gen.mask, counts.empty() ? nullptr : counts.data());
+  const int32_t chosen = sample_token(eval, V, s->gen, sample_pos, s->gen.mask, nullptr);
+  if (s->gen.want_logprobs) {
+    if (s->row_logprobs.size() <= size_t(dst_row)) s->row_logprobs.resize(size_t(dst_row + 1));
+    logprobs_ref(eval, V, chosen, s->gen.top_logprobs, &s->row_logprobs[size_t(dst_row)]);
+  }
+  return chosen;
 }
 
 // round: rows after the first read drafts, which count as the reply for the rows after them.
 void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) {
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
-  Vec hn(H), logits(V);
+  Vec hn(H), logits(V), pen_logits;
   std::vector<int> counts;
   if (penalized(s->gen)) {
     counts = s->counts;
     counts.resize(size_t(V), 0);
+    pen_logits.resize(size_t(V));
   }
+  if (s->gen.want_logprobs && int(s->row_logprobs.size()) < r1) s->row_logprobs.resize(size_t(r1));
   for (int r = r0; r < r1; ++r) {
     norm(s->m, B.norm, &s->x[size_t(r) * H], H, hn.data());
     lin(s->m, B.w, hn.data(), 1, H, V, logits.data(), r1 - r0);
@@ -1364,9 +1393,20 @@ void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) 
     if (s->head_logits.size() < size_t(r + 1) * V) s->head_logits.resize(size_t(r + 1) * V);
     std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(r) * V);
     if (round && r > 0 && !counts.empty()) ++counts[size_t(s->drafts[size_t(r) - 1])];
+    const double* eval = logits.data();
+    if (!counts.empty()) {
+      pen_logits = logits;
+      for (int v = 0; v < V; ++v)
+        if (counts[size_t(v)] > 0)
+          pen_logits[size_t(v)] -=
+              penalty(double(s->gen.presence_penalty), double(s->gen.frequency_penalty), counts[size_t(v)]);
+      eval = pen_logits.data();
+    }
     // The first row the head chooses is the token this call emits first: the mask applies there only.
-    s->choice[r] = sample_token(logits.data(), V, s->gen, int64_t(s->start) + r + 1, r == r0 ? s->gen.mask : nullptr,
-                                counts.empty() ? nullptr : counts.data());
+    s->choice[r] =
+        sample_token(eval, V, s->gen, int64_t(s->start) + r + 1, r == r0 ? s->gen.mask : nullptr, nullptr);
+    if (s->gen.want_logprobs)
+      logprobs_ref(eval, V, s->choice[r], s->gen.top_logprobs, &s->row_logprobs[size_t(r)]);
   }
 }
 
@@ -2267,6 +2307,10 @@ void accept(RefSeq* s, int width) {
   r.stopped = s->stopped;
   r.position = s->position;
   s->ring.push_back(r);
+  if (g.want_logprobs && int(s->row_logprobs.size()) >= n + 1) {
+    record_ring_logprobs(s, r.seq_no,
+                         std::vector<flyx_token_logprob>(s->row_logprobs.begin(), s->row_logprobs.begin() + n + 1));
+  }
 }
 
 // New state = old slot state advanced by `rows` replayed rows, for every GDN and SHORTCONV state.
@@ -2373,8 +2417,9 @@ void run_nodes(RefPlan* p, RefSeq* s) {
     const auto t0 = std::chrono::steady_clock::now();
     switch (n.kind) {
       case FLYX_NODE_RUN:
-        // a prefill pass that samples nothing skips the blocks only the head reads (unless capturing activations)
-        if ((n.arg1 & FLYX_RUN_SAMPLED) && p->phase == FLYX_PHASE_PREFILL && !s->sample_last && !s->capture) {
+        // a prefill pass that samples nothing skips the blocks only the head reads (unless capturing or scoring)
+        if ((n.arg1 & FLYX_RUN_SAMPLED) && p->phase == FLYX_PHASE_PREFILL && !s->sample_last && !s->capture &&
+            !s->score) {
           skipped = true;
           break;
         }
@@ -2403,9 +2448,24 @@ void run_nodes(RefPlan* p, RefSeq* s) {
           case FLYX_BLOCK_MOE: moe_ffn(s, b->moe, p->phase == FLYX_PHASE_ROUND); break;
           case FLYX_BLOCK_HEAD:
             if (n.arg0) {
+              const int Hh = b->head.hidden;
+              const int Vh = b->head.vocab_out > 0 ? b->head.vocab_out : b->head.vocab;
+              if (s->score) {
+                Vec shn(static_cast<size_t>(Hh));
+                Vec slog(static_cast<size_t>(Vh));
+                for (int sr = 0; sr < s->rows; ++sr) {
+                  const int32_t target = s->score->targets[sr];
+                  if (target < 0) continue;
+                  norm(s->m, b->head.norm, &s->x[size_t(sr) * size_t(Hh)], Hh, shn.data());
+                  lin(s->m, b->head.w, shn.data(), 1, Hh, Vh, slog.data(), 1);
+                  lora(s->m, b->head.lora, shn.data(), 1, Hh, Vh, slog.data());
+                  scale_and_cap(b->head, slog.data(), Vh);
+                  logprobs_ref(slog.data(), Vh, target, s->score->top_logprobs, &s->score->out[sr]);
+                }
+              }
               const int r = s->rows - 1;
-              s->head_h.resize(size_t(b->head.hidden));
-              norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(b->head.hidden)], b->head.hidden, s->head_h.data());
+              s->head_h.resize(size_t(Hh));
+              norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(Hh)], Hh, s->head_h.data());
               // replay_head's pre-head vector: none from a pass that skipped blocks, whose row is not the head's input
               if (!skipped) s->head_pos = s->start + s->rows;
               if (s->sample_last)
@@ -3271,6 +3331,23 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
     return fail("prefill_ex: invalid external embeddings");
   std::string cap_err;
   if (!validate_capture(s->m, in->capture, &cap_err)) return fail(cap_err);
+  if (in->score) {
+    if (!in->score->targets || !in->score->out) return fail("prefill_ex: score requires non-null targets and out");
+    if (in->score->top_logprobs < 0 || in->score->top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+      return fail("prefill_ex: score top_logprobs out of range");
+    int head_vocab = s->m->vocab;
+    for (const flyx_node& nd : p->nodes) {
+      if (nd.kind == FLYX_NODE_RUN && nd.arg0 && s->m->block(nd.block).kind == FLYX_BLOCK_HEAD) {
+        const auto& hb = s->m->block(nd.block).head;
+        head_vocab = hb.vocab_out > 0 ? hb.vocab_out : hb.vocab;
+        break;
+      }
+    }
+    for (int32_t r = 0; r < n; ++r) {
+      const int32_t tid = in->score->targets[r];
+      if (tid < -1 || tid >= head_vocab) return fail("prefill_ex: score target token out of range");
+    }
+  }
   try {
     s->tok.assign(in->tokens, in->tokens + n);
     s->embed_override.clear();
@@ -3281,6 +3358,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
     }
     s->pos_3d = in->pos_3d;
     s->capture = (in->capture && in->capture->n_hooks > 0 && in->capture->n_positions > 0) ? in->capture : nullptr;
+    s->score = in->score;
     s->rows = n;
     s->start = s->position;
     s->sample_last = sample != nullptr;
@@ -3292,6 +3370,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
     s->head_pos = -1;
     run_nodes(p, s);
     s->capture = nullptr;
+    s->score = nullptr;
     if (in->pos_3d) {
       s->prev_pos3d[0] = in->pos_3d[size_t(n - 1) * 3 + 0];
       s->prev_pos3d[1] = in->pos_3d[size_t(n - 1) * 3 + 1];
@@ -3314,12 +3393,15 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
       r.tokens[0] = s->anchor;
       r.position = s->position;
       s->ring.push_back(r);
+      if (sample->want_logprobs && int(s->row_logprobs.size()) >= n)
+        record_ring_logprobs(s, r.seq_no, {s->row_logprobs[size_t(n - 1)]});
     }
   } catch (const std::exception& e) {
     s->head_pos = -1;
     s->embed_override.clear();
     s->pos_3d = nullptr;
     s->capture = nullptr;
+    s->score = nullptr;
     return fail(e.what());
   }
   return 0;
@@ -3772,6 +3854,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
@@ -3850,6 +3933,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   return s->position;
 }
@@ -4120,6 +4204,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   return s->position;
 }
@@ -4151,6 +4236,47 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
     r.tokens[0] = s->anchor;
     r.position = s->position;
     s->ring.push_back(r);
+    if (sample->want_logprobs && !s->row_logprobs.empty())
+      record_ring_logprobs(s, r.seq_no, {s->row_logprobs[0]});
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+  return 0;
+}
+
+int read_logprobs(flyx_seq* bs, uint64_t seq_no, flyx_token_logprob* out, int32_t cap) {
+  if (!bs || cap < 0 || (cap > 0 && !out)) return fail("read_logprobs: invalid arguments");
+  RefSeq* s = as_s(bs);
+  auto it = s->ring_logprobs.find(seq_no);
+  if (it == s->ring_logprobs.end()) return 0;
+  const int32_t n = std::min<int32_t>(int32_t(it->second.size()), cap);
+  if (n > 0) std::copy_n(it->second.data(), size_t(n), out);
+  return n;
+}
+
+int score_head(flyx_plan* bp, flyx_seq* bs, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out) {
+  if (!bp || !bs || !out) return fail("score_head: null argument");
+  RefPlan* p = as_p(bp);
+  RefSeq* s = as_s(bs);
+  if (p->phase != FLYX_PHASE_PREFILL) return fail("score_head: not a prefill plan");
+  if (top_logprobs < 0 || top_logprobs > FLYX_MAX_TOP_LOGPROBS) return fail("score_head: top_logprobs out of range");
+  if (s->head_pos <= 0 || s->head_pos != s->position || int(s->head_h.size()) != s->m->hidden) return 1;
+  const flyx_head_block* hb = nullptr;
+  for (const flyx_node& n : p->nodes) {
+    if (n.kind == FLYX_NODE_RUN && n.arg0 && s->m->block(n.block).kind == FLYX_BLOCK_HEAD) {
+      hb = &s->m->block(n.block).head;
+      break;
+    }
+  }
+  if (!hb) return 1;
+  const int H = hb->hidden, V = hb->vocab_out > 0 ? hb->vocab_out : hb->vocab;
+  if (target_id < 0 || target_id >= V) return fail("score_head: target_id out of range");
+  try {
+    Vec logits(static_cast<size_t>(V));
+    lin(s->m, hb->w, s->head_h.data(), 1, H, V, logits.data(), 1);
+    lora(s->m, hb->lora, s->head_h.data(), 1, H, V, logits.data());
+    scale_and_cap(*hb, logits.data(), V);
+    logprobs_ref(logits.data(), V, target_id, top_logprobs, out);
   } catch (const std::exception& e) {
     return fail(e.what());
   }
@@ -4354,6 +4480,8 @@ const flyx_backend_api kApi = {
     nullptr,  // prefetch_inputs: cpu_ref keeps every table and weight in host memory it reads in place
     nullptr,  // seq_commit: a sequence's memory is its own from seq_new on
     nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
+    read_logprobs,
+    score_head,
 };
 
 }  // namespace

@@ -218,6 +218,7 @@ void choose_tokens(const BatchPass& bp, const HeadBlock& h) {
     if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, on);
     choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi,
                 v.b.choice + bp.first[i], on);
+    if (ps.want_logprobs) logprobs_rows(lg, V, V, ps.rows, v.b.choice + bp.first[i], 0, s->lp_row_dev, on, s->G);
   });
 }
 

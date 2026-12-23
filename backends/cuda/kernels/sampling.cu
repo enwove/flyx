@@ -1443,6 +1443,232 @@ __global__ void k_prefill_done(DevParams* P, int n, const int* choice, int sampl
   }
 }
 
+// ---- exact logprobs + deterministic top-K (ABI 144) --------------------------------------------------
+constexpr int kLogprobsThreads = 256;
+static_assert(sizeof(flyx_token_logprob) % sizeof(uint32_t) == 0,
+              "flyx_token_logprob size must be a multiple of 4 bytes");
+constexpr int kLogprobWords = int(sizeof(flyx_token_logprob) / sizeof(uint32_t));
+
+__device__ inline bool lp_better(float va, int ia, float vb, int ib) {
+  if (ia == INT32_MAX) return false;
+  if (ib == INT32_MAX) return true;
+  const bool na = isnan(va), nb = isnan(vb);
+  if (na && nb) return ia < ib;
+  if (na != nb) return !na;
+  if (va != vb) return va > vb;
+  return ia < ib;
+}
+
+__global__ void k_logprobs_rows(const float* __restrict__ logits, int ld, int V,
+                                const int32_t* __restrict__ target_ids, int top_k_arg,
+                                flyx_token_logprob* __restrict__ out, const DevGen* G) {
+  pdl_trigger();
+  if (G && !G->want_logprobs) return;
+  const int r = int(blockIdx.x);
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int n_warps = kLogprobsThreads >> 5;
+
+  const int32_t target = target_ids ? target_ids[r] : -1;
+  if (!G && target_ids && target < 0) return;
+
+  const int raw_k = G ? G->top_logprobs : top_k_arg;
+  int K = raw_k < 0 ? 0 : raw_k;
+  if (K > FLYX_MAX_TOP_LOGPROBS) K = FLYX_MAX_TOP_LOGPROBS;
+  if (K > V) K = V;
+
+  const float* __restrict__ L = logits + size_t(r) * size_t(ld);
+
+  __shared__ float sh_f[8];
+  __shared__ int sh_has[8];
+  __shared__ float sh_v[8];
+  __shared__ int sh_i[8];
+  __shared__ float sh_lse;
+  __shared__ int sh_finite;
+  __shared__ int sh_any;
+
+  // Pass 1: exact row max (ignoring NaN unless every logit is NaN).
+  float local_max = -INFINITY;
+  int local_has = 0;
+  for (int v = tid; v < V; v += kLogprobsThreads) {
+    const float z = L[v];
+    if (!isnan(z)) {
+      if (!local_has || z > local_max) local_max = z;
+      local_has = 1;
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float om = __shfl_down_sync(0xffffffffu, local_max, o);
+    const int oh = __shfl_down_sync(0xffffffffu, local_has, o);
+    if (oh && (!local_has || om > local_max)) {
+      local_max = om;
+      local_has = 1;
+    }
+  }
+  if (lane == 0) {
+    sh_f[warp] = local_max;
+    sh_has[warp] = local_has;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float wm = lane < n_warps ? sh_f[lane] : -INFINITY;
+    int wh = lane < n_warps ? sh_has[lane] : 0;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      const float om = __shfl_down_sync(0xffffffffu, wm, o);
+      const int oh = __shfl_down_sync(0xffffffffu, wh, o);
+      if (oh && (!wh || om > wm)) {
+        wm = om;
+        wh = 1;
+      }
+    }
+    if (lane == 0) {
+      sh_f[0] = wm;
+      sh_any = wh;
+      sh_finite = (wh && isfinite(wm)) ? 1 : 0;
+    }
+  }
+  __syncthreads();
+  const float m = sh_f[0];
+  const bool any_non_nan = sh_any != 0;
+  const bool finite_m = sh_finite != 0;
+
+  // Pass 2: sum(exp(z - m)) and per-thread sorted top-K in registers (zero modification of logits).
+  float local_v[FLYX_MAX_TOP_LOGPROBS];
+  int local_i[FLYX_MAX_TOP_LOGPROBS];
+  int local_n = 0;
+  float local_sum = 0.f;
+
+  for (int v = tid; v < V; v += kLogprobsThreads) {
+    const float z = L[v];
+    if (finite_m && !isnan(z)) local_sum += expf(z - m);
+    if (K > 0) {
+      if (local_n < K) {
+        int pos = local_n++;
+        while (pos > 0 && lp_better(z, v, local_v[pos - 1], local_i[pos - 1])) {
+          local_v[pos] = local_v[pos - 1];
+          local_i[pos] = local_i[pos - 1];
+          --pos;
+        }
+        local_v[pos] = z;
+        local_i[pos] = v;
+      } else if (lp_better(z, v, local_v[K - 1], local_i[K - 1])) {
+        int pos = K - 1;
+        while (pos > 0 && lp_better(z, v, local_v[pos - 1], local_i[pos - 1])) {
+          local_v[pos] = local_v[pos - 1];
+          local_i[pos] = local_i[pos - 1];
+          --pos;
+        }
+        local_v[pos] = z;
+        local_i[pos] = v;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) local_sum += __shfl_down_sync(0xffffffffu, local_sum, o);
+  if (lane == 0) sh_f[warp] = local_sum;
+  __syncthreads();
+  if (warp == 0) {
+    float ws = lane < n_warps ? sh_f[lane] : 0.f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) ws += __shfl_down_sync(0xffffffffu, ws, o);
+    if (lane == 0) {
+      const float qnan = __int_as_float(0x7fc00000);
+      sh_lse = finite_m ? (m + logf(ws)) : (any_non_nan ? m : qnan);
+      flyx_token_logprob* dst = out + r;
+      if (target >= 0 && target < V) {
+        const float zt = L[target];
+        dst->logprob = finite_m ? (zt - sh_lse) : (any_non_nan && m == -INFINITY ? -INFINITY : qnan);
+      } else {
+        dst->logprob = 0.f;
+      }
+      dst->n_top = K;
+      for (int j = K; j < FLYX_MAX_TOP_LOGPROBS; ++j) {
+        dst->top_ids[j] = 0;
+        dst->top_logprobs[j] = 0.f;
+      }
+    }
+  }
+  __syncthreads();
+  const float lse = sh_lse;
+
+  // Pass 3: K rounds of deterministic block-wide best extraction (descending logit, ascending ID tie-break).
+  int cur = 0;
+  for (int j = 0; j < K; ++j) {
+    float bv = cur < local_n ? local_v[cur] : -INFINITY;
+    int bi = cur < local_n ? local_i[cur] : INT32_MAX;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+      if (lp_better(ov, oi, bv, bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      sh_v[warp] = bv;
+      sh_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float wv = lane < n_warps ? sh_v[lane] : -INFINITY;
+      int wi = lane < n_warps ? sh_i[lane] : INT32_MAX;
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, wv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, wi, o);
+        if (lp_better(ov, oi, wv, wi)) {
+          wv = ov;
+          wi = oi;
+        }
+      }
+      if (lane == 0) {
+        const float qnan = __int_as_float(0x7fc00000);
+        sh_i[0] = wi;
+        flyx_token_logprob* dst = out + r;
+        dst->top_ids[j] = wi;
+        dst->top_logprobs[j] = finite_m ? (wv - lse) : (any_non_nan && m == -INFINITY ? -INFINITY : qnan);
+      }
+    }
+    __syncthreads();
+    if (cur < local_n && local_i[cur] == sh_i[0]) ++cur;
+  }
+}
+
+__global__ void k_gather_accepted_logprobs(const DevParams* P, const DevGen* G, const flyx_round_result* ring_dev,
+                                           const TreeRows* tree, const flyx_token_logprob* __restrict__ row_lp,
+                                           flyx_token_logprob* __restrict__ ring_lp_dev,
+                                           flyx_token_logprob* __restrict__ ring_lp_host_dev, int stride,
+                                           int single_row) {
+  pdl_trigger();
+  if (G && !G->want_logprobs) return;
+  const size_t slot = size_t(P->seq_no % kRing);
+  const flyx_round_result* e = ring_dev + slot;
+  const int n = e->n_tokens;
+  if (n <= 0) return;
+  const int cap = n < stride ? n : stride;
+  const bool use_tree = !single_row && tree_on(tree);
+  uint32_t* dev_base = ring_lp_dev ? reinterpret_cast<uint32_t*>(ring_lp_dev + slot * size_t(stride)) : nullptr;
+  uint32_t* host_base =
+      ring_lp_host_dev ? reinterpret_cast<uint32_t*>(ring_lp_host_dev + slot * size_t(stride)) : nullptr;
+  for (int i = 0; i < cap; ++i) {
+    const int src_row = single_row ? 0 : (use_tree ? int(tree->taken[i]) : i);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(row_lp + src_row);
+    uint32_t* d_dst = dev_base ? dev_base + size_t(i) * kLogprobWords : nullptr;
+    uint32_t* h_dst = host_base ? host_base + size_t(i) * kLogprobWords : nullptr;
+    for (int w = int(threadIdx.x); w < kLogprobWords; w += int(blockDim.x)) {
+      const uint32_t v = src[w];
+      if (d_dst) d_dst[w] = v;
+      if (h_dst) h_dst[w] = v;
+    }
+  }
+  if (host_base) __threadfence_system();
+}
+
 }  // namespace
 
 void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* scratch, int* iscratch,
@@ -1524,6 +1750,21 @@ void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* ch
 void prefill_done(DevParams* P, int n, const int* choice, int sample, flyx_round_result* ring, const DevGen* G,
                   Reply reply, cudaStream_t st) {
   k_prefill_done<<<1, 1, 0, st>>>(P, n, choice, sample, ring, G, reply);
+}
+
+void logprobs_rows(const float* logits, int ld, int V, int rows, const int32_t* target_ids, int top_k,
+                   flyx_token_logprob* out, cudaStream_t st, const DevGen* G) {
+  if (rows <= 0 || V <= 0 || !logits || !out) return;
+  k_logprobs_rows<<<rows, kLogprobsThreads, 0, st>>>(logits, ld, V, target_ids, top_k, out, G);
+}
+
+void gather_accepted_logprobs(const DevParams* P, const DevGen* G, const flyx_round_result* ring_dev,
+                              const TreeRows* tree, const flyx_token_logprob* row_lp,
+                              flyx_token_logprob* ring_lp_dev, flyx_token_logprob* ring_lp_host_dev, int stride,
+                              bool single_row, cudaStream_t st) {
+  if (!P || !ring_dev || !row_lp || stride <= 0 || (!ring_lp_dev && !ring_lp_host_dev)) return;
+  k_gather_accepted_logprobs<<<1, 64, 0, st>>>(P, G, ring_dev, tree, row_lp, ring_lp_dev, ring_lp_host_dev, stride,
+                                               single_row ? 1 : 0);
 }
 
 }  // namespace flyx::cuda

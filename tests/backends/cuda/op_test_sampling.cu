@@ -1544,4 +1544,224 @@ void test_stop_decide() {
 #endif
 }
 
+// Per-row log_softmax + deterministic top-K extraction (logprobs_rows) and accepted-path gather
+// (gather_accepted_logprobs) against ops::logprobs_ref: vocab sizes 64/1024/32000, rows 1/4/16, top_k 0/1/5/20,
+// equal-logit ties (lower ID wins), -inf entries, large +/-5000 shifts, skipped target_id=-1 rows, generation mode
+// (want_logprobs=0 no-op and want_logprobs=1), 0-ULP immutability of logits, and chain/tree/single_row gather into
+// both device and mapped pinned host ring buffers.
+void test_logprobs_rows() {
+  std::printf("logprobs_rows + gather_accepted_logprobs\n");
+  seed("logprobs_rows");
+  int bad = 0;
+  double worst_lp = 0.0;
+  double worst_top = 0.0;
+  int immut_bad = 0;
+
+  const int vocabs[] = {64, 1024, 32000};
+  const int row_counts[] = {1, 4, 16};
+  const int top_ks[] = {0, 1, 5, FLYX_MAX_TOP_LOGPROBS};
+
+  for (int V : vocabs) {
+    for (int rows : row_counts) {
+      Vec lg = randv(size_t(rows) * size_t(V), 3.0);
+      // Plant edge cases across rows:
+      // Row 0: equal-logit tie across distant indices (lower ID must win).
+      lg[7] = lg[V / 2] = lg[V - 1] = 12.5;
+      // Row 1 (if present): large positive shift +5000.
+      if (rows > 1) {
+        for (int v = 0; v < V; ++v) lg[size_t(V) + size_t(v)] += 5000.0;
+      }
+      // Row 2 (if present): large negative shift -5000 and -inf entries.
+      if (rows > 2) {
+        for (int v = 0; v < V; ++v) lg[size_t(2) * size_t(V) + size_t(v)] -= 5000.0;
+        lg[size_t(2) * size_t(V) + 0] = -INFINITY;
+        lg[size_t(2) * size_t(V) + size_t(V - 1)] = -INFINITY;
+      }
+      // Round inputs to float32 before comparing against ops::logprobs_ref (exact float32 input match).
+      std::vector<float> h_logits(lg.size());
+      for (size_t i = 0; i < lg.size(); ++i) h_logits[i] = float(lg[i]);
+      float* d_logits = dev<float>(h_logits.size());
+      CK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+      std::vector<int32_t> h_targets(size_t(rows));
+      for (int r = 0; r < rows; ++r) {
+        h_targets[size_t(r)] = (r == rows - 1 && rows > 1) ? -1 : int32_t((r * 97 + 7) % V);
+      }
+      int32_t* d_targets = dev<int32_t>(size_t(rows));
+      CK(cudaMemcpy(d_targets, h_targets.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
+      flyx_token_logprob* d_out = dev<flyx_token_logprob>(size_t(rows));
+
+      for (int top_k : top_ks) {
+        // Teacher-forcing scoring mode (G == nullptr; target_ids[r] == -1 skips row).
+        CK(cudaMemset(d_out, 0x5A, size_t(rows) * sizeof(flyx_token_logprob)));
+        logprobs_rows(d_logits, V, V, rows, d_targets, top_k, d_out, 0, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<flyx_token_logprob> got(size_t(rows));
+        CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
+
+        // Verify logits are 0-ULP unmodified.
+        std::vector<float> after(h_logits.size());
+        CK(cudaMemcpy(after.data(), d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (std::memcmp(after.data(), h_logits.data(), h_logits.size() * sizeof(float)) != 0) ++immut_bad;
+
+        for (int r = 0; r < rows; ++r) {
+          if (h_targets[size_t(r)] < 0) {
+            // Skipped row must remain untouched (0x5A sentinel).
+            unsigned char sentinel = 0;
+            std::memcpy(&sentinel, &got[size_t(r)].n_top, 1);
+            if (sentinel != 0x5A) ++bad;
+            continue;
+          }
+          flyx_token_logprob ref{};
+          ops::logprobs_ref(h_logits.data() + size_t(r) * size_t(V), V, h_targets[size_t(r)], top_k, &ref);
+          const double dlp = std::fabs(double(got[size_t(r)].logprob) - double(ref.logprob));
+          worst_lp = std::max(worst_lp, dlp);
+          if (!std::isfinite(got[size_t(r)].logprob) || dlp > 1e-4) ++bad;
+          if (got[size_t(r)].n_top != ref.n_top) ++bad;
+          for (int k = 0; k < ref.n_top; ++k) {
+            if (got[size_t(r)].top_ids[k] != ref.top_ids[k]) ++bad;
+            const double dtk = std::fabs(double(got[size_t(r)].top_logprobs[k]) - double(ref.top_logprobs[k]));
+            worst_top = std::max(worst_top, dtk);
+            if (dtk > 1e-4) ++bad;
+          }
+        }
+      }
+
+      // Generation mode: DevGen* G != nullptr with want_logprobs=0 (no-op) vs want_logprobs=1.
+      {
+        std::vector<int32_t> gen_targets(size_t(rows));
+        for (int r = 0; r < rows; ++r) gen_targets[size_t(r)] = int32_t((r * 31 + 3) % V);
+        CK(cudaMemcpy(d_targets, gen_targets.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        DevGen hg{};
+        hg.want_logprobs = 0;
+        hg.top_logprobs = 5;
+        DevGen* dG = dev<DevGen>(1);
+        CK(cudaMemcpy(dG, &hg, sizeof(hg), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_out, 0x33, size_t(rows) * sizeof(flyx_token_logprob)));
+        logprobs_rows(d_logits, V, V, rows, d_targets, 0, d_out, 0, dG);
+        CK(cudaDeviceSynchronize());
+        std::vector<flyx_token_logprob> untouched(size_t(rows));
+        CK(cudaMemcpy(untouched.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+          unsigned char b = 0;
+          std::memcpy(&b, &untouched[size_t(r)].n_top, 1);
+          if (b != 0x33) ++bad;
+        }
+
+        hg.want_logprobs = 1;
+        hg.top_logprobs = 5;
+        CK(cudaMemcpy(dG, &hg, sizeof(hg), cudaMemcpyHostToDevice));
+        logprobs_rows(d_logits, V, V, rows, d_targets, 0, d_out, 0, dG);
+        CK(cudaDeviceSynchronize());
+        std::vector<flyx_token_logprob> got(size_t(rows));
+        CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+          flyx_token_logprob ref{};
+          ops::logprobs_ref(h_logits.data() + size_t(r) * size_t(V), V, gen_targets[size_t(r)], 5, &ref);
+          const double dlp = std::fabs(double(got[size_t(r)].logprob) - double(ref.logprob));
+          worst_lp = std::max(worst_lp, dlp);
+          if (dlp > 1e-4 || got[size_t(r)].n_top != ref.n_top) ++bad;
+          for (int k = 0; k < ref.n_top; ++k) {
+            if (got[size_t(r)].top_ids[k] != ref.top_ids[k]) ++bad;
+            const double dtk = std::fabs(double(got[size_t(r)].top_logprobs[k]) - double(ref.top_logprobs[k]));
+            worst_top = std::max(worst_top, dtk);
+            if (dtk > 1e-4) ++bad;
+          }
+        }
+        CK(cudaFree(dG));
+      }
+
+      CK(cudaFree(d_logits));
+      CK(cudaFree(d_targets));
+      CK(cudaFree(d_out));
+    }
+  }
+
+  // gather_accepted_logprobs: chain, tree, and single_row into device ring & mapped pinned host ring.
+  int gather_bad = 0;
+  {
+    const int stride = FLYX_MAX_WIDE_ROWS;
+    const size_t ring_elems = size_t(kRing) * size_t(stride);
+    std::vector<flyx_token_logprob> h_rows(size_t(stride));
+    for (int r = 0; r < stride; ++r) {
+      h_rows[size_t(r)] = {};
+      h_rows[size_t(r)].logprob = -0.05f * float(r + 1);
+      h_rows[size_t(r)].n_top = 3;
+      for (int k = 0; k < 3; ++k) {
+        h_rows[size_t(r)].top_ids[k] = r * 10 + k;
+        h_rows[size_t(r)].top_logprobs[k] = -0.05f * float(r + 1) - 0.1f * float(k);
+      }
+    }
+    flyx_token_logprob* d_rows = dev<flyx_token_logprob>(size_t(stride));
+    CK(cudaMemcpy(d_rows, h_rows.data(), size_t(stride) * sizeof(flyx_token_logprob), cudaMemcpyHostToDevice));
+    flyx_token_logprob* d_ring_lp = dev<flyx_token_logprob>(ring_elems);
+    flyx_token_logprob* h_ring_lp = nullptr;
+    CK(cudaHostAlloc(&h_ring_lp, ring_elems * sizeof(flyx_token_logprob), cudaHostAllocMapped));
+    flyx_token_logprob* d_ring_lp_host = nullptr;
+    CK(cudaHostGetDevicePointer(&d_ring_lp_host, h_ring_lp, 0));
+
+    DevParams* dP = dev<DevParams>(1);
+    DevGen* dG = dev<DevGen>(1);
+    flyx_round_result* d_ring = dev<flyx_round_result>(kRing);
+    TreeRows* d_tree = dev<TreeRows>(1);
+
+    DevGen hg{};
+    hg.want_logprobs = 1;
+    hg.top_logprobs = 3;
+    CK(cudaMemcpy(dG, &hg, sizeof(hg), cudaMemcpyHostToDevice));
+
+    // Mode 0: chain (rows 0, 1, 2, 3), Mode 1: tree (rows 0, 2, 5, 9), Mode 2: single_row (row 0)
+    for (int mode = 0; mode < 3; ++mode) {
+      const uint64_t seq_no = uint64_t(mode + 1);
+      const int slot = int(seq_no % kRing);
+      DevParams hp{};
+      hp.seq_no = seq_no;
+      CK(cudaMemcpy(dP, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+
+      flyx_round_result hr{};
+      hr.seq_no = seq_no;
+      hr.n_tokens = (mode == 2) ? 1 : 4;
+      CK(cudaMemcpy(d_ring + slot, &hr, sizeof(hr), cudaMemcpyHostToDevice));
+
+      TreeRows ht{};
+      ht.n = stride;
+      ht.taken[0] = 0;
+      ht.taken[1] = 2;
+      ht.taken[2] = 5;
+      ht.taken[3] = 9;
+      CK(cudaMemcpy(d_tree, &ht, sizeof(ht), cudaMemcpyHostToDevice));
+
+      gather_accepted_logprobs(dP, dG, d_ring, mode == 1 ? d_tree : nullptr, d_rows, d_ring_lp, d_ring_lp_host,
+                               stride, mode == 2, 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<flyx_token_logprob> got_dev(size_t(hr.n_tokens));
+      CK(cudaMemcpy(got_dev.data(), d_ring_lp + size_t(slot) * size_t(stride),
+                    size_t(hr.n_tokens) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
+      for (int i = 0; i < hr.n_tokens; ++i) {
+        const int src_row = (mode == 2) ? 0 : (mode == 1 ? int(ht.taken[i]) : i);
+        const flyx_token_logprob& want = h_rows[size_t(src_row)];
+        const flyx_token_logprob& got_h = h_ring_lp[size_t(slot) * size_t(stride) + size_t(i)];
+        if (std::memcmp(&got_dev[size_t(i)], &want, sizeof(flyx_token_logprob)) != 0 ||
+            std::memcmp(&got_h, &want, sizeof(flyx_token_logprob)) != 0)
+          ++gather_bad;
+      }
+    }
+
+    CK(cudaFree(d_rows));
+    CK(cudaFree(d_ring_lp));
+    CK(cudaFreeHost(h_ring_lp));
+    CK(cudaFree(dP));
+    CK(cudaFree(dG));
+    CK(cudaFree(d_ring));
+    CK(cudaFree(d_tree));
+  }
+
+  const bool ok = bad == 0 && immut_bad == 0 && gather_bad == 0;
+  std::printf("  %-4s logprobs_rows (worst_lp=%.2e worst_top=%.2e, immut_bad=%d, gather_bad=%d, bad=%d)\n",
+              ok ? "ok" : "FAIL", worst_lp, worst_top, immut_bad, gather_bad, bad);
+  g_fail += !ok;
+}
+
 }  // namespace flyx::optest

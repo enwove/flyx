@@ -551,9 +551,9 @@ namespace {
 bool keeps_context_row(const flyx_seq* s) { return s->ring_snap && s->pass_snap > s->position; }
 
 // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless a drafter's ring
-// keeps a row of it or activation capture is active.
+// keeps a row of it, activation capture is active, or teacher-forcing scoring is active.
 bool skipped_node(const Pass& ps, size_t i) {
-  if (ps.capture) return false;
+  if (ps.capture || ps.score) return false;
   const flyx_node& nd = ps.p->nodes[i];
   return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
          !keeps_context_row(ps.s);
@@ -572,7 +572,7 @@ constexpr int kSampledRows = FLYX_MAX_ROWS + 1;
 std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
   const flyx_seq* s = ps.s;
   const flyx_bmodel* m = s->m;
-  if (ps.round || !ps.sample_last || ps.capture || ps.rows <= kSampledRows || ps.sub >= 0 || ps.batch ||
+  if (ps.round || !ps.sample_last || ps.capture || ps.score || ps.rows <= kSampledRows || ps.sub >= 0 || ps.batch ||
       keeps_context_row(s) || !m->opt.sampled_last || m->need.max_bank > 0 || m->need.hc_streams > 0 ||
       residual16_pass(ps))
     return {};
@@ -923,7 +923,7 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
       for (size_t i = sp.begin; i < sp.end; ++i) {
         if ((last_row_head(ps.p->nodes[i], ps.p->block[i]) ||
              (skip_collapse && head_hc_collapse(ps.p->nodes[i], ps.p->block[i]))) &&
-            j + 1 != subs)
+            j + 1 != subs && !sub[size_t(j)].score)
           continue;
         const int rows = node_rows(taps, ps.p->nodes[i], ps.p->block[i], first[size_t(j)], sub[size_t(j)].rows);
         if (rows <= 0) continue;  // a context before its tap window's rows
@@ -1362,6 +1362,8 @@ void forward_layer_major(const Pass& ps) {
   } restore{s, pos0, snap, P0};
   std::vector<ResState> res(static_cast<size_t>(subs));
   std::vector<Pass> sub(static_cast<size_t>(subs), ps);
+  std::vector<ScoreRun> sub_score(static_cast<size_t>(subs));
+  bool score_before_last = false;
   for (int j = 0; j < subs; ++j) {
     Pass& q = sub[size_t(j)];
     q.rows = first[size_t(j) + 1] - first[size_t(j)];
@@ -1373,6 +1375,22 @@ void forward_layer_major(const Pass& ps) {
     q.enclosing_rows = ps.rows;
     q.enclosing_position = pos0;
     q.embed_lo = nullptr;
+    q.score = nullptr;
+    if (ps.score && ps.score->targets_host) {
+      bool any_active = false;
+      for (int r = 0; r < q.rows; ++r) {
+        if (ps.score->targets_host[first[size_t(j)] + r] >= 0) {
+          any_active = true;
+          break;
+        }
+      }
+      if (any_active) {
+        sub_score[size_t(j)] = {ps.score->targets_host + first[size_t(j)], ps.score->targets_dev + first[size_t(j)],
+                                ps.score->out_dev + first[size_t(j)], q.rows, ps.score->top_logprobs};
+        q.score = &sub_score[size_t(j)];
+        if (j + 1 != subs) score_before_last = true;
+      }
+    }
     if (ps.embed_lo) {
       const int lo = ps.embed_lo[j], hi = ps.embed_lo[j + 1];
       q.n_embeds = hi - lo;
@@ -1389,8 +1407,9 @@ void forward_layer_major(const Pass& ps) {
   // a kernel: a refusal starts nothing (PagedPassScope::admit).
   auto* bm = const_cast<flyx_bmodel*>(m);
   // Manifest multi-slice offsets follow slice_rows(rows, sub_rows) from row 0; an unaligned follow-up turn shifts
-  // slice boundaries, so fall back to direct fixed-VA mapping when pos0 is not alignment-aligned on subs > 1.
-  const bool aligned_slices = (subs <= 1) || (pos0 % lm.alignment == 0);
+  // slice boundaries, so fall back to direct fixed-VA mapping when pos0 is not alignment-aligned on subs > 1
+  // (or when earlier sub-passes run scored HeadBlock slices beyond the manifest's last-slice-only HEAD step).
+  const bool aligned_slices = (subs <= 1) || (pos0 % lm.alignment == 0 && !score_before_last);
   // The pass's feature taps and the rows they hold (its admission's plan's, decided the same way ahead of it).
   const PagedTapWindow taps =
       paged_tap_window(m, s, ps.p, ps.rows,
@@ -1448,11 +1467,11 @@ void forward_layer_major(const Pass& ps) {
     if (sp_idx >= 0) {
       if (node_rows(taps, nd, blk, first[size_t(j)], sub[size_t(j)].rows) <= 0) return false;
       if ((last_row_head(nd, blk) || (span_skip_collapse[size_t(sp_idx)] && head_hc_collapse(nd, blk))) &&
-          j + 1 != subs)
+          j + 1 != subs && !sub[size_t(j)].score)
         return false;
       return true;
     }
-    return !(last_row_head(nd, blk) && j + 1 != subs);
+    return !(last_row_head(nd, blk) && j + 1 != subs && !sub[size_t(j)].score);
   };
   // Ahead of node i of sub-pass j: before_node, told the node that sub-pass runs next in the node's step
   // (allow_same_span), or the HC SCATTER's next mix that takes its deferred scatter (next_fused, no step between).
@@ -1476,7 +1495,8 @@ void forward_layer_major(const Pass& ps) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
     const int flushed_kv = pageable ? kv_of(i) : -1;
-    for (int j = last_row_head(nd, blk) ? subs - 1 : 0; j < subs; ++j) {
+    for (int j = (last_row_head(nd, blk) && !score_before_last) ? subs - 1 : 0; j < subs; ++j) {
+      if (last_row_head(nd, blk) && j + 1 != subs && !sub[size_t(j)].score) continue;
       at(j);
       Pass& cur = sub[size_t(j)];
       const NodeOp op = node_op(m, nd, blk, cur.rows, ps.rows);
@@ -1694,14 +1714,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         head(ps, std::get<HeadBlock>(*b), false);
       } else {
         const auto& hb = std::get<HeadBlock>(*b);
+        if (ps.score) head_score(ps, hb);
         if (ps.sample_last) {
           head(ps, hb, true);
           const float* head_src = (!hb.norm.w && !residual16(ps)) ? (rv.b.x + size_t(ps.rows - 1) * hb.hidden) : rv.b.h;
           CK(cudaMemcpyAsync(s->head_h, head_src, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-        } else {
+          s->head_captured = true;
+        } else if (ps.sub < 0 || ps.sub + 1 == ps.subs) {
           head_norm(hb, rv, ps.rows - 1, 1, s->head_h, residual16(ps));
+          s->head_captured = true;
         }
-        s->head_captured = true;
       }
       break;
     case FLYX_NODE_TAP: {
@@ -1782,9 +1804,15 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         accept_tree(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply,
                     ps.p->tree ? s->tree : nullptr, !ps.relaxed ? nullptr : wide ? s->child_z : rv.logits,
                     wide ? 0 : s->m->vocab, s->accept_stats, st, dp, dm);
+        if (ps.want_logprobs)
+          gather_accepted_logprobs(s->P, s->G, s->ring_dev, ps.p->tree ? s->tree : nullptr, s->lp_row_dev,
+                                   s->lp_ring_dev, s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);
         if (ps.p->tree) compact_path(ps);
       } else {
         accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm);
+        if (ps.want_logprobs)
+          gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev,
+                                   s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);
       }
       break;
     }

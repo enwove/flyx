@@ -243,6 +243,19 @@ typedef struct {
   uint32_t wake_ns, row_transfer_ns, serial_ns;
 } flyx_cold_split;
 
+/* Per-token log-probability and top-K alternatives (ABI 144, shared with flyx.h and CUDA kernels).
+ * top_ids[0..n_top) are sorted descending by top_logprobs with deterministic lower-ID tie-breaking. */
+#ifndef FLYX_TOKEN_LOGPROB_DEFINED
+#define FLYX_TOKEN_LOGPROB_DEFINED
+#define FLYX_MAX_TOP_LOGPROBS 20
+typedef struct {
+  float logprob;                            /* exact log_softmax of chosen/target token */
+  int32_t n_top;                            /* 0..FLYX_MAX_TOP_LOGPROBS */
+  int32_t top_ids[FLYX_MAX_TOP_LOGPROBS];   /* sorted descending by logprob, ties broken by lower token id */
+  float top_logprobs[FLYX_MAX_TOP_LOGPROBS];
+} flyx_token_logprob;
+#endif /* FLYX_TOKEN_LOGPROB_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

@@ -5760,6 +5760,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
       if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(lg, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
                   rv.b.choice + a, st, tree, a);  // the mask is the round's first row's
+      if (ps.want_logprobs) logprobs_rows(lg, V, V, k, rv.b.choice + a, 0, s->lp_row_dev + a, st, s->G);
       if (ps.relaxed) {
         row_stats(lg, V, V, k, s->G, s->accept_stats + 3 * a, st);
         child_logits(lg, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
@@ -5778,7 +5779,42 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   if (ps.pen) penalize_rows(rv.logits, V, V, n, s->G, s->reply, ps.round ? s->drafts : nullptr, st, tree);
   // Row r of the logits picks the token at position P->position + r0 + 1 + r.
   choose_rows(rv.logits, V, V, n, s->P, r0 + 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, st, tree);
+  if (ps.want_logprobs) logprobs_rows(rv.logits, V, V, n, rv.b.choice, 0, s->lp_row_dev, st, s->G);
   if (ps.relaxed) row_stats(rv.logits, V, V, n, s->G, s->accept_stats, st);
+}
+
+void head_score(const Pass& ps, const HeadBlock& h) {
+  if (!ps.score || !ps.score->targets_host || !ps.score->targets_dev || !ps.score->out_dev) return;
+  auto* s = ps.s;
+  const int V = h.vocab;
+  cudaStream_t st = ps.v.L.st;
+  const bool x16 = residual16(ps);
+  // Reuse the session's own 1..FLYX_MAX_ROWS buffers (s->own.h, s->own.lora, s->own.scratch, s->logits) so scoring
+  // takes 0 extra VRAM and keeps prefill_workspace / manifest step budgets untouched.
+  RowView score_rv = ps.v;
+  score_rv.b.h = s->own.h;
+  score_rv.b.lora = s->own.lora;
+  score_rv.b.lora_part = s->own.lora_part;
+  score_rv.L.scratch = &s->own.scratch;
+  score_rv.L.round_rows = false;
+  score_rv.logits = s->logits;
+  const int chunk_cap = FLYX_MAX_ROWS;
+  for (int r0 = 0; r0 < ps.rows; r0 += chunk_cap) {
+    const int k = std::min(chunk_cap, ps.rows - r0);
+    bool any_active = false;
+    for (int i = 0; i < k; ++i) {
+      if (ps.score->targets_host[r0 + i] >= 0) {
+        any_active = true;
+        break;
+      }
+    }
+    if (!any_active) continue;
+    head_logits(h, score_rv, r0, k, x16, false);
+    if (h.softcap > 0.f || h.logit_scale != 1.f)
+      softcap_rows(score_rv.logits, V, V, k, h.softcap, st, h.logit_scale);
+    logprobs_rows(score_rv.logits, V, V, k, ps.score->targets_dev + r0, ps.score->top_logprobs,
+                  ps.score->out_dev + r0, st, nullptr);
+  }
 }
 
 void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {

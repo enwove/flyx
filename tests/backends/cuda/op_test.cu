@@ -247,6 +247,7 @@ void test_sampling_family() {
   test_penalize();
   test_wide_rows_choice();
   test_select();
+  test_logprobs_rows();
 }
 
 int report_result() {
@@ -314,6 +315,7 @@ void run_shard_blocks() {
   test_sample();
   test_penalize();
   test_wide_rows_choice();
+  test_logprobs_rows();
   test_layernorm();
   test_add_bias();
   test_vact();
@@ -409,6 +411,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
+    if (std::strcmp(argv[2], "logprobs_rows") == 0) filtered_test = test_logprobs_rows;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;

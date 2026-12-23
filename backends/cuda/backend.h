@@ -1652,6 +1652,7 @@ struct flyx_seq {
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
+    bool want_logprobs = false;
   };
   std::deque<PendingOp> pending;
   std::atomic<int> write_hi{0};        // upper bound on position + in_flight_rows(); read across threads in copy_home
@@ -1756,6 +1757,28 @@ struct flyx_seq {
       capture_buf = nullptr;
       capture_buf_bytes = 0;
     }
+    if (lp_row_dev) {
+      cudaFree(lp_row_dev);
+      lp_row_dev = nullptr;
+    }
+    if (lp_ring_dev) {
+      cudaFree(lp_ring_dev);
+      lp_ring_dev = nullptr;
+    }
+    if (lp_ring_host) {
+      cudaFreeHost(lp_ring_host);
+      lp_ring_host = nullptr;
+      lp_ring_host_dev = nullptr;
+    }
+    if (score_targets_dev) {
+      cudaFree(score_targets_dev);
+      score_targets_dev = nullptr;
+    }
+    if (score_out_dev) {
+      cudaFree(score_out_dev);
+      score_out_dev = nullptr;
+    }
+    score_cap_rows = 0;
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
@@ -2046,6 +2069,16 @@ struct flyx_seq {
   // Lazy device staging for prefill activation capture (0 bytes when unused; freed in ~flyx_seq).
   void* capture_buf = nullptr;
   size_t capture_buf_bytes = 0;
+  // Lazy logprobs ring & prefill scoring scratch (ABI 144; 0 bytes when unused; freed in ~flyx_seq).
+  flyx_token_logprob* lp_row_dev = nullptr;
+  flyx_token_logprob* lp_ring_dev = nullptr;
+  flyx_token_logprob* lp_ring_host = nullptr;
+  flyx_token_logprob* lp_ring_host_dev = nullptr;
+  uint64_t lp_ring_seq[flyx::cuda::kRing]{};
+  int32_t lp_ring_n[flyx::cuda::kRing]{};
+  int32_t* score_targets_dev = nullptr;
+  flyx_token_logprob* score_out_dev = nullptr;
+  size_t score_cap_rows = 0;
   std::vector<flyx::cuda::QsaCtl> qsa_seen;         // their counts as qsa_collect last added them to the model's
   // The QSA caches' reuse distances since the last call, added to the model's (flyx_bmodel::qsa_reuse).
   void qsa_collect();
@@ -2377,6 +2410,14 @@ struct CaptureRun {
   }
 };
 
+struct ScoreRun {
+  const int32_t* targets_host = nullptr;  // [rows] host targets (-1 = skip row)
+  const int32_t* targets_dev = nullptr;   // [rows] device targets
+  flyx_token_logprob* out_dev = nullptr;  // [rows] device output
+  int rows = 0;
+  int top_logprobs = 0;
+};
+
 struct BatchPass;
 struct Pass {
   flyx_plan* p;
@@ -2434,6 +2475,8 @@ struct Pass {
   bool return_to_decode = false;
   uint64_t* direct_expert_epoch = nullptr;  // shared by every branch of a round graph during capture
   const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
+  const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
+  bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 144)
   int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
@@ -2628,6 +2671,9 @@ int request_boundary(flyx_seq* s, int32_t begin);
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
 // Lazy device staging for prefill activation capture (0 bytes when capture is off; freed in ~flyx_seq).
 void* ensure_capture_scratch(flyx_seq* s, size_t bytes);
+// Lazy per-session logprobs ring & teacher-forcing scoring scratch (0 bytes when unused; freed in ~flyx_seq).
+void ensure_logprobs_scratch(flyx_seq* s);
+void ensure_score_scratch(flyx_seq* s, size_t rows);
 
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
@@ -2752,6 +2798,8 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+int read_logprobs(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap);
+int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 // runtime/startup_probe.cpp (device timing & PCIe/HBM bandwidth probes)

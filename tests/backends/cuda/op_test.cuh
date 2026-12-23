@@ -468,6 +468,7 @@ void test_wide_rows_choice();
 void test_sample();
 void test_select();
 void test_stop_decide();
+void test_logprobs_rows();
 void test_dspine();
 void test_layernorm();
 void test_add_bias();

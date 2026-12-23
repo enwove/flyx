@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -98,6 +99,74 @@ inline void topk(const double* v, int n, int k, int* idx, double* val) {
     idx[i] = order[i];
     val[i] = v[order[i]];
   }
+}
+
+// Exact float64 log_softmax for target_id (if 0 <= target_id < vocab) and deterministic top-K alternatives
+// (sorted descending by logprob, ties broken by lower token ID; NaNs ordered below all non-NaN logits).
+inline void logprobs_ref(const double* logits, int vocab, int target_id, int top_k, flyx_token_logprob* out) {
+  if (!out) return;
+  *out = {};
+  if (!logits || vocab <= 0) return;
+
+  int k = top_k < 0 ? 0 : top_k;
+  if (k > FLYX_MAX_TOP_LOGPROBS) k = FLYX_MAX_TOP_LOGPROBS;
+  if (k > vocab) k = vocab;
+
+  double m = -INFINITY;
+  bool any_non_nan = false;
+  for (int v = 0; v < vocab; ++v) {
+    const double z = logits[v];
+    if (!std::isnan(z)) {
+      if (!any_non_nan || z > m) m = z;
+      any_non_nan = true;
+    }
+  }
+  const bool finite_m = any_non_nan && std::isfinite(m);
+  double lse = any_non_nan ? m : std::numeric_limits<double>::quiet_NaN();
+  if (finite_m) {
+    double sum_exp = 0.0;
+    for (int v = 0; v < vocab; ++v) {
+      const double z = logits[v];
+      if (!std::isnan(z)) sum_exp += std::exp(z - m);
+    }
+    lse = m + std::log(sum_exp);
+  }
+
+  auto to_lp = [&](double z) -> float {
+    if (finite_m) return static_cast<float>(z - lse);
+    if (any_non_nan && m == -INFINITY) return -INFINITY;
+    return std::numeric_limits<float>::quiet_NaN();
+  };
+
+  if (target_id >= 0 && target_id < vocab) out->logprob = to_lp(logits[target_id]);
+  out->n_top = k;
+  if (k > 0) {
+    std::vector<int> order(static_cast<size_t>(vocab));
+    for (int v = 0; v < vocab; ++v) order[static_cast<size_t>(v)] = v;
+    auto better = [&](int a, int b) {
+      const double za = logits[a], zb = logits[b];
+      const bool na = std::isnan(za), nb = std::isnan(zb);
+      if (na && nb) return a < b;
+      if (na != nb) return !na;
+      if (za != zb) return za > zb;
+      return a < b;
+    };
+    std::partial_sort(order.begin(), order.begin() + k, order.end(), better);
+    for (int j = 0; j < k; ++j) {
+      const int id = order[static_cast<size_t>(j)];
+      out->top_ids[j] = id;
+      out->top_logprobs[j] = to_lp(logits[id]);
+    }
+  }
+}
+
+inline void logprobs_ref(const float* logits, int vocab, int target_id, int top_k, flyx_token_logprob* out) {
+  if (!out) return;
+  *out = {};
+  if (!logits || vocab <= 0) return;
+  std::vector<double> buf(static_cast<size_t>(vocab));
+  for (int v = 0; v < vocab; ++v) buf[static_cast<size_t>(v)] = static_cast<double>(logits[v]);
+  logprobs_ref(buf.data(), vocab, target_id, top_k, out);
 }
 
 }  // namespace flyx::ops
