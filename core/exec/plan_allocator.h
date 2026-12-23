@@ -21,6 +21,16 @@
 // compiled for one, nor rides the fast path on another's binding, whatever their session_id.  A known geometry pointer
 // costs a pointer compare per prepare (no hash, no walk over its caches).  A manifest the model refused (non-empty
 // ResourceManifest::refusal) is a refused bind with its reason, never "nothing to bind".
+//
+// A prompt's passes of one width share binds, as a decode bucket's rounds do: such a pass of a prompt longer than it
+// ([AllocateRequest::prompt_begin, prompt_end), which the execution loop sets on the passes of its split's width) is
+// first bound on the manifest of the prompt's last pass of its rows on its grid (its position plus a multiple of its
+// rows), whose K/V spans hold every position the passes before it read (ManifestRequest::prompt_begin: a sliding
+// window's earlier rows too).  That bind is refused, and the pass binds its own manifest, where a K/V or state object
+// of it stays off the device, where it is over the live budgets, or where its K/V does not fit beside the pool the
+// decode left (no slot moves for it); sizes alone decide, and the prompt's later passes of that width are not tried
+// again.  Otherwise the prompt's passes of that width hit the fast path: the first maps the K/V of them all, the others
+// compile, publish and map nothing.
 #pragma once
 
 #include <atomic>
@@ -79,6 +89,10 @@ struct AllocateRequest {
   // The backend may give a decode plan an expert cache (RuntimeStateSnapshot::expert_cache): after such a plan's
   // publish the allocator asks whether it did (expert_cache_live).
   bool expert_cache = false;
+  // A prefill pass of the prompt [prompt_begin, prompt_end) whose passes of its width share binds (file comment);
+  // prompt_end 0: the pass binds its own manifest.
+  int64_t prompt_begin = 0;
+  int64_t prompt_end = 0;
   const plan::HandPlanShape& shape() const { return pass_shape ? *pass_shape : plan->shape; }
 };
 
@@ -124,6 +138,7 @@ class PlanAllocator {
   //   - Otherwise: compile (or reuse) manifest -> project_pass_walk_plan -> walk() -> StreamArena ->
   //     FlatResourcePlan, check its peaks (every prefill pass; a decode round not the planner's own), then publish
   //     through api->set_resource_plan. Any refusal before that call is PrepareFailure::rejected.
+  //   - A prefill pass of a prompt longer than it tries the prompt's shared manifest first (file comment).
   PreparedExecution prepare(const AllocateRequest& req);
 
   // Zero-publish, allocation-free check for an already-active phase=1 decode plan (matches_active). Returns true and
@@ -254,6 +269,8 @@ class PlanAllocator {
     int sub_rows = 0;
     int64_t context = 0;
     int64_t pos_begin = 0;  // kAnyPos: the entry is position-invariant
+    // A bind the passes of the prompt beginning here share (ManifestRequest::prompt_begin); -1: one pass's own.
+    int64_t prompt_begin = -1;
     uint64_t session_id = 0;
     // The request's K/V geometry (canonical, held: no ABA): it sizes the manifest, which layout_hash does not see.
     plan::KvGeometryKey kv_geometry;
@@ -308,6 +325,10 @@ class PlanAllocator {
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
+  // prepare() on one manifest: the pass's own, or (shared) the one of the prompt's last pass of its rows on its grid.
+  // `prefetched`: a prefill pass's live budgets, queried once by prepare().
+  PreparedExecution prepare_on(const AllocateRequest& req, const std::optional<plan::PrefillBudgets>* prefetched,
+                               bool shared);
   bool matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const;
   bool is_active_cache_key(const CompileKey& k) const noexcept;
   void evict_lru_if_full();
@@ -321,6 +342,16 @@ class PlanAllocator {
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   // make_key's geometry identities (make_key is const; the interner only memoizes).
   mutable plan::KvGeometryInterner kv_geometries_;
+  // The last shared bind refused (K/V or state off the device, over the live budgets, or no room beside the pool), by
+  // the manifest it was: the prompt's later passes of its rows bind their own manifests without compiling it again.
+  struct SharedBind {
+    uint64_t session_id = 0;
+    int64_t prompt_begin = -1;
+    int64_t pos_begin = 0;
+    int rows = 0;
+    bool operator==(const SharedBind&) const = default;
+  };
+  std::optional<SharedBind> refused_share_;
 
   // Bound state (valid only while active_valid_).
   bool active_valid_ = false;

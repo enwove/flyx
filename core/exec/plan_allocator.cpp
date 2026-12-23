@@ -190,7 +190,10 @@ uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape&
   return h;
 }
 
-interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+// A prefill pass's request is at its own position, or (shared) at the prompt's last pass of its rows on its grid (its
+// position plus a multiple of its rows): the same rows, and K/V spans from the prompt's first row on.
+interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p,
+                                             bool shared = false) {
   const auto& shape = req.shape();
   const bool decode = p.phase == 1;
   const int pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
@@ -235,11 +238,32 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
                                       : std::max<int64_t>(ctx - dec_rows, 0);
     mr.context = ctx;
   } else {
-    mr.pos_begin = pos0;
-    mr.context = ctx;
+    mr.pos_begin = shared ? pos0 + ((req.prompt_end - pos0) / rows - 1) * rows : pos0;
+    mr.context = shared ? std::max(ctx, req.prompt_end) : ctx;
+    if (shared) mr.prompt_begin = req.prompt_begin;
   }
   mr.kv_indexed = kv_indexed;
   return mr;
+}
+
+// Whether a prefill pass shares its prompt's bind: every row of it in a prompt of more rows.
+bool shares_prompt_bind(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+  if (p.phase != 0 || req.prompt_end <= 0) return false;
+  const interfaces::ManifestRequest own = manifest_request(req, p);
+  return req.prompt_begin <= own.pos_begin && own.pos_begin + own.rows <= req.prompt_end &&
+         req.prompt_end - req.prompt_begin > own.rows;
+}
+
+// Every K/V and state object of the manifest the walk plan keeps on the device: nothing of them is pulled, written back
+// or released by position (a position-invariant bind's condition, and a shared bind's).
+bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const plan::WalkPlan& wp) {
+  for (const auto& o : manifest.objects) {
+    const bool state = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
+                       o.kind == interfaces::ObjectKind::recurrent_state;
+    const size_t id = size_t(o.id);
+    if (state && o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
+  }
+  return true;
 }
 
 bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces::ManifestRequest& b) {
@@ -249,7 +273,7 @@ bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces
          a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
          a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
          a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
-         plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
+         a.prompt_begin == b.prompt_begin && plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
 }
 
 }  // namespace
@@ -277,6 +301,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
   h = mix(h, uint64_t(k.context));
   h = mix(h, uint64_t(k.pos_begin));
+  h = mix(h, uint64_t(k.prompt_begin));
   h = mix(h, k.session_id);
   h = mix(h, k.kv_geometry.hash);
   h = mix(h, uint64_t(uint32_t(k.expert_group)) | (uint64_t(k.active_classes_mask) << 32));
@@ -305,6 +330,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   k.sub_rows = mr.sub_rows;
   k.context = mr.context;
   k.pos_begin = mr.pos_begin;
+  k.prompt_begin = mr.prompt_begin;
   k.session_id = mr.session_id;
   k.kv_geometry = kv_geometries_.key_of(mr.kv_geometry);
   k.round_rows = mr.round_rows;
@@ -339,6 +365,7 @@ bool PlanAllocator::matches_active(const CompileKey& k, uint64_t budget, uint64_
     if (active.key.pos_begin == kAnyPos) {
       CompileKey any = k;
       any.pos_begin = kAnyPos;
+      any.prompt_begin = -1;
       if (any != active.key) return false;
     } else if (k != active.key) {
       return false;
@@ -485,6 +512,7 @@ void PlanAllocator::clear() {
   cache_.clear();
   lru_clock_ = 0;
   invalidate();
+  refused_share_.reset();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
   expert_cache_live_layers_.clear();
@@ -667,6 +695,30 @@ bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecut
 }
 
 PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
+  if (!req.plan || !req.plan->ok || !req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api))
+    return prepare_on(req, nullptr, /*shared=*/false);
+  const plan::UnifiedPlan& p = *req.plan;
+  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
+  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
+  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
+  std::optional<plan::PrefillBudgets> prefetched_budget;
+  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
+  const std::optional<plan::PrefillBudgets>* prefetched = prefetch_budget ? &prefetched_budget : nullptr;
+  if (shares_prompt_bind(req, p)) {
+    const interfaces::ManifestRequest mr = manifest_request(req, p, /*shared=*/true);
+    const SharedBind share{mr.session_id, mr.prompt_begin, mr.pos_begin, mr.rows};
+    if (refused_share_ != share) {
+      // Refused before the backend was called: nothing changed, and the pass binds its own manifest.
+      PreparedExecution shared = prepare_on(req, prefetched, /*shared=*/true);
+      if (shared.ok || shared.failure != PrepareFailure::rejected) return shared;
+      refused_share_ = share;
+    }
+  }
+  return prepare_on(req, prefetched, /*shared=*/false);
+}
+
+PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
+                                            const std::optional<plan::PrefillBudgets>* prefetched, bool shared) {
   PreparedExecution out;
   if (!req.plan || !req.plan->ok) {
     out.failure = PrepareFailure::rejected;
@@ -685,14 +737,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
 
-  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
-  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
-  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
-  std::optional<plan::PrefillBudgets> prefetched_budget;
-  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
+  const bool prefetch_budget = prefetched != nullptr;
+  const std::optional<plan::PrefillBudgets> no_budget;
+  const std::optional<plan::PrefillBudgets>& prefetched_budget = prefetched ? *prefetched : no_budget;
   const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
 
-  const interfaces::ManifestRequest mr = manifest_request(req, p);
+  const interfaces::ManifestRequest mr = manifest_request(req, p, shared);
   const CompileKey ckey = make_key(req, p, mr, carried_bytes);
   const uint64_t budget = device_limit(prefetched_budget ? prefetched_budget->device_bytes : 0,
                                         req.device_budget_ceiling_bytes);
@@ -722,6 +772,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   CompileKey any_pos_key = ckey;
   any_pos_key.pos_begin = kAnyPos;
+  any_pos_key.prompt_begin = -1;  // a position-invariant entry is every position's, a prompt's shared bind too
   auto it = cache_.find(any_pos_key);
   if (it == cache_.end()) it = cache_.find(ckey);
   // A compact walk can still fit after another session takes the room used by stationary slots.
@@ -792,6 +843,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       return out;
     }
     const plan::WalkPlan& wp = proj.wp;
+    if (shared && !keeps_state_on_device(manifest, wp)) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: the pass keeps K/V or state off the device: no shared bind";
+      return out;
+    }
     // The plan's own walk plan on the pass shape it was solved for: anything else is another layout.
     const bool own_shape = proj.source == plan::ProjectionSource::own && solved_pass_shape(p, mr);
     // The planner's decisions on its own shape keep its layout name (the steady decode fast path compares it); its
@@ -899,6 +955,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // the pool never grows past it.
     const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran
                                      : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
+    // A shared bind maps the K/V of every pass of its width at once: it is taken only where that K/V fits beside the
+    // pool the decode left, so that no slot moves for it.  Where the pool fills the card, the passes grow their K/V one
+    // by one and the pool gives way as they go.
+    if (shared && limit && hard_ceil < round_up(prev_end)) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: the prompt's K/V does not fit beside the pool: no shared bind";
+      return out;
+    }
     uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
     if (p.phase == 1) {
       // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
@@ -1025,7 +1089,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // solved against the steady decode budgets, and a steady round must not query).
     compiled.recheck_peaks = p.phase == 0 || !planners_walk;
     compiled.peaks = peak_fields(wr);
-    compiled.pos_invariant = wr.resident_spans.empty();
+    compiled.pos_invariant = wr.resident_spans.empty() && keeps_state_on_device(manifest, wp);
     for (const auto& o : manifest.objects) {
       const size_t id = size_t(o.id);
       if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
@@ -1034,11 +1098,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
             (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
         if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
         else compiled.host_read_keys.push_back(key_of(o));
-      }
-      if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
-           o.kind == interfaces::ObjectKind::recurrent_state) &&
-          o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) {
-        compiled.pos_invariant = false;
       }
     }
 
@@ -1291,7 +1350,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // The backend's own active classes bound what is known.
   if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
   CompileKey next_active_key = ckey;
-  if (entry->pos_invariant) next_active_key.pos_begin = kAnyPos;
+  if (entry->pos_invariant) {
+    next_active_key.pos_begin = kAnyPos;
+    next_active_key.prompt_begin = -1;
+  }
   // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
   // same request again would bind the same tiers, so the bound key carries the post-publish version.
   next_active_key.inputs_version = inputs_version_;

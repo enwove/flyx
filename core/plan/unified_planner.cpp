@@ -472,16 +472,6 @@ WalkSource bind_source_of(const UnifiedPlan& p, uint32_t active_classes_mask) {
   return s;
 }
 
-bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
-  return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
-         a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
-         a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
-         a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
-         a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
-         a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
-         same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
-}
-
 // The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
 // each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and decode layout

@@ -1809,7 +1809,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
       const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false),
-                                                           unified_prefill_plan_, *out);
+                                                           unified_prefill_plan_, *out, *sched.split);
       if (prep.ok) return adopt(prep);
       if (prep.failure != exec::PrepareFailure::rejected || recomputed)
         return fail(prep.error, reset, exec::is_backend_oom(prep.failure));
