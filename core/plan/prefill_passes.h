@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill pass list: where a prompt's remaining rows [begin, end) end their passes under one solved shape.  The single
 // pure function the binding (UnifiedExecutionLoop::prepare_step binds the real first pass, once) and the execution
-// (Generation::unified_prepare_prefill_pass, every later pass) share, and that pricing can walk pass by pass.
+// (Generation::next_prefill_pass, every later pass) share, and that pricing can walk pass by pass.
 //
 // The rules are the unified prefill's own: the plan's pass width, capped by --prefill-chunk and (only past the load's
 // base pass, prefill_base) by seq_limits' max_rows; every pass is longer than a round's rows as far as a fresh

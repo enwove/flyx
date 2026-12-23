@@ -563,6 +563,9 @@ int al_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const fly
   k.snap = boundary >= from && boundary < from + n ? boundary : -1;
   return 0;
 }
+int al_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  return al_prefill(p, s, in->tokens, in->n, g);  // the prompts here are text
+}
 int al_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   g_align.seqs[s].snap = -1;
   return g_align_cpu->launch(p, s, g);
@@ -637,7 +640,7 @@ void test_aligned_recurrent_and_floor(const char* model, const flyx_backend_api*
   delegated.seq_limits = al_seq_limits;
   delegated.prefill_snapshot = al_prefill_snapshot;
   delegated.prefill = al_prefill;
-  delegated.prefill_ex = nullptr;
+  delegated.prefill_ex = al_prefill_ex;
   delegated.launch = al_launch;
   delegated.launch_batch = nullptr;
   delegated.read = al_read;
