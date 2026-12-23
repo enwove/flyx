@@ -281,20 +281,19 @@ plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& wor
   return preq;
 }
 
-bool UnifiedExecutionLoop::decode_layout_bound(const plan::WorkBatch& work) const {
-  return bound() && !work.is_decode_round && ctx_.allocator->active_phase() == 1 &&
-         ctx_.allocator->has_active_decode_session(work.session_id);
-}
-
 bool UnifiedExecutionLoop::decode_layout_published(const plan::WorkBatch& work) const {
   return bound() && !work.is_decode_round && ctx_.allocator->active_phase() == 1;
+}
+
+bool UnifiedExecutionLoop::decode_layout_bound(const plan::WorkBatch& work) const {
+  return decode_layout_published(work) && ctx_.allocator->has_active_decode_session(work.session_id);
 }
 
 bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, const plan::WorkBatch* first_round) {
   prompt_join_ms_ = -1.0;
   if (!decode_layout_published(work)) return false;
   plan::PlanRequest preq = bound_request(work);
-  if (ctx_.allocator->has_active_decode_session(work.session_id) && ctx_.planner->bound_decode(preq)) return true;
+  if (decode_layout_bound(work) && ctx_.planner->bound_decode(preq)) return true;
   if (!first_round || !first_round->is_decode_round || first_round->session_id != work.session_id) return false;
   // The walk follows the host-tier facts the allocator binds a decode plan with; the layouts the published one serves
   // name the weights it holds.

@@ -544,14 +544,7 @@ void Engine::refresh_cold_layer_caps() {
 void Engine::refresh_expert_cache_layers() {
   expert_cache_layers_.clear();
   if (!expert_cache_) return;
-  std::vector<flyx_expert_cache_layer> layers;
-  uint32_t n = 0;
-  if (api_->expert_cache_layers && api_->expert_cache_layers(bm_, nullptr, 0, &n) == 0 && n > 0) {
-    layers.resize(n);
-    if (api_->expert_cache_layers(bm_, layers.data(), n, &n) != 0) n = 0;
-    layers.resize(std::min<size_t>(n, layers.size()));
-  }
-  for (const flyx_expert_cache_layer& l : layers)
+  for (const flyx_expert_cache_layer& l : exec::expert_cache_layers(*api_, bm_))
     expert_cache_layers_.push_back({l.layer, l.most_slots, l.fixed_percent});
   expert_cache_ = !expert_cache_layers_.empty();
 }

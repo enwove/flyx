@@ -21,11 +21,6 @@ using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::StepKind;
 
-struct LayerExperts {
-  int total = 0;            // routed experts the layer's groups hold
-  double prior_sum = 0.0;   // the model's routing prior over them (0: none)
-};
-
 bool is_dense(ObjectKind k) {
   return k == ObjectKind::dense_weights || k == ObjectKind::embed_weights || k == ObjectKind::head_weights;
 }
@@ -34,42 +29,20 @@ bool is_dense(ObjectKind k) {
 // a live expert cache serves its layer.
 class RoutedShares {
  public:
-  explicit RoutedShares(const DecodeRoundModel& model) : model_(model) {
-    for (const ResourceObject& o : model.manifest->objects) {
-      if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
-      LayerExperts& le = layers_[o.owner.index];
-      le.total += o.expert_count > 0 ? int(o.expert_count) : 1;
-      if (o.prior_heat > 0.0) le.prior_sum += o.prior_heat;
-    }
-  }
-  // The routed experts a layer's groups hold.
-  int total(int layer) const {
-    const auto it = layers_.find(layer);
-    return it != layers_.end() ? it->second.total : 0;
-  }
-  // Measured heat, else the model's prior, else its experts' count (the planner's share_of).
-  double share(const ResourceObject& o) const {
-    const int p = o.owner.index;
-    const auto it = layers_.find(p);
-    const int tot = it != layers_.end() ? std::max(it->second.total, 1) : 1;
-    const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
-    if (model_.heat && model_.heat->has_signal(p)) return model_.heat->heat_share(p, int(o.expert_first), cnt, tot);
-    if (it != layers_.end() && it->second.prior_sum > 0.0) return std::max(0.0, o.prior_heat) / it->second.prior_sum;
-    return double(cnt) / double(tot);
-  }
+  explicit RoutedShares(const DecodeRoundModel& model) : model_(model), shares_(*model.manifest, model.heat) {}
+  int total(int layer) const { return shares_.total(layer); }
+  double share(const ResourceObject& o) const { return shares_.share(o); }
   // A layer whose rounds bring the experts they route to onto the device (cache_layers), with neither heat nor a prior
   // to say which: its routed experts read from device memory.
   bool cache_serves(const ResourceObject& o) const {
     const int p = o.owner.index;
-    const auto it = layers_.find(p);
-    return model_.cache_layers && !(model_.heat && model_.heat->has_signal(p)) &&
-           !(it != layers_.end() && it->second.prior_sum > 0.0) &&
+    return model_.cache_layers && !(model_.heat && model_.heat->has_signal(p)) && !shares_.has_prior(p) &&
            std::find(model_.cache_layers->begin(), model_.cache_layers->end(), p) != model_.cache_layers->end();
   }
 
  private:
   const DecodeRoundModel& model_;
-  std::unordered_map<int, LayerExperts> layers_;
+  ExpertGroupShares shares_;
 };
 
 // One MoE call's reads of its layer's routed experts, group by group, by where the placement keeps each.
@@ -128,6 +101,36 @@ double add_routed_group(RoutedReads& rr, const DecodeRoundModel& model, const Ro
 }
 
 }  // namespace
+
+ExpertGroupShares::ExpertGroupShares(const interfaces::ResourceManifest& manifest, const ExpertHeatTable* heat)
+    : heat_(heat) {
+  for (const ResourceObject& o : manifest.objects) {
+    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
+    Layer& l = layers_[o.owner.index];
+    l.total += o.expert_count > 0 ? int(o.expert_count) : 1;
+    if (o.prior_heat > 0.0) l.prior_sum += o.prior_heat;
+  }
+}
+
+int ExpertGroupShares::total(int layer) const {
+  const auto it = layers_.find(layer);
+  return it != layers_.end() ? it->second.total : 0;
+}
+
+bool ExpertGroupShares::has_prior(int layer) const {
+  const auto it = layers_.find(layer);
+  return it != layers_.end() && it->second.prior_sum > 0.0;
+}
+
+double ExpertGroupShares::share(const ResourceObject& o) const {
+  const int p = o.owner.index;
+  const auto it = layers_.find(p);
+  const int tot = it != layers_.end() ? std::max(it->second.total, 1) : 1;
+  const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+  if (heat_ && heat_->has_signal(p)) return heat_->heat_share(p, int(o.expert_first), cnt, tot);
+  if (it != layers_.end() && it->second.prior_sum > 0.0) return std::max(0.0, o.prior_heat) / it->second.prior_sum;
+  return double(cnt) / double(tot);
+}
 
 int tree_routed_top_k(const interfaces::ModuleNode* tree, int physical_layer) {
   if (!tree || physical_layer < 0) return 0;

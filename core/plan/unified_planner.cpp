@@ -197,6 +197,22 @@ ManifestRequest decode_request(const PlanRequest& req, int width, int64_t capaci
   return mr;
 }
 
+// The decode request of the rounds after `req`'s work on a bound layout of K/V indexing `indexed`: its widest round at
+// the bucket its context ends in.
+ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
+  const int64_t end = req.work.post_ctx();
+  const int64_t cap = std::max<int64_t>({req.work.max_ctx, end, 1});
+  const int width = std::max(1, 1 + req.work.round_width);
+  return decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), indexed);
+}
+
+// Whether a decode walk fits the budgets `req` holds a decode layout to (its decode budgets, else its budgets).
+bool fits_decode_budgets(const WalkResult& wr, const PlanRequest& req) {
+  const auto b = req.state.decode_budgets.value_or(req.state.budgets);
+  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes) && b.pinned_cap().holds(wr.host_peak_bytes) &&
+         !(b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes);
+}
+
 // The geometry every manifest of `req` is sized on (make_manifest_request's): the bound session's, else none.
 const std::shared_ptr<const interfaces::SessionKvGeometry>& request_kv_geometry(const PlanRequest& req) {
   static const std::shared_ptr<const interfaces::SessionKvGeometry> kNone;
@@ -717,25 +733,22 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
   *stage_holds = false;
   if (!d.manifest) return {};
   const ResourceManifest& m = *d.manifest;
-  std::unordered_map<int, int> layer_experts;
-  std::unordered_map<int, double> layer_prior;
   std::vector<const ResourceObject*> pageable;
   for (const ResourceObject& o : m.objects) {
     if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
-    layer_experts[o.owner.index] += o.expert_count > 0 ? int(o.expert_count) : 1;
-    if (o.prior_heat > 0.0) layer_prior[o.owner.index] += o.prior_heat;
     const size_t id = size_t(o.id);
     if (o.id >= 0 && id < d.walk_plan.keep.size() && d.walk_plan.keep[id] == Keep::host_read &&
         decode_weight_pageable(d, req.state, o))
       pageable.push_back(&o);
   }
   if (pageable.empty()) return {};
+  const ExpertGroupShares shares(m, req.expert_heat);
   const int64_t ctx = std::max<int64_t>(req.work.post_ctx(), 1);
   PageableStageRounds rounds;
   rounds.round_rows = rows;
   for (size_t s = 0; s < m.steps.size(); ++s) {
     const int pl = m.steps[s].physical_layer;
-    if (pl < 0 || layer_experts.count(pl) == 0 || rounds.top_k_by_layer.count(pl) != 0) continue;
+    if (pl < 0 || shares.total(pl) == 0 || rounds.top_k_by_layer.count(pl) != 0) continue;
     rounds.top_k_by_layer[pl] =
         req.estimate_step_work ? std::max(req.estimate_step_work(m, int(s), rows, ctx).moe_top_k, 0) : 0;
   }
@@ -743,15 +756,8 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
   groups.reserve(pageable.size());
   for (const ResourceObject* o : pageable) {
     const int layer = o->owner.index;
-    const int total = std::max(layer_experts[layer], 1);
-    const int count = o->expert_count > 0 ? int(o->expert_count) : 1;
-    double share = double(count) / double(total);
-    if (req.expert_heat && req.expert_heat->has_signal(layer))
-      share = req.expert_heat->heat_share(layer, int(o->expert_first), count, total);
-    else if (const auto it = layer_prior.find(layer); it != layer_prior.end() && it->second > 0.0)
-      share = std::max(0.0, o->prior_heat) / it->second;
     const auto tk = rounds.top_k_by_layer.find(layer);
-    groups.push_back({layer, o->bytes, share, tk == rounds.top_k_by_layer.end() ? 0 : tk->second});
+    groups.push_back({layer, o->bytes, shares.share(*o), tk == rounds.top_k_by_layer.end() ? 0 : tk->second});
   }
   *stage_holds = decode_pageable_stage_bytes(m, d.walk_plan, rounds) <= d.walk_result.pageable_stage_bytes;
   if (!req.speeds || !req.speeds->valid()) return {};
@@ -1145,20 +1151,13 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
       req.state.active_kv_indexed != last_decode_->kv_indexed ||
       (req.work.force_kv_indexed && *req.work.force_kv_indexed != last_decode_->kv_indexed))
     return {};
-  const int64_t end = req.work.post_ctx();
-  const int64_t cap = std::max<int64_t>({req.work.max_ctx, end, 1});
-  const int width = std::max(1, 1 + req.work.round_width);
-  auto mr = decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), last_decode_->kv_indexed);
+  auto mr = bound_round_request(req, last_decode_->kv_indexed);
   // Another session's request names its own objects: the layout serves it only where its sessions are canonical.
   const bool same_session = mr.session_id == last_decode_->manifest_req.session_id;
   mr.session_id = last_decode_->manifest_req.session_id;
   if (!same_manifest_request(mr, last_decode_->manifest_req) || (!same_session && !anchor.canonical_sessions))
     return {};
-  const auto b = req.state.decode_budgets.value_or(req.state.budgets);
-  const auto& wr = last_decode_->walk_result;
-  if ((b.device_bytes && walk_device_need(wr) > b.device_bytes) || !b.pinned_cap().holds(wr.host_peak_bytes) ||
-      (b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes))
-    return {};
+  if (!fits_decode_budgets(last_decode_->walk_result, req)) return {};
   return last_decode_;
 }
 
@@ -1193,10 +1192,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::join_bound_decode(const PlanR
   // The rounds paid as much for keeping it as moving to the heat's own layout costs: the prompt solves.  A prompt the
   // layout would not take publishing nothing walks nothing.
   if ((kept_.layout_hash == from.layout_hash && kept_.due()) || !prompt_reads_layout(from, req, 0)) return {};
-  const int64_t end = req.work.post_ctx();
-  const int64_t cap = std::max<int64_t>({req.work.max_ctx, end, 1});
-  const int width = std::max(1, 1 + req.work.round_width);
-  const ManifestRequest mr = decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), from.kv_indexed);
+  const ManifestRequest mr = bound_round_request(req, from.kv_indexed);
   // The layout's own session: bound_decode's to serve.
   if (mr.session_id == from.manifest_req.session_id) return {};
   // The session's manifest: the layout's with its session objects renamed where only the session differs, else that
@@ -1205,12 +1201,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::join_bound_decode(const PlanR
   const auto target = session_manifest(req, mr, slot, &kept, &canonical);
   if (!target || !canonical || !target->refusal.empty()) return {};
   UnifiedPlan walked = decode_layout_for_session(from, target, mr, req.state);
-  if (!walked.ok) return {};
-  const auto b = req.state.decode_budgets.value_or(req.state.budgets);
-  const WalkResult& wr = walked.walk_result;
-  if ((b.device_bytes && walk_device_need(wr) > b.device_bytes) || !b.pinned_cap().holds(wr.host_peak_bytes) ||
-      (b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes))
-    return {};
+  if (!walked.ok || !fits_decode_budgets(walked.walk_result, req)) return {};
   // A session whose bound walk is this one already publishes nothing.
   if (!prompt_reads_layout(walked, req, req.state.active_layout_hash == walked.layout_hash ? 0 : 1)) return {};
   auto plan = std::make_shared<const UnifiedPlan>(std::move(walked));

@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
@@ -43,6 +44,28 @@ namespace flyx::plan {
 // pageable expert group's staging launch.
 inline constexpr double kKvHostGatherCallbackMs = 0.005;
 inline constexpr double kExpertPageableLaunchMs = 0.015;
+
+// A manifest's routed-expert groups' shares of their layers' routes (the rounds' prices here, a prompt pass's on a
+// bound decode layout in the planner): measured heat where the layer has a signal, else the model's prior over the
+// layer's groups, else each group's count of the layer's experts.
+class ExpertGroupShares {
+ public:
+  ExpertGroupShares(const interfaces::ResourceManifest& manifest, const ExpertHeatTable* heat);
+  // The routed experts a layer's groups hold; 0 where the manifest has no group of it.
+  int total(int layer) const;
+  // Whether the model gives a routing prior over the layer's groups.
+  bool has_prior(int layer) const;
+  // Group o's share of its layer's routes.
+  double share(const interfaces::ResourceObject& o) const;
+
+ private:
+  struct Layer {
+    int total = 0;
+    double prior_sum = 0.0;  // 0: no prior
+  };
+  const ExpertHeatTable* heat_;
+  std::unordered_map<int, Layer> layers_;
+};
 
 struct DecodeRoundModel {
   const interfaces::ResourceManifest* manifest = nullptr;

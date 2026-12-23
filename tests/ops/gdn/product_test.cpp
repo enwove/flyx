@@ -3,7 +3,7 @@
 // it is the three delta steps written out here (the token's decay before the first only), and it is gdn_row over the
 // token's three pseudo-rows (decays g, 0, 0; q only on the last), the identity the CUDA backend's prefill relies on;
 // a fold's replay (no output) leaves the state the row left.  gdn_decay's floor, gdn_out_norm's two orders against
-// values worked out by hand, and gdn_channels against the ABI's helpers.
+// values worked out by hand, and the ABI's channel helpers (flyx_gdn_conv_channels, the block's and the state's).
 
 #include <algorithm>
 #include <cmath>
@@ -203,7 +203,6 @@ void out_norms(std::mt19937_64& rng) {
 }
 
 void channels() {
-  using flyx::ops::gdn_channels;
   bool same = true;
   for (const int nk : {1, 2, 16})
     for (const int rep : {1, 2, 3})
@@ -213,15 +212,16 @@ void channels() {
         b.nk = nk, b.nv = nv, b.dk = dk, b.dv = dv, b.updates = updates;
         flyx_state s{};
         s.kind = FLYX_STATE_GDN, s.nk = nk, s.nv = nv, s.dk = dk, s.dv = dv, s.updates = updates;
-        const int c = gdn_channels(nk, nv, dk, dv, updates), u = updates > 1 ? updates : 1;
+        const int c = flyx_gdn_conv_channels(nk, nv, dk, dv, updates), u = updates > 1 ? updates : 1;
         same = same && c == nk * dk + u * (nk * dk + nv * dv) && c == flyx_gdn_channels(&b) &&
                c == flyx_gdn_state_channels(&s);
       }
-  check(same, "gdn_channels: nk dk + u (nk dk + nv dv), u = max(updates, 1), the ABI's block and state helpers'");
-  check(gdn_channels(16, 32, 128, 128, 0) == 2 * 16 * 128 + 32 * 128,
-        "gdn_channels at updates 0: 2 nk dk + nv dv (the plain gated delta net)");
-  check(gdn_channels(24, 24, 128, 64, 3) == 16896 && gdn_channels(40, 40, 128, 64, 3) == 28160,
-        "gdn_channels at updates 3, 24 and 40 heads of 128 and 64: 704 a head (16,896; 28,160)");
+  check(same,
+        "flyx_gdn_conv_channels: nk dk + u (nk dk + nv dv), u = max(updates, 1), the ABI's block and state helpers'");
+  check(flyx_gdn_conv_channels(16, 32, 128, 128, 0) == 2 * 16 * 128 + 32 * 128,
+        "flyx_gdn_conv_channels at updates 0: 2 nk dk + nv dv (the plain gated delta net)");
+  check(flyx_gdn_conv_channels(24, 24, 128, 64, 3) == 16896 && flyx_gdn_conv_channels(40, 40, 128, 64, 3) == 28160,
+        "flyx_gdn_conv_channels at updates 3, 24 and 40 heads of 128 and 64: 704 a head (16,896; 28,160)");
 }
 
 }  // namespace

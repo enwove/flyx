@@ -44,6 +44,10 @@
 
 namespace flyx::exec {
 
+// The backend's expert cache layers (flyx_backend_api::expert_cache_layers: asked how many, then for them); none where
+// it has no such callback or the call fails.
+std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api& api, flyx_bmodel* m);
+
 struct AllocateRequest {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;

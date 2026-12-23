@@ -195,10 +195,16 @@ typedef struct {
   int32_t updates;                     /* GDN: delta steps a token, its blocks' updates (0 and 1: one) */
 } flyx_state;
 
-/* A gated delta net state's conv window width: nk dk + u (nk dk + nv dv), u = max(updates, 1). */
+/* A gated delta net's convolved channels: nk dk + u (nk dk + nv dv), u = max(updates, 1) (one update: 2 nk dk + nv
+ * dv), as its block (flyx_gdn_channels) and its state (flyx_gdn_state_channels) give them. */
+FLYX_ABI_INLINE int32_t flyx_gdn_conv_channels(int32_t nk, int32_t nv, int32_t dk, int32_t dv, int32_t updates) {
+  const int32_t u = updates > 1 ? updates : 1;
+  return nk * dk + u * (nk * dk + nv * dv);
+}
+
+/* A gated delta net state's conv window width (flyx_gdn_conv_channels). */
 FLYX_ABI_INLINE int32_t flyx_gdn_state_channels(const flyx_state* s) {
-  const int32_t u = s->updates > 1 ? s->updates : 1;
-  return s->nk * s->dk + u * (s->nk * s->dk + s->nv * s->dv);
+  return flyx_gdn_conv_channels(s->nk, s->nv, s->dk, s->dv, s->updates);
 }
 
 /* Layouts a model file may store the same weights in.  A description names
@@ -435,10 +441,9 @@ typedef struct {
   double decay_min;
 } flyx_gdn_block;
 
-/* A gated delta net's convolved channels: nk dk + u (nk dk + nv dv), u = max(updates, 1). */
+/* A gated delta net's convolved channels (flyx_gdn_conv_channels). */
 FLYX_ABI_INLINE int32_t flyx_gdn_channels(const flyx_gdn_block* g) {
-  const int32_t u = g->updates > 1 ? g->updates : 1;
-  return g->nk * g->dk + u * (g->nk * g->dk + g->nv * g->dv);
+  return flyx_gdn_conv_channels(g->nk, g->nv, g->dk, g->dv, g->updates);
 }
 
 /* x += down(act(gate(h)) * up(h)), h = norm(x).  With body_only the input is already mixed (a body inside

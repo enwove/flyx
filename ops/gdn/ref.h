@@ -16,12 +16,6 @@
 
 namespace flyx::ops {
 
-// A gated delta net's convolved channels (ABI 142): nk dk + u (nk dk + nv dv), u = max(updates, 1).
-inline int gdn_channels(int nk, int nv, int dk, int dv, int updates) {
-  const int u = updates > 1 ? updates : 1;
-  return nk * dk + u * (nk * dk + nv * dv);
-}
-
 // A value head's decay exponent: g = A softplus(a + dt_bias), A = decay_w (FLYX_GDN_DECAY_NEG_EXP) or -exp(decay_w)
 // (FLYX_GDN_DECAY_LOG); then max(g, decay_min) where decay_min < 0 (ABI 142), else g.
 inline double gdn_decay(double a, double dt_bias, double decay_w, int decay_kind, double decay_min) {

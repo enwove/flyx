@@ -253,6 +253,16 @@ bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces
 
 }  // namespace
 
+std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api& api, flyx_bmodel* m) {
+  std::vector<flyx_expert_cache_layer> layers;
+  uint32_t n = 0;
+  if (!api.expert_cache_layers || api.expert_cache_layers(m, nullptr, 0, &n) != 0 || n == 0) return layers;
+  layers.resize(n);
+  if (api.expert_cache_layers(m, layers.data(), n, &n) != 0) n = 0;
+  layers.resize(std::min<size_t>(n, layers.size()));
+  return layers;
+}
+
 size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noexcept {
   uint64_t h = 0x84222325cbf29ce4ull;
   h = mix(h, uint64_t(reinterpret_cast<uintptr_t>(k.bm)));
@@ -1157,17 +1167,9 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
   expert_cache_live_layers_.clear();
-  if (p.phase == 1 && req.expert_cache && req.api->expert_cache_layers) {
-    std::vector<flyx_expert_cache_layer> layers;
-    uint32_t n = 0;
-    if (req.api->expert_cache_layers(req.bmodel, nullptr, 0, &n) == 0 && n > 0) {
-      layers.resize(n);
-      if (req.api->expert_cache_layers(req.bmodel, layers.data(), n, &n) != 0) n = 0;
-      layers.resize(std::min<size_t>(n, layers.size()));
-    }
-    for (const flyx_expert_cache_layer& l : layers)
+  if (p.phase == 1 && req.expert_cache)
+    for (const flyx_expert_cache_layer& l : expert_cache_layers(*req.api, req.bmodel))
       if (l.live) expert_cache_live_layers_.push_back(l.layer);
-  }
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
