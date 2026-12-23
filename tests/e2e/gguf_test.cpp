@@ -3114,11 +3114,26 @@ void muse_glimmer_lora(const std::string& dir, const std::string& backend) {
       worst = std::max(worst, double(std::fabs(double(a[i]) - double(b[i]))));
     return worst;
   };
+  auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.empty() || a.size() != b.size()) return 0.0;
+    double dot = 0.0, aa = 0.0, bb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double x = double(a[i]), y = double(b[i]);
+      dot += x * y;
+      aa += x * x;
+      bb += y * y;
+    }
+    return (aa > 0.0 && bb > 0.0) ? dot / (std::sqrt(aa) * std::sqrt(bb)) : 0.0;
+  };
   auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
     return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
   };
 
-  const double logit_bound = backend == "cpu_ref" ? 1e-4 : 0.15;
+  // cpu_ref runs float64 and matches the float64 HF reference tightly. On CUDA, tiny_muse_glimmer's sharp attention
+  // (QK_SCALE ~= 3.87) with +-25 logits amplifies bf16/Q8_0/fp16-KV accumulation differences to ~0.08-0.27 (while a
+  // wrong RoPE permutation shifts logits by 3.2-15.6), so check both a 0.40 abs bound and >= 0.9995 cosine similarity.
+  const double logit_bound = backend == "cpu_ref" ? 1e-4 : 0.40;
+  const double cos_bound = 0.9995;
 
   // 1-4. Full 8-projection, sliding q/k permutation, global-NoPE layer 3 q/k permutation, gate_proj-only, and lm_head.
   struct Case {
@@ -3139,12 +3154,16 @@ void muse_glimmer_lora(const std::string& dir, const std::string& backend) {
       auto eng = engine(path, backend, {.prefill_chunk = chunk, .activations = "exact", .lora_file = lora_dir});
       const auto got_logits = last_logits(*eng, prompt, chunk);
       const double err_hf = max_abs_diff(got_logits, want_logits);
+      const double cos_hf = cosine_sim(got_logits, want_logits);
       const double shift_base = max_abs_diff(got_logits, base_ref_logits);
-      std::printf("  muse_glimmer %s (%s, chunk=%d): max_abs_err=%.3g, shift_vs_base=%.3g\n", c.label, backend.c_str(),
-                  chunk, err_hf, shift_base);
+      std::printf("  muse_glimmer %s (%s, chunk=%d): max_abs_err=%.3g, cos=%.6f, shift_vs_base=%.3g\n", c.label,
+                  backend.c_str(), chunk, err_hf, cos_hf, shift_base);
       check(err_hf <= logit_bound, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
                                        "): logits match float64 HF ref within " + std::to_string(logit_bound) +
                                        " (got " + std::to_string(err_hf) + ")");
+      check(cos_hf >= cos_bound, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
+                                     "): logit cosine similarity >= " + std::to_string(cos_bound) + " (got " +
+                                     std::to_string(cos_hf) + ")");
       check(shift_base > 0.05, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
                                    "): adapter shifts logits vs base (got " + std::to_string(shift_base) + ")");
       if (c.check_wrong) {
