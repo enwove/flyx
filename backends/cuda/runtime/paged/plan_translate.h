@@ -101,6 +101,7 @@ struct TranslatedPlan {
   std::unordered_map<int, PagedRuntime::PoolSlot> next_decode_layout;
   size_t next_decode_pool_end = 0;
   size_t next_prefill_pool_end = 0;
+  size_t next_prefill_pool_reach = 0;  // PagedRuntime::prefill_pool_reach_bytes_ after this plan
   bool pool_shrunk_for_fixed = false;
 
   std::vector<PagedRuntime::PoolSlot> prev_pool_bindings;

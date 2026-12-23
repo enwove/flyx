@@ -8519,6 +8519,150 @@ static void test_prefill_arena_in_a_free_range() {
   rt.clear();
 }
 
+// A decode publish keeps the pool mapped as far as the prompts' passes reached, past the decode layout: a long prompt's
+// passes end on a narrower one, whose arena ends sooner, and the next prompt as long maps nothing again, nor does the
+// decode publish between give anything back.  What only a decode layout mapped past every prefill's reach goes back
+// when a compacted layout follows it.
+static void test_decode_publish_keeps_the_prompts_arena() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+  constexpr int kLayers = 4;
+  // The layers' steps carry `rows_bytes` of a pass's rows each: a wide pass's 6 granules, the narrow last pass's 1.
+  auto manifest = [&](uint64_t rows_bytes) {
+    ResourceManifest m;
+    for (int i = 0; i < kLayers; ++i) {
+      ResourceObject o;
+      o.id = i;
+      o.key = 0xBD500ull + uint64_t(i);
+      o.name = "keep_reach_" + std::to_string(i);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, i};
+      o.bytes = w_b;
+      m.objects.push_back(o);
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "L" + std::to_string(i);
+      st.visit = st.physical_layer = i;
+      st.rows = 16;
+      st.workspace_carry_bytes = rows_bytes;
+      st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(st);
+    }
+    m.visits = kLayers;
+    return m;
+  };
+  const ResourceManifest m = manifest(0);
+  const ResourceManifest m_wide = manifest(6 * g);
+  const ResourceManifest m_narrow = manifest(g);
+
+  ManifestRequest req_pf{}, req_dec{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  WalkPlan wp_load = floor_plan(m);
+  wp_load.keep.assign(kLayers, Keep::host_read);
+  FlatResourcePlan flat_load = flatten_resource_plan(m, walk(m, wp_load), req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 32 * g;
+  place_flat(rt, flat_load);
+
+  std::vector<int> tids(kLayers);
+  std::vector<std::vector<uint8_t>> want(kLayers);
+  for (int i = 0; i < kLayers; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m.objects[size_t(i)].key);
+    want[size_t(i)].assign(w_b, uint8_t(0x40 + i));
+    rt.objects().ensure_host_backing_range(tids[size_t(i)], 0, w_b, HostTier::pinned);
+    std::memcpy(rt.objects().get(tids[size_t(i)]).host_ptr(), want[size_t(i)].data(), w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+  }
+  // The decode slots without their weights get them, as bind_paged_weights does after a publish.
+  auto fill = [&](std::initializer_list<int> layers) {
+    for (const int i : layers) {
+      const int tid = tids[size_t(i)];
+      if (rt.is_pool_contents_valid(tid, w_b)) continue;
+      CK(cudaMemcpy(rt.objects().current_device_ptr(tid, 0, w_b), want[size_t(i)].data(), w_b, cudaMemcpyHostToDevice));
+      rt.mark_runtime_populated(tid, w_b);
+    }
+  };
+  // Decode: layers 1..3 resident in [0, 6g) (`compact`: layer 3 alone, in [0, 2g)); layer 0 read from host memory.
+  auto decode_layout = [&](bool compact) {
+    PoolLayoutRequest objects;
+    objects.objects = compact ? std::vector<int>{3} : std::vector<int>{1, 2, 3};
+    return build_pool_layout(m, objects);
+  };
+  auto decode = [&](bool compact, const PoolLayout& layout) {
+    WalkPlan wp = floor_plan(m);
+    wp.keep.assign(kLayers, compact ? Keep::host_read : Keep::resident);
+    wp.keep[0] = Keep::host_read;
+    wp.keep[3] = Keep::resident;
+    return flatten_resource_plan(m, walk(m, wp), req_dec, 0, nullptr, &wp, nullptr, &layout);
+  };
+  const PoolLayout dec_layout = decode_layout(false);
+  const PoolLayout compact_layout = decode_layout(true);
+  const FlatResourcePlan flat_dec = decode(false, dec_layout);
+  const FlatResourcePlan flat_compact = decode(true, compact_layout);
+  // A pass streams layer 0 past the decode layout, its rows beside it.
+  auto prefill = [&](const ResourceManifest& mp) {
+    WalkPlan wp = floor_plan(mp);
+    wp.keep.assign(kLayers, Keep::resident);
+    wp.keep[0] = Keep::streamed;
+    WalkOptions wopt{};
+    wopt.held_granule_bytes = g;
+    wopt.stream_arena_kind_mask = kAllObjectClasses;
+    const WalkResult wr = walk(mp, wp, wopt);
+    EXPECT(wr.valid);
+    StreamArenaPlan arena = plan_stream_arena(mp, wp, wr);
+    const std::vector<uint8_t> kept = {0, 1, 1, 1};
+    const auto offset = prefill_arena_offset(dec_layout, kept, arena.arena_bytes, 32 * g);
+    EXPECT(offset && *offset == 6 * g);
+    arena.move_to(offset.value_or(0));
+    PoolLayoutRequest objects;
+    objects.objects = {1, 2, 3};
+    const PoolLayout layout = build_prefill_resident_slots(mp, objects, 0, &dec_layout);
+    return flatten_resource_plan(mp, wr, req_pf, 0, nullptr, &wp, &arena, &layout, &dec_layout);
+  };
+  const FlatResourcePlan flat_wide = prefill(m_wide);
+  const FlatResourcePlan flat_narrow = prefill(m_narrow);
+  const size_t wide_end = size_t(flat_wide.header.stream_arena_offset + flat_wide.header.stream_arena_bytes);
+  const size_t narrow_end = size_t(flat_narrow.header.stream_arena_offset + flat_narrow.header.stream_arena_bytes);
+  EXPECT(wide_end % g == 0 && narrow_end % g == 0 && 6 * g < narrow_end && narrow_end < wide_end);
+
+  // No prompt yet: a compacted decode layout gives back the granules only the first one mapped.
+  publish_flat(rt, flat_dec);
+  fill({1, 2, 3});
+  EXPECT(rt.stream_arena_mapped_bytes() == 6 * g);
+  publish_flat(rt, flat_compact);
+  EXPECT(rt.stream_arena_mapped_bytes() == 2 * g && rt.shared_pool_prefill_reach_bytes() == 0);
+  publish_flat(rt, flat_dec);
+  fill({1, 2, 3});
+
+  // A long prompt: its wide passes, then the narrow last one.
+  publish_flat(rt, flat_wide);
+  publish_flat(rt, flat_narrow);
+  EXPECT(rt.stream_arena_mapped_bytes() == wide_end && rt.shared_pool_prefill_end_bytes() == narrow_end &&
+         rt.shared_pool_prefill_reach_bytes() == wide_end);
+  // Its reply's decode layout and the next long prompt: no granule mapped, given back or made.
+  rt.reset_load_vmm_stats();
+  publish_flat(rt, flat_dec);
+  fill({1, 2, 3});
+  EXPECT(rt.stream_arena_mapped_bytes() == wide_end);
+  publish_flat(rt, flat_wide);
+  EXPECT(rt.stream_arena_mapped_bytes() == wide_end);
+  const VmmStats st = rt.load_vmm_stats();
+  EXPECT(st.map_calls == 0 && st.unmap_calls == 0 && st.access_calls == 0 && st.create_calls == 0 &&
+         st.release_calls == 0);
+  // A compacted decode layout keeps what the prompts reached too.
+  publish_flat(rt, flat_narrow);
+  publish_flat(rt, flat_compact);
+  EXPECT(rt.stream_arena_mapped_bytes() == wide_end);
+  rt.clear();
+}
+
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
 // single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
 // codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
@@ -11291,6 +11435,7 @@ int main() {
       test_abi120_device_budget_and_live_host_tier_feedback);
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
+  run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",

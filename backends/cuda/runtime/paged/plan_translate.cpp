@@ -654,6 +654,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   // runtime keeps its own (~10^4 entries) instead of a deep copy on every prefill load_plan.
   tp.next_decode_pool_end = rt.decode_pool_end_bytes_;
   tp.next_prefill_pool_end = rt.prefill_pool_end_bytes_;
+  tp.next_prefill_pool_reach = rt.prefill_pool_reach_bytes_;
   if (!tp.keep_resident_holds) {
     if (plan.phase == 1u && stay) {
       // Every weight of the plan is in the runtime's own layout, at its slot.
@@ -668,6 +669,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       const size_t slots_end =
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
       tp.next_prefill_pool_end = std::max({tp.arena_end, slots_end, stay ? stay->pool_end : size_t(0)});
+      tp.next_prefill_pool_reach = std::max(tp.next_prefill_pool_reach, tp.next_prefill_pool_end);
       for (const StepPiece& sp : tp.fixed_resident) {
         if (rt.decode_pool_layout_.count(sp.object) != 0) {
           tp.pool_shrunk_for_fixed = true;
@@ -727,12 +729,18 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       const size_t other_phase_need =
           vmm::round_up(plan.phase == 0u ? tp.next_decode_pool_end : tp.next_prefill_pool_end, gran);
       min_pool_need = this_phase_need;
-      // Release shrunk decode-pool tail granules whenever decode (phase 1) compacts below the previously mapped
-      // high-water (e.g., load-time post-gather retry or post-repack), while retaining other_phase_need so
-      // prefill <-> decode transitions keep zero VMM churn.
-      desired_pool_need = (tp.pool_shrunk_for_fixed || plan.phase == 1u)
-                              ? std::max(this_phase_need, other_phase_need)
-                              : std::max({cur_mapped_pool, this_phase_need, other_phase_need});
+      if (tp.pool_shrunk_for_fixed) {
+        desired_pool_need = std::max(this_phase_need, other_phase_need);
+      } else if (plan.phase == 1u) {
+        // A decode publish gives back the granules past its own end that only earlier decode layouts or the load
+        // mapped (a compacted layout: the load's retry after the gather, a repack), and keeps those a prompt mapped,
+        // as far as the farthest prefill reached and no farther than they are mapped. The farthest, not the last: a
+        // long prompt's passes end on a narrower one, and the next long prompt would map the wide passes' arena again.
+        const size_t prefill_reach = std::min(cur_mapped_pool, vmm::round_up(tp.next_prefill_pool_reach, gran));
+        desired_pool_need = std::max({this_phase_need, other_phase_need, prefill_reach});
+      } else {
+        desired_pool_need = std::max({cur_mapped_pool, this_phase_need, other_phase_need});
+      }
     }
     size_t fixed_dev = 0;
     {

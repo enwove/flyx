@@ -154,6 +154,7 @@ class PagedRuntime {
   std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
   size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
+  size_t shared_pool_prefill_reach_bytes() const { return prefill_pool_reach_bytes_; }
   size_t shared_pool_prefill_arena_bytes() const { return prefill_arena_end_ - prefill_arena_begin_; }
   size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
 
@@ -425,7 +426,10 @@ class PagedRuntime {
   bool shared_phase_pool_enabled_ = false;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
-  size_t prefill_pool_end_bytes_ = 0;                       // high-water end of what the prefills touched
+  size_t prefill_pool_end_bytes_ = 0;                       // end of what the last prefill touched
+  // The farthest end any prefill since the plan was cleared touched: a decode publish keeps the arena mapped that far
+  // (no farther than it is), so that the next prompt as long maps nothing again.
+  size_t prefill_pool_reach_bytes_ = 0;
   size_t prefill_arena_begin_ = 0;                          // the last prefill's arena, the pool range it overwrote
   size_t prefill_arena_end_ = 0;
   size_t carried_prefill_bytes_ = 0;                        // the arena's first bytes, for the carried prefill bufs

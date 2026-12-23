@@ -98,6 +98,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.decode_pool_layout_.clear();
   rt.decode_pool_end_bytes_ = 0;
   rt.prefill_pool_end_bytes_ = 0;
+  rt.prefill_pool_reach_bytes_ = 0;
   rt.prefill_arena_begin_ = rt.prefill_arena_end_ = 0;
   rt.carried_prefill_bytes_ = 0;
   rt.pool_valid_va_base_ = 0;
@@ -1671,6 +1672,7 @@ void PhaseSwitch::commit_bindings() {
     if (tp_.decode_layout_changed) rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
     rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
     rt_.prefill_pool_end_bytes_ = tp_.next_prefill_pool_end;
+    rt_.prefill_pool_reach_bytes_ = tp_.next_prefill_pool_reach;
     if (plan_.phase == 0u) {
       rt_.prefill_arena_begin_ = tp_.arena_end > 0 ? tp_.arena_begin : 0;
       rt_.prefill_arena_end_ = tp_.arena_end;
