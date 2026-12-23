@@ -1217,11 +1217,13 @@ __device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
   const bool in_regs = steps <= MAXJ;
   unsigned keys[MAXJ];
   if (in_regs) {
+    // Unconditional reads, all in flight at once (an index past the row reads its last key, then dropped): a read
+    // under a branch waits for the one before it.
 #pragma unroll
-    for (int j = 0; j < MAXJ; ++j) {
-      const int i = first_i + 32 * j;
-      keys[j] = j < steps && i < n ? fetch(i) : Key::kNoKey;
-    }
+    for (int j = 0; j < MAXJ; ++j) keys[j] = fetch(min(first_i + 32 * j, n - 1));
+#pragma unroll
+    for (int j = 0; j < MAXJ; ++j)
+      if (j >= steps || first_i + 32 * j >= n) keys[j] = Key::kNoKey;
   }
   // body(i, key) for each of the lane's keys in ascending order; warp-uniform (every lane takes every step).
   auto sweep = [&](auto&& body) {
@@ -1456,8 +1458,11 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
   const float* row_cs = cand_scores + size_t(lr) * kQsaSelectChunks * ix.keep;
   const int* row_ci = cand_ids + size_t(lr) * kQsaSelectChunks * ix.keep;
 
-  // Map flat index i in [0, total) to (chunk c, local offset) preserving ascending orig_group_id order.
+  // Map flat index i in [0, total) to (chunk c, local offset) preserving ascending orig_group_id order: slot i itself
+  // where every chunk kept `keep`.
+  const bool full = total == kQsaSelectChunks * ix.keep;
   auto locate = [&](int i) -> size_t {
+    if (full) return size_t(i);
     int lo = 0, hi = kQsaSelectChunks - 1;
     while (lo < hi) {
       const int mid = (lo + hi + 1) >> 1;

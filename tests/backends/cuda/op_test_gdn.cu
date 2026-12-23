@@ -1717,7 +1717,8 @@ void test_qsa_select() {
   const Config configs[] = {
       {8192, 2048, 4, false}, {8192, 512, 4, false}, {3000, 64, 3, false},  {66, 64, 4, false},
       {16384, 512, 2, false}, {20000, 300, 2, false}, {20000, 300, 3, true}, {40000, 1024, 2, true},
-      {65539, 512, 2, false},
+      {65539, 512, 2, false}, {20000, 1024, 2, true}, {33000, 1024, 2, true},
+      {66000, 2048, 2, true}, {70000, 2048, 2, true},
   };
   enum Pattern { kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kPatterns };
   const char* names[kPatterns] = {"distinct", "ties at the cut",       "all zeros",         "zeros at the cut",
