@@ -575,6 +575,7 @@ class PrefillPricer {
     in.kv_geometry = request_kv_geometry(req_);
     in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
     in.pass_memo = &pass_memo_;
+    in.threads = req_.quote_threads;
     return std::make_shared<const PrefillPricing>(in);
   }
 

@@ -101,6 +101,7 @@ plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::Bo
 // Diagnostic constraints apply only to this solve. An empty preview uses the production search.
 struct PrefillPreview {
   int max_sub_rows = 0;
+  int quote_threads = 0;  // PlanRequest::quote_threads for this solve (0: the engine's, the CPU pools')
   std::vector<plan::HandPlanShape> candidates;
   std::vector<plan::ShapeCandidateSummary> evaluated_shapes;
 };

@@ -12,8 +12,9 @@
 //     solves, and each request it leaves to the solve (another budget, host tier, low-bit or native K/V placement);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
-//     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
-//     against such a file (from the same platform: these digests include every priced double);
+//     deterministic, the same to the bit with its quotes on 4 threads, with its time printed.  `--dump FILE` writes
+//     each plan's digest; `--expect FILE` checks them against such a file (from the same platform: these digests
+//     include every priced double);
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
 //     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
@@ -779,9 +780,10 @@ struct Timed {
   double ms = 0.0;
 };
 
-Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0) {
+Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0, int quote_threads = 1) {
   UnifiedPlanner planner;
   PlanRequest req = rig.req;
+  req.quote_threads = quote_threads;
   if (prefill_shave) {
     // The decode layout fills its own budget; the prompt's budget is smaller, so the stay-at-home layout must trim.
     req.state.decode_budgets = req.state.budgets;
@@ -832,6 +834,8 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
       }
     }
     check(first.ok, std::string(c.name) + ": plan ok: " + first.error);
+    check(plan_hash(timed_plan(rig, c.rows, c.decode, c.shave, /*quote_threads=*/4).plan) == h,
+          std::string(c.name) + ": quotes on 4 threads give the same plan to the bit");
     std::printf("  %-6s plan %8.2f ms (manifest builds %7.2f ms, planner %8.2f ms) objects %zu steps %zu "
                 "hash %016" PRIx64 " total %.4f ms walks %zu (depth probe %zu) shape %s/%d/%d d%d/%d\n",
                 c.name, best, build, best - build, first.manifest ? first.manifest->objects.size() : size_t(0),

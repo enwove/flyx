@@ -21,7 +21,10 @@
 //     an only-refusal empty pass, a refused narrowed tail, and a refused source manifest): the pricing/quote
 //     refuses naming the pass/segment and the reason verbatim, walks nothing, and publishes no feasible quote;
 //   * concurrent quote() calls from multiple threads on the same const PrefillPricing (and across copies made before
-//     the first quote) lazily build each pass's WalkIndex safely and return identical feasible quotes.
+//     the first quote) lazily build each pass's WalkIndex safely and return identical feasible quotes;
+//   * a pricing that computes its passes on 2, 3 or 8 threads quotes every candidate as on one, to the bit: feasible,
+//     over a pass's budget, refused at a pass's depth, and stopped by a walk budget at every size, the budget left
+//     alike.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -893,6 +896,177 @@ void test_concurrent_quote() {
   }
 }
 
+// Every field of a quote a reader sees, to the bit (the same operations in the same order give the same doubles).
+bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
+  const auto same_move_in = [](const MoveInCost& x, const MoveInCost& y) {
+    return x.h2d_pinned_bytes == y.h2d_pinned_bytes && x.h2d_pageable_bytes == y.h2d_pageable_bytes &&
+           x.d2h_bytes == y.d2h_bytes && x.d2h_pageable_bytes == y.d2h_pageable_bytes &&
+           x.stage_ring_alloc_bytes == y.stage_ring_alloc_bytes && x.leave_bytes == y.leave_bytes &&
+           x.map_granules == y.map_granules && x.unmap_granules == y.unmap_granules &&
+           x.unknown_bytes == y.unknown_bytes && x.entered_objects == y.entered_objects &&
+           x.left_objects == y.left_objects && x.estimated == y.estimated && x.ms == y.ms;
+  };
+  const auto same_pass = [](const PrefillPassPrice& x, const PrefillPassPrice& y) {
+    return x.pass.index == y.pass.index && x.pass.pos == y.pass.pos && x.pass.rows == y.pass.rows &&
+           x.fits == y.fits && x.priced == y.priced && x.pass_ms == y.pass_ms && x.hosted_kv_ms == y.hosted_kv_ms &&
+           x.hosted_bytes == y.hosted_bytes && x.hosted_placement == y.hosted_placement &&
+           x.device_need_bytes == y.device_need_bytes && x.held_vram_bytes == y.held_vram_bytes &&
+           x.pinned_peak_bytes == y.pinned_peak_bytes && x.private_ram_bytes == y.private_ram_bytes &&
+           x.traffic_bytes == y.traffic_bytes;
+  };
+  if (a.passes.size() != b.passes.size()) return false;
+  for (size_t k = 0; k < a.passes.size(); ++k) {
+    if (!same_pass(a.passes[k], b.passes[k])) return false;
+  }
+  const PrefillFirstPass& fa = a.first;
+  const PrefillFirstPass& fb = b.first;
+  const bool same_first =
+      fa.pass.index == fb.pass.index && !fa.manifest == !fb.manifest &&
+      (!fa.manifest || fa.manifest->objects.size() == fb.manifest->objects.size()) &&
+      fa.reused_walk == fb.reused_walk && fa.projection.ok == fb.projection.ok &&
+      fa.projection.error == fb.projection.error &&
+      fa.projection.same_as_source == fb.projection.same_as_source && fa.projection.wp.keep == fb.projection.wp.keep &&
+      fa.projection.wp.pull_ahead == fb.projection.wp.pull_ahead &&
+      fa.projection.wp.stage_ahead == fb.projection.wp.stage_ahead && fa.walk.valid == fb.walk.valid &&
+      fa.walk.held_peak_bytes == fb.walk.held_peak_bytes && fa.walk.arena_peak_bytes == fb.walk.arena_peak_bytes &&
+      fa.walk.h2d_total == fb.walk.h2d_total && fa.walk.d2h_total == fb.walk.d2h_total &&
+      fa.walk.steps.size() == fb.walk.steps.size();
+  return same_first && a.valid == b.valid && a.feasible == b.feasible && a.error == b.error &&
+         a.fail_kind == b.fail_kind && a.walks_evaluated == b.walks_evaluated &&
+         a.budget_exhausted == b.budget_exhausted && a.fail_pass == b.fail_pass &&
+         a.fail_need_bytes == b.fail_need_bytes && a.fail_budget_bytes == b.fail_budget_bytes &&
+         a.device_fits == b.device_fits && a.pinned_fits == b.pinned_fits && a.ram_fits == b.ram_fits &&
+         a.device_need_bytes == b.device_need_bytes && a.held_vram_bytes == b.held_vram_bytes &&
+         a.pinned_peak_bytes == b.pinned_peak_bytes && a.private_ram_bytes == b.private_ram_bytes &&
+         a.pageable_bytes == b.pageable_bytes && a.stage_ring_bytes == b.stage_ring_bytes &&
+         a.h2d_bytes == b.h2d_bytes && a.d2h_bytes == b.d2h_bytes && a.stage_bytes == b.stage_bytes &&
+         a.host_read_bytes == b.host_read_bytes && a.pass_ms == b.pass_ms && a.hosted_kv_ms == b.hosted_kv_ms &&
+         a.hosted_bytes == b.hosted_bytes && a.hosted_serial_ms == b.hosted_serial_ms &&
+         a.compute_ms == b.compute_ms && a.exposed_transfer_ms == b.exposed_transfer_ms &&
+         a.vmm_pass_ms == b.vmm_pass_ms && same_move_in(a.move_in, b.move_in) &&
+         a.decode_copy_back_ms == b.decode_copy_back_ms && a.kv_reload_ms == b.kv_reload_ms &&
+         a.transition_vmm_ms == b.transition_vmm_ms && a.keys.total_ms == b.keys.total_ms &&
+         a.keys.traffic_bytes == b.keys.traffic_bytes && a.keys.private_ram_bytes == b.keys.private_ram_bytes &&
+         a.keys.held_vram_bytes == b.keys.held_vram_bytes && a.keys.pinned_peak_bytes == b.keys.pinned_peak_bytes &&
+         a.pull_ahead_limit == b.pull_ahead_limit;
+}
+
+// The passes computed on several threads are read in pass order as one thread reads them: every candidate's quote,
+// and the walk budget it leaves, are the same to the bit whatever the thread count.
+void test_threads_quote_alike() {
+  // Three passes (3000/4096/2904), ten passes (4096 x 9 + 3136), and three whose tail has 2 steps (a depth refusal).
+  const PrefillPassSplit three = split_of(0, 10000, {3000}, plan_4096(10000));
+  const PrefillPassSplit ten = split_of(0, 40000, {}, plan_4096(40000));
+  Ids ids;
+  const ResourceManifest src_m = pass_manifest(0, 3000, false, &ids);
+  std::vector<WalkPlan> plans;
+  for (int resident : {0, 1, 2}) {
+    for (Keep rows : {Keep::lent, Keep::streamed}) plans.push_back(candidate(src_m, ids, resident, rows));
+  }
+  WalkPlan deep = candidate(src_m, ids, 1, Keep::lent);
+  deep.pull_ahead = 3;  // over the 2-step tail below
+  plans.push_back(deep);
+  const auto short_tail = [](const PrefillPass& p) {
+    return std::make_shared<const ResourceManifest>(pass_manifest(p.pos, p.rows, false, nullptr, p.last ? 2 : -1));
+  };
+
+  uint64_t need_4096 = 0;
+  {
+    Harness h(three);
+    const PrefillQuote q = PrefillPricing(h.in).quote(source_of(src_m, plans[2]));
+    need_4096 = q.passes.size() == 3 ? q.passes[1].device_need_bytes : 0;
+  }
+  check(need_4096 > 0, "threads: the 4096-row pass's need is known");
+
+  struct Setup {
+    const char* name;
+    const PrefillPassSplit* split;
+    bool short_tail = false;    // the last pass's manifest has 2 steps
+    bool tight_middle = false;  // the 4096-row shape one byte short of a resident expert's need
+  };
+  int compared = 0;
+  bool all_same = true;
+  for (const Setup& setup : {Setup{"three", &three}, Setup{"ten", &ten}, Setup{"short tail", &three, true},
+                             Setup{"tight middle", &three, false, true}}) {
+    std::vector<std::unique_ptr<Harness>> harness;
+    std::vector<std::unique_ptr<PrefillPricing>> pricing;
+    for (int threads : {1, 2, 3, 8}) {
+      auto h = std::make_unique<Harness>(*setup.split);
+      h->resume_decode();
+      h->move_in_from_nothing();
+      if (setup.short_tail) h->in.pass_manifest = short_tail;
+      if (setup.tight_middle) {
+        h->in.budget_for_shape = [need_4096](const HandPlanShape& s) {
+          PrefillBudgets b;
+          if (s.rows == 4096) b.device_bytes = need_4096 - 1;
+          return std::optional<PrefillBudgets>(b);
+        };
+      }
+      h->in.threads = threads;
+      pricing.push_back(std::make_unique<PrefillPricing>(h->in));
+      harness.push_back(std::move(h));
+    }
+    check(pricing[0]->ok(), std::string("threads: the ") + setup.name + " pricing builds");
+    const size_t passes = size_t(pricing[0]->passes());
+    for (const WalkPlan& wp : plans) {
+      const WalkSource src = source_of(src_m, wp);
+      const PrefillQuote one = pricing[0]->quote(src);
+      for (size_t t = 1; t < pricing.size(); ++t) {
+        const bool same = same_quote_bits(one, pricing[t]->quote(src));
+        all_same = all_same && same;
+        ++compared;
+      }
+      // Under a walk budget of every size from one to one past the passes, fresh or all but one walk spent: the same
+      // stop, the same budget left.
+      for (size_t cap = 1; cap <= passes + 1; ++cap) {
+        for (size_t used : {size_t(0), cap - 1}) {
+          PrefillWalkBudget b1{cap, used, false};
+          const PrefillQuote q1 = pricing[0]->quote(src, nullptr, nullptr, &b1);
+          for (size_t t = 1; t < pricing.size(); ++t) {
+            PrefillWalkBudget bt{cap, used, false};
+            const bool same = same_quote_bits(q1, pricing[t]->quote(src, nullptr, nullptr, &bt)) &&
+                              b1.walks_used == bt.walks_used && b1.exhausted == bt.exhausted;
+            all_same = all_same && same;
+            ++compared;
+          }
+        }
+      }
+    }
+  }
+  check(all_same, "threads: 2, 3 and 8 threads quote every candidate as one thread does, budgets and refusals too (" +
+                      std::to_string(compared) + " quotes)");
+
+  // Those cases reach every end of a quote: feasible, a pass over its budget, a depth refused at a pass, a walk
+  // budget stopping it.
+  {
+    Harness h(three);
+    h.in.threads = 3;
+    h.in.pass_manifest = short_tail;
+    const PrefillPricing pricing(h.in);
+    const PrefillQuote q = pricing.quote(source_of(src_m, deep));
+    check(!q.valid && q.fail_pass == 2 && q.walks_evaluated == 2 && q.passes.size() == 2,
+          "threads: a depth refused at the tail stops the quote there, the passes before it walked and kept");
+    PrefillWalkBudget budget{1, 0, false};
+    const PrefillQuote stopped = pricing.quote(source_of(src_m, plans[2]), nullptr, nullptr, &budget);
+    check(stopped.budget_exhausted && stopped.fail_pass == 1 && stopped.walks_evaluated == 1 &&
+              budget.walks_used == 1 && budget.exhausted,
+          "threads: a one-walk budget stops the quote at the second pass, one walk charged");
+  }
+  {
+    Harness h(three);
+    h.in.threads = 3;
+    h.in.budget_for_shape = [need_4096](const HandPlanShape& s) {
+      PrefillBudgets b;
+      if (s.rows == 4096) b.device_bytes = need_4096 - 1;
+      return std::optional<PrefillBudgets>(b);
+    };
+    const PrefillQuote q = PrefillPricing(h.in).quote(source_of(src_m, plans[2]));
+    check(q.valid && !q.feasible && q.fail_kind == ResidencyFailKind::vram && q.fail_pass == 1 &&
+              q.passes.size() == 3 && !q.passes[2].priced,
+          "threads: a pass over its budget is named, the passes after it walked, none priced");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -906,5 +1080,6 @@ int main() {
   test_pull_ahead_limits();
   test_manifest_refusals();
   test_concurrent_quote();
+  test_threads_quote_alike();
   return flyx::test::finish("prefill_pricing_test");
 }

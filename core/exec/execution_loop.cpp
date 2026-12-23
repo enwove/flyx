@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/os/os.h"
+#include "core/resources/core_ledger.h"
 
 namespace flyx::exec {
 namespace {
@@ -112,6 +113,9 @@ void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->budget_for_shape = ctx.budget_for_shape;
   req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
   req->model_name = ctx.model_name;
+  // A prompt's solve is on its way to the first token: its quotes compute their passes on as many threads as the CPU
+  // pools may keep busy now (the plan is the same for any count).
+  req->quote_threads = resources::CoreLedger::process().pools();
 }
 
 struct PrefillBudgetScopeGuard {
@@ -469,6 +473,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     preview->evaluated_shapes.clear();
     preq.evaluated_shapes = &preview->evaluated_shapes;
     preq.candidate_shapes = preview->candidates;
+    if (preview->quote_threads > 0) preq.quote_threads = preview->quote_threads;
     for (const auto& shape : preq.candidate_shapes) {
       if (!state.allow_layer_by_layer && shape.order == interfaces::ManifestOrder::layer_by_layer) {
         out.error = "backend does not support layer-by-layer prefill";

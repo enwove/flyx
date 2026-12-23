@@ -91,6 +91,7 @@ struct Args {
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
+  int solve_quote_threads = 0; // solve-plan --quote-threads N (0: the engine's count)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -114,7 +115,9 @@ constexpr int kPromptSetMaxNew = 512;
                "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"
                "                       Preview a fresh prefill with the runtime planner and export its JSON plan.\n"
                "                       Optional constraints: --max-sub-rows N, --solve-order lbl|pbp,\n"
-               "                       --solve-pass-rows N, --solve-sub-rows N.\n"
+               "                       --solve-pass-rows N, --solve-sub-rows N.  --quote-threads N: the threads\n"
+               "                       a quote computes its passes on (default: as many as the CPU pools keep\n"
+               "                       busy; every count gives the same plan).\n"
                "       flyx serve [MODEL] [options]   (the HTTP API; flyx serve --help lists its options)\n"
                "       flyx --version\n"
                "  MODEL                a .gguf or .flyx file, or a Hugging Face name (org/name:QUANT), fetched into\n"
@@ -259,6 +262,8 @@ Args parse(int argc, char** argv) {
         bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
+    else if (a.cmd == "solve-plan" && s == "--quote-threads")
+      a.solve_quote_threads = apps::whole_flag("--quote-threads", next(), 1, INT_MAX);
     else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
@@ -1489,6 +1494,7 @@ int cmd_solve_plan(const Args& a) {
   }
   exec::PrefillPreview preview;
   preview.max_sub_rows = a.solve_max_sub_rows;
+  preview.quote_threads = a.solve_quote_threads;
   if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
     plan::HandPlanShape sh;
     sh.rows = a.solve_rows;
@@ -1554,11 +1560,11 @@ int cmd_solve_plan(const Args& a) {
   std::fprintf(stderr,
                "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
                "ttft=%.1f ms (move_in=%.1f pass=%.1f return_to_decode=%.1f) | "
-               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB\n",
+               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB | solved in %.1f ms\n",
                pass, sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
                solved.walk_plan.pull_ahead, solved.walk_plan.stage_ahead, solved.total_cost_ms, solved.move_in_ms,
                solved.exec_ms, solved.move_to_decode_ms, double(solved.held_peak_bytes) / (1 << 20),
-               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20));
+               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20), step.plan_ms);
   const auto name = a.solve_plan_name.empty() ? "solved-" + std::to_string(sh.rows) : a.solve_plan_name;
   plan::HandPlan hand;
   std::string json, err;

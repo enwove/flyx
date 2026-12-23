@@ -4,8 +4,10 @@
 #include "core/plan/walk_index.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <exception>
+#include <thread>
 #include <utility>
 
 namespace flyx::plan {
@@ -59,6 +61,33 @@ PrefillQuote refused(PrefillQuote q, int pass, std::string why) {
   q.fail_pass = pass;
   q.error = std::move(why);
   return q;
+}
+
+// Runs task(0) .. task(n - 1), each once, on up to `threads` threads (the caller's among them), and returns when all
+// are done.  A helper that cannot be started (no thread, or no memory for its state) leaves its share to the others.
+// `task` must not throw.
+template <class Task>
+void run_tasks(size_t n, int threads, const Task& task) {
+  const size_t workers = std::min(n, size_t(std::max(threads, 1)));
+  if (workers <= 1) {
+    for (size_t i = 0; i < n; ++i) task(i);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  const auto drain = [&] {
+    for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) task(i);
+  };
+  std::vector<std::thread> helpers;
+  helpers.reserve(workers - 1);
+  for (size_t w = 1; w < workers; ++w) {
+    try {
+      helpers.emplace_back(drain);
+    } catch (...) {
+      break;
+    }
+  }
+  drain();
+  for (std::thread& t : helpers) t.join();
 }
 
 // The sums a feasible quote publishes, gathered aside so a refused one publishes none.
@@ -244,6 +273,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   wopt_ = pass_walk_options(in.contract);
   facts_ = in.facts;
   decode_held_peak_bytes_ = in.decode_held_peak_bytes;
+  threads_ = std::max(in.threads, 1);
 
   // Budgets once a distinct pass shape: a long prompt's passes come in a few widths.
   std::vector<std::pair<HandPlanShape, PrefillBudgets>> shape_budgets;
@@ -355,6 +385,121 @@ int PrefillPricing::max_pull_ahead() const {
   return limit;
 }
 
+// One pass's part of a quote, computed apart from the others (quote_pass): everything that pass alone decides, as
+// far as it gets on its own.  quote() reads it in pass order and decides what of it counts.
+struct PrefillPricing::PassQuote {
+  // Where the pass stopped on its own: its manifest refused; its projection, or its depth against its own steps,
+  // refused; its walk refused; or not walked, as the walk budget refuses it before its walk.
+  enum class Stop : uint8_t { none, manifest, projection, walk, unwalked };
+  // Where computing it threw: before its walk would be charged, in the walk, its fit, its misfit's reason, its price
+  // or its move-in.
+  enum class Stage : uint8_t { before_walk, walk, fit, misfit, price, move_in };
+  Stop stop = Stop::none;
+  std::string why;   // a stop's reason, the pass named
+  int limit = 0;     // the deepest pull_ahead its own steps admit
+  PassProjection proj;
+  bool reuse = false;  // the caller's walk stands for it
+  WalkResult own;      // its own walk (none when reused)
+  PrefillPassPrice pp;  // its peaks and fit; the priced fields are quote()'s to set
+  bool dev_ok = true, pin_ok = true, ram_ok = true;
+  std::string misfit;  // !pp.fits: check_hand_plan_fit's reason, the pass named
+  PassTiming timing;   // its price, made when it fits (quote() reads it only while every pass before it fit and priced)
+  MoveInCost move_in;  // pass 0 with price_move_in_: the move from the bound layout, made when it priced
+  std::exception_ptr thrown;
+  Stage thrown_at = Stage::before_walk;
+};
+
+PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource& src, const WalkResult* walked,
+                                                     const WalkOptions* walked_with, bool may_walk) const {
+  PassQuote r;
+  const PassFacts& pf = passes_[k];
+  const ResourceManifest& m = *pf.manifest;
+  PassQuote::Stage stage = PassQuote::Stage::before_walk;
+  try {
+    if (!m.refusal.empty()) {
+      r.stop = PassQuote::Stop::manifest;
+      r.why = pass_name(pf.pass) + ": manifest refused: " + m.refusal;
+      return r;
+    }
+    r.limit = pull_ahead_limit(m);
+    r.proj = src.manifest && src.manifest == source_manifest_.get()
+                 ? project_by_index_map(src, m, pf.from_source, /*target_kv_indexed=*/false, facts_)
+                 : project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts_);
+    if (!r.proj.ok) {
+      r.stop = PassQuote::Stop::projection;
+      r.why = pass_name(pf.pass) + ": " + r.proj.error;
+      return r;
+    }
+    // This pass's own depth against this pass's own steps (a narrowed tail may be pass-major with fewer steps than a
+    // long pass): the first pass that cannot run this depth refuses the quote, naming that pass.
+    if (r.proj.wp.pull_ahead < 1 || r.proj.wp.pull_ahead > r.limit) {
+      r.stop = PassQuote::Stop::projection;
+      r.why = pass_name(pf.pass) + ": " + pull_ahead_refusal(r.proj.wp.pull_ahead, m);
+      return r;
+    }
+    WalkOptions pass_wopt = wopt_;
+    pass_wopt.carried_prefill_bytes = pf.budgets.carried_prefill_bytes;
+    r.reuse = passes_.size() == 1 && walked && walked_with && walked->valid && src.manifest == &m &&
+              r.proj.same_as_source && same_walk_options(*walked_with, pass_wopt);
+    if (!r.reuse) {
+      if (!may_walk) {
+        r.stop = PassQuote::Stop::unwalked;
+        return r;
+      }
+      stage = PassQuote::Stage::walk;
+      r.own = walk(pf.basis->index(m), r.proj.wp, pass_wopt);
+    }
+    const WalkResult& wr = r.reuse ? *walked : r.own;
+    if (!wr.valid) {
+      r.stop = PassQuote::Stop::walk;
+      r.why = pass_name(pf.pass) + ": walk refused: " + (wr.error ? wr.error : "?");
+      return r;
+    }
+
+    // The three peaks against this pass's own budgets.
+    stage = PassQuote::Stage::fit;
+    PrefillPassPrice& pp = r.pp;
+    pp.pass = pf.pass;
+    pp.device_need_bytes = walk_pool_need(wr);  // what check_hand_plan_fit compares with the device budget
+    pp.held_vram_bytes = walk_held_vram(wr);
+    pp.pinned_peak_bytes = wr.host_peak_bytes;
+    pp.private_ram_bytes = private_ram_of(wr);
+    pp.fits = check_hand_plan_fit(wr, m, pf.budgets, nullptr);
+    const PrefillBudgets& b = pf.budgets;
+    r.dev_ok = b.device_bytes == 0 || pp.device_need_bytes <= b.device_bytes;
+    r.pin_ok = b.pinned_cap().holds(pp.pinned_peak_bytes);
+    r.ram_ok = b.ram_bytes == 0 || pp.private_ram_bytes <= b.ram_bytes;
+    if (!pp.fits) {
+      stage = PassQuote::Stage::misfit;
+      std::string why;
+      check_hand_plan_fit(wr, m, b, &why);
+      r.misfit = pass_name(pf.pass) + ": " + why;
+      return r;  // never priced: the passes run one after another, each behind the previous one's end
+    }
+
+    stage = PassQuote::Stage::price;
+    const bool last = k + 1 == passes_.size();
+    DecodeTransitionContext home;
+    home.decode_resident_in_other_phase = decode_resident_;
+    home.decode_held_peak_bytes = decode_held_peak_bytes_;
+    home.held_granule_bytes = wopt_.held_granule_bytes;
+    home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
+    r.timing =
+        price_walk_pass(m, r.proj.wp, wr, pf.basis->speeds, last && !decode_resident_.empty() ? &home : nullptr);
+    if (r.timing.valid && k == 0 && price_move_in_) {
+      stage = PassQuote::Stage::move_in;
+      r.move_in = count_move_in(m, r.proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
+                                move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
+      r.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
+      r.move_in.ms = price_move_in_ms(r.move_in, pf.basis->speeds);
+    }
+  } catch (...) {
+    r.thrown = std::current_exception();
+    r.thrown_at = stage;
+  }
+  return r;
+}
+
 PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walked,
                                    const WalkOptions* walked_with, PrefillWalkBudget* budget) const {
   PrefillQuote q;
@@ -379,147 +524,134 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   Sums sum;
   PassTiming last_timing;
   bool priced_all = true;  // every pass so far fit and was priced
+  // The walks `budget` still allows.  Every pass read charges one in pass order (a reused walk, never charged, is a
+  // one-pass split's only pass), so a pass from this index on is never walked: its charge refuses first.
+  const size_t walk_room = budget && budget->max_walks != 0
+                               ? (budget->walks_used < budget->max_walks ? budget->max_walks - budget->walks_used : 0)
+                               : passes_.size();
 
-  for (size_t k = 0; k < passes_.size(); ++k) {
-    const PassFacts& pf = passes_[k];
-    const ResourceManifest& m = *pf.manifest;
-    if (!m.refusal.empty()) {
-      return refused(std::move(q), int(k), pass_name(pf.pass) + ": manifest refused: " + m.refusal);
-    }
-    // This pass's own bound joins the quote's common bound here, before any refusal below can stop the quote.
-    const int pass_limit = pull_ahead_limit(m);
-    q.pull_ahead_limit = q.pull_ahead_limit == 0 ? pass_limit : std::min(q.pull_ahead_limit, pass_limit);
-    PassProjection proj = src.manifest && src.manifest == source_manifest_.get()
-                              ? project_by_index_map(src, m, pf.from_source, /*target_kv_indexed=*/false, facts_)
-                              : project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts_);
-    if (!proj.ok) return refused(std::move(q), int(k), pass_name(pf.pass) + ": " + proj.error);
-    // This pass's own depth against this pass's own steps (a narrowed tail may be pass-major with fewer steps
-    // than a long pass): the first pass that cannot run this depth refuses the quote, naming that pass.
-    if (proj.wp.pull_ahead < 1 || proj.wp.pull_ahead > pass_limit) {
-      return refused(std::move(q), int(k),
-                     pass_name(pf.pass) + ": " + pull_ahead_refusal(proj.wp.pull_ahead, m));
-    }
-    WalkOptions pass_wopt = wopt_;
-    pass_wopt.carried_prefill_bytes = pf.budgets.carried_prefill_bytes;
-    const bool reuse = passes_.size() == 1 && walked && walked_with && walked->valid && src.manifest == &m &&
-                       proj.same_as_source && same_walk_options(*walked_with, pass_wopt);
-    WalkResult own;
-    if (!reuse) {
-      // Charge before the walk, at the call site: a walk() that refuses still counts (its cost was paid), and at
-      // the cap the walk is not made at all and the quote stops here, partial (never feasible, peaks gathered so
-      // far are not whole).  A reused source walk was charged by its maker and is not charged again.
-      if (budget && !budget->take()) {
-        PrefillQuote stopped = refused(std::move(q), int(k),
-                                       pass_name(pf.pass) + ": walk budget exhausted at " +
-                                           std::to_string(budget->max_walks) + " walks");
-        stopped.budget_exhausted = true;
-        return stopped;
-      }
-      ++q.walks_evaluated;
-      own = walk(pf.basis->index(m), proj.wp, pass_wopt);
-    }
-    const WalkResult& wr = reuse ? *walked : own;
-    if (!wr.valid) {
-      return refused(std::move(q), int(k), pass_name(pf.pass) + ": walk refused: " + (wr.error ? wr.error : "?"));
-    }
-
-    // The three peaks against this pass's own budgets.
-    PrefillPassPrice pp;
-    pp.pass = pf.pass;
-    pp.device_need_bytes = walk_pool_need(wr);  // what check_hand_plan_fit compares with the device budget
-    pp.held_vram_bytes = walk_held_vram(wr);
-    pp.pinned_peak_bytes = wr.host_peak_bytes;
-    pp.private_ram_bytes = private_ram_of(wr);
-    pp.fits = check_hand_plan_fit(wr, m, pf.budgets, nullptr);
-    const PrefillBudgets& b = pf.budgets;
-    const bool dev_ok = b.device_bytes == 0 || pp.device_need_bytes <= b.device_bytes;
-    const bool pin_ok = b.pinned_cap().holds(pp.pinned_peak_bytes);
-    const bool ram_ok = b.ram_bytes == 0 || pp.private_ram_bytes <= b.ram_bytes;
-    q.device_fits = q.device_fits && dev_ok;
-    q.pinned_fits = q.pinned_fits && pin_ok;
-    q.ram_fits = q.ram_fits && ram_ok;
-    q.device_need_bytes = std::max(q.device_need_bytes, pp.device_need_bytes);
-    q.held_vram_bytes = std::max(q.held_vram_bytes, pp.held_vram_bytes);
-    q.pinned_peak_bytes = std::max(q.pinned_peak_bytes, pp.pinned_peak_bytes);
-    q.private_ram_bytes = std::max(q.private_ram_bytes, pp.private_ram_bytes);
-    q.pageable_bytes = std::max(q.pageable_bytes, wr.pageable_bytes);
-    q.stage_ring_bytes = std::max(q.stage_ring_bytes, wr.stage_ring_bytes);
-    if (!pp.fits && q.fail_kind == ResidencyFailKind::none) {
-      q.fail_pass = int(k);
-      if (!dev_ok) {
-        q.fail_kind = ResidencyFailKind::vram;
-        q.fail_need_bytes = pp.device_need_bytes;
-        q.fail_budget_bytes = b.device_bytes;
-      } else if (!pin_ok) {
-        q.fail_kind = ResidencyFailKind::pinned;
-        q.fail_need_bytes = pp.pinned_peak_bytes;
-        q.fail_budget_bytes = b.pinned_bytes;
-      } else {
-        q.fail_kind = ram_ok ? ResidencyFailKind::other : ResidencyFailKind::ram;
-        q.fail_need_bytes = pp.private_ram_bytes;
-        q.fail_budget_bytes = b.ram_bytes;
-      }
-      std::string why;
-      check_hand_plan_fit(wr, m, b, &why);
-      q.error = pass_name(pf.pass) + ": " + why;
-    }
-
-    // Priced only while every pass so far fit: the passes run one after another, each behind the previous one's end.
-    priced_all = priced_all && pp.fits;
-    if (priced_all) {
-      const bool last = k + 1 == passes_.size();
-      DecodeTransitionContext home;
-      home.decode_resident_in_other_phase = decode_resident_;
-      home.decode_held_peak_bytes = decode_held_peak_bytes_;
-      home.held_granule_bytes = wopt_.held_granule_bytes;
-      home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
-      const PrefillPassBasis& basis = *pf.basis;
-      PassTiming t = price_walk_pass(m, proj.wp, wr, basis.speeds, last && !decode_resident_.empty() ? &home : nullptr);
-      if (!t.valid) {
-        priced_all = false;
-        if (q.fail_kind == ResidencyFailKind::none) {
-          q.fail_kind = ResidencyFailKind::other;
-          q.fail_pass = int(k);
-          q.error = pass_name(pf.pass) + ": price refused: " + t.error;
+  // The passes are computed apart, threads_ at a time, then read in pass order as one thread would read them: a pass
+  // is charged to the budget, stops the quote, adds its peaks or its price exactly where it would.  What a pass threw
+  // is thrown where computing it in that order would have thrown.
+  const size_t batch = size_t(threads_);
+  std::vector<PassQuote> computed;
+  for (size_t begin = 0; begin < passes_.size(); begin += batch) {
+    const size_t end = std::min(passes_.size(), begin + batch);
+    computed.clear();
+    computed.resize(end - begin);
+    run_tasks(end - begin, threads_, [&](size_t i) {
+      computed[i] = quote_pass(begin + i, src, walked, walked_with, begin + i < walk_room);
+    });
+    for (size_t k = begin; k < end; ++k) {
+      PassQuote& r = computed[k - begin];
+      const PassFacts& pf = passes_[k];
+      const auto rethrow_at = [&r](PassQuote::Stage stage) {
+        if (r.thrown && r.thrown_at == stage) std::rethrow_exception(r.thrown);
+      };
+      rethrow_at(PassQuote::Stage::before_walk);
+      if (r.stop == PassQuote::Stop::manifest) return refused(std::move(q), int(k), std::move(r.why));
+      // This pass's own bound joins the quote's common bound here, before any refusal below can stop the quote.
+      q.pull_ahead_limit = q.pull_ahead_limit == 0 ? r.limit : std::min(q.pull_ahead_limit, r.limit);
+      if (r.stop == PassQuote::Stop::projection) return refused(std::move(q), int(k), std::move(r.why));
+      if (!r.reuse) {
+        // Charge before the walk, at the call site: a walk() that refuses still counts (its cost was paid), and at
+        // the cap the walk is not made at all and the quote stops here, partial (never feasible, peaks gathered so
+        // far are not whole).  A reused source walk was charged by its maker and is not charged again.
+        if (budget && !budget->take()) {
+          PrefillQuote stopped = refused(std::move(q), int(k),
+                                         pass_name(pf.pass) + ": walk budget exhausted at " +
+                                             std::to_string(budget->max_walks) + " walks");
+          stopped.budget_exhausted = true;
+          return stopped;
         }
-      } else {
-        pp.priced = true;
-        // The hosted fetch: placed on the pass's steps, inside the walk price already (t.hosted_read_total_ms of its
-        // makespan); placed serially, after it (0 without one: every sum below is then bit for bit the walk's own).
-        pp.hosted_kv_ms = t.hosted_read_total_ms + basis.hosted_serial_ms;
-        pp.hosted_bytes = basis.hosted.bytes;
-        pp.hosted_placement = basis.hosted.placement;
-        pp.pass_ms = t.pass_ms + basis.hosted_serial_ms;
-        pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
-        sum.h2d += wr.h2d_total;
-        sum.d2h += wr.d2h_total;
-        sum.stage += t.stage_bytes_total;
-        sum.host_read += wr.host_read_total;
-        sum.pass_ms += pp.pass_ms;
-        sum.hosted_ms += pp.hosted_kv_ms;
-        sum.hosted_serial_ms += basis.hosted_serial_ms;
-        sum.hosted_bytes += basis.hosted.bytes;
-        sum.compute_ms += t.compute_total_ms;
-        sum.exposed_ms += t.exposed_transfer_total_ms;
-        sum.vmm_ms += t.vmm_pass_total_ms;
-        if (!last) sum.before_last_ms += pp.pass_ms;
-        if (last) sum.last_hosted_serial_ms = basis.hosted_serial_ms;
-        if (k == 0 && price_move_in_) {
-          q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
-                                    move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
-          q.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
-          q.move_in.ms = price_move_in_ms(q.move_in, basis.speeds);
-        }
-        if (last) last_timing = std::move(t);
+        ++q.walks_evaluated;
       }
-    }
-    q.passes.push_back(pp);
-    if (k == 0) {
-      q.first.pass = pf.pass;
-      q.first.manifest = pf.manifest;
-      q.first.reused_walk = reuse;
-      if (!reuse) q.first.walk = std::move(own);
-      q.first.projection = std::move(proj);
+      rethrow_at(PassQuote::Stage::walk);
+      if (r.stop == PassQuote::Stop::walk) return refused(std::move(q), int(k), std::move(r.why));
+      rethrow_at(PassQuote::Stage::fit);
+      const WalkResult& wr = r.reuse ? *walked : r.own;
+
+      PrefillPassPrice pp = r.pp;
+      q.device_fits = q.device_fits && r.dev_ok;
+      q.pinned_fits = q.pinned_fits && r.pin_ok;
+      q.ram_fits = q.ram_fits && r.ram_ok;
+      q.device_need_bytes = std::max(q.device_need_bytes, pp.device_need_bytes);
+      q.held_vram_bytes = std::max(q.held_vram_bytes, pp.held_vram_bytes);
+      q.pinned_peak_bytes = std::max(q.pinned_peak_bytes, pp.pinned_peak_bytes);
+      q.private_ram_bytes = std::max(q.private_ram_bytes, pp.private_ram_bytes);
+      q.pageable_bytes = std::max(q.pageable_bytes, wr.pageable_bytes);
+      q.stage_ring_bytes = std::max(q.stage_ring_bytes, wr.stage_ring_bytes);
+      if (!pp.fits && q.fail_kind == ResidencyFailKind::none) {
+        rethrow_at(PassQuote::Stage::misfit);
+        const PrefillBudgets& b = pf.budgets;
+        q.fail_pass = int(k);
+        if (!r.dev_ok) {
+          q.fail_kind = ResidencyFailKind::vram;
+          q.fail_need_bytes = pp.device_need_bytes;
+          q.fail_budget_bytes = b.device_bytes;
+        } else if (!r.pin_ok) {
+          q.fail_kind = ResidencyFailKind::pinned;
+          q.fail_need_bytes = pp.pinned_peak_bytes;
+          q.fail_budget_bytes = b.pinned_bytes;
+        } else {
+          q.fail_kind = r.ram_ok ? ResidencyFailKind::other : ResidencyFailKind::ram;
+          q.fail_need_bytes = pp.private_ram_bytes;
+          q.fail_budget_bytes = b.ram_bytes;
+        }
+        q.error = std::move(r.misfit);
+      }
+
+      // Priced only while every pass so far fit: the passes run one after another, each behind the previous one's end.
+      priced_all = priced_all && pp.fits;
+      if (priced_all) {
+        rethrow_at(PassQuote::Stage::price);
+        const bool last = k + 1 == passes_.size();
+        PassTiming& t = r.timing;
+        if (!t.valid) {
+          priced_all = false;
+          if (q.fail_kind == ResidencyFailKind::none) {
+            q.fail_kind = ResidencyFailKind::other;
+            q.fail_pass = int(k);
+            q.error = pass_name(pf.pass) + ": price refused: " + t.error;
+          }
+        } else {
+          const PrefillPassBasis& basis = *pf.basis;
+          pp.priced = true;
+          // The hosted fetch: placed on the pass's steps, inside the walk price already (t.hosted_read_total_ms of its
+          // makespan); placed serially, after it (0 without one: every sum below is then bit for bit the walk's own).
+          pp.hosted_kv_ms = t.hosted_read_total_ms + basis.hosted_serial_ms;
+          pp.hosted_bytes = basis.hosted.bytes;
+          pp.hosted_placement = basis.hosted.placement;
+          pp.pass_ms = t.pass_ms + basis.hosted_serial_ms;
+          pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
+          sum.h2d += wr.h2d_total;
+          sum.d2h += wr.d2h_total;
+          sum.stage += t.stage_bytes_total;
+          sum.host_read += wr.host_read_total;
+          sum.pass_ms += pp.pass_ms;
+          sum.hosted_ms += pp.hosted_kv_ms;
+          sum.hosted_serial_ms += basis.hosted_serial_ms;
+          sum.hosted_bytes += basis.hosted.bytes;
+          sum.compute_ms += t.compute_total_ms;
+          sum.exposed_ms += t.exposed_transfer_total_ms;
+          sum.vmm_ms += t.vmm_pass_total_ms;
+          if (!last) sum.before_last_ms += pp.pass_ms;
+          if (last) sum.last_hosted_serial_ms = basis.hosted_serial_ms;
+          if (k == 0 && price_move_in_) {
+            rethrow_at(PassQuote::Stage::move_in);
+            q.move_in = r.move_in;
+          }
+          if (last) last_timing = std::move(t);
+        }
+      }
+      q.passes.push_back(pp);
+      if (k == 0) {
+        q.first.pass = pf.pass;
+        q.first.manifest = pf.manifest;
+        q.first.reused_walk = r.reuse;
+        if (!r.reuse) q.first.walk = std::move(r.own);
+        q.first.projection = std::move(r.proj);
+      }
     }
   }
 
