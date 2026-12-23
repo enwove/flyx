@@ -8554,6 +8554,93 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   rt.clear();
 }
 
+// A prefill pass's plan counts the rows it writes back to the host, not the pinned copy a resident weight keeps.  The
+// next pass's publish keeps the scratch the pass mapped for them: it would map it again in that pass.
+static void test_prefill_publish_keeps_pass_scratch_warm() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.host_pool().granule();
+  ResourceManifest m;
+  ResourceObject wo;
+  wo.name = "w";
+  wo.kind = ObjectKind::dense_weights;
+  wo.owner = {OwnerKind::layer, 0};
+  wo.bytes = 8 * g;
+  wo.key = default_object_key(ObjectKind::dense_weights, wo.owner, 0);
+  const int w = m.add_object(wo);
+  auto add_rows = [&](const char* name, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::row_result;
+    o.owner = {ok, idx};
+    o.bytes = 2 * g;
+    o.slices = 2;
+    o.persistent = false;
+    return m.add_object(std::move(o));
+  };
+  const int h0 = add_rows("embedding output", OwnerKind::model, 0);
+  const int h1 = add_rows("output of visit 0", OwnerKind::visit, 0);
+  // Layer by layer over two slices: each slice's rows wait on the host while the other slice runs.
+  auto mk = [&](StepKind k, int v, int sl, std::vector<StepUse> uses) {
+    ResourceStep st;
+    st.kind = k;
+    st.visit = v;
+    st.physical_layer = v;
+    st.slice = sl;
+    st.rows = 32;
+    st.uses = std::move(uses);
+    return st;
+  };
+  m.steps = {
+      mk(StepKind::embed, -1, 0, {{h0, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::embed, -1, 1, {{h0, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::layer, 0, 0,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 0, g, Access::read, 0, 0, 0, 0},
+          {h1, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::layer, 0, 1,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 1, g, Access::read, 0, 0, g, 0},
+          {h1, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::head, -1, 0, {{h1, 0, g, Access::read, 0, 0, 0, 0}}),
+      mk(StepKind::head, -1, 1, {{h1, 1, g, Access::read, 0, 0, g, 0}}),
+  };
+  m.visits = 1;
+
+  WalkPlan wp = floor_plan(m);
+  wp.keep[size_t(w)] = Keep::resident;
+  wp.host_pageable.assign(m.objects.size(), 0);
+  const WalkResult wr = walk(m, wp);
+  EXPECT(wr.valid && wr.d2h_total > 0);
+  EXPECT(wr.host_peak_bytes < 8 * g);  // the rows alone: the weight's host copy is not the pass's
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = req.pass_rows = 64;
+  req.sub_rows = 32;
+  const FlatResourcePlan flat = flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  publish_flat(rt, flat);
+
+  // The weight's pinned copy, as loading leaves it.
+  const int tid_w = rt.find_object_by_key(m.objects[size_t(w)].key);
+  EXPECT(tid_w >= 0);
+  rt.objects().ensure_host_backing_range(tid_w, 0, 8 * g, HostTier::pinned);
+  rt.objects().add_host_valid_range(tid_w, 0, 8 * g);
+  publish_flat(rt, flat);
+  // The pass's scratch for its rows on the host; then the next pass's publish.
+  rt.objects().prewarm_transient_pinned_scratch(g);
+  const size_t created = rt.host_pool().created_bytes();
+  EXPECT(created > 8 * g);
+  const VmmStats before = rt.load_vmm_stats();
+  publish_flat(rt, flat);
+  EXPECT(rt.load_vmm_stats().release_calls == before.release_calls);
+  EXPECT(rt.load_vmm_stats().unmap_granules == before.unmap_granules);
+  EXPECT(rt.host_pool().created_bytes() == created);
+  EXPECT(rt.objects().weight_pinned_host_bytes() == 8 * g);
+  rt.clear();
+}
+
 // Regression: single-copy decode weights sitting above phase=0's arena survive in VRAM high zone
 // (0 D2H retire, pessimistic stage ops stripped, 800 GB/s D2D pull in StepExecutor) and are safely D2H-saved
 // whenever a subsequent phase=1 evicts them to host_read or a wider phase=0 clobbers their high-zone slots.
@@ -12336,6 +12423,7 @@ int main() {
   run("test_abi120_device_budget_and_live_host_tier_feedback",
       test_abi120_device_budget_and_live_host_tier_feedback);
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
+  run("test_prefill_publish_keeps_pass_scratch_warm", test_prefill_publish_keeps_pass_scratch_warm);
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);

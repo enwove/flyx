@@ -2266,9 +2266,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         m->paged->trim_host_pool_reclaiming(0);
       } else {
         const size_t cur_outside_pin = m->paged->transfer_engine().total_accounted_pinned_bytes();
-        const size_t plan_pin_cap = (plan->pinned_peak_bytes > 0) ? size_t(plan->pinned_peak_bytes)
-                                                                  : std::numeric_limits<size_t>::max();
-        const size_t tight_pin_cap = std::min(live_pinned_ceiling, plan_pin_cap);
+        const size_t tight_pin_cap =
+            std::min(live_pinned_ceiling, m->paged->warm_pinned_cap(plan->pinned_peak_bytes));
         const size_t tight_pool_cap =
             (tight_pin_cap < std::numeric_limits<size_t>::max())
                 ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)

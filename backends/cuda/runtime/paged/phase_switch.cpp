@@ -114,6 +114,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.executor_.release_stage_ring();
   rt.executor_.clear_high_zone_sources();
   rt.plan_pinned_peak_bytes_ = 0;
+  rt.pass_pinned_need_ = 0;
   rt.observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   rt.lists_ = {};
   rt.manifest_to_table_.clear();
@@ -1790,6 +1791,7 @@ void PhaseSwitch::commit_bindings() {
 }
 
 void PhaseSwitch::issue_post_commit_copies() {
+  rt_.pass_pinned_need_ = 0;
   if (!tp_.simulate_pools) return;
   const size_t gran = rt_.dev_pool_.granule();
   const bool rows_paged = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::row_result)) != 0u;
@@ -1979,10 +1981,13 @@ void PhaseSwitch::issue_post_commit_copies() {
     const size_t desired_pool = std::max(live_weight_pinned + tp_.sim_host_peak,
                                          live_weight_pinned + tp_.pers_host_total + tp_.non_pers_host_peak);
     // The plan's pinned peak names what it keeps mapped past its own needs (the core prices that room against
-    // making it again): the pool, the stage ring and the transfer buffers stay within it.
-    const size_t plan_pin_cap =
-        (plan_.host_peak_bytes > 0) ? size_t(plan_.host_peak_bytes) : std::numeric_limits<size_t>::max();
-    const size_t tight_pin_cap = std::min(live_pinned_ceiling_, plan_pin_cap);
+    // making it again): the pool, the stage ring and the transfer buffers stay within it.  A prefill pass maps its
+    // write-back and scratch again whatever is trimmed here: the warm cap keeps them.
+    if (plan_.phase == 0u)
+      rt_.pass_pinned_need_ = rt_.active_host_lent_bytes() + tp_.pers_host_total + tp_.non_pers_host_peak +
+                              tp_.sim_stage_ring_bytes;
+    const size_t warm_pin_cap = rt_.warm_pinned_cap(plan_.host_peak_bytes);
+    const size_t tight_pin_cap = std::min(live_pinned_ceiling_, warm_pin_cap);
     if (plan_.phase == 0u && tp_.sim_stage_ring_bytes > 0) {
       const size_t cur_ring = rt_.executor_.stage_ring_bytes();
       const bool ring_fits_cap =
