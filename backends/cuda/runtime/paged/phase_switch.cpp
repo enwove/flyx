@@ -1017,12 +1017,33 @@ void PhaseSwitch::reserve_and_evict() {
       rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     }
-    for (const auto& acq : to_acquire) {
-      rt_.table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &rt_.load_vmm_stats_);
-      rollback_acquired.push_back(acq);
-    }
 
     if (run_inplace_pool_ops) {
+      // The in-place ops move bytes a failure cannot move back, and the new fixed holds map after them.  The granules
+      // those holds need beyond what the arena's tail gives back are made idle first, where a refusal still leaves
+      // the previous plan whole; the acquire after the shrink then finds every granule it maps idle.
+      const size_t gran = rt_.device_pool().granule();
+      size_t hold_bytes = 0;
+      std::unordered_map<int, std::vector<uint8_t>> counted;
+      for (const auto& acq : to_acquire) {
+        const std::vector<uint64_t>& mapped = rt_.table_.get(acq.object).device_granules;
+        std::vector<uint8_t>& seen = counted[acq.object];
+        seen.resize(mapped.size(), 0);
+        const size_t end_g = std::min(mapped.size(), (acq.offset + acq.bytes + gran - 1) / gran);
+        for (size_t g = acq.offset / gran; g < end_g; ++g) {
+          if (!mapped[g] && !seen[g]) {
+            seen[g] = 1;
+            hold_bytes += gran;
+          }
+        }
+      }
+      const size_t arena_now = rt_.table_.stream_arena_mapped_bytes();
+      const size_t tail_back =
+          tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped && tp_.arena_mapped_target < arena_now
+              ? arena_now - tp_.arena_mapped_target
+              : 0;
+      if (hold_bytes > tail_back) rt_.device_pool().reserve_idle(hold_bytes - tail_back, &rt_.load_vmm_stats_);
+
       const auto t_wave0 = vmm::Clock::now();
       swaps_begun = true;
       constexpr FenceStream kH2d = FenceStream::kH2DCritical;
@@ -1530,6 +1551,13 @@ void PhaseSwitch::reserve_and_evict() {
       }
     }
 
+    // The new fixed holds map once the arena has shrunk, as pins retire before they acquire: the granules the arena
+    // gave back serve them, where acquiring first would create as many and leave those for the trim to release.
+    // After in-place ops every granule they map is idle (reserved above), so no create can refuse them there.
+    for (const auto& acq : to_acquire) {
+      rt_.table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &rt_.load_vmm_stats_);
+      rollback_acquired.push_back(acq);
+    }
     for (const auto& slot : tp_.pool_slots) {
       rt_.table_.bind_resident_pool_range(slot.tid, slot.offset, slot.bytes);
     }
