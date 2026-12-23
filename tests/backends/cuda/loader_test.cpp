@@ -1751,25 +1751,26 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules).
 // Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
 // qwen4exp_cuda).
-void abi142_modes_refused() {
+void mode_rules_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
   namespace ac = interfaces::abi_checks;
   {
     const ExtendedKinds zeroed;
     std::string why = "unset";
-    require(abi_modes_implemented(zeroed.desc, &why) && why.empty(),
+    require(keeps_mode_rules(zeroed.desc, &why) && why.empty(),
             "the rules take zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
     // An MTP layer over an MoE without hyper-connections names no new field (drafter_oom_names_drafter opens one)
     ExtendedKinds moe_mtp;
     moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
-    require(abi_modes_implemented(moe_mtp.desc, &why) && why.empty(),
+    require(keeps_mode_rules(moe_mtp.desc, &why) && why.empty(),
             "the rules take an MTP layer over an MoE without hyper-connections");
   }
   // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits and of a squared-ReLU MLP and squared-ReLU
-  // experts (bind.cpp abi142_refusal, relu2_rule), each broken alone, refused by the rules and by open before any device
-  // work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then the blocks' in order (an
-  // attention block's DSA rules among them, as cpu_ref's block loop checks them), a block's RELU2 rules in theirs (the
-  // limit, the gate, up and down, the stages beside) before its bias on the logits; kept, the rules take them.
+  // experts (abi_checks.h act_f32_rule, relu2_mlp_rule, moe_experts_rule), each broken alone, refused by the rules and
+  // by open before any device work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then
+  // the blocks' in order (an attention block's DSA rules among them, as cpu_ref's block loop checks them), a block's
+  // RELU2 rules in theirs (the limit, the gate, up and down, the stages beside) before its bias on the logits; kept,
+  // the rules take them.
   using M = ExtendedKinds;
   struct Rule {
     const char* what;
@@ -2064,14 +2065,14 @@ void abi142_modes_refused() {
        moe_limit},
   };
   std::vector<Rule> all = rules;
-  // An MTP layer's MoE without hyper-connections and its side rows (bind.cpp mtp_side_rule), as cpu_ref refuses them
+  // An MTP layer's MoE without hyper-connections and its side rows (abi_checks.h mtp_rule), as cpu_ref refuses them
   for (const ::flyx::test::cpu_ref::MtpCase& c : ::flyx::test::cpu_ref::mtp_cases())
     all.push_back({c.what, c.set, c.refusal});
   for (const Rule& c : all) {
     ExtendedKinds model;
     c.set(model);
     std::string why = "unset";
-    const bool passes = abi_modes_implemented(model.desc, &why);
+    const bool passes = keeps_mode_rules(model.desc, &why);
     if (c.refusal.empty()) {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
       continue;
@@ -2080,7 +2081,7 @@ void abi142_modes_refused() {
     const std::string error = open_refusal(model.desc);
     require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
-  // Latent experts and their side rows (bind.cpp abi142_refusal's moe_latent_side_rule) with the rest of NemoChonk's
+  // Latent experts and their side rows (abi_checks.h moe_experts_rule) with the rest of NemoChonk's
   // FFN rules, on cpu_ref's description of its FFN blocks (tests/backends/cpu_ref/latent_experts.h): each broken alone
   // refused by the rules and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
   // weight's or a block's), in cpu_ref's order; kept, the rules take them.  A rule cpu_ref words its own way (an MLP
@@ -2094,7 +2095,7 @@ void abi142_modes_refused() {
     ::flyx::test::cpu_ref::LatentExperts model;
     c.set(model);
     std::string why = "unset";
-    const bool passes = abi_modes_implemented(model.desc, &why);
+    const bool passes = keeps_mode_rules(model.desc, &why);
     if (!rule_words(c.refusal)) {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
       continue;
@@ -2114,7 +2115,7 @@ void wide_residual_rules() {
   {
     const WideResidual wide;
     std::string why = "unset";
-    require(abi_modes_implemented(wide.desc, &why) && why.empty(),
+    require(keeps_mode_rules(wide.desc, &why) && why.empty(),
             ("the rules take a wide residual of HC READ and WRITE (" + why + ")").c_str());
     const std::string error = open_refusal(wide.desc);
     require(error.empty(), ("a wide residual of HC READ and WRITE opens (" + error + ")").c_str());
@@ -2130,7 +2131,7 @@ void wide_residual_rules() {
     WideResidual model;
     c.set(model);
     std::string why;
-    const bool passes = abi_modes_implemented(model.desc, &why);
+    const bool passes = keeps_mode_rules(model.desc, &why);
     const std::string error = open_refusal(model.desc);
     const std::string as_said = error.empty() ? std::string(": opens") : ": refused (" + error + ")";
     require(passes == (*c.refusal == 0) && why == c.refusal && error == c.refusal,
@@ -2180,7 +2181,7 @@ void gated_delta_product_open() {
     const GatedDeltaProduct model(updates);
     const std::string tag = "a gated delta product of " + std::to_string(updates) + " updates";
     std::string why;
-    require(abi_modes_implemented(model.desc, &why) && why.empty(),
+    require(keeps_mode_rules(model.desc, &why) && why.empty(),
             (tag + ": the rules take it (" + why + ")").c_str());
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
@@ -2201,7 +2202,7 @@ void gated_delta_product_open() {
     GatedDeltaProduct model;
     c.set(model);
     std::string why;
-    require(!abi_modes_implemented(model.desc, &why) && why == c.refusal,
+    require(!keeps_mode_rules(model.desc, &why) && why == c.refusal,
             (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
@@ -2231,7 +2232,7 @@ void dsa_rules() {
     DsaModel model;
     c.set(model);
     std::string why;
-    abi_modes_implemented(model.desc, &why);
+    keeps_mode_rules(model.desc, &why);
     const std::string want = c.reason ? rules::block_refusal(FLYX_BLOCK_ATTN, DsaModel::kAttn, c.reason) : "";
     require(why == want, (std::string(c.what) + ": the rules (" + why + ")").c_str());
     const std::string error = open(model);
@@ -2362,7 +2363,7 @@ void mtp_layer_stages() {
   g.per_layer = 0;
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
   // Its FFN without hyper-connections: an MLP or MoE block that adds to the step's residual, an output norm after it
-  // (open's rule, cpu_ref's: mtp_cases in abi142_modes_refused); an MoE's stages those of moe_layer's one row, no
+  // (open's rule, cpu_ref's: mtp_cases in mode_rules_refused); an MoE's stages those of moe_layer's one row, no
   // residual bank's or loop's.
   auto ffn_refused = [&](const Block& ffn, const char* said, const char* what) {
     m.blocks = {e, a, ffn};
@@ -7495,7 +7496,7 @@ int main(int argc, char** argv) {
     nvfp4_cache_shapes_and_refusals();
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
-    abi142_modes_refused();
+    mode_rules_refused();
     wide_residual_rules();
     owned_weights_of_side_reads();
     gated_delta_product_open();

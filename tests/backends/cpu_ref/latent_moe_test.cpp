@@ -178,7 +178,7 @@ std::string rule(std::vector<flyx_block> blocks, int i) {
   flyx_model_desc d{};
   d.blocks = blocks.data();
   d.n_blocks = int(blocks.size());
-  const char* why = moe_abi142_rule(d, i);
+  const char* why = flyx::interfaces::abi_checks::moe_experts_rule(d, i);
   return why ? why : "";
 }
 

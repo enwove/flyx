@@ -162,8 +162,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
       default: throw std::runtime_error("state kind " + std::to_string(s.kind) + ": not implemented by this backend");
     }
   }
-  // A GDN state's decay floor is its blocks' (one a state: gated_delta_product_refusal), which gdn_prep reads from
-  // the state's dims where it runs on the state's replay rows.
+  // A GDN state's decay floor is its blocks' (one a state: abi_checks.h gated_delta_product_refusal), which gdn_prep
+  // reads from the state's dims where it runs on the state's replay rows.
   std::vector<char> floored(m->states.gdn.size(), 0);
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
@@ -461,7 +461,7 @@ Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve)
   return a;
 }
 
-// A DSA indexer's LayerNorm (index_q_in, index_k_out: kind LAYER with weight and bias, dsa_refusal).
+// A DSA indexer's LayerNorm (index_q_in, index_k_out: kind LAYER with weight and bias, abi_checks.h index_mode_rule).
 LayerNormW layer_norm(WeightLoader& L, const flyx_vnorm& n) { return {L.vec(n.w), L.vec(n.b), float(n.eps)}; }
 
 // A DSA indexer's head weights (index_w [heads][hidden]): a float matrix's exact values (linear_f32's RoundWeight),
@@ -592,9 +592,9 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.index_heads = b.index_heads;
     a.group = b.group_size;
     a.budget = b.token_budget;
-    // QSA's per-head query and key norms; DSA has none (dsa_refusal: weights -1), its keys' LayerNorm is index_k_out
+    // QSA's per-head query and key norms; DSA has none (index_mode_rule: weights -1); its keys' LayerNorm: index_k_out
     if (!dsa) a.index_q_norm = norm(L, b.index_q_norm), a.index_k_norm = norm(L, b.index_k_norm);
-    if (dsa) {  // its open rules: dsa_refusal (abi_modes_implemented, in abi142_refusal's block loop)
+    if (dsa) {  // its rules: abi_checks.h index_mode_rule, which open checks (keeps_mode_rules)
       a.index_mode = FLYX_INDEX_DSA;
       a.key_bits = b.index_key_bits;
       a.index_in = L.lin_stack_quant({b.index_q}, dq, &rows);
@@ -759,8 +759,8 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   expect(!f.body_only || !block_rank(b.lora, 3), "an MLP body (body_only) with adapters");
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  // RELU2 (ABI 142) is ungated: its up alone in w_gu, inter rows; open's rules hold its limit and its
-  // weights (abi142_refusal)
+  // RELU2 is ungated: its up alone in w_gu, inter rows; open's rules hold its limit and its weights
+  // (abi_checks.h relu2_mlp_rule)
   const bool relu2 = b.act == FLYX_MOE_RELU2;
   f.w_gu = relu2 ? L.lin_stack_quant({b.up}, dq, &rows) : L.lin_stack_quant({b.gate, b.up}, dq, &rows);
   expect(rows == (relu2 ? 1 : 2) * f.inter, "MLP gate|up rows do not match its dimensions");
@@ -1665,15 +1665,6 @@ struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
 };
 
-// The MLP beside the experts of an MTP layer's MoE (flyx_moe_block::has_mlp), which that MoE runs on the same rows in
-// the MTP's draft step: a block of the layer (models/drafters/drafter_tree.h, drafter_weight_parts' layer part).  -1
-// where the layer's FFN is an MLP, or an MoE without one.
-int mtp_beside_mlp(const flyx_model_desc& d, const flyx_mtp_block& t) {
-  if (t.mlp < 0 || t.mlp >= d.n_blocks || d.blocks[t.mlp].kind != FLYX_BLOCK_MOE) return -1;
-  const flyx_moe_block& e = d.blocks[t.mlp].moe;
-  return e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP ? e.mlp : -1;
-}
-
 // The blocks of every MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, drafter_weight_parts: its
 // MTP block, optional HC blocks, attention, MLP or MoE (and the MLP beside its experts), and any dedicated embed/head
 // not shared with the target).
@@ -1695,7 +1686,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
     if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
       continue;
     for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
-    if (const int beside = mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
+    if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
     if (t.has_hc) {
       for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
     }
@@ -1745,7 +1736,7 @@ DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
                  (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
              "block " + std::to_string(i) + " names no MLP or MoE block");
       mtp(size_t(b.mtp.mlp));
-      if (const int beside = mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
+      if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
       if (b.mtp.has_hc) {
         mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
         mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
@@ -2592,320 +2583,36 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
-// ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
-// order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
-// first refusal, "" where the description keeps them.  The target's blocks are those of no drafter (an MTP's layer and
-// HC blocks, a kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor
-// WRITE is held to none.  A weight layer (weight_layers) runs from a body up to the next mixer, the FFN after an
-// FFN, or the head.  Then, READ or WRITE anywhere (hc_static), no block beside them that reads the HC norm rows
-// state.cpp then leaves out (hc_dynamic_beside_refusal).
-std::string hc_read_write_refusal(const flyx_model_desc& d) {
-  namespace checks = interfaces::abi_checks;
-  const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
-  std::vector<char> outside(static_cast<size_t>(n), 0);
-  auto mark = [&](int j) {
-    if (j >= 0 && j < n) outside[size_t(j)] = 1;
-  };
-  for (int i = 0; i < n; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.attn);
-      mark(b.mtp.mlp);
-      if (b.mtp.has_hc) {
-        mark(b.mtp.hc_attn);
-        mark(b.mtp.hc_ffn);
-        mark(b.mtp.hc_head);
-      }
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      const int layers = std::clamp(b.kv_shared_mtp.layers, 0, n);
-      for (int j = 0; j < 2 * layers; ++j) mark(b.kv_shared_mtp.first_layer + j);
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
-  auto target_hc = [&](int j) -> const flyx_hc_block* {
-    return j >= 0 && j < n && !outside[size_t(j)] && d.blocks[j].kind == FLYX_BLOCK_HC ? &d.blocks[j].hc : nullptr;
-  };
-  auto read_or_write = [](const flyx_hc_block* h) {
-    return h && (h->phase == FLYX_HC_READ || h->phase == FLYX_HC_WRITE);
-  };
-  bool any = false;
-  for (int i = 0; i < n; ++i) any = any || read_or_write(target_hc(i));
-  if (!any) return checks::hc_dynamic_beside_refusal(d);  // a drafter's READ or WRITE
-  auto mixer = [&](int j) {
-    const int k = d.blocks[j].kind;
-    return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN;
-  };
-  auto ffn = [&](int j) { return d.blocks[j].kind == FLYX_BLOCK_MLP || d.blocks[j].kind == FLYX_BLOCK_MOE; };
-  auto target_body = [&](int j) { return j >= 0 && j < n && !outside[size_t(j)] && (mixer(j) || ffn(j)); };
-  auto refusal = [](int i, const char* reason) { return checks::block_refusal(FLYX_BLOCK_HC, i, reason); };
-  auto present = [&](int w) { return d.weights && w >= 0 && w < d.n_weights && d.weights[w].t; };
-  auto per_stream = [&](int w, int streams) {  // [streams] F32
-    const flyx_tensor_view& t = *d.weights[w].t;
-    return t.dtype == FLYX_DT_F32 && t.ndim == 1 && t.shape[0] == streams;
-  };
-  auto retention = [&](int w, int streams) {  // [streams, streams] F32 or BF16
-    const flyx_tensor_view& t = *d.weights[w].t;
-    return (t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16) && t.ndim == 2 && t.shape[0] == streams &&
-           t.shape[1] == streams;
-  };
-  int first = -1;
-  bool mixes = false, statics = false;  // a MIX or SCATTER seen; a READ or WRITE seen
-  for (int i = 0; i < n; ++i) {
-    const flyx_hc_block* h = target_hc(i);
-    if (!h) continue;
-    if (first < 0) {
-      if (h->phase != FLYX_HC_EXPAND) return refusal(i, checks::kHcFirstExpand);
-      first = i;
-    }
-    const int S = h->streams;
-    if (S != d.blocks[first].hc.streams) return refusal(i, checks::kHcStreams);
-    mixes = mixes || h->phase == FLYX_HC_MIX || h->phase == FLYX_HC_SCATTER;
-    statics = statics || read_or_write(h);
-    if (mixes && statics) return refusal(i, checks::kHcFamilies);
-    if (h->phase == FLYX_HC_READ) {
-      if (!present(h->weights)) return refusal(i, checks::kHcReadWeights);
-      if (h->has_side != 0 && h->has_side != 1) return refusal(i, checks::kHcReadHasSide);
-      if (h->has_side && (!present(h->side_weights) || !present(h->side_norm.w)))
-        return refusal(i, checks::kHcReadSide);
-      if (S < 1 || !per_stream(h->weights, S) || (h->has_side && !per_stream(h->side_weights, S)))
-        return refusal(i, checks::kHcStaticShapes);
-    } else if (h->phase == FLYX_HC_WRITE) {
-      if (!present(h->weights) || !present(h->retain)) return refusal(i, checks::kHcWriteWeights);
-      if (S < 1 || !per_stream(h->weights, S) || !retention(h->retain, S)) return refusal(i, checks::kHcStaticShapes);
-      if (!target_body(i - 1)) return refusal(i, checks::kHcWriteAfterBody);
-    }
-  }
-  // A READ's side rows: read by exactly one MoE of its weight layer routed from them, with no other side writer first.
-  for (int i = 0; i < n; ++i) {
-    const flyx_hc_block* h = target_hc(i);
-    if (!h || h->phase != FLYX_HC_READ || !h->has_side) continue;
-    int readers = 0;
-    bool body = false, ffn_seen = false;
-    for (int j = i + 1; j < n; ++j) {
-      if (outside[size_t(j)]) continue;
-      if (d.blocks[j].kind == FLYX_BLOCK_HEAD) break;
-      const flyx_hc_block* next = target_hc(j);
-      if (next && next->phase == FLYX_HC_READ && next->has_side) break;  // another side writer
-      if (!target_body(j)) continue;
-      if ((mixer(j) && body) || (ffn(j) && ffn_seen)) break;  // the next weight layer
-      body = true;
-      ffn_seen = ffn_seen || ffn(j);
-      if (d.blocks[j].kind == FLYX_BLOCK_MOE && d.blocks[j].moe.routed_from_side) ++readers;
-    }
-    if (readers != 1) return refusal(i, checks::kHcSideReader);
-  }
-  return checks::hc_dynamic_beside_refusal(d);
-}
-
-// The gated delta product's open rules (ABI 142: flyx_gdn_block's and flyx_state's updates, q, k, v, decay_min,
-// gate_first and out_norm_heads) in core/interfaces/abi_checks.h's words, in cpu_ref's order
-// (check_gated_delta_product): the first one broken, empty where none is.
-std::string gated_delta_product_refusal(const flyx_model_desc& d) {
+// The rules of the modes this backend runs past HC READ and WRITE's and the gated delta product's, in cpu_ref's order
+// (the weights', then each block's in block order, then the MTP layers'): the first refusal, "" where the description
+// keeps them.  FLYX_ACT_F32 goes on F32 or BF16 weights alone (lin_f32 holds them exact), of the blocks that read it
+// (routers and the linears bound through lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16
+// inputs past FLYX_MAX_ROWS rows).  Checked on the description before anything is bound, drafters' and paged layers'
+// blocks too, so open refuses before any device work.
+std::string block_rules_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
-  for (int i = 0; i < d.n_states; ++i)
-    if (d.states[i].kind == FLYX_STATE_GDN && d.states[i].updates < 0)
-      return ac::state_refusal(FLYX_STATE_GDN, i, ac::kGdnUpdatesRange);
-  std::map<int, double> floor_of;  // a GDN state's decay_min: its first block's
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_GDN) continue;
-    const flyx_gdn_block& g = d.blocks[i].gdn;
-    auto refusal = [i](const char* reason) { return ac::block_refusal(FLYX_BLOCK_GDN, i, reason); };
-    if (g.updates < 0) return refusal(ac::kGdnUpdatesRange);
-    if (g.rule == FLYX_GDN_RULE_SSM &&
-        (g.updates > 1 || g.qkv < 0 || g.decay_min != 0.0 || g.gate_first != 0 || g.out_norm_heads != 0))
-      return refusal(ac::kGdnSsm);
-    if (g.updates > 1) {  // a key head for each value head, no adapters, a SiLU gate
-      if (g.nk != g.nv) return refusal(ac::kGdnUpdatesHeads);
-      if (std::any_of(g.lora, g.lora + FLYX_GDN_LINS, [](const flyx_lora& l) { return l.rank > 0; }))
-        return refusal(ac::kGdnUpdatesAdapters);
-      if (g.out_gate_act != 0) return refusal(ac::kGdnUpdatesSigmoid);
-    }
-    if (g.state >= 0 && g.state < d.n_states && d.states[g.state].kind == FLYX_STATE_GDN &&
-        std::max(g.updates, 1) != std::max(d.states[g.state].updates, 1))
-      return refusal(ac::kGdnUpdatesState);
-    if (g.qkv < 0 && (g.q < 0 || g.k < 0 || g.v < 0)) return refusal(ac::kGdnApart);
-    if (!std::isfinite(g.decay_min) || g.decay_min > 0.0) return refusal(ac::kGdnDecayMin);
-    if (const auto [at, first] = floor_of.emplace(g.state, g.decay_min); !first && at->second != g.decay_min)
-      return refusal(ac::kGdnDecayMinState);
-    if ((g.gate_first != 0 && g.gate_first != 1) || (g.out_norm_heads != 0 && g.out_norm_heads != 1))
-      return refusal(ac::kGdnFlags);
-  }
-  return {};
-}
-
-// An attention block's index_mode against backend_abi.h's rules for DSA, in abi_checks.h's words and cpu_ref's order
-// (index_mode_refusal there), so a block breaking two rules gets the same words from both; null where it opens.  QSA
-// reads none of DSA's fields.
-const char* dsa_refusal(const flyx_attn_block& b) {
-  namespace rules = interfaces::abi_checks;
-  if (b.index_mode != FLYX_INDEX_QSA && b.index_mode != FLYX_INDEX_DSA) return rules::kIndexMode;
-  if (b.index_mode == FLYX_INDEX_QSA) return nullptr;
-  auto layer_norm_set = [](const flyx_vnorm& n) { return n.kind == FLYX_NORM_LAYER && n.w >= 0 && n.b >= 0; };
-  if (!b.has_indexer) return rules::kDsaIndexer;
-  if (b.index_w < 0) return rules::kDsaIndexW;
-  if (b.index_key_bits != 16 && b.index_key_bits != 32) return rules::kDsaKeyBits;
-  if (!layer_norm_set(b.index_q_in) || !layer_norm_set(b.index_k_out)) return rules::kDsaNorms;
-  if (b.group_size != 1) return rules::kDsaGroup;
-  if (b.index_kv_heads != 1) return rules::kDsaIndexKvHeads;
-  if (b.rot_dim != 0 || b.rope_kind != FLYX_ROPE_PLAIN || flyx::ops::rope_yarn_active(b.yarn) ||
-      b.mrope_section[0] > 0 || b.mrope_section[1] > 0 || b.mrope_section[2] > 0)
-    return rules::kDsaRotary;
-  if (b.q_norm.w >= 0 || b.k_norm.w >= 0) return rules::kDsaQkNorm;
-  if (b.sinks >= 0) return rules::kDsaSinks;
-  if (b.window != 0) return rules::kDsaWindow;
-  if (b.kv_shared) return rules::kDsaKvShared;
-  if (std::any_of(b.lora, b.lora + 4, [](const flyx_lora& l) { return l.rank > 0; })) return rules::kDsaAdapters;
-  if (b.index_q_norm.w >= 0 || b.index_k_norm.w >= 0) return rules::kDsaIndexNorms;
-  return nullptr;
-}
-
-// RELU2's limit: finite, 0 (the plain square) or above (an infinite one would make relu2 0 times infinity), cpu_ref's
-// relu2_limit.
-bool relu2_limit(float limit) { return std::isfinite(limit) && limit >= 0.f; }
-bool any_adapter(const flyx_lora* l, int n) {
-  for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0) return true;
-  return false;
-}
-
-// A squared-ReLU MLP's or MoE block's first broken rule (abi_checks.h's words, cpu_ref's mlp_relu2_rule and
-// moe_abi142_rule's RELU2 part, in their order), null where it keeps them: the limit, no gate, up and down named (the
-// experts' up in gate_up), and none of the stages RELU2 has no path beside (an MLP's norm after down, out scale,
-// per-layer stage and adapters; the experts' biases, SiTU parameters, adapters and a gated shared expert).
-const char* relu2_rule(const flyx_block& b) {
-  namespace ac = interfaces::abi_checks;
-  if (b.kind == FLYX_BLOCK_MLP && b.mlp.act == FLYX_MOE_RELU2) {
-    const flyx_mlp_block& f = b.mlp;
-    if (!relu2_limit(f.act_limit)) return ac::kRelu2Limit;
-    if (f.gate >= 0) return ac::kRelu2Gate;
-    if (f.up < 0 || f.down < 0) return ac::kRelu2Weights;
-    if (f.has_post_norm || f.has_out_scale || f.has_per_layer || any_adapter(f.lora, 3)) return ac::kRelu2MlpStages;
-  }
-  if (b.kind == FLYX_BLOCK_MOE && b.moe.act == FLYX_MOE_RELU2) {
-    const flyx_moe_block& e = b.moe;
-    if (!relu2_limit(e.act_limit)) return ac::kRelu2Limit;
-    if (e.gate >= 0 || e.up >= 0 || e.gate_b >= 0 || e.up_b >= 0 || e.down_b >= 0 || e.situ_beta != 0.f ||
-        e.situ_linear_beta != 0.f || any_adapter(e.lora, 3) || (e.has_shared && e.shared_gate >= 0))
-      return ac::kRelu2Experts;
-    if (e.gate_up < 0 || e.down < 0) return ac::kRelu2Weights;
-  }
-  return nullptr;
-}
-
-// Whether the side rows MoE block i reads (routed_from_side) are written before it in its layer, cpu_ref's
-// side_rows_written: by an HC READ with has_side between it and its layer's mixer, or the READ that leads the mixer;
-// or, where i is an MTP layer's MoE, by that MTP block's side norm (has_side).
-bool moe_side_rows_written(const flyx_model_desc& d, int i) {
-  for (int j = 0; j < d.n_blocks; ++j)
-    if (d.blocks[j].kind == FLYX_BLOCK_MTP && d.blocks[j].mtp.mlp == i) return d.blocks[j].mtp.has_side != 0;
-  const flyx_moe_block& e = d.blocks[i].moe;
-  bool mixer = false;
-  for (int j = i - 1; j >= 0; --j) {
-    const flyx_block& b = d.blocks[j];
-    if (b.kind == FLYX_BLOCK_HC) {
-      if (b.hc.phase == FLYX_HC_READ && b.hc.has_side) return true;
-      if (mixer) return false;  // the mixer's lead, its layer's first block
-      continue;                 // the FFN's lead, the mixer's write
-    }
-    if (mixer) return false;  // a mixer without a lead: the block before it is another layer's
-    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
-      mixer = true;
-      continue;
-    }
-    if (e.has_mlp && j == e.mlp) continue;  // its own MLP beside it, placed before it (Gemma 4's order)
-    return false;
-  }
-  return false;
-}
-
-// An MoE block's latent experts and side rows (cpu_ref's moe_abi142_rule after its RELU2 part, in its order and
-// words), null where it keeps them: latent experts are RELU2's, with latent_down, latent_up and latent_norm, without
-// the ABI 91 norms, a shared expert, a ShortConv, a depth-residual mix or a loop controller (MoeRun's latent_tail
-// runs none of them), and beside an MLP of RELU2 or SwiGLU alone; side rows feed the router in place of the experts'
-// normed rows (not a router norm's), written before the block in its layer.
-const char* moe_latent_side_rule(const flyx_model_desc& d, int i) {
-  namespace ac = interfaces::abi_checks;
-  const flyx_moe_block& e = d.blocks[i].moe;
-  if (e.latent < 0) return ac::kLatentNegative;
-  if (e.latent > 0) {
-    if (e.act != FLYX_MOE_RELU2) return ac::kLatentAct;
-    if (e.latent_down < 0 || e.latent_up < 0 || e.latent_norm.w < 0) return ac::kLatentWeights;
-    if (e.has_post_norm || e.has_out_norm) return ac::kLatentNorms;
-    if (e.has_shared) return ac::kLatentShared;
-    if (e.post_conv >= 0 || e.res_query >= 0 || e.loop_rank != 0) return ac::kLatentConvMix;
-    if (e.latent > e.hidden) return ac::kLatentWidth;  // the MoE scratch holds rows of hidden (state.cpp gu_or_down)
-    const bool mlp = e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP;
-    if (mlp && d.blocks[e.mlp].mlp.act != FLYX_MOE_RELU2 && d.blocks[e.mlp].mlp.act != FLYX_MOE_SWIGLU)
-      return ac::kLatentBesideMlp;
-  }
-  if (e.routed_from_side) {
-    if (e.has_router_norm) return ac::kRoutedFromSideNorm;
-    if (!moe_side_rows_written(d, i)) return ac::kRoutedFromSide;
-  }
-  return nullptr;
-}
-
-// An MTP layer's side rows and its FFN without hyper-connections (cpu_ref's MTP rules, in its order and words), null
-// where it keeps them: has_side with its side_norm, not beside has_hc, read by its MoE (routed_from_side); and
-// without has_hc, an output norm after an MLP or MoE block that is no body (body_only), an MoE with a norm of its own.
-const char* mtp_side_rule(const flyx_model_desc& d, const flyx_mtp_block& t) {
-  namespace ac = interfaces::abi_checks;
-  const flyx_block* f = t.mlp >= 0 && t.mlp < d.n_blocks ? &d.blocks[t.mlp] : nullptr;
-  const flyx_moe_block* e = f && f->kind == FLYX_BLOCK_MOE ? &f->moe : nullptr;
-  if (t.has_side != 0 && t.has_side != 1) return ac::kMtpHasSide;
-  if (t.has_side) {
-    if (t.side_norm.w < 0 || t.side_norm.w >= d.n_weights || !d.weights || !d.weights[t.side_norm.w].t)
-      return ac::kMtpSideNorm;
-    if (t.has_hc) return ac::kMtpSideHc;
-    if (!e || !e->routed_from_side) return ac::kMtpSideReader;
-  }
-  if (t.has_hc) return nullptr;
-  const bool mlp = f && f->kind == FLYX_BLOCK_MLP && !f->mlp.body_only;
-  if (t.norm.w < 0 || (!mlp && !(e && !e->body_only))) return ac::kMtpFfn;
-  return e && e->norm.w < 0 ? ac::kMtpMoeNorm : nullptr;
-}
-
-// The rules of ABI 142's modes this backend runs past HC READ and WRITE's and the gated delta product's, in
-// abi_checks.h's words and cpu_ref's order (the weights', then each block's in block order, then the MTP layers'):
-// FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact), of the blocks that read it (act_f32_reader:
-// routers and the linears bound through lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16
-// inputs past FLYX_MAX_ROWS rows); an attention block's DSA (dsa_refusal, cpu_ref's index_mode_refusal in its block
-// loop); a squared-ReLU MLP's or experts' (relu2_rule); latent experts and side rows (moe_latent_side_rule); the bias
-// on the logits with its router_bias and sigmoid gating and not beside a logit bias (moe_route's bias_on_logits); an
-// MTP layer's side rows and FFN (mtp_side_rule).  On the description before anything is bound, not in the binds: open
-// refuses them in these words before any device work, drafters' and paged layers' blocks too.
-std::string abi142_refusal(const flyx_model_desc& d) {
-  namespace ac = interfaces::abi_checks;
-  for (int i = 0; d.weights && i < d.n_weights; ++i) {
-    const flyx_weight& w = d.weights[i];
-    if (w.activations == FLYX_ACT_F32 && w.t && w.t->dtype != FLYX_DT_F32 && w.t->dtype != FLYX_DT_BF16)
-      return ac::weight_refusal(i, ac::kActF32Dtype);
-    if (w.activations == FLYX_ACT_F32 && !ac::act_f32_reader(d, i)) return ac::weight_refusal(i, ac::kActF32Reader);
-  }
+  for (int i = 0; d.weights && i < d.n_weights; ++i)
+    if (const char* why = ac::act_f32_rule(d, i)) return ac::weight_refusal(i, why);
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if (const char* why = b.kind == FLYX_BLOCK_ATTN ? dsa_refusal(b.attn) : nullptr)
-      return ac::block_refusal(b.kind, i, why);
-    if (const char* why = relu2_rule(b)) return ac::block_refusal(b.kind, i, why);
-    if (b.kind != FLYX_BLOCK_MOE) continue;
-    if (const char* why = moe_latent_side_rule(d, i)) return ac::block_refusal(b.kind, i, why);
-    if (!b.moe.router_bias_on_logits) continue;
-    if (b.moe.router_bias < 0 || !b.moe.gating) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsNeeds);
-    if (b.moe.router_logit_b >= 0) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsBeside);
+    const char* why = b.kind == FLYX_BLOCK_ATTN  ? ac::index_mode_rule(b.attn)
+                      : b.kind == FLYX_BLOCK_MLP ? ac::relu2_mlp_rule(b.mlp)
+                      : b.kind == FLYX_BLOCK_MOE ? ac::moe_experts_rule(d, i)
+                                                 : nullptr;
+    if (why) return ac::block_refusal(b.kind, i, why);
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i)
-    if (const char* why = d.blocks[i].kind == FLYX_BLOCK_MTP ? mtp_side_rule(d, d.blocks[i].mtp) : nullptr)
+    if (const char* why = d.blocks[i].kind == FLYX_BLOCK_MTP ? ac::mtp_rule(d, d.blocks[i].mtp) : nullptr)
       return ac::block_refusal(FLYX_BLOCK_MTP, i, why);
   return {};
 }
 
 }  // namespace
 
-bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
-  *why = hc_read_write_refusal(d);
-  if (why->empty()) *why = gated_delta_product_refusal(d);
-  if (why->empty()) *why = abi142_refusal(d);  // DSA's among each block's, after FLYX_ACT_F32's weights
+bool keeps_mode_rules(const flyx_model_desc& d, std::string* why) {
+  *why = interfaces::abi_checks::hc_read_write_refusal(d);
+  if (why->empty()) *why = interfaces::abi_checks::gated_delta_product_refusal(d);
+  if (why->empty()) *why = block_rules_refusal(d);
   return why->empty();
 }
 

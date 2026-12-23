@@ -2506,10 +2506,11 @@ struct Pass {
   bool reads_copy_only(const KvBuf& kb) const { return reads_copy(kb) && strata == kStrataAll; }
 };
 
-// Whether the description keeps the rules of ABI 142's modes and fields (HC READ and WRITE's, the gated delta
-// product's, DSA's, FLYX_ACT_F32's and an MoE router's bias on the logits', in cpu_ref's order), which open checks
-// before anything else reads the description; *why: the refusal of the first rule it breaks.
-bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
+// Whether the description keeps the rules of core/interfaces/abi_checks.h (HC READ and WRITE's, the gated delta
+// product's, DSA's, squared ReLU's, the latent experts', side rows', the bias on the logits', the MTP layers' and
+// FLYX_ACT_F32's, in cpu_ref's order), which open checks before anything else reads the description; *why: the
+// refusal of the first rule it breaks.
+bool keeps_mode_rules(const flyx_model_desc& d, std::string* why);
 // Metadata-only skeleton bind: shapes blocks/states and binds only non-paged fixed blocks (0 target
 // weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);

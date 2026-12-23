@@ -143,7 +143,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
     // a body's rows are its down projection's alone (mlp_body, mlp_layer): its paths run SwiGLU and nothing after it,
     // which would add to a residual a body does not write (backend_abi.h); or squared ReLU (relu2_body), beside which
-    // open's rules allow nothing after down (abi142_refusal)
+    // open's rules allow nothing after down (abi_checks.h relu2_mlp_rule)
     if (f->body_only && !f->plain() && f->act != FLYX_MOE_RELU2)
       return no("an MLP body (body_only) of another activation, a post-norm or an out scale");
   } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
@@ -179,7 +179,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     // A step's MLP is SwiGLU and nothing after it: the hyper-connection steps run it so (mtp_draft's swiglu), as the
     // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  An MoE block is
     // moe_layer's of one row, without the residual bank or loop state of a pass's.  Without hyper-connections either
-    // adds to the step's residual, which the output norm then reads (open's rule: bind.cpp mtp_side_rule).
+    // adds to the step's residual, which the output norm then reads (open's rule: abi_checks.h mtp_rule).
     const auto* tf = t->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
     const auto* te = t->mlp >= 0 ? std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
     if (te && (te->post_conv || te->res_query || te->loop_rank))

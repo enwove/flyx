@@ -270,7 +270,7 @@ int main() {
                            (why.empty() ? std::string() : " (refused: " + why + ")"));
     // Two modes' rules broken together: refused for the first in the reference's order, the weights' (FLYX_ACT_F32's)
     // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's rules refuse them
-    // (tests/backends/cuda/loader_test.cpp abi142_modes_refused).
+    // (tests/backends/cuda/loader_test.cpp mode_rules_refused).
     {
       using M = ExtendedKinds;
       struct Order {

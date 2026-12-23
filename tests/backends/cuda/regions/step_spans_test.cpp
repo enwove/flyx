@@ -5,16 +5,15 @@
 // -- a PLE no layer holds, a COLLAPSE, the head's READ -- right before a step's first node (the head's, or the
 // contexts' that read the head's weights), an HC EXPAND after the embedding), checked by walking the nodes the way
 // PagedPassScope binds a step's weights; the layers are the load's weight_layers() (a PLE in its mixer's layer; a READ
-// and WRITE in their body's), checked against weight_layers() itself on NemoChonk's description with its refusals, and
-// the step work's visits on it (core/plan/step_work.cpp); a COLLAPSE or head's READ left outside the head's step is
-// named (leads_outside_steps); programs no step order takes are refused.
+// and WRITE in their body's), checked against weight_layers() itself on NemoChonk's description, with open's rules of
+// READ and WRITE that the layers rest on, and the step work's visits on it (core/plan/step_work.cpp); a COLLAPSE or
+// head's READ left outside the head's step is named (leads_outside_steps); programs no step order takes are refused.
 // No GPU.
 #include "backends/cuda/regions/step_spans.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <deque>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1165,6 +1164,16 @@ struct NemoDesc {
     next_bytes <<= 1;
     return w;
   }
+  // An HC weight of the shape open's rules take (core/interfaces/abi_checks.h): [streams] F32, or [streams, streams]
+  // F32 for a retention.
+  int hc_weight(int ndim) {
+    const int w = counted();
+    flyx_tensor_view& v = views.back();
+    v.dtype = FLYX_DT_F32;
+    v.ndim = ndim;
+    v.shape[0] = v.shape[1] = 3;
+    return w;
+  }
   int add(int32_t kind) {
     flyx_block b{};
     b.kind = kind;
@@ -1181,10 +1190,10 @@ struct NemoDesc {
   int read(bool norm, bool side) {
     const int i = hc(FLYX_HC_READ);
     flyx_hc_block& h = blocks[size_t(i)].hc;
-    h.weights = counted();
+    h.weights = hc_weight(1);
     h.norm.w = norm ? counted() : -1;
     h.has_side = side;
-    h.side_weights = side ? counted() : unread;
+    h.side_weights = side ? hc_weight(1) : unread;
     h.side_norm.w = side ? counted() : unread;
     h.retain = unread;
     return i;
@@ -1192,8 +1201,8 @@ struct NemoDesc {
   int write() {
     const int i = hc(FLYX_HC_WRITE);
     flyx_hc_block& h = blocks[size_t(i)].hc;
-    h.weights = counted();
-    h.retain = counted();
+    h.weights = hc_weight(1);
+    h.retain = hc_weight(2);
     h.norm.w = h.side_weights = h.side_norm.w = unread;
     return i;
   }
@@ -1312,26 +1321,17 @@ std::vector<LayerBlock> classify(const NemoDesc& n) {
   return lb;
 }
 
-// What weight_layers() refuses a description with ("": nothing).
-std::string layers_refusal(const NemoDesc& n) {
-  try {
-    weight_layers(n.desc(), n.draft);
-  } catch (const std::runtime_error& e) {
-    return e.what();
-  }
-  return {};
-}
-
 // weight_layers() on NemoChonk's description: the layers block_weight_layers() gives over plan.cpp's classification,
-// the head's READ with the head, and its refusals in cpu_ref's words (core/interfaces/abi_checks.h): a WRITE not right
-// after its body, a READ's side rows no single MoE of its layer reads.
+// the head's READ with the head.  The layers rest on open's rules of READ and WRITE (core/interfaces/abi_checks.h
+// hc_read_write_refusal), which take NemoChonk's description and refuse, in their words, a WRITE not right after its
+// body and a READ's side rows no single MoE of its layer reads.
 void nemochonk_weight_layers() {
   namespace checks = flyx::interfaces::abi_checks;
+  auto open_refusal = [](const NemoDesc& n) { return checks::hc_read_write_refusal(n.desc()); };
   {
     const NemoDesc n = nemo_desc();
-    check(layers_refusal(n).empty(), "weight_layers: NemoChonk's description is taken");
-    const std::vector<WeightLayer> layers = layers_refusal(n).empty() ? weight_layers(n.desc(), n.draft)
-                                                                      : std::vector<WeightLayer>{};
+    check(open_refusal(n).empty(), "open's rules take NemoChonk's description");
+    const std::vector<WeightLayer> layers = weight_layers(n.desc(), n.draft);
     check(layers.size() == 6, "weight_layers: the embedding's, a dense layer a GGUF block, the head's");
     if (layers.size() == 6) {
       check(layers.front().kind == WeightLayerKind::embed && layers.front().blocks == std::vector<int>{n.embed},
@@ -1350,51 +1350,51 @@ void nemochonk_weight_layers() {
   }
   auto write_refused = [](int i) { return checks::block_refusal(FLYX_BLOCK_HC, i, checks::kHcWriteAfterBody); };
   auto side_refused = [](int i) { return checks::block_refusal(FLYX_BLOCK_HC, i, checks::kHcSideReader); };
+  auto give_side = [](NemoDesc& c, int read) {  // *E's side read on another READ
+    flyx_hc_block& h = c.blocks[size_t(read)].hc;
+    h.has_side = 1;
+    h.side_weights = c.blocks[size_t(c.read_a[1])].hc.side_weights;
+    h.side_norm = c.blocks[size_t(c.read_a[1])].hc.side_norm;
+  };
   {
     NemoDesc c = nemo_desc();  // M-'s mixer a second READ: its WRITE right after a READ
     c.blocks[size_t(c.mixer[0])] = c.blocks[size_t(c.read_a[0])];
-    check(layers_refusal(c) == write_refused(c.write_a[0]), "weight_layers: a WRITE right after a READ is refused");
+    check(open_refusal(c) == write_refused(c.write_a[0]), "open's rules: a WRITE right after a READ is refused");
   }
   {
     NemoDesc c = nemo_desc();  // *E's FFN WRITE after the MLP beside its experts
     std::swap(c.blocks[size_t(c.write_f[1])], c.blocks[size_t(c.shared[1])]);
     c.blocks[size_t(c.ffn[1])].moe.mlp = c.write_f[1];
-    check(layers_refusal(c) == write_refused(c.shared[1]),
-          "weight_layers: a WRITE after the MoE's beside MLP (not right after its body) is refused");
-  }
-  {
-    NemoDesc c = nemo_desc();  // a target WRITE right after the MTP's attention, a drafter's body
-    c.blocks[size_t(c.mtp_moe)] = c.blocks[size_t(c.write_a[0])];
-    c.draft[size_t(c.mtp_moe)] = 0;
-    check(layers_refusal(c) == write_refused(c.mtp_moe), "weight_layers: a WRITE after a drafter's body is refused");
+    check(open_refusal(c) == write_refused(c.shared[1]),
+          "open's rules: a WRITE after the MoE's beside MLP (not right after its body) is refused");
   }
   {
     NemoDesc c = nemo_desc();  // ME's MoE not routed from the side rows its READ writes
     c.blocks[size_t(c.ffn[2])].moe.routed_from_side = 0;
-    check(layers_refusal(c) == side_refused(c.read_a[2]), "weight_layers: side rows no MoE reads are refused");
+    check(open_refusal(c) == side_refused(c.read_a[2]), "open's rules: side rows no MoE reads are refused");
   }
   {
     NemoDesc c = nemo_desc();  // *E's FFN READ a second side writer, between its mixer's READ and the MoE
-    c.blocks[size_t(c.read_f[1])].hc.has_side = 1;
-    check(layers_refusal(c) == side_refused(c.read_a[1]),
-          "weight_layers: side rows another side writer comes after before the MoE are refused");
+    give_side(c, c.read_f[1]);
+    check(open_refusal(c) == side_refused(c.read_a[1]),
+          "open's rules: side rows another side writer comes after before the MoE are refused");
   }
   {
     NemoDesc c = nemo_desc();  // side rows on M-'s READ, none on *E's: *E's MoE is the next layer's
-    c.blocks[size_t(c.read_a[0])].hc.has_side = 1;
+    give_side(c, c.read_a[0]);
     c.blocks[size_t(c.read_a[1])].hc.has_side = 0;
-    check(layers_refusal(c) == side_refused(c.read_a[0]),
-          "weight_layers: side rows only the next layer's MoE would read are refused");
+    check(open_refusal(c) == side_refused(c.read_a[0]),
+          "open's rules: side rows only the next layer's MoE would read are refused");
   }
   {
     NemoDesc c = nemo_desc();  // side rows on M's READ: no MoE before the head
-    c.blocks[size_t(c.read_a[3])].hc.has_side = 1;
-    check(layers_refusal(c) == side_refused(c.read_a[3]), "weight_layers: side rows of a layer with no MoE refused");
+    give_side(c, c.read_a[3]);
+    check(open_refusal(c) == side_refused(c.read_a[3]), "open's rules: side rows of a layer with no MoE refused");
   }
   {
     NemoDesc c = nemo_desc();  // side rows on the head's READ
-    c.blocks[size_t(c.read_head)].hc.has_side = 1;
-    check(layers_refusal(c) == side_refused(c.read_head), "weight_layers: side rows on the head's READ refused");
+    give_side(c, c.read_head);
+    check(open_refusal(c) == side_refused(c.read_head), "open's rules: side rows on the head's READ refused");
   }
   {
     // A dynamic wide residual (qwen4exp's): PLE, HC MIX, attention, SCATTER, HC MIX, MoE, SCATTER; output_hc's
@@ -1422,7 +1422,6 @@ void nemochonk_weight_layers() {
 void nemochonk_visit_work() {
   const NemoDesc n = nemo_desc();
   const flyx_model_desc d = n.desc();
-  if (!layers_refusal(n).empty()) return;  // nemochonk_weight_layers fails
   const std::vector<WeightLayer> layers = weight_layers(d, n.draft);
   const auto work = flyx::plan::ExactStepWorkModel::from_desc(d, n.program);
   check(work && work->visit_count() == 4, "step work: a visit a GGUF block");
