@@ -24,6 +24,7 @@ struct HostTierCandidate {
   bool must_be_pinned = false;
   bool startup_critical = false;       // directly stalls step 0 if pageable
   int first_use_step = -1;
+  bool staged = true;                  // a pageable copy is staged through the ring (false: no step pulls it)
   int arena_group = -1;                // optional packed-arena grouping (e.g. physical layer id for expert_groups)
   int tie_key = 0;                     // deterministic tie-breaker (e.g. expert_first or object id)
 };

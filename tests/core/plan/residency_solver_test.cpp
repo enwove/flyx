@@ -930,7 +930,7 @@ void test_row_result_hold_decision() {
 }
 
 // A drafter part the prompt never reads stays off the device for the pass: its pinned host copy is in the pinned peak
-// the solve prices and reports, and a pinned budget short of it is refused rather than overrun.
+// the solve prices and reports, and a pinned budget short of it moves it to pageable memory rather than overrun.
 void test_unread_weight_counts_its_host_copy() {
   ResourceManifest m;
   const int w0 = add_obj(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
@@ -966,9 +966,30 @@ void test_unread_weight_counts_its_host_copy() {
     check(res.pinned_peak_bytes == res.walk_result.host_peak_bytes && res.pinned_peak_bytes == 512 + pulled_pinned,
           "its pinned host copy is in the solve's pinned peak beside the pulled weights'");
   }
-  in.budgets.pinned_bytes = 400;  // short of the drafter part's copy alone, wherever the pulled weights go
-  const ResidencySolverResult tight = plan::solve_prefill_residency(in);
-  check(!tight.ok, "a pinned budget short of the unread drafter part's host copy is refused");
+
+  // A pinned budget short of the drafter part's copy alone: nothing gains from the part being pinned and nothing stages
+  // it, so it goes to pageable memory and the pulled weights keep their places, with no ring.  Live tiers
+  // (fixed_host_pageable) and tiers the solve picks alike; live tiers move only in the analytical search (the exact
+  // small-domain enumeration keeps them as they are).
+  in.certify_small_domain = false;
+  auto pageable = [](const ResidencySolverResult& r, int id) {
+    return (size_t(id) < r.walk_plan.host_pageable.size() && r.walk_plan.host_pageable[size_t(id)] != 0) ||
+           (size_t(id) < r.walk_plan.host_tier.size() && r.walk_plan.host_tier[size_t(id)] == FLYX_RES_HOST_PAGEABLE);
+  };
+  in.budgets.pinned_bytes = 256;
+  for (const bool live_tiers : {true, false}) {
+    in.fixed_host_pageable = live_tiers ? std::vector<uint8_t>{0, 0, 0} : std::vector<uint8_t>{};
+    const std::string how = live_tiers ? " (live tiers)" : " (solved tiers)";
+    const ResidencySolverResult tight = plan::solve_prefill_residency(in);
+    check(tight.ok, "a pinned budget short of the unread drafter part's copy still solves" + how + ": " + tight.error);
+    if (!tight.ok) continue;
+    check(tight.walk_plan.keep[size_t(dr)] == Keep::streamed && pageable(tight, dr),
+          "the unread drafter part's host copy goes to pageable memory" + how);
+    check(!pageable(tight, w0) && !pageable(tight, w1), "the pulled weights stay on the device or pinned" + how);
+    check(tight.pinned_peak_bytes <= 256 && tight.walk_result.stage_ring_bytes == 0,
+          "the pinned peak fits the budget and the unread part needs no ring" + how);
+    check(tight.walk_result.private_pageable_bytes >= 512, "its pageable copy counts in the private pageable bytes" + how);
+  }
 }
 
 void test_pinned_in_other_phase_constraint() {

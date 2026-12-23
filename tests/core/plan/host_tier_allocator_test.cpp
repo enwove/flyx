@@ -9,6 +9,7 @@
 #include "tests/common/check.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -71,6 +72,36 @@ void test_prefill_tier_priority_and_ring_selection() {
   CHECK(req.base_pinned_bytes + (8ull << 20) + res.estimated_ring_bytes + res.pinned_assigned_bytes <=
         req.pinned_budget.bytes());
   CHECK(res.pageable_assigned_bytes > 0);
+}
+
+// A candidate no step pulls (an unread drafter part) gains nothing from pinned memory and is never staged: under a
+// budget short of it it goes to pageable memory first, larger than every staged piece or not, and sizes no ring.
+void test_unstaged_candidate_spills_first_without_a_ring() {
+  PrefillTierRequest req;
+  req.num_objects = 3;
+  req.pull_ahead = 1;
+  req.granule_bytes = 2ull << 20;
+  req.base_pinned_bytes = 4ull << 20;
+  auto cand = [](int id, uint64_t mib, bool staged) {
+    HostTierCandidate c;
+    c.id = id;
+    c.logical_bytes = mib << 20;
+    c.access_bytes_per_pass = staged ? c.logical_bytes : 0;
+    c.pinned_benefit_ms = staged ? double(c.logical_bytes) / 20.0e6 : 0.0;
+    c.first_use_step = staged ? id : INT_MAX;
+    c.staged = staged;
+    c.tie_key = id;
+    return c;
+  };
+  req.candidates = {cand(0, 8, true), cand(1, 8, true), cand(2, 64, false)};
+  req.pinned_budget = PinnedCap::of(20ull << 20);  // base 4 + both pulled weights 16: the unread 64 MiB does not fit
+  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
+  CHECK(res.feasible);
+  CHECK(res.is_pageable[0] == 0 && res.is_pageable[1] == 0);
+  CHECK(res.is_pageable[2] == 1);
+  CHECK(res.estimated_ring_bytes == 0 && res.chosen_max_pageable_piece == 0);
+  CHECK(res.pinned_assigned_bytes == (16ull << 20) && res.pageable_assigned_bytes == (64ull << 20));
+  CHECK(!res.priority_order.empty() && res.priority_order.back() == 2);
 }
 
 // Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  Neither split may spill an object
@@ -1379,6 +1410,7 @@ void test_decode_pageable_expert_stage() {
 int main() {
   test_prefill_tier_priority_and_ring_selection();
   test_close_densities_keep_the_densest_pinned();
+  test_unstaged_candidate_spills_first_without_a_ring();
   test_rounding_does_not_break_a_density_tie();
   test_sort_value();
   test_decode_granule_ledger_no_magic_ratios();

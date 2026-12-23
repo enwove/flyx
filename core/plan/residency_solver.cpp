@@ -383,6 +383,14 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       }
     }
   }
+  // A weight no step of the pass reads (a drafter part a prompt never touches) stays off the device in its host copy:
+  // a tier candidate like any streamed weight, with nothing to gain from pinned memory and no ring to stage it, so a
+  // tight pinned budget moves it to pageable memory first (live tiers: first of its retier bucket, by fewest pulls).
+  for (const auto& o : m.objects) {
+    const size_t id = size_t(o.id);
+    if (is_weight_object_kind(o.kind) && o.bytes > 0 && meta[id].visits.empty() && wp.keep[id] == Keep::streamed)
+      streamed_weights.push_back(o.id);
+  }
 
   const uint64_t move_in_gran = move_in_granule_bytes(input.speeds.vmm, input.held_granule_bytes);
   // A fallback cut short by the budget must not let the caller read the earlier (complete) candidate as the
@@ -643,7 +651,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
           std::unordered_map<int, uint64_t> live_step_pg;
           uint64_t init_max_step_pg = 0;
           for (int id : streamed_weights) {
-            if (wp.host_pageable[size_t(id)] == 0) continue;
+            if (wp.host_pageable[size_t(id)] == 0 || meta[size_t(id)].pulls.empty()) continue;  // unread: no ring
             const int step = meta[size_t(id)].first_use();
             const uint64_t v = (live_step_pg[step] += m.objects[size_t(id)].bytes);
             if (v > init_max_step_pg) init_max_step_pg = v;
@@ -679,9 +687,10 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
               }
               const uint64_t b = m.objects[size_t(id)].bytes;
               freed += b;
-              const int step = meta[size_t(id)].first_use();
-              const uint64_t sv = (live_step_pg[step] += b);
-              if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              if (!meta[size_t(id)].pulls.empty()) {  // an unread weight's pageable copy is never staged
+                const uint64_t sv = (live_step_pg[meta[size_t(id)].first_use()] += b);
+                if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              }
               const uint64_t ring_inc =
                   cur_max_step_pg > iter_base_max_pg ? est_ring_window * (cur_max_step_pg - iter_base_max_pg) : 0;
               net_freed = freed > ring_inc ? freed - ring_inc : 0;
@@ -782,8 +791,9 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
     c.access_bytes_per_pass = b * uint64_t(om.pulls.size());
     c.pinned_benefit_ms = double(c.access_bytes_per_pass) * per_byte_stage_benefit;
     c.must_be_pinned = must_pin;
-    c.startup_critical = om.pulls.front() >= 0 && int64_t(om.pulls.front()) < startup_cutoff;
-    c.first_use_step = om.pulls.front();
+    c.startup_critical = !om.pulls.empty() && om.pulls.front() >= 0 && int64_t(om.pulls.front()) < startup_cutoff;
+    c.first_use_step = om.pulls.empty() ? UseTimeline::kNever : om.pulls.front();
+    c.staged = !om.pulls.empty();
     c.tie_key = id;
     tier_req.candidates.push_back(c);
   }
@@ -837,7 +847,9 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
         uint64_t freed = 0;
         while (next != tier_res.priority_order.rend() && freed < deficit) {
           const size_t id = size_t(*next++);
-          if (cand_wp.host_pageable[id] || m.objects[id].bytes > tier_res.chosen_max_pageable_piece) continue;
+          if (cand_wp.host_pageable[id] ||
+              (!meta[id].pulls.empty() && m.objects[id].bytes > tier_res.chosen_max_pageable_piece))
+            continue;
           cand_wp.host_pageable[id] = 1;
           freed += m.objects[id].bytes;
         }

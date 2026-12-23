@@ -37,7 +37,8 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
       continue;
     }
     eligible.push_back(c);
-    distinct_sizes.push_back(c.logical_bytes);
+    // A piece of 0 bytes: only the unstaged candidates (no step pulls them) may go to pageable memory, with no ring.
+    distinct_sizes.push_back(c.staged ? c.logical_bytes : 0);
   }
 
   if (eligible.empty() || !req.pinned_budget.capped()) {
@@ -110,18 +111,18 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
         req.exact_ring_bytes_override > 0 ? req.exact_ring_bytes_override : (uint64_t(pa + 1) * max_pg_piece);
     uint64_t forced_pinned = 0;
     for (const auto& c : eligible) {
-      if (c.logical_bytes > max_pg_piece) forced_pinned += c.logical_bytes;
+      if (c.staged && c.logical_bytes > max_pg_piece) forced_pinned += c.logical_bytes;
     }
     if (fixed_base + ring_bytes + forced_pinned > req.pinned_budget.bytes()) continue;
 
     uint64_t room = req.pinned_budget.bytes() - fixed_base - ring_bytes - forced_pinned;
     std::vector<uint8_t> cand_pg(req.num_objects, 0);
     for (const auto& c : eligible) {
-      if (c.logical_bytes <= max_pg_piece) cand_pg[size_t(c.id)] = 1;
+      if (!c.staged || c.logical_bytes <= max_pg_piece) cand_pg[size_t(c.id)] = 1;
     }
     for (const PinKey& k : pin_order) {
       const auto& c = eligible[k.index];
-      if (c.logical_bytes > max_pg_piece) continue;
+      if (c.staged && c.logical_bytes > max_pg_piece) continue;
       if (c.logical_bytes <= room) {
         cand_pg[size_t(c.id)] = 0;
         room -= c.logical_bytes;
