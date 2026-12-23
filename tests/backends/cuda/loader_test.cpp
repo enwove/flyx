@@ -2582,6 +2582,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     t.fc = wFc;
     t.ring = 1;
     t.hc_attn = t.hc_ffn = t.hc_head = -1;
+    t.expert_layer = mxfp4 ? 1 : 0;  // the models' choice (drafters::mtp_experts_apart)
     flyx_model_desc desc{};
     desc.hidden = MH;
     desc.vocab = V;

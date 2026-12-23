@@ -65,11 +65,18 @@ struct DrafterWeightPart {
 // without hyper-connections, dense MLP or MoE, shared or dedicated embed/head).
 std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b);
 
-// Whether the routed experts of the MTP block `b` of `d` are an expert layer of their own, the physical layer past the
-// target's (paged_drafter_node), and not in the MTP's layer part: an MoE whose banks are 3-D MXFP4 blocks with no scale
-// planes beside them.  Those are the experts a backend pages in groups with the arithmetic of its resident kernels
-// (tokens and drafts the same bits either way) and that no draft-only requantization holds in other bits; experts of
-// any other type stay in the layer part, bound whole.
+// The models' choice for the MoE block `moe` of an MTP layer, which DrafterRegistry::attach records in the MTP block
+// (flyx_mtp_block::expert_layer): whether its routed experts are an expert layer of their own, the physical layer past
+// the target's (paged_drafter_node), and not in the MTP's layer part.  So they are where every bank is 3-D MXFP4 blocks
+// with no scale planes beside them.  Grouped as a target layer's experts, they are placed by the manifest's expert
+// groups, which hold the bytes the file holds; that suits any backend only where the drafter's round reads the experts
+// in those bytes, and MXFP4 experts are as few bits as any expert type: no backend holds a drafter's copy of them in
+// other bits (a draft-only requantization has nothing smaller to make of them).  Experts of any other type stay in the
+// layer part, which a backend binds as it binds the drafter's other weights, in its draft bits.
+bool mtp_experts_apart(const flyx_model_desc& d, int moe);
+
+// Whether the routed experts of the MTP block `b` of `d` are an expert layer of their own: its expert_layer, on a
+// well-formed MTP layer whose FFN is an MoE of routed experts.
 bool mtp_routed_experts(const flyx_model_desc& d, int b);
 
 // The parts of all drafters of `d`, in binding order: drafter blocks in description order, each header first and then

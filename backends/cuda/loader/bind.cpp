@@ -1697,23 +1697,14 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
 }
 
 // The MoE block of an MTP layer of mtp_part_blocks_of whose routed experts are an expert layer of their own in the
-// manifest, -1: none.  The models' rule (models/drafters/drafter_tree.h, mtp_routed_experts): experts and top_k, every
-// bank 3-D MXFP4 blocks without scale planes.
+// manifest (the model's choice: flyx_mtp_block::expert_layer), -1: none.
 int mtp_routed_moe_block(const flyx_model_desc& d) {
-  const auto mxfp4_bank = [&d](int w) {
-    if (w < 0 || w >= d.n_weights) return false;
-    const flyx_weight& x = d.weights[w];
-    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
-  };
   const std::vector<char> parts = mtp_part_blocks_of(d);
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MTP || !parts[size_t(i)]) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MTP || !parts[size_t(i)] || !d.blocks[i].mtp.expert_layer) continue;
     const int mb = d.blocks[i].mtp.mlp;
-    if (d.blocks[mb].kind != FLYX_BLOCK_MOE) continue;
     const flyx_moe_block& f = d.blocks[mb].moe;
-    if (f.n_experts > 0 && f.top_k > 0 && mxfp4_bank(f.down) &&
-        (f.gate_up >= 0 ? mxfp4_bank(f.gate_up) : mxfp4_bank(f.gate) && (f.up < 0 || mxfp4_bank(f.up))))
-      return mb;
+    if (d.blocks[mb].kind == FLYX_BLOCK_MOE && f.n_experts > 0 && f.top_k > 0) return mb;
   }
   return -1;
 }
@@ -3468,9 +3459,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       }
     }
   }
-  // An MTP's routed experts that the manifest groups (the models' drafters::mtp_routed_experts): the expert layer past
-  // the target's, packed as a target layer's.  The MTP's layer part leaves their bytes out, so they have no other home.
-  // (No draft-only requantization reaches them: MXFP4 is as few bits as its types.)
+  // An MTP's routed experts that the manifest groups (the model's choice, flyx_mtp_block::expert_layer): the expert
+  // layer past the target's, packed as a target layer's.  The MTP's layer part leaves their bytes out, so they have no
+  // other home.  (No draft-only requantization reaches them: the model sets expert_layer only on MXFP4 experts, as few
+  // bits as its types.)
   if (const int mb = mtp_routed_moe_block(sd); mb >= 0) {
     if (!page_experts(int(sk.phys_wls.size()), sd.blocks[mb].moe))
       throw std::logic_error("bind_skeleton: the MTP's routed experts (block " + std::to_string(mb) +

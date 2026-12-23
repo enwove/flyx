@@ -933,6 +933,7 @@ int main() {
                              pb16(f16.shared_router);
       bool expert_layer = false;
       for (const auto& c : tree(moe16).children[2].children) expert_layer = expert_layer || c.kind == ModuleKind::moe;
+      check(!models::drafters::mtp_experts_apart(d16, x16.mlp), "the models bind an MTP's BF16 experts with its layer");
       check(!models::drafters::mtp_routed_experts(d16, x16.block) && parts16.size() == 2 &&
                 parts16[1].bytes == hc_bytes(d16, x16.hc_ffn) + hc_bytes(d16, x16.hc_head) + whole && !expert_layer,
             "an MoE body of BF16 experts: part 1 holds both HC blocks and the whole MoE FFN, no expert layer");
@@ -948,6 +949,10 @@ int main() {
       t.dtype = FLYX_DT_GGML_MXFP4;
       t.nbytes = t.nbytes / 2 / 32 * 17;
     }
+    // The MTP block records the models' choice for its experts, as DrafterRegistry::attach does.
+    const bool apart = models::drafters::mtp_experts_apart(moe.d.view(), xm.mlp);
+    check(apart, "the models make an MTP layer's MXFP4 experts an expert layer of their own");
+    moe.d.blocks[size_t(xm.block)].mtp.expert_layer = apart ? 1 : 0;
     const flyx_model_desc md = moe.d.view();
     const auto pbm = [&](int w) { return models::common::packed_weight_bytes(md, w); };
     const auto mparts = models::drafters::drafter_weight_parts(md, pbm);
@@ -2021,6 +2026,7 @@ int main() {
     t.norm_emb = d.norm(H), t.norm_hidden = d.norm(H), t.norm = d.norm(H), t.fc = d.w({H, 2 * H}), t.ring = -1;
     t.hc_attn = t.hc_ffn = t.hc_head = -1;
     if (side) t.has_side = 1, t.side_norm = d.norm(H);  // else side_norm.w 0 as built zeroed: weight 0, not read
+    t.expert_layer = models::drafters::mtp_experts_apart(d.view(), moe) ? 1 : 0;  // as DrafterRegistry::attach sets it
     const int mtp = d.add(b);
     const flyx_model_desc md = d.view();
     const auto pb = [&](int w) { return models::common::packed_weight_bytes(md, w); };

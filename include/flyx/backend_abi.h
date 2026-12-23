@@ -509,14 +509,18 @@ typedef struct {
  * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1).
  * Without has_hc, mlp may be an FLYX_BLOCK_MOE too (with its own norm, the FFN norm); has_side 1: the side rows its
  * MoE reads (routed_from_side) are side_norm(x0), x0 the block's rows after fc, before the attention (Nano's MTP
- * routes from them; Flash's MTP has has_side 0 and its MoE reads its own normed input). */
+ * routes from them; Flash's MTP has has_side 0 and its MoE reads its own normed input).
+ * expert_layer 1 (mlp an FLYX_BLOCK_MOE): the model's manifest holds that MoE's routed experts as an expert layer of
+ * their own, the one past the target's, grouped as a target layer's (models/drafters/drafter_tree.h
+ * mtp_routed_experts); a backend that places experts by the manifest's groups takes them so.  0: they are the MTP's
+ * like its other weights. */
 typedef struct {
   int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE, with or without has_hc) */
   flyx_norm norm_emb, norm_hidden, norm;
   int32_t fc;                          /* [hidden, 2 * hidden] */
   int32_t ring;                        /* state (width hidden, or streams * hidden when has_hc != 0) */
   int32_t has_hc, hc_attn, hc_ffn, hc_head; /* FLYX_BLOCK_HC blocks when has_hc != 0 */
-  int32_t has_side, pad1;
+  int32_t has_side, expert_layer;
   flyx_norm side_norm;
 } flyx_mtp_block;
 

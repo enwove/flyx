@@ -4,7 +4,7 @@
 //   * a block built zeroed, as every builder builds them, keeps its kind's meaning: a zeroed gated delta net or GDN
 //     state convolves 2 nk dk + nv dv channels (flyx_gdn_channels, flyx_gdn_state_channels: one update), an attention
 //     indexer is QSA's, an MLP SwiGLU without act_limit, an MoE without latent experts, side input or a bias on the
-//     logits, an MTP without side rows;
+//     logits, an MTP without side rows whose experts are its own (no expert layer apart);
 //   * the refusal's form of core/interfaces/abi_checks.h's rules.
 // CPU only, headers only.
 #include <string>
@@ -76,6 +76,7 @@ int main() {
     check(e.latent == 0 && e.routed_from_side == 0 && e.router_bias_on_logits == 0,
           "a zeroed MoE block's experts read its normed input, its bias on the gated scores");
     check(z.blocks[Zeroed::kMtp].mtp.has_side == 0, "a zeroed MTP block writes no side rows");
+    check(z.blocks[Zeroed::kMtp].mtp.expert_layer == 0, "a zeroed MTP block's experts are the MTP's, no layer apart");
   }
   {
     // One update is one: updates 1 as 0.
