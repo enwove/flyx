@@ -150,7 +150,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (g->gd.dk > 128 || g->gd.ck > 8 || g->gd.nk < 1 || g->gd.nv % g->gd.nk)
       return no("gated delta net dimensions outside what the CUDA kernels support (key head dim up to 128, conv up to 8)");
     if (g->gated.offset != 0.f) return no("the gated delta net's output norm takes w, not offset + w");
-    if (g->gd.updates != 1 && g->gd.updates != 3)  // the recurrence's instances (gdn.cu: U 1 and 3)
+    if (!GdnDims::updates_built(g->gd.updates))
       return no("a gated delta product of " + std::to_string(g->gd.updates) +
                 " updates (the CUDA kernels take 1 and 3)");
     // gdp_gated_norm (a gated delta product's prefill reads its outputs from gdn_chunk's pseudo-rows with it): a warp a

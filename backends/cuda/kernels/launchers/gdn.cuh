@@ -20,6 +20,8 @@ struct GdnDims {
   int sigmoid_output = 0;
   int ssm = 0;              // flyx_gdn_rule
   int updates = 1;          // delta steps a token (the gated delta product, ABI 142); 1: the gated delta net
+  // Whether the recurrence kernels are built for u delta steps a token (gdn.cu's with_updates instances).
+  static constexpr bool updates_built(int u) { return u == 1 || u == 3; }
   float g_min = 0.f;        // floor of g where < 0 (flyx_gdn_block.decay_min); 0: none
   int gate_first = 0;       // y = rmsnorm(o * act(z)) * w, the gate before the norm
   int norm_per_head = 0;    // the gated norm's weight is [nv dv], a head's own

@@ -2549,9 +2549,9 @@ void lanes_carveout() {
   (void)done;
 }
 
-// Calls f with std::integral_constant<int, U> for the delta steps a row the recurrence kernels are built for (1, the
-// gated delta net and Mamba-2; 3, NemoChonk's gated delta product); other counts are refused at bind (plan.cpp
-// supported()).
+// Calls f with std::integral_constant<int, U> for the delta steps a row the recurrence kernels are built for
+// (GdnDims::updates_built: 1, the gated delta net and Mamba-2; 3, a gated delta product of three); other counts are
+// refused by plan.cpp's supported().
 template <class F>
 decltype(auto) with_updates(const GdnDims& d, F&& f) {
   switch (d.updates) {
