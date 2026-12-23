@@ -5028,4 +5028,33 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   return speeds.price_transition_ms(tr) + kLayoutGraphRecaptureMs;
 }
 
+bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
+  const auto& sa = a.walk_plan.cold_splits;
+  const auto& sb = b.walk_plan.cold_splits;
+  if (sa.size() != sb.size() || (!sa.empty() && std::memcmp(sa.data(), sb.data(), sa.size() * sizeof(sa[0])) != 0))
+    return false;
+  using Place = std::tuple<Keep, uint8_t, int8_t>;  // kept as, run on, host copy's tier
+  const auto place = [](const UnifiedPlan& p, const ResourceObject& o) {
+    const WalkPlan& wp = p.walk_plan;
+    const size_t id = size_t(o.id);
+    return Place{id < wp.keep.size() ? wp.keep[id] : Keep{},
+                 id < wp.compute_target.size() ? wp.compute_target[id] : uint8_t(0),
+                 id < wp.host_tier.size() ? wp.host_tier[id] : int8_t(0)};
+  };
+  std::unordered_map<uint64_t, Place> in_a;
+  for (const ResourceObject& o : a.manifest->objects)
+    if (is_weight_kind(o.kind)) in_a.emplace(object_key_of(o), place(a, o));
+  size_t matched = 0;
+  for (const ResourceObject& o : b.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    const auto it = in_a.find(object_key_of(o));
+    if (it == in_a.end()) return false;
+    const Place in_b = place(b, o);
+    const bool more_held = std::get<0>(it->second) == Keep::resident && std::get<0>(in_b) != Keep::resident;
+    if (!more_held && it->second != in_b) return false;
+    ++matched;
+  }
+  return matched == in_a.size();
+}
+
 }  // namespace flyx::plan
