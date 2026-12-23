@@ -32,6 +32,7 @@
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/draft_layout.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/plans.h"
 #include "core/plan/hand_plan.h"
@@ -328,6 +329,21 @@ class Engine {
   void generation_began() const { note_generation(+1); }
   void generation_ended() const { note_generation(-1); }
   int generations() const { return generations_.load(); }
+  // A generation decoded `tokens` tokens: what choose_draft_layout weighs a layout's loss by.
+  void note_decoded(int tokens) const { decoded_tokens_.fetch_add(tokens); }
+  // Where the decode layouts keep the drafters' weights their draft step alone reads, where the device cannot hold
+  // them beside the model's (WorkBatch::draft_share): on the device (1), or in host memory, read by the rounds that
+  // draft (0).  The load prices both layouts' rounds and the move from each to the other, decodes in the one whose
+  // best round gives more tokens a millisecond by the acceptance a session starts from
+  // (SpecController::layout_tokens), and keeps both layouts' weights reachable (a host copy of each weight either
+  // leaves off the device).  At a session's decode home with no other generation running, the engine weighs the
+  // tokens decoded since it last did and moves to the other layout once decoding in this one has lost against it
+  // what the move costs (plan::DraftLayoutRental), the rounds then priced as the other layout's.  True: the share
+  // changed.
+  bool choose_draft_layout();
+  // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move of the drafters'
+  // layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.
+  uint64_t round_prices_epoch() const { return round_prices_epoch_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
   // The round plans the load lowered: handles only, no resource-plan side effect.  A round launches under its
@@ -602,6 +618,11 @@ class Engine {
   bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
   bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
   plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
+  // Before the weights are read, where `decode` (solved for `held_request`, the drafters' draft parts held) and the
+  // layout with them in host memory differ (the device cannot hold the model and its drafters): prices both, makes
+  // `decode` the one whose best round gives more tokens a millisecond by the acceptance a session starts from (and
+  // draft_share_ its share), and returns the other, kept reachable for choose_draft_layout.  None where they do not.
+  plan::UnifiedPlan choose_load_draft_layout(const plan::PlanRequest& held_request, plan::UnifiedPlan* decode);
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
@@ -663,6 +684,18 @@ class Engine {
   // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
   void seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest);
+  // A decode layout's round prices at a context of `context` tokens (seed_unified_round_costs'): plans_.rounds' in
+  // order, then each lookup width's.
+  struct LayoutRoundPrices {
+    std::vector<double> ms, lookup_ms;
+  };
+  LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
+                                        const interfaces::ResourceManifest& manifest, int context) const;
+  // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
+  void install_round_prices(const LayoutRoundPrices& p);
+  // The tokens a millisecond the best of plans_' rounds gives at round prices `ms`: plain decoding's one token, a
+  // drafter's chain SpecController::layout_tokens (a tree is rated as none).
+  double layout_rate(const std::vector<double>& ms) const;
   void refresh_cold_layer_caps();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
@@ -700,6 +733,23 @@ class Engine {
     bump_decode_state_epoch();
   }
   plan::Plans plans_;
+  // choose_draft_layout's, a load's (close_model resets them): the share the decode layouts are solved for (written
+  // at load and by choose_draft_layout under resource_plan_mu(), read by any work batch), whether the two layouts
+  // differ (else the share stays 1) and each one's round prices and move to the other (plan::layout_move_ms), [0] in
+  // host memory and [1] held, what the load's decode solve took (a move solves the other layout), the rental between
+  // them and the decoded tokens it last weighed.
+  struct DraftLayout {
+    LayoutRoundPrices prices;
+    double move_ms = 0.0;
+  };
+  std::atomic<double> draft_share_{1.0};
+  bool draft_layouts_apart_ = false;
+  DraftLayout draft_layouts_[2];
+  double layout_solve_ms_ = 0.0;
+  plan::DraftLayoutRental draft_rental_;
+  mutable std::atomic<int64_t> decoded_tokens_{0};
+  int64_t draft_rental_at_ = 0;
+  std::atomic<uint64_t> round_prices_epoch_{0};
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   exec::PlacementOptions placement_;        // the backend options the planner follows

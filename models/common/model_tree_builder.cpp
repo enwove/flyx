@@ -423,7 +423,6 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // One drafter_weights object per weight block of the drafter node (part = its index there): a drafter's shared
   // weights and each of its layers are placed, streamed and budgeted on their own, like a target layer's.
   std::vector<int> drafter_w;
-  std::vector<uint8_t> drafter_w_context;  // [drafter_w]: the prefill context step reads it
   bool any_drafter_context_part = false;
   bool drafter_context_reads_target_head = false;
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
@@ -446,7 +445,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                                     "') is not drafter_weights part " + std::to_string(k));
       drafter_w.push_back(add_obj(w.name.empty() ? "drafter weights" : w.name, ObjectKind::drafter_weights,
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k)));
-      drafter_w_context.push_back(w.read_by_context ? 1 : 0);
+      m.objects[size_t(drafter_w.back())].read_by_context = w.read_by_context;
       any_drafter_context_part = any_drafter_context_part || w.read_by_context;
       drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
@@ -1033,8 +1032,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.slice = s;
         st.rows = ctx.rows;
         stamp_position(st, ctx);
-        for (size_t k = 0; k < drafter_w.size(); ++k)  // only the parts the context step reads
-          if (drafter_w_context[k]) add_whole_use(st, drafter_w[k]);
+        for (const int w : drafter_w)  // only the parts the context step reads
+          if (m.objects[size_t(w)].read_by_context) add_whole_use(st, w);
         if (drafter_context_reads_target_head && head_w >= 0) add_whole_use(st, head_w);
         add_embed_read(st, drafter_context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {

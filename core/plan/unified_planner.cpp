@@ -717,6 +717,8 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
   h = fnv1a_mix(h, uint64_t(k.round_width));
+  h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.draft_steps)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   h = fnv1a_mix(h, k.expert_heat_version);
@@ -884,6 +886,8 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.force_kv_indexed_mode = force_mode;
   ckey.prev_kv_indexed = req.state.active_kv_indexed;
   ckey.speculation = req.work.speculation;
+  ckey.draft_share = req.work.draft_share;
+  ckey.draft_steps = req.work.draft_steps;
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
@@ -1470,7 +1474,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         std::vector<PromotedItem> promoted;
         const uint64_t kv_vram_freed =
             cand.global_kv_bytes > cand.global_draft_bytes ? cand.global_kv_bytes - cand.global_draft_bytes : 0ull;
-        const double spec_reads = req.work.speculation ? double(std::max(dec_rows, 1)) : 1.0;
+        // A drafter's draft steps a round runs on average: draft_steps in each round that drafts, draft_share of them.
+        // The head is read for the round's logits and again in each draft step.
+        const double draft_reads =
+            req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
+        const double spec_reads = 1.0 + draft_reads;
         // The routed experts a layer's row picks: the model's top_k, else what its in-place reads say.
         auto layer_top_k = [&](int p) {
           int top_k = 1;
@@ -1507,8 +1515,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           return read;
         };
-        // Drafter weights: dense parts are read whole every draft step, while sparse lookup parts (e.g. DFlash2
-        // selector codebooks) state their per-round read_in_place_bytes < o.bytes directly on the manifest uses.
+        // Drafter weights, by what a round reads of them: the parts its context step reads, every round (a plain one
+        // too: ResourceObject::read_by_context), and each part whole in every draft step (draft_reads), but a sparse
+        // lookup part (DFlash2's selector codebooks), whose uses state what a round of drafts reads of it
+        // (read_in_place_bytes < bytes), in the rounds that draft.
         auto drafter_read_bytes = [&](int id) -> double {
           if (!req.work.speculation) return 0.0;
           const ResourceObject& o = m.objects[size_t(id)];
@@ -1523,7 +1533,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               }
             }
           }
-          return any_sparse ? double(sparse_read) : (spec_reads * double(o.bytes));
+          if (any_sparse) return req.work.draft_share * double(sparse_read);
+          return ((o.read_by_context ? 1.0 : 0.0) + draft_reads) * double(o.bytes);
         };
 
         // The placement search (core/plan/decode_placement.h) chooses the steady residency: every movable weight's
@@ -4806,6 +4817,17 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   return out;
 }
 
+// The VMM granules an exchange of weights on the device maps: a batched full-duplex wave swap reuses the granules it
+// frees across waves (zero VMM in steady state), so it maps only the bounded wave-slack buffer (64 MiB at most) and
+// what the bytes added and evicted do not pair.
+static uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareSpeeds& speeds) {
+  const uint64_t gran = (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
+  const uint64_t paired = std::min(added, evicted);
+  const uint64_t net = added > evicted ? added - evicted : evicted - added;
+  const uint64_t bytes = std::min<uint64_t>(paired, 64ull << 20) + net;
+  return (bytes + gran - 1) / gran;
+}
+
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
     const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
@@ -4942,24 +4964,13 @@ RebalanceEval evaluate_mid_decode_rebalance(
     ev.new_hit_rate = new_hit_weighted / total_weight;
   }
 
-  const uint64_t gran =
-      (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
   TransitionBytes tr{};
   tr.h2d_pinned_bytes = h2d_pinned_b;
   tr.h2d_pageable_bytes = h2d_pageable_b;
   tr.d2h_bytes = ev.evicted_bytes;
-  // Batched full-duplex wave swap reuses freed pinned_arena_ granules across waves (zero-VMM steady state),
-  // paying VMM map/access/unmap only for the bounded wave-slack buffer (<= 64 MiB) plus any unmatched net delta.
-  const uint64_t paired_bytes = std::min(ev.added_bytes, ev.evicted_bytes);
-  const uint64_t net_delta = (ev.added_bytes > ev.evicted_bytes) ? (ev.added_bytes - ev.evicted_bytes)
-                                                                 : (ev.evicted_bytes - ev.added_bytes);
-  const uint64_t host_vmm_bytes = std::min<uint64_t>(paired_bytes, 64ull << 20) + net_delta;
-  tr.vmm_granules = (host_vmm_bytes > 0 && gran > 0) ? ((host_vmm_bytes + gran - 1) / gran) : 0;
-  // A layout publish invalidates all captured round graphs (plain, adaptive, fixed draft widths, lookup) and resets
-  // RoundCosts/stopper observations, incurring multi-graph recapture and re-probe latency beyond the timed plan/bind.
-  constexpr double graph_recapture_ms = 25.0;
+  tr.vmm_granules = exchange_vmm_granules(ev.added_bytes, ev.evicted_bytes, speeds);
   ev.transfer_ms = speeds.price_transition_ms(tr);
-  ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + graph_recapture_ms;
+  ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + kLayoutGraphRecaptureMs;
 
   // Accumulate only on disjoint validation windows. Reversals pay down earlier savings.
   // The remaining token budget can rule out a move but cannot predict the output length.
@@ -4971,6 +4982,39 @@ RebalanceEval evaluate_mid_decode_rebalance(
       (remaining_rounds_cap <= 0.0) || (remaining_rounds_cap * ev.saving_per_round_ms >= 1.5 * ev.swap_cost_ms);
   ev.worth_swapping = enough_swaps && enough_saving && rent_paid && remaining_ok;
   return ev;
+}
+
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds) {
+  const auto resident = [](const UnifiedPlan& p, const ResourceObject& o) {
+    return size_t(o.id) < p.walk_plan.keep.size() && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+  };
+  // `from`'s weights by key: on the device, else whether in pageable memory.
+  struct Place {
+    bool resident, pageable;
+  };
+  std::unordered_map<uint64_t, Place> was;
+  for (const ResourceObject& o : from.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    const size_t id = size_t(o.id);
+    was[object_key_of(o)] = {resident(from, o), id < from.walk_plan.host_tier.size() &&
+                                                    from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)};
+  }
+  TransitionBytes tr{};
+  uint64_t added = 0, evicted = 0;
+  for (const ResourceObject& o : to.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    const auto it = was.find(object_key_of(o));
+    if (it == was.end()) continue;
+    const bool held = resident(to, o);
+    if (held && !it->second.resident) {
+      (it->second.pageable ? tr.h2d_pageable_bytes : tr.h2d_pinned_bytes) += o.bytes;
+      added += o.bytes;
+    } else if (!held && it->second.resident) {
+      evicted += o.bytes;
+    }
+  }
+  tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
+  return speeds.price_transition_ms(tr) + kLayoutGraphRecaptureMs;
 }
 
 }  // namespace flyx::plan

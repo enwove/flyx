@@ -16,7 +16,8 @@
 //     runs beside it; read in place at the round GEMV's rate;
 //   * K/V the placement reads in place from host RAM at the mapped read rate.
 // Speculation seeds its round-cost priors from it (Engine::seed_unified_round_costs) where the load timed no round;
-// RoundCosts refines the priors online.  The drafter's own steps are not priced here (StepKind::drafter_*).
+// RoundCosts refines the priors online.  The drafter's own steps are not priced here (StepKind::drafter_*):
+// price_drafter_reads prices what they read.
 #pragma once
 
 #include <cstdint>
@@ -60,5 +61,18 @@ struct DecodeRoundPrice {
 
 // The price of a decode round of `rows` rows (a fixed round of width w verifies w + 1) at context `ctx`.
 DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
+
+// What a round's reads of the drafters' weights take where the decode placement keeps them: from device memory at its
+// rate, in place from pinned host memory at the rate a GEMV reads there (DenseRates::mapped_bytes_per_ms), copied over
+// the link from pageable memory or where streamed.  A sparse lookup part (DFlash2's selector codebooks) by what its
+// uses state a round reads of it.
+struct DrafterReadPrice {
+  double context_ms = 0.0;    // the parts the drafters' context step reads (ResourceObject::read_by_context): every
+                              // round, a plain one too
+  double draft_ms = 0.0;      // every part, as a drafter's draft step reads them (StepKind::drafter_round)
+  double draft_hbm_ms = 0.0;  // ... from device memory
+  double bytes = 0.0;         // the drafters' weights in the manifest
+};
+DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model);
 
 }  // namespace flyx::plan

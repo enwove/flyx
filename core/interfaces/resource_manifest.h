@@ -109,6 +109,9 @@ struct ResourceObject {
   // The description state (flyx_model_desc::states index) a fixed object is the backend's allocation of; -1: none.
   int state = -1;
   FixedWeightRole fixed_role = FixedWeightRole::none;
+  // A drafter's weights its context step reads (WeightBlock::read_by_context): every decode round reads them, a plain
+  // one too, where the parts its draft step alone reads are read by the rounds that draft.
+  bool read_by_context = false;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
