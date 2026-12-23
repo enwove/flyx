@@ -314,7 +314,7 @@ void StepExecutor::submit_stage_copy(uint64_t seq, uint32_t ref_count, const uin
   }
   size_t stripe_cap = n_workers;
   const size_t beside = HostTransferEngine::stripes_beside_dma();
-  if (dma_active && beside > 2) {
+  if (dma_active && beside > HostTransferEngine::kContendedStripes) {
     // The machine's DDR envelope keeps the GPU's reads of host memory at their rate beside this many CPU threads: the
     // stage takes them (a server's memory channels; the backoff below would leave the pass waiting on its copies).
     stripe_cap = std::min(n_workers, beside);

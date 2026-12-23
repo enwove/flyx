@@ -36,6 +36,9 @@ enum class HostTier : uint8_t {
   pageable = 2,
 };
 
+// An object's host copy as flyx_res_pass_plan::out_object_host_tier codes it (PagedRuntime::fill_live_host_tier).
+inline constexpr uint8_t kLiveHostPinned = 0, kLiveHostPageable = 1, kLiveHostNone = 2;
+
 enum class ObjectClass : uint8_t {
   dense_weights = 0,
   expert_group = 1,

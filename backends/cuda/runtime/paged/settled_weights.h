@@ -35,8 +35,8 @@ class SettledWeights {
     int32_t tid = -1;
     int32_t kind = 0;
     int32_t compute_target = 0;
-    uint8_t live_host_tier = 2;   // its host copy, as fill_live_host_tier codes it (2: none)
-    bool keeps_host_copy = false;  // whatever a plan states (PagedRuntime::is_dual_copy_host)
+    uint8_t live_host_tier = kLiveHostNone;  // its host copy, as fill_live_host_tier codes it
+    bool keeps_host_copy = false;            // whatever a plan states (PagedRuntime::is_dual_copy_host)
   };
 
   // `weights` in the decode plan's order, no two the same object; their slots do not overlap.

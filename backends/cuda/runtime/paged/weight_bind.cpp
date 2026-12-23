@@ -28,6 +28,18 @@
 
 namespace flyx::cuda::paged {
 
+namespace {
+// A layer's expert modes in the decode signature (last_decode_expert_gather), a bit each: a change takes new graphs.
+enum ExpertGatherBit : uint8_t {
+  kGatherR1 = 1u << 0,
+  kGatherMulti = 1u << 1,
+  kGatherAllResident = 1u << 2,
+  kGatherCpuCompute = 1u << 3,
+  kGatherPageableCold = 1u << 4,
+  kGatherCache = 1u << 5,
+};
+}  // namespace
+
 static flyx_cold_split split_for(const flyx_cold_split* cold_splits, uint32_t n_cold_splits, int physical_layer) {
   if (cold_splits && uint32_t(physical_layer) < n_cold_splits) return cold_splits[physical_layer];
   return {};
@@ -935,25 +947,25 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (!el.moe_blocks.empty()) {
         const auto& moe0 = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
         if (moe0.paged_gather_r1) {
-          gbits |= 1u;
+          gbits |= kGatherR1;
           ++n_r1;
         }
         if (moe0.paged_gather_multi) {
-          gbits |= 2u;
+          gbits |= kGatherMulti;
           ++n_multi;
         }
         if (moe0.paged_all_resident) {
-          gbits |= 4u;
+          gbits |= kGatherAllResident;
           ++n_all_res;
         }
         if (moe0.paged_any_cpu_compute) {
-          gbits |= 8u;
+          gbits |= kGatherCpuCompute;
         }
         if (moe0.paged_any_pageable_cold) {
-          gbits |= 16u;
+          gbits |= kGatherPageableCold;
         }
         if (moe0.paged_cache) {
-          gbits |= 32u;
+          gbits |= kGatherCache;
         }
       }
       cur_exp_gather.push_back(gbits);

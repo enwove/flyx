@@ -1269,8 +1269,8 @@ void PagedRuntime::record_promoted_slots(const std::vector<PromotedArenaSlot>& s
 }
 
 uint8_t PagedRuntime::live_host_tier(const ObjectRecord& rec) noexcept {
-  if (!rec.has_host_backing()) return 2u;
-  return rec.host_tier == HostTier::pageable ? 1u : 0u;
+  if (!rec.has_host_backing()) return kLiveHostNone;
+  return rec.host_tier == HostTier::pageable ? kLiveHostPageable : kLiveHostPinned;
 }
 
 void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const {
@@ -1287,7 +1287,7 @@ void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t 
       }
     }
     const int tid = table_.find_by_key(key);
-    out_tier[i] = tid < 0 ? uint8_t(2) : live_host_tier(table_.get(tid));
+    out_tier[i] = tid < 0 ? kLiveHostNone : live_host_tier(table_.get(tid));
   }
 }
 

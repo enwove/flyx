@@ -67,8 +67,9 @@ bool SettledWeights::match(const PlanInput& plan, const ObjectTable& table, Stay
         (fo.compute_target == FLYX_RES_COMPUTE_CPU && fo.host_tier == FLYX_RES_HOST_PAGEABLE)) {
       return false;
     }
-    if (w.live_host_tier != 2u && ((fo.release_source_on_move != 0 && !w.keeps_host_copy) ||
-                                   (w.live_host_tier == 0u && fo.host_tier == FLYX_RES_HOST_PAGEABLE))) {
+    if (w.live_host_tier != kLiveHostNone &&
+        ((fo.release_source_on_move != 0 && !w.keeps_host_copy) ||
+         (w.live_host_tier == kLiveHostPinned && fo.host_tier == FLYX_RES_HOST_PAGEABLE))) {
       return false;
     }
     found[wi] = 1;

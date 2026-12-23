@@ -490,8 +490,9 @@ void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_
         }
       }
       const size_t beside = stripes_beside_dma();
-      const size_t eff_stripes =
-          (max_stripes > 0) ? max_stripes : (dma_inflight ? (beside > 2 ? beside : size_t(1)) : size_t(0));
+      const size_t eff_stripes = (max_stripes > 0) ? max_stripes
+                                 : dma_inflight    ? (beside > kContendedStripes ? beside : size_t(1))
+                                                   : size_t(0);
       parallel_memcpy(wc_buf_[slot], host_src + off, chunk, /*dst_write_combined=*/true, eff_stripes);
     } else {
       std::memcpy(wc_buf_[slot], host_src + off, chunk);
