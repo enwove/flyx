@@ -206,22 +206,19 @@ bool vmm_unmap_run(VmmGranuleBacking& b, size_t run_start, size_t run_end, VmmSt
 }
 
 size_t vmm_unmap_range(VmmGranuleBacking& b, size_t first_g, size_t end_g, VmmStats* stats, bool strict,
-                       const char* what, size_t max_bytes = std::numeric_limits<size_t>::max()) {
-  if (!b.va_base || !b.handles || max_bytes == 0) return 0;
+                       const char* what) {
+  if (!b.va_base || !b.handles) return 0;
   const size_t gran = b.granule();
   const size_t limit = std::min(end_g, b.handles->size());
   size_t unmapped = 0;
   size_t g = first_g;
-  while (g < limit && unmapped < max_bytes) {
+  while (g < limit) {
     if (!(*b.handles)[g]) {
       ++g;
       continue;
     }
     const size_t run_start = g;
-    const size_t rem_g = (max_bytes == std::numeric_limits<size_t>::max())
-                             ? (limit - g)
-                             : ((max_bytes - unmapped + gran - 1) / gran);
-    while (g < limit && (g - run_start) < rem_g && (*b.handles)[g]) ++g;
+    while (g < limit && (*b.handles)[g]) ++g;
     if (vmm_unmap_run(b, run_start, g, stats, strict, what)) {
       unmapped += (g - run_start) * gran;
     }
@@ -307,23 +304,19 @@ void pageable_unlock_ws_range(PageableGranuleBacking& b, size_t first_g, size_t 
   }
 }
 
-size_t pageable_decommit_range(PageableGranuleBacking& b, size_t first_g, size_t end_g,
-                               size_t max_bytes = std::numeric_limits<size_t>::max()) noexcept {
-  if (!b.va_base || !b.committed || max_bytes == 0) return 0;
+size_t pageable_decommit_range(PageableGranuleBacking& b, size_t first_g, size_t end_g) noexcept {
+  if (!b.va_base || !b.committed) return 0;
   const size_t gran = b.granule();
   const size_t limit = std::min(end_g, b.committed->size());
   size_t decommitted = 0;
   size_t g = first_g;
-  while (g < limit && decommitted < max_bytes) {
+  while (g < limit) {
     if (!(*b.committed)[g]) {
       ++g;
       continue;
     }
     const size_t run_start = g;
-    const size_t rem_g = (max_bytes == std::numeric_limits<size_t>::max())
-                             ? (limit - g)
-                             : ((max_bytes - decommitted + gran - 1) / gran);
-    while (g < limit && (g - run_start) < rem_g && (*b.committed)[g]) {
+    while (g < limit && (*b.committed)[g]) {
       (*b.committed)[g] = 0;
       ++g;
     }
