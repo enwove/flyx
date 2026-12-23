@@ -288,8 +288,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
 void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-// ---- ABI 142: DSA (NemoChonk) ----
-// DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu); SparseIndex above is edited in place.
+// ---- DSA: DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu; ABI 142) ----
 // SparseIndex::mode FLYX_INDEX_DSA takes the QSA launchers above with groups of one position (group 1: a row's
 // count is its position + 1, its own key among them), in template instances of their own:
 //   * qsa_write_index, index_keys: a row's key is LayerNorm(proj's key; kn, kb, k_eps) in float32 (mean and variance
@@ -304,6 +303,5 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
 //     with ratio 1); the 2-stage select past kQsaSelectSplitMin positions as QSA's.
 //   * qsa_selected_attention, indexed_attention: QSA's kernels at group 1 (no trailing partial group).
-// ---- end of ABI 142: DSA ----
 
 }  // namespace flyx::cuda

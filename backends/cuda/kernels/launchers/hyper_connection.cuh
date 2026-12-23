@@ -70,9 +70,12 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
-// ---- ABI 142: HC READ/WRITE (NemoChonk) ----
-// The wide residual's static read and write (hyper_connection.cu): ops/hc/ref.h's arithmetic in float32 on streams
-// [rows][streams][hidden] (ld streams * hidden).
+// x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
+void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
+                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
+
+// ---- HC READ and WRITE: the wide residual's static read and write (hyper_connection.cu; ABI 142) ----
+// ops/hc/ref.h's arithmetic in float32 on streams [rows][streams][hidden] (ld streams * hidden).
 // A READ: per row m = fmaf(w[s], X_s, m) for s = 0 .. streams - 1 from m = -0 (the sum's identity: each product is
 // rounded once into it), then y = rmsnorm(m) (norm_w null: y = m) with rmsnorm's sums and scale (rows.cu's rms_inv
 // order and block tree, the product rounded: rms_value<true>), so a read of one stream of weight 1 is rmsnorm bit for
@@ -101,9 +104,5 @@ void hc_write(float* wide, const float* x, int ldx, const float* w, const float*
 // (kNormCache values a thread); false where it does not take the shape (nothing launched).
 bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
                    int hidden, const HcRead& main, const HcRead* side, const Launch& L);
-// ---- end of ABI 142: HC READ/WRITE ----
-// x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
-void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
 }  // namespace flyx::cuda

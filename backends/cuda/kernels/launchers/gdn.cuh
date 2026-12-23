@@ -194,8 +194,12 @@ bool ssm_round_recur_fits(const GdnDims& d, int rows, const float* S, size_t s_s
 bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
                      size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, GdnBufs bufs,
                      const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree = nullptr);
-// ---- ABI 142: GDP (NemoChonk) ----
-// The gated delta product (gdn.cu); GdnDims and GdnBufs above are edited in place.
+void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
+                          const Launch& L, bool q8 = false);
+void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
+                          const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
+
+// ---- the gated delta product (gdn.cu; ABI 142) ----
 // The gated norm of a gated delta product's output: y = rmsnorm(o * act(z); w_h, eps) per value head h where
 // d.gate_first, else rmsnorm(o; w_h, eps) * act(z) (act silu, sigmoid where d.sigmoid_output); w [nv dv]
 // (d.norm_per_head) or [dv]; o rows ld_o apart, z rows ld_z apart, y [rows][nv dv].  dv <= 128.
@@ -221,10 +225,5 @@ bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float
 // and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact; throws
 // where the sets do not match.
 void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
-// ---- end of ABI 142: GDP ----
-void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
-                          const Launch& L, bool q8 = false);
-void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
-                          const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
 
 }  // namespace flyx::cuda
