@@ -239,6 +239,13 @@ Scratch glu_inputs(const Scratch& s) {
   return g;
 }
 
+Scratch pass_rows_at(const Scratch& s, void* mem, int rows, int K) {
+  Scratch g = s;
+  g.q8 = static_cast<int8_t*>(mem);
+  g.q8_scale = reinterpret_cast<float*>(g.q8 + pass_rows_bytes(rows, K) - size_t(rows) * (K / 32) * sizeof(float));
+  return g;
+}
+
 Scratch side_scratch(const Scratch& s) {
   Scratch g = s;
   g.round_parts = s.side_parts;

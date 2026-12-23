@@ -302,6 +302,18 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   if (fused) {
+    // A pass on block weights whose gate|up GEMM the tiles take: the activation in its epilogue (mlp_pass_glu), the
+    // norm's 8-bit rows in proj.
+    if (!norm_staged && mlp_pass_glu_takes(f.w_gu, f.w_down, H, I, proj, ld_proj, R, exact_glu, L)) {
+      const Scratch normed = pass_rows_at(*L.scratch, proj, R, H);
+      Launch in = L;
+      in.scratch = &normed;
+      rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, in, true);
+      mlp_pass_glu(f.w_gu, H, I, R, f.act, in, L);
+      gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
+      finish();
+      return;
+    }
     // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
     const bool glu_epilogue = R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed();
     // ... whose GEMM alone then reads the norm's rows: in NVFP4, as it reads them, where it takes them so

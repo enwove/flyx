@@ -66,6 +66,21 @@ void mlp_glu_down(const float* x, int ldx, const Lin& w_gu, const Lin& w_down, i
   gemm_presplit(w_down, H, I, y, ldy, rows, accumulate, L);
 }
 
+bool mlp_pass_glu_takes(const Lin& w_gu, const Lin& w_down, int H, int I, const float* proj, int ld_proj, int rows,
+                        bool exact, const Launch& L) {
+  // (proj holds the norm's rows; the scratch the activated ones, as swiglu_split's)
+  if (rows <= 16 || exact || !L.scratch || w_gu.blk.size() != 1 || !w_gu.q8_inputs() || !w_down.q8_inputs() ||
+      H % 32 != 0 || reinterpret_cast<uintptr_t>(proj) % 16 != 0 ||
+      size_t(rows) * ld_proj * sizeof(float) < pass_rows_bytes(rows, H) || size_t(rows) * I > L.scratch->abuf_cap)
+    return false;
+  return gemm_blocks_pass_glu_takes(w_gu.blk[0], H, I, rows, L);
+}
+
+void mlp_pass_glu(const Lin& w_gu, int H, int I, int rows, int act, const Launch& in, const Launch& L) {
+  log_shape(L.opt, "blocks", 2 * I, H, rows);
+  gemm_q8_0_pass_glu(w_gu.blk[0], H, I, L.scratch->q8, L.scratch->q8_scale, rows, act, in);
+}
+
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
   for (int i = 0; i < n; ++i) log_shape(L.opt, "blocks", runs[i].W.rows, K, rows);
   gemm_blocks_round_group(runs, n, inputs, K, rows, L, asked);

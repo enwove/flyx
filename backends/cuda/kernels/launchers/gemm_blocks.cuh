@@ -90,6 +90,16 @@ int gemm_blocks_q8_runs(int tuning, int N, int K);
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr, int band = 0);
+// An MLP's gate|up pass on those tiles with its activation in the epilogue: W gate's I rows then up's (2 I x K), the
+// activated rows eval_glu_act(act, false, gate, up) written in 8 bits where the down projection reads a pass's (q8:
+// int8 [rows][I] on 16 bytes; q8_d: a scale a group of 32, [rows][I / 32]), as gemm_q8_0_pass then swiglu_split leave
+// them in the scratch, bit for bit, and no float32 gate|up rows.  Takes: a shape gemm_q8_0_pass_takes whose sums are
+// one run of K (gemm_blocks_q8_runs), I a multiple of 64, K of 128.  mbar and band as gemm_q8_0_pass's.
+bool gemm_q8_0_pass_glu_takes(int tuning, const BlockMat& W, int K, int I, int rows);
+void gemm_q8_0_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act, const Launch& L,
+                        int mbar = -1, int band = 0);
+// ... for a pass's gate|up GEMM (not a wide round's rows) that gemm_blocks_staged would run on those tiles.
+bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const Launch& L);
 // Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on MINS=0 GGML
 // block weights (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M): decodes the
 // packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8

@@ -27,6 +27,14 @@
 // many tiles of rows as the L2 keeps (gemm_blocks_q8_band_tiles) against every column tile, a column tile's rows of
 // the band in consecutive blocks: the weights from memory once a band.  The grid says it: x a band's tiles of rows, y
 // the column tiles, z the bands.
+//
+// An MLP's gate|up pass with the activation in the epilogue (GLU, the kernel's instances of its own;
+// gemm_q8_0_pass_glu): a tile is BN / 2 columns of gate and the same of up, in 8-column groups that alternate
+// (glu_col), so a thread's sums ni (gate) and ni + 1 (up) are one output's.  It writes no gate|up rows: after the
+// last span, eval_glu_act of each pair and the rows in 8 bits as swiglu_split leaves a pass's for the down projection
+// (a group of 32 columns its largest magnitude / 127 and the codes q8_of gives; two warps' columns, each warp's
+// largest through shared memory).  The same sums, the same expression, the same rounding: gemm_q8_0_pass then
+// swiglu_split, bit for bit, without their float32 rows written and read (8 I bytes a row each way).
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +88,23 @@ struct Q8PassSmem {
   uint64_t full[NS], empty[NS];  // mbarriers: a stage's data landed; its readers done
 };
 
+// The GLU instances' shared memory: the stages, then each row's largest activated magnitude in each warp's columns.
+template <class F, int BM, int BN, int WN, int NS, int SU>
+struct Q8PassGluSmem {
+  Q8PassSmem<F, BM, BN, NS, SU> pass;
+  float row_max[BM][WN];
+};
+// A gate|up pass's activation in its epilogue (the GLU instances): up's weights and scales (gate's are the kernel's W
+// and D, its N their rows I), where the activated rows go in 8 bits (int8 [M][I], a scale a group of 32 [M][I / 32]),
+// and the activation (a flyx_moe_act of eval_glu_act's).
+struct PassGlu {
+  const int8_t* w_up = nullptr;
+  const uint16_t* d_up = nullptr;
+  int8_t* q8 = nullptr;
+  float* q8_d = nullptr;
+  int act = 0;
+};
+
 // A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
 template <int MI>
 __device__ __forceinline__ int row_slot(int r) {
@@ -116,11 +141,11 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
   }
 }
 
-template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART>
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART, bool GLU>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
                      int N, int K, float* y, int ldy, int M, int accumulate, int runs,
-                     const float* __restrict__ bias) {
+                     const float* __restrict__ bias, PassGlu glu) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   if constexpr (MBAR) {  // mbarrier.try_wait is sm_90's: the launcher takes this kernel from sm_90 on alone
     __trap();
@@ -136,6 +161,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
   static_assert(!PART || (PACKED && F::kStride == 16), "a last span's own blocks: a chunk a block");
   static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
   static_assert(SU >= 3 && kQ8Window / 32 % SU == 0, "three parts of staging; runs end with a span");
+  static_assert(!GLU || (NI == 4 && WN % 2 == 0 && !BIAS), "GLU: a warp 16 outputs, two warps a group of 32");
   using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
   using Stage = typename S_t::Stage;
   pdl_trigger();
@@ -147,6 +173,9 @@ __global__ void __launch_bounds__(32 * WM * WN)
   // tile's rows (x) are consecutive blocks.  A band of one tile: the column tiles fastest.
   const int m0 = (int(blockIdx.z) * int(gridDim.x) + int(blockIdx.x)) * BM, n0 = int(blockIdx.y) * BN;
   if (m0 >= M) return;  // the last band's tiles past the rows
+  // The tile's column r: its weight row (gate's or up's: GLU) and whether the weights have it.
+  auto w_row = [&](int r) { return GLU ? glu_col(n0 + r) : n0 + r; };
+  auto w_up = [&](int r) { return GLU && ((n0 + r) >> 3 & 1); };
   const int units = K >> 5, spans = (units + SU - 1) / SU;
   float acc[MI][NI][4];
 #pragma unroll
@@ -172,10 +201,10 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
   for (int i = 0; i < RB; ++i) {
     const int x = tid + i * NTH, r = x / CHB, c = x % CHB;
-    const bool in = x < BN * CHB && n0 + r < N;
+    const bool in = x < BN * CHB && w_row(r) < N;
     b_c[i] = x < BN * CHB ? (in ? c : CHB) : 2 * CHB;
     b_dst[i] = r * ROWB + 16 * b_chunk_swizzle<F>(r, c);
-    b_src[i] = W + size_t(in ? n0 + r : 0) * (size_t(units) * F::kStride) + 16 * c;
+    b_src[i] = (w_up(r) ? glu.w_up : W) + size_t(in ? w_row(r) : 0) * (size_t(units) * F::kStride) + 16 * c;
   }
   uint16_t fw_next[PB];  // the weight scales of the span being staged
   // Part p of span j's staging: 0 the scales (the weights' into fw_next), 1 the rows, 2 the codes; zero past M, N and
@@ -188,8 +217,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
       for (int i = 0; i < PB; ++i) {
         const int x = tid + i * NTH, r = x / SU, u = x % SU;
         fw_next[i] = 0;
-        if ((BN * SU % NTH == 0 || x < BN * SU) && n0 + r < N && u < n_s)
-          fw_next[i] = D[size_t(n0 + r) * units + size_t(SU) * j + u];
+        if ((BN * SU % NTH == 0 || x < BN * SU) && w_row(r) < N && u < n_s)
+          fw_next[i] = (w_up(r) ? glu.d_up : D)[size_t(w_row(r)) * units + size_t(SU) * j + u];
       }
 #pragma unroll
       for (int i = 0; i < PA; ++i) {
@@ -223,10 +252,10 @@ __global__ void __launch_bounds__(32 * WM * WN)
   // run boundaries in units: k_gemm_blocks_q8's run_start / 32 (multiples of 8 but the last: a span's end)
   const int windows = (K + kQ8Window - 1) / kQ8Window;
   auto run_end_unit = [&](int i) { return min(i * windows / runs * kQ8Window, K) >> 5; };
-  int run = 0, run_end = run_end_unit(1);
+  [[maybe_unused]] int run = 0, run_end = run_end_unit(1);
   // two columns a store where y's rows keep pairs 8-byte aligned and N is even
-  const bool pairs = !(ldy & 1) && !(N & 1) && !(reinterpret_cast<uintptr_t>(y) & 7);
-  auto fold = [&] {  // a run's sums onto y, then from zero again; the last run's, then the bias (BIAS)
+  [[maybe_unused]] const bool pairs = !(ldy & 1) && !(N & 1) && !(reinterpret_cast<uintptr_t>(y) & 7);
+  [[maybe_unused]] auto fold = [&] {  // a run's sums onto y, then from zero again; the last run's, then the bias (BIAS)
     const bool with_bias = BIAS && bias && run == runs - 1;
     float b[NI][2];  // the thread's columns' biases
 #pragma unroll
@@ -392,10 +421,53 @@ __global__ void __launch_bounds__(32 * WM * WN)
       cp_async_commit();
       if (jn < spans) store_fw(jn);
     }
-    if (SU * j + n_s == run_end) {  // a run ends with this span
-      fold();
-      run_end = run_end_unit(++run + 1);
+    if constexpr (!GLU) {
+      if (SU * j + n_s == run_end) {  // a run ends with this span
+        fold();
+        run_end = run_end_unit(++run + 1);
+      }
     }
+  }
+  if constexpr (GLU) {  // (one run: the launcher's)
+    // This thread's 2 MI rows x NI outputs (sums ni gate, ni + 1 up); a row's largest magnitude among the warp's 16.
+    float (*row_max)[WN] = reinterpret_cast<Q8PassGluSmem<F, BM, BN, WN, NS, SU>*>(smem_raw)->row_max;
+    float a[MI][2][NI / 2][2], m[MI][2];
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int p = 0; p < NI / 2; ++p)
+#pragma unroll
+          for (int jj = 0; jj < 2; ++jj)
+            a[mi][h][p][jj] = eval_glu_act(glu.act, false, acc[mi][2 * p][2 * h + jj], acc[mi][2 * p + 1][2 * h + jj]);
+        float v = fmaxf(fabsf(a[mi][h][0][0]), fabsf(a[mi][h][0][1]));
+#pragma unroll
+        for (int p = 1; p < NI / 2; ++p) v = fmaxf(v, fmaxf(fabsf(a[mi][h][p][0]), fabsf(a[mi][h][p][1])));
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));  // the row's four lanes
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        m[mi][h] = v;
+        if (t == 0) row_max[wm * 16 * MI + mi * 16 + g + 8 * h][wn] = v;
+      }
+    __syncthreads();
+    const int units_out = N >> 5, c0 = glu_col(n0 + wn * 8 * NI);  // the warp's first output
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int rt = wm * 16 * MI + mi * 16 + g + 8 * h, r = m0 + rt;
+        const float dg = fmaxf(m[mi][h], row_max[rt][wn ^ 1]) / 127.f;  // the group's: this warp's and its pair's
+        if (r >= M) continue;
+#pragma unroll
+        for (int p = 0; p < NI / 2; ++p) {
+          const int c = c0 + 8 * p + 2 * t;
+          if (c >= N) continue;
+          const int pa = q8_of(a[mi][h][p][0], dg), pb = q8_of(a[mi][h][p][1], dg);
+          *reinterpret_cast<uint16_t*>(glu.q8 + size_t(r) * N + c) =
+              static_cast<uint16_t>(static_cast<uint8_t>(pa) | (static_cast<uint16_t>(static_cast<uint8_t>(pb)) << 8));
+        }
+        if (t == 0 && !(wn & 1) && c0 < N) glu.q8_d[size_t(r) * units_out + (c0 >> 5)] = dg;
+      }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }
@@ -431,7 +503,7 @@ template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bo
 void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const float* bias,
                 int band, const Launch& L) {
   using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
-  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, BIAS, PART>;
+  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, BIAS, PART, false>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
   static const int slots = resident_blocks(kernel, 32 * WM * WN, sizeof(S_t));
@@ -442,7 +514,29 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
   launch_dependent_smem(kernel, dim3(ceil_div(m_tiles, bands), ceil_div(W.rows, BN), bands), dim3(32 * WM * WN),
                         sizeof(S_t), L, static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
                         reinterpret_cast<const int8_t*>(W.data), W.scales, W.rows, K, y, ldy, rows, int(accumulate),
-                        runs, bias);
+                        runs, bias, PassGlu{});
+}
+
+// The GLU instance on a gate|up matrix (gate's I rows, then up's): the same tiles in the same order, each BN / 2
+// columns of both.
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR>
+void launch_glu_cfg(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act, int band,
+                    const Launch& L) {
+  using S_t = Q8PassGluSmem<F, BM, BN, WN, NS, SU>;
+  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, false, false, true>;
+  static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
+  if (!ready) throw std::runtime_error("gemm_q8_0_pass_glu: the device refused its shared memory");
+  static const int slots = resident_blocks(kernel, 32 * WM * WN, sizeof(S_t));
+  const Scratch& sc = scratch(L);
+  const int units = K / 32;
+  const int m_tiles = ceil_div(rows, BM), most = band > 0 ? band : pass_band(F::kDtype, W.rows, K, rows, BM, BN, slots);
+  const int bands = ceil_div(m_tiles, most);
+  const PassGlu glu{reinterpret_cast<const int8_t*>(W.data) + size_t(I) * units * F::kStride,
+                    W.scales + size_t(I) * units, q8, q8_d, act};
+  launch_dependent_smem(kernel, dim3(ceil_div(m_tiles, bands), ceil_div(W.rows, BN), bands), dim3(32 * WM * WN),
+                        sizeof(S_t), L, static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
+                        reinterpret_cast<const int8_t*>(W.data), W.scales, I, K, static_cast<float*>(nullptr), 0, rows,
+                        0, 1, static_cast<const float*>(nullptr), glu);
 }
 
 }  // namespace
@@ -499,6 +593,38 @@ void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool 
   else if (mb) go(std::true_type{}, std::false_type{});
   else if (bias) go(std::false_type{}, std::true_type{});
   else go(std::false_type{}, std::false_type{});
+}
+
+// The activation in the epilogue where the pass's sums are one run's (the fold of a run onto y is in memory: more
+// runs keep gemm_q8_0_pass and swiglu_split), the weights are gate's I rows then up's in whole spans (no PART
+// instance of it) and the outputs come in whole groups of 64 (a tile's).
+bool gemm_q8_0_pass_glu_takes(int tuning, const BlockMat& W, int K, int I, int rows) {
+  return W.rows == 2 * I && I % 64 == 0 && K % 128 == 0 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
+         gemm_blocks_q8_runs(tuning, W.rows, K) == 1;
+}
+
+void gemm_q8_0_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act, const Launch& L,
+                        int mbar, int band) {
+  const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
+  if (mb && !sm90_or_newer())
+    throw std::runtime_error("gemm_q8_0_pass_glu: stages handed over by mbarriers need sm_90");
+  const bool known = W.dtype == FLYX_DT_GGML_Q8_0 || W.dtype == FLYX_DT_GGML_Q4_0 || W.dtype == FLYX_DT_GGML_Q5_0 ||
+                     W.dtype == FLYX_DT_GGML_IQ4_NL;
+  if (!known || W.rows != 2 * I || I % 64 || K % 128 || reinterpret_cast<uintptr_t>(q8) % 16)
+    throw std::runtime_error("gemm_q8_0_pass_glu: gate | up of Q8_0, Q5_0, Q4_0 or IQ4_NL blocks, I a multiple of "
+                             "64 and K of 128, the 8-bit rows on 16 bytes");
+  auto go = [&](auto mbar_tag) {
+    if (W.dtype == FLYX_DT_GGML_Q5_0)
+      launch_glu_cfg<FQ5_0, 128, 128, 4, 4, 2, 4, mbar_tag.value>(W, K, I, q8, q8_d, rows, act, band, L);
+    else if (W.dtype == FLYX_DT_GGML_Q4_0)
+      launch_glu_cfg<FQ4_0, 128, 128, 4, 4, 2, 4, mbar_tag.value>(W, K, I, q8, q8_d, rows, act, band, L);
+    else if (W.dtype == FLYX_DT_GGML_IQ4_NL)
+      launch_glu_cfg<FIQ4_NL, 128, 128, 4, 4, 2, 4, mbar_tag.value>(W, K, I, q8, q8_d, rows, act, band, L);
+    else
+      launch_glu_cfg<FQ8_0, 128, 128, 4, 4, 2, 4, mbar_tag.value>(W, K, I, q8, q8_d, rows, act, band, L);
+  };
+  if (mb) go(std::true_type{});
+  else go(std::false_type{});
 }
 
 }  // namespace flyx::cuda
