@@ -271,14 +271,6 @@ class LoadKvGeometry {
     return size_;
   }
 
-  // The layout the snapshot was asked for; false (and *out untouched): there is no snapshot.
-  bool layout(OwnedSeqLayout* out) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!geometry_) return false;
-    *out = layout_;
-    return true;
-  }
-
   void clear() {
     std::lock_guard<std::mutex> lock(mu_);
     drop_locked();
