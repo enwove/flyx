@@ -5193,12 +5193,22 @@ void MoeRun::paged_experts() {
     throw std::runtime_error(
         "paged expert_group: no cold-expert plan that reads the MoE layer's host pages");
   }
-  if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
+  if (f.paged_any_pageable_cold && !f.paged_all_resident) {
+    // The decode layout's group tables hold a placeholder for a group kept in pageable memory: a round, and a prompt
+    // pass on that layout (seq_limits' bound_rows), stage the groups their rows route to and point the table at them
+    // (after reading the router's ids back), and every read below goes through that table.  A prompt's own layout
+    // streams such groups through its arena: a pass over them anywhere else has nothing that stages them.
+    if (!ps.round && !(s->m->paged && s->m->paged->plan_phase() == 1u))
+      throw std::logic_error("paged expert_group: a prompt pass over experts kept in pageable memory off the decode "
+                             "layout");
+    if (!ps.round && !tables)
+      throw std::logic_error("paged expert_group: a pass over experts kept in pageable memory on kernels that do not "
+                             "read the group tables");
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(st, &capture));
+    if (capture != cudaStreamCaptureStatusNone)
+      throw std::logic_error("paged expert_group: a captured round or pass that stages pageable experts");
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
-  } else if (f.paged_any_pageable_cold && !f.paged_all_resident) {
-    // A prompt's own layout streams pageable experts through its arena: a pass here runs on a decode layout (which
-    // seq_limits and the planner keep prompts off), whose group tables hold a placeholder until a round stages them.
-    throw std::logic_error("paged expert_group: a prompt pass over experts kept in pageable memory");
   }
   // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
   // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
@@ -5503,9 +5513,9 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       MoeAct bank_act = f.act;
       bank_act.bias = nullptr;
       activated = fuse_act && !f.act.bias;
-      if (ps.round && f.paged_any_pageable_cold && !f.paged_all_resident)
-        throw std::logic_error("paged expert_group: a round with pageable cold gate|up experts cannot fall back "
-                               "to direct_groups()");
+      if (f.paged_any_pageable_cold && !f.paged_all_resident)
+        throw std::logic_error("paged expert_group: a round or pass with pageable cold gate|up experts cannot fall "
+                               "back to direct_groups()");
       MoeStaged staged = MoeStaged::none;
       for (const auto& g : direct_groups())
         moe_bank_gate_up(x.in, Hx, g.gate_up, x.idx, x.rows, K, I, Hx, bank_act, activated,
@@ -5578,8 +5588,8 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
       return;
     }
     // Pageable groups are staged into the table alone. The 8-bit round path also requires a table.
-    if (ps.round && ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
-                     (tables && !biased && paged_separate_table_type(gate) && paged_separate_table_type(up))))
+    if ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
+        (ps.round && tables && !biased && paged_separate_table_type(gate) && paged_separate_table_type(up)))
       throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
                              "read their group tables (MoE scratch or kernel without them)");
     a.grouped = 0;
@@ -5615,8 +5625,8 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
     }
     case GroupedMoe::none: break;
   }
-  if (ps.round && f.paged_any_pageable_cold && !f.paged_all_resident)
-    throw std::logic_error("paged expert_group: a round with pageable cold down experts cannot fall back "
+  if (f.paged_any_pageable_cold && !f.paged_all_resident)
+    throw std::logic_error("paged expert_group: a round or pass with pageable cold down experts cannot fall back "
                            "to direct_groups()");
   MoeStaged staged = MoeStaged::none;
   for (const auto& g : direct_groups())

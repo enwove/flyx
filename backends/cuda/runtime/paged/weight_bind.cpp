@@ -50,6 +50,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
+  m->paged_pageable_pass_unread = false;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = 0;
   hold_pageable_stage(m, st, 0);
@@ -527,6 +528,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   if (st.hybrid_planes_pending) sync_hybrid_planes(st, tbl);
   st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
+  bool pageable_pass_unread_model = false;  // a pageable group in a layer whose passes do not read the tables
+  int pageable_cold_experts = 0, pinned_cold_experts = 0;  // the layout's experts read from host memory, by tier
   bool any_cpu_decode_model = false;
   bool any_host_changed = false;
   // The pageable expert stage this plan's rounds take (pageable_stage.h): the largest layer's bound for the widest
@@ -562,6 +565,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     bool any_cpu_in_layer = false;
     bool any_pageable_cold_in_layer = false;
     bool cold_in_place = true;  // every expert off the device is one the GPU reads from its pinned pages
+    bool cold_pass_readable = true;  // or from the stage a pass copies its routed pageable groups into
     std::vector<uint64_t> pageable_slabs;
 
     for (int gi = 0; gi < n_groups; ++gi) {
@@ -584,6 +588,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
           if (rec.host_tier == HostTier::pageable && rec.has_host_backing()) {
             any_pageable_cold_in_layer = true;
             any_pageable_decode_model = true;
+            pageable_cold_experts += ge.count;
             if (ge.slab_bytes > 0) pageable_slabs.push_back(ge.slab_bytes);
             base = rec.fixed_device_ptr();  // patched on-demand by stage_pageable_decode_experts before kernel launch
           } else {
@@ -592,6 +597,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
           }
         } else {
           base = ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
+          if (ge.gpu_accessible) pinned_cold_experts += ge.count;
         }
       } else {
         base = ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
@@ -625,6 +631,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (!resident && !streamed &&
           (!host_read || !ge.gpu_accessible || rec.compute_target == FLYX_RES_COMPUTE_CPU))
         cold_in_place = false;
+      if (!resident && !streamed && (!host_read || rec.compute_target == FLYX_RES_COMPUTE_CPU))
+        cold_pass_readable = false;
     }
     const size_t li = size_t(&el - st.expert_layers.data());
     const bool cached =
@@ -681,9 +689,15 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       }
       const int cold_experts = want_all_res ? 0 : std::max(0, el.n_experts - res_experts - streamed_experts);
       const bool cold_read_in_place = !want_all_res && cold_in_place;
-      if (moe.paged_cold_experts != cold_experts || moe.paged_cold_in_place != cold_read_in_place) {
+      // A pass stages a pageable group into the layer's tables alone.
+      const bool pageable_read = !any_pageable_cold_in_layer || paged_pass_reads_tables(m, moe);
+      if (!want_all_res && !pageable_read) pageable_pass_unread_model = true;
+      const bool cold_pass_reads = !want_all_res && cold_pass_readable && pageable_read;
+      if (moe.paged_cold_experts != cold_experts || moe.paged_cold_in_place != cold_read_in_place ||
+          moe.paged_cold_pass_readable != cold_pass_reads) {
         moe.paged_cold_experts = cold_experts;
         moe.paged_cold_in_place = cold_read_in_place;
+        moe.paged_cold_pass_readable = cold_pass_reads;
         any_ptr_changed = true;
       }
       if (moe.paged_any_cpu_compute != effective_cpu) {
@@ -879,14 +893,17 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   if (!st.from_test) {
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
     m->paged_any_pageable_decode = (rt.plan_phase() == 1u) && any_pageable_decode_model;
+    m->paged_pageable_pass_unread = (rt.plan_phase() == 1u) && pageable_pass_unread_model;
     plan_decode_dense_ring(m, st);
     // The decode plan's stage, taken by its publish once the pool gave back the pages the plan does not hold
     // (take_pageable_stage); any other plan holds none.
     st.pageable_stage_planned = rt.plan_phase() == 1u ? stage_need : 0;
     if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
     if (m->verbose && st.pageable_stage_planned > 0)
-      std::fprintf(stderr, "flyx-cuda: pageable expert stage %.1f MiB (rounds of %d rows)\n",
-                   double(stage_need) / double(1 << 20), stage_rows);
+      std::fprintf(stderr,
+                   "flyx-cuda: pageable expert stage %.1f MiB (rounds of %d rows; experts read from host memory: %d "
+                   "pageable, %d pinned)\n",
+                   double(stage_need) / double(1 << 20), stage_rows, pageable_cold_experts, pinned_cold_experts);
   }
   if (rt.plan_phase() == 1u) {
     if (!st.from_test && !st.paged_gather_measured && !st.expert_layers.empty()) {
@@ -1257,6 +1274,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
+  m->paged_pageable_pass_unread = false;
   m->paged_any_cpu_decode = false;
   m->paged_streamed_dense_decode = false;
   m->paged_any_cpu_dense_decode = false;

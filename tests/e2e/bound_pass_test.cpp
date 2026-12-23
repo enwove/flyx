@@ -6,10 +6,11 @@
 // token is the one a fresh session gives it, greedy and sampled, and the one of bound_pass_mb=0, where each prompt
 // publishes its own layout.  The session's bytes count the workspace it keeps, and the decode layout kept after each
 // such prompt (UnifiedPlanner::keep_decode_layout) serves the rounds that follow: none solves a decode layout.  A
-// decode layout that keeps experts in pageable host memory (pinned_host_mb=0) takes no prompt: the rounds stage those
-// experts, a pass would not.  A prompt of exactly the rows the sequence keeps a workspace for (flyx_seq_limits'
-// bound_rows) runs on the bound layout and one of a row more does not; so does a prompt that extends the last (its pass
-// from the reused prefix), with the MTP sidecar drafting, and two sessions taking turns, each reply bound_pass_mb=0's.
+// decode layout that keeps experts in pageable host memory takes such a prompt too, its pass staging the ones its rows
+// route to as the rounds do, with the tokens of a prompt that publishes its own layout and streams every one of them.
+// A prompt of exactly the rows the sequence keeps a workspace for (flyx_seq_limits' bound_rows) runs on the bound
+// layout and one of a row more does not; so does a prompt that extends the last (its pass from the reused prefix), with
+// the MTP sidecar drafting, and two sessions taking turns, each reply bound_pass_mb=0's.
 //   bound_pass_test <qwen4exp dir> <nemochonk dir>
 #include <cstdint>
 #include <cstdio>
@@ -97,6 +98,7 @@ struct Run {
   std::vector<int32_t> reused_greedy, reused_sampled, fresh_greedy, fresh_sampled;
   uint64_t session_bytes = 0, epoch_before = 0, epoch_after = 0;
   size_t publishes = 0, bound_passes = 0, graphs = 0;  // in the short prompts' part of the log
+  size_t staged_passes = 0;  // of those bound passes, the ones that staged pageable experts
   // The planner's decode layouts missed in its cache from the second prompt on (each one solved), and the layout it
   // kept last with the rounds that ran on it.
   uint64_t decode_misses = 0;
@@ -105,6 +107,9 @@ struct Run {
   // sequence's own memory (close_model's line; -1 where it has none).
   size_t bound_passes_all = 0;
   long long own_ws_passes = -1;
+  // The decode layout the short prompts ran on: its experts read from host memory, pageable and pinned (the stage's
+  // line at its publish; -1 where it has no pageable experts).
+  int decode_pageable_experts = -1, decode_pinned_experts = -1;
 };
 
 constexpr const char* kBegin = "bound_pass_test: the short prompts begin\n";
@@ -154,11 +159,16 @@ Run run(const Model& m, int bound_mb, bool cache, const std::string& what, const
   const std::string part = text.substr(begin, end - begin);
   out.publishes = count(part, "paged publish (phase=");
   out.bound_passes = count(part, "on the bound decode layout: nothing solved or published");
+  out.staged_passes = count(part, "nothing solved or published; pageable experts in ");
   out.graphs = count(part, "round graph (");
   out.bound_passes_all = count(text, "on the bound decode layout: nothing solved or published");
   constexpr std::string_view kOwn = "prompt passes on the bound decode layout: ";
   if (const size_t at = text.find(kOwn); at != std::string::npos)
     out.own_ws_passes = std::atoll(text.c_str() + at + kOwn.size());
+  constexpr std::string_view kStage = "experts read from host memory: ";
+  if (const size_t at = text.rfind(kStage, begin); at != std::string::npos)
+    (void)std::sscanf(text.c_str() + at + kStage.size(), "%d pageable, %d pinned", &out.decode_pageable_experts,
+                      &out.decode_pinned_experts);
   return out;
 }
 
@@ -357,22 +367,36 @@ void two_session_cases(const Model& m) {
 }
 
 // A decode layout with experts in pageable host memory (no pinned room for weights): its rounds stage the experts they
-// route to, and a prompt on it would read the placeholders their tables hold in between.  The planner and the backend's
-// bound_rows keep every prompt off it, and the tokens are those of bound_pass_mb=0.
+// route to, and a short prompt on it stages the ones its rows route to the same way (seq_limits' bound_rows; the
+// planner prices it against the prompt's own layout, core/plan/bound_pass_stage.h), its GEMMs reading them through the
+// group tables the stage points at.  Each short prompt runs on the bound layout and publishes nothing, and the tokens
+// are a fresh session's and those of bound_pass_mb=0, where each prompt publishes its own layout and streams every
+// pageable expert through its arena, greedy and sampled, with the decode expert cache on and off.  (Pinned experts
+// beside pageable ones: the tiny Nano's 0.5 MiB of experts take whole 2 MiB granules of pinned room, so a pinned room
+// holds all of the ones its decode layouts keep off the device or leaves its prompts none; NemoChonk Flash on a 96 GB
+// card is that case, checked by its texts.)
 void pageable_cases(const Model& m) {
   for (const bool cache : {false, true}) {
-    const std::string what =
-        m.name + ", pinned_host_mb=0" + (cache ? ", the decode expert cache on" : ", the cache off");
+    const std::string what = m.name + ", experts off the device in pageable memory" +
+                             (cache ? ", the decode expert cache on" : ", the cache off");
     const Run off = run(m, 0, cache, what + ", bound_pass_mb=0", ",pinned_host_mb=0");
     const Run on = run(m, 64, cache, what + ", bound_pass_mb=64", ",pinned_host_mb=0");
-    std::printf("%s: the short prompts: %zu publishes (bound_pass_mb=0: %zu), %zu passes on the bound layout\n",
-                what.c_str(), on.publishes, off.publishes, on.bound_passes_all);
+    std::printf("%s: the short prompts: %zu publishes (bound_pass_mb=0: %zu), %zu passes on the bound layout, %zu "
+                "staging pageable experts; the decode layout's experts read from host memory: %d pageable, %d pinned\n",
+                what.c_str(), on.publishes, off.publishes, on.bound_passes, on.staged_passes,
+                on.decode_pageable_experts, on.decode_pinned_experts);
     check(same_tokens(on.reused_greedy, on.fresh_greedy) && same_tokens(on.reused_sampled, on.fresh_sampled) &&
               same_tokens(on.reused_greedy, off.reused_greedy) && same_tokens(on.reused_sampled, off.reused_sampled),
           what + ": the tokens of a fresh session and of bound_pass_mb=0, greedy and sampled");
-    check(on.bound_passes_all == 0 && on.own_ws_passes <= 0 && on.publishes > 0,
-          what + ": no prompt ran on the decode layout (" + std::to_string(on.bound_passes_all) + " did, " +
+    check(on.decode_pageable_experts > 0 && on.decode_pinned_experts == 0,
+          what + ": the decode layout reads experts from pageable host memory, none pinned");
+    check(on.bound_passes == 2 && on.staged_passes == 2 && on.publishes == 0,
+          what + ": both short prompts ran on the bound layout, staging the pageable experts they route to (" +
+              std::to_string(on.bound_passes) + " bound, " + std::to_string(on.staged_passes) + " staged, " +
               std::to_string(on.publishes) + " publishes)");
+    check(off.bound_passes_all == 0 && off.publishes > 0,
+          what + ": bound_pass_mb=0: every prompt publishes its own layout (" + std::to_string(off.publishes) +
+              " publishes)");
   }
 }
 

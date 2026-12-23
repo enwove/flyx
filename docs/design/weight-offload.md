@@ -285,12 +285,10 @@ reply's first move is priced on the replies before it: a publish that unmaps and
 large model where its copies cost a fraction of one). With the decode expert cache on the rent is 0, the rounds
 bringing in the experts they route to. A longer prompt, another session's layout, or a position past the
 layout's K/V bucket solves and publishes as before. So does a prompt on a decode layout that leaves a weight where a
-pass would not read it as the rounds do: experts in pageable host memory (the rounds stage the ones they route to
-through a buffer of their own, and their group tables hold a placeholder in between), experts or dense layers the CPU
-computes, dense layers streamed through the decode dense ring, which serves rounds alone. A prompt's own layout
-streams such weights through its arena. The planner checks the bound layout's placements, CUDA's `seq_limits` reports
-a `bound_rows` of 0 under such a layout, and a pass that reaches pageable experts anyway fails rather than read the
-placeholders. The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
+pass would not read it as the rounds do: experts or dense layers the CPU computes, dense layers streamed through the
+decode dense ring, which serves rounds alone. A prompt's own layout streams such weights through its arena. The
+planner checks the bound layout's placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under such a layout.
+The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
 prompt takes the bound layout only where every weight is where its own layout would put it, so a dense layer the
 rounds read in place from host memory turns away a pass wider than a round (`FLYX_MAX_ROWS` rows), which would read it
 once per tile of rows where its own layout streams it. Cold experts the rounds read in place the pass reads in place
@@ -301,6 +299,26 @@ pass, as a copy where the layer gathers and at the measured pass rate where it d
 states nothing for is taken to read each touched expert once per tile of rows. A pass on the bound layout then reads
 every weight as the solved layout that reads cold experts in place would, keeps the experts that layout might trim for
 its workspace, and saves the solve and both publishes: it is never slower than that layout.
+
+Experts the decode layout keeps in pageable host memory have a placeholder in their group tables between rounds, and
+a pass on the layout stages them as the rounds do (`paged::stage_pageable_decode_experts`, from `MoeRun`): the
+router's ids come back to the host, the groups the rows route to are copied into the decode layout's pageable stage,
+and the group table points at them; every GEMM of the layer, and the pass gather's copies of its pinned experts, read
+through that table after the copy. The planner takes the bound layout for such a prompt where that costs less than
+the prompt's own layout (`core/plan/bound_pass_stage.h`): the routed groups' expected bytes (a group is routed by one
+of the rows with probability `1 - (1 - top_k × share)^rows`, its share from the expert heat, the prior or an even
+share) at the pageable copy rate, plus a wait for each layer's router (two launches), against every pageable group
+streamed by the prompt's own layout and its two publishes at what a publish has cost past its copies
+(`exec::PublishOverhead`). It takes it only where the stage the layout was priced with holds the groups a pass of
+those rows can route to: the stage is priced for rounds of the widest of the round rows and the sequence's
+`bound_rows` (`WorkBatch::bound_pass_rows`, from `seq_limits`, asked when each prompt starts, so the decode layout
+of a session's first prompt is priced for the next one too), and the stage a bound pass grows to stays inside what
+the plan was admitted with. That stage is device memory the decode layout's resident experts, and the decode expert
+cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of `round_rows × top_k`, charged in the
+plan's device need (`walk_device_need`) like the rounds' own. A layer whose prompt GEMMs do not all read the group
+tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or adapters, a GEMM other than the prompt
+MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows` of 0 under a layout keeping pageable
+experts there, and a pass that reaches pageable experts any other way fails rather than read the placeholders.
 
 The workspace is the session's own: CUDA keeps `bound_pass_mb` (64 MiB) in every sequence's memory, counted in its
 bytes, and `seq_limits` reports the widest pass whose workspace fits it as `bound_rows` (ABI 142): the most any op of

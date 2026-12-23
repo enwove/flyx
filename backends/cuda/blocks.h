@@ -632,6 +632,9 @@ struct MoeBlock {
   // prompt layout streams is on the device while the layer runs, and counts as the device's in both.
   int paged_cold_experts = 0;
   bool paged_cold_in_place = false;
+  // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
+  // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
+  bool paged_cold_pass_readable = false;
   // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
