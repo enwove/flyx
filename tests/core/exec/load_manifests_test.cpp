@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The manifests a unified load reserves and publishes from (core/exec/load_manifests.h, Engine::
-// reserve_load_resource_vas and Engine::publish_load_resource_manifest):
+// reserve_load_resource_vas and Engine::place_load_weights):
 //   * tree route: an empty or refused prefill or decode fails with the model's reason (a drafter's wide round is not
 //     replaced by one row);
 //   * tree route: a refused layer-by-layer shape is optional (no error, nothing absorbed from it);

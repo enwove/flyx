@@ -33,13 +33,14 @@ can move more hot groups to the device or use pageable memory for streamed weigh
 placement checks the resulting memory budgets before the backend receives the plan. A manual plan
 keeps its validated placement.
 
-Before packing, a calibration plan can guide the first weight sweep. Only a plan for the
-requested width can be reused after packing, and only when object sizes still match and its
-peak fits the measured decode pool. Otherwise the planner solves again if pinned memory
-allows, or starts in decode. The shared virtual address range can cover both phases without
-mapping all of it. A positive `pinned_host_mb` limits both solves and the weight sweep, even
-when high-priority decode weights must move to pageable RAM. Zero selects pageable storage
-for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
+The decode layout solved before packing decides where the weights go. After packing, the load
+settles on the memory they left (`Engine::settle_load`). The planner solves the decode layout
+again, keeping the experts already packed into the device's pool, and enters it. If scratch
+that entry enabled leaves the sessions too little room, this happens once more. The context
+and the sessions the load commits to are then checked against what is left. The shared
+virtual address range can cover both phases without mapping all of it. A positive
+`pinned_host_mb` limits both solves and the weight sweep, even when high-priority decode
+weights must move to pageable RAM. Zero selects pageable storage for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
 
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`

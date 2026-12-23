@@ -1006,7 +1006,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     CHECK(heat.expert_share(0, 3) > 0.90);
     CHECK(heat.expert_share(0, 0) < 0.02);
 
-    // The backend's decode expert profile (expert_prior_scores, ABI 113): Engine::publish_load_resource_manifest
+    // The backend's decode expert profile (expert_prior_scores, ABI 113): Engine::place_load_weights
     // replaces a seeded layer's prior with the profile's blend, which holds the model prior once already.  Model
     // prior counts {1,2,5,92} at weight 2 plus local routes {600,300,100,0}: {602,304,110,184}/1200.  Mixed with the
     // tree's prior a second time instead, expert 3 would take about (0.92 + 0.153) / 2.

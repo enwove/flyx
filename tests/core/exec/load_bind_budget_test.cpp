@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The initial-load binding sequence of Engine::publish_load_resource_manifest (the default prefill branch), on a
+// The initial-load binding sequence of Engine::place_load_weights (the default prefill branch), on a
 // mock backend (pure CPU, no CUDA), driving the real PlanAllocator:
 //   * the phase=4 seed of decode layout carries no live-budget query and moves nothing;
 //   * the load prefill plan is bound with the loop context's budget query (lctx.budget_for_shape), so prepare()
