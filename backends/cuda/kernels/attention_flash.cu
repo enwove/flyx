@@ -802,8 +802,12 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 // holds its rows' q over its half (A fragments) and its half of the output, scores a tile of 16 keys over its half,
 // adds its partner's partial scores (shared memory; a + b = b + a, so both warps hold the same scores and run the same
 // softmax), and multiplies the probabilities by its half of V.  A block: one query head, 64 rows, 8 warps (warp w: rows
-// 16 (w / 2), half w % 2); key/value tiles double-buffered (cp.async), one barrier a tile for the block and one for
-// each pair.  When no row of a warp gets a larger maximum, o is not rescaled (alpha = 1 exactly: the same bits).
+// 16 (w / 2), half w % 2); key tiles in two buffers and value tiles in three (cp.async), one barrier a tile for the
+// block and one for each pair.  Warps 4 to 7 finish a tile (its softmax and p V) at the start of the next tile's turn:
+// an SM sub-partition holds warps w and w + 4 (w % 4), so one's softmax runs beside the other's MMAs, and a turn ends
+// on MMAs and the pairs' exchanges; a row's operations keep their order (tile t's softmax, o rescaled, p(t) V(t)
+// added, then tile t + 1's): the same bits.  When no row of a warp gets a larger maximum, o is not rescaled
+// (alpha = 1 exactly: the same bits).
 // Tiles sit on absolute key positions as in k_flash_prefill: a row's result whatever row its pass starts at, and a
 // tile with none of a row's keys leaves its state as it was.  A sliding window (FlashWindow::sliding, its ring's slots
 // a position each in turn: no first positions kept for good, attention_flash_takes) as k_flash_prefill's: the tiles
@@ -811,7 +815,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 // tiles that all of its rows have left behind passed over, so a row sees the same tiles whichever pass holds it.
 constexpr int kF512Keys = 16, kF512LD = 512 + 8, kF512XLD = kF512Keys + 8;  // (the scores' rows: no bank conflicts)
 constexpr size_t kF512Tile = size_t(kF512Keys) * kF512LD * sizeof(kv16);
-constexpr size_t kF512Smem = 4 * kF512Tile + size_t(8) * 16 * kF512XLD * sizeof(float);  // K, V twice; the scores
+constexpr size_t kF512Smem = 5 * kF512Tile + size_t(8) * 16 * kF512XLD * sizeof(float);  // K twice, V thrice; scores
 static_assert(4 * kF512Tile >= size_t(64) * kF512LD * sizeof(kv16), "the queries pass through the tiles' bytes");
 
 __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __restrict__ q, KvRef kv, int nh, int nkv,
@@ -824,7 +828,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
   kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);  // the queries, then (the same bytes) the tiles
   kv16(*Ks)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw);
   kv16(*Vs)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw + 2 * kF512Tile);
-  float(*xs)[16][XLD] = reinterpret_cast<float(*)[16][XLD]>(sm_raw + 4 * kF512Tile);  // [warp]: its partial scores
+  float(*xs)[16][XLD] = reinterpret_cast<float(*)[16][XLD]>(sm_raw + 5 * kF512Tile);  // [warp]: its partial scores
   const int h = blockIdx.x, r0 = blockIdx.y * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int hf = warp & 1, g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
@@ -854,70 +858,28 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
   if (!win.first) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l, hf * NT, HD);
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
-  auto load = [&](int k0, int buf) {
+  auto load = [&](int k0, int kb, int vb) {
     for (int i = tid; i < KT * HD / 8; i += 256) {
       const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
       const bool ok = pos < kwin;
       const int key = ok ? pos : kfirst;  // a key the cache holds (none read past kwin: zeros)
       const size_t at = (size_t(win.ring ? key % win.ring : key) * nkv + kvh) * HD + c;
-      cp_async16(&Ks[buf][r][c], Kc + at, ok);
-      cp_async16(&Vs[buf][r][c], Vc + at, ok);
+      cp_async16(&Ks[kb][r][c], Kc + at, ok);
+      cp_async16(&Vs[vb][r][c], Vc + at, ok);
     }
     cp_async_commit();
   };
-  if (kfirst < kwin) load(kfirst, 0);
-  for (int k0 = kfirst, buf = 0; k0 < kwin; k0 += KT, buf ^= 1) {
-    cp_async_wait<0>();
-    __syncthreads();  // tile k0 is in buf; every warp is done with the other buffer and with its partner's scores
-    if (k0 + KT < kwin) load(k0 + KT, buf ^ 1);
-    if (wrow0 >= rows || base + wrow0 + 15 < k0) continue;  // all of the pair's rows precede the tile
-    if (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding) continue;  // or have all left it behind
-    float s[2][4], s2[2][4];  // even and odd k-steps: two chains of MMAs a key column
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) s[j][e] = s2[j][e] = 0.f;
-#pragma unroll
-    for (int ks = 0; ks < QS; ks += 2)
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        uint32_t b[4];
-        ldmatrix_x4(b, &Ks[buf][j * 8 + (lane & 7)][hf * HALF + ks * 16 + (lane >> 3) * 8]);
-        mma_f16(s[j], qa[ks], b);
-        mma_f16(s2[j], qa[ks + 1], b + 2);
-      }
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) s[j][e] += s2[j][e];
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-      for (int half = 0; half < 2; ++half)
-        *reinterpret_cast<float2*>(&xs[warp][g + 8 * half][j * 8 + 2 * t]) = make_float2(s[j][2 * half], s[j][2 * half + 1]);
-    asm volatile("bar.sync %0, 64;" ::"r"(1 + (warp >> 1)) : "memory");  // the pair's partial scores
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const float2 x = *reinterpret_cast<const float2*>(&xs[warp ^ 1][g + 8 * half][j * 8 + 2 * t]);
-        s[j][2 * half] += x.x;
-        s[j][2 * half + 1] += x.y;
-      }
+  float s[2][4];  // a tile's scores over the whole head (both halves), masked and scaled
+  // The softmax of the scores s (o rescaled by the rows' new maxima) and the probabilities times V's tile in vb, onto o
+  auto finish = [&](int vb) {
     float alpha[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      const int row = wrow0 + g + 8 * half, qpos = base + row;
       float mx = -INFINITY;
 #pragma unroll
       for (int j = 0; j < 2; ++j)
 #pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          const int key = k0 + j * 8 + 2 * t + e;
-          float& v = s[j][2 * half + e];
-          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v * sl2 : -INFINITY;
-          mx = fmaxf(mx, v);
-        }
+        for (int e = 0; e < 2; ++e) mx = fmaxf(mx, s[j][2 * half + e]);
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
@@ -943,7 +905,8 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
       }
     const uint32_t a[4] = {pack_f16(s[0][0], s[0][1]), pack_f16(s[0][2], s[0][3]), pack_f16(s[1][0], s[1][1]),
                            pack_f16(s[1][2], s[1][3])};
-    const uint32_t vrow = static_cast<uint32_t>(__cvta_generic_to_shared(&Vs[buf][lane & 15][hf * HALF + (lane >> 4) * 8]));
+    const uint32_t vrow =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&Vs[vb][lane & 15][hf * HALF + (lane >> 4) * 8]));
 #pragma unroll
     for (int n = 0; n < NT; n += 2) {
       uint32_t b[4];
@@ -951,7 +914,75 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
       mma_f16(o[n], a, b);
       mma_f16(o[n + 1], a, b + 2);
     }
+  };
+  const bool late = warp >= 4;  // finishes a tile at the next tile's turn
+  bool owed = false;            // (late) the scores s of the tile in V's buffer vlast, not yet finished
+  int vlast = 0;
+  if (kfirst < kwin) load(kfirst, 0, 0);
+  for (int k0 = kfirst, kb = 0, vb = 0; k0 < kwin; k0 += KT, kb ^= 1, vb = vb == 2 ? 0 : vb + 1) {
+    cp_async_wait<0>();
+    // tile k0 is in kb and vb; every warp is done with the other K buffer, with the V buffer the next tile takes (two
+    // tiles back: the late warps finished it at the last turn) and with its partner's scores
+    __syncthreads();
+    if (k0 + KT < kwin) load(k0 + KT, kb ^ 1, vb == 2 ? 0 : vb + 1);
+    if (owed) {
+      finish(vlast);
+      owed = false;
+    }
+    if (wrow0 >= rows || base + wrow0 + 15 < k0) continue;  // all of the pair's rows precede the tile
+    if (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding) continue;  // or have all left it behind
+    float s2[2][4];  // even and odd k-steps: two chains of MMAs a key column
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) s[j][e] = s2[j][e] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < QS; ks += 2)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        uint32_t b[4];
+        ldmatrix_x4(b, &Ks[kb][j * 8 + (lane & 7)][hf * HALF + ks * 16 + (lane >> 3) * 8]);
+        mma_f16(s[j], qa[ks], b);
+        mma_f16(s2[j], qa[ks + 1], b + 2);
+      }
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) s[j][e] += s2[j][e];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int half = 0; half < 2; ++half)
+        *reinterpret_cast<float2*>(&xs[warp][g + 8 * half][j * 8 + 2 * t]) = make_float2(s[j][2 * half], s[j][2 * half + 1]);
+    asm volatile("bar.sync %0, 64;" ::"r"(1 + (warp >> 1)) : "memory");  // the pair's partial scores
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const float2 x = *reinterpret_cast<const float2*>(&xs[warp ^ 1][g + 8 * half][j * 8 + 2 * t]);
+        s[j][2 * half] += x.x;
+        s[j][2 * half + 1] += x.y;
+      }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = wrow0 + g + 8 * half, qpos = base + row;
+#pragma unroll
+      for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int key = k0 + j * 8 + 2 * t + e;
+          float& v = s[j][2 * half + e];
+          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v * sl2 : -INFINITY;
+        }
+    }
+    if (late) {
+      owed = true;
+      vlast = vb;
+    } else {
+      finish(vb);
+    }
   }
+  if (owed) finish(vlast);  // the last tile: no turn after it
   if (!win.last) {  // the next window goes on from here (the pair's maximum and sums: half 0's warp writes them)
     __syncthreads();  // every warp has read them (a window with no tile for the block)
     flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l, hf * NT, HD, hf == 0);
