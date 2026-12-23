@@ -112,6 +112,16 @@ double SpecController::expected_tokens(int drafter, int width, bool drafter_esti
   return e;
 }
 
+double SpecController::layout_tokens(const SharedTokens& shared, int drafter, int width) {
+  if (drafter < 0 || width <= 0) return 1.0;
+  double e = 1.0, p = 1.0;
+  for (int i = 0; i < std::min(width, kPositions); ++i) {
+    p *= shared.acceptance(size_t(drafter), i, prior(i), kGuessRounds);
+    e += p;
+  }
+  return e;
+}
+
 double SpecController::round_tokens(size_t i, bool drafter_estimate) const {
   const int d = (*drafters_)[i];
   if (!tree(i)) return expected_tokens(d, (*widths_)[i], drafter_estimate);

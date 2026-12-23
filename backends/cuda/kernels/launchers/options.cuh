@@ -105,6 +105,7 @@ struct KernelOptions {
                               // the MTP layer's cache; 0: none, only the positions above)
   bool mtp_ring = true;       // ... which a ring of slots holds (false: a slot a position, for tests)
   bool dflash_ring = true;    // a sliding-window DFlash2 context cache as a ring of slots (false: flat, for tests)
+  bool kept_taps = true;      // a round keeps its taps for its block drafter's context step (false: runs it; tests)
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).

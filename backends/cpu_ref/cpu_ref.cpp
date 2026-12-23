@@ -2751,7 +2751,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->total_taps += b.dspark.n_taps;
       }
       // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
-      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 141).
+      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 142).
       if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN ||
           k == FLYX_BLOCK_MOE || k == FLYX_BLOCK_HEAD) {
         flyx_lora attn_l[5]{};

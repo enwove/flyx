@@ -248,4 +248,37 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   return out;
 }
 
+DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
+  DrafterReadPrice out;
+  const ResourceManifest& m = *model.manifest;
+  const HardwareSpeeds& sp = *model.speeds;
+  const WalkPlan* wp = model.walk;
+  const double hbm_rate = sp.gpu_hbm_bytes_per_ms;
+  const double mapped_rate = DenseRates::of(sp).mapped_bytes_per_ms;
+  for (const ResourceObject& o : m.objects) {
+    if (o.kind != ObjectKind::drafter_weights || o.bytes == 0) continue;
+    const size_t id = size_t(o.id);
+    uint64_t read = o.bytes;
+    for (const interfaces::ResourceStep& st : m.steps) {
+      if (st.kind != StepKind::drafter_round) continue;
+      for (const auto& u : st.uses)
+        if (u.object == o.id && u.read_in_place_bytes > 0 && u.read_in_place_bytes < read) read = u.read_in_place_bytes;
+    }
+    const Keep keep = wp && id < wp->keep.size() ? wp->keep[id] : Keep::resident;
+    const bool pageable = wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+    double ms = double(read) / hbm_rate;
+    if (keep == Keep::host_read)
+      ms = pageable ? sp.pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false)
+                    : double(read) / mapped_rate;
+    else if (keep == Keep::streamed)
+      ms = sp.pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/!pageable);
+    out.bytes += double(o.bytes);
+    out.draft_ms += ms;
+    out.draft_hbm_ms += double(read) / hbm_rate;
+    if (o.read_by_context) out.context_ms += ms;
+    if (o.context_may_wait) out.waiting_ms += ms;
+  }
+  return out;
+}
+
 }  // namespace flyx::plan

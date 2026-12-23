@@ -227,8 +227,7 @@ bool Scheduler::load(std::string* err) {
     vision_adapter_ = has_v ? e->model().vision_shared() : nullptr;
     engine_ = std::move(e);
   }
-  batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
-                    engine_->lookup_ms());
+  build_batch_cost();
   log::info("flyx: up to %d resident sessions, %d at full context", wanted, full_context_sessions_);
   const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
   store_.set_budget(opt_.host_cache_bytes);
@@ -275,6 +274,12 @@ bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t r
 }
 
 }  // namespace
+
+void Scheduler::build_batch_cost() {
+  batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
+                    engine_->lookup_ms());
+  batch_cost_epoch_ = engine_->round_prices_epoch();
+}
 
 // The GPU memory the load counted for the first request's session, taken with the load: a program that takes the GPU's
 // memory after the load would otherwise leave that request no session.  Sized for a request with no max_tokens (the
@@ -1064,6 +1069,7 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
+  if (batch_cost_epoch_ != engine_->round_prices_epoch()) build_batch_cost();
   batch_cost_.set_turn(turn_.ms());
   const auto batches = plan_batches(batch_cost_, batch_cands_);
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round

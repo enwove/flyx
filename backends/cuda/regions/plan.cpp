@@ -1188,6 +1188,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
   const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
+  if (ps.round && begin == 0) kept_context(ps);  // ahead of the round's drafts (an adaptive round's: draft_step_range)
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -1606,7 +1607,18 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
   forward_nodes(ps, split, ps.p->nodes.size(), copy_prefix, &state, true);
 }
 
+void kept_context(const Pass& ps, int leave) {
+  if (ps.kept_chunks <= 0) return;
+  const flyx_bmodel* m = ps.s->m;
+  const int b = m->drafters.dflash_block();
+  const Block& blk = m->blocks[size_t(b)];
+  // The implementation a round's context node of the block runs (lower: resolve), whose bits it gives.
+  const bool fused = !generic_impl(resolve(m, flyx_node{FLYX_NODE_CONTEXT, b, 0, 0}, &blk, FLYX_MAX_ROWS));
+  kept_context_rows(ps, std::get<DFlashBlock>(blk), fused, leave);
+}
+
 void draft_step_range(const Pass& ps, int start, int end) {
+  if (start == 0) kept_context(ps);
   for (size_t i = 0; i < ps.p->nodes.size(); ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_DRAFT || !ps.p->block[i]) continue;
     const bool fused = ps.p->impl[i] != &kGeneric;

@@ -1430,6 +1430,7 @@ __global__ void k_prefill_done(DevParams* P, int n, const int* choice, int sampl
                                const DevGen* G, Reply reply) {
   pdl_trigger();
   P->position += n;
+  P->context_end = P->position;  // the pass ran its block drafter's context step on its rows (flyx_seq::KeptTaps)
   P->stopped = 0;
   P->noop = 0;
   if (sample) {
