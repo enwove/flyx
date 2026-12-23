@@ -7616,6 +7616,75 @@ void a4_i8_case(int K, int rows, int pad, const Launch& L) {
     cudaFree(p);
 }
 
+// moe_group_pairs, a prompt pass's routed pairs grouped into tasks of bm pairs by one block and (where
+// moe_group_cluster_takes E) by a cluster of blocks: from both, the host's tasks (each expert's tiles in ascending
+// expert order) and each expert's range holding exactly the pairs routed to it (first >= 0: a bank's experts
+// [first, first + E) of E_all); a cluster moe_group_cluster_takes refuses, refused.  A quarter of the pairs on three
+// hot experts, as a prompt's skew gives them.
+bool group_pairs_case(int M, int E, int bm, int first, int E_all) {
+  seed("moe_group_pairs", M, E, bm, first, E_all);
+  std::vector<int> ids(static_cast<size_t>(M));
+  for (int& e : ids) e = rng() % 4 == 0 ? int(rng() % 3) : int(rng() % unsigned(E_all));
+  const int lo = std::max(first, 0);
+  std::vector<std::vector<int>> of(static_cast<size_t>(E));
+  for (int i = 0; i < M; ++i)
+    if (unsigned(ids[size_t(i)] - lo) < unsigned(E)) of[size_t(ids[size_t(i)] - lo)].push_back(i);
+  std::vector<MoeTask> want;
+  std::vector<int> base(static_cast<size_t>(E));
+  for (int e = 0, p = 0; e < E; p += int(of[size_t(e)].size()), ++e) {
+    base[size_t(e)] = p;
+    const int c = int(of[size_t(e)].size());
+    for (int off = 0; off < c; off += bm) want.push_back(MoeTask{e, p + off, std::min(bm, c - off)});
+  }
+  int* d_ids = dev<int>(size_t(M));
+  CK(cuda_copy(d_ids, ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
+  MoeScratch sc{};
+  sc.pairs = dev<int>(size_t(M));
+  sc.tasks = dev<MoeTask>(want.size() + 1);
+  sc.n_tasks = dev<int>(1);
+  bool ok = true;
+  for (bool cluster : {false, true}) {
+    if (cluster && !moe_group_cluster_takes(E)) {
+      bool refused = false;
+      try {
+        moe_group_pairs(d_ids, M, E, bm, first, &sc, 0, true);
+      } catch (const std::logic_error&) {
+        refused = true;
+      }
+      if (!refused)
+        std::printf("  FAIL moe_group_pairs (cluster) E=%d: launched where moe_group_cluster_takes refuses it\n", E);
+      ok = ok && refused;
+      continue;
+    }
+    CK(cudaMemset(sc.pairs, 0xff, size_t(M) * sizeof(int)));
+    CK(cudaMemset(sc.tasks, 0xff, (want.size() + 1) * sizeof(MoeTask)));
+    CK(cudaMemset(sc.n_tasks, 0xff, sizeof(int)));
+    moe_group_pairs(d_ids, M, E, bm, first, &sc, 0, cluster);
+    CK(cudaDeviceSynchronize());
+    int n = -1;
+    std::vector<MoeTask> got(want.size());
+    std::vector<int> pairs(static_cast<size_t>(M));
+    CK(cuda_copy(&n, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(got.data(), sc.tasks, got.size() * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(pairs.data(), sc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+    bool same = n == int(want.size());
+    for (size_t t = 0; same && t < want.size(); ++t)
+      same = got[t].expert == want[t].expert && got[t].p0 == want[t].p0 && got[t].nb == want[t].nb;
+    for (int e = 0; same && e < E; ++e) {
+      const std::vector<int>& mine = of[size_t(e)];
+      std::vector<int> range(pairs.begin() + base[size_t(e)], pairs.begin() + base[size_t(e)] + ptrdiff_t(mine.size()));
+      std::sort(range.begin(), range.end());
+      same = range == mine;
+    }
+    if (!same)
+      std::printf("  FAIL moe_group_pairs (%s) M=%d E=%d bm=%d first=%d: not the host's tasks and pairs\n",
+                  cluster ? "cluster" : "one block", M, E, bm, first);
+    ok = ok && same;
+  }
+  for (void* p : {(void*)d_ids, (void*)sc.pairs, (void*)sc.tasks, (void*)sc.n_tasks}) cudaFree(p);
+  return ok;
+}
+
 // GGML block experts over K past 4,096 (gate|up on rows of 6,144 values), in a pass of 40 rows under moe_mmq=0: the
 // wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_impl.cuh moe_wide_room:
 // H100's and B200's, not a 99 KB GPU's), the 16-row MMA kernel elsewhere, the rounds' bits either way.  The pass's
@@ -7702,6 +7771,22 @@ void test_moe_prompt_fast() {
   std::printf("moe prompt-pass fast kernels (same bits as the defaults)\n");
   Launch TL;
   TL.st = 0;
+  {
+    bool ok = true;
+    for (const auto& [M, E, bm, first, E_all] :
+         {std::array{131072, 256, 128, -1, 256}, std::array{200000, 256, 128, -1, 256},
+          std::array{16800, 300, 64, -1, 300}, std::array{20000, 1100, 128, -1, 1100},
+          std::array{4100, 4, 64, 8, 32}, std::array{1100, 128, 64, -1, 128}, std::array{20000, 4090, 128, -1, 4090}})
+      ok = group_pairs_case(M, E, bm, first, E_all) && ok;
+    std::printf("  %-4s moe_group_pairs: one block's tasks%s the host's, each expert's range its pairs\n",
+                ok ? "ok" : "FAIL", moe_group_cluster_takes(4090) ? " and a cluster's" : "");
+    g_fail += !ok;
+    // 20,000 experts: the cluster's 60,000 counts a block are past any GPU's shared memory (no pass groups that many:
+    // a plan takes at most 4,096 experts)
+    const bool refused = !moe_group_cluster_takes(20000);
+    std::printf("  %-4s moe_group_cluster_takes: no cluster for 20,000 experts\n", refused ? "ok" : "FAIL");
+    g_fail += !refused;
+  }
   if (moe_w4a4_supported()) {
     KernelOptions fp4 = opts(TL);
     fp4.moe_nvfp4 = 2;

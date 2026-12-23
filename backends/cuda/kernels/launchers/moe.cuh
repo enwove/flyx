@@ -594,6 +594,16 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
 
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
+// A prompt pass's grouping of its M routed pairs (eidx [M]; first >= 0: only those of experts [first, first + E), a
+// bank's) into sc's tasks of bm pairs (option moe_group_wide): one block of 1024 threads, or a cluster of such blocks
+// (passes take it where moe_group_cluster_takes(E)).  The same tasks either way; each expert's pairs fill its range in
+// an order of their own.  Explicit paths for tests; a cluster moe_group_cluster_takes refuses throws std::logic_error.
+void moe_group_pairs(const int* eidx, int M, int E, int bm, int first, const MoeScratch* sc, cudaStream_t st,
+                     bool cluster);
+// Whether the cluster groups E experts' pairs: sm_90 or later, a block's 3 E counts within the shared memory it may opt
+// in to, and a device that holds the cluster's eight blocks at once (a MIG slice may not).  Decided once for each E
+// (single-GPU backend).
+bool moe_group_cluster_takes(int E);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
 // nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the

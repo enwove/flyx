@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -37,6 +39,7 @@
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/kernels/norm.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
+#include <cooperative_groups.h>
 
 namespace flyx::cuda {
 namespace {
@@ -1199,10 +1202,11 @@ __device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, 
   for (int e = e0; e < e1; ++e) {
     const int c = cnt[e];
     cur[e] = p;
-    for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
+    if (tasks)
+      for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
     p += c;
   }
-  if (tid == Threads - 1) *n_tasks = t;  // its run is the last: its end is the total
+  if (n_tasks && tid == Threads - 1) *n_tasks = t;  // its run is the last: its end is the total
   __syncthreads();
 }
 
@@ -1389,10 +1393,83 @@ __global__ void __launch_bounds__(kGroupWideThreads)
   }
 }
 
-void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
-                 bool wide = false, const Launch* L = nullptr) {
-  const size_t bytes = size_t(2) * E * sizeof(int);
-  if (wide && M > kGroupThreads * 4) {  // a prompt pass's pairs; a round's few keep the 256 threads
+// The same on sm_90 and later from a cluster of kGroupClusterBlocks such blocks, each counting a share of the pairs in
+// its own shared memory: every block then reads all the blocks' counts through the cluster's (an expert's total, and
+// its pairs the blocks before this one hold), block 0 writes the tasks of the totals, and each block places its pairs
+// after those.  One block's tasks; an expert's pairs in an order of their own, which no result depends on.
+constexpr int kGroupClusterBlocks = 8;
+
+template <bool Filter>
+__global__ void __launch_bounds__(kGroupWideThreads)
+    k_moe_group_tasks_cluster(const int* __restrict__ eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
+                              MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  namespace cg = cooperative_groups;
+  const cg::cluster_group cluster = cg::this_cluster();
+  pdl_trigger();
+  extern __shared__ int s_group[];  // [E] this block's pairs an expert has, [E] all blocks', [E] where its next goes
+  int *cnt = s_group, *total = s_group + E, *cur = s_group + 2 * E;
+  const int tid = threadIdx.x, rank = int(cluster.block_rank());
+  const int shift = Filter ? first : 0, stride = kGroupClusterBlocks * kGroupWideThreads;
+  const int i0 = rank * kGroupWideThreads + tid;
+  int own[kGroupWideOwn];
+#pragma unroll
+  for (int u = 0; u < kGroupWideOwn; ++u) {
+    const int i = i0 + u * stride;
+    own[u] = i < M ? eidx[i] - shift : -1;
+  }
+  for (int e = tid; e < E; e += kGroupWideThreads) cnt[e] = 0;
+  __syncthreads();
+#pragma unroll
+  for (int u = 0; u < kGroupWideOwn; ++u)
+    if (unsigned(own[u]) < unsigned(E)) atomicAdd(&cnt[own[u]], 1);
+  for (int i = i0 + kGroupWideOwn * stride; i < M; i += stride) {
+    const int e = eidx[i] - shift;
+    if (unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
+  }
+  cluster.sync();
+  for (int e = tid; e < E; e += kGroupWideThreads) {
+    int before = 0, all = 0;
+    for (int b = 0; b < kGroupClusterBlocks; ++b) {
+      const int c = cluster.map_shared_rank(cnt, b)[e];
+      before += b < rank ? c : 0;
+      all += c;
+    }
+    total[e] = all;
+    cur[e] = before;
+  }
+  cluster.sync();  // no block reads another's counts past this point: cnt is this block's again
+  emit_moe_tasks<kGroupWideThreads>(total, cnt, E, bm, rank == 0 ? tasks : nullptr, rank == 0 ? n_tasks : nullptr);
+  for (int e = tid; e < E; e += kGroupWideThreads) cur[e] += cnt[e];
+  __syncthreads();
+#pragma unroll
+  for (int u = 0; u < kGroupWideOwn; ++u)
+    if (unsigned(own[u]) < unsigned(E)) pairs[atomicAdd(&cur[own[u]], 1)] = i0 + u * stride;
+  for (int i = i0 + kGroupWideOwn * stride; i < M; i += stride) {
+    const int e = eidx[i] - shift;
+    if (unsigned(e) < unsigned(E)) pairs[atomicAdd(&cur[e], 1)] = i;
+  }
+#endif
+}
+
+// A launch of k_moe_group_tasks_cluster for E experts: one cluster of kGroupClusterBlocks blocks, 3 E counts a block.
+cudaLaunchConfig_t group_cluster_config(int E, cudaStream_t st, cudaLaunchAttribute* at) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(kGroupClusterBlocks);
+  cfg.blockDim = dim3(kGroupWideThreads);
+  cfg.dynamicSmemBytes = size_t(3) * E * sizeof(int);
+  cfg.stream = st;
+  at->id = cudaLaunchAttributeClusterDimension;
+  at->val.clusterDim = {unsigned(kGroupClusterBlocks), 1, 1};
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  return cfg;
+}
+
+void group_wide(const int* eidx, int M, int E, int bm, int first, const MoeScratch* sc, cudaStream_t st,
+                bool cluster) {
+  if (!cluster) {
+    const size_t bytes = size_t(2) * E * sizeof(int);
     if (first < 0)
       k_moe_group_tasks_wide<false><<<1, kGroupWideThreads, bytes, st>>>(eidx, M, E, bm, 0, sc->pairs, sc->tasks,
                                                                          sc->n_tasks);
@@ -1401,6 +1478,23 @@ void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cu
                                                                         sc->n_tasks);
     return;
   }
+  cudaLaunchAttribute at{};
+  const cudaLaunchConfig_t cfg = group_cluster_config(E, st, &at);
+  const auto err = first < 0 ? cudaLaunchKernelEx(&cfg, k_moe_group_tasks_cluster<false>, eidx, M, E, bm, 0,
+                                                  sc->pairs, sc->tasks, sc->n_tasks)
+                             : cudaLaunchKernelEx(&cfg, k_moe_group_tasks_cluster<true>, eidx, M, E, bm, first,
+                                                  sc->pairs, sc->tasks, sc->n_tasks);
+  if (err != cudaSuccess) {
+    cudaGetLastError();  // the refused launch's error stays with this throw, not the next launch's check
+    throw std::runtime_error(std::string("k_moe_group_tasks_cluster: ") + cudaGetErrorString(err));
+  }
+}
+
+void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
+                 bool wide = false, const Launch* L = nullptr) {
+  if (wide && M > kGroupThreads * 4)  // a prompt pass's pairs; a round's few keep the 256 threads
+    return group_wide(eidx, M, E, bm, first, sc, st, moe_group_cluster_takes(E));
+  const size_t bytes = size_t(2) * E * sizeof(int);
   if (L) {
     if (first < 0)
       launch_dependent_smem(k_moe_group_tasks<false>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, 0,
@@ -3826,6 +3920,33 @@ void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t*
   const bool local = counts && experts <= kPlaceSharedExperts && pairs > kPlaceSharedPerExpert * experts;
   const size_t smem = local ? size_t(experts) * sizeof(uint32_t) : 0;
   k_moe_place_ids<<<blocks, kPlaceThreads, smem, st>>>(ids, pairs, experts, slots, counts, invalid, resident, local);
+}
+
+bool moe_group_cluster_takes(int E) {
+  if (E < 1 || !sm90_or_newer()) return false;
+  static std::mutex mu;
+  static std::map<int, bool> decided;
+  const std::lock_guard<std::mutex> lock(mu);
+  if (const auto it = decided.find(E); it != decided.end()) return it->second;
+  const auto serves = [E](auto kernel) {
+    cudaLaunchAttribute at{};
+    const cudaLaunchConfig_t cfg = group_cluster_config(E, nullptr, &at);
+    if (size_t(optin_dynamic_smem(kernel)) < cfg.dynamicSmemBytes) return false;
+    int clusters = 0;
+    if (cudaOccupancyMaxActiveClusters(&clusters, kernel, &cfg) != cudaSuccess) {
+      cudaGetLastError();  // the refused query's error, not the next launch's
+      return false;
+    }
+    return clusters > 0;
+  };
+  return decided[E] = serves(k_moe_group_tasks_cluster<false>) && serves(k_moe_group_tasks_cluster<true>);
+}
+
+void moe_group_pairs(const int* eidx, int M, int E, int bm, int first, const MoeScratch* sc, cudaStream_t st,
+                     bool cluster) {
+  if (cluster && !moe_group_cluster_takes(E))
+    throw std::logic_error("moe_group_pairs: a cluster of blocks the device does not take for these experts");
+  group_wide(eidx, M, E, bm, first, sc, st, cluster);
 }
 
 // The pairs' ids in shared memory once; each pair finds its expert's first pair there, not through global memory.
