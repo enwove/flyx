@@ -629,23 +629,25 @@ class Engine {
   int load_pass_rows_ = 0;      // the prefill passes' rows the load lowered (set_pass_rows' base grid)
   uint64_t room_at_load_ = 0;   // the sessions' room at load (plan_update_session_room)
 
-  // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
-  // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
-  // keeps in host memory, else 0.
-  int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
-                             const std::string& backend_options, int ctx) const;
+  // What qsa_auto_rounded_sink_ holds for the open model at the context it serves: the first QSA sink where the
+  // backend's automatic store rounds the positions it keeps in host memory, else 0.
+  int qsa_auto_rounding_sink() const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
-  bool fit_load_context(const flyx_memory_info& memory, std::string* err);
-  bool check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
-                           KvForecast* incoming, const plan::SessionPlan* requested,
-                           plan::CtxLimit* limit_out = nullptr,
-                           std::string* why_out = nullptr, bool* fatal_out = nullptr,
-                           const SessionChange& change = {});
-  bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
+  // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.
+  bool take_context(int ctx, std::string* err);
+  // Keep the context where `check` passes it.  Short of memory, --ctx N refuses the load and --ctx max takes the
+  // longest one that passes.  `when` goes into the refusal.  The load settles it twice: before the weights are read,
+  // so that no model is read for a context it cannot serve, and on the budgets their placement left.
+  bool settle_context(const char* when, plan::ContextFit (Engine::*check)(), std::string* err);
+  plan::ContextFit context_fits_before_weights();
+  plan::ContextFit context_fits_after_weights();
+  plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                                       KvForecast* incoming, const plan::SessionPlan* requested,
+                                       const SessionChange& change = {});
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
@@ -726,8 +728,7 @@ class Engine {
   // (qsa_auto_rounding_sink; 0: it never rounds here, or the options fix the store or its hosting).  qsa_rounds reads
   // it so a layout change (plan_for_capacity, a request plan's placement) never changes the store's arithmetic.
   int qsa_auto_rounded_sink_ = 0;
-  // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
-  // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).
+  // The options the model was opened with (their text apart: `options` is null here).
   flyx_open_options loaded_open_{};
   std::string loaded_open_text_;
   bool qsa_rounds(const flyx_seq_layout& l) const {

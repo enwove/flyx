@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
@@ -19,6 +20,25 @@ struct GpuHeld {
 };
 
 enum class CtxLimit { kNone, kGpu, kHost };
+
+// Whether a context fits the memory there is for it.  Short of memory, a shorter one may fit; where it could not be
+// sized (an unknown size, an invalid manifest, a backend error) no other context is tried.
+struct ContextFit {
+  enum class State { fits, short_of_memory, unknown };
+  State state = State::fits;
+  CtxLimit limit = CtxLimit::kNone;  // short_of_memory: whose
+  std::string why;                   // of either refusal
+
+  bool fits() const { return state == State::fits; }
+  static ContextFit unsized(std::string why) { return {State::unknown, CtxLimit::kNone, std::move(why)}; }
+  static ContextFit shortage(CtxLimit limit, std::string why) {
+    return {State::short_of_memory, limit, std::move(why)};
+  }
+  static ContextFit shortage(CtxLimit limit, const char* resource, uint64_t need, uint64_t room) {
+    return shortage(limit, std::string(resource) + " requires " + std::to_string(need) + " bytes, only " +
+                               std::to_string(room) + " available");
+  }
+};
 
 struct SessionPlan {
   flyx_seq_layout layout{};
