@@ -248,6 +248,7 @@ void test_blocks_family() {
   test_blocks();
   test_blocks_decode_once();
   test_blocks_decode_once_pdl();
+  test_blocks_decode_once_glu();
 }
 
 void test_sampling_family() {
@@ -300,6 +301,7 @@ void run_shard_blocks() {
   test_q8_0_pass();
   test_blocks_decode_once();
   test_blocks_decode_once_pdl();
+  test_blocks_decode_once_glu();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();

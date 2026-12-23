@@ -98,8 +98,11 @@ void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool 
 bool gemm_q8_0_pass_glu_takes(int tuning, const BlockMat& W, int K, int I, int rows);
 void gemm_q8_0_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act, const Launch& L,
                         int mbar = -1, int band = 0);
-// ... for a pass's gate|up GEMM (not a wide round's rows) that gemm_blocks_staged would run on those tiles.
+// ... for a pass's gate|up GEMM (not a wide round's rows) that gemm_blocks_staged would run on those tiles or on
+// decode-once's (gemm_blocks_decode_once_glu), and the GEMM on the one it would run.
 bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const Launch& L);
+void gemm_blocks_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                          const Launch& L);
 // Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on GGML block
 // weights of 256 values (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S, Q4_K, Q5_K; kSub=16: IQ2_S, IQ2_XS, Q3_K,
 // IQ1_M): decodes the packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale (Q4_K's and Q5_K's minimums
@@ -112,6 +115,12 @@ size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K);
 size_t gemm_blocks_decode_once_scales_bytes(int dtype, int N, int K);
 void gemm_blocks_decode_once(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                              int runs = 0, const float* bias = nullptr);
+// An MLP's gate|up pass on decode-once's tiles with its activation in the epilogue, as gemm_q8_0_pass_glu on its own:
+// W gate's I rows then up's, q8 and q8_d as there, gemm_blocks_decode_once then swiglu_split bit for bit.  Takes: a
+// type and K decode-once takes whose sums are one run of K (gemm_blocks_q8_runs), I a multiple of 64.
+bool gemm_blocks_decode_once_glu_takes(int tuning, const BlockMat& W, int K, int I);
+void gemm_blocks_decode_once_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                                 const Launch& L);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // The bit of a type's tensor-core round kernels (tables' kReachRoundTc) that says the split kernel of a wide round's
 // rows is compiled for an architecture (blocks_round_wide; bits 0 to 11 are the rounds' of 16 rows or fewer).

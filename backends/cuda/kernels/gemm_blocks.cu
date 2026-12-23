@@ -552,9 +552,21 @@ static bool pass_on_tiles(const BlockMat& W, int K, int rows, bool bias, const L
           !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported()));
 }
 
+// Whether gemm_blocks_staged runs a pass on decode-once's tiles (after the pass tiles; a pass's rows alone).
+static bool pass_decode_once(const BlockMat& W, int K, int rows, const Launch& L) {
+  return rows > 16 && W.q8 && !L.round_rows && gemm_blocks_decode_once_takes(opts(L).tuning, W, K, rows, L.scratch);
+}
+
 bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const Launch& L) {
-  return !L.round_rows && !L.glu && pass_on_tiles(W, K, rows, false, L) &&
-         gemm_q8_0_pass_glu_takes(opts(L).tuning, W, K, I, rows);
+  if (L.round_rows || L.glu) return false;
+  if (pass_on_tiles(W, K, rows, false, L)) return gemm_q8_0_pass_glu_takes(opts(L).tuning, W, K, I, rows);
+  return pass_decode_once(W, K, rows, L) && gemm_blocks_decode_once_glu_takes(opts(L).tuning, W, K, I);
+}
+
+void gemm_blocks_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                          const Launch& L) {
+  if (pass_on_tiles(W, K, rows, false, L)) return gemm_q8_0_pass_glu(W, K, I, q8, q8_d, rows, act, L);
+  gemm_blocks_decode_once_glu(W, K, I, q8, q8_d, rows, act, L);
 }
 
 void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
@@ -579,8 +591,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   if (pass_on_tiles(W, K, rows, bias != nullptr, L))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   // (a pass's rows alone: a wide round's keep the round kernel's sums, whatever a table's min_rows)
-  if (rows > 16 && W.q8 && !L.round_rows && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))
-    return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
+  if (pass_decode_once(W, K, rows, L)) return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
   if (rows > 16 && W.q8 && !L.round_rows)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16 && !W.q8) ops.rows(W, K, y, ldy, rows, accumulate, L);

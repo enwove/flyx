@@ -2393,6 +2393,81 @@ void test_blocks_decode_once() {
   for (void* p : std::initializer_list<void*>{dx, dy, dy_ref, dbias, w_q8, w_sc}) CK(cudaFree(p));
 }
 
+// An MLP's gate|up pass on decode-once's tiles with the activation in their epilogue (gemm_blocks_decode_once_glu), as
+// the fused MLP runs it (the norm's 8-bit rows outside the scratch, pass_rows_at), against gemm_blocks_decode_once then
+// swiglu_split: the activated rows in 8 bits and their scales, bit for bit, for every type it takes, SiLU and GELU
+// (tanh), three column tiles and a part tile of rows; and its rule (one run of K, I a multiple of 64).
+void test_blocks_decode_once_glu() {
+  std::printf("Decode-once gate|up with the activation in its epilogue (gemm_blocks_decode_once_glu)\n");
+  seed("blocks_decode_once_glu");
+  const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
+                       FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
+                       FLYX_DT_GGML_IQ1_M,   FLYX_DT_GGML_Q4_K,  FLYX_DT_GGML_Q5_K};
+  const int I = 192, H = 512, R = 149;
+  float* x = up(randv(size_t(R) * H));
+  float* gain = up(randv(size_t(H), 1.0));
+  float* proj = dev<float>(size_t(R) * 2 * I);
+  int8_t* w_q8 = dev<int8_t>(size_t(2 * I) * H);
+  float* w_sc = dev<float>(size_t(2 * I) * (H / 16));
+  void* normed_rows = dev<uint8_t>(pass_rows_bytes(R, H));
+  Scratch sc = *TL.scratch;
+  sc.w_stage_scale = w_sc;
+  sc.w_stage_scale_cap = size_t(2 * I) * (H / 16) * sizeof(float);
+  Launch L = TL;
+  L.scratch = &sc;
+  const size_t codes = size_t(R) * I, groups = codes / 32;
+  auto bytes = [](const void* p, size_t n) {
+    std::vector<uint8_t> v(n);
+    CK(cuda_copy(v.data(), p, n, cudaMemcpyDeviceToHost));
+    return v;
+  };
+
+  BlockMat meta{};
+  meta.dtype = FLYX_DT_GGML_Q4_K;
+  meta.q8 = true;
+  meta.rows = 2 * 2688;
+  const bool one_run = gemm_blocks_q8_runs(-1, 2 * 2688, 4096) == 1 && gemm_blocks_q8_runs(-1, 2 * I, H) > 1;
+  bool rule = one_run && gemm_blocks_decode_once_glu_takes(-1, meta, 4096, 2688) &&
+              !gemm_blocks_decode_once_glu_takes(-1, meta, 4096 + 32, 2688);
+  meta.rows = 2 * (2688 - 32);
+  rule = rule && !gemm_blocks_decode_once_glu_takes(-1, meta, 4096, 2688 - 32);
+  meta.rows = 2 * I;
+  const bool runs_rule = !gemm_blocks_decode_once_glu_takes(-1, meta, H, I);  // the defaults' runs of 2I x H: two
+  std::printf("  %-4s one run of K, I a multiple of 64, K decode-once takes\n", rule && runs_rule ? "ok" : "FAIL");
+  g_fail += !(rule && runs_rule);
+
+  for (int dt : types) {
+    const BlockType& bt = block_type(dt);
+    BlockMat gu = up_blocks(bt.dtype, random_blocks(bt, size_t(2 * I) * (H / 256)), 2 * I);
+    gu.q8 = true;
+    const size_t need = gemm_blocks_decode_once_codes_bytes(bt.dtype, 2 * I, H);
+    sc.w_stage_q8 = need > 0 ? w_q8 : nullptr;
+    sc.w_stage_q8_cap = need;
+    bool same = true;
+    for (const int act : {int(FLYX_MOE_SWIGLU), int(FLYX_MOE_GELU_TANH)}) {
+      rmsnorm_split(x, H, gain, 0.f, 1e-6f, R, H, L, true);
+      gemm_blocks_decode_once(gu, H, proj, 2 * I, R, false, L, 1);
+      swiglu_split(proj, 2 * I, I, R, L, true, nullptr, {}, act, false);
+      const auto want_q = bytes(sc.q8, codes), want_d = bytes(sc.q8_scale, groups * sizeof(float));
+      CK(cudaMemset(sc.q8, 0x55, codes));
+      CK(cudaMemset(sc.q8_scale, 0xFF, groups * sizeof(float)));
+      const Scratch normed = pass_rows_at(sc, normed_rows, R, H);
+      Launch in = L;
+      in.scratch = &normed;
+      rmsnorm_split(x, H, gain, 0.f, 1e-6f, R, H, in, true);
+      gemm_blocks_decode_once_glu(gu, H, I, sc.q8, sc.q8_scale, R, act, in);
+      CK(cudaGetLastError());
+      same = same && bytes(sc.q8, codes) == want_q && bytes(sc.q8_scale, groups * sizeof(float)) == want_d;
+    }
+    std::printf("  %-4s %-8s SiLU and GELU (tanh): decode-once then swiglu_split's rows in 8 bits\n",
+                same ? "ok" : "FAIL", bt.name);
+    g_fail += !same;
+    CK(cudaFree(const_cast<uint8_t*>(gu.data)));
+    CK(cudaFree(const_cast<uint16_t*>(gu.scales)));
+  }
+  for (void* p : std::initializer_list<void*>{x, gain, proj, w_q8, w_sc, normed_rows}) CK(cudaFree(p));
+}
+
 // Two decode-once matrices of different types one after the other on one stream with PDL on, sharing one Scratch's
 // staging buffers and no synchronization between them: stage 1 of the second (k_decode_once) writes the codes and
 // scales that stage 2 of the first (k_gemm_q8_f32_pass) reads, which the first's pdl_trigger lets it overlap, so

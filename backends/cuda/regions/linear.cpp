@@ -78,7 +78,7 @@ bool mlp_pass_glu_takes(const Lin& w_gu, const Lin& w_down, int H, int I, const 
 
 void mlp_pass_glu(const Lin& w_gu, int H, int I, int rows, int act, const Launch& in, const Launch& L) {
   log_shape(L.opt, "blocks", 2 * I, H, rows);
-  gemm_q8_0_pass_glu(w_gu.blk[0], H, I, L.scratch->q8, L.scratch->q8_scale, rows, act, in);
+  gemm_blocks_pass_glu(w_gu.blk[0], H, I, L.scratch->q8, L.scratch->q8_scale, rows, act, in);
 }
 
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
