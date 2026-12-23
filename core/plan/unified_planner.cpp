@@ -2150,9 +2150,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           return out->valid && (home_b.device_bytes == 0 || ring_device_need(wp, *out) <= home_b.device_bytes);
         };
         if (cand.dense.any_streamed || cand.dense.any_cpu) {
-          // The ring's room: give up residents, least valuable first, until the ring fits.  A dense layer given up runs
-          // its MLP on the CPU where the choice runs MLPs there and its own may run (its rest rides the ring they need
-          // already), else it streams.
+          // The ring's room: give up residents, least valuable first, until the ring fits: a drafter's part too, which
+          // the rounds of a layout that seldom drafts read in place for less than a layer's MLP costs on the CPU.  A
+          // dense layer given up runs its MLP on the CPU where the choice runs MLPs there and its own may run (its rest
+          // rides the ring they need already), else it streams.
           std::vector<std::pair<int, double>> order = resident_density;
           std::stable_sort(order.begin(), order.end(),
                            [](const auto& a, const auto& b) { return a.second < b.second; });
@@ -2167,10 +2168,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const size_t rid = size_t(order[next++].first);
             if (wp.keep[rid] != Keep::resident) continue;
             const ResourceObject& ro = m.objects[rid];
-            // The drafter's weights stay: a single-copy load holds them on the device alone (nothing to stream or
-            // read in place), and every draft step reads them.
-            if (ro.kind == ObjectKind::drafter_weights || req.state.session_resident_keys.count(object_key_of(ro)) != 0)
-              continue;
+            if (req.state.session_resident_keys.count(object_key_of(ro)) != 0) continue;
             // Pinned while the pinned budget had room for every overflow copy, else pageable beside the spilled ones.
             const bool pg = spilled_dense && is_dense_class(ro.kind);
             wp.host_pageable[rid] = pg ? 1 : 0;

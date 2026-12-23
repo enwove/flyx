@@ -234,11 +234,13 @@ compute stream's marks of its slot's last reader and of the last round's end (`P
 sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
 arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
 256-byte strides of the largest object it carries in pool granules, is inside `held_peak_bytes`, so the device budget
-holds it. The residents that make the ring's room are never the drafter's weights, which every draft step reads and a
-single-copy load keeps on the device alone; a dense layer giving its room up runs its MLP on the CPU where the plan
-runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot hold a weight the ring does not
-carry (the head, the embed) once no dense copy is left pinned, that weight goes resident and resident dense layers
-stream from pageable memory for its room; the bind never has to pin a read-in-place weight past the budget.
+holds it. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
+layout that seldom drafts read it in place for less than a layer's MLP costs on the CPU, and a move off the device
+copies a weight a single-copy load held back to host memory, as it does any weight. A dense layer giving its room up
+runs its MLP on the CPU where the plan runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot
+hold a weight the ring does not carry (the head, the embed) once no dense copy is left pinned, that weight goes resident
+and resident dense layers stream from pageable memory for its room; the bind never has to pin a read-in-place weight
+past the budget.
 
 Every layer whose MLP the CPU computes rides the ring. Packing records where its gate|up and down blocks lie in the
 object (`DenseObject::cpu_lo`, `cpu_hi`: nothing else a pointer reaches among them); the ring copies the bytes before
