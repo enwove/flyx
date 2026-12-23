@@ -1807,12 +1807,17 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
 constexpr int kMmqRows = kMoeMmqRows, kMmqSlices = kMmqRows / 16, kMmqWarps = 8, kMmqUnits = 8;
 constexpr int kMmqSpanRow = 32 * kMmqUnits + 32;  // 288 bytes: a row step of 8 banks, conflict-free 8-byte A loads
 
+// A unit's minimum term reads its rows' activation sums: the two 16-value sums apart where the minimum is a 16-value
+// one (Q2_K), their float32 sum where it is a 32-value one (SUM32), added once where they are staged.  One float a unit
+// keeps a Q4_K block at 47.9 KB of shared memory: two blocks to an SM of 100 KB (sm_86, sm_89, sm_120).
 template <class F>
 struct MoeMmqSmem {
   static constexpr bool MINS = F::kFlatRun != 0;
+  static constexpr bool SUM32 = MINS && F::kSub == 32;
+  static constexpr int kSumCols = SUM32 ? kMmqUnits + 1 : 2 * kMmqUnits + 2;
   alignas(16) int8_t rows[2][kMmqRows][kMmqSpanRow];
   float d[2][kMmqRows][kMmqUnits + 1];
-  alignas(8) float sums[MINS ? 2 : 1][MINS ? kMmqRows : 1][2 * kMmqUnits + 2];
+  alignas(8) float sums[MINS ? 2 : 1][MINS ? kMmqRows : 1][kSumCols];
   int pids[kMmqRows];
   int rids[kMmqRows];
   typename F::Local local;
@@ -1836,7 +1841,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
   static constexpr int GROUPS = F::kValues / 32, BPS = kMmqUnits / GROUPS, SUB = F::kSub;
   static_assert(kMmqUnits % GROUPS == 0, "a span holds whole blocks");
   static constexpr int THREADS = 32 * kMmqWarps, NP = IS_DOWN ? 1 : 2;
-  static constexpr bool MINS = S::MINS;
+  static constexpr bool MINS = S::MINS, SUM32 = S::SUM32;
   // kIntSub types (Q6_K): a group's two 16-value sums times their integer sub-group scales, added in int32 (|sum| <=
   // 2 * 16 * 32 * 127 * 128 < 2^24, so its float32 is exact), then one float32 step a group, as llama.cpp's MMQ.
   static constexpr bool FOLD = kIntSub<F>;
@@ -1890,6 +1895,10 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
     dn[p] = D + r * blocks * F::kScales;
   }
 
+  // SUM32: a span's sums, read with its other loads and written after the span before it is computed.
+  static constexpr int kSumReads = SUM32 ? (kMmqRows * kMmqUnits + THREADS - 1) / THREADS : 1;
+  float2 sum_pend[kSumReads];
+  int sum_span = 1;
   auto stage = [&](int j, int buf) {
     const int n_s = min(kMmqUnits, units - kMmqUnits * j);
     const int chunks = 2 * n_s;
@@ -1905,7 +1914,16 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
       const size_t src = ok ? (size_t(sm.rids[r]) * units + kMmqUnits * j + c) : 0;
       cp_async4(&sm.d[buf][r][c], q8_d + src, ok);
     }
-    if constexpr (MINS) {
+    if constexpr (SUM32) {
+#pragma unroll
+      for (int k = 0; k < kSumReads; ++k) {
+        const int i = tid + k * THREADS, r = i / n_s, c = i - r * n_s;
+        sum_pend[k] = i < staged * n_s && r < nb ? *reinterpret_cast<const float2*>(
+                                                       q8_s + (size_t(sm.rids[r]) * units + kMmqUnits * j + c) * 2)
+                                                 : make_float2(0.f, 0.f);
+      }
+      sum_span = n_s;
+    } else if constexpr (MINS) {
       for (int i = tid; i < staged * chunks; i += THREADS) {
         const int r = i / chunks, c = i - r * chunks;
         const bool ok = r < nb;
@@ -1914,6 +1932,13 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
       }
     }
     cp_async_commit();
+  };
+  auto put_sums = [&](int buf) {
+#pragma unroll
+    for (int k = 0; k < kSumReads; ++k) {
+      const int i = tid + k * THREADS, r = i / sum_span, c = i - r * sum_span;
+      if (i < staged * sum_span) sm.sums[buf][r][c] = sum_pend[k].x + sum_pend[k].y;
+    }
   };
 
   float acc[NP][kMmqSlices][4];
@@ -2020,7 +2045,10 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
           const uint2 x8 = *reinterpret_cast<const uint2*>(&sm.rows[buf][r0 + 8][32 * ul + 8 * t4]);
           const float dr[2] = {sm.d[buf][r0][ul], sm.d[buf][r0 + 8][ul]};
           float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
-          if constexpr (MINS) {
+          if constexpr (SUM32) {
+            sr[0].x = sm.sums[buf][r0][ul];
+            sr[1].x = sm.sums[buf][r0 + 8][ul];
+          } else if constexpr (MINS) {
             sr[0] = *reinterpret_cast<const float2*>(&sm.sums[buf][r0][2 * ul]);
             sr[1] = *reinterpret_cast<const float2*>(&sm.sums[buf][r0 + 8][2 * ul]);
           }
@@ -2066,7 +2094,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
               float& v = acc[p][sl][e4];
               const float s0f = from_zero ? __int2float_rn(c0[e4]) : (__int_as_float(c0[e4]) - kMagic);
               v = fmaf(s0f, dr[h] * fc[p][c][0], v);
-              if constexpr (MINS) v = fmaf(SUB == 16 ? sr[h].x : (sr[h].x + sr[h].y), mc[p][c][0], v);
+              if constexpr (MINS) v = fmaf(sr[h].x, mc[p][c][0], v);  // SUB 32: the staged sum (SUM32)
               if constexpr (SUB == 16) {
                 v = fmaf(__int_as_float(c1[e4]) - kMagic, dr[h] * fc[p][c][1], v);
                 if constexpr (MINS) v = fmaf(sr[h].y, mc[p][c][1], v);
@@ -2080,11 +2108,15 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 
   if (live) load_ahead(0);
   stage(0, 0);
+  if constexpr (SUM32) put_sums(0);
   for (int j = 0; j < spans; ++j) {
     cp_async_wait<0>();
     __syncthreads();
     if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
     if (live) compute(j, j & 1);
+    // Buffer (j + 1) & 1 was last read by span j - 1, before the barrier above; the next one publishes it.
+    if constexpr (SUM32)
+      if (j + 1 < spans) put_sums((j + 1) & 1);
   }
   if (!live) return;
 #pragma unroll
