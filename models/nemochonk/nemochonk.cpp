@@ -25,8 +25,8 @@ void require(bool ok, const std::string& what) {
 constexpr flyx_norm kNoNorm{-1, 0, 0.0, 0.0};
 
 // Whether the sidecar's `name` (companion i) holds the model's tensor: the same type and shape, and 256 rows spread
-// over the vocabulary, the first and the last among them, byte for byte (decision 0.28).  A sidecar without it has
-// nothing that differs.
+// over the vocabulary, the first and the last among them, byte for byte: enough to tell another model's tensor apart
+// without reading both tables whole at open.  A sidecar without it has nothing that differs.
 bool same_as_model(const ModelFile& file, int companion, const std::string& name) {
   const flyx_tensor_view* ours = file.tensor(name);
   const flyx_tensor_view* theirs = file.tensor(ModelFile::companion_name(companion, name));
@@ -419,7 +419,8 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   auto run = [this](int block) { trunk_.push_back({FLYX_NODE_RUN, block, 0, 0}); };
   // Each block: the mixer between its READ (with the MoE's side read where the block has experts) and WRITE, then the
   // FFN, where it has one, between its own.  The block order keeps a WRITE right after its body (the shared expert
-  // follows its MoE's WRITE), as the backends' weight layers take it (design 5.9).
+  // follows its MoE's WRITE), as the backends' weight layers take it (a body with the READ before it and the WRITE
+  // after it).
   hc_extras_.assign(size_t(n), {});
   for (int i = 0; i < n; ++i) {
     const std::string p = block_prefix(i);
@@ -462,8 +463,8 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     add_drafter(kind, blk, reach);
   }
   // --activations may give MXFP4 weights bf16 or MXFP8 inputs (gpt-oss's experts), and exact gives GGML blocks
-  // binary16 ones; the squared-ReLU latent experts in GGML blocks take 8-bit inputs alone: llama.cpp's (design D9),
-  // and the only ones the CUDA backend's squared-ReLU expert paths are tested with.  Float experts, and NVFP4 ones
+  // binary16 ones; the squared-ReLU latent experts in GGML blocks take 8-bit inputs alone: llama.cpp's, and the only
+  // ones the CUDA backend's squared-ReLU expert paths are tested with.  Float experts, and NVFP4 ones
   // (bf16 inputs of their own, whatever --activations says), keep theirs.
   for (const flyx_block& b : tables_.blocks)
     if (b.kind == FLYX_BLOCK_MOE)

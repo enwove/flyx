@@ -1282,11 +1282,11 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   // ABI 91: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
   // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
-  // else follows the experts).  Beside latent experts (ABI 142, the addendum's A4.2) the MLP alone, without those
-  // norms (open's rules: their MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their
-  // width, with or without its norm after down, without a layer scalar, a per-layer stage or adapters; run as a body
-  // where both are bodies (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and
-  // adapters again on the bound blocks).
+  // else follows the experts).  Beside latent experts (ABI 142) the MLP alone, without those norms (open's rules: their
+  // MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their width, with or without its
+  // norm after down, without a layer scalar, a per-layer stage or adapters; run as a body where both are bodies
+  // (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and adapters again on the bound
+  // blocks).
   const bool beside_mlp = b.has_mlp || b.has_post_norm || b.has_out_norm;
   if (b.latent > 0) {
     if (b.has_mlp) {

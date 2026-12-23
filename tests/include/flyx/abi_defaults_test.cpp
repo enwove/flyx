@@ -96,9 +96,9 @@ int main() {
           "a rule's refusal names the block's kind and index");
     check(ac::block_refusal(FLYX_BLOCK_MOE, 9, ac::kBiasOnLogitsBeside) ==
               "moe block 9: router_bias_on_logits beside a logit bias",
-          "the addendum's A4.4 string");
+          "the bias on the logits' string");
     check(ac::block_refusal(FLYX_BLOCK_HC, 2, ac::kHcFamilies) == "hc block 2: HC READ/WRITE beside MIX/SCATTER",
-          "2.3's family string");
+          "HC READ and WRITE's family string");
   }
   return flyx::test::finish("abi_defaults_test");
 }

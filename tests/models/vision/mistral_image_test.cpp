@@ -108,7 +108,7 @@ void budget() {
   check(asked(32768, 1000, "auto") == 1000, "--vision-max-tokens caps it");
   check(asked(6400, 0, "auto") == 3064, "auto, 6400 context: half of what is left");
   check(asked(8192, 0, "auto") == 3080,
-        "auto, 8192 context (tests/e2e/check_nemochonk.py's V7, llama-server's -c there): 3080");
+        "auto, 8192 context (tests/e2e/check_nemochonk.py's vision step, llama-server's -c there): 3080");
   check(asked(2048, 0, "auto") == 888, "auto, 2048 context (kld's default): 888");
 }
 

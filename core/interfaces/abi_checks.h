@@ -60,11 +60,9 @@ inline std::string state_refusal(int32_t state_kind, int index, std::string_view
 inline std::string weight_refusal(int index, std::string_view reason) { return named("", "weight", index, reason); }
 
 // ---- the rules: each reason as block_refusal (or state_refusal, weight_refusal) gives it ------------------------
-// Frozen with ABI 142 (the design's 2.3-2.8 and its addendum); the commit that implements a mode in a backend checks
-// its rules there with these strings, and tests/backends/cpu_ref/open_test.cpp and tests/backends/cuda/loader_test.cpp
-// expect them.
+// tests/backends/cpu_ref/open_test.cpp and tests/backends/cuda/loader_test.cpp expect these strings from both backends.
 
-// HC READ and WRITE (2.3; the weight layers' rules 5.9).
+// HC READ and WRITE, and where a weight layer holds them (hc_read_write_refusal).
 inline constexpr const char* kHcReadWeights = "HC READ without its weights";
 inline constexpr const char* kHcReadHasSide = "HC READ's has_side not 0 or 1";
 inline constexpr const char* kHcReadSide = "HC READ's side read without its side_weights or side_norm";
@@ -101,7 +99,7 @@ inline std::string hc_dynamic_beside_refusal(const flyx_model_desc& d) {
   return {};
 }
 
-// The gated delta product (2.4 and the addendum's A1).
+// The gated delta product (flyx_gdn_block's updates, q, k, v, decay_min, gate_first, out_norm_heads).
 inline constexpr const char* kGdnUpdatesRange = "updates below 0";
 inline constexpr const char* kGdnUpdatesHeads = "updates > 1 beside nk != nv";
 inline constexpr const char* kGdnUpdatesAdapters = "updates > 1 beside adapters";
@@ -114,7 +112,7 @@ inline constexpr const char* kGdnFlags = "gate_first or out_norm_heads not 0 or 
 inline constexpr const char* kGdnSsm =
     "Mamba-2 (FLYX_GDN_RULE_SSM) beside updates > 1, q, k and v apart, decay_min, gate_first or out_norm_heads";
 
-// DSA (2.5).
+// The attention indexer's DSA mode (index_mode).
 inline constexpr const char* kIndexMode = "index_mode neither QSA nor DSA";
 inline constexpr const char* kDsaIndexer = "DSA without an indexer (has_indexer 0)";
 inline constexpr const char* kDsaIndexW = "DSA without index_w";
@@ -130,7 +128,7 @@ inline constexpr const char* kDsaKvShared = "DSA beside kv_shared";
 inline constexpr const char* kDsaAdapters = "DSA beside adapters";
 inline constexpr const char* kDsaIndexNorms = "DSA beside index_q_norm or index_k_norm";
 
-// Squared ReLU (2.6, 2.7): an MLP's, the experts'.
+// Squared ReLU (FLYX_MOE_RELU2): an MLP's, the experts'.
 inline constexpr const char* kRelu2Limit = "RELU2's act_limit below 0 or not finite";
 inline constexpr const char* kRelu2Gate = "RELU2 with a gate";
 inline constexpr const char* kRelu2Weights = "RELU2 without up and down";
@@ -138,7 +136,7 @@ inline constexpr const char* kRelu2MlpStages = "RELU2 beside the ABI 91 stages o
 inline constexpr const char* kRelu2Experts =
     "RELU2 experts with a gate (gate_up is their up alone), biases, SiTU parameters or adapters";
 
-// Latent experts, the side input and the bias on the logits (2.7 and the addendum's A3, A4.4).
+// Latent experts, the side input (routed_from_side) and the bias on the logits (router_bias_on_logits).
 inline constexpr const char* kLatentNegative = "latent below 0";
 inline constexpr const char* kLatentAct = "latent experts of an activation other than RELU2";
 inline constexpr const char* kLatentWeights = "latent experts without latent_down, latent_up or latent_norm";
@@ -154,7 +152,7 @@ inline constexpr const char* kRoutedFromSide = "routed_from_side with no side wr
 inline constexpr const char* kBiasOnLogitsNeeds = "router_bias_on_logits without router_bias and sigmoid gating";
 inline constexpr const char* kBiasOnLogitsBeside = "router_bias_on_logits beside a logit bias";
 
-// The MTP block (2.8).
+// The MTP block's side rows (has_side) and its FFN without hyper-connections.
 inline constexpr const char* kMtpHasSide = "has_side not 0 or 1";
 inline constexpr const char* kMtpSideNorm = "has_side without its side_norm";
 inline constexpr const char* kMtpSideHc = "has_side beside has_hc";
@@ -163,7 +161,7 @@ inline constexpr const char* kMtpFfn =
     "a non-HC MTP without its output norm, or whose FFN is no MLP or MoE block that norms its own input (body_only)";
 inline constexpr const char* kMtpMoeNorm = "a non-HC MTP's MoE without its own norm";
 
-// FLYX_ACT_F32 (2.2; weight_refusal's).
+// FLYX_ACT_F32 (as weight_refusal gives them).
 inline constexpr const char* kActF32Dtype = "FLYX_ACT_F32 on a weight neither F32 nor BF16";
 inline constexpr const char* kActF32Reader =
     "FLYX_ACT_F32 on a weight no MoE router, DSA index_w or rel_attn sink_proj, k_conv_proj or v_conv_proj reads";

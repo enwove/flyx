@@ -83,7 +83,7 @@ struct PrefillPricingInputs {
   const KeySet* decode_resident_keys = nullptr;
   std::optional<uint64_t> decode_placement_session;
   uint64_t decode_held_peak_bytes = 0;
-  // The move from the bound layout (R4: ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
+  // The move from the bound layout (ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
   // and build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.
   OtherPhaseMaskFn move_in_source;
   OtherPhaseMaskFn must_be_resident;

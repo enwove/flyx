@@ -1,8 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """NemoChonk (Mistral 5) in float64, read from a GGUF file in llama.cpp's `nemochonk` layout.
 
-The text model, its MTP layer and the GGUF blocks it is stored in, written from the verified spec
-(the NemoChonk forward of the Mistral 5 design notes), with no transformers model to lean on:
+The text model, its MTP layer and the GGUF blocks it is stored in, written from the architecture as the model cards
+and Mistral's vLLM fork define it (docs/prior-art.md), with no transformers model to lean on:
 
 * blocks: one mixer (`M` a gated DeltaProduct "GDP", `*` NoPE MQA with a DSA lightning indexer) and an optional FFN
   (`-` dense squared ReLU, `E` latent shortcut MoE); the kind of block b follows from `head_count_kv[b]` (0: GDP),

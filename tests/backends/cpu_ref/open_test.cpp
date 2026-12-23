@@ -341,8 +341,9 @@ int main() {
     const std::string qsa_why = refusal(qsa);
     check(qsa_why.empty(), "QSA beside DSA's fields, unread: opens" +
                                (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
-    // An MTP layer over an MoE without hyper-connections (2.8), its experts routed from its own norm's rows or from the
-    // layer's side rows (has_side), opens; each rule broken alone is refused in core/interfaces/abi_checks.h's words.
+    // An MTP layer over an MoE without hyper-connections (abi_checks.h mtp_rule), its experts routed from its own norm's
+    // rows or from the layer's side rows (has_side), opens; each rule broken alone is refused in
+    // core/interfaces/abi_checks.h's words.
     using M = ExtendedKinds;
     for (const flyx::test::cpu_ref::MtpCase& c : flyx::test::cpu_ref::mtp_cases()) {
       M model;

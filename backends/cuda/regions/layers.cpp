@@ -861,7 +861,7 @@ SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float*
 // index_q_in)) (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its
 // head weights index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's
 // rows).  A float index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in
-// longer passes (gemm()'s rule for exact weights; FLYX_ACT_F32's, design 5.7).
+// longer passes (gemm()'s rule for exact weights; FLYX_ACT_F32 on index_w asks for float32 inputs).
 void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
   const Launch& L = rv.L;
   const int H = a.hidden, Q = a.index_heads, width = (Q + 1) * a.index_dim;
