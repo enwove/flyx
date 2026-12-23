@@ -1235,6 +1235,173 @@ int main(int argc, char** argv) {
     probe.enter_decode = orig_enter_decode;
   }
 
+  // Compact retry post-publish bill invalidation: when pass-2 enter_load_layout(..., compact=true) changes
+  // seq_size (e.g., more or fewer cold layers needing gather scratch), settle_load must invalidate cached
+  // post-pass-1 session bills before sync_steady_decode_budgets() so steady_decode_budgets_ reflects the
+  // updated post-pass-2 session bill rather than stale post-pass-1 bills cached during pass-2 solve_load_decode().
+  // Also verifies decode_pool_fragment_bytes is restored on success and cleared to 0 on failed retry load.
+  {
+    reject_phase = -2;
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kTotal = 16ull * kGiB;
+    constexpr uint64_t kFloor = 256ull * kMiB;
+    constexpr uint64_t kGranule = 2ull * kMiB;
+    constexpr uint64_t kBaseUsable = 14800ull * kMiB;
+    constexpr uint64_t kBaseSession = 100ull * kMiB;
+    constexpr uint64_t kPass1Session = 500ull * kMiB;
+    constexpr uint64_t kFrag = 160ull * kMiB;
+    constexpr uint64_t kPass1Overhead = 180ull * kMiB;
+    constexpr uint64_t kPass2Overhead = 100ull * kMiB;
+    constexpr uint64_t kKeptPlusPad = 1024ull * kMiB;
+    constexpr uint64_t kB1 = kBaseUsable - kKeptPlusPad - kBaseSession - kFrag;
+    constexpr uint64_t kUsableAfterPass1 = kBaseUsable - kPass1Overhead;
+    constexpr uint64_t kB2 = kUsableAfterPass1 - kKeptPlusPad - kPass1Session - kFrag;
+    constexpr uint64_t kUsableAfterPass2 = kUsableAfterPass1 - kPass2Overhead;
+
+    static int s_decodes = 0;
+    static uint64_t s_free = 0;
+    static uint64_t s_paged = 0;
+    static uint64_t s_pass2_session = 0;
+    static bool s_fail_pass2 = false;
+
+    const auto orig_memory = probe.memory;
+    const auto orig_seq_size = probe.seq_size;
+    const auto orig_reserve = probe.reserve_resources;
+    const auto orig_place = probe.place_weights;
+    const auto orig_enter_decode = probe.enter_decode;
+
+    os::ScopedHostMemoryForTest mock_host([]() {
+      os::HostMemory hm{};
+      hm.total = hm.host_total = 64ull * kGiB;
+      hm.available = hm.host_available = 64ull * kGiB;
+      return hm;
+    });
+
+    static auto scale_dense_weights = [](const flyx_res_layout* layout) {
+      if (!layout || !layout->objects || !layout->out_object_bytes) return;
+      uint32_t n_dense = 0;
+      for (uint32_t i = 0; i < layout->n_objects; ++i) {
+        if (layout->objects[i].kind == FLYX_RES_OBJ_DENSE_WEIGHTS) ++n_dense;
+      }
+      if (n_dense == 0) return;
+      const uint64_t each = (((13200ull * kMiB) / n_dense) / kGranule) * kGranule;
+      for (uint32_t i = 0; i < layout->n_objects; ++i) {
+        if (layout->objects[i].kind == FLYX_RES_OBJ_DENSE_WEIGHTS) layout->out_object_bytes[i] = each;
+      }
+    };
+    probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->reserve_resources(m, layout);
+      if (rc == 0) scale_dense_weights(layout);
+      return rc;
+    };
+    probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->place_weights(m, layout);
+      if (rc == 0) scale_dense_weights(layout);
+      return rc;
+    };
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = kTotal;
+      out->free = s_free;
+      out->paged_device = s_paged;
+      out->reserve_floor = kFloor;
+      out->granularity = kGranule;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc != 0) return rc;
+      out->device = out->unpaged_device =
+          s_decodes == 0 ? kBaseSession : (s_decodes == 1 ? kPass1Session : s_pass2_session);
+      return 0;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      if (s_decodes == 1 && s_fail_pass2) return -1;
+      const int rc = host->enter_decode(m, plan);
+      if (rc == 0) {
+        ++s_decodes;
+        if (s_decodes == 1) {
+          s_paged = kB1;
+          s_free = kBaseUsable - s_paged - kPass1Overhead;
+        } else {
+          s_paged = plan && plan->device_budget_bytes > 0 ? std::min(s_paged, plan->device_budget_bytes) : s_paged;
+          s_free = kUsableAfterPass2 > s_paged ? kUsableAfterPass2 - s_paged : 0;
+        }
+      }
+      return rc;
+    };
+
+    EngineOptions retry_opts = o;
+    retry_opts.vram_reserve = -1;  // --vram-reserve auto
+
+    struct PostPass2BillCase {
+      const char* name;
+      uint64_t pass2_session;
+    };
+    constexpr uint64_t kStalePost1Budget = kUsableAfterPass2 - kKeptPlusPad - kPass1Session - kFrag;
+    for (const PostPass2BillCase& tc : {
+             PostPass2BillCase{"pass-2 increases session bill", 650ull * kMiB},
+             PostPass2BillCase{"pass-2 decreases session bill", 300ull * kMiB},
+         }) {
+      s_decodes = 0;
+      s_free = kBaseUsable;
+      s_paged = 0;
+      s_pass2_session = tc.pass2_session;
+      s_fail_pass2 = false;
+
+      auto e = std::make_unique<Engine>();
+      e->set_decode_pool_fragment_room_for_test(kFrag);
+      err.clear();
+      const bool ok = e->load(argv[1], retry_opts, &err);
+      check(ok && s_decodes == 2,
+            std::string("compact retry bills (") + tc.name + "): loaded after 2 decode publishes: " + err);
+      if (ok) {
+        const uint64_t expected_post2 = kUsableAfterPass2 - kKeptPlusPad - tc.pass2_session - kFrag;
+        const plan::RuntimeStateSnapshot snap =
+            e->make_unified_loop_context().snapshot_state(e->make_unified_work_batch(1, 0, true));
+        plan::PrefillBudgets live_post2{};
+        std::string berr;
+        check(e->prefill_budgets({0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &live_post2, &berr),
+              std::string("compact retry bills (") + tc.name + "): prefill_budgets post-load: " + berr);
+        check(snap.budgets.device_bytes == expected_post2 &&
+                  snap.budgets.device_bytes == live_post2.device_bytes &&
+                  snap.budgets.device_bytes != kStalePost1Budget,
+              std::string("compact retry bills (") + tc.name +
+                  "): sync_steady_decode_budgets uses fresh post-pass-2 bill (got " +
+                  std::to_string(snap.budgets.device_bytes >> 20) + " MiB, expected " +
+                  std::to_string(expected_post2 >> 20) + " MiB, stale pass-1 " +
+                  std::to_string(kStalePost1Budget >> 20) + " MiB)");
+        check(e->budget().session_bytes == tc.pass2_session && e->budget().paged_device == kB2,
+              std::string("compact retry bills (") + tc.name +
+                  "): budget records post-pass-2 session bill and compacted paged_device");
+        check(e->plan_allocator().decode_pool_fragment_bytes() == kFrag,
+              std::string("compact retry bills (") + tc.name + "): decode_pool_fragment_bytes restored after retry");
+      }
+    }
+
+    // Failed compact retry load clears PlanAllocator state including decode_pool_fragment_bytes.
+    {
+      s_decodes = 0;
+      s_free = kBaseUsable;
+      s_paged = 0;
+      s_pass2_session = kPass1Session;
+      s_fail_pass2 = true;
+      auto e = std::make_unique<Engine>();
+      e->set_decode_pool_fragment_room_for_test(kFrag);
+      err.clear();
+      const bool ok = e->load(argv[1], retry_opts, &err);
+      check(!ok && !e->bmodel() && e->plan_allocator().decode_pool_fragment_bytes() == 0,
+            "failed compact retry clears PlanAllocator::decode_pool_fragment_bytes: " + err);
+    }
+
+    probe.memory = orig_memory;
+    probe.seq_size = orig_seq_size;
+    probe.reserve_resources = orig_reserve;
+    probe.place_weights = orig_place;
+    probe.enter_decode = orig_enter_decode;
+  }
+
   // Looped-MoE decode pool fragment room deduplication: multiple logical FLYX_BLOCK_MOE visits sharing the same
   // physical gate_up/gate/up/down weight tensor indices (e.g., Inkling-2-Mini unfolding 24 physical layers into 48
   // visits) must count each physical expert bank once, never twice.

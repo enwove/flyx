@@ -201,7 +201,7 @@ struct EngineOptions {
   PathAllowFn allow_path;
   // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
   // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
-  // shape a request does not run, is refused (see publish_load_resource_manifest).
+  // shape a request does not run, is refused (see check_hand_plan).
   std::string resource_plan_file;
 };
 
@@ -585,6 +585,8 @@ class Engine {
   struct LoadResources;
   struct LayoutReport;
   struct HandLoad;
+  struct PlacedWeights;
+  struct LoadRoom;
   void clear_unified_runtime();
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
@@ -599,10 +601,17 @@ class Engine {
   // Reserves the paged objects' fixed addresses for sessions of `layout` and learns the packed sizes and the VMM costs
   // (phase 3): no weight is placed and nothing is mapped.
   bool reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err);
-  // Solves where the weights live, places them there (phase 2) and enters the decode layout, or a hand plan's prefill
-  // pass.  pack_reads (ABI 114): the reads of the file the open was given, for the experts that open deferred; valid
-  // for the call.
-  bool publish_load_resource_manifest(const flyx_file_reads* pack_reads, std::string* err);
+  // Solves where the weights live and places them there (phase 2).  pack_reads (ABI 114): the reads of the file the
+  // open was given, for the experts that open deferred; valid for the call.
+  bool place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err);
+  // Then enters the decode layout (phase 1), or a hand plan's prefill pass, and fits the context and the sessions the
+  // load commits to into the memory the weights left.
+  bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
+  bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
+  plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
+  void sync_steady_decode_budgets();
+  bool read_load_room(LoadRoom* out, std::string* err) const;
+  bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
   void seed_expert_heat(const interfaces::ResourceManifest& manifest);
   bool check_hand_plan(LoadResources* resources, HandLoad* out, std::string* err) const;
