@@ -20,7 +20,8 @@ struct GroupedGatherPlane {
 };
 
 struct GroupedGatherPlanes {
-  GroupedGatherPlane plane[6]{};
+  static constexpr int kMaxPlanes = 6;  // a gate|up pair's data, scales and gains
+  GroupedGatherPlane plane[kMaxPlanes]{};
   int count = 0, blocks = 0, group_experts = 0;
 };
 

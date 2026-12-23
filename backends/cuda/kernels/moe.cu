@@ -3925,10 +3925,9 @@ void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int ex
                                                                                    out_ids, order, count);
 }
 
-__global__ void k_pass_gather_copy(GroupedGatherPlanes planes, const int* order, const int* count, int first) {
-  const int slot = blockIdx.y, rank = first + slot;
-  if (rank >= *count) return;
-  const int e = order[rank];
+// Expert e (numbered across every group) of the plane this block's blockIdx.x falls in, copied to that plane's target
+// at slot: the plane's blocks stride over its bytes, 16 at a time where the size and both ends are 16-byte aligned.
+__device__ __forceinline__ void copy_grouped_expert(const GroupedGatherPlanes& planes, int e, int slot) {
   const int g = e / planes.group_experts;
   const int le = e - g * planes.group_experts;
   int block = blockIdx.x, which = 0;
@@ -3945,10 +3944,16 @@ __global__ void k_pass_gather_copy(GroupedGatherPlanes planes, const int* order,
   }
 }
 
+__global__ void k_pass_gather_copy(GroupedGatherPlanes planes, const int* order, const int* count, int first) {
+  const int slot = blockIdx.y, rank = first + slot;
+  if (rank >= *count) return;
+  copy_grouped_expert(planes, order[rank], slot);
+}
+
 void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
                       cudaStream_t st) {
   if (!planes.blocks || slots < 1) return;
-  if (planes.group_experts <= 0 || planes.count < 0 || planes.count > 6 || first < 0)
+  if (planes.group_experts <= 0 || planes.count < 0 || planes.count > GroupedGatherPlanes::kMaxPlanes || first < 0)
     throw std::logic_error("pass_gather_copy: invalid planes or ranks");
   k_pass_gather_copy<<<dim3(planes.blocks, slots), 128, 0, st>>>(planes, order, count, first);
 }
@@ -4028,40 +4033,17 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
   if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
 }
 
-struct GroupedGatherLaunch {
-  GroupedGatherPlane plane[6]{};
-  int count = 0, blocks = 0;
-};
-
-__global__ void k_gather_copy_grouped(GroupedGatherLaunch planes, int group_experts, const int* ids,
-                                      const int* copy_slot) {
+__global__ void k_gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot) {
   const int pair = blockIdx.y, slot = copy_slot[pair];
   if (slot < 0) return;
-  const int id = ids[pair];
-  const int g = id / group_experts;
-  const int le = id - g * group_experts;
-  int block = blockIdx.x, which = 0;
-  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
-  const auto plane = planes.plane[which];
-  const uint8_t* src = plane.group_base[g] + plane.group_off + size_t(le) * plane.stride;
-  uint8_t* dst = plane.target + size_t(slot) * plane.stride;
-  size_t i = size_t(block) * blockDim.x + threadIdx.x;
-  const size_t step = size_t(plane.blocks) * blockDim.x;
-  if (!(plane.stride % 16) && !(reinterpret_cast<uintptr_t>(src) % 16) && !(reinterpret_cast<uintptr_t>(dst) % 16)) {
-    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
-  } else {
-    for (; i < plane.stride; i += step) dst[i] = src[i];
-  }
+  copy_grouped_expert(planes, ids[pair], slot);
 }
 
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (!planes.blocks || planes.group_experts <= 0) return;
-  if (planes.count < 0 || planes.count > 6) throw std::logic_error("gather_copy_grouped: plane count past 6");
-  GroupedGatherLaunch g;
-  for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
-  g.count = planes.count;
-  g.blocks = planes.blocks;
-  k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
+  if (planes.count < 0 || planes.count > GroupedGatherPlanes::kMaxPlanes)
+    throw std::logic_error("gather_copy_grouped: more planes than GroupedGatherPlanes holds");
+  k_gather_copy_grouped<<<dim3(planes.blocks, pairs), 128, 0, st>>>(planes, ids, copy_slot);
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
