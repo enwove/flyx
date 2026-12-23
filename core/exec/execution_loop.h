@@ -6,7 +6,7 @@
 //   bind(ctx, session)                          ModelTree::bind_session: the session's binding, zero copy
 //   prefill:  prepare_step(prompt work)         solve the remaining prompt once, bind its first pass
 //             prepare_prefill_pass(pass)        bind each later pass of that solve (no solve)
-//             -> backend prefill / prefill_ex   Generation executes the pass
+//             -> backend prefill_ex             Generation executes the pass
 //   decode:   prepare_step(1-row decode work)   the decode home at the live position (after the prompt, at a K/V
 //                                               bucket crossing, after a mid-decode rebalance, and for each member
 //                                               of a Scheduler batch before launch_batch)

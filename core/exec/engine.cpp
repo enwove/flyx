@@ -727,21 +727,6 @@ bool Engine::time_load_rounds(std::string* err) {
   return true;
 }
 
-int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
-  if (!unmerged_chunk_) return limit;
-  int end = start + std::min(unmerged_chunk_, tokens - start);
-  // Class K covers passes longer than a round. Preserve each original short tail, including
-  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(unmerged_chunk_, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
-}
-
 // None where the options fix the hosting (qsa_host) or an exact store, the context stays within the sink, there is no
 // device, or --kv-ram 0 keeps every position on the GPU.  Else the store the backend sizes for the hosted positions:
 // none (no QSA cache it would host) never rounds, and an automatic store rounds where the backend sizes it otherwise

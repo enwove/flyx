@@ -1,8 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A request's prefill plan on the engine: its pass width (a per-request width override, set_pass_rows), the prefill
-// plan and pass ends it runs off the unified loop (the load's), its admission (open_request) and the facts its records
-// carry.  The per-request plan switch and the prefill expert borrow are retired: the unified paged resource planner
-// owns every load's plan.
+// A request's prefill plan on the engine: its pass width (a per-request width override, set_pass_rows), what its
+// session lets a pass take (pass_limits), its admission (open_request) and the facts its records carry.
 #include <algorithm>
 #include <climits>
 #include <optional>
@@ -115,16 +113,6 @@ void Engine::plan_update_session_room() {
   const int64_t weights = int64_t(budget_.weights.bytes());
   const int64_t workspace = int64_t(budget_.workspace.bytes());
   budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(room_at_load_) - weights - workspace));
-}
-
-flyx_plan* Engine::active_prefill_plan(const Session&) const { return plans_.prefill; }
-
-int Engine::active_prefill_chunk(const Session& s) const {
-  return s.pass_rows();  // the engine's passes, no wider than the session's sequence was made for
-}
-
-int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
-  return prefill_end(pos, tokens, next_cut, s.pass_rows());
 }
 
 flyx_seq_limits Engine::pass_limits(Session& s, int prompt_end) const {

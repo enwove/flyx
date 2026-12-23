@@ -1,17 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Input preparation (core/exec/input_prep.h): what the core asks a backend to read ahead of a request's inputs
 // (flyx_backend_api::prefetch_inputs, ABI 131), and when.
-//   1. lookahead_rows: the rows a prefill pass reads ahead, at the explicit chunk (aligned), the unified schedule's
-//      next pass, the cut a pass stops at, or across passes to the prompt's end, at most kEarlyPrefetchCap;
-//   2. prefetch_vision / prefetch_prompt_tables: the requests they make, and nothing without the hook, a model, a
-//      session or rows;
-//   3. interfaces::PrefetchOffer: its defaults and same_read;
-//   4. on the tiny Qwen 4 VLM (cpu_ref, its calls recorded): Engine::encode_image asks FLYX_PREFETCH_VISION before the
+//   1. prefetch_vision / prefetch_prompt_tables: the requests they make (an explicit chunk's rows, else on to the
+//      prompt's end, at most kEarlyPrefetchCap), and nothing without the hook, a model, a session or rows;
+//   2. interfaces::PrefetchOffer: its defaults and same_read;
+//   3. on the tiny Qwen 4 VLM (cpu_ref, its calls recorded): Engine::encode_image asks FLYX_PREFETCH_VISION before the
 //      CPU decodes the image (an image whose bytes do not decode is asked for and then refused) and not for an image
 //      the cache holds; Generation::prefill asks FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED for each pass before its
 //      publish and its prefill_ex, with the pass's own tokens and history, for a text prompt and a prompt with an
 //      image alike; the tokens generated are those of the backend without the hook.
-//   5. on CUDA (input_prep_cuda, BACKEND cuda): the same, its own read-ahead run under the recording (the PLE table on
+//   4. on CUDA (input_prep_cuda, BACKEND cuda): the same, its own read-ahead run under the recording (the PLE table on
 //      disk with no row cache, the encoder on disk), the tokens those of CUDA without prefetch_inputs (gate 4).
 // usage: input_prep_test QWEN4EXP_DIR [BACKEND] (tests/e2e/make_qwen4exp.py's models; BACKEND cpu_ref by default)
 #include <algorithm>
@@ -39,65 +37,7 @@ namespace {
 using namespace flyx;
 using flyx::test::check;
 
-// ---- 1. lookahead_rows ------------------------------------------------------------------------------------------
-
-void test_lookahead_rows() {
-  using input_prep::PassWindow;
-  using input_prep::lookahead_rows;
-  using input_prep::kEarlyPrefetchCap;
-  const std::vector<int> no_cuts;
-  const std::vector<int> cuts = {24, 56};
-
-  PassWindow w;
-  w.n = 100;
-  w.unified = true;
-  check(lookahead_rows(w) == 100, "unified automatic passes: to the prompt's end");
-  w.cuts = cuts;
-  check(lookahead_rows(w) == 100, "unified automatic passes look across cuts");
-  w.pos = 40;
-  check(lookahead_rows(w) == 60, "unified automatic passes: from pos to the end");
-  w.n = 200000;
-  w.pos = 0;
-  check(lookahead_rows(w) == kEarlyPrefetchCap, "at most kEarlyPrefetchCap rows");
-  w.pos = w.n;
-  check(lookahead_rows(w) == 0, "nothing at the prompt's end");
-  w.pos = w.n + 5;
-  check(lookahead_rows(w) == 0, "nothing past the prompt's end");
-
-  // An explicit chunk: the next pass, cut at the cut it stops at.
-  PassWindow e;
-  e.n = 100;
-  e.unified = true;
-  e.explicit_chunk = 32;
-  e.cuts = no_cuts;
-  check(lookahead_rows(e) == 32, "explicit chunk: one pass");
-  e.pos = 96;
-  check(lookahead_rows(e) == 4, "explicit chunk: the last pass's rows");
-  e.pos = 0;
-  e.align = 16;
-  e.explicit_chunk = 40;
-  check(lookahead_rows(e) == 32, "explicit chunk aligned down (40 at 16: 32)");
-  e.explicit_chunk = 8;
-  check(lookahead_rows(e) == 16, "explicit chunk below the alignment: one aligned block");
-  e.align = 1;
-  e.explicit_chunk = 64;
-  e.cuts = cuts;
-  e.cut = 0;
-  check(lookahead_rows(e) == 24, "align 1: a pass crosses no cut");
-  e.align = 8;
-  check(lookahead_rows(e) == 56, "align > 1: a pass may cross the next cut, never a second");
-  e.pos = 24;
-  e.cut = 1;
-  check(lookahead_rows(e) == 64, "align > 1 past the last cut but one: the chunk");
-  e.planned_next_rows = 40;
-  check(lookahead_rows(e) == 40, "the unified schedule's next pass where it has one");
-  e.unified = false;
-  check(lookahead_rows(e) == 64, "outside the unified loop the schedule is not read");
-  e.active_chunk = 16;
-  check(lookahead_rows(e) == 16, "outside the unified loop: at most the engine's chunk");
-}
-
-// ---- 2. the requests ----------------------------------------------------------------------------------------------
+// ---- 1. the requests ----------------------------------------------------------------------------------------------
 
 struct Recorded {
   uint32_t flags = 0;
@@ -138,7 +78,6 @@ void test_requests() {
   input_prep::prefetch_vision(&api, nullptr);
   input_prep::prefetch_prompt_tables(&api, nullptr, seq, prompt, 0, 8);
   input_prep::prefetch_prompt_tables(&api, m, nullptr, prompt, 0, 8);
-  input_prep::prefetch_prompt_tables(&api, m, seq, prompt, 0, 0);
   input_prep::prefetch_prompt_tables(&api, m, seq, prompt, 40, 8);
   input_prep::prefetch_prompt_tables(&api, m, seq, prompt, -1, 8);
   check(g_fake.empty(), "no model, no session, no rows: nothing asked");
@@ -168,9 +107,18 @@ void test_requests() {
               c.prev == std::vector<int32_t>(prompt.begin() + 22, prompt.begin() + 30),
           "at 30: rows clipped at the prompt's end, the 8 tokens before it");
   }
+
+  g_fake.clear();
+  prompt.resize(200000, 7);
+  input_prep::prefetch_prompt_tables(&api, m, seq, prompt, 0, 0);
+  input_prep::prefetch_prompt_tables(&api, m, seq, prompt, 199000, 0);
+  input_prep::prefetch_prompt_tables(&api, m, seq, prompt, 0, 100000);
+  check(g_fake.size() == 3 && g_fake[0].tokens.size() == size_t(input_prep::kEarlyPrefetchCap) &&
+            g_fake[1].tokens.size() == 1000 && g_fake[2].tokens.size() == size_t(input_prep::kEarlyPrefetchCap),
+        "automatic passes: on to the prompt's end; kEarlyPrefetchCap rows at most, whatever the chunk");
 }
 
-// ---- 3. the offer ---------------------------------------------------------------------------------------------------
+// ---- 2. the offer ---------------------------------------------------------------------------------------------------
 
 void test_offer() {
   using interfaces::PrefetchOffer;
@@ -200,7 +148,7 @@ void test_offer() {
   static_assert(uint8_t(interfaces::PrefetchCover::kFull) == 2 && uint8_t(interfaces::PrefetchIoStatus::kFailed) == 3);
 }
 
-// ---- 4. on the tiny VLM ---------------------------------------------------------------------------------------------
+// ---- 3. on the tiny VLM ---------------------------------------------------------------------------------------------
 
 struct Event {
   enum Kind { kPrefetch, kEncodeVision, kEnterPrefill, kPrefill, kPrefillEx } kind = kPrefetch;
@@ -485,7 +433,6 @@ int main(int argc, char** argv) {
   }
   const std::string backend = argc == 3 ? argv[2] : "cpu_ref";
   if (backend == "cpu_ref") {
-    test_lookahead_rows();
     test_requests();
     test_offer();
   }

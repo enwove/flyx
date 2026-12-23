@@ -599,7 +599,7 @@ void test_schedule_epoch() {
   CHECK(sched.next(&p) && p.pos == 3000 && p.rows == 4096 && p.index == 0);
 }
 
-// ---- The unified prefill's own split before it was shared (Generation::unified_prepare_prefill_pass): its pass
+// ---- The unified prefill's own split before it was shared (Generation::next_prefill_pass): its pass
 // widths at the solve, and each pass's crossed cut at execution, with the fresh prefill's long passes (FreshPasses).
 // The shared split must give the same passes.
 struct OldPass {

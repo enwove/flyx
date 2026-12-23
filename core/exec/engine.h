@@ -396,8 +396,8 @@ class Engine {
   // Bench applies a width to a single sequential request. Restore the previous width even if lowering fails.
   bool apply_per_request_prefill_chunk(int rows, std::string* err);
   bool restore_prefill_chunk(int saved_rows, std::string* err);
-  // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
-  // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
+  // The load's own pass size, under any width a request asked for since: where a prompt's passes end in a pass of a
+  // round's rows or fewer (a round's bits, numerics.md: K) goes by it, however wide the passes are.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
   // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), bounded by the
   // opened backend model's pass-by-pass launch limit (flyx_backend_abilities::prefill_launch_rows) once open.
@@ -415,17 +415,10 @@ class Engine {
     }
     return cap;
   }
-  // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
-  int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
   // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
-  // The prefill plan, pass width and pass ends `s` runs off the unified loop (a backend without resource plans): the
-  // load's plan at the session's own pass rows.
-  flyx_plan* active_prefill_plan(const Session& s) const;
-  int active_prefill_chunk(const Session& s) const;
-  int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
@@ -697,7 +690,7 @@ class Engine {
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
   mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
-  int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
+  int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }

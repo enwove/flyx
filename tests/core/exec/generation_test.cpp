@@ -1276,7 +1276,6 @@ int hook_unaligned_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t 
   if (rc == 0) g_unaligned_pos += n;
   return rc;
 }
-// The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
 int hook_unaligned_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
   const int rc = g_cpu->prefill_ex(p, s, in, g);
   if (rc == 0) g_unaligned_pos += in->n;
@@ -1445,6 +1444,9 @@ int kept_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const f
   k.snap = boundary >= from && boundary < from + n ? boundary : -1;
   return 0;
 }
+int kept_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  return kept_prefill(p, s, in->tokens, in->n, g);  // the prompts here are text
+}
 int kept_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   g_kept.seqs[s].snap = -1;  // rounds write the round slots
   return g_cpu->launch(p, s, g);
@@ -1533,7 +1535,7 @@ void test_kept_inside_pass_restart(const char* model, const flyx_backend_api* cp
   delegated.prefill_align = kept_align;
   delegated.prefill_snapshot = kept_prefill_snapshot;
   delegated.prefill = kept_prefill;
-  delegated.prefill_ex = nullptr;
+  delegated.prefill_ex = kept_prefill_ex;
   delegated.launch = kept_launch;
   delegated.launch_batch = nullptr;
   delegated.read = kept_read;
@@ -1944,11 +1946,10 @@ void test_unified_pass_completion(const char* model, const flyx_backend_api* cpu
   }
 }
 
-// The passes a prompt takes and where it is cut (Generation::prefill, Engine::prefill_end):
+// The passes a prompt takes and where it is cut (Generation::next_prefill_pass):
 // 1. a prompt without a cut takes the engine's own pass width: seq_limits is not called, and its max_rows caps nothing;
 // 2. a prompt that crosses a cut on an aligned backend still submits whole passes, seq_limits governing only what
-//    snapshot stays restorable (max_snap_lag);
-// 3. a narrower sequence on a widened base grid keeps that grid (the loan path too).
+//    snapshot stays restorable (max_snap_lag).
 std::vector<int32_t> g_pass_prefill_rows;
 int g_pass_seq_limits_calls = 0;
 int32_t g_pass_seq_max_rows = 8;
@@ -1972,7 +1973,6 @@ int pass_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n, cons
   g_pass_prefill_rows.push_back(n);
   return g_prefill_cpu->prefill(p, s, toks, n, gp);
 }
-// The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
 int pass_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
   g_pass_prefill_rows.push_back(in->n);
   return g_prefill_cpu->prefill_ex(p, s, in, gp);
@@ -2032,13 +2032,7 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   check(g_pass_seq_limits_calls == 0,
         "a prompt without a cut never calls seq_limits on every pass");
 
-  // Part 2: a narrower pass cap (most=16) on Engine::prefill_end keeps the
-  // base grid.
-  check(engine.prefill_end(0, 40, 40, 16) == 16 && engine.prefill_end(0, 40, 40, 32) == 32 &&
-            engine.prefill_end(0, 40, 40, 0) == 32,
-        "Engine::prefill_end keeps the base grid under a narrower cap");
-
-  // Part 3: Cut inside pass with aligned backend (n=24, align=16, cut=16 ->
+  // Part 2: Cut inside pass with aligned backend (n=24, align=16, cut=16 ->
   // end/align*align == 16 == c): seq_limits governs only snapshot retention
   // (max_snap_lag), still submitting the full 24-row pass!
   g_pass_align = 16;
@@ -2101,10 +2095,9 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   flyx_test_delegate(nullptr);
 }
 
-// ABI 112 flyx_prefill_input::return_to_decode, as Generation::prefill submits each text pass: only the prompt's last
-// pass says the plan returns to decode after it (prefill_only's too, which does not sample), every earlier pass, a
-// pass of a request cancelled or failed before its end, and the engine's own probes at load say not; the unified
-// path's passes give the same tokens through prefill_ex as through prefill().
+// flyx_prefill_input::return_to_decode, as Generation::prefill submits each pass: only the prompt's last pass says the
+// plan returns to decode after it (prefill_only's too, which does not sample), every earlier pass, a pass of a request
+// cancelled or failed before its end, and the engine's own probes at load say not.
 struct ReturnPass {
   int32_t rows = 0;
   int32_t return_to_decode = -1;  // -1: submitted through prefill(), which carries no flag
@@ -2192,7 +2185,6 @@ void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_
   };
 
   // 1. A 100-token prompt in passes of 32 rows at most: one flag, on the last pass, which samples.
-  std::vector<int32_t> via_ex;
   {
     Session s(&engine);
     check(s.init(&err), "return_to_decode: session init: " + err);
@@ -2201,7 +2193,7 @@ void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_
     rq.max_new_tokens = 4;
     rq.ignore_eos = true;
     GenerateResult res;
-    check(run(s, rq, &res, &via_ex) == 0, "return_to_decode: 3+ pass prompt generates");
+    check(run(s, rq, &res, nullptr) == 0, "return_to_decode: 3+ pass prompt generates");
     check(g_rtd_passes.size() >= 3 && rtd_last_only(),
           "return_to_decode: only the last of 3+ passes returns to decode " + rtd_trace());
     check(!g_rtd_passes.empty() && g_rtd_passes.back().sample &&
@@ -2266,30 +2258,37 @@ void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_
     check(rc_after == 0 && g_rtd_passes.size() >= 3 && rtd_last_only(),
           "return_to_decode: the request after a failure flags its last pass alone " + rtd_trace());
   }
-  // 5. The same prompt through prefill() (a text-only backend: no prefill_ex) gives the same tokens.
+
+  // 5. A load without resource plans solves and publishes nothing: the same passes, boundaries and tokens.
   {
-    auto text_only = delegated;
-    text_only.prefill_ex = nullptr;
-    flyx_test_delegate(&text_only);
-    Engine plain;
-    if (!plain.load(model, eo, &err)) {
-      check(false, "return_to_decode: load text-only engine: " + err);
-    } else {
-      Session s(&plain);
-      check(s.init(&err), "return_to_decode: text-only session init: " + err);
-      GenerateRequest rq;
-      rq.prompt = prompt_of(100, 1);
-      rq.max_new_tokens = 4;
-      rq.ignore_eos = true;
+    GenerateRequest rq;
+    rq.prompt = prompt_of(150, 6);
+    rq.checkpoints = {41, 90};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    auto passes = [&](Engine& e, std::vector<int32_t>* tokens) {
+      Session s(&e);
+      check(s.init(&err), "return_to_decode: session for a prompt with boundaries: " + err);
       GenerateResult res;
-      std::vector<int32_t> via_prefill;
-      check(run(s, rq, &res, &via_prefill) == 0, "return_to_decode: text-only engine generates");
-      check(!g_rtd_passes.empty() && std::all_of(g_rtd_passes.begin(), g_rtd_passes.end(),
-                                                 [](const ReturnPass& r) { return r.return_to_decode < 0; }),
-            "return_to_decode: a text-only backend's passes go through prefill() " + rtd_trace());
-      check(!via_ex.empty() && via_prefill == via_ex,
-            "return_to_decode: prefill_ex and prefill() passes give the same tokens");
-    }
+      check(run(s, rq, &res, tokens) == 0, "return_to_decode: a prompt with boundaries generates");
+      return rtd_trace();
+    };
+    std::vector<int32_t> planned_tokens, fixed_tokens;
+    const std::string planned = passes(engine, &planned_tokens);
+    auto fixed = delegated;
+    fixed.reserve_resources = nullptr;
+    fixed.place_weights = nullptr;
+    fixed.enter_prefill = nullptr;
+    fixed.enter_decode = nullptr;
+    flyx_test_delegate(&fixed);
+    Engine plain;
+    check(plain.load(model, eo, &err), "return_to_decode: load without resource plans: " + err);
+    check(!plain.unified_loop_available(), "return_to_decode: a load without resource plans runs no unified loop");
+    const std::string unplanned = passes(plain, &fixed_tokens);
+    check(g_rtd_passes.size() >= 5 && rtd_last_only() && unplanned == planned && fixed_tokens == planned_tokens &&
+              fixed_tokens.size() == 4,
+          "return_to_decode: without resource plans the same passes and tokens (" + unplanned + ", planned " +
+              planned + ")");
   }
 
   g_rtd_cpu = nullptr;
@@ -2542,7 +2541,8 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
   };
 
   // 1. Multi-pass unified prefill (100 tokens, chunk 32 -> 4 passes, each longer than a round's rows): each pass calls
-  //    prefetch_inputs before enter_prefill and prefill_ex with exact (pos, tokens, n, prev_tokens, n_prev).
+  //    prefetch_inputs before enter_prefill and prefill_ex with exact (pos, tokens, n, prev_tokens, n_prev), a chunk's
+  //    rows from the pass's start however many the pass takes.
   const std::vector<int32_t> p100 = prompt_of(100, 7);
   std::vector<int32_t> toks_with_hook;
   {
@@ -2578,7 +2578,7 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
     check(order_ok && saw_enter_prefill && pass_execs == 4 && prefetches.size() == 4,
           "early_prefill_prefetch: prefetch_inputs fires strictly before enter_prefill and prefill_ex on all 4 passes");
     const int32_t want_pos[4] = {0, 32, 64, 83};
-    const int32_t want_n[4] = {32, 32, 19, 17};
+    const int32_t want_n[4] = {32, 32, 32, 17};
     for (size_t i = 0; i < 4 && i < prefetches.size(); ++i) {
       const auto& pf = prefetches[i];
       const int32_t pos = want_pos[i], n = want_n[i];
