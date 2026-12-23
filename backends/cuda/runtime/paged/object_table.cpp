@@ -1036,29 +1036,29 @@ void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<Pinne
 size_t ObjectTable::reclaim_interior_free_granules(HostSpanArena& arena, size_t need_bytes, VmmStats* stats) noexcept {
   if (!arena.pool || need_bytes == 0 || arena.backed_bytes == 0) return 0;
   const size_t gran = arena.granule;
-  size_t reclaimed = 0;
-  const auto& free_map = arena.pool->free_spans();
-  if (arena.tier == HostTier::pinned) {
-    VmmGranuleBacking vb{&host_pool_, arena.va_base, &arena.pinned_handles, &arena.backed_bytes, /*cpu_access=*/true,
-                         nullptr, &arena.pending_access_granules};
-    for (const auto& [lo, len] : free_map) {
-      if (reclaimed >= need_bytes) break;
-      const size_t g_lo = (lo + gran - 1) / gran;
-      const size_t g_hi = (lo + len) / gran;
-      const size_t rem = need_bytes == std::numeric_limits<size_t>::max() ? need_bytes : (need_bytes - reclaimed);
-      reclaimed += vmm_unmap_range(vb, g_lo, g_hi, stats, /*strict=*/false, "reclaiming pinned host span granule", rem);
-    }
-    return reclaimed;
-  }
-
+  const bool pinned = arena.tier == HostTier::pinned;
+  VmmGranuleBacking vb{&host_pool_, arena.va_base, &arena.pinned_handles, &arena.backed_bytes, /*cpu_access=*/true,
+                       nullptr, &arena.pending_access_granules};
   PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(arena.va_base), &arena.pageable_committed,
                             &arena.pageable_ws_locked, &arena.backed_bytes};
-  for (const auto& [lo, len] : free_map) {
-    if (reclaimed >= need_bytes) break;
-    const size_t g_lo = (lo + gran - 1) / gran;
-    const size_t g_hi = (lo + len) / gran;
-    const size_t rem = need_bytes == std::numeric_limits<size_t>::max() ? need_bytes : (need_bytes - reclaimed);
-    reclaimed += pageable_decommit_range(pb, g_lo, g_hi, rem);
+  // The highest free granules first.  Persistent spans take the lowest free span that fits, so what is given back is
+  // what the allocator reaches for last, and the spans that follow land on granules still backed: an expert swap's
+  // evicted copies take the pinned memory the last trim kept, not the granules it unmapped and released.
+  size_t reclaimed = 0;
+  const auto& free_map = arena.pool->free_spans();
+  for (auto it = free_map.rbegin(); it != free_map.rend() && reclaimed < need_bytes; ++it) {
+    const size_t g_lo = (it->first + gran - 1) / gran;
+    size_t g_hi = (it->first + it->second) / gran;
+    while (g_hi > g_lo && reclaimed < need_bytes) {
+      const size_t want_g = need_bytes == std::numeric_limits<size_t>::max()
+                                ? g_hi - g_lo
+                                : std::min(g_hi - g_lo, (need_bytes - reclaimed + gran - 1) / gran);
+      const size_t from = g_hi - want_g;
+      reclaimed += pinned ? vmm_unmap_range(vb, from, g_hi, stats, /*strict=*/false,
+                                            "reclaiming pinned host span granule")
+                          : pageable_decommit_range(pb, from, g_hi);
+      g_hi = from;
+    }
   }
   return reclaimed;
 }

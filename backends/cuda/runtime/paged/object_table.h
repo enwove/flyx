@@ -273,7 +273,7 @@ class ObjectTable {
 
   // Explicit budget/reclaim controls on the two unified HostSpanPools (pinned & pageable):
   // - trim_host_span_pool: unmaps empty top chunks via HostSpanPool::trim_to(), then reclaims whole interior free
-  //   granules only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
+  //   granules, the highest first, only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
   // - reclaim_host_span_pool: reclaims up to `need_bytes` of idle backed granules (used by the pinned PagePool's
   //   reclaim callback too).
   size_t trim_host_span_pool(HostTier tier, size_t target_backed_bytes, VmmStats* stats = nullptr) noexcept;

@@ -8663,6 +8663,118 @@ static void test_decode_publish_keeps_the_prompts_arena() {
   rt.clear();
 }
 
+// A decode publish that swaps experts (single copies, pinned on the host while off the device), after a trim gave back
+// part of the idle pinned memory (as the one after a prompt does): the evicted experts' host copies land on the pinned
+// granules the trim kept, the promoted ones in the device slots the evicted ones leave.  No page is created or
+// released, none mapped or unmapped: the trim gave back the free granules the span allocator reaches for last.
+static void test_expert_swap_publish_reuses_the_swapped_memory() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  constexpr int kSwap = 6;            // experts evicted, and as many promoted
+  constexpr int kExperts = 3 * kSwap;  // [0, kSwap) stay on the device, [kSwap, 2 kSwap) leave it, the rest come in
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+  const size_t e_b = 3 * g - (size_t(64) << 10);
+  ResourceManifest m;
+  std::vector<int> ex;
+  for (int e = 0; e < kExperts; ++e) {
+    ResourceObject o;
+    o.name = "e" + std::to_string(e);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = e;
+    o.expert_first = uint32_t(e);
+    o.expert_count = 1;
+    o.bytes = e_b;
+    o.key = default_object_key(o.kind, o.owner, e);
+    ex.push_back(m.add_object(o));
+  }
+  m.visits = 1;
+  ResourceStep st;
+  st.kind = StepKind::layer;
+  st.name = "L0";
+  st.physical_layer = 0;
+  st.rows = 1;
+  for (const auto& o : m.objects) st.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(st);
+
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 1;
+  WalkPlan wp_load = floor_plan(m);
+  place_flat(rt, flatten_resource_plan(m, walk(m, wp_load), req, 0, nullptr, &wp_load));
+  std::vector<int> tids;
+  std::vector<std::vector<uint8_t>> want;
+  for (const auto& o : m.objects) {  // pinned host copies, packed in expert order
+    const int t = rt.find_object_by_key(o.key);
+    tids.push_back(t);
+    rt.objects().ensure_host_backing_range(t, 0, e_b, HostTier::pinned);
+    want.emplace_back(e_b);
+    for (size_t i = 0; i < e_b; ++i) want.back()[i] = uint8_t(size_t(o.id) * 41 + i * 13 + (i >> 9));
+    std::memcpy(rt.objects().get(t).host_ptr(), want.back().data(), e_b);
+    rt.objects().add_host_valid_range(t, 0, e_b);
+  }
+
+  // `on_device` on the device, the others pinned on the host.
+  PoolLayout layout;
+  req.phase = ManifestPhase::decode;
+  auto decode_plan = [&](const std::vector<int>& on_device) {
+    WalkPlan wp = floor_plan(m);
+    wp.keep.assign(m.objects.size(), Keep::host_read);
+    wp.ownership.assign(m.objects.size(), OwnershipPolicy::single_copy);
+    wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    PoolLayoutRequest lreq;
+    for (int e : on_device) {
+      wp.keep[size_t(ex[size_t(e)])] = Keep::resident;
+      wp.host_tier[size_t(ex[size_t(e)])] = int8_t(FLYX_RES_HOST_NONE);
+      lreq.objects.push_back(ex[size_t(e)]);
+    }
+    layout = layout.slots.empty() ? build_pool_layout(m, lreq)
+                                  : update_pool_layout(m, lreq, &layout, rt.stream_arena_mapped_bytes());
+    EXPECT(layout.valid);
+    return flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp, nullptr, &layout);
+  };
+  auto experts = [](int lo, int hi) {
+    std::vector<int> v;
+    for (int e = lo; e < hi; ++e) v.push_back(e);
+    return v;
+  };
+  auto device_holds = [&](int e) {
+    std::vector<uint8_t> b(e_b);
+    CK(cudaMemcpy(b.data(), rt.resident_device_ptr(tids[size_t(e)]), e_b, cudaMemcpyDeviceToHost));
+    return b == want[size_t(e)];
+  };
+  auto host_holds = [&](int e) {
+    const auto& rec = rt.objects().get(tids[size_t(e)]);
+    return rec.host_tier == HostTier::pinned && rec.host_range_valid(0, e_b) &&
+           std::memcmp(rec.host_ptr(), want[size_t(e)].data(), e_b) == 0;
+  };
+
+  // The first 2 kSwap experts come to the device: their pinned memory, at the bottom of the pool, is idle.
+  publish_flat(rt, decode_plan(experts(0, 2 * kSwap)));
+  for (int e = 0; e < 2 * kSwap; ++e) EXPECT(device_holds(e) && !rt.objects().get(tids[size_t(e)]).has_host_backing());
+  // A trim keeps the granules kSwap experts' copies take idle and gives the rest back.
+  const size_t backed_before_trim = rt.objects().pinned_span_mapped_bytes();
+  rt.trim_host_pool_reclaiming(vmm::round_up(kSwap * e_b, g));
+  const size_t backed = rt.objects().pinned_span_mapped_bytes();
+  const size_t created = rt.host_pool().created_bytes();
+  EXPECT(backed < backed_before_trim);
+
+  // The swap: [kSwap, 2 kSwap) leave the device, [2 kSwap, 3 kSwap) come in.
+  rt.reset_load_vmm_stats();
+  std::vector<int> after = experts(0, kSwap);
+  for (int e : experts(2 * kSwap, kExperts)) after.push_back(e);
+  publish_flat(rt, decode_plan(after), false, std::numeric_limits<size_t>::max(),
+               created + rt.transfer_engine().total_accounted_pinned_bytes());
+  const VmmStats s = rt.load_vmm_stats();
+  EXPECT(rt.last_load_diag().retire_count == size_t(kSwap) && rt.last_load_diag().stepc_count == size_t(kSwap));
+  EXPECT(s.create_calls == 0 && s.release_calls == 0);
+  EXPECT(s.map_calls == 0 && s.unmap_calls == 0 && s.access_calls == 0);
+  EXPECT(rt.host_pool().created_bytes() == created && rt.objects().pinned_span_mapped_bytes() == backed);
+  for (int e = 0; e < kExperts; ++e) EXPECT(e < kSwap || e >= 2 * kSwap ? device_holds(e) : host_holds(e));
+  rt.clear();
+}
+
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
 // single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
 // codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
@@ -11436,6 +11548,7 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
+  run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",
