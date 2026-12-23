@@ -903,7 +903,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   size_t ws_locked_total = 0;
   if (pageable_total > 0) {
     const size_t rem_pinned_need =
-        rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
+        rt.plan_pinned_peak_bytes() > pinned_total ? (rt.plan_pinned_peak_bytes() - pinned_total) : 0;
     const size_t lock_budget = pageable_ws_lock_budget(pageable_total, sample_process_memory(), rem_pinned_need);
     if (lock_budget > 0) ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     rt.transfer_engine().ensure_wc_ring();

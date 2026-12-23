@@ -473,6 +473,7 @@ void PlanAllocator::clear() {
   last_decode_resident_keys_.clear();
   expert_cache_live_layers_.clear();
   stage_ring_bytes_ = 0;
+  session_pinned_peak_bytes_ = 0;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -1121,6 +1122,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     }
     cplan.device_budget_bytes -= entry->peaks.pageable_stage_bytes;
   }
+  // The pinned room another plan of the session needs past this one's (a long prompt's host copies and stage ring
+  // through the decode after it) stays mapped while this plan's budgets hold it: its pinned peak says so, and the
+  // backend keeps what the published peak names.
+  const std::optional<plan::PrefillBudgets>& kept_budgets = p.phase == 1 ? req.decode_budgets : prefetched_budget;
+  out.kept_pinned_bytes =
+      plan::kept_pinned_bytes(entry->peaks.host_peak_bytes, entry->peaks.private_pageable_bytes,
+                              session_pinned_peak_bytes_, kept_budgets.value_or(plan::PrefillBudgets{}));
+  cplan.pinned_peak_bytes += out.kept_pinned_bytes;
   std::vector<uint8_t> live_host_tier;
   if (cplan.n_objects > 0) {
     live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));
@@ -1331,6 +1340,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_recheck_ = p.phase == 0;
   if (p.phase == 0) stage_ring_bytes_ = next_peaks.stage_ring_bytes;
+  session_pinned_peak_bytes_ = std::max(session_pinned_peak_bytes_, next_peaks.host_peak_bytes);
   active_peaks_ = std::move(next_peaks);
   if (!layers_same) active_layers_.swap(next_layers);
   active_weights_ = std::move(next_weights);

@@ -64,6 +64,7 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   if (plan && plan->phase == 1 && state.budgets.device_bytes > 0) {
     areq.device_budget_ceiling_bytes = state.budgets.device_bytes;
   }
+  if (plan && plan->phase == 1) areq.decode_budgets = state.decode_budgets;
   return areq;
 }
 

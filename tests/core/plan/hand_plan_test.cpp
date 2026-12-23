@@ -680,6 +680,23 @@ void prefill_budgets_and_reserve_fit() {
   keep_in.ram_keep_bytes = std::numeric_limits<uint64_t>::max();
   check(plan::compute_prefill_budgets(keep_in).ram_bytes == 1, "a saturated keep never wraps into room");
 
+  // The pinned room a plan keeps past its own peak: the session's largest peak past it, within its pinned budget and,
+  // beside its own pinned and private pageable bytes, its RAM budget; 0 is unchecked.
+  plan::PrefillBudgets kb;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 60, "unchecked budgets keep the session's room past the plan's");
+  check(plan::kept_pinned_bytes(160, 0, 100, kb) == 0 && plan::kept_pinned_bytes(100, 0, 100, kb) == 0,
+        "a plan at or past the session's largest peak keeps nothing past its own");
+  kb.pinned_bytes = 130;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 30, "the pinned budget bounds the kept room");
+  kb.pinned_bytes = 90;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 0, "a plan past its pinned budget keeps nothing");
+  kb.pinned_bytes = 0;
+  kb.ram_bytes = 150;
+  check(plan::kept_pinned_bytes(100, 30, 160, kb) == 20,
+        "the RAM budget bounds the kept room beside the plan's own pinned and private pageable bytes");
+  kb.pinned_bytes = 115;
+  check(plan::kept_pinned_bytes(100, 30, 160, kb) == 15, "the tighter of the two budgets bounds the kept room");
+
   const ResourceManifest m = three_layers();
   plan::WalkPlan wp = plan::floor_plan(m);
   wp.keep = {Keep::streamed, Keep::streamed, Keep::streamed};

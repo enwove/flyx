@@ -64,6 +64,9 @@ struct AllocateRequest {
   // Optional extra ceiling on the published plan's device_budget_bytes (0 = unset; e.g. steady decode device budget
   // at load time so speculative high-zone retention never overshoots committed session VRAM).
   uint64_t device_budget_ceiling_bytes = 0;
+  // A decode bind's steady budgets (its pinned and RAM bytes; unset: unchecked), which bound the pinned bytes it keeps
+  // past its own peak (plan::kept_pinned_bytes).  A prefill bind's own come from budget_for_shape.
+  std::optional<plan::PrefillBudgets> decode_budgets;
   // Only the bound shape changes between passes. All decisions belong to the original immutable solve.
   std::optional<plan::HandPlanShape> pass_shape;
   // The backend may give a decode plan an expert cache (RuntimeStateSnapshot::expert_cache): after such a plan's
@@ -101,6 +104,8 @@ struct PreparedExecution {
   plan::HandPlanShape shape;    // the plan's shape (a projected pass: the shape the caller asked for)
   std::vector<uint64_t> host_read_keys;
   uint32_t out_active_classes_mask = 0;
+  // Pinned bytes the published plan keeps mapped past its own peak (plan::kept_pinned_bytes), in its pinned peak.
+  uint64_t kept_pinned_bytes = 0;
   std::string error;
 };
 
@@ -141,6 +146,9 @@ class PlanAllocator {
   // and the next prompt's walks size their ring with it (RuntimeStateSnapshot::stage_ring_floor_bytes).  invalidate()
   // leaves it, as the backend does.
   uint64_t stage_ring_bytes() const noexcept { return stage_ring_bytes_; }
+  // The largest pinned peak of a plan published since clear() (each plan's own, what it keeps aside): every publish
+  // keeps the pinned room it needs past its own peak mapped while its budgets hold it (plan::kept_pinned_bytes).
+  uint64_t session_pinned_peak_bytes() const noexcept { return session_pinned_peak_bytes_; }
 
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes), which the caller's
   // steady decode budget leaves out: prepare() adds it to a decode pass's device budget, both for the layout's hard
@@ -309,6 +317,7 @@ class PlanAllocator {
   int active_phase_ = -1;
   std::vector<int> expert_cache_live_layers_;  // expert_cache_live_layers()
   uint64_t stage_ring_bytes_ = 0;              // stage_ring_bytes()
+  uint64_t session_pinned_peak_bytes_ = 0;     // session_pinned_peak_bytes()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks

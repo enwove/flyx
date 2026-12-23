@@ -152,6 +152,7 @@ struct MockBackend {
   uint32_t last_phase = 99;
   int32_t last_pull_ahead = -1, last_stage_ahead = -1;
   uint64_t last_device_budget_bytes = 0;
+  uint64_t last_pinned_peak_bytes = 0;
   uint64_t pool_end = 0;
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
@@ -177,6 +178,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->last_pull_ahead = plan->pull_ahead;
   mock->last_stage_ahead = plan->stage_ahead;
   mock->last_device_budget_bytes = plan->device_budget_bytes;
+  mock->last_pinned_peak_bytes = plan->pinned_peak_bytes;
   mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
@@ -1622,6 +1624,50 @@ void test_decode_pool_room_published_to_backend() {
   }
 }
 
+// A decode published after a prompt keeps the prompt's pinned room past its own pinned peak while its steady budgets
+// hold it, and publishes that room in its pinned peak; a later prompt keeps the session's largest peak alike.
+void test_published_pinned_peak_keeps_session_room() {
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xB130);
+  const UnifiedPlan d = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD130);
+  {
+    Fixture f;
+    const PreparedExecution r0 = f.alloc.prepare(f.req(&pf));
+    const uint64_t prompt_peak = f.mock.last_pinned_peak_bytes;
+    CHECK(r0.ok && r0.kept_pinned_bytes == 0 && prompt_peak > 0);
+    CHECK(f.alloc.session_pinned_peak_bytes() == prompt_peak);
+    // Unchecked budgets: the decode keeps all of the prompt's room past its own peak.
+    const PreparedExecution r1 = f.alloc.prepare(f.req(&d));
+    CHECK(r1.ok && f.mock.last_phase == 1u && r1.kept_pinned_bytes > 0);
+    CHECK(f.mock.last_pinned_peak_bytes == prompt_peak);
+    const uint64_t own = prompt_peak - r1.kept_pinned_bytes;
+    CHECK(f.alloc.session_pinned_peak_bytes() == prompt_peak);
+    // A pinned budget with half that room past the decode's own peak keeps half.
+    const uint64_t half = r1.kept_pinned_bytes / 2;
+    f.alloc.invalidate();
+    AllocateRequest r = f.req(&d);
+    r.decode_budgets = PrefillBudgets{};
+    r.decode_budgets->pinned_bytes = own + half;
+    const PreparedExecution r2 = f.alloc.prepare(r);
+    CHECK(r2.ok && r2.kept_pinned_bytes == half && f.mock.last_pinned_peak_bytes == own + half);
+    // A RAM budget with a quarter of the room past the decode's own pinned and private pageable bytes keeps a quarter.
+    const uint64_t quarter = r1.kept_pinned_bytes / 4;
+    f.alloc.invalidate();
+    r.decode_budgets->pinned_bytes = 0;
+    r.decode_budgets->ram_bytes = own + d.walk_result.private_pageable_bytes + quarter;
+    const PreparedExecution r3 = f.alloc.prepare(r);
+    CHECK(r3.ok && r3.kept_pinned_bytes == quarter && f.mock.last_pinned_peak_bytes == own + quarter);
+  }
+  {
+    // clear() forgets the session's peaks: nothing is kept past a decode's own.
+    Fixture f;
+    CHECK(f.alloc.prepare(f.req(&pf)).ok);
+    f.alloc.clear();
+    CHECK(f.alloc.session_pinned_peak_bytes() == 0);
+    const PreparedExecution r1 = f.alloc.prepare(f.req(&d));
+    CHECK(r1.ok && r1.kept_pinned_bytes == 0);
+  }
+}
+
 // Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
 // holes above floor, keeping non-overlapping stationary decode weights at their exact decode offsets instead of
 // cascading a full-pool slide.
@@ -1956,6 +2002,7 @@ int main() {
   test_pool_padding_obeys_live_budget();
   test_decode_pool_room_counts_against_padding();
   test_decode_pool_room_published_to_backend();
+  test_published_pinned_peak_keeps_session_room();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   test_exchange_residents();

@@ -112,7 +112,7 @@ void clear_active_plan(PagedRuntime& rt) {
   (void)rt.table_.trim_host_span_pool(HostTier::pageable, 0);
   rt.executor_.release_stage_ring();
   rt.executor_.clear_high_zone_sources();
-  rt.reserved_host_pool_bytes_ = 0;
+  rt.plan_pinned_peak_bytes_ = 0;
   rt.published_host_peak_bytes_ = 0;
   rt.observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   rt.lists_ = {};
@@ -1655,11 +1655,10 @@ void PhaseSwitch::commit_bindings() {
   rt_.pull_ahead_ = tp_.pull_ahead;
   if (tp_.simulate_pools) rt_.simulated_peak_dev_bytes_ = tp_.peak_dev_bytes;
   const size_t plan_host_peak = size_t(plan_.host_peak_bytes + plan_.host_pageable_peak_bytes);
+  rt_.plan_pinned_peak_bytes_ = size_t(plan_.host_peak_bytes);
   if (plan_.phase == 2u) {
-    rt_.reserved_host_pool_bytes_ = size_t(plan_.host_peak_bytes);
     rt_.published_host_peak_bytes_ = plan_host_peak;
   } else {
-    rt_.reserved_host_pool_bytes_ = std::max(rt_.reserved_host_pool_bytes_, size_t(plan_.host_peak_bytes));
     rt_.published_host_peak_bytes_ = std::max(rt_.published_host_peak_bytes_, plan_host_peak);
   }
   rt_.plan_rows_ = plan_.rows;
@@ -1998,13 +1997,11 @@ void PhaseSwitch::issue_post_commit_copies() {
     const size_t live_weight_pinned = rt_.table_.weight_pinned_host_bytes();
     const size_t desired_pool = std::max(live_weight_pinned + tp_.sim_host_peak,
                                          live_weight_pinned + tp_.pers_host_total + tp_.non_pers_host_peak);
+    // The plan's pinned peak names what it keeps mapped past its own needs (the core prices that room against
+    // making it again): the pool, the stage ring and the transfer buffers stay within it.
     const size_t plan_pin_cap =
         (plan_.host_peak_bytes > 0) ? size_t(plan_.host_peak_bytes) : std::numeric_limits<size_t>::max();
-    const size_t warm_pin_cap =
-        (plan_pin_cap < std::numeric_limits<size_t>::max())
-            ? std::max(plan_pin_cap, rt_.reserved_host_pool_bytes_)
-            : std::numeric_limits<size_t>::max();
-    const size_t tight_pin_cap = std::min(live_pinned_ceiling_, warm_pin_cap);
+    const size_t tight_pin_cap = std::min(live_pinned_ceiling_, plan_pin_cap);
     if (plan_.phase == 0u && tp_.sim_stage_ring_bytes > 0) {
       const size_t cur_ring = rt_.executor_.stage_ring_bytes();
       const bool ring_fits_cap =

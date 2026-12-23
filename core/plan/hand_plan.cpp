@@ -830,6 +830,21 @@ uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64
   return effective_device_reserve(total_vram, gpu_paged, override_bytes, live_reserve_floor);
 }
 
+uint64_t kept_pinned_bytes(uint64_t own_pinned_peak, uint64_t own_private_pageable, uint64_t session_pinned_peak,
+                           const PrefillBudgets& budgets) {
+  if (session_pinned_peak <= own_pinned_peak) return 0;
+  uint64_t kept = session_pinned_peak - own_pinned_peak;
+  const auto room = [](uint64_t budget, uint64_t used) { return budget > used ? budget - used : uint64_t{0}; };
+  if (budgets.pinned_bytes > 0) kept = std::min(kept, room(budgets.pinned_bytes, own_pinned_peak));
+  if (budgets.ram_bytes > 0) {
+    const uint64_t own_ram = own_private_pageable > std::numeric_limits<uint64_t>::max() - own_pinned_peak
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : own_pinned_peak + own_private_pageable;
+    kept = std::min(kept, room(budgets.ram_bytes, own_ram));
+  }
+  return kept;
+}
+
 uint64_t synced_steady_decode_device_bytes(uint64_t frozen_device_bytes, uint64_t post_device_bytes) {
   return post_device_bytes > 0 ? post_device_bytes : frozen_device_bytes;
 }

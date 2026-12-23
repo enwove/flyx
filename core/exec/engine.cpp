@@ -2592,6 +2592,7 @@ exec::AllocateRequest Engine::load_allocate_request(const plan::UnifiedPlan& pla
   request.work = work;
   request.include_lent_in_arena = plan.phase == 0;
   if (steady_decode_budgets_) request.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
+  if (plan.phase == 1 && steady_decode_budgets_) request.decode_budgets = *steady_decode_budgets_;
   request.active_classes_mask = resource_active_classes_mask_;
   request.vmm_cost = resource_vmm_cost_;
   if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)

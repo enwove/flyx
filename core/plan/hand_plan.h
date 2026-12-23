@@ -173,6 +173,15 @@ uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64
 // Computes real load-time device, pinned, and private host RAM budgets from live backend/OS observations.
 PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& inputs);
 
+// The pinned bytes a published plan keeps mapped past its own pinned peak: what the session's largest published pinned
+// peak (a long prompt's host copies and stage ring) needs past `own_pinned_peak`, as far as it fits the plan's pinned
+// budget (the backend's pinned cap, its map count included) and, beside the plan's own pinned peak and private pageable
+// bytes, its RAM budget (a budget of 0 is unchecked).  Holding that room costs the plan nothing: its own tiers were
+// solved within the same budget and come first.  Giving it back costs the next such pass the page locking and mapping
+// of every granule again and this one their unmapping, so whatever fits is kept.
+uint64_t kept_pinned_bytes(uint64_t own_pinned_peak, uint64_t own_private_pageable, uint64_t session_pinned_peak,
+                           const PrefillBudgets& budgets);
+
 // Steady device budget to keep after a publish: a known post-publish budget replaces the frozen one, including
 // 1 (compute_prefill_budgets' known no-room value); only 0 (unknown) keeps the frozen budget.
 uint64_t synced_steady_decode_device_bytes(uint64_t frozen_device_bytes, uint64_t post_device_bytes);

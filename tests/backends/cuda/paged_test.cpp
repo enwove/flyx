@@ -8178,7 +8178,7 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   m.steps.push_back(s0);
   m.visits = 1;
 
-  // Phase 0: 4 pinned streamed experts -> warms reserved_host_pool_bytes_ to >= 4*g.
+  // Phase 0: 4 pinned streamed experts, a pool of 6*g.
   WalkPlan wp0 = floor_plan(m);
   wp0.host_pageable = {0, 0, 0, 0};
   const WalkResult wr0 = walk(m, wp0);
@@ -8193,8 +8193,8 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   rt.enter_prefill(*flat0.c_pass());
   EXPECT(rt.host_pool().created_bytes() == 6 * g);
 
-  // Phase 1 decode with smaller plan->pinned_peak_bytes (2*g) and generous live_pinned_ceiling:
-  // must retain all 6*g handles with zero cuMemRelease calls!
+  // Phase 1 decode needing 2*g whose pinned peak keeps the prompt's 6*g (the core's kept room) under a generous
+  // live_pinned_ceiling: all 6*g handles stay, with zero cuMemRelease calls.
   WalkPlan wp1 = floor_plan(m);
   wp1.keep = {Keep::resident, Keep::resident, Keep::host_read, Keep::host_read};
   wp1.host_pageable = {0, 0, 0, 0};
@@ -8204,16 +8204,25 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   req1.phase = ManifestPhase::decode;
   req1.rows = req1.pass_rows = 1;
   FlatResourcePlan flat1 = flatten_resource_plan(m, wr1, req1, 0, nullptr, &wp1);
-  flat1.header.pinned_peak_bytes = 2 * g;
+  flat1.header.pinned_peak_bytes = 6 * g;
   const uint64_t rel_before = rt.load_vmm_stats().release_calls;
   rt.enter_decode(*flat1.c_pass());
   EXPECT(rt.load_vmm_stats().release_calls == rel_before);
   EXPECT(rt.host_pool().created_bytes() == 6 * g);
+  EXPECT(rt.plan_pinned_peak_bytes() == 6 * g);
 
   // Tight live_pinned_ceiling (3*g) must still trim idle handles down to <= 3*g.
   rt.enter_decode(*flat1.c_pass(), /*preserve_resident_kv=*/false, 3 * g);
   EXPECT(rt.host_pool().created_bytes() <= 3 * g);
   EXPECT(rt.transfer_engine().transient_pin_limit() <= 3 * g - rt.host_pool().created_bytes());
+
+  // A decode whose pinned peak keeps nothing past its own 2*g gives the rest back, however much an earlier plan
+  // published: the published peak alone bounds the pool.
+  rt.host_pool().prewarm(6 * g);
+  flat1.header.pinned_peak_bytes = 2 * g;
+  rt.enter_decode(*flat1.c_pass());
+  EXPECT(rt.host_pool().created_bytes() <= 2 * g);
+  EXPECT(rt.plan_pinned_peak_bytes() == 2 * g);
   rt.clear();
 }
 
@@ -8737,7 +8746,8 @@ static void test_expert_swap_publish_reuses_the_swapped_memory() {
   req.phase = ManifestPhase::prefill;
   req.rows = req.pass_rows = 1;
   WalkPlan wp_load = floor_plan(m);
-  place_flat(rt, flatten_resource_plan(m, walk(m, wp_load), req, 0, nullptr, &wp_load));
+  const FlatResourcePlan flat_load = flatten_resource_plan(m, walk(m, wp_load), req, 0, nullptr, &wp_load);
+  place_flat(rt, flat_load);
   std::vector<int> tids;
   std::vector<std::vector<uint8_t>> want;
   for (const auto& o : m.objects) {  // pinned host copies, packed in expert order
@@ -8767,7 +8777,10 @@ static void test_expert_swap_publish_reuses_the_swapped_memory() {
     layout = layout.slots.empty() ? build_pool_layout(m, lreq)
                                   : update_pool_layout(m, lreq, &layout, rt.stream_arena_mapped_bytes());
     EXPECT(layout.valid);
-    return flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp, nullptr, &layout);
+    FlatResourcePlan flat = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp, nullptr, &layout);
+    // The core's kept room: the load's pinned peak stays in the decode's (plan::kept_pinned_bytes, budgets unchecked).
+    flat.header.pinned_peak_bytes = std::max(flat.header.pinned_peak_bytes, flat_load.header.pinned_peak_bytes);
+    return flat;
   };
   auto experts = [](int lo, int hi) {
     std::vector<int> v;
@@ -9819,7 +9832,7 @@ struct SettledModel {
     }
     s.insert(s.end(), {rt.stream_arena_mapped_bytes(), rt.objects().total_mapped_device_bytes(),
                        rt.device_pool().created_bytes(), rt.device_pool().lent_bytes(), rt.simulated_peak_dev_bytes(),
-                       rt.reserved_host_pool_bytes(), rt.shared_pool_prefill_end_bytes(),
+                       rt.plan_pinned_peak_bytes(), rt.shared_pool_prefill_end_bytes(),
                        rt.shared_pool_decode_end_bytes(), rt.shared_pool_prefill_arena_bytes(), rt.plan_phase(),
                        rt.resident_pieces().size(), rt.fixed_resident_pieces().size(),
                        rt.last_decode_resident_holds().size(), rt.workspace_in_arena(), rt.lists().steps.size(),
@@ -11633,7 +11646,9 @@ static void test_post_bind_single_copy_host_pool_reclaim() {
   ManifestRequest req_dec{};
   req_dec.phase = ManifestPhase::decode;
   req_dec.rows = req_dec.pass_rows = 1;
-  const FlatResourcePlan flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  FlatResourcePlan flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  // The core's kept room: the load's 5 * g stay in the decode's pinned peak (plan::kept_pinned_bytes).
+  flat_dec.header.pinned_peak_bytes = std::max(flat_dec.header.pinned_peak_bytes, flat_load.header.pinned_peak_bytes);
   publish_flat(rt, flat_dec);
 
   // Simulate bind_active_class_objects() populating w_single on device and releasing its host span.

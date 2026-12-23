@@ -1794,7 +1794,8 @@ typedef struct {
   uint64_t carried_prefill_bytes;     /* the arena's first bytes, for the carried prefill buffers */
   uint64_t max_workspace_bytes;
   uint64_t held_peak_bytes;           /* core's walk device held peak */
-  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
+  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak, with the pinned room the plan keeps for the
+                                       * session's other passes: the backend keeps its pinned host pool within it */
   uint64_t pageable_peak_bytes;       /* core's walk pageable host peak */
   uint64_t stage_ring_bytes;          /* core's pinned staging ring capacity */
   uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */

@@ -231,7 +231,9 @@ class PagedRuntime {
     if (keep != kNoDecodeDeviceTrim && dev_pool_.free_bytes() > keep) dev_pool_.trim(keep, &load_vmm_stats_);
   }
   size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
-  size_t reserved_host_pool_bytes() const { return reserved_host_pool_bytes_; }
+  // The bound plan's pinned peak: what it holds pinned, the room it keeps past its own peak included (the core's
+  // plan::kept_pinned_bytes); a publish keeps its host pool mapped up to it.
+  size_t plan_pinned_peak_bytes() const { return plan_pinned_peak_bytes_; }
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
@@ -460,7 +462,7 @@ class PagedRuntime {
   std::map<std::pair<int, size_t>, size_t> direct_span_held_end_;  // (object id, base offset) -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   size_t simulated_peak_dev_bytes_ = 0;
-  size_t reserved_host_pool_bytes_ = 0;
+  size_t plan_pinned_peak_bytes_ = 0;
   size_t published_host_peak_bytes_ = 0;  // the largest pinned + pageable peak of a plan published since the load
   static constexpr size_t kNoDecodeDeviceTrim = std::numeric_limits<size_t>::max();
   size_t decode_device_keep_ = kNoDecodeDeviceTrim;  // the idle device bytes the bound decode plan keeps once its bind
