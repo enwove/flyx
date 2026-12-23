@@ -96,6 +96,32 @@ void test_levels() {
     check(r.kl > 0 && r.measured_ctx > 0 && r.verified_ctx >= 0 && !r.model.arch.empty(), "a record is a measurement");
 }
 
+// Prompt passes' attention inputs in e4m3: allowed by the records of them over the K/V setup taken, which say nothing of
+// the K/V setup itself, their loss counted from the model's own format with the backend's rounding.
+void test_prompt_e4m3() {
+  const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
+  const std::vector<PrecisionRecord> records = {
+      {kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
+      {kModel, kFp8, 0.032, 0.008, kFull, 0, "code", true},
+      {kModel, kFp8, 0.002, 0.002, kFull, kFull, "prose"},
+      {kModel, kFp8, 0.006, 0.002, kFull, 0, "prose", true}};
+  const PrecisionVerdict a = prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, records);
+  check(a.allowed && a.why.find("0.0180 more than FP8 K/V on code") != std::string::npos,
+        "aggressive: 0.018 over FP8 read with the backend's rounding, the larger text's");
+  check(!prompt_e4m3_precision(kD, kModel, kFp8, kFp8, 1024, records).allowed, "default: not verified");
+  check(!prompt_e4m3_precision(kA, kModel, kNvfp4, kFp8, 1024, records).allowed, "over other K/V: not measured");
+  check(!kv_precision(kA, kModel, kNvfp4, kFp8, 1024, records).allowed &&
+            kv_precision(kA, kModel, kFp8, kFp8, 1024, records).why.find("e4m3") == std::string::npos,
+        "a K/V setup's own verdict reads no record of e4m3 prompts");
+  const std::vector<PrecisionRecord> worse = {{kModel, kFp8, 0.002, 0.002, kFull, kFull, "code"},
+                                              {kModel, kFp8, 0.035, 0.002, kFull, 0, "code", true}};
+  check(!prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, worse).allowed, "aggressive's is under 0.03");
+  const ModelShape qwen38{"qwen35", 5120};
+  check(prompt_e4m3_precision(kD, qwen38, kFp8, kFp8, 262144).allowed &&
+            !prompt_e4m3_precision(kA, qwen38, kNvfp4, kFp8, 262144).allowed,
+        "Qwen3.8-27B's records: e4m3 prompts over FP8 K/V, verified at its whole context");
+}
+
 void test_setups() {
   SetupFacts f = facts();
   check(names(load_setups(f, kVerified)) == "FP8 K/V | binary16 K/V? | NVFP4 K/V", "the least lossy first");
@@ -359,6 +385,7 @@ void test_block_drafters() {
 
 int main() {
   test_levels();
+  test_prompt_e4m3();
   test_setups();
   test_search();
   test_block_drafters();

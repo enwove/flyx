@@ -285,7 +285,8 @@ void bench_attn_round(int argc, char** argv) {
 // Prefill attention of one long prompt in passes of CHUNK rows, ms per pass and in all:
 //   cuda_bench flash [NH NKV TOKENS CHUNK [HD [WINDOW [SUMS]]]]   (16 4 5760 1024 256 0 0 by default)
 // over a binary16 cache, an FP8 one and an NVFP4 one (the two not at head dim 512 nor with a window).
-// WINDOW > 0: a sliding window of that many keys (FlashWindow).  SUMS: KernelOptions::flash_sums.
+// WINDOW > 0: a sliding window of that many keys (FlashWindow).  SUMS: KernelOptions::flash_sums; 8: the FP8 cache on
+// FP8 tensor cores (KernelOptions::flash_fp8).
 // pack (`cuda_bench flash_pack`, the same arguments): the per-head kernel k_flash_prefill for every shape, a query head
 // a block against two of a KV head a block (attention_flash_prefill_cfg, GQA packing), ms each way and whether the two
 // gave the same bits (`-`: a layout the shape or the device does not take).
@@ -296,6 +297,8 @@ void bench_flash(int argc, char** argv, bool pack) {
   const int hd = argc > 6 ? std::atoi(argv[6]) : 256, window = argc > 7 ? std::atoi(argv[7]) : 0;
   const int caches_n = hd > 256 || window > 0 ? 1 : 3;
   g_bench_opts.flash_sums = argc > 8 ? std::atoi(argv[8]) : 0;
+  g_bench_opts.flash_fp8 = g_bench_opts.flash_sums == 8;
+  if (g_bench_opts.flash_fp8) g_bench_opts.flash_sums = 0;
   FlashWindow fw;
   fw.sliding = window;
   // the (query, key) pairs rows [p0, p0 + rows) attend to: causal, within the window

@@ -1273,6 +1273,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
+  plan::PrecisionVerdict prompt_e4m3;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
     if (setup->block_drafters != block_drafters_in) {
       std::swap(model_, other_model);
@@ -1284,6 +1285,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
               : setup->kv.format == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
                                                               : FLYX_KV_16;
     opt_.draft_trees = setup->draft_trees;
+    prompt_e4m3 = plan::prompt_e4m3_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx);
+    prompt_attention_ = prompt_e4m3.allowed ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
     load_kv_geometry_.clear();
     configure_kv(setup->kv.copy);
     std::string why;
@@ -1294,6 +1297,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!loaded) *err = setups.refusal();
   else if (const std::string reason = setups.reason(); !reason.empty())
     log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
+  // A backend option naming how prompt passes round their attention's inputs (flash_fp8) wins over --auto
+  // (flyx_open_options::prompt_attention).
+  const bool prompt_named = !interfaces::backend_opt_get(clean_backend_opts, "flash_fp8").empty();
+  if (loaded && prompt_e4m3.allowed && !prompt_named)
+    log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
+              "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
   if (loaded && !block_drafters_in)
     log::info("flyx: drafter %s left out: it costs the model room on the GPU (naming it with --drafter keeps it)",
               block_drafters_of(*other_model).c_str());
@@ -2353,6 +2362,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
+  open_oo.prompt_attention = prompt_attention_;
   // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
   // process-lived, so its cap word and brand outlive the model.
   const resources::CoreLedger& cores = resources::CoreLedger::process();

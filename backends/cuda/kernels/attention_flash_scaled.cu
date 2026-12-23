@@ -497,6 +497,8 @@ bool attention_flash_scaled(const float* q, KvRef kv, int nh, int nkv, int hd, i
                             const Launch& L, int pos_add, const FlashWindow& win, const FlashSplit& split) {
   if (!kv.scaled() || (hd != 128 && hd != 256) || nkv <= 0 || nh % nkv || win.sinks || win.sliding || win.ring)
     return false;
+  if (attention_flash_fp8(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, win, split))
+    return true;
   const int sums = opts(L).flash_sums;
   const bool sum16 = sums ? sums == 16 : tensor_cores_halve_f32();
   auto go = [&](auto dim, auto nvfp4, auto s16) {
@@ -523,8 +525,9 @@ bool attention_flash_gqa_split(const float* q, KvRef kv, int nh, int nkv, int hd
       count > kFlashGqaMaxSplits || prefix < count * kAttnMinSplitKeys)
     return false;
   // The last chunk in two, so that its short blocks fill the places left at a wave's end.  Every cut is the prefix's
-  // alone: the last part takes the pass's own keys too.
-  const FlashSplit split{partial, count, ceil_div(prefix, (count - 1) * kKeys) * kKeys};
+  // alone: the last part takes the pass's own keys too.  Chunks of whole kFlashWindowAlign keys: a tile of every
+  // grouped kernel's (k_flash_gqa_fp8's too) starts on each.
+  const FlashSplit split{partial, count, ceil_div(prefix, (count - 1) * kFlashWindowAlign) * kFlashWindowAlign};
   if (!attention_flash_scaled(q, kv, nh, nkv, hd, rows, scale, P, nullptr, 0, Out{}, 0, L, pos_add, FlashWindow{},
                               split))
     return false;

@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
-// through their low-bit copy, the draft trees, and whether the block drafters nobody named are loaded.  What the
-// caller named is a condition, not a choice.  The rest is computed from this machine and this model:
+// through their low-bit copy, the draft trees, whether the block drafters nobody named are loaded, and how prompt
+// passes round their attention's inputs.  What the caller named is a condition, not a choice.  The rest is computed
+// from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
@@ -10,7 +11,9 @@
 //      faster rounds) and stops at one that is the best so far, holds the whole context with its block drafters and
 //      leaves nothing off the GPU but the embedding table; else it takes the best of all quoted.  A block drafter
 //      nobody named stays where it costs the model nothing on the GPU (the same caches are quoted without it), or
-//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without.
+//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without;
+//   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
+//      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
@@ -70,6 +73,9 @@ struct PrecisionRecord {
   // exact binary16; 0: not checked.
   int verified_ctx = 0;
   std::string_view text;  // what it was measured on ("code", "prose")
+  // Prompt passes' attention took q and the probabilities in e4m3 (FLYX_PROMPT_ATTENTION_E4M3) over these K/V; false:
+  // the backend's own rounding.
+  bool prompt_e4m3 = false;
 };
 std::span<const PrecisionRecord> precision_records();
 
@@ -103,6 +109,10 @@ struct PrecisionVerdict {
 // counts the setup's whole KL.
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records = precision_records());
+// Prompt passes' attention with q and the probabilities in e4m3 over the K/V setup `kv`: by the records of the two
+// together, their loss counted from `base` as kv_precision counts it.
+PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
+                                       int ctx, std::span<const PrecisionRecord> records = precision_records());
 
 struct LoadSetup {
   KvSetup kv;

@@ -18,6 +18,8 @@ constexpr PrecisionRecord kRecords[] = {
     {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.00442, 0.00201, 244192, 262144, "prose"},
     {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.01493, 0.00777, 244192, 262144, "code"},
     {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
+    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
+    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
     {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},  // Muse-Glimmer-1.5-30B
 };
 
@@ -66,21 +68,26 @@ double draft_tokens(const ModelShape& model, std::string_view drafters, std::spa
   return least;
 }
 
-PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
-                              std::span<const PrecisionRecord> records) {
+namespace {
+
+// The records of `kv` with the prompt passes' rounding `prompt_e4m3`: this model's largest loss, else the
+// architecture's, counted from `base` read with the backend's own rounding.
+PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, bool prompt_e4m3,
+                           const KvSetup& base, int ctx, std::span<const PrecisionRecord> records) {
+  const std::string name = kv_name(kv) + (prompt_e4m3 ? ", prompt attention in e4m3" : "");
   const auto loss = [&](const PrecisionRecord& x) {
     for (const PrecisionRecord& b : records)
-      if (b.kv == base && b.model == x.model && b.text == x.text) return x.kl - b.kl;
+      if (b.kv == base && !b.prompt_e4m3 && b.model == x.model && b.text == x.text) return x.kl - b.kl;
     return x.kl;
   };
-  const PrecisionRecord* r = nullptr;  // this model's largest loss, else the architecture's
+  const PrecisionRecord* r = nullptr;
   for (const PrecisionRecord& x : records) {
-    if (x.kv != kv || x.model.arch != model.arch) continue;
+    if (x.kv != kv || x.prompt_e4m3 != prompt_e4m3 || x.model.arch != model.arch) continue;
     const bool own = x.model == model, have_own = r && r->model == model;
     if (!r || (own && !have_own) || (own == have_own && loss(x) > loss(*r))) r = &x;
   }
   PrecisionVerdict v;
-  if (!r) return v.why = kv_name(kv) + " was not measured on this architecture", v;
+  if (!r) return v.why = name + " was not measured on this architecture", v;
   const double most = loss(*r);
   const bool own = r->model == model;
   v.verified = own && r->verified_ctx >= ctx;
@@ -92,6 +99,18 @@ PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const Kv
   v.why = text("KL %.4f%s%s up to %d tokens%s%s", r->kl, over.c_str(), on.c_str(), r->measured_ctx,
                own ? "" : " on another model of the architecture", v.verified ? "" : ", not verified at this context");
   return v;
+}
+
+}  // namespace
+
+PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
+                              std::span<const PrecisionRecord> records) {
+  return precision(level, model, kv, false, base, ctx, records);
+}
+
+PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
+                                       int ctx, std::span<const PrecisionRecord> records) {
+  return precision(level, model, kv, true, base, ctx, records);
 }
 
 std::string setup_name(const LoadSetup& setup) {
