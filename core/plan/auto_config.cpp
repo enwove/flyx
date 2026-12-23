@@ -28,11 +28,15 @@ constexpr PrecisionRecord kRecords[] = {
     {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},  // Muse-Glimmer-1.5-30B
 };
 
-// Muse-Glimmer-1.5-30B with its DFlash2 drafter: the 256K coding prompt, 512 tokens, the least of the runs (UD-IQ3_XXS
-// with the Q4_K_M drafter on an RTX 5080: 3.28 to 3.57 a round; INT4-Q4_K with its own drafter: RTX 3090 3.68, RTX 4090
-// 5.06, RTX 5090 4.06; NVFP4 on the RTX 5090 3.90).
+// The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
+// with the Q4_K_M drafter on an RTX 5080 3.28 to 3.57 a round; INT4-Q4_K with its own drafter: RTX 3090 3.68, RTX 4090
+// 5.06, RTX 5090 4.06; NVFP4 on the RTX 5090 3.90.  Qwen4-35B-A3B NVFP4 with its MTP layer and the Q8_0 DFlash2 drafter
+// on an RTX 5090: the two 3.99 and 4.06, DFlash2 alone 3.84 to 3.99, the MTP layer alone 3.79.
 constexpr DraftRecord kDraftRecords[] = {
     {{"muse-glimmer", 6656}, "dflash2", 3.28, "code"},
+    {{"qwen4exp", 2048}, "mtp+dflash2", 3.99, "code"},
+    {{"qwen4exp", 2048}, "dflash2", 3.84, "code"},
+    {{"qwen4exp", 2048}, "mtp", 3.79, "code"},
 };
 
 std::string kv_name(const KvSetup& kv) {
@@ -122,17 +126,27 @@ PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model,
 
 std::string setup_name(const LoadSetup& setup) {
   return kv_name(setup.kv) + (setup.draft_trees ? " with draft trees" : "") +
-         (setup.block_drafters ? "" : ", no block drafter");
+         (setup.block_drafters ? "" : ", no block drafter") + (setup.mtp_layer ? "" : ", no MTP layer");
+}
+
+SetupDrafters setup_drafters(const LoadSetup& setup) {
+  if (!setup.block_drafters) return SetupDrafters::kNoBlockDrafters;
+  return setup.mtp_layer ? SetupDrafters::kEvery : SetupDrafters::kNoMtpLayer;
 }
 
 std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const PrecisionRecord> records) {
   std::vector<SetupOption> out;
   const bool trees_optional = facts.draft_trees && !facts.draft_trees_given;
-  const bool offered = facts.block_drafters_offered;
+  const bool offered = facts.block_drafters_offered, twins = offered && facts.mtp_layer_offered;
   const auto add = [&](KvSetup kv, bool fallback, const std::string& why) {
+    // With the block drafters, and where the MTP layer beside them is offered, its twin without it right after.
+    const auto drafted = [&](bool trees, bool needs_weights) {
+      out.push_back({{kv, trees}, fallback, needs_weights, offered, why});
+      if (twins) out.push_back({{kv, trees, true, false}, fallback, needs_weights, offered, why});
+    };
     // A tree round reads its context exactly.
-    if (facts.draft_trees && !kv.copy) out.push_back({{kv, true}, fallback, trees_optional, offered, why});
-    if (!facts.draft_trees || trees_optional) out.push_back({{kv, false}, fallback, false, offered, why});
+    if (facts.draft_trees && !kv.copy) drafted(true, trees_optional);
+    if (!facts.draft_trees || trees_optional) drafted(false, false);
     if (offered && !(facts.draft_trees_given && kv.copy))
       out.push_back({{kv, facts.draft_trees_given, false}, fallback, false, false, why});
   };
@@ -167,6 +181,7 @@ bool SetupSearch::more_to_try() const {
 
 const LoadSetup* SetupSearch::next() {
   if (state_ != State::kSearching) return nullptr;
+  if (at_ < options_.size() && twin_next() && !mtp_layer_may_pay()) ++at_;  // its twin, quoted alone
   if (at_ == options_.size()) keep_drafted();
   if (at_ == options_.size() && quoted_.empty()) return state_ = State::kFailed, nullptr;
   if (at_ == options_.size()) state_ = State::kReopening;
@@ -190,52 +205,105 @@ std::string SetupSearch::drafters_cost(const SetupQuote& with, const SetupQuote&
   return "";
 }
 
+double SetupSearch::tokens(const Tried& t) const {
+  const LoadSetup& s = options_[t.option].setup;
+  return !s.block_drafters ? tokens_.without : s.mtp_layer ? tokens_.with : tokens_.alone;
+}
+
 double SetupSearch::tokens_a_ms(const Tried& t) const {
   const double ms = mean_ms(t.quote);
-  return ms > 0 ? (options_[t.option].setup.block_drafters ? tokens_.with : tokens_.without) / ms : 0;
+  return ms > 0 ? tokens(t) / ms : 0;
 }
 
 bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const double ctx = later.quote.ctx, held = best.quote.ctx;
   if (ctx > held * (1 + kLongerCtx)) return true;
   if (held > ctx * (1 + kLongerCtx)) return false;
-  // A round with the block drafters is no round without them: the one that gives more tokens a second, and where their
-  // rounds were not measured, the one that drafts with them (kept, they cost the model nothing).
-  const bool drafts = options_[later.option].setup.block_drafters;
-  if (drafts != options_[best.option].setup.block_drafters)
-    return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : drafts;
+  // A round of other drafters is no round of these: the one that gives more tokens a second, and where the block
+  // drafters' rounds were not measured, the one that drafts with them (kept, they cost the model nothing).
+  const LoadSetup &l = options_[later.option].setup, &b = options_[best.option].setup;
+  if (l.block_drafters != b.block_drafters || l.mtp_layer != b.mtp_layer)
+    return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
   return ms > 0 && ms < least * (1 - kFasterRound);
+}
+
+bool SetupSearch::twin_next() const {
+  const LoadSetup& s = options_[at_].setup;
+  if (!s.block_drafters || !s.mtp_layer || at_ + 1 >= options_.size()) return false;
+  const LoadSetup& t = options_[at_ + 1].setup;
+  return t.block_drafters && !t.mtp_layer && t.kv == s.kv && t.draft_trees == s.draft_trees;
+}
+
+bool SetupSearch::mtp_layer_may_pay() const { return tokens_.with > tokens_.alone * (1 + kFasterRound); }
+
+SetupSearch::Tried SetupSearch::choose_twin(const Tried& with, Tried without) const {
+  const std::string rates = text("%.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(with),
+                                 mean_ms(with.quote), tokens(without), mean_ms(without.quote));
+  if (beats(with, without)) {
+    Tried kept = with;
+    kept.drafters = "MTP layer kept beside the block drafters: " + rates;
+    return kept;
+  }
+  without.drafters = "MTP layer left out beside the block drafters: with it " + rates;
+  return without;
 }
 
 bool SetupSearch::take(const SetupQuote& quote) {
   open_ = false;
   if (state_ == State::kReopening) return state_ = State::kChosen, true;
-  const SetupOption& option = options_[at_];
-  if (option.needs_weights && quote.start_off_gpu) {
+  if (options_[at_].needs_weights && quote.start_off_gpu && !twin_) {
     left_out_ = "draft trees left out: beside them part of the model is read over the link";
     ++at_;
     return false;
   }
-  // Block drafters that leave anything off the GPU: the same caches are quoted without them, the next of them.
-  if (option.drafters_offered && !(quote.all_on_gpu && quote.ctx >= ctx_)) {
-    drafted_ = Tried{at_, quote, ""};
-    do ++at_;
-    while (at_ < options_.size() && options_[at_].drafters_offered);
+  // Beside the block drafters, the MTP layer: the same caches are quoted without it, its twin next.
+  if (twin_next()) {
+    twin_ = Tried{at_++, quote, ""};
     return false;
   }
-  enter({at_, quote, ""});
+  Tried tried{at_, quote, ""};
+  if (twin_) tried = choose_twin(*std::exchange(twin_, std::nullopt), std::move(tried));
+  else if (!options_[at_].setup.mtp_layer && !mtp_layer_may_pay())
+    tried.drafters = text("MTP layer left out beside the block drafters, not opened: %.2f tokens a round with it "
+                          "against %.2f, not %.0f%% more for a round that costs no less",
+                          tokens_.with, tokens_.alone, kFasterRound * 100);
+  return settle(std::move(tried));
+}
+
+bool SetupSearch::settle(Tried tried) {
+  const SetupOption& option = options_[tried.option];
+  const bool holds_all = tried.quote.all_on_gpu && tried.quote.ctx >= ctx_;
+  // Draft trees nobody asked for that leave something off the GPU beside the block drafters: the same caches with
+  // them in chains are taken where those leave nothing.
+  if (drafted_ && option.drafters_offered && holds_all) {
+    const std::string cost = drafters_cost(drafted_->quote, tried.quote);
+    left_out_ = "draft trees left out: with them " +
+                (cost.empty() ? std::string("not all of the model and its context on the GPU") : cost);
+    drafted_.reset();
+  }
+  // Block drafters that leave anything off the GPU: the same caches are quoted without them, the next of them (beside
+  // draft trees nobody asked for, the same caches with them in chains first).
+  if (option.drafters_offered && !holds_all) {
+    if (!drafted_) drafted_ = std::move(tried);
+    do ++at_;
+    while (at_ < options_.size() && options_[at_].drafters_offered &&
+           (options_[at_].needs_weights || !option.needs_weights));
+    return false;
+  }
+  const KvSetup kv = option.setup.kv;
+  enter(std::move(tried));
   const Tried& entry = quoted_.back();
   // The same caches' other setups (no draft trees, no block drafters) give nothing this one has not.
   size_t rest = at_ + 1;
-  while (rest < options_.size() && options_[rest].setup.kv == option.setup.kv) ++rest;
+  while (rest < options_.size() && options_[rest].setup.kv == kv) ++rest;
   options_.erase(options_.begin() + std::ptrdiff_t(at_ + 1), options_.begin() + std::ptrdiff_t(rest));
   // Short of its block drafters, a lossier setup may hold them.
   const bool nothing_to_gain =
       entry.quote.all_on_gpu && entry.quote.ctx >= ctx_ && options_[entry.option].setup.block_drafters;
   if (best_ + 1 == quoted_.size() && (nothing_to_gain || !more_to_try())) {
     if (entry.option == at_) return state_ = State::kChosen, true;
-    at_ = options_.size();  // with its block drafters, opened before this one: next() opens it again
+    at_ = options_.size();  // opened before this one (with its block drafters, or its MTP layer): next() opens it again
     return false;
   }
   do ++at_;
@@ -247,14 +315,14 @@ void SetupSearch::enter(Tried tried) {
   if (drafted_) {  // `tried` holds the same caches without the block drafters
     const std::string cost = drafters_cost(drafted_->quote, tried.quote);
     const bool shorter = drafted_->quote.ctx * (1 + kLongerCtx) < tried.quote.ctx;
-    const std::string rates = text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens_.with,
-                                   mean_ms(drafted_->quote), tokens_.without, mean_ms(tried.quote));
+    const std::string rates = text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(*drafted_),
+                                   mean_ms(drafted_->quote), tokens(tried), mean_ms(tried.quote));
     if (cost.empty()) {
       tried = *drafted_;
     } else if (!shorter && tokens_.with > 0 && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound)) {
       const std::string why = "block drafters kept: with them " + cost + rates;
       tried = *drafted_;
-      tried.drafters = why;
+      tried.drafters = tried.drafters.empty() ? why : tried.drafters + ", " + why;
     } else {
       tried.drafters = "block drafters left out: with them " + cost +
                        (tokens_.with > 0 ? rates : std::string(", their rounds not measured on the model"));
@@ -282,7 +350,14 @@ void SetupSearch::refuse(Refusal kind, std::string why) {
   }
   const LoadSetup setup = options_[at_].setup;
   left_out_ = (kind == Refusal::kFormat ? kv_name(setup.kv) : setup_name(setup)) + " left out: " + why;
-  keep_drafted();
+  // The same caches without the MTP layer do not load: with it they stand.
+  if (twin_) {
+    settle(*std::exchange(twin_, std::nullopt));
+    return;
+  }
+  // The same caches without the block drafters do not load: the setup with them stands (draft trees, where their
+  // chains with the block drafters do not load, are weighed against the same caches without them next).
+  if (!options_[at_].drafters_offered) keep_drafted();
   ++at_;
   // A format refused takes all its setups with it (with block drafters: those that load them), and its fallback comes
   // next; else the fallback has nothing to add.

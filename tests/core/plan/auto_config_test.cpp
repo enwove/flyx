@@ -1,10 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: which K/V formats a
-// level allows, the order they are tried in, which one a machine's quotes take, and where block drafters nobody named
-// stay.
+// level allows, the order they are tried in, which one a machine's quotes take, where block drafters nobody named
+// stay, and where the MTP layer beside them does, the engine's model for each setup; the records kept under the
+// architecture a file opens as.
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "core/interfaces/model.h"
 #include "core/plan/auto_config.h"
 #include "tests/common/check.h"
 
@@ -177,12 +181,26 @@ void test_setups() {
   f.draft_trees_given = true;
   check(names(load_setups(f, kBoth)) == "FP8 K/V with draft trees | FP8 K/V with draft trees, no block drafter",
         "trees asked for: with the MTP layer too, and no copy");
+
+  f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  f.mtp_layer_offered = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V | FP8 K/V, no MTP layer | FP8 K/V, no block drafter",
+        "the MTP layer beside them measured: each setup with them also without it, next");
+  f.draft_trees = true;
+  check(names(load_setups(f, kVerified)) ==
+            "FP8 K/V with draft trees | FP8 K/V with draft trees, no MTP layer | FP8 K/V | FP8 K/V, no MTP layer | FP8 "
+            "K/V, no block drafter",
+        "trees and chains alike");
 }
 
-// Opens every setup next() gives with its quote; the setup taken.
-LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, SetupQuote>>& machine) {
+// Opens every setup next() gives with its quote, `open` first (what the engine does to open it); the setup taken.
+LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, SetupQuote>>& machine,
+               const std::function<void(const LoadSetup&)>& open = {}) {
   while (const LoadSetup* s = search.next()) {
     const LoadSetup setup = *s;
+    if (open) open(setup);
     const SetupQuote* q = nullptr;
     for (const auto& [at, quoted] : machine)
       if (at == setup) q = &quoted;
@@ -384,6 +402,161 @@ void test_block_drafters() {
     s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels for the drafter");
     check(*s.next() == fp8_mtp && s.take(quote(kFull, 8, 9, true)), "a format refused with them: tried without");
   }
+  // Draft trees nobody asked for beside them, which leave something off the GPU where the context ends: the same
+  // caches with them in chains are quoted next.
+  SetupFacts with_trees = f;
+  with_trees.draft_trees = true;
+  const LoadSetup trees{kFp8, true};
+  const SetupQuote trees_off_at_end = quote(kFull, 10, 14, false, 0, 500 * kMiB);
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off_at_end}, {fp8, quote(kFull, 10, 12, true)},
+                   {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.opened() == 2 && s.chosen() &&
+              s.reason().find("draft trees left out: with them 500 MiB more read over the link a round where the "
+                              "context ends") != std::string::npos,
+          "chains with them that leave nothing off the GPU: taken, the trees left out");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off_at_end}, {fp8, quote(kFull, 10, 13, false, 0, 200 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.opened() == 3 &&
+              s.reason().find("block drafters left out: with them 500 MiB more") != std::string::npos,
+          "chains with them that leave something off too: the trees weighed against the caches without them");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off_at_end}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp && s.opened() == 3 &&
+              s.reason().find("block drafters left out: with them 500 MiB more") != std::string::npos,
+          "chains with them that do not load: the trees weighed against the caches without them");
+  }
+}
+
+// Beside the block drafters, the MTP layer stays where the rounds of the two, measured on the model, give more tokens a
+// second than the block drafters' alone, against the same caches without it; where their records alone cannot, the
+// setup with both is not opened.
+void test_mtp_layer() {
+  const LoadSetup every{kFp8}, alone{kFp8, false, true, false}, mtp{kFp8, false, false};
+  SetupFacts f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  f.mtp_layer_offered = true;
+  const DraftTokens tokens{4.2, 3.8, 3.9};
+  const auto search = [&](DraftTokens t) { return SetupSearch(load_setups(f, kVerified), f.ctx, t); };
+  {
+    SetupSearch s = search(tokens);
+    check(walk(s, {{every, quote(kFull, 5.6, 5.8, false, 1880 * kMiB)}, {alone, quote(kFull, 4.4, 4.4, true)},
+                   {mtp, quote(kFull, 4.2, 4.2, true)}}) == alone &&
+              s.opened() == 2 && s.chosen() &&
+              s.reason().find("FP8 K/V, no MTP layer (262144 tokens, 4.4 ms a round at the start, 4.4 at the end), MTP "
+                              "layer left out beside the block drafters: with it 4.20 tokens a round in 5.7 ms against "
+                              "3.90 in 4.4") != std::string::npos,
+          "the MTP layer pushes weights off the GPU and its rounds do not pay: left out, two opens");
+  }
+  {
+    SetupSearch s = search({4.6, 3.8, 3.9});
+    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}, {alone, quote(kFull, 4.4, 4.4, true)}}) == every &&
+              s.opened() == 3 && s.chosen() &&
+              s.reason().find("MTP layer kept beside the block drafters: 4.60 tokens a round in 4.8 ms against 3.90 in "
+                              "4.4") != std::string::npos,
+          "rounds with the MTP layer that pay for it: kept, opened again");
+  }
+  {
+    SetupSearch s = search(tokens);
+    check(walk(s, {{every, quote(kFull, 4.7, 4.7, true)}, {alone, quote(kFull, 4.4, 4.4, true)}}) == alone,
+          "as many tokens a second: the fewer drafters");
+  }
+  {
+    SetupSearch s = search(tokens);
+    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}}) == every && s.chosen() && s.opened() == 3 &&
+              s.reason().find("FP8 K/V, no MTP layer left out: FP8 K/V, no MTP layer does not fit") !=
+                  std::string::npos,
+          "the model without the MTP layer does not open: it stays");
+  }
+  {
+    SetupSearch s = search(tokens);
+    check(walk(s, {{every, quote(kFull, 5.6, 5.8, false, 1880 * kMiB)}, {alone, quote(kFull, 5, 5, false, 900 * kMiB)},
+                   {mtp, quote(kFull, 4.2, 4.2, true)}}) == mtp &&
+              s.opened() == 3 &&
+              s.reason().find("block drafters left out: with them 900 MiB more read over the link a round where a "
+                              "conversation starts, 3.90 tokens a round in 5.0 ms against 3.80 in 4.2") !=
+                  std::string::npos,
+          "weights off the GPU without the MTP layer too: against the model without the block drafters");
+  }
+  {
+    SetupSearch s = search(tokens);
+    check(walk(s, {{every, quote(kFull, 5.6, 5.8, false, 1880 * kMiB)}, {alone, quote(kFull, 4, 4, false, 100 * kMiB)},
+                   {mtp, quote(kFull, 4.6, 4.6, true)}}) == alone &&
+              s.opened() == 4 && s.chosen() &&
+              s.reason().find("MTP layer left out beside the block drafters: with it 4.20 tokens a round in 5.7 ms "
+                              "against 3.90 in 4.0, block drafters kept: with them 100 MiB more") != std::string::npos,
+          "the block drafters alone pay where they push weights off the GPU: theirs, opened again");
+  }
+  {
+    SetupSearch s = search(tokens);
+    check(*s.next() == every, "every drafter first");
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels for the drafter");
+    check(*s.next() == mtp && s.take(quote(kFull, 4.2, 4.2, true)),
+          "a format refused with the block drafters: refused without the MTP layer too");
+  }
+  {
+    SetupSearch s = search({4, 3.8, 3.9});
+    check(*s.next() == alone, "records of the two within 5% of the block drafters' alone: their twin first");
+  }
+  {
+    SetupSearch s = search({4, 3.8, 3.9});
+    check(walk(s, {{every, quote(kFull, 4.4, 4.4, true)}, {alone, quote(kFull, 4.4, 4.4, false, 1880 * kMiB)},
+                   {mtp, quote(kFull, 5.5, 5.5, false, 1880 * kMiB)}}) == alone &&
+              s.opened() == 3 && s.chosen() &&
+              s.reason().find("FP8 K/V, no MTP layer (262144 tokens, 4.4 ms a round at the start, 4.4 at the end), MTP "
+                              "layer left out beside the block drafters, not opened: 4.00 tokens a round with it against "
+                              "3.90, not 5% more for a round that costs no less") != std::string::npos,
+          "rounds of the two that cannot pay: never opened, three opens as without the MTP layer");
+  }
+  {
+    // The engine's models through that walk (SetupModels): each setup opened swaps in the model with its drafters, the
+    // others wait in their places, and the load ends holding the block drafters alone (it logs the MTP layer left out).
+    using Models = SetupModels<std::unique_ptr<std::string>>;
+    const auto model = [](const char* drafters) { return std::make_unique<std::string>(drafters); };
+    SetupSearch s = search({4, 3.8, 3.9});
+    auto held = model("mtp+dflash2");
+    Models models(model("mtp"), model("dflash2"));
+    std::string opened;
+    const auto open = [&](const LoadSetup& setup) {
+      models.swap_in(setup, held);
+      opened += (opened.empty() ? "" : ", ") + *held;
+    };
+    check(setup_drafters(every) == SetupDrafters::kEvery && setup_drafters(alone) == SetupDrafters::kNoMtpLayer &&
+              setup_drafters(mtp) == SetupDrafters::kNoBlockDrafters,
+          "a setup's model: every drafter, the block drafters alone, or none of the block drafters");
+    check(walk(s,
+               {{alone, quote(kFull, 4.4, 4.4, false, 1880 * kMiB)}, {mtp, quote(kFull, 5.5, 5.5, false, 1880 * kMiB)}},
+               open) == alone &&
+              opened == "dflash2, mtp, dflash2" && models.in() == SetupDrafters::kNoMtpLayer &&
+              *models.parked(SetupDrafters::kEvery) == "mtp+dflash2" &&
+              *models.parked(SetupDrafters::kNoBlockDrafters) == "mtp" && !models.parked(SetupDrafters::kNoMtpLayer),
+          "the models a walk opens: the block drafters alone, without them, and alone again, every drafter parked");
+    models.swap_in(every, held);
+    check(*held == "mtp+dflash2" && models.in() == SetupDrafters::kEvery && !models.parked(SetupDrafters::kEvery) &&
+              *models.parked(SetupDrafters::kNoBlockDrafters) == "mtp" &&
+              *models.parked(SetupDrafters::kNoMtpLayer) == "dflash2",
+          "every drafter swapped back in: each other model in its place");
+  }
+}
+
+// The records are kept under the architecture a file opens as, the name the engine looks them up by: Qwen4-35B-A3B's
+// rounds hold for its GGUF, whose general.architecture llama.cpp's converter writes as qwen4moe.
+void test_record_names() {
+  using flyx::interfaces::canonical_architecture;
+  for (const PrecisionRecord& r : precision_records())
+    check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a loss's record");
+  for (const DraftRecord& r : draft_records())
+    check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a round's record");
+  const std::string qwen4moe = canonical_architecture("qwen4moe");
+  check(draft_tokens({qwen4moe, 2048}, "mtp+dflash2") > 0 && draft_tokens({qwen4moe, 2048}, "dflash2") > 0 &&
+            draft_tokens({qwen4moe, 2048}, "mtp") > 0,
+        "Qwen4-35B-A3B's rounds for a file of qwen4moe");
 }
 
 }  // namespace
@@ -394,5 +567,7 @@ int main() {
   test_setups();
   test_search();
   test_block_drafters();
+  test_mtp_layer();
+  test_record_names();
   return flyx::test::finish("auto_config_test");
 }

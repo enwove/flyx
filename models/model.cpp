@@ -976,5 +976,6 @@ std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, 
 
 std::vector<std::string> model_architectures() { return models::architectures(); }
 std::vector<std::string> vision_architectures() { return models::vision_architectures(); }
+std::string canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
 
 }  // namespace flyx::interfaces

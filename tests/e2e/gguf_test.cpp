@@ -2697,6 +2697,11 @@ void dflash_file(const std::string& dir, const std::string& backend) {
       without = interfaces::open_model(both, {.drafter = "", .block_drafters = false}, &err);
     const std::string held = without ? std::string(without->drafter()) : err;
     check(held == "mtp", "without its block drafters, the MTP layer alone (" + held + ")");
+    // And without the MTP layer beside them: the model opened as naming its block drafter opens it.
+    std::unique_ptr<interfaces::Model> alone;
+    if (without) alone = interfaces::open_model(both, {.drafter = "dflash2"}, &err);
+    const std::string blocks = alone ? std::string(alone->drafter()) : err;
+    check(blocks == "dflash2", "without the MTP layer, the block drafter alone (" + blocks + ")");
   }
   std::string why = refusal(drafter, backend, {});
   check(why.find("a drafter alone, not a model") != std::string::npos, "a drafter file alone is no model (" + why + ")");

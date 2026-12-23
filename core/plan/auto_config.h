@@ -1,17 +1,23 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
-// through their low-bit copy, the draft trees, whether the block drafters nobody named are loaded, and how prompt
-// passes round their attention's inputs.  What the caller named is a condition, not a choice.  The rest is computed
-// from this machine and this model:
+// through their low-bit copy, the draft trees, which of the drafters nobody named are loaded (the block drafters, and
+// the MTP layer beside them), and how prompt passes round their attention's inputs.  What the caller named is a
+// condition, not a choice.  The rest is computed from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
-//   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
-//      context it holds, what a round costs there, whether anything is left off the GPU);
+//   2. the engine opens each setup without reading a weight (the model with its drafters: SetupModels), solves its
+//      decode layout and quotes it (SetupQuote: the context it holds, what a round costs there, whether anything is
+//      left off the GPU);
 //   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context or
 //      faster rounds) and stops at one that is the best so far, holds the whole context with its block drafters and
 //      leaves nothing off the GPU but the embedding table; else it takes the best of all quoted.  A block drafter
 //      nobody named stays where it costs the model nothing on the GPU (the same caches are quoted without it), or
-//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without;
+//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without.
+//      Beside it, the model's MTP layer stays only where the rounds of the two, as measured, give more tokens a second
+//      than the block drafter's alone (the same caches are quoted without it): it costs every prompt its context pass
+//      and the prompt passes the room of its bytes, which no quote of a round sees.  Where the two's records give at
+//      most 5% more tokens a round than the block drafter's alone, the setup with both is not opened: a round with the
+//      MTP layer costs no less, so no quote makes it pay;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
 //      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
@@ -22,11 +28,14 @@
 // and naming it (--kv, --kv-method, --drafter) fixes it.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "flyx/kv_storage.h"
@@ -46,8 +55,10 @@ const char* auto_level_name(AutoLevel level);
 
 // The model a loss was measured on: its fine-tunes and its quantizations have the same shape and share the record.
 struct ModelShape {
-  std::string_view arch;  // ModelFile::arch
-  int hidden = 0;         // flyx_model_desc::hidden
+  // The architecture its files open as (interfaces::canonical_architecture of ModelFile::arch): a file naming it
+  // otherwise (qwen4moe for qwen4exp) shares the record.
+  std::string_view arch;
+  int hidden = 0;  // flyx_model_desc::hidden
   bool operator==(const ModelShape&) const = default;
 };
 
@@ -94,9 +105,10 @@ double draft_tokens(const ModelShape& model, std::string_view drafters,
                     std::span<const DraftRecord> records = draft_records());
 
 // The tokens a round gives with the block drafters offered, and without them (draft_tokens): with 0, the rounds of one
-// of the two were not measured on the model, and the drafters stay only where they cost it nothing.
+// of the two were not measured on the model, and the drafters stay only where they cost it nothing.  alone: the block
+// drafters' without the model's MTP layer beside them (0: not measured, or no MTP layer: it stays).
 struct DraftTokens {
-  double with = 0, without = 1;
+  double with = 0, without = 1, alone = 0;
 };
 
 struct PrecisionVerdict {
@@ -118,6 +130,7 @@ struct LoadSetup {
   KvSetup kv;
   bool draft_trees = false;
   bool block_drafters = true;  // false: the model's block drafters (DFlash2, DSpark ...) left out
+  bool mtp_layer = true;       // false: beside its block drafters, the model's MTP layer left out
   bool operator==(const LoadSetup&) const = default;
 };
 std::string setup_name(const LoadSetup& setup);  // "FP8 K/V with draft trees"
@@ -138,6 +151,9 @@ struct SetupFacts {
   // The model has block drafters nobody named (--drafter auto): every setup is also offered without them, which drafts
   // with its MTP layer alone where it has one, and trees only where they were asked for.
   bool block_drafters_offered = false;
+  // Beside them, its MTP layer, the rounds of the two and of the block drafters alone measured (DraftTokens::alone):
+  // every setup with the block drafters is also offered without the MTP layer, right after it.
+  bool mtp_layer_offered = false;
 };
 struct SetupOption {
   LoadSetup setup;
@@ -197,11 +213,24 @@ class SetupSearch {
   struct Tried {
     size_t option = 0;
     SetupQuote quote;
-    std::string drafters;  // where the same caches were quoted without the block drafters: which was taken, and why
+    // where the same caches were quoted without the block drafters or the MTP layer: which was taken, and why
+    std::string drafters;
   };
   bool beats(const Tried& later, const Tried& best) const;
+  double tokens(const Tried& t) const;       // a round's, as measured with the setup's drafters
   double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
   bool more_to_try() const;
+  // The setup next() gave holds the block drafters and the MTP layer, and the same caches without the MTP layer come
+  // next (its twin).
+  bool twin_next() const;
+  // The rounds with the MTP layer give more tokens than the block drafters' alone by kFasterRound.  Where they do not,
+  // no quote makes them pay (a round with it costs no less, and its context is no longer): its setups are not opened.
+  bool mtp_layer_may_pay() const;
+  // Of the twins quoted, the one kept: the one with the MTP layer where it beats the one without (a longer context, or
+  // rounds that give more tokens a second), else the one without.
+  Tried choose_twin(const Tried& with, Tried without) const;
+  // What came of a setup quoted (or of the twin kept): take()'s answer.
+  bool settle(Tried tried);
   // Quoted: `tried`, or the setup with the block drafters (drafted_) where they cost the same caches nothing.
   void enter(Tried tried);
   // The same caches without the block drafters are not quoted: the setup with them stands.
@@ -214,11 +243,42 @@ class SetupSearch {
   size_t at_ = 0;  // the option next() gives, options_.size() at the end
   std::vector<Tried> quoted_;
   size_t best_ = 0;  // of quoted_
-  // A setup whose block drafters leave something off the GPU, until the same caches are quoted without them.
+  // A setup whose block drafters leave something off the GPU, until the same caches are quoted without them; beside
+  // draft trees nobody asked for, first with them in chains, taken where those leave nothing.
   std::optional<Tried> drafted_;
+  // A setup with the MTP layer beside the block drafters, until its twin without it is quoted.
+  std::optional<Tried> twin_;
   bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered
   int opened_ = 0;
   std::string refusal_, left_out_;
+};
+
+// Which of a load's models a setup opens: the one with every drafter, the one without its block drafters, or the one
+// with its block drafters but not the MTP layer beside them.
+enum class SetupDrafters : uint8_t { kEvery, kNoBlockDrafters, kNoMtpLayer };
+SetupDrafters setup_drafters(const LoadSetup& setup);
+
+// A load's models by SetupDrafters: the engine holds the one the setup it opens names, the others wait here.
+template <typename Model>
+class SetupModels {
+ public:
+  // The engine holds the model with every drafter; one that no setup names may be empty.
+  SetupModels(Model no_block_drafters, Model no_mtp_layer)
+      : parked_{Model{}, std::move(no_block_drafters), std::move(no_mtp_layer)} {}
+  // Puts the model `setup` opens in `held`, and the one there back in its place.
+  void swap_in(const LoadSetup& setup, Model& held) {
+    const SetupDrafters want = setup_drafters(setup);
+    if (want == in_) return;
+    std::swap(held, parked_[size_t(want)]);
+    std::swap(parked_[size_t(in_)], parked_[size_t(want)]);
+    in_ = want;
+  }
+  SetupDrafters in() const { return in_; }  // the model the engine holds
+  const Model& parked(SetupDrafters drafters) const { return parked_[size_t(drafters)]; }
+
+ private:
+  std::array<Model, 3> parked_;  // empty where in_ is
+  SetupDrafters in_ = SetupDrafters::kEvery;
 };
 
 }  // namespace flyx::plan

@@ -63,7 +63,9 @@ typedef struct {
   const char* drafter;      /* "mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" (chosen
                                every round; EAGLE-4 in MTP's place) |
                                "none" | NULL = the drafter files' drafters and the model file's MTP layer, else its
-                               block drafter (DFlash2, DFlash, DSpark, DSpine or EAGLE-4) */
+                               block drafter (DFlash2, DFlash, DSpark, DSpine or EAGLE-4); a block drafter only
+                               where it costs the model no room on the GPU or its measured rounds pay for it, and
+                               the MTP layer beside it only where its measured rounds pay for it too (auto_level) */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
   int32_t prefill_chunk;    /* requested prefill width in rows, 0 = plan each prompt automatically */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: chosen at load as auto_level allows, from the model's

@@ -1179,7 +1179,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
   // they cost the model nothing on the GPU, or where their rounds as measured on the model (plan::draft_records) give
   // more tokens a second, against the model without them, which drafts with its MTP layer alone where it has one.
-  // other_model: the one of the two not in model_.
+  // other_model: the model without them.
   const auto block_drafters_of = [](const interfaces::Model& m) {
     std::string names;
     for (int d = 0; d < m.drafters(); ++d)
@@ -1194,12 +1194,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     std::string why;
     if (auto m = interfaces::open_model(file_, without, &why); m && m->model_tree()) other_model = std::move(m);
   }
-  bool block_drafters_in = true;  // model_ has them
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
+  // The records name a model by the architecture it opens as, which its file may name otherwise (qwen4moe).
+  const std::string arch = interfaces::canonical_architecture(file_.arch());
   plan::SetupFacts facts;
   facts.level = opt_.auto_level;
-  facts.model = {file_.arch(), model_->desc().hidden};
+  facts.model = {arch, model_->desc().hidden};
   facts.ctx = asked_ctx();
   facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
   facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
@@ -1214,12 +1215,29 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                                            model_->draft_trees_by_default() && !strata);
   facts.block_drafters_offered = other_model != nullptr;
   plan::DraftTokens draft_tokens;  // both measured, or neither counts
+  std::unique_ptr<interfaces::Model> alone_model;  // the block drafters without the MTP layer beside them
   if (other_model) {
     const double with = plan::draft_tokens(facts.model, model_->drafter());
     const double without = plan::draft_tokens(facts.model, other_model->drafters() > 0 ? other_model->drafter() : "");
     if (with > 0 && without > 0) draft_tokens = {with, without};
+    // Beside an MTP layer, the block drafters alone where their rounds were measured too: the model opened as
+    // --drafter names them.
+    const std::string blocks = block_drafters_of(*model_);
+    if (draft_tokens.with > 0 && other_model->drafters() > 0 && plan::draft_tokens(facts.model, blocks) > 0) {
+      interfaces::ModelOptions alone = mo;
+      alone.drafter = blocks;
+      std::string why;
+      if (auto m = interfaces::open_model(file_, alone, &why); m && m->model_tree()) {
+        draft_tokens.alone = plan::draft_tokens(facts.model, m->drafter());
+        alone_model = std::move(m);
+      }
+    }
   }
+  facts.mtp_layer_offered = alone_model != nullptr;
   plan::SetupSearch setups(plan::load_setups(facts), facts.ctx, draft_tokens);
+  // The model with every drafter, without the block drafters, without the MTP layer beside them: the one the setup
+  // opens is model_, the others wait.
+  plan::SetupModels<std::unique_ptr<interfaces::Model>> setup_models(std::move(other_model), std::move(alone_model));
   // The K/V caches' method follows the setup: a tree round reads its context exactly, and 4-bit caches keep no copy.
   const auto configure_kv = [&](bool copy) {
     kv_config_ = {};
@@ -1275,10 +1293,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   bool loaded = false;
   plan::PrecisionVerdict prompt_e4m3;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
-    if (setup->block_drafters != block_drafters_in) {
-      std::swap(model_, other_model);
-      block_drafters_in = setup->block_drafters;
-    }
+    setup_models.swap_in(*setup, model_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
     opt_ = opened_with;
     opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
@@ -1303,9 +1318,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (loaded && prompt_e4m3.allowed && !prompt_named)
     log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
               "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
-  if (loaded && !block_drafters_in)
+  if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
     log::info("flyx: drafter %s left out: it costs the model room on the GPU (naming it with --drafter keeps it)",
-              block_drafters_of(*other_model).c_str());
+              block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
+  if (loaded && setup_models.in() == plan::SetupDrafters::kNoMtpLayer)
+    log::info("flyx: MTP layer left out beside drafter %s: its rounds do not pay for the room it costs the model on the "
+              "GPU (--drafter all keeps it)",
+              block_drafters_of(*model_).c_str());
   if (vocab.valid()) {
     try {
       vocab.get();
