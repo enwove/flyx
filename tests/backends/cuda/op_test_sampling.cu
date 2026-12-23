@@ -1592,7 +1592,7 @@ void test_logprobs_rows() {
       float* d_logits = dev<float>(h_logits.size());
       CK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-      std::vector<int32_t> h_targets(size_t(rows));
+      std::vector<int32_t> h_targets(static_cast<size_t>(rows));
       for (int r = 0; r < rows; ++r) {
         h_targets[size_t(r)] = (r == rows - 1 && rows > 1) ? -1 : int32_t((r * 97 + 7) % V);
       }
@@ -1605,7 +1605,7 @@ void test_logprobs_rows() {
         CK(cudaMemset(d_out, 0x5A, size_t(rows) * sizeof(flyx_token_logprob)));
         logprobs_rows(d_logits, V, V, rows, d_targets, top_k, d_out, 0, nullptr);
         CK(cudaDeviceSynchronize());
-        std::vector<flyx_token_logprob> got(size_t(rows));
+        std::vector<flyx_token_logprob> got(static_cast<size_t>(rows));
         CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
 
         // Verify logits are 0-ULP unmodified.
@@ -1634,7 +1634,7 @@ void test_logprobs_rows() {
 
       // Generation mode: DevGen* G != nullptr with want_logprobs=0 (no-op) vs want_logprobs=1.
       {
-        std::vector<int32_t> gen_targets(size_t(rows));
+        std::vector<int32_t> gen_targets(static_cast<size_t>(rows));
         for (int r = 0; r < rows; ++r) gen_targets[size_t(r)] = int32_t((r * 31 + 3) % V);
         CK(cudaMemcpy(d_targets, gen_targets.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
 
@@ -1646,7 +1646,7 @@ void test_logprobs_rows() {
         CK(cudaMemset(d_out, 0x33, size_t(rows) * sizeof(flyx_token_logprob)));
         logprobs_rows(d_logits, V, V, rows, d_targets, 0, d_out, 0, dG);
         CK(cudaDeviceSynchronize());
-        std::vector<flyx_token_logprob> untouched(size_t(rows));
+        std::vector<flyx_token_logprob> untouched(static_cast<size_t>(rows));
         CK(cudaMemcpy(untouched.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
         for (int r = 0; r < rows; ++r) {
           unsigned char b = 0;
@@ -1659,7 +1659,7 @@ void test_logprobs_rows() {
         CK(cudaMemcpy(dG, &hg, sizeof(hg), cudaMemcpyHostToDevice));
         logprobs_rows(d_logits, V, V, rows, d_targets, 0, d_out, 0, dG);
         CK(cudaDeviceSynchronize());
-        std::vector<flyx_token_logprob> got(size_t(rows));
+        std::vector<flyx_token_logprob> got(static_cast<size_t>(rows));
         CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
         for (int r = 0; r < rows; ++r) {
           flyx_token_logprob ref{};
@@ -1690,7 +1690,7 @@ void test_logprobs_rows() {
     const int V = 256;
     const int rows = 5;
     const float qnan = std::numeric_limits<float>::quiet_NaN();
-    std::vector<float> h_logits(size_t(rows) * size_t(V), 0.f);
+    std::vector<float> h_logits(static_cast<size_t>(rows) * static_cast<size_t>(V), 0.f);
     // Row 0: all -INFINITY
     for (int v = 0; v < V; ++v) h_logits[size_t(v)] = -INFINITY;
     // Row 1: mostly finite, scattered NaNs; finite target
@@ -1722,7 +1722,7 @@ void test_logprobs_rows() {
     for (int top_k : top_ks) {
       logprobs_rows(d_logits, V, V, rows, d_targets, top_k, d_out, 0, nullptr);
       CK(cudaDeviceSynchronize());
-      std::vector<flyx_token_logprob> got(size_t(rows));
+      std::vector<flyx_token_logprob> got(static_cast<size_t>(rows));
       CK(cudaMemcpy(got.data(), d_out, size_t(rows) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
       for (int r = 0; r < rows; ++r) {
         flyx_token_logprob ref{};
@@ -1746,7 +1746,7 @@ void test_logprobs_rows() {
   {
     const int stride = FLYX_MAX_WIDE_ROWS;
     const size_t ring_elems = size_t(kRing) * size_t(stride);
-    std::vector<flyx_token_logprob> h_rows(size_t(stride));
+    std::vector<flyx_token_logprob> h_rows(static_cast<size_t>(stride));
     for (int r = 0; r < stride; ++r) {
       h_rows[size_t(r)] = {};
       h_rows[size_t(r)].logprob = -0.05f * float(r + 1);
@@ -1799,7 +1799,7 @@ void test_logprobs_rows() {
                                stride, mode == 2, 0);
       CK(cudaDeviceSynchronize());
 
-      std::vector<flyx_token_logprob> got_dev(size_t(hr.n_tokens));
+      std::vector<flyx_token_logprob> got_dev(static_cast<size_t>(hr.n_tokens));
       CK(cudaMemcpy(got_dev.data(), d_ring_lp + size_t(slot) * size_t(stride),
                     size_t(hr.n_tokens) * sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost));
       for (int i = 0; i < hr.n_tokens; ++i) {
