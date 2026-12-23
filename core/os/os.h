@@ -334,8 +334,12 @@ bool gpu_memory_paged();
 // Whether a load reads the part of a model file the file cache cannot keep with unbuffered reads (DirectFile) rather
 // than through the file's mapping.  Windows: yes.  There a load's page faults through a view read a cold 18.5 GiB GGUF
 // at 2.2 GB/s with 17 s of CPU, and left 0.5 GB of RAM available; unbuffered reads of 16 MiB, two in flight, read it at
-// 3.96 GB/s with 0.25 s of CPU and RAM untouched (NVMe, PCIe 4.0).  Elsewhere no: it has not been measured there, and
-// Linux reads a mapping ahead well.
+// 3.96 GB/s with 0.25 s of CPU and RAM untouched (NVMe, PCIe 4.0).  Linux: yes.  There the mapping's pages stay in the
+// file cache, charged to the process's memory cgroup: a container whose limit the file passes sits at that limit from
+// the load on, and every allocation then reclaims the cache itself (NemoChonk Flash, a 227 GB GGUF, on an RTX PRO 6000
+// pod limited to 175 GiB: ready in 123-127 s through the mapping, the cgroup at its limit while serving, 5,500 limit
+// events and 174 GB of direct-reclaim scans a run; unbuffered reads at 7.0 GB/s, ready in 53-56 s, the cgroup at
+// 58 GB, no limit event).  Elsewhere no: it has not been measured there.
 bool load_reads_unbuffered();
 int cpu_count();
 int process_id();
