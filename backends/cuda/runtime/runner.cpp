@@ -1200,6 +1200,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     }
     CaptureRun cap_run;
     std::vector<int32_t> cap_src_rows_host, cap_dst_rows_host;  // kept alive until sync_stream(s) below
+    struct CaptureScratchGuard {
+      flyx_seq* seq = nullptr;
+      ~CaptureScratchGuard() {
+        if (seq) free_capture_scratch(seq);
+      }
+    } cap_guard{};
     if (in->capture && in->capture->n_hooks > 0 && in->capture->n_positions > 0) {
       const int32_t* pos_arr = in->capture->positions;
       const int32_t n_pos = in->capture->n_positions;
@@ -1233,8 +1239,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
           cap_run.subs[size_t(j)].dst_off = start;
           cap_run.subs[size_t(j)].n_rows = cursor - start;
         }
-        auto align256 = [](size_t bytes) { return (bytes + 255u) & ~size_t(255u); };
-        const size_t idx_bytes = align256(size_t(m_rows) * sizeof(int32_t));
+        auto align256 = [](size_t bytes) { return size_add(bytes, 255u) & ~size_t(255u); };
+        const size_t idx_bytes = align256(size_mul(size_t(m_rows), sizeof(int32_t)));
         size_t total_bytes = size_mul(2, idx_bytes);
         cap_run.hooks.reserve(size_t(in->capture->n_hooks));
         for (int32_t i = 0; i < in->capture->n_hooks; ++i) {
@@ -1259,11 +1265,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
           cap_run.hooks.push_back(hd);
         }
         uint8_t* base = static_cast<uint8_t*>(ensure_capture_scratch(s, total_bytes));
+        cap_guard.seq = s;
         size_t off = 0;
         auto* src_rows_dev = reinterpret_cast<int32_t*>(base + off);
-        off += idx_bytes;
+        off = size_add(off, idx_bytes);
         auto* dst_rows_dev = reinterpret_cast<int32_t*>(base + off);
-        off += idx_bytes;
+        off = size_add(off, idx_bytes);
         for (int j = 0; j < subs_n; ++j) {
           cap_run.subs[size_t(j)].src_rows = src_rows_dev + cap_run.subs[size_t(j)].dst_off;
           cap_run.subs[size_t(j)].dst_rows = dst_rows_dev + cap_run.subs[size_t(j)].dst_off;
@@ -1271,11 +1278,11 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         for (CaptureHookDev& hd : cap_run.hooks) {
           if (hd.in_host) {
             hd.in_dev = reinterpret_cast<float*>(base + off);
-            off += align256(size_t(m_rows) * size_t(hd.in_dim) * sizeof(float));
+            off = size_add(off, align256(size_mul(size_mul(size_t(m_rows), size_t(hd.in_dim)), sizeof(float))));
           }
           if (hd.out_host) {
             hd.out_dev = reinterpret_cast<float*>(base + off);
-            off += align256(size_t(m_rows) * size_t(hd.out_dim) * sizeof(float));
+            off = size_add(off, align256(size_mul(size_mul(size_t(m_rows), size_t(hd.out_dim)), sizeof(float))));
           }
         }
         CK(cudaMemcpyAsync(src_rows_dev, cap_src_rows_host.data(), size_t(m_rows) * sizeof(int32_t),

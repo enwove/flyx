@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <unordered_map>
 
 namespace flyx {
@@ -78,6 +79,16 @@ bool ActivationCapturePlan::build(const interfaces::Model& model, const Activati
     if (err) *err = "activation capture requires at least one hook";
     return false;
   }
+  if (spec.hooks.size() > kMaxCaptureHooks) {
+    if (err) *err = "activation capture exceeds maximum hook count (" + std::to_string(kMaxCaptureHooks) + ")";
+    return false;
+  }
+  if (spec.positions.size() > kMaxCapturePositions) {
+    if (err) {
+      *err = "activation capture exceeds maximum position count (" + std::to_string(kMaxCapturePositions) + ")";
+    }
+    return false;
+  }
   auto plan = std::make_shared<ActivationCapturePlan>();
   plan->no_prefix_reuse = spec.no_prefix_reuse;
   if (!resolve_capture_positions(spec.positions, n_tokens, &plan->positions, err)) return false;
@@ -122,32 +133,63 @@ bool ActivationCapturePlan::build(const interfaces::Model& model, const Activati
     return false;
   }
 
-  plan->abi_hooks.resize(plan->hooks.size());
+  // Enforce total payload budget before allocating any float32 buffers so large requests fail cleanly instead of OOMing.
+  uint64_t total_bytes = 0;
+  auto add_buf_bytes = [&](int32_t dim, uint64_t* out_elems) -> bool {
+    if (dim <= 0) {
+      if (err) *err = "activation capture projection has non-positive dimension";
+      return false;
+    }
+    const uint64_t u_pos = static_cast<uint64_t>(n_pos);
+    const uint64_t u_dim = static_cast<uint64_t>(dim);
+    if (u_pos > std::numeric_limits<uint64_t>::max() / u_dim) {
+      if (err) *err = "activation capture buffer size overflow";
+      return false;
+    }
+    const uint64_t elems = u_pos * u_dim;
+    if (elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float)) ||
+        elems > std::numeric_limits<uint64_t>::max() / sizeof(float)) {
+      if (err) *err = "activation capture buffer size overflow";
+      return false;
+    }
+    const uint64_t bytes = elems * sizeof(float);
+    if (bytes > kMaxCaptureBytes || total_bytes > kMaxCaptureBytes - bytes) {
+      if (err) {
+        *err = "activation capture payload exceeds maximum budget of " +
+               std::to_string(kMaxCaptureBytes >> 20) + " MiB";
+      }
+      return false;
+    }
+    total_bytes += bytes;
+    *out_elems = elems;
+    return true;
+  };
+
+  std::vector<uint64_t> in_elems(plan->hooks.size(), 0);
+  std::vector<uint64_t> out_elems(plan->hooks.size(), 0);
   for (size_t i = 0; i < plan->hooks.size(); ++i) {
-    Hook& hk = plan->hooks[i];
-    if (hk.want_in) {
-      const uint64_t elems = static_cast<uint64_t>(n_pos) * static_cast<uint64_t>(hk.resolved.in_dim);
-      if (elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float))) {
-        if (err) *err = "activation capture buffer size overflow";
-        return false;
-      }
-      hk.in_data.assign(static_cast<size_t>(elems), 0.f);
+    const Hook& hk = plan->hooks[i];
+    if (hk.want_in && !add_buf_bytes(hk.resolved.in_dim, &in_elems[i])) return false;
+    if (hk.want_out && !add_buf_bytes(hk.resolved.out_dim, &out_elems[i])) return false;
+  }
+
+  try {
+    plan->abi_hooks.resize(plan->hooks.size());
+    for (size_t i = 0; i < plan->hooks.size(); ++i) {
+      Hook& hk = plan->hooks[i];
+      if (hk.want_in) hk.in_data.assign(static_cast<size_t>(in_elems[i]), 0.f);
+      if (hk.want_out) hk.out_data.assign(static_cast<size_t>(out_elems[i]), 0.f);
+      flyx_activation_hook& ah = plan->abi_hooks[i];
+      ah.block = hk.resolved.block;
+      ah.proj = static_cast<int32_t>(hk.resolved.proj);
+      ah.want_in = hk.want_in ? 1 : 0;
+      ah.want_out = hk.want_out ? 1 : 0;
+      ah.in_dst = hk.want_in ? hk.in_data.data() : nullptr;
+      ah.out_dst = hk.want_out ? hk.out_data.data() : nullptr;
     }
-    if (hk.want_out) {
-      const uint64_t elems = static_cast<uint64_t>(n_pos) * static_cast<uint64_t>(hk.resolved.out_dim);
-      if (elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float))) {
-        if (err) *err = "activation capture buffer size overflow";
-        return false;
-      }
-      hk.out_data.assign(static_cast<size_t>(elems), 0.f);
-    }
-    flyx_activation_hook& ah = plan->abi_hooks[i];
-    ah.block = hk.resolved.block;
-    ah.proj = static_cast<int32_t>(hk.resolved.proj);
-    ah.want_in = hk.want_in ? 1 : 0;
-    ah.want_out = hk.want_out ? 1 : 0;
-    ah.in_dst = hk.want_in ? hk.in_data.data() : nullptr;
-    ah.out_dst = hk.want_out ? hk.out_data.data() : nullptr;
+  } catch (const std::bad_alloc&) {
+    if (err) *err = "activation capture host buffer allocation failed";
+    return false;
   }
 
   plan->abi.hooks = plan->abi_hooks.data();
@@ -175,6 +217,31 @@ void ActivationCapturePlan::canonicalize(const flyx_model_desc& desc) {
       canonicalize_gdn_tiled_to_grouped(hk.resolved.proj, true, g.nk, g.nv, g.dk, g.dv, n_pos, hk.out_data.data());
     }
   }
+}
+
+uint64_t ActivationCapturePlan::total_bytes() const {
+  uint64_t bytes = 0;
+  for (const Hook& hk : hooks) {
+    if (hk.want_in) bytes += static_cast<uint64_t>(hk.in_data.size()) * sizeof(float);
+    if (hk.want_out) bytes += static_cast<uint64_t>(hk.out_data.size()) * sizeof(float);
+  }
+  return bytes;
+}
+
+std::vector<CapturedTensorView> ActivationCapturePlan::views() const {
+  std::vector<CapturedTensorView> out;
+  out.reserve(hooks.size() * 2);
+  const int32_t n_pos = static_cast<int32_t>(positions.size());
+  for (const Hook& hk : hooks) {
+    const std::string base = "layers." + std::to_string(hk.layer) + "." + hk.resolved.canonical;
+    if (hk.want_in) {
+      out.push_back({base + ".in", n_pos, hk.resolved.in_dim, hk.in_data.data(), hk.in_data.size()});
+    }
+    if (hk.want_out) {
+      out.push_back({base + ".out", n_pos, hk.resolved.out_dim, hk.out_data.data(), hk.out_data.size()});
+    }
+  }
+  return out;
 }
 
 ActivationCaptureResult ActivationCapturePlan::to_result(int32_t prompt_tokens, int32_t reused_tokens) const {

@@ -14,16 +14,20 @@
 namespace flyx::server {
 namespace {
 
+constexpr uint64_t kMaxJsonCaptureBytes = 32ULL << 20;  // 32 MiB float32 cap for JSON format
+
 bool parse_int32_value(const ojson& v, int32_t* out) {
-  if (v.is_number_integer()) {
-    const int64_t x = v.get<int64_t>();
-    if (x < INT32_MIN || x > INT32_MAX) return false;
-    *out = static_cast<int32_t>(x);
-    return true;
-  }
+  // Check unsigned before signed: nlohmann::json::is_number_integer() is true for both signed and unsigned values,
+  // so calling get<int64_t>() first would silently wrap UINT64_MAX to -1.
   if (v.is_number_unsigned()) {
     const uint64_t x = v.get<uint64_t>();
     if (x > static_cast<uint64_t>(INT32_MAX)) return false;
+    *out = static_cast<int32_t>(x);
+    return true;
+  }
+  if (v.is_number_integer()) {
+    const int64_t x = v.get<int64_t>();
+    if (x < INT32_MIN || x > INT32_MAX) return false;
     *out = static_cast<int32_t>(x);
     return true;
   }
@@ -140,6 +144,10 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
     if (!arr.is_array() || arr.empty()) {
       return send_openai_error(res, 400, "hooks must be a non-empty array");
     }
+    if (arr.size() > kMaxCaptureHooks) {
+      return send_openai_error(res, 400, "hooks exceeds maximum count of " + std::to_string(kMaxCaptureHooks));
+    }
+    spec.hooks.reserve(arr.size());
     for (const auto& item : arr) {
       if (!item.is_object()) return send_openai_error(res, 400, "each entry in hooks must be an object");
       int32_t layer = 0;
@@ -160,6 +168,11 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
     const ojson& parr = body["projections"];
     if (!larr.is_array() || larr.empty()) return send_openai_error(res, 400, "layers must be a non-empty array");
     if (!parr.is_array() || parr.empty()) return send_openai_error(res, 400, "projections must be a non-empty array");
+    if (larr.size() > kMaxCaptureHooks || parr.size() > kMaxCaptureHooks || larr.size() > kMaxCaptureHooks / parr.size()) {
+      return send_openai_error(res, 400,
+                               "layers x projections exceeds maximum hook count of " +
+                                   std::to_string(kMaxCaptureHooks));
+    }
     bool want_in = true, want_out = true;
     if (present("sides")) {
       if (!parse_sides(body["sides"], &want_in, &want_out, &err)) return send_openai_error(res, 400, err);
@@ -179,6 +192,7 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
       }
       projs.push_back(pv.get<std::string>());
     }
+    spec.hooks.reserve(layers.size() * projs.size());
     for (int32_t layer : layers) {
       for (const std::string& proj : projs) {
         spec.hooks.push_back({layer, proj, want_in, want_out, true});
@@ -190,6 +204,9 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
     const ojson& parr = body["positions"];
     if (!parr.is_array() || parr.empty()) {
       return send_openai_error(res, 400, "positions must be a non-empty array of integers");
+    }
+    if (parr.size() > kMaxCapturePositions) {
+      return send_openai_error(res, 400, "positions exceeds maximum count of " + std::to_string(kMaxCapturePositions));
     }
     spec.positions.reserve(parr.size());
     for (const auto& pv : parr) {
@@ -235,35 +252,50 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
     return send_openai_error(res, 500, "activation capture produced no result", "server_error");
   }
 
-  const ActivationCaptureResult cap_res =
-      c.result.capture->to_result(c.result.usage.prompt_tokens, c.result.usage.reused_tokens);
-  res.set_header("X-Flyx-Prompt-Tokens", std::to_string(cap_res.prompt_tokens));
-  res.set_header("X-Flyx-Reused-Tokens", std::to_string(cap_res.reused_tokens));
+  const ActivationCapturePlan& plan = *c.result.capture;
+  const int32_t prompt_tokens = c.result.usage.prompt_tokens;
+  const int32_t reused_tokens = c.result.usage.reused_tokens;
+  const std::vector<CapturedTensorView> views = plan.views();
+  res.set_header("X-Flyx-Prompt-Tokens", std::to_string(prompt_tokens));
+  res.set_header("X-Flyx-Reused-Tokens", std::to_string(reused_tokens));
 
   if (format == "json") {
-    ojson tensors = ojson::object();
-    for (const CapturedTensor& t : cap_res.tensors) {
-      tensors[t.name] = {{"shape", ojson::array({t.rows, t.cols})}, {"data", t.data}};
+    const uint64_t payload_bytes = plan.total_bytes();
+    if (payload_bytes > kMaxJsonCaptureBytes) {
+      return send_openai_error(
+          res, 400,
+          "activation capture payload (" + std::to_string(payload_bytes) + " bytes) exceeds the " +
+              std::to_string(kMaxJsonCaptureBytes >> 20) + " MiB JSON limit; use format 'safetensors'");
     }
-    ojson out = {{"prompt_tokens", cap_res.prompt_tokens},
-                 {"reused_tokens", cap_res.reused_tokens},
-                 {"positions", cap_res.positions},
+    ojson tensors = ojson::object();
+    for (const CapturedTensorView& v : views) {
+      ojson data = ojson::array();
+      for (size_t i = 0; i < v.count; ++i) data.push_back(v.data[i]);
+      tensors[v.name] = {{"shape", ojson::array({v.rows, v.cols})}, {"data", std::move(data)}};
+    }
+    ojson out = {{"prompt_tokens", prompt_tokens},
+                 {"reused_tokens", reused_tokens},
+                 {"positions", plan.positions},
                  {"tensors", std::move(tensors)}};
     return send_json(res, 200, out);
   }
 
   std::vector<modelfile::SafetensorsF32Tensor> st_tensors;
-  st_tensors.reserve(cap_res.tensors.size());
-  for (const CapturedTensor& t : cap_res.tensors) {
-    st_tensors.push_back({t.name, {t.rows, t.cols}, t.data.data(), t.data.size()});
+  st_tensors.reserve(views.size());
+  for (const CapturedTensorView& v : views) {
+    st_tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
   }
   std::map<std::string, std::string> meta;
-  meta["prompt_tokens"] = std::to_string(cap_res.prompt_tokens);
-  meta["reused_tokens"] = std::to_string(cap_res.reused_tokens);
-  meta["positions"] = ojson(cap_res.positions).dump();
+  meta["prompt_tokens"] = std::to_string(prompt_tokens);
+  meta["reused_tokens"] = std::to_string(reused_tokens);
+  meta["positions"] = ojson(plan.positions).dump();
   meta["model"] = ad.served.name;
   meta["lora"] = ad.served.sched->lora_file();
-  std::string payload = modelfile::serialize_safetensors_f32(st_tensors, meta);
+  std::string payload;
+  std::string serr;
+  if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &payload, &serr)) {
+    return send_openai_error(res, 500, serr.empty() ? "failed to serialize safetensors payload" : serr, "server_error");
+  }
   res.status = 200;
   res.set_content(std::move(payload), "application/octet-stream");
 }

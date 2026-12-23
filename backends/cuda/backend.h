@@ -2626,8 +2626,10 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 int request_boundary(flyx_seq* s, int32_t begin);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
-// Lazy device staging for prefill activation capture (0 bytes when capture is off; freed in ~flyx_seq).
+// Temporary device staging for prefill activation capture (0 bytes when capture is off; released on prefill_ex exit
+// and in ~flyx_seq).
 void* ensure_capture_scratch(flyx_seq* s, size_t bytes);
+void free_capture_scratch(flyx_seq* s);
 
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);

@@ -169,6 +169,7 @@ def _load_lib(path: str):
     lib.flyx_capture_activations.restype = C.c_int
     lib.flyx_capture_activations.argtypes = [C.c_void_p, C.POINTER(_Req), C.POINTER(_CaptureReq),
                                              C.POINTER(C.POINTER(_CaptureResult)), C.POINTER(Usage), C.POINTER(_Err)]
+    lib.flyx_capture_result_free.restype = None
     lib.flyx_capture_result_free.argtypes = [C.POINTER(_CaptureResult)]
     return lib
 

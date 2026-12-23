@@ -197,10 +197,15 @@ std::string make_single_linear_peft(const std::filesystem::path& src_dir, const 
   std::vector<float> fa(da.size()), fb(db.size());
   for (size_t i = 0; i < da.size(); ++i) fa[i] = float(da[i]);
   for (size_t i = 0; i < db.size(); ++i) fb[i] = float(db[i]);
-  const std::string blob = modelfile::serialize_safetensors_f32({
-      {ka, {ra, ca}, fa.data(), fa.size()},
-      {kb, {rb, cb}, fb.data(), fb.size()},
-  });
+  std::string blob;
+  if (!modelfile::serialize_safetensors_f32(
+          {
+              {ka, {ra, ca}, fa.data(), fa.size()},
+              {kb, {rb, cb}, fb.data(), fb.size()},
+          },
+          {}, &blob, &err)) {
+    throw std::runtime_error("serialize single-linear PEFT safetensors: " + err);
+  }
   std::ofstream out(dst_dir / "adapter_model.safetensors", std::ios::binary | std::ios::trunc);
   out.write(blob.data(), std::streamsize(blob.size()));
   if (!out) throw std::runtime_error("failed writing single-linear PEFT safetensors");

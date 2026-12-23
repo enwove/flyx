@@ -3,6 +3,7 @@
 // (GDN TILED -> HF GROUPED head order), and tensor result packing.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -12,6 +13,10 @@
 #include "flyx/backend_abi.h"
 
 namespace flyx {
+
+inline constexpr size_t kMaxCaptureHooks = 4096;
+inline constexpr size_t kMaxCapturePositions = 65536;
+inline constexpr uint64_t kMaxCaptureBytes = 512ULL << 20;  // 512 MiB total float32 capture payload cap
 
 struct ActivationHookSpec {
   int32_t layer = 0;
@@ -34,6 +39,14 @@ struct CapturedTensor {
   int32_t rows = 0;
   int32_t cols = 0;
   std::vector<float> data;
+};
+
+struct CapturedTensorView {
+  std::string name;
+  int32_t rows = 0;
+  int32_t cols = 0;
+  const float* data = nullptr;
+  size_t count = 0;
 };
 
 struct ActivationCaptureResult {
@@ -82,6 +95,8 @@ struct ActivationCapturePlan {
   // Permute any GDN TILED buffers into HF GROUPED order once after prefill completes.
   void canonicalize(const flyx_model_desc& desc);
 
+  uint64_t total_bytes() const;
+  std::vector<CapturedTensorView> views() const;
   ActivationCaptureResult to_result(int32_t prompt_tokens, int32_t reused_tokens) const;
 };
 

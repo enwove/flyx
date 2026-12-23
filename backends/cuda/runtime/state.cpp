@@ -4496,6 +4496,14 @@ void* ensure_capture_scratch(flyx_seq* s, size_t bytes) {
   return p;
 }
 
+void free_capture_scratch(flyx_seq* s) {
+  if (!s || !s->capture_buf) return;
+  cudaStreamSynchronize(s->st);
+  cudaFree(s->capture_buf);
+  s->capture_buf = nullptr;
+  s->capture_buf_bytes = 0;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {

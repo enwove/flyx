@@ -3230,8 +3230,8 @@ bool validate_capture(const RefModel* m, const flyx_activation_capture* cap, std
     const flyx_activation_hook& h = cap->hooks[i];
     if (h.block < 0 || h.block >= int(m->blocks.size()))
       return *err = "prefill_ex: capture hook block out of range", false;
-    if ((h.want_in != 0 && h.want_in != 1) || (h.want_out != 0 && h.want_out != 1))
-      return *err = "prefill_ex: capture hook want_in/want_out must be 0 or 1", false;
+    if ((h.want_in != 0 && h.want_in != 1) || (h.want_out != 0 && h.want_out != 1) || (!h.want_in && !h.want_out))
+      return *err = "prefill_ex: capture hook want_in/want_out invalid", false;
     if ((h.want_in && !h.in_dst) || (h.want_out && !h.out_dst))
       return *err = "prefill_ex: capture hook missing destination buffer", false;
     const flyx_block& blk = m->blocks[size_t(h.block)];
