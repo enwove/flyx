@@ -319,6 +319,7 @@ struct ShapeCandidateSummary {
   double compute_ms = 0.0;
   double exposed_transfer_ms = 0.0;
   double vmm_pass_ms = 0.0;
+  double publish_ms = 0.0;  // of pass_ms: the passes' publishes (PrefillQuote::publish_ms)
   uint64_t held_vram_bytes = 0;
   uint64_t resident_weight_bytes = 0;
   int resident_weight_objects = 0;

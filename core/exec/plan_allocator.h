@@ -124,6 +124,7 @@ struct PreparedExecution {
   int backend_rc = 0;           // raw return code from enter_prefill/enter_decode (0 when succeeded or not called)
   bool cache_hit = false;       // the compiled plan came from the compile cache
   bool already_active = false;  // nothing published: the bound state already is this compiled plan (0 compile/moves)
+  bool shared_bind = false;     // a prefill pass bound on its prompt's shared manifest (file comment)
   bool projected = false;       // bound on another pass's manifest (shape or objects) than the plan was solved on
   bool retiered = false;        // the session's host-tier facts changed the plan's tiers, stage depth or moves_off
   bool budget_checked = false;  // the bound walk's peaks were checked against live budgets in this call

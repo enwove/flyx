@@ -576,6 +576,7 @@ int shared_binds(Fixture& f, KvSpans kv, int64_t n, const PrefillPassLimits& lim
     const int calls = f.mock.calls;
     const auto pass = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, *prep.passes);
     CHECK(pass.ok);
+    CHECK(pass.shared_bind == !p.last);  // the passes of the width ride the shared bind, the narrower last its own
     const KvRange reads = pass_reads(p, kv);
     CHECK(f.mock.prefill_kv.back().holds(reads));
     if (f.mock.calls == calls) {
@@ -600,7 +601,7 @@ int shared_binds(Fixture& f, KvSpans kv, int64_t n, const PrefillPassLimits& lim
   CHECK(PrefillPassSplit::make(alone_in, prep.passes->planned(), {}, &alone, &err) == PrefillSplitStatus::ok);
   CHECK(alone.passes() == 1 && alone.width() == p.rows);
   const auto own = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, alone);
-  CHECK(own.ok && !own.already_active);
+  CHECK(own.ok && !own.already_active && !own.shared_bind);
   const KvRange reads = pass_reads(p, kv);
   CHECK(f.mock.prefill_kv.back().begin == reads.begin && f.mock.prefill_kv.back().end == reads.end);
   return bound;

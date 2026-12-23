@@ -239,6 +239,15 @@ int32_t decode_rate_bucket(double v) {
 // its anchor holds still.  Before the first sample there is no anchor, and the rate itself has not moved.
 double versioned_rate(double live, double anchor) { return anchor > 0.0 ? anchor : live; }
 
+// UnifiedPlan::pass_publish_granules of a quote.
+std::vector<uint64_t> pass_publish_granules_of(const PrefillQuote& q) {
+  std::vector<uint64_t> out;
+  if (q.passes.size() < 2) return out;
+  out.reserve(q.passes.size());
+  for (const PrefillPassPrice& p : q.passes) out.push_back(p.publish_granules);
+  return out;
+}
+
 // Every input of a wide solve that WideCacheKey does not already name (budgets are re-checked on the hit itself, and
 // the bound layout is held by the entry).
 uint64_t wide_constraints_hash(const PlanRequest& req) {
@@ -3868,6 +3877,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       return refused;
     }
     out.exec_ms = q.pass_ms;
+    out.pass_publish_granules = pass_publish_granules_of(q);
     out.move_in = q.move_in;
     out.move_in_ms = q.move_in.ms;
     out.move_to_decode_ms = q.home_ms();
@@ -4602,6 +4612,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       PrefillQuote q = pricer.quote(cand, sm_ptr, &smr, &cand.walk_result, &swopt);
       if (!q.feasible) return false;
       cand.exec_ms = q.pass_ms;
+      cand.pass_publish_granules = pass_publish_granules_of(q);
       cand.move_in = q.move_in;
       cand.move_in_ms = q.move_in.ms;
       cand.move_to_decode_ms = q.home_ms();
@@ -4834,6 +4845,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pinned_fixed = 0, g_w_pair_max = 0, g_kv_step_max = 0;
   uint64_t g_max_layer_pg = 0, g_kv_non_res_bytes = 0, g_kv_all_bytes = 0;
   double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
+  double g_kv_row_bytes = 0.0;  // the K/V the decode layout keeps resident, a prompt row's (the passes' publishes)
   double g_hbm_fixed_weight_bytes = 0.0, g_hbm_kv_bytes = 0.0, g_hbm_act_per_row = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
   if (automatic && rows > 1 && req.speeds && req.speeds->valid()) {
@@ -4872,6 +4884,19 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
       const uint64_t rank_gran = held_granule_of(req.state);
       const WalkIndex index_hi(m_hi);
+      {
+        const WalkIndex index_lo(m_lo);
+        const auto resident_kv = [&](const ResourceManifest& m, const WalkIndex& index) {
+          double bytes = 0.0;
+          for (const auto& o : m.objects) {
+            if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) &&
+                decode_plan.resident_keys.count(object_key_of(o)) != 0)
+              bytes += double(index.committed_bytes(size_t(o.id), HardwareSpeeds::publish_granule_bytes));
+          }
+          return bytes;
+        };
+        g_kv_row_bytes = std::max(0.0, (resident_kv(m_hi, index_hi) - resident_kv(m_lo, index_lo)) / dr);
+      }
       for (const auto& o : m_hi.objects) {
         const uint64_t k = object_key_of(o);
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
@@ -4990,8 +5015,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + carried + workspace + row_result + KV).
       const double ws_need = g_ws_base + g_ws_slope * double(w_kern);
       const double act_need = g_act_base + g_act_slope * double(pass_r);
-      const double v_low = double(sb.carried_prefill_bytes) + double(g_w_pair_max) + ws_need + act_need +
-                           double(std::max(g_kv_step_max, g_kv_all_bytes - g_kv_non_res_bytes));
+      const double kv_low = double(std::max(g_kv_step_max, g_kv_all_bytes - g_kv_non_res_bytes));
+      const double v_low = double(sb.carried_prefill_bytes) + double(g_w_pair_max) + ws_need + act_need + kv_low;
       const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget);
 
       // Fixed tiers: staged weights need pinned scratch. Single-copy residents release backing.
@@ -5037,7 +5062,15 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
       const double w_stream_pg_pass = w_pg_shape * g_visit_mult;
       const double t_io = prefill::transfer_ms(w_stream_pass, h2d_rate, w_stream_pg_pass, stage_rate);
-      double t_exec = 0.0;
+      // Each pass's publish (prefill_pricing.h): every pass maps the K/V granules its rows add (so every width pays for
+      // each granule once), and a pass after the first pays the fixed part too unless it shares its prompt's bind: one
+      // of the shape's width after another, from the third on (the second binds the shared manifest itself), where
+      // every K/V and state object stays on the device and the decode layout, the prompt's K/V in it, keeps its place
+      // beside the pass's working set (sizes alone, as the bind decides).
+      const bool shares = g_kv_non_res_bytes == 0 &&
+                          (sb.device_bytes == 0 || double(decode_plan.held_peak_bytes) + v_low - kv_low <= v_budget);
+      const PassPublishPrice publish = req.speeds->pass_publish_price();
+      double t_exec = 0.0, t_publish = 0.0;
       const double ctx_eff_hi = double(std::max<int64_t>(req.work.pos_begin, 0)) + 0.5 * double(g_r_hi);
       for (int p = 0; p < n_passes; ++p) {
         const int pr = std::min(pass_r, rows - p * pass_r);
@@ -5052,7 +5085,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                                                    g_attn_flops_per_row * pr, attn_rate,
                                                    pass_hbm_bytes, hbm_rate, g_base_launch_ms * pc);
         t_exec += prefill::execution_ms(compute, t_io, f_str);
+        const double granules = std::ceil(g_kv_row_bytes * double(pr) / double(HardwareSpeeds::publish_granule_bytes));
+        t_publish += publish.ms(uint64_t(granules), p == 0 || (shares && pr == pass_r && p > 1));
       }
+      t_exec += t_publish;
 
       // One move-in and one return. Under the shared pre-mapped phase pool (pack_resident_weights_in_pool), pool
       // granules stay mapped across phase=0 <-> phase=1, so VMM touches only net pool growth back to decode.
@@ -5625,6 +5661,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // from the bound layout and the return home once each.  walk_plan and walk_result above stay the solve's own.
   const PrefillQuote& win_q = *solved.prefill_quote;
   out.exec_ms = win_q.pass_ms;
+  out.pass_publish_granules = pass_publish_granules_of(win_q);
   out.move_to_decode_ms = win_q.home_ms();
   out.move_in = win_q.move_in;
   out.move_in_ms = out.move_in.ms;

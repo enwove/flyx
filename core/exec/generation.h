@@ -443,6 +443,10 @@ class Generation {
   int64_t unified_prefill_predicted_pos_ = -1;
   int unified_prefill_predicted_rows_ = 0;
   double unified_prefill_host_read_bytes_ = 0.0;
+  // The current pass's own publish, where it is a later pass that published one (0: none), and the K/V granules its
+  // solve priced it with (UnifiedPlan::pass_publish_granules): its metrics carry them to HardwareSpeeds.
+  double unified_prefill_publish_ms_ = 0.0;
+  uint64_t unified_prefill_publish_granules_ = 0;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;

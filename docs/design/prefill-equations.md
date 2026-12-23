@@ -38,9 +38,23 @@ When I <= s C there is no estimated stall. Otherwise exactly I - s C is exposed.
 Missing stage throughput omits the staging estimate. Context enters the estimate through
 the pass midpoint for KV bytes. The full quote uses per-step work at each actual position.
 
+A pass after the first waits for its own publish: its bind maps the K granules of KV
+its rows add, then binds its walk,
+
+    U = U_fix + u K
+
+A pass that shares its prompt's bind pays u K alone, and so does the first pass, whose
+bind is the plan's allocation (every split pays for each granule once): one of the
+shape's width after another shares where every K/V and recurrent state object stays on
+the device (for the ranking, also where the prompt's KV fits beside the decode layout;
+the quote counts K from each pass's own walk plan), but for the second pass after a
+first bound under the plan's own shape, which binds the shared manifest itself.
+U_fix is the running mean of measured later-pass publishes beyond their granules; u is the
+backend's measured VMM map and access of a granule (a prior where the backend reports none).
+
 A layout holding D bytes in budget V displaces clamp(D + arena - V, 0, D) bytes.
 Use the current layout for retirement and the decode layout for reload. Transition time
-includes copy and VMM costs. Let X = sum(E) and Y = entry + X + return.
+includes copy and VMM costs. Let X = sum(E + U) and Y = entry + X + return.
 Over the widths that appear to fit, minimize max(X / min(X), Y / min(Y)).
 The minima belong to the same request. This minimizes the larger relative slowdown
 across execution and end-to-end latency. Break ties by X, then Y. Verify one width; a layer-major one is quoted beside

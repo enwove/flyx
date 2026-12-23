@@ -1536,10 +1536,11 @@ int cmd_solve_plan(const Args& a) {
         std::fprintf(
             stderr,
             "  cand pass_rows=%d order=%s sub_rows=%d pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f "
-            "vmm=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
+            "vmm=%.1f pub=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
             "h2d=%.1f d2h=%.1f stg=%.1f MiB | FEASIBLE\n",
             c_pr, c_ord, cs.shape.sub_rows, cs.pull_ahead, cs.stage_ahead, cs.total_ms, cs.pass_ms, cs.compute_ms,
-            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.decode_copy_back_ms, cs.kv_reload_ms, cs.transition_vmm_ms,
+            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.publish_ms, cs.decode_copy_back_ms, cs.kv_reload_ms,
+            cs.transition_vmm_ms,
             double(cs.held_vram_bytes) / double(1ull << 20), double(cs.resident_weight_bytes) / double(1ull << 20),
             double(cs.pinned_peak_bytes) / double(1ull << 20), double(cs.pageable_bytes) / double(1ull << 20),
             double(cs.private_host_ram_bytes) / double(1ull << 20), double(cs.h2d_total_bytes) / double(1ull << 20),

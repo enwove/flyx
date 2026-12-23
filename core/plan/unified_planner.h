@@ -291,6 +291,9 @@ struct UnifiedPlan {
   // layer (heat_layout_gap): what its own choice costs a round at that heat, which the rent of keeping it for a heat
   // that moved since (KeptDecodeRent) counts from.
   double heat_gap_ms = 0.0;
+  // A prompt plan's passes as its quote priced them: each pass's K/V granules (PrefillPassPrice::publish_granules),
+  // what a later pass's measured publish is taken beyond (HardwareSpeeds::ingest).  Empty: one pass.
+  std::vector<uint64_t> pass_publish_granules;
   // Explicit origin, set once at construction and carried by every copy (caches, pass projections): true only for a
   // plan built from PlanRequest::hand_plan_override (all-default rules included), false for every automatic plan
   // (steady decode layout, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner

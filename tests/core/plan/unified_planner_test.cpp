@@ -2792,6 +2792,75 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
         "bound pool arena: the weight at offset 0 of the bound pool leaves the device for the arena");
 }
 
+// The ranking and the quote price every pass's publish (HardwareSpeeds::pass_publish_price): a 40K prompt on the MoE
+// rig, everything kept on the device.  Every pass pays the K/V granules its rows add, the first included, so a cost a
+// granule charges every candidate the same and never picks one: the 8K and 16K splits alike, and one pass (its 8K
+// sub-batches the 8K split's passes) alike with the 8K split.  Passes of the split's width share the prompt's bind from
+// the third on (the second binds it, the first bound under the plan's own shape); the 16K split's last pass (8K rows)
+// binds its own.  Free publishes leave the 16K split first (fewer passes); a fixed part of 100 s takes the 8K split,
+// which pays it once to the 16K split's twice.
+void test_publish_term_ranks_widths() {
+  constexpr int kRows = 40960;
+  const HandPlanShape narrow{kRows, ManifestOrder::pass_by_pass, 0, 8192};
+  const HandPlanShape wide{kRows, ManifestOrder::pass_by_pass, 0, 16384};
+  const HandPlanShape one_pass{kRows, ManifestOrder::layer_by_layer, 8192, 0};
+  const auto same = [](const HandPlanShape& a, const HandPlanShape& b) {
+    const auto passes = [](const HandPlanShape& x) {
+      return x.pass_rows <= 0 || x.pass_rows >= x.rows ? 0 : x.pass_rows;
+    };
+    return a.order == b.order && a.sub_rows == b.sub_rows && passes(a) == passes(b);
+  };
+  struct Pick {
+    HandPlanShape chosen;
+    std::vector<double> publish_ms;  // each candidate's (its quote), in order; -1: not evaluated
+  };
+  auto pick = [&](const std::vector<HandPlanShape>& cands, double fixed_ms, double per_granule_ms) {
+    MoeShape sh;
+    MoeRig rig(sh);
+    rig.hw.prefill_publish_ms = fixed_ms;
+    rig.hw.prefill_publish_ms_per_granule = per_granule_ms;
+    rig.req.state.budgets.device_bytes = 64 * kGiB;
+    rig.req.work.max_ctx = kRows + 4096;
+    PlanRequest req = rig.req;
+    req.work.rows = kRows;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    req.candidate_shapes = cands;
+    std::vector<ShapeCandidateSummary> shapes;
+    req.evaluated_shapes = &shapes;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.plan(req);
+    check(p.ok, "publish ranking: plan ok: " + p.error);
+    Pick out{p.shape, std::vector<double>(cands.size(), -1.0)};
+    for (const auto& s : shapes)
+      for (size_t i = 0; i < cands.size(); ++i)
+        if (same(s.shape, cands[i])) out.publish_ms[i] = s.publish_ms;
+    std::printf("  publish ranking: fixed %.0f ms, %.1f ms a granule: %s %d/%d chosen; publishes", fixed_ms,
+                per_granule_ms, p.shape.order == ManifestOrder::pass_by_pass ? "pbp" : "lbl", p.shape.pass_rows,
+                p.shape.sub_rows);
+    for (size_t i = 0; i < cands.size(); ++i)
+      std::printf(" %d/%d: %.1f ms", cands[i].pass_rows, cands[i].sub_rows, out.publish_ms[i]);
+    std::printf("\n");
+    return out;
+  };
+  const std::vector<HandPlanShape> splits{narrow, wide};
+  const Pick free_pub = pick(splits, 0.0, 0.0), fixed_pub = pick(splits, 100000.0, 0.0),
+             granule_pub = pick(splits, 0.0, 50.0);
+  check(same(free_pub.chosen, wide) && free_pub.publish_ms[1] == 0.0, "free publishes: the 16K split, fewer passes");
+  check(same(fixed_pub.chosen, narrow) && fixed_pub.publish_ms[0] == 100000.0 && fixed_pub.publish_ms[1] == 200000.0,
+        "a fixed part of 100 s: the 8K split, its second pass binding the prompt's shared manifest and the rest "
+        "sharing it; the 16K split's second pass and its last, narrower one each bind");
+  check(same(granule_pub.chosen, wide) && granule_pub.publish_ms[0] > 0.0 &&
+            granule_pub.publish_ms[0] == granule_pub.publish_ms[1],
+        "a cost a granule: both splits pay for each granule once, the 16K split stays");
+
+  const std::vector<HandPlanShape> one_or_split{one_pass, narrow};
+  const Pick one_free = pick(one_or_split, 0.0, 0.0), one_granule = pick(one_or_split, 0.0, 50.0);
+  check(one_granule.publish_ms[0] > 0.0 && one_granule.publish_ms[0] == one_granule.publish_ms[1],
+        "a cost a granule: one pass pays for each granule once, as the split of its sub-batches does");
+  check(same(one_granule.chosen, one_free.chosen), "a cost a granule: the same choice between one pass and a split");
+}
+
 }  // namespace
 
 // The room every session keeps for prompt passes on its bound decode layout (Engine::priced_bound_pass_rows), on a
@@ -3019,6 +3088,7 @@ int main(int argc, char** argv) {
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   test_layer_major_winner_against_pass_major();
+  test_publish_term_ranks_widths();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

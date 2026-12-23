@@ -144,6 +144,12 @@ struct ExecutionMetrics {
   bool decode_features = false;
   double hbm_bytes = 0.0;
   double cpu_cold_bytes = 0.0;
+
+  // A prompt's pass after its first that published its own bind: the host time of that publish (the GPU waits
+  // through it) and the K/V granules (HardwareSpeeds::publish_granule_bytes) the plan priced it as mapping.  They move
+  // HardwareSpeeds::prefill_publish_ms; 0 publish_ms: no such publish (a first pass, a shared bind, a decode round).
+  double publish_ms = 0.0;
+  uint64_t publish_granules = 0;
 };
 
 // Where a rate's current value came from.  A prior is a built-in default or a heuristic seed, a probe a measurement
@@ -219,6 +225,17 @@ struct CpuWidthRate {
 std::vector<CpuWidthRate> dense_cpu_widths_of(const flyx_plan_facts& pf);
 
 // Measured hardware capabilities for one loaded device + host pair.
+// A pass's publish price (HardwareSpeeds::pass_publish_price, the width ranking's and the quote's): its `granules` at
+// ms_per_granule, and fixed_ms unless it binds nothing of its own (`shares_bind`: it shares its prompt's bind, or it is
+// the first pass, bound by the plan's own allocation).
+struct PassPublishPrice {
+  double fixed_ms = 0.0;
+  double ms_per_granule = 0.0;
+  double ms(uint64_t granules, bool shares_bind) const {
+    return (shares_bind ? 0.0 : fixed_ms) + ms_per_granule * double(granules);
+  }
+};
+
 class HardwareSpeeds final {
  public:
   // Measured bus & memory transfer rates (bytes / ms).
@@ -252,6 +269,27 @@ class HardwareSpeeds final {
   double gpu_attn_flops_per_ms = 0.0;       // effective attention FLOPs/ms (0 = reuse gpu_compute_flops_per_ms)
   double gpu_launch_overhead_ms = 0.015;    // fixed per-step kernel launch floor (ms)
   double kv_index_scan_overhead_ms = 0.05;  // KV indexer fixed scan+select overhead per global visit (ms)
+
+  // A prompt's pass after its first publishes its own bind before its first step (the runtime maps the K/V granules
+  // its rows add and binds its walk) and the GPU waits through it: prefill_publish_ms + prefill_publish_ms_per_granule
+  // x the granules of publish_granule_bytes it maps (pass_publish_price).  A pass that shares its prompt's bind
+  // publishes nothing: its K/V granules are mapped by the bind it shares, at the same cost a granule; so are the first
+  // pass's, by the plan's own allocation.  The cost a granule is the backend's VMM probe, its map and access of a
+  // granule (seed_publish_granule_cost); prefill_publish_ms is the running mean of what the engine measures beyond the
+  // granules (ingest).  The values below are priors: the fixed part's until a publish is measured, the cost a
+  // granule's where the backend reports no VMM costs.
+  double prefill_publish_ms = 17.2;
+  double prefill_publish_ms_per_granule = 0.091;
+  uint64_t prefill_publish_samples = 0;
+  static constexpr uint64_t publish_granule_bytes = 2ull << 20;
+  // The cost a granule from the backend's measured VMM costs: map and access a granule (as residency_solver's
+  // publish_vmm_ms prices a publish), scaled to publish_granule_bytes.  A model that is not valid() keeps the prior.
+  void seed_publish_granule_cost(const VmmCostModel& v) {
+    if (v.valid())
+      prefill_publish_ms_per_granule =
+          (v.map_ms_per_granule + v.access_ms_per_granule) * double(publish_granule_bytes) / double(v.granule_bytes);
+  }
+  PassPublishPrice pass_publish_price() const { return {prefill_publish_ms, prefill_publish_ms_per_granule}; }
   std::vector<ComputeAnchor> gemm_anchors;  // sorted ascending by rows; piecewise log-linear effective FLOP/s
 
   // Optional measured per-granule VMM costs (cuMemMap / cuMemUnmap / cuMemSetAccess).

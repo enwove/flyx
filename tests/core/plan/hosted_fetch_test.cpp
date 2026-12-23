@@ -492,6 +492,8 @@ HardwareSpeeds speeds() {
   s.gpu_compute_flops_per_ms = kFlopsPerMs;
   s.gemm_anchors = {ComputeAnchor{1, kFlopsPerMs}};
   s.gpu_launch_overhead_ms = 0.0;
+  s.prefill_publish_ms = 0.0;  // the later passes' publishes: prefill_pricing_test
+  s.prefill_publish_ms_per_granule = 0.0;
   return s;
 }
 

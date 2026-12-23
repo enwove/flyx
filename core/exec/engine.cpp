@@ -2641,7 +2641,11 @@ void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const Layout
   vmm.map_ms_per_granule = report.vmm.map_ms_per_granule;
   vmm.unmap_ms_per_granule = report.vmm.unmap_ms_per_granule;
   vmm.access_ms_per_granule = report.vmm.access_ms_per_granule;
-  if (vmm.valid()) resource_vmm_cost_ = vmm;
+  if (vmm.valid()) {
+    resource_vmm_cost_ = vmm;
+    // The prices were probed before the load's first publish measured these (initialize_load_prices).
+    hardware_speeds_.seed_publish_granule_cost(vmm);
+  }
 }
 
 // Reservation and publication need the same shapes, each sized from the layout current at that phase.

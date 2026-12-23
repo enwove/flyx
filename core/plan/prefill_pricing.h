@@ -34,6 +34,16 @@
 // write-backs (PrefillStepSpeeds::hosted_read_bytes).  Only a pass with no such step, or whose readers' rows do not
 // tile it, takes the quote as one serial block after its walk price (the old rule).  Never both: a pass's fetch is
 // priced once, on the timeline or after it.
+//
+// A pass after the first publishes its bind before its first step, and the GPU waits through it
+// (HardwareSpeeds::pass_publish_price): a fixed part, and the K/V granules its rows add to the resident K/V of its walk
+// plan.  A pass of the split's width after another of it shares its prompt's bind (PlanAllocator) where its walk plan
+// keeps every K/V and state object on the device: the bind it shares maps its granules, at the same cost a granule,
+// and it pays no fixed part.  The second pass after a first bound under the plan's own shape (not narrowed, in the
+// plan's order) binds the shared manifest under its own shape and pays the fixed part.  The bind may still refuse to
+// share where that K/V does not fit beside the pool the decode left, which only the live pool shows.  The first pass's
+// bind is the plan's own allocation: it maps the first pass's K/V granules at the same cost a granule (every candidate
+// pays for each granule once, however many passes it takes), and its fixed part is no candidate's.
 #pragma once
 
 #include <cstdint>
@@ -259,7 +269,14 @@ struct PrefillPassPrice {
   PrefillPass pass;
   bool fits = false;               // inside its own shape's budgets (check_hand_plan_fit)
   bool priced = false;             // price_walk_pass priced it (only while every pass before it fit and priced)
-  double pass_ms = 0.0;            // its makespan alone (no move-in, no return home), hosted_kv_ms included
+  // Its makespan alone (no move-in, no return home), hosted_kv_ms and publish_ms included.
+  double pass_ms = 0.0;
+  // The publish of its bind before its first step (HardwareSpeeds::pass_publish_price), the resident K/V granules
+  // its rows add (mapped by its own bind, by the one it shares, or for the first pass by the plan's own allocation),
+  // and whether it shares its prompt's bind (file comment).  The first pass pays its granules alone.
+  double publish_ms = 0.0;
+  uint64_t publish_granules = 0;
+  bool shares_bind = false;
   // Its hosted caches' fetch (PrefillPricingInputs::kv_geometry): on its steps, their busy time on the in-place lane
   // (inside the walk price's makespan, contended or not); placed serially, the block added after it.
   double hosted_kv_ms = 0.0;
@@ -318,6 +335,7 @@ struct PrefillQuote {
   uint64_t stage_bytes = 0;
   uint64_t host_read_bytes = 0;
   double pass_ms = 0.0;              // the passes one after another (each its makespan, in-pass VMM inside)
+  double publish_ms = 0.0;           // part of pass_ms: the passes' publishes, summed
   double hosted_kv_ms = 0.0;         // part of pass_ms (and of keys.total_ms): the hosted caches' fetches, summed
   uint64_t hosted_bytes = 0;         // what they fetch, summed (never in traffic_bytes: the same for every candidate)
   double hosted_serial_ms = 0.0;     // of hosted_kv_ms: the passes that placed it serially (no reader step)
@@ -332,8 +350,8 @@ struct PrefillQuote {
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
   // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's serially placed
-  // hosted fetch (0 without one: then the sum is a one-pass candidate's keys_of to the bit).  A fetch placed on the
-  // last pass's steps is inside its ttft already.
+  // hosted fetch and its publish (a one-pass candidate's keys_of and its publish, to the bit without a serial fetch).
+  // A fetch placed on the last pass's steps is inside its ttft already.
   PrefillQuoteKeys keys;
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked
@@ -402,6 +420,9 @@ class PrefillPricing {
   HostTierFacts facts_;
   std::vector<uint8_t> decode_resident_;  // per object of the last pass's manifest; empty: no return home
   uint64_t decode_held_peak_bytes_ = 0;
+  PassPublishPrice publish_;               // HardwareSpeeds::pass_publish_price
+  int width_ = 0;                          // the split's width: its passes of it may share a bind
+  bool first_binds_planned_shape_ = false;  // PrefillPassSplit::first_binds_planned_shape: the second pass binds again
   bool price_move_in_ = false;
   std::vector<uint8_t> move_in_source_;    // per object of the first pass's manifest
   std::vector<uint8_t> must_be_resident_;  // idem (empty: none)

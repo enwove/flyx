@@ -843,6 +843,20 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     }
   }
 
+  // A later pass's own publish: what it took beyond its granules (at the backend's measured cost a granule) joins
+  // the running mean of the fixed part, which replaces the prior at the first one.
+  if (!m.is_decode_round && m.publish_ms > 0.0 && std::isfinite(m.publish_ms)) {
+    const double fixed = std::max(0.0, m.publish_ms - prefill_publish_ms_per_granule * double(m.publish_granules));
+    ++prefill_publish_samples;
+    const double next = prefill_publish_samples == 1
+                            ? fixed
+                            : prefill_publish_ms + (fixed - prefill_publish_ms) / double(prefill_publish_samples);
+    if (next != prefill_publish_ms) {
+      prefill_publish_ms = next;
+      updated = true;
+    }
+  }
+
   if (updated || fitted_moved) ++online_samples;
   if (updated) ++price_revision;
   if (allow_version_bump && (updated || fitted_moved)) commit_version_if_drifted();

@@ -21,6 +21,20 @@ constexpr double kMsEps = 1e-9;  // better_plan's tie band
 
 uint64_t private_ram_of(const WalkResult& w) { return w.host_peak_bytes + w.private_pageable_bytes; }
 
+// The publish granules of the K/V a pass's walk plan keeps resident (committed: the positions its steps touch), what
+// its own bind maps of them.
+uint64_t resident_kv_granules(const WalkIndex& index, const WalkPlan& wp) {
+  constexpr uint64_t g = HardwareSpeeds::publish_granule_bytes;
+  uint64_t n = 0;
+  for (const auto& o : index.manifest().objects) {
+    const size_t id = size_t(o.id);
+    const bool kv = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft;
+    if (!kv || o.bytes == 0 || id >= wp.keep.size() || wp.keep[id] != Keep::resident) continue;
+    n += (index.committed_bytes(id, g) + g - 1) / g;
+  }
+  return n;
+}
+
 bool same_shape(const HandPlanShape& a, const HandPlanShape& b) {
   return a.rows == b.rows && a.order == b.order && a.sub_rows == b.sub_rows && a.pass_rows == b.pass_rows;
 }
@@ -98,6 +112,8 @@ struct Sums {
   double hosted_ms = 0.0;       // every pass's hosted_kv_ms (inside pass_ms)
   double hosted_serial_ms = 0.0;     // every pass's serially placed fetch (inside hosted_ms)
   double last_hosted_serial_ms = 0.0;  // the last pass's (not in its ttft; added to the total after it)
+  double publish_ms = 0.0;             // every later pass's publish (inside pass_ms)
+  double last_publish_ms = 0.0;        // the last pass's (not in its ttft; added to the total after it)
 };
 
 // A step that may fetch from a hosted cache: a layer step reading by a native selection with a dense prefix (only
@@ -274,6 +290,9 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   facts_ = in.facts;
   decode_held_peak_bytes_ = in.decode_held_peak_bytes;
   threads_ = std::max(in.threads, 1);
+  publish_ = in.speeds->pass_publish_price();
+  width_ = in.split->width();
+  first_binds_planned_shape_ = in.split->first_binds_planned_shape();
 
   // Budgets once a distinct pass shape: a long prompt's passes come in a few widths.
   std::vector<std::pair<HandPlanShape, PrefillBudgets>> shape_budgets;
@@ -405,6 +424,11 @@ struct PrefillPricing::PassQuote {
   std::string misfit;  // !pp.fits: check_hand_plan_fit's reason, the pass named
   PassTiming timing;   // its price, made when it fits (quote() reads it only while every pass before it fit and priced)
   MoveInCost move_in;  // pass 0 with price_move_in_: the move from the bound layout, made when it priced
+  // Made when it priced: the publish granules of the K/V its walk plan keeps resident and, of several passes, whether
+  // that plan keeps every K/V and state object on the device (a shared bind's condition).  quote() prices its publish
+  // from them and the pass before's granules.
+  uint64_t kv_granules = 0;
+  bool keeps_state = false;
   std::exception_ptr thrown;
   Stage thrown_at = Stage::before_walk;
 };
@@ -486,6 +510,10 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
     home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
     r.timing =
         price_walk_pass(m, r.proj.wp, wr, pf.basis->speeds, last && !decode_resident_.empty() ? &home : nullptr);
+    if (r.timing.valid) {
+      r.kv_granules = resident_kv_granules(pf.basis->index(m), r.proj.wp);
+      if (passes_.size() > 1) r.keeps_state = keeps_state_on_device(m, r.proj.wp);
+    }
     if (r.timing.valid && k == 0 && price_move_in_) {
       stage = PassQuote::Stage::move_in;
       r.move_in = count_move_in(m, r.proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
@@ -524,6 +552,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   Sums sum;
   PassTiming last_timing;
   bool priced_all = true;  // every pass so far fit and was priced
+  uint64_t kv_granules_before = 0;  // the resident K/V granules of the pass before
   // The walks `budget` still allows.  Every pass read charges one in pass order (a reused walk, never charged, is a
   // one-pass split's only pass), so a pass from this index on is never walked: its charge refuses first.
   const size_t walk_room = budget && budget->max_walks != 0
@@ -622,7 +651,19 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
           pp.hosted_kv_ms = t.hosted_read_total_ms + basis.hosted_serial_ms;
           pp.hosted_bytes = basis.hosted.bytes;
           pp.hosted_placement = basis.hosted.placement;
-          pp.pass_ms = t.pass_ms + basis.hosted_serial_ms;
+          // Every pass's publish maps the K/V granules its rows add to the pass before's (the first pass's, all of
+          // its own), so a split pays for each granule once however many passes it takes.  A pass after the first
+          // publishes its own bind before its first step and pays the fixed part too, unless it is one of the split's
+          // width after another and shares its prompt's bind (the runtime's PlanAllocator) where its walk plan keeps
+          // every K/V and state object on the device: the bind it shares maps its granules, at the same cost a granule.
+          // The second pass after a first bound under the plan's own shape binds the shared manifest itself.
+          pp.publish_granules = r.kv_granules > kv_granules_before ? r.kv_granules - kv_granules_before : 0;
+          if (k > 0)
+            pp.shares_bind = pf.pass.rows == width_ && passes_[k - 1].pass.rows == width_ &&
+                             !(k == 1 && first_binds_planned_shape_) && r.keeps_state;
+          pp.publish_ms = publish_.ms(pp.publish_granules, k == 0 || pp.shares_bind);
+          kv_granules_before = r.kv_granules;
+          pp.pass_ms = t.pass_ms + basis.hosted_serial_ms + pp.publish_ms;
           pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
           sum.h2d += wr.h2d_total;
           sum.d2h += wr.d2h_total;
@@ -635,8 +676,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
           sum.compute_ms += t.compute_total_ms;
           sum.exposed_ms += t.exposed_transfer_total_ms;
           sum.vmm_ms += t.vmm_pass_total_ms;
+          sum.publish_ms += pp.publish_ms;
           if (!last) sum.before_last_ms += pp.pass_ms;
           if (last) sum.last_hosted_serial_ms = basis.hosted_serial_ms;
+          if (last) sum.last_publish_ms = pp.publish_ms;
           if (k == 0 && price_move_in_) {
             rethrow_at(PassQuote::Stage::move_in);
             q.move_in = r.move_in;
@@ -672,13 +715,15 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.compute_ms = sum.compute_ms;
   q.exposed_transfer_ms = sum.exposed_ms;
   q.vmm_pass_ms = sum.vmm_ms;
+  q.publish_ms = sum.publish_ms;
   q.decode_copy_back_ms = last_timing.decode_copy_back_ms;
   q.kv_reload_ms = last_timing.kv_reload_ms;
   q.transition_vmm_ms = last_timing.transition_vmm_ms;
-  // In the order a one-pass candidate is totalled (price_walk_pass's total, then its move-in), so one pass is the
-  // same number to the bit (the last pass's serially placed hosted fetch, 0 without one, adds nothing then; one
-  // placed on its steps is inside last_timing.total_ms, never added again).
-  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_serial_ms;
+  // In the order a one-pass candidate is totalled (price_walk_pass's total, then its move-in), so one pass is that
+  // number to the bit and then its publish (the last pass's serially placed hosted fetch, 0 without one, adds nothing
+  // then; a fetch placed on its steps is inside last_timing.total_ms, never added again).
+  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_serial_ms +
+                    sum.last_publish_ms;
   q.keys.traffic_bytes =
       sum.h2d + sum.d2h + sum.stage + q.move_in.h2d_pinned_bytes + q.move_in.h2d_pageable_bytes + q.move_in.d2h_bytes +
       q.move_in.d2h_pageable_bytes;

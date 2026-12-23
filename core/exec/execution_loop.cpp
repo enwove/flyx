@@ -561,8 +561,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       out.error = err.empty() ? "prefill passes refused" : err;
       return out;
     }
-    const plan::PrefillPass first = split.first();
-    if (first.narrowed || first.order != out.plan.shape.order) {
+    if (!split.first_binds_planned_shape()) {
+      const plan::PrefillPass first = split.first();
       out.bound_shape = plan::prefill_pass_shape(first);
       preq.work.rows = first.rows;
       preq.work.prefill_passes.reset();

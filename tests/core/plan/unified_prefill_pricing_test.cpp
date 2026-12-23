@@ -1188,6 +1188,8 @@ void test_prefill_policy_depth_domains() {
   chws.gpu_compute_flops_per_ms = 1e6;
   chws.gemm_anchors = {ComputeAnchor{16, 1e6}};
   chws.gpu_launch_overhead_ms = 0.0;
+  chws.prefill_publish_ms = 0.0;  // the later passes' publishes: prefill_pricing_test
+  chws.prefill_publish_ms_per_granule = 0.0;
 
   // Case C with A grown to B's size (2 MiB): A used at step 0, B at step 2, 2 MiB workspace at step 3,
   // compute 1.5/0.5/1/1 ms. Depth 1's best fit keeps A resident and streams B (pull issued at step 1 hides
@@ -1709,6 +1711,8 @@ void test_pass_manifest_reuse_across_probe() {
   chws.gpu_compute_flops_per_ms = 1e6;
   chws.gemm_anchors = {ComputeAnchor{16, 1e6}};
   chws.gpu_launch_overhead_ms = 0.0;
+  chws.prefill_publish_ms = 0.0;  // the later passes' publishes: prefill_pricing_test
+  chws.prefill_publish_ms_per_granule = 0.0;
 
   auto positional_build = [](int tail_rows, int tail_steps, bool b_in_tail) {
     return std::function<ResourceManifest(const ManifestRequest&)>(

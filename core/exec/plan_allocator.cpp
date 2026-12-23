@@ -255,18 +255,6 @@ bool shares_prompt_bind(const AllocateRequest& req, const plan::UnifiedPlan& p) 
          req.prompt_end - req.prompt_begin > own.rows;
 }
 
-// Every K/V and state object of the manifest the walk plan keeps on the device: nothing of them is pulled, written back
-// or released by position (a position-invariant bind's condition, and a shared bind's).
-bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const plan::WalkPlan& wp) {
-  for (const auto& o : manifest.objects) {
-    const bool state = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
-                       o.kind == interfaces::ObjectKind::recurrent_state;
-    const size_t id = size_t(o.id);
-    if (state && o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
-  }
-  return true;
-}
-
 }  // namespace
 
 std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api& api, flyx_bmodel* m) {
@@ -703,6 +691,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (const std::optional<interfaces::ManifestRequest> mr = shared_request(req, p)) {
     // Refused before the backend was called: nothing changed, and the pass binds its own manifest.
     PreparedExecution shared = prepare_on(req, prefetched, /*shared=*/true);
+    shared.shared_bind = shared.ok;
     if (shared.ok || shared.failure != PrepareFailure::rejected) return shared;
     refused_share_ = shared_bind_of(*mr);
   }
@@ -1173,7 +1162,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
     return Compile::refused;
   }
   const plan::WalkPlan& wp = proj.wp;
-  if (shared && !keeps_state_on_device(manifest, wp)) {
+  if (shared && !plan::keeps_state_on_device(manifest, wp)) {
     out.failure = PrepareFailure::rejected;
     out.error = "PlanAllocator::prepare: the pass keeps K/V or state off the device: no shared bind";
     return Compile::refused;
@@ -1418,7 +1407,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   // solved against the steady decode budgets, and a steady round must not query).
   compiled.recheck_peaks = p.phase == 0 || !planners_walk;
   compiled.peaks = peak_fields(wr);
-  compiled.pos_invariant = wr.resident_spans.empty() && keeps_state_on_device(manifest, wp);
+  compiled.pos_invariant = wr.resident_spans.empty() && plan::keeps_state_on_device(manifest, wp);
   for (const auto& o : manifest.objects) {
     const size_t id = size_t(o.id);
     if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {

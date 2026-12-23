@@ -282,6 +282,10 @@ class NameList {
   std::vector<char> text_;
 };
 
+// Every K/V and state object of the manifest the walk plan keeps on the device: nothing of them is pulled, written back
+// or released by position (a position-invariant bind's condition, and that of a prompt's shared bind).
+bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const WalkPlan& wp);
+
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
 struct FlatResourcePlan {
