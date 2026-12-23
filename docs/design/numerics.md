@@ -378,6 +378,17 @@ Real tasks (`bench/quality/tasks.py`, right answers of 64 recalled codes, HumanE
 
 Of the settings compared at one depth on one card, the sign test tells none from FP8 (p 1.00).
 
+Inkling-2-Mini's records, the same way on an RTX 5080 (driver 580.178.04, Inkling-2-Mini-UD-IQ3_XXS; reference ppl:
+code 2.4547, prose 6.9619), its prompt attention in e4m3 taking the far key tiles too:
+
+| Setting | Code: KL mean, p99, same top-1, ppl | Prose: the same |
+|---|---|---|
+| FP8 | 0.01060, 0.1144, 96.89%, 2.4537 | 0.00301, 0.0249, 97.60%, 6.9707 |
+| FP8, prompt attention in e4m3 (`flash_fp8`) | 0.01015, 0.1127, 96.72%, 2.4607 | 0.00275, 0.0225, 97.62%, 6.9685 |
+
+With its prompt attention in e4m3 the KL is below FP8's on both texts (0.0003 less on prose, 0.0005 on code). Recall
+and real tasks were not run on it, so `default` does not take it.
+
 ## Launchers
 
 QSA’s score scratch targets 32 MiB. Its sizing loop stops at a 16-row floor even if the score matrix then exceeds the target. Packed staging decodes up to 8,192 positions per chunk and encodes up to 2,048 at once. Narrow selection uses the two-stage selector above 16,384 groups when its scratch is available, with 32 selection chunks. The hosted cache uses eight-row tiles. Split attention targets one partition per 64 selected positions (up to 32), with the count determined by the shape so other rows cannot change a row’s reduction. These scratch and dispatch sizes describe the current CUDA implementation. Packed block sizes follow the [host store formats](../server.md#qsa-storage-sizes).

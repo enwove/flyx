@@ -20,6 +20,11 @@ constexpr PrecisionRecord kRecords[] = {
     {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
     {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
     {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
+    // Inkling-2-Mini: the same texts and positions.
+    {{"inkling2_loop", 2304}, {KvFormat::fp8, false}, 0.01060, 0, 244192, 0, "code"},
+    {{"inkling2_loop", 2304}, {KvFormat::fp8, false}, 0.00301, 0, 244192, 0, "prose"},
+    {{"inkling2_loop", 2304}, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", true},
+    {{"inkling2_loop", 2304}, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", true},
     {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},  // Muse-Glimmer-1.5-30B
 };
 
@@ -94,7 +99,9 @@ PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSet
   v.loss = most;
   v.allowed = level == AutoLevel::kAggressive ? most <= kAggressiveMostKl
                                               : v.verified && most <= std::max(kDefaultMostKl, r->noise_kl);
-  const std::string over = most != r->kl ? text(", %.4f more than %s", most, kv_name(base).c_str()) : "";
+  const std::string over = most == r->kl ? ""
+                           : most < 0    ? text(", %.4f less than %s", -most, kv_name(base).c_str())
+                                         : text(", %.4f more than %s", most, kv_name(base).c_str());
   const std::string on = r->text.empty() ? "" : " on " + std::string(r->text);
   v.why = text("KL %.4f%s%s up to %d tokens%s%s", r->kl, over.c_str(), on.c_str(), r->measured_ctx,
                own ? "" : " on another model of the architecture", v.verified ? "" : ", not verified at this context");

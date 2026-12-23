@@ -120,6 +120,11 @@ void test_prompt_e4m3() {
   check(prompt_e4m3_precision(kD, qwen38, kFp8, kFp8, 262144).allowed &&
             !prompt_e4m3_precision(kA, qwen38, kNvfp4, kFp8, 262144).allowed,
         "Qwen3.8-27B's records: e4m3 prompts over FP8 K/V, verified at its whole context");
+  const ModelShape inkling2_mini{"inkling2_loop", 2304};
+  const PrecisionVerdict inkling = prompt_e4m3_precision(kA, inkling2_mini, kFp8, kFp8, 262144);
+  check(inkling.allowed && inkling.why.find("0.0003 less than FP8 K/V on prose") != std::string::npos &&
+            !prompt_e4m3_precision(kD, inkling2_mini, kFp8, kFp8, 262144).allowed,
+        "Inkling-2-Mini's records: e4m3 prompts over FP8 K/V, closer to exact than FP8 alone, aggressive only");
 }
 
 void test_setups() {
