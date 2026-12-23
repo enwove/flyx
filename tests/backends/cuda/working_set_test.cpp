@@ -230,7 +230,7 @@ void test_pageable_ws_lock_budget() {
 #endif
 }
 
-// Linux's memory files as a pod (cgroup v2 limit of 175 GiB on a 1.5 TB machine) and a plain machine give them.
+// Linux's memory files as a container (a cgroup v2 limit of 175 GiB on a 1.5 TB machine) and a plain machine give them.
 void test_linux_memory_sample() {
   using flyx::cuda::LinuxMemoryFiles;
   using flyx::cuda::linux_memory_sample;

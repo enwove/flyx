@@ -1414,8 +1414,8 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
-                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
-                  backends/cuda/op_test_host.cpp
+                 backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
+                 backends/cuda/op_test_host.cpp
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
                  backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)

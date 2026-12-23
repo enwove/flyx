@@ -164,8 +164,8 @@ ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_un
 | Test(s) | Scope |
 |---|---|
 | `layering`, `numerics`, `docs`, `abi`, `cuda_runtime` | Static gates: directory include boundaries (`tools/check_layering.py`), `docs/design/numerics.md` launcher/test coverage (`tools/check_numerics.py`), public doc links and hygiene (`tools/check_docs.py`), backend ABI callbacks each called from `core/` or `apps/` and no `abi_version` window (`tools/check_abi.py`), and CUDA runtime hygiene (`tools/check_cuda_runtime.py`: no CUDA allocator outside `runtime/cuda_alloc.h` and the pools, no VMM driver API outside `paged/vmm.h`, no CUDA stream created under `backends/cuda/runtime/paged/` outside the transfer engine and allowed telemetry/probe streams, and an exact ratchet on raw free/copy/sync calls under `paged/`). |
-| `compare_bits` | `tools/compare_bits.py` (section 4a) on files the test writes: equal runs, a changed and a missing copy, a test run twice kept apart, a test with a copy two base runs disagree on left out whole, `--skip-test` and `--partial` (a test the partial run ran still missing a copy), a file that is no `--bits` file refused. |
-| `check_ptx` | `tools/check_ptx.py`'s scan (section 4) on PTX the test writes: the miscompiled staging destination's read, ahead of a loop and in its body, any read no path has written, and an address's that only a loop's earlier iteration has written (a memory operand's, an inner loop's), found; a read some path has written (a branch's either side, a predicated write, a function's other blocks; a loop's earlier iteration, of a value but an address, a predicate, or an address written ahead of the loop too) not; destinations and reads by the instruction's form (vectors, pairs, sinks, memory operands, barriers, calls, inline asm, `brx.idx`'s targets, line directives); a finding's line; a build tree's compile command made into one PTX command an architecture (a launcher left out, `--arch`, `--nvcc`). No toolkit. |
+| `compare_bits` | `tools/compare_bits.py` (section 4) on files the test writes: equal runs, a changed and a missing copy, a test run twice kept apart, a test with a copy two base runs disagree on left out whole, `--skip-test` and `--partial` (a test the partial run ran still missing a copy), a file that is no `--bits` file refused. |
+| `check_ptx` | `tools/check_ptx.py`'s scan (section 5) on PTX the test writes: the miscompiled staging destination's read, ahead of a loop and in its body, any read no path has written, and an address's that only a loop's earlier iteration has written (a memory operand's, an inner loop's), found; a read some path has written (a branch's either side, a predicated write, a function's other blocks; a loop's earlier iteration, of a value but an address, a predicate, or an address written ahead of the loop too) not; destinations and reads by the instruction's form (vectors, pairs, sinks, memory operands, barriers, calls, inline asm, `brx.idx`'s targets, line directives); a finding's line; a build tree's compile command made into one PTX command an architecture (a launcher left out, `--arch`, `--nvcc`). No toolkit. |
 | `gpu_preflight` | Before every GPU test (their fixture): fails, naming the processes, when the GPU already has more than `FLYX_TEST_GPU_MAX_USED_MIB` (2560) in use; skipped without `nvidia-smi` (section 2). |
 | `make_assets`, `make_gguf_assets` | Fixture generators: tiny Qwen3.5 + DFlash2 (BF16/NVFP4), + DFlash, + DSpine (and with a window of 8) and a tiny DSpark as DeepSpec saves one, with float64 reference golden outputs, tiny Qwen3 with `transformers` golden outputs, and GGUF fixtures across all GGML block types. `make_gguf_assets` also writes the tiny gpt-oss (`tests/core/modelfile/tiny_gpt_oss.py`), the tiny Gemma 4 (`tests/core/modelfile/tiny_gemma4.py`: dense in Q8_0 and float32; with experts in Q8_0, float32 and GGML NVFP4; dense in float32 and with experts in Q8_0 at the real models' global heads of 512 (`tiny_gemma4_hd512_f32`, `tiny_gemma4_moe_hd512`); E2B's and E4B's layers with global heads of 512, `tiny_gemma4_e.*`; the assistants as Google ships them and as llama.cpp's GGUF; the same weights through python/convert as `.flyx` files, `tiny_gemma4_moe_f32.flyx` through its MoE rules; `transformers`' tokens and first drafts), a tokenizer of Gemma 4's kind (`gemma4_tokenizer.py`) and one of Mistral's Tekken kind (`tekken_tokenizer.py`: ranks trained there, its merges made from them as llama.cpp's converter makes a Tekken GGUF's, `tiktoken`'s ids), and the tiny Muse Glimmer (`tests/core/modelfile/tiny_muse_glimmer.py`: in Q8_0 with its vision projector, `transformers`' tokens and image features for them; and a DFlash2 GGUF drafter of random weights for it). Each of these makes its files again where one is missing or its stamp is not the digest of what they are made from now (the script, the files it reads, python/convert's where it writes `.flyx` files, the packages' versions: `fixture_common.py`, which also holds the byte tokens and GGML blocks the tiny gpt-oss and Gemma 4 share). |
 | `reference_vs_transformers` | Checks `python/reference` float64 reference against HuggingFace `transformers`. |
@@ -242,7 +242,7 @@ ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_un
 
 ---
 
-## 4a. Kernels' Bits Before and After a Change
+## 4. Kernels' Bits Before and After a Change
 
 A change that must leave existing kernels' results alone (a template gaining a parameter whose default instance is
 the old code, a launcher gaining a mode) shows it bit for bit. `cuda_op_test --bits FILE` hashes (FNV-1a 64) every
@@ -264,7 +264,9 @@ even where the two base runs agreed (the hybrid pool's rounds under a loaded CPU
 run: a narrowed new run is compared with a whole base run under `--partial`, where a test the new run did not run is
 not missing and a test it ran must still have every copy.
 
-## 4. The PTX Scan (a New CUDA Toolkit)
+---
+
+## 5. The PTX Scan (a New CUDA Toolkit)
 
 `tools/check_ptx.py` compiles the CUDA units of a configured build tree to PTX and finds a register read before its
 function computes it. CUDA 13.4's NVVM (its straight-line strength reduction) based `k_moe_mxfp4_mxfp8_mma`'s staging
@@ -319,7 +321,7 @@ otherwise (`nvcc -keep`). It is no ctest, needing a toolkit and minutes of compi
 
 ---
 
-## 5. CUDA Graph Tracing on Windows (CUPTI)
+## 6. CUDA Graph Tracing on Windows (CUPTI)
 
 When configured with `FLYX_TESTS=ON` and CUPTI headers + `cupti.lib` present (optional `cufilt.lib` + `nv_decode.h` for symbol demangling), CMake builds `flyx-trace`. Place the matching CUPTI runtime DLL on `PATH`:
 
@@ -336,7 +338,7 @@ The TSV logs GPU kernel, copy, and memset intervals (`%p` expands PID for multi-
 
 ---
 
-## 6. Coding Agent & Dashboard Checks
+## 7. Coding Agent & Dashboard Checks
 
 ### Dashboard Tests
 
