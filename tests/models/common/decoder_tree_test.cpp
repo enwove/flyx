@@ -1222,6 +1222,31 @@ int main() {
             "a rank-4 adapter's workspace: a rank-8 one's, at " + std::to_string(rows) + " rows");
   }
 
+  // FLYX_GATE_SEPARATE with gate_lora-only (lora[0..3] all rank 0): bills 4 in-projections in workspace and
+  // adapter_sizing's 5-linear carve bytes in the attention node's dense weights.
+  {
+    Model sep_plain, sep_gate;
+    make(&sep_plain, 0, false);
+    make(&sep_gate, 0, false);
+    for (Model* m : {&sep_plain, &sep_gate}) {
+      auto& a = m->d.blocks[size_t(m->global_attn)].attn;
+      a.gate = FLYX_GATE_SEPARATE;
+      a.q = m->d.w({kHeads * kHd, H});
+      a.gate_w = m->d.w({kHeads * kHd, H});
+    }
+    auto& ga = sep_gate.d.blocks[size_t(sep_gate.global_attn)].attn;
+    ga.gate_lora = {sep_gate.d.w({4, H}), sep_gate.d.w({kHeads * kHd, 4}), 4, 2.0f};
+    const ModuleNode tp = tree(sep_plain), tg = tree(sep_gate);
+    const uint64_t plain_bytes = tp.children[1].children[1].children[0].weights.at(0).bytes;
+    const uint64_t gate_bytes = tg.children[1].children[1].children[0].weights.at(0).bytes;
+    const uint64_t expected_adapter = interfaces::adapter_sizing::block_bytes(sep_gate.d.view(), sep_gate.global_attn);
+    check(expected_adapter > 0 && gate_bytes == plain_bytes + expected_adapter,
+          "FLYX_GATE_SEPARATE gate_lora-only: dense weights bill 5-linear adapter carve");
+    check(ws(tg.children[1].children[1].children[0], 64, true) >
+              ws(tp.children[1].children[1].children[0], 64, true),
+          "FLYX_GATE_SEPARATE gate_lora-only: workspace includes 4-linear adapter scratch");
+  }
+
   // gpt-oss's layers: sinks, a window, routed experts with biases.
   {
     Model oss, oss_dense;

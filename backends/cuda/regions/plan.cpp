@@ -73,8 +73,6 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("the attention prep takes q and k norms both or neither");
     if (!a->kv_shared && a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
       return no("the attention prep takes one offset and eps for the q and k norms");
-    // attn_layer adds the out projection's adapter to the residual (lora_out_end), past a norm after o
-    if (a->lora && a->post_norm.w) return no("adapters on an attention block with a norm after o");
     // attn_layer adds o's normed output to the residual (norm_add), which a body does not write (backend_abi.h)
     if (a->body_only && a->post_norm.w) return no("an attention body (body_only) with a norm after o");
     // attn_layer's indexed path (a QSA layer's) attends over the block's own cache at 1 / sqrt(hd), its index keys
@@ -194,8 +192,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     }
     for (int j = 0; j < g->layers; ++j) {
       const auto& a = block<AttnBlock>(m, g->first_layer + 2 * j);
+      const auto& f = block<MlpBlock>(m, g->first_layer + 2 * j + 1);
       if (!a.kv_shared || a.hidden != g->hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||
-          (a.window > 0 && a.window < 2))
+          (a.window > 0 && a.window < 2) || f.lora)
         return no("a kv-shared MTP layer outside what its draft step runs");
       if (m->states.kv[size_t(a.kv)].scaled())
         return no("the kv-shared MTP drafter reads binary16 K/V caches only (--kv 16)");

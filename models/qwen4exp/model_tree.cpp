@@ -502,6 +502,8 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
       for (int w : {a.q, a.k, a.v, a.o, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks})
         rd.claim(w, &L.mixer_weights, &L.mixer_bytes, at + " attention");
       for (const flyx_lora& l : a.lora) rd.claim_lora(l, &L.mixer_weights, &L.mixer_bytes, at + " attention adapter");
+      if (a.gate == FLYX_GATE_SEPARATE)
+        rd.claim_lora(a.gate_lora, &L.mixer_weights, &L.mixer_bytes, at + " attention gate adapter");
       L.mixer_in = rd.rows(a.q) + rd.rows(a.k) + rd.rows(a.v);
       if (a.has_indexer) {
         L.qsa = true;

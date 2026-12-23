@@ -125,7 +125,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       else
         add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
-      add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
+      add_lora_part(ws, a.gate == FLYX_GATE_SEPARATE ? 4 : 3, interfaces::adapter_sizing::attn_max_rank(a), a.hidden,
+                    q_dim);
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;
       const int vw = g.nv * g.dv;

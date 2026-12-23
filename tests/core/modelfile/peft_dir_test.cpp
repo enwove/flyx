@@ -172,6 +172,53 @@ int main() {
     }
   }
 
+  {  // Muse Glimmer: self_attn.gate_proj -> attn.gate and mlp.gate_proj -> mlp.gate in the same adapter without
+     // collision, alongside the other attention/MLP projections and lm_head.
+    std::vector<Tensor> t;
+    const std::string p = "base_model.model.model.language_model.layers.";
+    for (int l = 0; l < 2; ++l) {
+      const std::string lp = p + std::to_string(l) + ".";
+      for (auto [m, in, out] : std::vector<std::tuple<std::string, int, int>>{
+               {"self_attn.q_proj", 64, 128}, {"self_attn.gate_proj", 64, 128}, {"self_attn.k_proj", 64, 64},
+               {"self_attn.v_proj", 64, 64}, {"self_attn.o_proj", 128, 64}, {"mlp.gate_proj", 64, 96},
+               {"mlp.up_proj", 64, 96}, {"mlp.down_proj", 96, 64}})
+        for (const Tensor& x : pair(lp + m, 4, in, out, "BF16")) t.push_back(x);
+    }
+    for (const Tensor& x : pair("base_model.model.lm_head", 4, 64, 512, "BF16")) t.push_back(x);
+    std::string why;
+    std::vector<std::string> linears;
+    int layers = 0;
+    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), 4, &why, &linears, &layers);
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter(root, "muse_glimmer", config(4, 16), t), &f, &err);
+    check(listed && ok, "muse_glimmer adapter listed and read" + (ok ? std::string() : ": " + err) + why);
+    if (ok) {
+      const json& l = f.header()["companions"][0]["lora"];
+      check(l["layers"] == 2 && layers == 2 &&
+                l["linears"] == json({"attn.gate", "attn.k", "attn.o", "attn.q", "attn.v", "head", "mlp.down",
+                                      "mlp.gate", "mlp.up"}) &&
+                l["linears"] == json(linears),
+            "muse_glimmer: 2 layers, attn.gate and mlp.gate distinct, plus head");
+      const auto view = [&](const std::string& n) { return f.tensor(flyx::ModelFile::companion_name(0, n)); };
+      const flyx_tensor_view* ag_a = view("target.L0.attn.gate.lora_a");
+      const flyx_tensor_view* ag_b = view("target.L0.attn.gate.lora_b");
+      const flyx_tensor_view* mg_a = view("target.L0.mlp.gate.lora_a");
+      const flyx_tensor_view* mg_b = view("target.L0.mlp.gate.lora_b");
+      const flyx_tensor_view* hd_b = view("target.head.lora_b");
+      // L0.self_attn.gate_proj is pair #2 (tensors 3 & 4); L0.mlp.gate_proj is pair #6 (tensors 11 & 12).
+      check(ag_a && ag_b && ag_a->shape[0] == 4 && ag_a->shape[1] == 64 && ag_b->shape[0] == 128 &&
+                ag_b->shape[1] == 4 && reinterpret_cast<const uint8_t*>(ag_a->data)[0] == 3 &&
+                reinterpret_cast<const uint8_t*>(ag_b->data)[0] == 4,
+            "muse_glimmer: L0.attn.gate.lora_{a,b} mapped with distinct bytes");
+      check(mg_a && mg_b && mg_a->shape[0] == 4 && mg_a->shape[1] == 64 && mg_b->shape[0] == 96 &&
+                mg_b->shape[1] == 4 && reinterpret_cast<const uint8_t*>(mg_a->data)[0] == 11 &&
+                reinterpret_cast<const uint8_t*>(mg_b->data)[0] == 12,
+            "muse_glimmer: L0.mlp.gate.lora_{a,b} mapped without collision");
+      check(hd_b && hd_b->shape[0] == 512 && hd_b->shape[1] == 4, "muse_glimmer: target.head.lora_b [512, 4]");
+    }
+  }
+
   {  // The names some SVD-extraction tools write: <linear>.weight.lora_A.default, no base_model.model prefix.
     std::vector<Tensor> t = {
         {"model.language_model.layers.2.linear_attn.in_proj_a.weight.lora_A.default", "BF16", {8, 64}},

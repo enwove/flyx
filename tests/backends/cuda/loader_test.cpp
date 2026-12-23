@@ -1740,9 +1740,8 @@ void sparse_attention_head_dim() {
   require(supported(&m, a, &why), "a sparse attention block of head dim 256");
 }
 
-// An attention block with a norm after o (Gemma's) takes no adapters (its out projection's adapter adds to the
-// residual past the norm) and is no body (its normed output is added to the residual, which a body writes): each
-// refused at load, not at its first pass.
+// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add),
+// while a body (body_only: its normed output is added to the residual, which a body writes) is still refused at load.
 void post_norm_adapters() {
   flyx_bmodel m;
   m.states.kv = {KvSpec{}};
@@ -1754,8 +1753,7 @@ void post_norm_adapters() {
   std::string why;
   require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
   a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
-  require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
-          "adapters on an attention block with a norm after o are refused");
+  require(supported(&m, a, &why), "adapters on an attention block with a norm after o are accepted");
   a.lora.rank = 0;
   require(supported(&m, a, &why), "a norm after o without adapters");
   a.body_only = true;
@@ -2754,6 +2752,16 @@ void new_kinds_in_descriptor_checks() {
   const char* layered = layer_major_refusal(d);
   require(layered && std::string(layered) == "per-layer inputs",
           "layer-major passes are refused beside per-layer inputs");
+  flyx_block gate_lora_attn{};
+  gate_lora_attn.kind = FLYX_BLOCK_ATTN;
+  gate_lora_attn.attn.gate = FLYX_GATE_SEPARATE;
+  gate_lora_attn.attn.gate_lora.rank = 4;
+  flyx_model_desc g{};
+  g.blocks = &gate_lora_attn;
+  g.n_blocks = 1;
+  const char* gated = layer_major_refusal(g);
+  require(gated && std::string(gated) == "adapters",
+          "layer-major passes are refused beside a gate_lora-only attention block");
 }
 
 // An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of

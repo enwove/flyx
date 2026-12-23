@@ -641,7 +641,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"inkling2_loop", inkling2::open, true, true, true, nullptr},
     {"gpt-oss", gpt_oss::open, true, false, false, nullptr},
     {"gemma4", gemma4::open, true, false, false, nullptr},
-    {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
+    {"muse-glimmer", muse_glimmer::open, true, true, true, nullptr},
     {"nemotron_h_moe", nemotron_h::open, true, false, false, nullptr},
 };
 

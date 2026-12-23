@@ -151,6 +151,42 @@ void head_and_visits() {
   check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
 }
 
+void attention_separate_gate() {
+  Desc dd;
+  constexpr int H = 64, NH = 4, NKV = 2, HD = 32, Q = NH * HD, KV = NKV * HD, r = 4;
+  constexpr uint64_t R = 8;  // rank 4 padded to 8
+  auto make_sep = [&](bool only_gate) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = b.attn;
+    a.hidden = H, a.n_heads = NH, a.n_kv = NKV, a.head_dim = HD, a.gate = FLYX_GATE_SEPARATE;
+    a.q = a.gate_w = a.k = a.v = a.o = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+    a.norm.w = a.q_norm.w = a.k_norm.w = -1;
+    if (!only_gate) {
+      a.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
+      a.lora[FLYX_LIN_K] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
+      a.lora[FLYX_LIN_V] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
+      a.lora[FLYX_LIN_O] = {dd.w({r, Q}), dd.w({H, r}), r, 2.0f};
+    }
+    a.gate_lora = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
+    return dd.add(b);
+  };
+  const int full = make_sep(false), gate_only = make_sep(true);
+  const flyx_model_desc d = dd.view();
+  const uint64_t expected = round128(4 * R * H)  // q | gate | k | v a's stacked
+                            + round128(R * Q)    // o's a
+                            + round128(Q * R) + round128(Q * R) + round128(KV * R) + round128(KV * R) +
+                            round128(H * R);
+  check(as::attn_max_rank(d.blocks[size_t(full)].attn) == r &&
+            as::attn_max_rank(d.blocks[size_t(gate_only)].attn) == r,
+        "separate gate: attn_max_rank includes gate_lora (full and gate_lora-only)");
+  check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected,
+        "separate gate: 5 linears (a_in stacks 4, a_out, 5 b's)");
+  check(as::block_pieces(d, gate_only).size() == 7 && as::block_elems(d, gate_only) == expected &&
+            as::block_bytes(d, gate_only) == 2 * expected,
+        "separate gate_lora-only: non-empty pieces and exact padded carve bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -158,5 +194,6 @@ int main() {
   unpadded_and_none();
   moe_stack();
   head_and_visits();
+  attention_separate_gate();
   return flyx::test::finish("adapter_sizing_test");
 }

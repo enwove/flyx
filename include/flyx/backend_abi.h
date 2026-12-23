@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 140u
+#define FLYX_BACKEND_ABI_VERSION 141u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -285,8 +285,9 @@ typedef struct {
 typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1, FLYX_ROPE_INTERLEAVED = 2 } flyx_rope_kind;
 /* INTERLEAVED (q and k rows as llama.cpp's converters store a head, e.g. Muse Glimmer's GGUF): the first
  * rot_dim dims, adjacent dims 2i and 2i + 1 rotated as pair i, at theta^(-2i / rot_dim): PLAIN's rotation of the same
- * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k, an
- * indexer or adapters on q and k. */
+ * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k or an
+ * indexer.  Adapters on q and k (lora[FLYX_LIN_Q], lora[FLYX_LIN_K]) carry b rows in Hugging Face split-half head
+ * order across rot_dim > 0 ? rot_dim : head_dim; backends align them with their stored q and k weights. */
 
 /* x += o(attention(rope(q_norm(q)), rope(k_norm(k)), v) [* sigmoid(gate)]) with
  * q, k, v projections of norm(x); per head, causal over the sequence, keys
@@ -307,9 +308,11 @@ typedef struct {
   int32_t kv;                          /* state: its K/V cache (layers 1) */
   /* the block's own adapters on q, k, v and o (flyx_linear order), in every pass that runs it (a V-LoRA,
    * python/convert --lora, or a PEFT adapter: --lora), one rank and scale on the linears that have one (rank 0
-   * on the others, none there).  With an output gate q's covers the gate's rows too, its b's rows in lora_gate's
-   * layout, which may be another than the weight's (a PEFT adapter's are Hugging Face's, FLYX_GATE_PER_HEAD): the
-   * backend reads them as it reads the weight's. */
+   * on the others, none there).  With a fused output gate (FLYX_GATE_AFTER_Q / FLYX_GATE_PER_HEAD), q's covers the
+   * gate's rows too, its b's rows in lora_gate's layout, which may be another than the weight's (a PEFT adapter's
+   * are Hugging Face's, FLYX_GATE_PER_HEAD): the backend reads them as it reads the weight's.  With a separate gate
+   * weight (FLYX_GATE_SEPARATE), lora[FLYX_LIN_Q] adapts q alone ([n_heads * head_dim, hidden]) and gate_lora below
+   * adapts gate_w. */
   flyx_lora lora[4];
   /* 3D Multimodal RoPE (Qwen3.5/3.8). mrope_section[0..2] = (T, H, W) frequency pair counts summing to
    * rot_dim / 2 (all 0 = standard 1D RoPE). mrope_interleaved: 1 = interleaved T,H,W; 0 = contiguous chunks. */
@@ -330,11 +333,11 @@ typedef struct {
   int32_t window;
   /* Gemma 4: rope_kind, a flyx_rope_kind; scale, q.k's scale (0: 1 / sqrt(head_dim)); v_norm 1: each
    * head's v RMS-normed without a weight (k_norm's eps) before it is cached; v_from_k 1: v is k's projection (no v
-   * weight, v -1), taken before k's norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's post-attention
-   * norm) instead of x += o(...), and no adapters beside it (the CUDA backend refuses it on a body, body_only, as
-   * well); kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's, which
-   * writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's layers).
-   * Zero, as a block built zeroed has: plain rotary and none of the others. */
+   * weight, v -1), taken before k's norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's / Muse
+   * Glimmer's post-attention norm; adapters on o apply before post_norm; refused on a body, body_only) instead of
+   * x += o(...); kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's,
+   * which writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's
+   * layers).  Zero, as a block built zeroed has: plain rotary and none of the others. */
   int32_t rope_kind;
   float scale;
   int32_t v_norm, v_from_k;
@@ -342,9 +345,15 @@ typedef struct {
   int32_t kv_shared;
   flyx_norm post_norm;
   /* Muse Glimmer: gate_w, the output gate's weight [n_heads * head_dim, hidden] where gate is
-   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), without adapters beside it. */
+   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), and gate_lora, its low-rank adapter
+   * [rank, hidden] / [n_heads * head_dim, rank] (rank 0: none; refused when rank > 0 and gate != FLYX_GATE_SEPARATE).
+   * Distinct from lora_gate, which describes the row layout inside a fused [2 * n_heads * head_dim, hidden] q
+   * projection's lora[FLYX_LIN_Q].  For FLYX_ROPE_INTERLEAVED blocks, lora[FLYX_LIN_Q] and lora[FLYX_LIN_K] b rows
+   * are in Hugging Face split-half head order across rot_dim > 0 ? rot_dim : head_dim; backends align them with
+   * their stored q and k weights. */
   int32_t gate_w;
   int32_t pad1;
+  flyx_lora gate_lora;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -384,9 +393,10 @@ typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
-  flyx_lora lora[3];                   /* on gate, up and down, as an attention block's, of a plain block alone
-                                        * (SwiGLU, none of the stages below: the backends refuse adapters beside
-                                        * another activation, a post norm, an out scale or a per-layer stage) */
+  flyx_lora lora[3];                   /* on gate, up and down, as an attention block's, of a SwiGLU block with or
+                                        * without has_post_norm (down's adapter applies before post_norm; the backends
+                                        * refuse adapters beside another activation, an out scale, a per-layer stage,
+                                        * body_only, or an MLP beside an MoE block's experts) */
   int32_t body_only;                   /* of a plain block alone, as the adapters (the backends refuse a body
                                         * of another activation or with the stages below, which add to the
                                         * residual a body does not write) */

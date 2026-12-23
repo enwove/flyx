@@ -31,6 +31,7 @@
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
 #include "backends/common/target_stacks.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "ops/ops.h"
@@ -176,10 +177,18 @@ bool any_adapter(const flyx_lora* l, int n) {
   return false;
 }
 
+bool attn_has_adapter(const flyx_attn_block& a) {
+  return any_adapter(a.lora, 4) || a.gate_lora.rank > 0;
+}
+
 // An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
 // no layer scalar, no per-layer stage.
 bool mlp_plain(const flyx_mlp_block& f) {
   return f.act == FLYX_MOE_SWIGLU && !f.has_post_norm && !f.has_out_scale && !f.has_per_layer;
+}
+
+bool mlp_takes_lora(const flyx_mlp_block& f) {
+  return f.act == FLYX_MOE_SWIGLU && !f.body_only && !f.has_out_scale && !f.has_per_layer;
 }
 
 void norm(const RefModel* M, const flyx_norm& n, const double* x, int len, double* y) {
@@ -718,10 +727,23 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   Vec h(size_t(R) * H), qg(size_t(R) * qw), k(size_t(R) * nkv * hd), v(size_t(R) * nkv * hd);
   if (B.body_only) h = s->x;
   else for (int r = 0; r < R; ++r) norm(M, B.norm, &s->x[size_t(r) * H], H, &h[size_t(r) * H]);
-  q_proj(M, B, h.data(), R, qg.data(), R);
+  if (B.gate == FLYX_GATE_SEPARATE) {
+    const int q = nh * hd;
+    Vec qs(size_t(R) * q), gs(size_t(R) * q);
+    lin(M, B.q, h.data(), R, H, q, qs.data(), R);
+    lin(M, B.gate_w, h.data(), R, H, q, gs.data(), R);
+    lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, q, qs.data());
+    lora(M, B.gate_lora, h.data(), R, H, q, gs.data());
+    for (int r = 0; r < R; ++r) {
+      std::copy_n(&qs[size_t(r) * q], q, qg.data() + size_t(r) * 2 * q);
+      std::copy_n(&gs[size_t(r) * q], q, qg.data() + size_t(r) * 2 * q + q);
+    }
+  } else {
+    q_proj(M, B, h.data(), R, qg.data(), R);
+    lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
+  }
   if (!B.kv_shared) lin(M, B.k, h.data(), R, H, nkv * hd, k.data(), R);
   if (!B.kv_shared && !B.v_from_k) lin(M, B.v, h.data(), R, H, nkv * hd, v.data(), R);
-  lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
   lora(M, B.lora[FLYX_LIN_K], h.data(), R, H, nkv * hd, k.data());
   if (B.v_from_k) {  // v is k's projection, before k's norm and rotary (Gemma 4's attention_k_eq_v)
     if (B.v >= 0 || B.lora[FLYX_LIN_V].rank || B.v_b >= 0) throw std::runtime_error("v from k beside a v weight");
@@ -2023,7 +2045,7 @@ void open_kv_shared_mtp(RefModel* m, const flyx_model_desc& d, const flyx_kv_sha
         a.hidden != g.hidden || f.hidden != g.hidden)
       refuse("a layer of another width, or one with K/V of its own");
     if (a.gate != FLYX_GATE_NONE || a.q_b >= 0 || a.o_b >= 0 || a.sinks >= 0 || has_mrope(a) || a.has_indexer ||
-        a.body_only || !a.has_post_norm || any_adapter(a.lora, 4) || any_adapter(f.lora, 3) || f.has_per_layer)
+        a.body_only || !a.has_post_norm || attn_has_adapter(a) || any_adapter(f.lora, 3) || f.has_per_layer)
       refuse("a layer with what its draft steps do not run (an output gate, biases, sinks, 3D rotary, an indexer, "
              "adapters, a per-layer stage), or without its norm after o");
   }
@@ -2653,8 +2675,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PER_LAYER_INPUT ||
           (k > FLYX_BLOCK_DFLASH2_LAYER && k < FLYX_BLOCK_VISION_STEM))  // 9 and 10: no block kind
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
-      if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
-        throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
+      if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared &&
+          (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k || attn_has_adapter(b.attn)))
+        throw std::runtime_error("an attention block reading another's K/V with a k, v or adapter of its own");
+      if (k == FLYX_BLOCK_ATTN && b.attn.body_only && b.attn.has_post_norm)
+        throw std::runtime_error("an attention body (body_only) with a norm after o");
+      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank < 0)
+        throw std::runtime_error("block " + std::to_string(i) + ": an adapter of a negative rank");
+      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank > 0 && b.attn.gate != FLYX_GATE_SEPARATE)
+        throw std::runtime_error("block " + std::to_string(i) +
+                                 ": an attention block's gate_lora requires FLYX_GATE_SEPARATE");
       // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
       if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
         throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
@@ -2665,26 +2695,25 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // residual, which a body does not write
       if (k == FLYX_BLOCK_MLP && b.mlp.body_only && !mlp_plain(b.mlp))
         throw std::runtime_error("an MLP body (body_only) of another activation, a post-norm or an out scale");
-      // adapters on a plain MLP alone (backend_abi.h), as the CUDA bind takes them: never on Gemma's, nor on the MLP
-      // beside an MoE block's experts (normed after down)
-      if (k == FLYX_BLOCK_MLP && !mlp_plain(b.mlp) && any_adapter(b.mlp.lora, 3))
-        throw std::runtime_error("adapters on an MLP block of another activation, a post-norm or an out scale");
-      // nor on an attention block with a norm after o (backend_abi.h), which the CUDA backend refuses at load
-      // (regions/plan.cpp supported()): its out projection's adapter adds to the residual past that norm there
-      if (k == FLYX_BLOCK_ATTN && b.attn.has_post_norm && any_adapter(b.attn.lora, 4))
-        throw std::runtime_error("adapters on an attention block with a norm after o");
+      // adapters on a SwiGLU MLP with or without post_norm (never GELU, out_scale, per_layer, body_only, or beside
+      // MoE experts below)
+      if (k == FLYX_BLOCK_MLP && !mlp_takes_lora(b.mlp) && any_adapter(b.mlp.lora, 3))
+        throw std::runtime_error("adapters on an MLP block of another activation, an out scale, a per-layer stage "
+                                 "or a body");
       // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
-      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage
+      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar, a per-layer stage or
+      // adapters
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
         const int j = b.moe.mlp;
         const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
         const flyx_mlp_block* f = is_mlp ? &desc->blocks[j].mlp : nullptr;
-        if (!f || f->hidden != b.moe.hidden || !f->has_post_norm || f->has_out_scale || f->has_per_layer)
+        if (!f || f->hidden != b.moe.hidden || !f->has_post_norm || f->has_out_scale || f->has_per_layer ||
+            any_adapter(f->lora, 3))
           throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
-                                   "norm after down, or one with a layer scalar or a per-layer stage");
+                                   "norm after down, or one with a layer scalar, a per-layer stage or adapters");
       }
       if (k == FLYX_BLOCK_KV_SHARED_MTP) open_kv_shared_mtp(m.get(), *desc, b.kv_shared_mtp);
       // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
@@ -2722,16 +2751,20 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->total_taps += b.dspark.n_taps;
       }
       // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
-      // ABI 92).
+      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 141).
       if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN ||
           k == FLYX_BLOCK_MOE || k == FLYX_BLOCK_HEAD) {
-        const flyx_lora* l = k == FLYX_BLOCK_ATTN       ? b.attn.lora
+        flyx_lora attn_l[5]{};
+        int attn_in[5]{}, attn_out[5]{};
+        const int attn_n =
+            k == FLYX_BLOCK_ATTN ? flyx::interfaces::adapter_sizing::attn_loras(b.attn, attn_l, attn_in, attn_out) : 0;
+        const flyx_lora* l = k == FLYX_BLOCK_ATTN       ? attn_l
                              : k == FLYX_BLOCK_MLP      ? b.mlp.lora
                              : k == FLYX_BLOCK_GDN      ? b.gdn.lora
                              : k == FLYX_BLOCK_REL_ATTN ? b.rel_attn.lora
                              : k == FLYX_BLOCK_MOE      ? b.moe.lora
                                                         : &b.head.lora;
-        const int n = k == FLYX_BLOCK_ATTN       ? 4
+        const int n = k == FLYX_BLOCK_ATTN       ? attn_n
                       : k == FLYX_BLOCK_MLP      ? 3
                       : k == FLYX_BLOCK_GDN      ? FLYX_GDN_LINS
                       : k == FLYX_BLOCK_REL_ATTN ? FLYX_REL_LINS
@@ -2758,20 +2791,30 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         for (int j = 0; j < n; ++j) {
           if (l[j].rank < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
           if (!l[j].rank) continue;  // none on this linear
+          if (!std::isfinite(l[j].scale)) throw std::runtime_error(blk + ": an adapter's scale is not finite");
           if (!rank) rank = l[j].rank, scale = l[j].scale;
           if (l[j].rank != rank || l[j].scale != scale)
             throw std::runtime_error(blk + ": adapters of ranks or scales apart (one rank and scale on the linears "
                                      "that have one)");
+          if (l[j].a < 0 || l[j].a >= desc->n_weights || l[j].b < 0 || l[j].b >= desc->n_weights)
+            throw std::runtime_error(blk + ": an adapter names a weight out of range");
+          const flyx_tensor_view *ta = desc->weights[l[j].a].t, *tb = desc->weights[l[j].b].t;
+          auto floats = [](const flyx_tensor_view* t) {
+            return t && (t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32);
+          };
+          if (!floats(ta) || !floats(tb))
+            throw std::runtime_error(blk + ": an adapter that is not bf16, f16 or f32");
+          if (k == FLYX_BLOCK_ATTN &&
+              (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != rank || ta->shape[1] != attn_in[j] ||
+               tb->shape[0] != attn_out[j] || tb->shape[1] != rank))
+            throw std::runtime_error(blk + ": an attention adapter whose shape does not match its linear");
           // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/bind.cpp block_lora): the same rounding.
           for (int w : {l[j].a, l[j].b})
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
               for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);
         }
-        if (k == FLYX_BLOCK_ATTN && (l[FLYX_LIN_Q].rank || l[FLYX_LIN_K].rank) &&
-            (b.attn.gate == FLYX_GATE_SEPARATE || b.attn.rope_kind == FLYX_ROPE_INTERLEAVED))
-          throw std::runtime_error(blk + ": an adapter on q or k beside a gate weight of its own or interleaved "
-                                   "rotary");
-        if (k == FLYX_BLOCK_ATTN && b.attn.gate != FLYX_GATE_NONE && l[FLYX_LIN_Q].rank) {
+        if (k == FLYX_BLOCK_ATTN && (b.attn.gate == FLYX_GATE_AFTER_Q || b.attn.gate == FLYX_GATE_PER_HEAD) &&
+            b.attn.lora[FLYX_LIN_Q].rank) {
           const flyx_attn_block& A = b.attn;
           if (A.lora_gate != FLYX_GATE_AFTER_Q && A.lora_gate != FLYX_GATE_PER_HEAD)
             throw std::runtime_error(blk + ": an adapter on a gated attention's q whose gate rows' layout it does "
@@ -2779,11 +2822,38 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           if (A.lora_gate != A.gate) {  // the weight's row r: head hh's q or gate row e -> the adapter's
             const size_t hd = size_t(A.head_dim), q = size_t(A.n_heads) * hd;
             const bool per_head = A.gate == FLYX_GATE_PER_HEAD;
-            rows(l[FLYX_LIN_Q].b, [=](size_t r) {
+            rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) {
               const size_t hh = per_head ? r / (2 * hd) : r % q / hd, gate = per_head ? r / hd % 2 : r / q;
               return (per_head ? gate * q + hh * hd : (2 * hh + gate) * hd) + r % hd;
             });
           }
+        }
+        // Interleaved RoPE (FLYX_ROPE_INTERLEAVED): q and k weights stay in GGUF interleaved order on cpu_ref, while
+        // PEFT adapters carry b rows in HF split-half order across perm = rot_dim > 0 ? rot_dim : head_dim; permute
+        // lora[Q].b and lora[K].b to match GGUF interleaved order.
+        if (k == FLYX_BLOCK_ATTN && b.attn.rope_kind == FLYX_ROPE_INTERLEAVED) {
+          const flyx_attn_block& A = b.attn;
+          if (A.rot_dim < 0 || A.rot_dim > A.head_dim || A.rot_dim % 2 || A.head_dim <= 0 || A.head_dim % 2)
+            throw std::runtime_error(blk + ": interleaved rotary with odd or out-of-range head/rot dim");
+          const size_t hd = size_t(A.head_dim);
+          const size_t perm = size_t(A.rot_dim > 0 ? A.rot_dim : A.head_dim);
+          const size_t half = perm / 2;
+          const auto to_interleaved = [=](size_t r) {
+            const size_t d = r % hd;
+            if (d >= perm) return r;
+            return (r / hd) * hd + (d % 2 == 0 ? d / 2 : half + d / 2);
+          };
+          if (A.lora[FLYX_LIN_Q].rank > 0) {
+            if (A.gate == FLYX_GATE_NONE || A.gate == FLYX_GATE_SEPARATE) {
+              rows(A.lora[FLYX_LIN_Q].b, to_interleaved);
+            } else if (A.gate == FLYX_GATE_AFTER_Q) {
+              const size_t q = size_t(A.n_heads) * hd;
+              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return r < q ? to_interleaved(r) : r; });
+            } else {  // FLYX_GATE_PER_HEAD
+              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return (r / hd) % 2 == 0 ? to_interleaved(r) : r; });
+            }
+          }
+          if (A.lora[FLYX_LIN_K].rank > 0) rows(A.lora[FLYX_LIN_K].b, to_interleaved);
         }
         if (k == FLYX_BLOCK_GDN && rank) {
           const flyx_gdn_block& G = b.gdn;
@@ -2810,8 +2880,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     for (int i = 0; i < desc->n_blocks; ++i) {  // an MTP layer's draft steps run its blocks without adapters
       if (desc->blocks[i].kind != FLYX_BLOCK_MTP) continue;
       const flyx_mtp_block& t = desc->blocks[i].mtp;
-      bool any = false;
-      for (int j = 0; j < 4; ++j) any = any || desc->blocks[t.attn].attn.lora[j].rank;
+      bool any = attn_has_adapter(desc->blocks[t.attn].attn);
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
         for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE)
@@ -2874,7 +2943,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         else if (b.kind == FLYX_BLOCK_GDN)
           ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS);
         else if (b.kind == FLYX_BLOCK_ATTN)  // a QSA indexer reads the float32 rows (CUDA's attn_layer)
-          ok = m->a4.count(m->w(b.attn.o)) > 0 && !any_adapter(b.attn.lora, 4) && !b.attn.has_indexer &&
+          ok = m->a4.count(m->w(b.attn.o)) > 0 && !attn_has_adapter(b.attn) && !b.attn.has_indexer &&
                !b.attn.has_post_norm;
         else if (b.kind == FLYX_BLOCK_MLP)
           ok = m->a4.count(m->w(b.mlp.down)) > 0 && !any_adapter(b.mlp.lora, 3) && !b.mlp.body_only && mlp_plain(b.mlp);

@@ -329,8 +329,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.q = std::max(n.q, a->nh * a->hd);
       n.attn_state = std::max(n.attn_state, a->nh * kFlashStateFloats(a->hd));
       n.split_state = std::max(n.split_state, a->nh * kSplitStateFloats(a->hd));
-      n.lora = std::max(n.lora, 3 * a->lora.rank);
-      lora_part(3, a->lora.rank, a->hidden, a->nh * a->hd);
+      const int nl = a->in_lora_count();
+      n.lora = std::max(n.lora, nl * a->lora.rank);
+      lora_part(nl, a->lora.rank, a->hidden, a->nh * a->hd);
       if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
       ks({a->hidden, a->nh * a->hd, a->lora.rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
@@ -812,7 +813,8 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
-    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (adapted(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+        (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
         (b.kind == FLYX_BLOCK_REL_ATTN && adapted(b.rel_attn.lora)) || (b.kind == FLYX_BLOCK_MOE && adapted(b.moe.lora)))
       return "adapters";
   }
