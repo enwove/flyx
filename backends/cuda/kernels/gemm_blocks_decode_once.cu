@@ -8,9 +8,9 @@
 // for the types with a minimum its factors [N][K/kSub] after them (gemm_blocks_decode_once_planes), reusing
 // F::tables / block_load<F> / F::share / F::codes / F::factors verbatim from gemm_blocks_types.cuh.
 // Stage 2 (k_gemm_q8_f32_pass) runs L2-swizzled cp.async + mbarrier (sm_90+) / barrier (<sm_90) int8 tensor-core
-// tiles, 16 warps on 128x128 (12 on 128x96 for the types with a minimum), with exact float32 sub-block scaling and
-// the exact same runs-of-K partition as k_gemm_blocks_q8, guaranteeing 0 bit diffs vs k_gemm_blocks_q8 (Gate 4:
-// speculation never changes output).
+// tiles on 128x128, 16 warps of 32x32 (8 of 64x32 for the types with a minimum), with exact float32 sub-block
+// scaling and the exact same runs-of-K partition as k_gemm_blocks_q8, guaranteeing 0 bit diffs vs
+// k_gemm_blocks_q8 (Gate 4: speculation never changes output).
 #include <algorithm>
 #include <climits>
 #include <cstddef>
@@ -163,8 +163,8 @@ __device__ __forceinline__ void do_lds_floats(const float* p, float* v) {
 // must not be hoisted ahead of pdl_wait() via read-only cache / __restrict__).
 // With a minimum (MINS, kSub 32), a sub-block's part is k_gemm_blocks_q8's: d (f sum c p) then (d sum p) m, where
 // d sum p is the row's scale times each 16 values' sum, the two added (its store_rows and step); the minimums are
-// d_w's second plane, N * K / 32 floats on.  A span's d sum p are made once a row and unit, by the four warps of the
-// rows' band from the span's rows in shared memory (one each for 128 threads), then shared at the band's barrier.
+// d_w's second plane, N * K / 32 floats on.  A span's d sum p are made once a row and unit, by the warps of the rows'
+// band from the span's rows in shared memory, then shared at the band's barrier.
 template <int BM, int BN, int WM, int WN, int NS, int SU, int SUB, bool MBAR, bool MINS>
 __global__ void __launch_bounds__(32 * WM * WN, 1)
     k_gemm_q8_f32_pass(const int8_t* A, const float* d_a, const int8_t* W, const float* d_w, int N, int K, float* y,
@@ -400,36 +400,28 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       for (int u = 0; u < HALVES; ++u) {
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi) {
-          // The column blocks whose sums are held at once: all of them, or one with a minimum, whose epilogue's
-          // registers would not fit beside them.
-          constexpr int CB = MINS ? 1 : NI;
+          int C[NI][4];
 #pragma unroll
-          for (int n0 = 0; n0 < NI; n0 += CB) {
-            int C[CB][4];
-#pragma unroll
-            for (int c = 0; c < CB; ++c) {
-              const int ni = n0 + c;
-              if constexpr (from_zero) {
-                if constexpr (SUB == 32) mma_s8_k32_zero(C[c], af[mi], bf[ni]);
-                else mma_s8_k16_zero(C[c], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
-              } else {
-                C[c][0] = C[c][1] = C[c][2] = C[c][3] = kMagicBits;
-                if constexpr (SUB == 32) mma_s8_k32(C[c], af[mi], bf[ni]);
-                else mma_s8_k16(C[c], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
-              }
+          for (int ni = 0; ni < NI; ++ni) {
+            if constexpr (from_zero) {
+              if constexpr (SUB == 32) mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
+              else mma_s8_k16_zero(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+            } else {
+              C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
+              if constexpr (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
+              else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
             }
-#pragma unroll
-            for (int c = 0; c < CB; ++c)
-#pragma unroll
-              for (int e = 0; e < 4; ++e) {
-                const int ni = n0 + c;
-                const float d = da[2 * mi + (e >> 1)] * fw[u][2 * ni + (e & 1)];
-                const float sum = from_zero ? __int2float_rn(C[c][e]) : __int_as_float(C[c][e]) - kMagic;
-                acc[mi][ni][e] = fmaf(sum, d, acc[mi][ni][e]);
-                if constexpr (MINS)
-                  acc[mi][ni][e] = fmaf(ds[2 * mi + (e >> 1)], mw[u][2 * ni + (e & 1)], acc[mi][ni][e]);
-              }
           }
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const float d = da[2 * mi + (e >> 1)] * fw[u][2 * ni + (e & 1)];
+              const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
+              acc[mi][ni][e] = fmaf(sum, d, acc[mi][ni][e]);
+              if constexpr (MINS)
+                acc[mi][ni][e] = fmaf(ds[2 * mi + (e >> 1)], mw[u][2 * ni + (e & 1)], acc[mi][ni][e]);
+            }
         }
       }
     };
@@ -463,9 +455,8 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
 // weight tile among `swizzle_m` CTAs: the band's activations must stay in the L2 while the wave streams the weights,
 // so a taller band is better until the L2 cannot hold it.  The wave is one CTA a SM by shared memory, not by the
 // launch bound (`__launch_bounds__(.., 1)` is a minimum the compiler plans registers for, no cap on residency): a
-// CTA's DecodeOnceSmem is 73,760 bytes (128 x 128, SUB 32), 77,856 (SUB 16) or 71,712 (128 x 96 with a minimum) and
-// the driver keeps 1 KiB of each CTA's, so two need at least 145,472 bytes against the 102,400 of an sm_120 SM
-// (100 KiB).
+// CTA's DecodeOnceSmem is 73,760 bytes (SUB 32), 77,856 (SUB 16) or 81,952 (with a minimum) and the driver keeps
+// 1 KiB of each CTA's, so two need at least 149,568 bytes against the 102,400 of an sm_120 SM (100 KiB).
 //
 // What the budget is made of (no sweep of it was run: the order of tiles moves no bit, each tile's sums are the
 // same, and the crossovers in the GPU's table were measured with this rule):
@@ -505,16 +496,16 @@ void launch_decode(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, c
 template <int SUB, bool MBAR, bool MINS>
 void launch_stage2(const int8_t* A, const float* d_a, const int8_t* W, const float* d_w, int N, int K, float* y,
                    int ldy, int rows, bool accumulate, int runs, const Launch& L) {
-  // With a minimum, 12 warps on 128 x 96 tiles: a thread's minimums and row sums beside the rest take more than the
-  // 128 registers 16 warps leave each, and 8 warps leave too few to hide the epilogue.
-  constexpr int WN = MINS ? 3 : 4, BN = 32 * WN;
-  using S_t = DecodeOnceSmem<128, BN, 2, 4, SUB, MINS>;
-  auto* kernel = k_gemm_q8_f32_pass<128, BN, 4, WN, 2, 4, SUB, MBAR, MINS>;
+  // With a minimum, 8 warps of 64 x 32: a thread's minimums and row sums beside its sums take more than the 128
+  // registers 16 warps leave each, and of 8 warps' shapes this one reads the fewest scales a tensor-core product.
+  constexpr int WM = MINS ? 2 : 4, WN = 4;
+  using S_t = DecodeOnceSmem<128, 128, 2, 4, SUB, MINS>;
+  auto* kernel = k_gemm_q8_f32_pass<128, 128, WM, WN, 2, 4, SUB, MBAR, MINS>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t), true);
   if (!ready) throw std::runtime_error("gemm_blocks_decode_once: the device refused its shared memory");
   const int sw = choose_swizzle_m(rows, K);
-  const int total_tiles = ceil_div(rows, 128) * ceil_div(N, BN);
-  launch_dependent_smem(kernel, dim3(total_tiles), dim3(32 * 4 * WN), sizeof(S_t), L, A, d_a, W, d_w, N, K, y, ldy,
+  const int total_tiles = ceil_div(rows, 128) * ceil_div(N, 128);
+  launch_dependent_smem(kernel, dim3(total_tiles), dim3(32 * WM * WN), sizeof(S_t), L, A, d_a, W, d_w, N, K, y, ldy,
                         rows, int(accumulate), runs, sw);
 }
 
