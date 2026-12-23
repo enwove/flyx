@@ -786,6 +786,9 @@ class Engine {
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
+  // The widest prompt pass a sequence's workspace holds on the bound decode layout, as seq_limits last reported it
+  // (pass_limits): the decode plans' pageable expert stage covers its routed groups (WorkBatch::bound_pass_rows).
+  mutable std::atomic<int> bound_pass_rows_{0};
   mutable std::atomic<uint64_t> decode_state_epoch_{1};
   exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
   mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()

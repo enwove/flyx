@@ -3535,6 +3535,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.draft_share = draft_share_.load();
   wb.round_width = layout_round_width(wb.draft_share);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
+  wb.bound_pass_rows = bound_pass_rows_.load(std::memory_order_relaxed);
   wb.is_decode_round = is_decode_round;
   wb.kv_format = opt_.kv_format();
   wb.kv_draft = uses_kv_indexer();

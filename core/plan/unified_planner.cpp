@@ -662,14 +662,27 @@ Keep stay_home_weight_keep(Keep home, ObjectKind kind, bool session_resident, bo
   return Keep::streamed;
 }
 
+// Whether decode layout `d` keeps weight `o` (of the snapshot `st`) in pageable host memory: by the live tier, else the
+// plan's.
+bool decode_weight_pageable(const UnifiedPlan& d, const RuntimeStateSnapshot& st, const ResourceObject& o) {
+  const WalkPlan& wp = d.walk_plan;
+  const size_t id = size_t(o.id);
+  const uint64_t k = object_key_of(o);
+  if (o.id < 0 || st.session_resident_keys.count(k) != 0) return false;
+  return st.pageable_weight(k) || (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
+                                                            : id < wp.host_pageable.size() && wp.host_pageable[id]);
+}
+
 // Whether a prompt pass of `rows` rows reads every weight of decode layout `d` where its own layout would put it
 // (stay_home_weight_keep, cold experts read in place) and where the decode rounds read it: on the device, or in place
 // from pinned host memory on the GPU.  Then the pass costs what that layout would, short of the publishes; the variant
-// that streams cold experts is the planner's alone (a pass on the decode layout reads them in place).  Not a weight in
-// pageable host memory (the rounds stage those through a buffer of their own, and the group tables hold a placeholder
-// in between), one the CPU computes (the pass would run every row's cold experts there), one streamed (the decode
-// dense ring serves rounds alone), or a dense layer in host memory under a pass wider than a round.
-bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot& st, int rows) {
+// that streams cold experts is the planner's alone (a pass on the decode layout reads them in place).  Expert groups in
+// pageable host memory where `stage_pageable_experts` (the pass stages the ones its rows route to, as the rounds do:
+// bound_pass_stage.h); not any other weight there, one the CPU computes (the pass would run every row's cold experts
+// there), one streamed (the decode dense ring serves rounds alone), or a dense layer in host memory under a pass wider
+// than a round.
+bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot& st, int rows,
+                               bool stage_pageable_experts) {
   if (!d.manifest) return false;
   const WalkPlan& wp = d.walk_plan;
   for (const ResourceObject& o : d.manifest->objects) {
@@ -681,14 +694,68 @@ bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot&
     if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return false;
     const uint64_t k = object_key_of(o);
     const bool session_resident = st.session_resident_keys.count(k) != 0;
-    const bool pageable = !session_resident && (st.pageable_weight(k) ||
-                                                (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
-                                                                          : id < wp.host_pageable.size() &&
-                                                                                wp.host_pageable[id]));
+    const bool pageable = decode_weight_pageable(d, st, o);
+    if (pageable && stage_pageable_experts && home == Keep::host_read && o.kind == ObjectKind::expert_group &&
+        o.owner.kind == OwnerKind::layer)
+      continue;
     if (stay_home_weight_keep(home, o.kind, session_resident, pageable, rows, /*stream_cold_experts=*/false) != home)
       return false;
   }
   return true;
+}
+
+// A prompt pass of `rows` rows on decode layout `d` over the expert groups `d` keeps in pageable host memory
+// (bound_pass_stage.h): its routed groups' expected bytes from the heat's shares (the prior's or an even share without
+// one), each layer's top_k from the work estimate, the copies at the measured pageable rate, a layer's wait for its
+// router as two launches, the publishes of the prompt's own layout at what a publish has cost past its copies.
+// `stage_holds`: whether the stage the layout was priced with (WalkResult::pageable_stage_bytes) holds such a pass's
+// routed groups in every layer, so that the backend never grows it past the plan.  No groups: a price of 0 layers.
+BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRequest& req, int rows,
+                                              bool* stage_holds) {
+  *stage_holds = false;
+  if (!d.manifest) return {};
+  const ResourceManifest& m = *d.manifest;
+  std::unordered_map<int, int> layer_experts;
+  std::unordered_map<int, double> layer_prior;
+  std::vector<const ResourceObject*> pageable;
+  for (const ResourceObject& o : m.objects) {
+    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
+    layer_experts[o.owner.index] += o.expert_count > 0 ? int(o.expert_count) : 1;
+    if (o.prior_heat > 0.0) layer_prior[o.owner.index] += o.prior_heat;
+    const size_t id = size_t(o.id);
+    if (o.id >= 0 && id < d.walk_plan.keep.size() && d.walk_plan.keep[id] == Keep::host_read &&
+        decode_weight_pageable(d, req.state, o))
+      pageable.push_back(&o);
+  }
+  if (pageable.empty()) return {};
+  const int64_t ctx = std::max<int64_t>(req.work.post_ctx(), 1);
+  PageableStageRounds rounds;
+  rounds.round_rows = rows;
+  for (size_t s = 0; s < m.steps.size(); ++s) {
+    const int pl = m.steps[s].physical_layer;
+    if (pl < 0 || layer_experts.count(pl) == 0 || rounds.top_k_by_layer.count(pl) != 0) continue;
+    rounds.top_k_by_layer[pl] =
+        req.estimate_step_work ? std::max(req.estimate_step_work(m, int(s), rows, ctx).moe_top_k, 0) : 0;
+  }
+  std::vector<PageableGroupRoute> groups;
+  groups.reserve(pageable.size());
+  for (const ResourceObject* o : pageable) {
+    const int layer = o->owner.index;
+    const int total = std::max(layer_experts[layer], 1);
+    const int count = o->expert_count > 0 ? int(o->expert_count) : 1;
+    double share = double(count) / double(total);
+    if (req.expert_heat && req.expert_heat->has_signal(layer))
+      share = req.expert_heat->heat_share(layer, int(o->expert_first), count, total);
+    else if (const auto it = layer_prior.find(layer); it != layer_prior.end() && it->second > 0.0)
+      share = std::max(0.0, o->prior_heat) / it->second;
+    const auto tk = rounds.top_k_by_layer.find(layer);
+    groups.push_back({layer, o->bytes, share, tk == rounds.top_k_by_layer.end() ? 0 : tk->second});
+  }
+  *stage_holds = decode_pageable_stage_bytes(m, d.walk_plan, rounds) <= d.walk_result.pageable_stage_bytes;
+  if (!req.speeds || !req.speeds->valid()) return {};
+  const HardwareSpeeds& sp = *req.speeds;
+  const double rate = sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms : sp.stage_bytes_per_ms;
+  return price_bound_pass_stage(groups, rows, rate, 2.0 * sp.gpu_launch_overhead_ms, req.publish_overhead_ms);
 }
 
 }  // namespace
@@ -758,6 +825,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(uint32_t(k.draft_steps)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.context_kept_rows)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.bound_pass_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   h = fnv1a_mix(h, k.expert_heat_version);
   h = fnv1a_mix(h, k.prev_decode_resident_hash);
@@ -950,6 +1018,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   }
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.widest_round_rows = std::max(req.work.widest_round_rows, 0);
+  ckey.bound_pass_rows = std::max(req.work.bound_pass_rows, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
   ckey.expert_heat_version = req.expert_heat ? req.expert_heat->version() : 0;
   ckey.prev_decode_resident_hash = previous_hash;
@@ -977,9 +1046,12 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
   if (!req.work.is_decode_round) {
     const int rows = std::max(req.work.rows, 1);
     if (req.hand_plan_override || !req.candidate_shapes.empty() || rows >= req.state.min_shape_rows ||
-        (req.state.max_prefill_rows > 0 && rows > req.state.max_prefill_rows) || req.state.weights_on_disk ||
-        !pass_reads_decode_weights(*last_decode_, req.state, rows))
+        (req.state.max_prefill_rows > 0 && rows > req.state.max_prefill_rows) || req.state.weights_on_disk)
       return {};
+    bool stage_holds = false;
+    const BoundPassStagePrice stage = bound_pass_pageable_price(*last_decode_, req, rows, &stage_holds);
+    if (!pass_reads_decode_weights(*last_decode_, req.state, rows, stage.pays() && stage_holds)) return {};
+    bound_stage_ = stage;
     // The rounds paid as much for keeping it as moving to the heat's own layout costs: the prompt solves.
     if (kept_.layout_hash == last_decode_->layout_hash && kept_.due()) return {};
   }
@@ -1112,7 +1184,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         pageable_layers.insert(o.owner.index);
     }
     if (pageable_layers.empty()) return r;
-    r.round_rows = std::max({dec_rows, req.work.widest_round_rows, 1});
+    r.round_rows = std::max({dec_rows, req.work.widest_round_rows, req.work.bound_pass_rows, 1});
     for (size_t s = 0; s < m.steps.size(); ++s) {
       const int pl = m.steps[s].physical_layer;
       if (pl < 0 || pageable_layers.count(pl) == 0 || r.top_k_by_layer.count(pl) != 0) continue;

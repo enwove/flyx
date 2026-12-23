@@ -270,6 +270,9 @@ plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& wor
   preq.dense_cpu_fits = ctx_.dense_cpu_fits;
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
+  // A prompt on the bound layout over pageable expert groups is priced on its routes against the publishes it saves.
+  preq.estimate_step_work = ctx_.estimate_step_work;
+  preq.publish_overhead_ms = publish_overhead().ms;
   if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
   ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
   return preq;

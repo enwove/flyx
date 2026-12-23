@@ -4660,14 +4660,12 @@ void test_prompt_on_bound_decode_keeps_layout() {
   CHECK(!loop.try_bound_decode_launch(work(600, 1, true)));
 }
 
-// A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: experts in
-// pageable host memory (the rounds stage them), cold experts the CPU computes, dense layers streamed through the decode
-// dense ring.  The prompt solves its own layout instead.
+// A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
+// CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.
 void test_prompt_off_decode_layouts_a_pass_cannot_read() {
   struct Case {
     const char* what;
     std::function<void(RuntimeStateSnapshot*)> state;
-    bool pageable_experts;  // the load put every expert's host copy in pageable memory
     bool cpu_experts;
     std::function<bool(const PlanAllocator&)> holds;  // the decode layout is of the case
   };
@@ -4677,23 +4675,14 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     return false;
   };
   const std::vector<Case> cases = {
-      {"experts in pageable host memory",
-       [](RuntimeStateSnapshot* st) {
-         st->budgets.pinned_bytes = 64ull << 20;  // no room to pin them: the rounds stage the ones they route to
-         st->decode_budgets = st->budgets;
-       },
-       true, false,
-       [&](const PlanAllocator& a) {
-         return any_layer(a, [](const LayerResidency2D& l) { return l.resident_experts < l.total_experts; });
-       }},
-      {"cold experts on the CPU", [](RuntimeStateSnapshot*) {}, false, true,
+      {"cold experts on the CPU", [](RuntimeStateSnapshot*) {}, true,
        [&](const PlanAllocator& a) { return any_layer(a, [](const LayerResidency2D& l) { return l.cold_on_cpu; }); }},
       {"dense layers streamed",
        [](RuntimeStateSnapshot* st) {
          st->decode_streamed_weights = true;
          st->decode_stream_all = true;
        },
-       false, false,
+       false,
        [&](const PlanAllocator& a) {
          return any_layer(a, [](const LayerResidency2D& l) { return !l.dense_on_device; });
        }},
@@ -4704,14 +4693,6 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     ExpertHeatTable heat;
     UnifiedPlanner planner;
     PlanAllocator allocator;
-    if (c.pageable_experts) {
-      KeySet pageable;
-      for (int l = 0; l < 3; ++l)
-        for (int g = 0; g < 8; ++g)
-          pageable.insert(
-              scoped_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, g, ObjectScope::shared, 0));
-      allocator.seed_host_pageable_keys(pageable);
-    }
     MockBackendState mock_bm{};
     flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
     LoopContext lctx;
@@ -4761,6 +4742,106 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(
         !loop.prompt_on_bound_decode(work(0, 40, false)) && !loop.prompt_on_bound_decode(work(0, 8, false)),
         what + ": a short prompt solves its own layout");
+  }
+}
+
+// A decode layout that keeps experts in pageable host memory (no room to pin them) takes a short prompt where staging
+// the groups its rows route to (core/plan/bound_pass_stage.h) costs less than the prompt's own layout with its two
+// publishes, and where the stage the layout was priced with holds those groups: the pass stages them as the rounds do.
+// Not where a publish costs nothing past its copies (every group routed, the pass's waits for its routers cost more
+// than the copies it saves), and not where the stage was priced for rounds narrower than the prompt; the engine's
+// bound_pass_rows (WorkBatch) prices it for the prompts the layout takes.
+void test_prompt_on_pageable_decode_layout_priced() {
+  struct Case {
+    const char* what;
+    double publish_ms;  // what a publish costs past its copies (PublishOverhead)
+    int top_k;          // the work estimate's routed experts a row (0: unknown, every pageable group of a layer)
+    int bound_rows;     // WorkBatch::bound_pass_rows
+    bool on_bound;
+  };
+  const Case cases[] = {
+      {"a publish costing a second, top_k unknown", 1000.0, 0, 0, true},
+      {"a publish costing nothing past its copies", 0.0, 0, 0, false},
+      {"the stage priced for rounds of one row", 1000.0, 1, 0, false},
+      {"the stage priced for the engine's bound rows", 1000.0, 1, 8, true},
+  };
+  constexpr int kRows = 8;
+  for (const Case& c : cases) {
+    auto model = make_synthetic_model();
+    HardwareSpeeds speeds = make_test_speeds();
+    ExpertHeatTable heat;
+    UnifiedPlanner planner;
+    PlanAllocator allocator;
+    KeySet pageable;
+    for (int l = 0; l < 3; ++l)
+      for (int g = 0; g < 8; ++g)
+        pageable.insert(scoped_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, g, ObjectScope::shared, 0));
+    allocator.seed_host_pageable_keys(pageable);
+    MockBackendState mock_bm{};
+    flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+    PublishOverhead publish{c.publish_ms, 1};
+    LoopContext lctx;
+    lctx.api = &mock_api;
+    lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+    lctx.model = &model;
+    lctx.planner = &planner;
+    lctx.allocator = &allocator;
+    lctx.speeds = &speeds;
+    lctx.expert_heat = &heat;
+    lctx.publish_overhead = &publish;
+    lctx.model_name = "synthetic_moe";
+    lctx.reusable_tree_manifest = true;
+    lctx.decode_state_epoch = [] { return uint64_t(1); };
+    if (c.top_k > 0)
+      lctx.estimate_step_work = [k = c.top_k](const ResourceManifest&, int, int, int64_t) {
+        StepWorkEstimate w;
+        w.moe_top_k = k;
+        return w;
+      };
+    lctx.snapshot_state = [&](const WorkBatch&) {
+      RuntimeStateSnapshot st;
+      st.budgets.device_bytes = 1900ull << 20;
+      st.budgets.pinned_bytes = 64ull << 20;  // no room to pin them: the rounds stage the ones they route to
+      st.budgets.ram_bytes = 8192ull << 20;
+      st.decode_budgets = st.budgets;
+      st.active_classes_mask = ~0u;
+      st.allow_layer_by_layer = true;
+      st.include_lent_in_arena = true;
+      st.min_shape_rows = 512;
+      return st;
+    };
+    UnifiedExecutionLoop loop;
+    SessionBinding sb;
+    sb.session_id = 1;
+    sb.context_cap = 16384;
+    loop.bind(lctx, sb);
+    auto work = [&](int64_t pos, int rows, bool decode) {
+      WorkBatch w;
+      w.rows = rows;
+      w.pos_begin = pos;
+      w.max_ctx = 16384;
+      w.session_id = 1;
+      w.is_decode_round = decode;
+      w.bound_pass_rows = c.bound_rows;
+      return w;
+    };
+    const std::string what = c.what;
+    flyx::test::check(loop.prepare_step(work(600, 1, true)).ok && allocator.active_phase() == 1,
+                      what + ": the decode layout bound");
+    int off_device = 0;
+    for (const auto& l : allocator.active_layers())
+      if (l.physical_layer >= 0) off_device += l.total_experts - l.resident_experts;
+    flyx::test::check(off_device > 0, what + ": the decode layout keeps experts off the device");
+    const bool on = loop.prompt_on_bound_decode(work(0, kRows, false));
+    const BoundPassStagePrice& st = planner.last_bound_pass_stage();
+    flyx::test::check(on == c.on_bound, what + ": a prompt of " + std::to_string(kRows) + " rows " +
+                                            (c.on_bound ? "runs on the bound layout" : "solves its own layout") +
+                                            " (" + std::to_string(off_device) + " experts off the device)");
+    if (on)
+      flyx::test::check(st.layers > 0 && st.routed_bytes > 0.0 && st.routed_bytes <= double(st.all_bytes) &&
+                            st.routed_ms < st.own_layout_ms,
+                        what + ": priced on its routed groups (" + std::to_string(st.layers) + " layers, " +
+                            std::to_string(st.routed_ms) + " ms against " + std::to_string(st.own_layout_ms) + ")");
   }
 }
 
@@ -5146,6 +5227,7 @@ int main() {
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   test_prompt_on_bound_decode_keeps_layout();
   test_prompt_off_decode_layouts_a_pass_cannot_read();
+  test_prompt_on_pageable_decode_layout_priced();
   test_bound_prompt_wider_than_a_round_over_host_dense_solves();
   test_kept_decode_layout_rent();
   return flyx::test::finish("unified_execution_loop_test");

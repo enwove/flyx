@@ -22,6 +22,7 @@
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/bound_pass_stage.h"
 #include "core/plan/decode_placement.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
@@ -59,6 +60,9 @@ struct WorkBatch {
   // Rows of the widest round any lowered round plan may run (Plans::widest_round_rows; 0: none known, the plan's own
   // round): the rounds a decode plan's pageable expert stage is priced for (core/plan/pageable_stage.h).
   int widest_round_rows = 0;
+  // Rows of the widest prompt pass a sequence's workspace holds on the bound decode layout (flyx_seq_limits'
+  // bound_rows; 0: none): a decode plan's pageable expert stage covers such a pass's routed groups too.
+  int bound_pass_rows = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
@@ -366,6 +370,8 @@ struct PlanRequest {
   // Opt in only for an immutable tree and builder for which session_id only stamps object keys.
   // The owner clears planner caches when backend sizes or the model change.
   bool reusable_tree_manifest = false;
+  // What a publish costs past its copies (exec::PublishOverhead): a prompt on its own layout pays two.
+  double publish_overhead_ms = 0.0;
 };
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
@@ -456,10 +462,12 @@ class UnifiedPlanner {
   // geometry, the same session or canonical ones), its walk inside the live budgets.  A prompt's work also needs what
   // a borrowed layout needs in plan(): no hand plan or chosen shapes, weights in memory, and fewer rows than the first
   // wide kernel width (min_shape_rows, below which plan() keeps the decode layout) and the session's passes take; and
-  // every weight where a pass reads it as the rounds do (on the device or pinned in host memory, none pageable,
-  // streamed or computed on the CPU, which the prompt's own layout streams through its arena instead).  A prompt pass
-  // run on the bound layout moves nothing; the heat is asked through the layout's rent (KeptDecodeRent): a layout
-  // kept until its rent reached one move takes no prompt.  Null where it does not serve `req`.
+  // every weight where a pass reads it as the rounds do (on the device or pinned in host memory, none streamed or
+  // computed on the CPU, which the prompt's own layout streams through its arena instead).  Expert groups in pageable
+  // memory the pass stages as the rounds do, the ones its rows route to, where that is priced below the prompt's own
+  // layout (bound_pass_stage.h) and the layout's pageable expert stage holds them.  A prompt pass run on the bound
+  // layout moves nothing; the heat is asked through the layout's rent (KeptDecodeRent): a layout kept until its rent
+  // reached one move takes no prompt.  Null where it does not serve `req`.
   std::shared_ptr<const UnifiedPlan> bound_decode(const PlanRequest& req) const;
   // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
   // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
@@ -468,6 +476,9 @@ class UnifiedPlanner {
   void keep_decode_layout(const PlanRequest& req, uint64_t previous_hash, std::shared_ptr<const UnifiedPlan> bound,
                           double publish_overhead_ms);
   const KeptDecodeRent& kept_decode_rent() const { return kept_; }
+  // The price of the last pass bound_decode took on a layout with pageable expert groups (bound_pass_stage.h), for the
+  // log; none (0 layers) where its layout had none.
+  const BoundPassStagePrice& last_bound_pass_stage() const { return bound_stage_; }
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
@@ -491,6 +502,7 @@ class UnifiedPlanner {
   std::array<ManifestAnchor, 5> anchors_;  // exact/indexed decode, one row, width estimate, short pass
   std::shared_ptr<const UnifiedPlan> last_decode_;
   KeptDecodeRent kept_;
+  mutable BoundPassStagePrice bound_stage_;
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
@@ -556,6 +568,7 @@ class UnifiedPlanner {
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)
+    int bound_pass_rows = 0;    // and the passes on the bound layout (WorkBatch::bound_pass_rows)
     int expert_group_size = 8;
     uint64_t expert_heat_version = 0;
     uint64_t prev_decode_resident_hash = 0;

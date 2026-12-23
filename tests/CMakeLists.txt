@@ -275,6 +275,7 @@ flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(key_set_test core/plan/key_set_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
+flyx_add_unit_test(bound_pass_stage_test core/plan/bound_pass_stage_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
@@ -845,6 +846,9 @@ add_test(NAME key_set COMMAND key_set_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
+# A prompt pass on the bound decode layout over pageable expert groups: the routed ones staged, or the prompt's own
+# layout, priced (core/plan/bound_pass_stage.h).
+add_test(NAME bound_pass_stage COMMAND bound_pass_stage_test)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME residency_identity COMMAND residency_identity_test)
 add_test(NAME step_position_pricing COMMAND step_position_pricing_test)

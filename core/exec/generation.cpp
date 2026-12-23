@@ -313,7 +313,13 @@ bool Generation::admit(bool wait) {
   // From here on: the request owns its slot (request_boundary(0) ends the reads on every way out), and they run beside
   // the session's binding, the cuts below and the prompt's planning.
   read_ahead(reused);
-  if (e_->unified_loop_available()) unified_bind_session(reused);
+  if (e_->unified_loop_available()) {
+    unified_bind_session(reused);
+    // The widest pass the sequence's workspace takes on a bound decode layout (pass_limits keeps it for the engine) is
+    // known before this prompt's layouts are solved: the decode layout it returns to stages the pageable experts such
+    // a pass routes to, and the session's next short prompt runs there (bound_pass_stage.h).
+    (void)prefill_limits();
+  }
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   ckpts_.reused = reused;
   std::vector<int>& cuts = ckpts_.cuts;
@@ -1441,8 +1447,8 @@ void Generation::end_prefill_timing() {
 
 bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
   const int64_t rows = int64_t(n_) - pos_;
-  // The session's limits are asked only where its decode layout is bound, and the planner (which snapshots the
-  // runtime's state) only where the sequence keeps a workspace for the pass: none with bound_pass_mb=0.
+  // The planner (which snapshots the runtime's state) is asked only where the session's decode layout is bound and the
+  // sequence keeps a workspace for the pass: none with bound_pass_mb=0.
   const plan::WorkBatch work = unified_work_batch(int(rows), pos_, false);
   if (rows <= 0 || rows > e_->prefill_chunk() || !unified_loop_.decode_layout_bound(work)) return false;
   const flyx_seq_limits& lim = prefill_limits();
@@ -1475,9 +1481,19 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
   unified_prefill_predicted_rows_ = 0;
   unified_prefill_host_read_bytes_ = 0;
   unified_prefill_on_bound_ = true;
-  if (e_->options().verbose)
-    log::info("flyx: prompt pass (rows=%lld, pos=%lld) on the bound decode layout: nothing solved or published",
-              (long long)rows, (long long)pos_);
+  if (e_->options().verbose) {
+    // Its pageable expert groups (bound_pass_stage.h): the routed ones staged layer by layer, as priced.
+    const plan::BoundPassStagePrice& st = e_->unified_planner().last_bound_pass_stage();
+    char staged[256] = "";
+    if (st.layers > 0)
+      std::snprintf(staged, sizeof(staged),
+                    "; pageable experts in %d layers: %.0f of %.0f MiB expected routed, priced %.1f ms against %.1f ms "
+                    "for the prompt's own layout",
+                    st.layers, st.routed_bytes / 1048576.0, double(st.all_bytes) / 1048576.0, st.routed_ms,
+                    st.own_layout_ms);
+    log::info("flyx: prompt pass (rows=%lld, pos=%lld) on the bound decode layout: nothing solved or published%s",
+              (long long)rows, (long long)pos_, staged);
+  }
   *pass_plan = handle;
   return true;
 }
