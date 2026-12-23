@@ -2610,7 +2610,7 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
-// Why a description's topology runs no layer-major pass ("an MTP or EAGLE-4 drafter", "per-layer inputs",
+// Why a description's topology runs no layer-major pass ("a kv-shared MTP or EAGLE-4 drafter", "per-layer inputs",
 // "adapters"); nullptr where it may.  The load keeps it as flyx_bmodel::layer_major_model_refusal.
 const char* layer_major_refusal(const flyx_model_desc& d);
 int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);

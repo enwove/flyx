@@ -1196,6 +1196,7 @@ struct Placed {
   std::vector<int32_t> tokens;
   std::vector<float> logits;
   std::vector<flyx_round_result> drafted;
+  size_t last_pass_tokens = 0, last_pass_logits = 0;  // where the last prompt pass's tokens and logits begin
   int cold_in_passes = std::numeric_limits<int>::max(), cold_in_rounds = 0;  // layers with experts off the device
   uint64_t held = 0;                                                         // what the rounds' layout holds on it
   std::string home;  // the rounds' layout for the messages: the experts resident a layer, * its dense weights are not
@@ -1234,6 +1235,8 @@ Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passe
       out.cold_in_passes = std::min(out.cold_in_passes, cold_layers(e->plan_allocator().active_layers()));
       succeeded(api, api->prefill(pass, s.seq(), prompt.data() + at, passes.rows, &g));
     }
+    out.last_pass_tokens = out.tokens.size();
+    out.last_pass_logits = out.logits.size();
     read(1);
   }
   require(api->checkpoint(s.seq(), 0) == T, "a checkpoint at the prompt's end");
@@ -1322,8 +1325,7 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // paged groups that the prompt's passes stream, and with the dense and head weights streamed beside resident experts,
 // the tokens and one chunking's logits (each pass's last row, every round's rows) are the resident experts' bit for
 // bit, in passes and in rounds, and so are the MTP's rounds.  Each first pass runs under its hand plan, placed as its
-// rules ask (placement_refusal).  Pass by pass beside the MTP, and layer by layer without it (a pass the MTP takes
-// whole); the rounds under the decode layouts found from budgets that hold every expert (whose rounds then keep every
+// rules ask (placement_refusal).  Pass by pass and layer by layer, beside the MTP; the rounds under the decode layouts found from budgets that hold every expert (whose rounds then keep every
 // expert on the device), from about half of the device memory those take (the bits alone), and from as little as a
 // layout can (experts off the device where the passes put them off).  Experts in pageable memory (the plan's host tier
 // for the passes, as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a
@@ -1375,15 +1377,14 @@ void test_offload(const FileSet& set) {
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
       try {
         test::PlacementPlan plan(passes.rows, r.rules, r.group, passes.sub_rows);
-        EngineOptions o = options(set, "cuda", true, passes.sub_rows ? Mode::kGiven : Mode::kGivenMtp);
-        if (passes.sub_rows) o.drafter_files.clear();
+        EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
         o.backend_options = r.options;
         o.prefill_chunk = passes.rows;
         o.max_ctx = 512;
         o.resource_plan_file = plan.path();
         if (r.few) o.decode_experts = few;
         auto e = load(set, o);
-        check((mtp_round(e.get()) != nullptr) == !passes.sub_rows, what + ": the MTP's rounds pass by pass alone");
+        check(mtp_round(e.get()) != nullptr, what + ": the MTP's rounds");
         const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
         if (r.rules.empty()) {
           want = placed(e.get(), prompt, passes, kRoomy, what);
@@ -1460,6 +1461,62 @@ void test_offload(const FileSet& set) {
   }
   check(pageable_cold > 0, set.label() + ": experts in pageable memory off the device in rounds (" +
                                std::to_string(pageable_cold) + " layouts)");
+}
+
+// Gate 4 for a layer-major pass beside the MTP: a prompt of 320 rows in one pass layer by layer, its sub-passes of 160
+// rows, and in two passes of 160 rows each, both under their hand plans with every weight on the device.  The MTP's
+// context of the prompt (its K/V, index keys and ring) is what its rounds draft from: its rounds after the prompt, their
+// drafts' margins included, are bit for bit the same, and so are the last row's logits, the tokens and the logits of
+// the plain rounds and of every row of a round of given drafts.
+void test_layer_major_mtp(const FileSet& set) {
+  const auto start = ints(long_case(set).at("prompt"));
+  std::vector<int32_t> prompt;
+  for (size_t i = 0; i < 320; ++i) prompt.push_back(start[i % start.size()]);
+  Placed by[2];
+  for (const bool layer_major : {false, true}) {
+    const Passes passes = layer_major ? Passes{320, 320, 160} : Passes{320, 160};
+    const std::string what = set.label() + (layer_major ? ", layer by layer" : ", pass by pass") + " beside the MTP";
+    test::PlacementPlan plan(passes.rows, Json::array(), 8, passes.sub_rows);
+    EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
+    o.prefill_chunk = passes.rows;
+    o.max_ctx = 512;
+    o.resource_plan_file = plan.path();
+    auto e = load(set, o);
+    require(mtp_round(e.get()) != nullptr, what + ": the MTP's rounds");
+    if (layer_major) {
+      // The planner offers the layer-major shape: its budgets callback answers it (a shape the backend runs no pass of
+      // has no workspace quote, so no budgets, and the planner never ranks it).
+      plan::HandPlanShape sh;
+      sh.rows = sh.pass_rows = passes.rows;
+      sh.order = interfaces::ManifestOrder::layer_by_layer;
+      sh.sub_rows = passes.sub_rows;
+      Session s(e.get());
+      init(s);
+      const exec::LoopContext ctx = e->make_unified_loop_context(s.plan_session_id());
+      check(ctx.budget_for_shape && ctx.budget_for_shape(sh).has_value(),
+            what + ": the planner's budgets of the layer-major shape");
+    }
+    Placed& got = by[layer_major];
+    got = placed(e.get(), prompt, passes, kRoomy, what);
+    const std::string placement = placement_refusal(Json::array(), got.first_pass, layer_major, 8);
+    check(placement.empty(), what + ": its passes as its plan asks" + (placement.empty() ? "" : " (" + placement + ")"));
+  }
+  const Placed &pass = by[0], &layer = by[1];
+  const std::string what = set.label() + ", a layer-major pass beside the MTP against passes of its sub-passes' rows";
+  const bool tokens = std::equal(pass.tokens.begin() + std::ptrdiff_t(pass.last_pass_tokens), pass.tokens.end(),
+                                 layer.tokens.begin() + std::ptrdiff_t(layer.last_pass_tokens), layer.tokens.end());
+  const size_t logits = pass.logits.size() - pass.last_pass_logits;
+  const bool same_logits =
+      logits == layer.logits.size() - layer.last_pass_logits &&
+      std::memcmp(pass.logits.data() + pass.last_pass_logits, layer.logits.data() + layer.last_pass_logits,
+                  logits * sizeof(float)) == 0;
+  size_t rounds = 0;
+  for (size_t i = 0; i < pass.drafted.size() && i < layer.drafted.size(); ++i)
+    rounds += same_round(pass.drafted[i], layer.drafted[i]);
+  check(!pass.drafted.empty() && pass.drafted.size() == layer.drafted.size() && rounds == pass.drafted.size(),
+        what + ": the MTP's rounds bit for bit (" + std::to_string(rounds) + " of " +
+            std::to_string(pass.drafted.size()) + ")");
+  check(tokens && same_logits, what + ": the tokens and logits after the prompt bit for bit");
 }
 
 // ---- the image case
@@ -1756,7 +1813,10 @@ int main(int argc, char** argv) {
   try {
     const std::vector<FileSet> sets = file_sets(argv[1]);
     if (variant == "offload") {
-      for (const FileSet& set : sets) test_offload(set);
+      for (const FileSet& set : sets) {
+        test_layer_major_mtp(set);
+        test_offload(set);
+      }
       return flyx::test::finish("nemochonk");
     }
     for (const FileSet& set : sets) {

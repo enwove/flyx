@@ -3574,18 +3574,30 @@ void experts_without_cpu_path() {
   }
 }
 
-// The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
-// MTP drafter (Gemma 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason.
-// Per-layer inputs (E2B's and E4B's) take ordinary passes too.
+// The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  An MTP layer
+// takes layer-major passes, with hyper-connections or without (NemoChonk's: its context runs on each sub-pass in
+// turn); a kv-shared MTP drafter (Gemma 4's assistant) is refused under the drafters' reason.  Per-layer inputs (E2B's
+// and E4B's) take ordinary passes too.
 void new_kinds_in_descriptor_checks() {
+  for (const bool hc : {false, true}) {
+    flyx_block mtp{};
+    mtp.kind = FLYX_BLOCK_MTP;
+    mtp.mtp.has_hc = hc;
+    flyx_model_desc t{};
+    t.blocks = &mtp;
+    t.n_blocks = 1;
+    require(layer_major_refusal(t) == nullptr,
+            hc ? "layer-major passes beside an MTP layer with hyper-connections"
+               : "layer-major passes beside an MTP layer without hyper-connections");
+  }
   flyx_block assistant{};
   assistant.kind = FLYX_BLOCK_KV_SHARED_MTP;
   flyx_model_desc a{};
   a.blocks = &assistant;
   a.n_blocks = 1;
   const char* drafter = layer_major_refusal(a);
-  require(drafter && std::string(drafter) == "an MTP or EAGLE-4 drafter",
-          "layer-major passes are refused beside a kv-shared MTP drafter, as beside MTP");
+  require(drafter && std::string(drafter) == "a kv-shared MTP or EAGLE-4 drafter",
+          "layer-major passes are refused beside a kv-shared MTP drafter");
   flyx_block inputs{};
   inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
   flyx_model_desc d{};

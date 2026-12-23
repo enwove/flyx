@@ -846,9 +846,9 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
-    if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
-        b.kind == FLYX_BLOCK_EAGLE4)
-      return "an MTP or EAGLE-4 drafter";
+    // An MTP layer's context runs on every sub-pass in turn, as on consecutive passes: its ring takes the row before a
+    // sub-pass from the one before it.
+    if (b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_EAGLE4) return "a kv-shared MTP or EAGLE-4 drafter";
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
