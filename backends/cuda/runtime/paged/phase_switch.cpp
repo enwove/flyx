@@ -205,6 +205,11 @@ bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit
 }
 
 void PhaseSwitch::budget_transfers() {
+  // The ceiling counts the transfer buffers held when it was taken.  Where the platform's pinned count does not hold
+  // them (Linux: the map-count room bounds the host pool alone), one this publish freed since (the stage ring a decode
+  // drops) still sits in the ceiling while its room is free below: taken again, the freed room counts once.
+  if (rt_.pinned_ceiling_ && live_pinned_ceiling_ < std::numeric_limits<size_t>::max())
+    live_pinned_ceiling_ = rt_.pinned_ceiling_();
   const size_t room = live_pinned_ceiling_ - std::min(live_pinned_ceiling_, rt_.host_pool_.created_bytes());
   const size_t ring = std::max(rt_.executor_.stage_ring_bytes(), tp_.sim_stage_ring_bytes);
   const size_t limit = room - std::min(room, ring);

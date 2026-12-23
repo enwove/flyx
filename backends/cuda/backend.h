@@ -444,6 +444,10 @@ uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // the reserve, and within the machine's reachable commit room less the same reserve), from one reading; *cap 0 where
 // nothing caps it.
 int host_pinned(uint64_t* usage, uint64_t* cap);
+// The pinned ceiling a model's paged host pool and transfer buffers share: what they hold plus host_pinned's room less a
+// 256 MiB margin, within the ceiling an OS refusal showed (PagedRuntime::observed_pinned_ceiling); SIZE_MAX where
+// nothing caps it.  Each publish takes it (PagedRuntime::set_pinned_ceiling).
+size_t compute_live_pinned_ceiling(const flyx_bmodel* m);
 // Machine-wide reachable commit room (Windows: current headroom plus reachable page-file growth; UINT64_MAX elsewhere).
 uint64_t commit_room();
 // Testing: the machine's remaining commit as commit_room reads it, in place of the system's figure (0: the system's).

@@ -1435,6 +1435,7 @@ void paged::ensure_runtime(flyx_bmodel* m) {
   }
   m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
                                          std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
+  m->paged->set_pinned_ceiling([m] { return compute_live_pinned_ceiling(m); });
 }
 
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink) {

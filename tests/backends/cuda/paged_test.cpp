@@ -8921,6 +8921,69 @@ static void test_prompt_passes_keep_the_stage_ring() {
   run_pass();
 }
 
+// A decode publish that drops the held stage ring (no pinned room beside it for its write-combined copies) budgets the
+// transfers on the pinned ceiling taken again after the drop.  The ceiling here grows with what the transfer engine
+// holds and leaves the host pool no room, as Linux's map-count room does: the ceiling taken with the ring held, kept,
+// would count the ring's freed room twice.
+static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
+  using namespace flyx::interfaces;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
+  constexpr size_t kPiece = size_t(768) << 10;
+  constexpr int kSteps = 5;
+  ResourceManifest m;
+  for (int s = 0; s < kSteps; ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = s;
+    st.physical_layer = s;
+    for (int p = 0; p < 2; ++p) {
+      ResourceObject o;
+      o.name = st.name + "_p" + std::to_string(p);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, s};
+      o.part = p;
+      o.bytes = kPiece;
+      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+  flyx::plan::WalkPlan prompt = flyx::plan::floor_plan(m);
+  prompt.host_pageable.assign(m.objects.size(), 1);
+  prompt.pull_ahead = 1;
+  prompt.stage_ahead = 2;
+  const auto wr = flyx::plan::walk(m, prompt);
+  EXPECT(wr.valid && wr.stage_ring_bytes == 6 * kPiece);
+  const auto arena = flyx::plan::plan_stream_arena(m, prompt, wr);
+  ManifestRequest req;
+  req.rows = 1;
+  req.pass_rows = 1;
+  publish_flat(rt, flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &prompt, &arena));
+  const size_t ring = rt.executor().stage_ring_bytes();
+  EXPECT(ring == wr.stage_ring_bytes);
+
+  const size_t pool_cap = rt.host_pool().created_bytes();
+  rt.set_pinned_ceiling([&] { return pool_cap + rt.transfer_engine().total_accounted_pinned_bytes(); });
+  flyx::plan::WalkPlan dec = flyx::test::keep_everything(m, flyx::plan::Keep::resident);
+  const auto wr_dec = flyx::plan::walk(m, dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest dec_req;
+  dec_req.phase = ManifestPhase::decode;
+  dec_req.round_rows = 1;
+  const auto arena_dec = flyx::plan::plan_stream_arena(m, dec, wr_dec);
+  const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, dec_req, 0, nullptr, &dec, &arena_dec);
+  const size_t held_before = rt.transfer_engine().total_accounted_pinned_bytes();
+  publish_flat(rt, flat_dec, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(),
+               pool_cap + held_before);
+  EXPECT(rt.executor().stage_ring_bytes() == 0);
+  const size_t held_after = rt.transfer_engine().total_accounted_pinned_bytes();
+  EXPECT(held_after + ring <= held_before);
+  const size_t created = rt.host_pool().created_bytes();
+  const size_t ceiling_after = pool_cap + held_after;
+  EXPECT(rt.transfer_engine().transient_pin_limit() == ceiling_after - std::min(ceiling_after, created));
+  rt.clear();
+}
+
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
 // single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
 // codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
@@ -11717,6 +11780,8 @@ int main() {
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);
   run("test_prompt_passes_keep_the_stage_ring", test_prompt_passes_keep_the_stage_ring);
+  run("test_decode_dropping_the_stage_ring_counts_its_room_once",
+      test_decode_dropping_the_stage_ring_counts_its_room_once);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",

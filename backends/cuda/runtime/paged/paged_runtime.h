@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -296,6 +297,10 @@ class PagedRuntime {
   // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
   size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
   void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;
+  // The live pinned ceiling the host pool and the transfer buffers share (the backend's compute_live_pinned_ceiling):
+  // a publish takes it again when it budgets the transfers after its copies.  Unset: the ceiling the publish was given
+  // holds throughout.
+  void set_pinned_ceiling(std::function<size_t()> ceiling) { pinned_ceiling_ = std::move(ceiling); }
   size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
@@ -461,6 +466,7 @@ class PagedRuntime {
   size_t decode_device_keep_ = kNoDecodeDeviceTrim;  // the idle device bytes the bound decode plan keeps once its bind
                                                      // took its buffers (trim_device_pool_after_decode_bind)
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
+  std::function<size_t()> pinned_ceiling_;  // set_pinned_ceiling
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

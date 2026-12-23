@@ -1964,7 +1964,7 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
   paged::sync_expert_cache(m);  // the rounds are done: the object table names the experts they left on the device
 }
 
-static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
+size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
   uint64_t pin_use = 0, pin_cap = 0;
   if (host_pinned(&pin_use, &pin_cap) != 0 || pin_cap == 0) return std::numeric_limits<size_t>::max();
   const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
