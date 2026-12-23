@@ -42,6 +42,16 @@ virtual address range can cover both phases without mapping all of it. A positiv
 `pinned_host_mb` limits both solves and the weight sweep, even when high-priority decode
 weights must move to pageable RAM. Zero selects pageable storage for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
 
+Without `pinned_host_mb` the pinned budget is what the backend reports it may still pin (`host_pinned`). On Windows
+that is WDDM's non-local budget and the commit room. On Linux it is the process's mappings: the paged runtime holds
+pinned host memory as one-granule handles (`cuMemCreate`, 2 MiB), and each granule it maps with host access is a
+mapping of the process of its own. The kernel refuses mappings past `vm.max_map_count` (65,530 by default), and the
+driver then refuses the access as out of memory, however much RAM is free. So CUDA caps the host pools at the granules
+the limit leaves once the mappings the process holds at its first query and a reserve for their growth (a sixteenth of
+the limit, 4,096 at least: thread stacks, malloc's arenas, `cudaHostAlloc` buffers, sessions opened later) are taken
+(`runtime/map_room.h`): about 120 GiB at the default limit, which the weights past it leave for pageable memory. A
+machine with a raised `vm.max_map_count` pins more.
+
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`
 gives the session and planner the same four-bit index. With `auto`, an explicit

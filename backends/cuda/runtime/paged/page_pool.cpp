@@ -4,11 +4,17 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 
 namespace flyx::cuda::paged {
+namespace {
+std::atomic<size_t> g_host_created_bytes{0};  // every host pool's created_bytes_, summed
+}  // namespace
+
+size_t PagePool::process_host_created_bytes() { return g_host_created_bytes.load(std::memory_order_relaxed); }
 
 PagePool::PagePool(bool host, int device, BytesCallback on_bytes_changed)
     : host_(host), on_bytes_changed_(std::move(on_bytes_changed)) {
@@ -59,6 +65,8 @@ void PagePool::note_peak_lent_locked() {
 }
 
 void PagePool::notify_delta_locked(int64_t delta) {
+  if (host_ && delta > 0) g_host_created_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+  if (host_ && delta < 0) g_host_created_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
   if (on_bytes_changed_ && delta != 0) on_bytes_changed_(delta);
 }
 

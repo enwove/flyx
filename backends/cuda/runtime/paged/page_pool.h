@@ -133,6 +133,8 @@ class PagePool {
     return {lent_bytes_ - held_bytes_, free_bytes_ + held_bytes_};
   }
   size_t created_bytes() const;
+  // The bytes every host pool of the process has created (pinned host handles: their mappings bound them, map_room.h).
+  static size_t process_host_created_bytes();
   size_t lent_bytes() const;
   size_t free_bytes() const;
   size_t peak_lent_bytes() const;  // the most lent_bytes() at once
