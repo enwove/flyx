@@ -486,11 +486,11 @@ bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
 // each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and decode layout
 // as the decode layout resumed after the last pass.  Holds references into the call: never outlives it.  Actual pass
-// manifests this pricer builds itself are reused within this one call only (cached_pass_manifest): a shape priced
-// again (the solver's search, then the depth probe on its winner) asks for the very same pass requests, and building
-// them again was the duplicate.  The cache is small and bounded, keyed by the complete request, and holds only
-// independently owned, usable builds -- never a caller's borrowed manifest, never a refused or empty one, and nothing
-// across calls.  Budgets, projections, walks and prices are still read and made per pricing and per quote.
+// manifests this pricer builds itself are built once per distinct request in this call (cached_pass_manifest): the
+// stay-at-home plan and the solver's shape of the same width, a shape priced again, all ask for the same pass
+// requests.  What a pass manifest alone decides (its step speeds, hosted fetch and WalkIndex) is read once per
+// manifest object for every pricing of the call (pass_memo_).  Nothing is kept across calls.  Budgets, projections,
+// walks and prices are still read and made per pricing and per quote.
 class PrefillPricer {
  public:
   // `budget_for_shape`: the request's budget callback as this plan() reads it (UnifiedPlanner::budget_callback), empty
@@ -538,11 +538,10 @@ class PrefillPricer {
     return false;
   }
 
-  // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable):
-  // a manifest the caller built for the shape from `own_req`; the pass whose bind asks for that very request prices on
-  // that object (on a one-pass split a candidate walked on it is then not walked again), and that object is returned
-  // for this pricing only -- a caller's borrowed manifest (the solver's `&m`) is never put in the reuse cache below,
-  // where it could dangle.  Every other pass manifest is built here, once per distinct request in this call (see
+  // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable;
+  // an owning pointer, as pass_memo_ keeps it): a manifest the caller built for the shape from `own_req`; the pass
+  // whose bind asks for that very request prices on that object (on a one-pass split a candidate walked on it is then
+  // not walked again).  Every other pass manifest is built here, once per distinct request in this call (see
   // cached_pass_manifest).  A pricing that is not ok() refuses every quote with its error.
   std::shared_ptr<const PrefillPricing> make(const HandPlanShape& shape, std::shared_ptr<const ResourceManifest> own,
                                              const ManifestRequest* own_req, std::string* err) const {
@@ -575,6 +574,7 @@ class PrefillPricer {
     // The request's own geometry, for its hosted fetch quote (the wide cache keys that price apart, kv_price).
     in.kv_geometry = request_kv_geometry(req_);
     in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
+    in.pass_memo = &pass_memo_;
     return std::make_shared<const PrefillPricing>(in);
   }
 
@@ -617,45 +617,46 @@ class PrefillPricer {
     return mr;
   }
 
-  // An actual pass manifest for `mr`, built here and reused within this plan() call only: the same shape priced
-  // again (the depth probe re-solves the winner's shape through a fresh PrefillPricing) asks for the same pass
-  // requests, and rebuilding them re-emitted identical thousand-object manifests.  Equality is the complete
+  // An actual pass manifest for `mr`, built here once per distinct request in this plan() call: the stay-at-home
+  // plan and the solver's shape of the same width, and any shape priced again (the depth probe re-solves the winner's
+  // shape through a fresh PrefillPricing), ask for the same pass requests.  Equality is the complete
   // same_manifest_request (phase, order, rows, pass/sub rows, absolute position, context, session, round width,
   // speculation, KV mode and geometry, expert group, graph/gather/ring), so a pass at another position or context
   // never takes another segment's manifest -- its tail keeps its own build and its own price.  Only manifests built
   // by this pricer and independently owned (the shared_ptr just made) enter, and only usable ones: a refused or
-  // empty manifest is returned uncached, so every pricing re-reads its refusal.  The cache is a small LRU bounded
-  // to kPassManifestCacheCap entries whatever the prompt's segment count: lookup scans at most that many complete
-  // requests (never O(segments^2)), eviction drops the least recently used, and a pricing that holds a manifest
-  // keeps it alive through its own shared_ptr after eviction.  Nothing here reuses a budget, a projection, a walk
-  // or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and price every pass.
+  // empty manifest is returned uncached, so every pricing re-reads its refusal.  Lookup goes by position, rows and
+  // context first (PassKey), so it stays logarithmic in the prompt's segment count.  A kept manifest lives until the
+  // call ends, as the solver's per-shape pricings (ShapeInputs) hold theirs.  Nothing here reuses a budget, a
+  // projection, a walk or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and
+  // price every pass.
   std::shared_ptr<const ResourceManifest> cached_pass_manifest(const ManifestRequest& mr) const {
-    for (PassEntry& e : pass_cache_) {
-      if (same_manifest_request(e.request, mr)) {
-        e.last_use = ++pass_cache_tick_;
-        return e.manifest;
-      }
+    std::vector<PassEntry>& same_key = pass_cache_[PassKey{mr.pos_begin, mr.rows, mr.context}];
+    for (const PassEntry& e : same_key) {
+      if (same_manifest_request(e.request, mr)) return e.manifest;
     }
     std::shared_ptr<const ResourceManifest> built =
         std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
     if (!built->refusal.empty() || built->objects.empty() || built->steps.empty()) return built;
-    if (pass_cache_.size() >= kPassManifestCacheCap) {
-      const auto lru = std::min_element(pass_cache_.begin(), pass_cache_.end(),
-                                        [](const PassEntry& a, const PassEntry& b) { return a.last_use < b.last_use; });
-      pass_cache_.erase(lru);
-    }
-    pass_cache_.push_back(PassEntry{mr, built, ++pass_cache_tick_});
+    same_key.push_back(PassEntry{mr, built});
     return built;
   }
 
+  struct PassKey {
+    int64_t pos_begin;
+    int rows;
+    int64_t context;
+    bool operator<(const PassKey& o) const {
+      if (pos_begin != o.pos_begin) return pos_begin < o.pos_begin;
+      if (rows != o.rows) return rows < o.rows;
+      return context < o.context;
+    }
+  };
   struct PassEntry {
     ManifestRequest request;
     std::shared_ptr<const ResourceManifest> manifest;
-    uint64_t last_use = 0;
   };
-  static constexpr size_t kPassManifestCacheCap = 8;
-  mutable std::vector<PassEntry> pass_cache_;
-  mutable uint64_t pass_cache_tick_ = 0;
+  mutable std::map<PassKey, std::vector<PassEntry>> pass_cache_;
+  mutable PrefillPassMemo pass_memo_;
 
   const PlanRequest& req_;
   const UnifiedPlan& decode_plan_;

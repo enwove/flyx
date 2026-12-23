@@ -183,6 +183,22 @@ HostedFetchAttribution attribute_hosted_fetch(const ResourceManifest& m, const S
   return a;
 }
 
+const WalkIndex& PrefillPassBasis::index(const ResourceManifest& m) const {
+  std::call_once(index_once_, [&] { index_ = std::make_shared<const WalkIndex>(m); });
+  return *index_;
+}
+
+std::shared_ptr<const PrefillPassBasis> PrefillPassMemo::find(const ResourceManifest* m, const PrefillPass& p) const {
+  const auto it = entries_.find(Key{m, p.pos, p.rows});
+  return it == entries_.end() ? nullptr : it->second.basis;
+}
+
+void PrefillPassMemo::keep(std::shared_ptr<const ResourceManifest> m, const PrefillPass& p,
+                           std::shared_ptr<const PrefillPassBasis> basis) {
+  const Key key{m.get(), p.pos, p.rows};
+  entries_.insert_or_assign(key, Entry{std::move(m), std::move(basis)});
+}
+
 bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b) {
   if (a.total_ms + kMsEps < b.total_ms) return true;
   if (b.total_ms + kMsEps < a.total_ms) return false;
@@ -250,22 +266,28 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
       return (void)refuse(pass_name(p) + " has no manifest");
     }
     const ResourceManifest& m = *pf.manifest;
-    StepWorkEstimateFn work;
-    if (in.estimate_step_work) {
-      work = [&](int step, int rows, int64_t ctx) { return in.estimate_step_work(m, step, rows, ctx); };
-    }
-    std::string why;
-    if (!build_step_speeds_from_hardware(m, *in.speeds, work, &pf.speeds, &why)) {
-      return (void)refuse(pass_name(p) + ": " + why);
-    }
-    // The pass's hosted fetch on its own timeline (attribute_hosted_fetch): on its reader steps as in-place reads at
-    // the rate hosted_fetch_ms prices, else one serial block after its walk price.
-    pf.hosted = attribute_hosted_fetch(m, in.kv_geometry.get(), p.pos, p.rows);
-    if (pf.hosted.placement == HostedFetchPlacement::steps) {
-      pf.speeds.hosted_read_bytes = pf.hosted.step_bytes;
-      pf.speeds.hosted_read_bytes_per_ms = in.speeds->pcie_h2d_bytes_per_ms;
-    } else if (pf.hosted.placement == HostedFetchPlacement::serial) {
-      pf.hosted_serial_ms = hosted_fetch_ms(double(pf.hosted.bytes), *in.speeds);
+    pf.basis = in.pass_memo ? in.pass_memo->find(&m, p) : nullptr;
+    if (!pf.basis) {
+      auto basis = std::make_shared<PrefillPassBasis>();
+      StepWorkEstimateFn work;
+      if (in.estimate_step_work) {
+        work = [&](int step, int rows, int64_t ctx) { return in.estimate_step_work(m, step, rows, ctx); };
+      }
+      std::string why;
+      if (!build_step_speeds_from_hardware(m, *in.speeds, work, &basis->speeds, &why)) {
+        return (void)refuse(pass_name(p) + ": " + why);
+      }
+      // The pass's hosted fetch on its own timeline (attribute_hosted_fetch): on its reader steps as in-place reads at
+      // the rate hosted_fetch_ms prices, else one serial block after its walk price.
+      basis->hosted = attribute_hosted_fetch(m, in.kv_geometry.get(), p.pos, p.rows);
+      if (basis->hosted.placement == HostedFetchPlacement::steps) {
+        basis->speeds.hosted_read_bytes = basis->hosted.step_bytes;
+        basis->speeds.hosted_read_bytes_per_ms = in.speeds->pcie_h2d_bytes_per_ms;
+      } else if (basis->hosted.placement == HostedFetchPlacement::serial) {
+        basis->hosted_serial_ms = hosted_fetch_ms(double(basis->hosted.bytes), *in.speeds);
+      }
+      pf.basis = std::move(basis);
+      if (in.pass_memo) in.pass_memo->keep(pf.manifest, p, pf.basis);
     }
     const HandPlanShape shape = prefill_pass_shape(p);
     const auto known = std::find_if(shape_budgets.begin(), shape_budgets.end(),
@@ -320,7 +342,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     if (in.move_in_outside) move_in_outside_ = in.move_in_outside(first);
     price_move_in_ = true;
   }
-  move_in_granule_bytes_ = move_in_granule_bytes(passes_.front().speeds.vmm, wopt_.held_granule_bytes);
+  move_in_granule_bytes_ = move_in_granule_bytes(passes_.front().basis->speeds.vmm, wopt_.held_granule_bytes);
   ok_ = true;
 }
 
@@ -394,8 +416,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      std::call_once(pf.index->once, [&] { pf.index->value = std::make_shared<const WalkIndex>(m); });
-      own = walk(*pf.index->value, proj.wp, pass_wopt);
+      own = walk(pf.basis->index(m), proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {
@@ -452,7 +473,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
       home.decode_held_peak_bytes = decode_held_peak_bytes_;
       home.held_granule_bytes = wopt_.held_granule_bytes;
       home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
-      PassTiming t = price_walk_pass(m, proj.wp, wr, pf.speeds, last && !decode_resident_.empty() ? &home : nullptr);
+      const PrefillPassBasis& basis = *pf.basis;
+      PassTiming t = price_walk_pass(m, proj.wp, wr, basis.speeds, last && !decode_resident_.empty() ? &home : nullptr);
       if (!t.valid) {
         priced_all = false;
         if (q.fail_kind == ResidencyFailKind::none) {
@@ -464,10 +486,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         pp.priced = true;
         // The hosted fetch: placed on the pass's steps, inside the walk price already (t.hosted_read_total_ms of its
         // makespan); placed serially, after it (0 without one: every sum below is then bit for bit the walk's own).
-        pp.hosted_kv_ms = t.hosted_read_total_ms + pf.hosted_serial_ms;
-        pp.hosted_bytes = pf.hosted.bytes;
-        pp.hosted_placement = pf.hosted.placement;
-        pp.pass_ms = t.pass_ms + pf.hosted_serial_ms;
+        pp.hosted_kv_ms = t.hosted_read_total_ms + basis.hosted_serial_ms;
+        pp.hosted_bytes = basis.hosted.bytes;
+        pp.hosted_placement = basis.hosted.placement;
+        pp.pass_ms = t.pass_ms + basis.hosted_serial_ms;
         pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
         sum.h2d += wr.h2d_total;
         sum.d2h += wr.d2h_total;
@@ -475,18 +497,18 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         sum.host_read += wr.host_read_total;
         sum.pass_ms += pp.pass_ms;
         sum.hosted_ms += pp.hosted_kv_ms;
-        sum.hosted_serial_ms += pf.hosted_serial_ms;
-        sum.hosted_bytes += pf.hosted.bytes;
+        sum.hosted_serial_ms += basis.hosted_serial_ms;
+        sum.hosted_bytes += basis.hosted.bytes;
         sum.compute_ms += t.compute_total_ms;
         sum.exposed_ms += t.exposed_transfer_total_ms;
         sum.vmm_ms += t.vmm_pass_total_ms;
         if (!last) sum.before_last_ms += pp.pass_ms;
-        if (last) sum.last_hosted_serial_ms = pf.hosted_serial_ms;
+        if (last) sum.last_hosted_serial_ms = basis.hosted_serial_ms;
         if (k == 0 && price_move_in_) {
           q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                     move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
           q.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
-          q.move_in.ms = price_move_in_ms(q.move_in, pf.speeds);
+          q.move_in.ms = price_move_in_ms(q.move_in, basis.speeds);
         }
         if (last) last_timing = std::move(t);
       }
