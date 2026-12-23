@@ -13,7 +13,9 @@
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
-//     against such a file (from the same platform: these digests include every priced double).
+//     against such a file (from the same platform: these digests include every priced double);
+//   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
+//     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
@@ -874,6 +876,67 @@ void test_long_prompt_layer_major() {
             ")");
   check(trips < 4, "128K prompt: fewer trips over the streamed weights than passes of 8 sub-passes take (" +
                        std::to_string(trips) + " < 4)");
+}
+
+// The width ranking prices a layer-major pass by its kernel width and its sub-passes' weight reads.  Work a layer step
+// does whatever its rows (here a fixed amount every layer step computes, as a drafter's context or an in-place read of
+// a cold weight repeats on each sub-pass) only the quote sees.  With the host links at a tenth, a 16K prompt quotes
+// lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking still quotes a layer-major
+// shape first, which now quotes above the whole-prompt pass: the planner takes the pass-major shape.
+void test_layer_major_winner_against_pass_major() {
+  constexpr int kRows = 16384;
+  constexpr double kStepFlops = 1.0e12;  // ~7 ms a layer step at the rig's 140 TFLOP/s
+  MoeShape sh;
+  MoeRig rig(sh);
+  for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
+                       &rig.hw.pcie_mapped_bytes_per_ms})
+    *rate *= 0.1;
+  const auto plan_with = [&](double step_flops, std::vector<ShapeCandidateSummary>* trace) {
+    PlanRequest req = rig.req;
+    req.work.rows = kRows;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    req.estimate_step_work = [step_flops](const ResourceManifest& m, int s, int, int64_t ctx) {
+      StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+      if (m.steps[size_t(s)].kind == interfaces::StepKind::layer) w.compute_flops += step_flops;
+      return w;
+    };
+    req.evaluated_shapes = trace;
+    UnifiedPlanner planner;
+    return planner.plan(req);
+  };
+  const auto layered = [](const HandPlanShape& s) {
+    const int pass = s.pass_rows > 0 && s.pass_rows < s.rows ? s.pass_rows : s.rows;
+    return s.order == ManifestOrder::layer_by_layer && s.sub_rows > 0 && s.sub_rows < pass;
+  };
+  const auto name = [&](const HandPlanShape& s) {
+    return std::string(layered(s) ? "lbl" : "pbp") + " pass " + std::to_string(s.pass_rows) + " sub " +
+           std::to_string(s.sub_rows);
+  };
+  const auto show = [&](const char* what, const UnifiedPlan& p, const std::vector<ShapeCandidateSummary>& trace) {
+    std::printf("  %s: %s, %.1f ms; quoted:", what, name(p.shape).c_str(), p.total_cost_ms);
+    for (const ShapeCandidateSummary& c : trace)
+      std::printf(" %s %s;", name(c.shape).c_str(), c.feasible ? std::to_string(c.total_ms).c_str() : "refused");
+    std::printf("\n");
+  };
+
+  std::vector<ShapeCandidateSummary> lean_trace;
+  const UnifiedPlan lean = plan_with(0.0, &lean_trace);
+  check(lean.ok, "layer-major against pass-major: plan ok: " + lean.error);
+  show("no per-step work", lean, lean_trace);
+  check(layered(lean.shape), "without per-step work the layer-major shape wins (" + name(lean.shape) + ")");
+
+  std::vector<ShapeCandidateSummary> trace;
+  const UnifiedPlan p = plan_with(kStepFlops, &trace);
+  check(p.ok, "layer-major against pass-major, per-step work: plan ok: " + p.error);
+  show("per-step work", p, trace);
+  check(!trace.empty() && trace[0].feasible && layered(trace[0].shape),
+        "per-step work: the ranking quotes a layer-major shape first");
+  if (trace.empty()) return;
+  check(!layered(p.shape) && p.total_cost_ms < trace[0].total_ms,
+        "per-step work: the planner takes the pass-major shape that quotes lower (" + name(p.shape) + ", " +
+            std::to_string(p.total_cost_ms) + " < " + std::to_string(trace[0].total_ms) + " ms)");
 }
 
 // Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
@@ -2348,6 +2411,7 @@ int main(int argc, char** argv) {
   test_stay_home_places_the_arena_in_the_bound_pool();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
+  test_layer_major_winner_against_pass_major();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

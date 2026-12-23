@@ -43,7 +43,9 @@ Use the current layout for retirement and the decode layout for reload. Transiti
 includes copy and VMM costs. Let X = sum(E) and Y = entry + X + return.
 Over the widths that appear to fit, minimize max(X / min(X), Y / min(Y)).
 The minima belong to the same request. This minimizes the larger relative slowdown
-across execution and end-to-end latency. Break ties by X, then Y. Verify one width. A refused plan can require a narrower
+across execution and end-to-end latency. Break ties by X, then Y. Verify one width; a layer-major one is quoted beside
+the best pass-major width, as the ranking does not see what a layer-major pass repeats on every sub-pass (in-place
+reads of cold weights, a drafter's context), and the better quote wins. A refused plan can require a narrower
 or differently ordered pass. A short request below the minimum wide width first reuses the
 decode layout if the complete plan fits.
 

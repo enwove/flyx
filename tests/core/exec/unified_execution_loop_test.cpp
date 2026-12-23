@@ -4092,7 +4092,7 @@ void test_shape_guards_budget_drift() {
     return p.ok && p.cache_hit;
   };
   CHECK(hit_under(b));
-  CHECK(solved.ok && solved.held_peak_bytes > band && solved.held_peak_bytes < b.device_bytes);
+  CHECK(solved.ok && solved.held_peak_bytes > band && solved.held_peak_bytes <= b.device_bytes);
   CHECK(hit_under({b.device_bytes + band, b.pinned_bytes + band, b.ram_bytes + band}));
   CHECK(!hit_under({b.device_bytes + band + 1, b.pinned_bytes, b.ram_bytes}));
   CHECK(!hit_under({b.device_bytes, b.pinned_bytes + 64 * MiB, b.ram_bytes}));

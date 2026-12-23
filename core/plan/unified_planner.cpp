@@ -5019,17 +5019,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       failed_pinned_w_kern = std::min(failed_pinned_w_kern, kernel_width_of(shape));
     }
   }
-  // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
-  // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width
-  // after it (a smaller workspace leaves more weights on the device, so less or no spill) and keep the better of the
-  // two quotes.  One extra shape at most; a winner with no spill stops at once, as before.
-  if (automatic && solved.ok && !solver_search_truncated &&
-      solved_idx < cands.size() && solved.prefill_quote && solved.prefill_quote->feasible &&
-      (solved.prefill_quote->stage_ring_bytes > 0 || solved.prefill_quote->pageable_bytes > 0)) {
-    const int win_w_kern = kernel_width_of(cands[solved_idx]);
+  // Quotes the first shape after the winner in the ranking that `fits` admits, and keeps the better of the two quotes.
+  const auto quote_first_after = [&](const auto& fits) {
     for (size_t ci = solved_idx + 1; ci < cands.size(); ++ci) {
-      if (kernel_width_of(cands[ci]) >= win_w_kern) continue;
-      if (walk_budget_total && solver_walks_spent >= walk_budget_total) break;  // no walks left: keep the winner
+      if (!fits(cands[ci])) continue;
+      if (walk_budget_total && solver_walks_spent >= walk_budget_total) return;  // no walks left: keep the winner
       sin.candidate_shapes = {cands[ci]};
       sin.max_walks = walk_budget_total ? walk_budget_total - solver_walks_spent : 0;
       ResidencySolverResult alt = solve_prefill_residency(sin);
@@ -5040,9 +5034,32 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           better_keys(alt.prefill_quote->keys, solved.prefill_quote->keys)) {
         solved = std::move(alt);
       }
-      break;
+      return;
     }
+  };
+  const auto winner_quoted = [&] {
+    return automatic && solved.ok && !solver_search_truncated && solved_idx < cands.size() && solved.prefill_quote &&
+           solved.prefill_quote->feasible;
+  };
+  // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
+  // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width
+  // after it (a smaller workspace leaves more weights on the device, so less or no spill) and keep the better of the
+  // two quotes.  One extra shape at most; a winner with no spill stops at once, as before.
+  if (winner_quoted() &&
+      (solved.prefill_quote->stage_ring_bytes > 0 || solved.prefill_quote->pageable_bytes > 0)) {
+    const int win_w_kern = kernel_width_of(cands[solved_idx]);
+    quote_first_after([&](const HandPlanShape& sh) { return kernel_width_of(sh) < win_w_kern; });
   }
+  // The ranking prices a layer-major pass by its kernel width and its sub-passes' weight reads, never what else runs
+  // once a sub-pass (in-place reads of cold weights, steps the manifest repeats on every sub-pass such as a drafter's
+  // context): only the quote walks them.  A layer-major winner is quoted against the first pass-major shape after it,
+  // and the better quote wins.
+  const auto layer_major = [rows](const HandPlanShape& sh) {
+    const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
+    return sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r;
+  };
+  if (winner_quoted() && layer_major(solved.hand_plan.shape))
+    quote_first_after([&](const HandPlanShape& sh) { return !layer_major(sh); });
   // The winner's price is its quote over the work's passes (build_prefill_pricing): a solve that names a winner without
   // a feasible quote is refused, never priced by its one walk.
   if (solved.ok && (!solved.prefill_quote || !solved.prefill_quote->feasible)) {
