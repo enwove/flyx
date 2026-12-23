@@ -589,7 +589,14 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
       flag_opt("pass_gather", &BackendOptions::pass_gather),
-      whole_opt("bound_pass_mb", &BackendOptions::bound_pass_mb),
+      {"bound_pass_mb",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto" || val == "-1") return o->bound_pass_mb = -1, true;
+         return parse_whole_val(key, val, &o->bound_pass_mb, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.bound_pass_mb == def.bound_pass_mb ? "" : "bound_pass_mb=" + std::to_string(o.bound_pass_mb);
+       }},
       {"expert_cache_mb",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;

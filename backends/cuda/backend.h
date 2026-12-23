@@ -288,8 +288,9 @@ struct BackendOptions {
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
   // The device memory, in MiB, a sequence keeps for the workspace of a prompt pass that runs on its bound decode layout
-  // with nothing published (flyx_seq_limits::bound_rows, the widest pass whose workspace it holds; 0: none).
-  int bound_pass_mb = 64;
+  // with nothing published (flyx_seq_limits::bound_rows, the widest pass whose workspace it holds; 0: none; -1, auto:
+  // the workspace of a pass of kBoundPassAutoRows rows of the model, whatever that is in MiB).
+  int bound_pass_mb = -1;
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
   // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
   // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
@@ -2659,9 +2660,13 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 // (prefill_max_workspace_bytes), a DFlash or DSpark drafter's context (its tap stage among it) and the head's
 // last row: the workspace a sequence keeps for a pass on its bound decode layout covers it (bound_pass_rows).
 size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R);
+// The rows a sequence's workspace for a pass on its bound decode layout holds under bound_pass_mb=auto: a chat turn's
+// prompt, or a short follow-up with the reply before it re-read, on every model (docs/design/weight-offload.md).
+constexpr int kBoundPassAutoRows = 128;
 // The widest prompt pass, of at most `rows` rows, whose workspace (prefill_pass_workspace_bytes) fits the
-// bound_pass_mb a sequence keeps for a pass on its bound decode layout; 0 where the option is 0, the model has no
-// paged runtime (its passes carve their plan's own workspace) or not even one row fits.
+// bound_pass_mb a sequence keeps for a pass on its bound decode layout (auto: kBoundPassAutoRows rows, the workspace
+// sized to them); 0 where the option is 0, the model has no paged runtime (its passes carve their plan's own
+// workspace) or not even one row fits.
 int bound_pass_rows(const flyx_bmodel* m, int rows);
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit

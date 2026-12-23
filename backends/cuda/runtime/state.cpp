@@ -1321,8 +1321,9 @@ size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R) {
 }
 
 int bound_pass_rows(const flyx_bmodel* m, int rows) {
-  const size_t room = size_t(std::max(m->opt.bound_pass_mb, 0)) << 20;
-  if (room == 0 || !m->paged || rows <= 0) return 0;
+  if (m->opt.bound_pass_mb == 0 || !m->paged || rows <= 0) return 0;
+  if (m->opt.bound_pass_mb < 0) return std::min(rows, kBoundPassAutoRows);
+  const size_t room = size_t(m->opt.bound_pass_mb) << 20;
   // The workspace grows with the rows: the widest that fits, by bisection.
   int lo = 0, hi = rows;
   while (lo < hi) {

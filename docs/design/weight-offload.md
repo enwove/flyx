@@ -320,16 +320,40 @@ tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or ad
 MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows` of 0 under a layout keeping pageable
 experts there, and a pass that reaches pageable experts any other way fails rather than read the placeholders.
 
-The workspace is the session's own: CUDA keeps `bound_pass_mb` (64 MiB) in every sequence's memory, counted in its
-bytes, and `seq_limits` reports the widest pass whose workspace fits it as `bound_rows` (ABI 142): the most any op of
-the pass carves (`prefill_pass_workspace_bytes`), the layers', a DFlash or DSpark drafter's context with its tap
-stage, and the head's last row. Without it the pass would map its workspace from the pool, outside what the decode
-layout and the sequences report. `bound_pass_mb=0` keeps none, and every prompt publishes its own layout. The rows the
-reserve covers follow from the model's workspace, not from a row count: 64 MiB holds the pass of a chat turn (a few
-dozen rows on a NemoChonk Nano), where the publishes cost as much as the pass itself, and costs a session no more than
-the prompt pass ring's two halves. A longer prompt still gains from skipping them, but its pass is wider: a reserve
-for it would be held by every session whether its prompts use it or not, and is a choice (`bound_pass_mb`) for a
-server whose prompts are known to be that long.
+The workspace is the session's own: CUDA keeps it in every sequence's memory, counted in its bytes, and `seq_limits`
+reports the widest pass it holds as `bound_rows` (ABI 142): the most any op of the pass carves
+(`prefill_pass_workspace_bytes`), the layers', a DFlash or DSpark drafter's context with its tap stage, and the head's
+last row. Without it the pass would map its workspace from the pool, outside what the decode layout and the sequences
+report. By default (`bound_pass_mb=auto`) it is the workspace of a 128-row pass of the model (`kBoundPassAutoRows`):
+a chat turn's prompt, or a short follow-up with the reply before it read again, whatever that takes on the model
+(157 MiB on NemoChonk Flash MXFP4, 100 MiB on Nano). A size in MiB holds a different number of rows on
+each model: 64 MiB holds 29 rows of Flash, short of most of its chat and code prompts (25 to 59 tokens), and 67 of
+Nano. `bound_pass_mb=N` keeps N MiB and takes the widest pass they hold; `bound_pass_mb=0` keeps none, and every
+prompt publishes its own layout. A longer prompt still gains from skipping the publishes, but its pass is wider: a
+reserve for it would be held by every session whether its prompts use it or not, and is a choice (`bound_pass_mb`)
+for a server whose prompts are known to be that long.
+
+What it costs and saves, on one RTX PRO 6000 (96 GB) with 188 GB of RAM, NemoChonk Flash MXFP4, `flyx serve -v`, five
+prompts of each of the chat and code sets: the decode layout keeps about 3,400 experts in pageable memory beside
+8,630 pinned, and a prompt of 31 to 59 tokens that runs on it (`bound_pass_mb=160`, 131 rows) gives its first token
+in 0.73 to 0.99 s, staging 100 to 450 MiB of the 40 GB of pageable experts it is expected to route to, where one that
+publishes its own layout (64 MiB) takes 4.4 to 5.9 s; decode runs at the same speed (31.5 and 29.9 tok/s against
+31.5 and 29.0) and the texts are the same. In conversations (five chat prompts, each followed by two short
+follow-ups, 24 tokens a reply), nine of the ten follow-ups ran on the bound layout with the default, their first
+tokens in 0.46 to 0.83 s, where `bound_pass_mb=0` took 4.1 to 7.5 s, the texts the same. The stage priced for such
+passes and the wider workspace keep 100 to 300 MiB fewer experts on the device (the decode layout holds 91.05 to
+91.25 GB where it held 91.35). Nano, whose decode layouts keep every expert on the device there, gives a follow-up its
+first token in 67 to 80 ms on the bound layout against 95 to 107 ms at `bound_pass_mb=0`. A machine that leaves more
+of a model off the device (a 32 GB card) is unmeasured.
+
+A prompt runs on the bound layout only where that layout names its session. The layout's manifest names the K/V and
+state objects of the session it was published for; another session's are its own fixed holds, made with its sequence
+and counted in its bytes, and a publish of the layout for that session would bind them. The server also sizes a new
+session to its request (0.75 and 1.67 GB in the sets above), so the layout would be walked again for its K/V. So the
+first prompt of a new session, and of a session whose layout another session's prompt replaced, publishes its own
+layout: on Flash its first token takes 4.2 to 4.4 s (a 0.7 s publish, then a pass streaming every cold expert), and
+its first round publishes the decode layout again (1.0 to 1.5 s). The tenth follow-up above, given a new session by
+the server, was such a prompt (5.3 s).
 
 ### Decode expert cache
 

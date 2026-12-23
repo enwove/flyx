@@ -4984,6 +4984,18 @@ void bound_pass_workspace() {
         layers_alone_wider || (rows < 1024 && prefill_max_workspace_bytes(&sized, rows + 1, 0) <= room);
   }
   require(layers_alone_wider, "the layers' carve alone would offer a wider pass at some bound_pass_mb");
+  // The default, auto: a pass of kBoundPassAutoRows rows (fewer where the sequence takes fewer), its workspace sized to
+  // them on each model, and a whole option string names it.
+  BackendOptions o;
+  std::string err;
+  require(o.bound_pass_mb == -1 && parse_options("bound_pass_mb=auto", &o, &err) && o.bound_pass_mb == -1,
+          "bound_pass_mb defaults to auto, and takes it by name");
+  flyx_bmodel sized(o);
+  describe(sized);
+  sized.paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {},
+                                            /*register_audit=*/false));
+  require(bound_pass_rows(&sized, 1024) == kBoundPassAutoRows && bound_pass_rows(&sized, 40) == 40,
+          "auto: a pass of kBoundPassAutoRows rows, or the sequence's widest below it");
 }
 
 // prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
