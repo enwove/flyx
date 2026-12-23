@@ -744,6 +744,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, attention_partial_floats(std::max(d->block, FLYX_MAX_ROWS), d->nh, d->hd, kRoundSplits));
     } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(ds->block, ds->nh, ds->hd, kRoundSplits));
+    } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {  // a draft step's row over its copy
+      const auto& a = block<AttnBlock>(m, t->attn);
+      part = std::max(part, attention_partial_floats(1, a.nh, a.hd, kMtpStrataSplits));
     }
   }
   if (n.feats) b->feats = carry_floats(n.feats);
@@ -2665,7 +2668,7 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
     }
   }
   st.qr = s->alloc<float>(size_t(rows) * nh * hd);
-  const size_t delta_floats = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8);
+  const size_t delta_floats = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8);
   // k_strata_select_part is the last reader of st.lse; k_strata_delta only writes st.delta afterward.
   if (st.lse && lse_bytes >= delta_floats * sizeof(float))
     st.delta = reinterpret_cast<float*>(st.lse);
@@ -2713,7 +2716,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
     }
   }
   const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
-  const size_t delta_bytes = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8) * sizeof(float);
+  const size_t delta_bytes = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8) * sizeof(float);
   const bool alias_delta = !st.how.recent_only() && lse_bytes >= delta_bytes;
   const size_t delta_off = alias_delta ? lse_off : reserve(delta_bytes);
   if (s->dry) return total;
@@ -3756,6 +3759,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       st.how.least = 0;
       st.how.recent = b.window;
       st.how.most = b.window / 2;
+      st.slices = kMtpStrataSlices;
       strata_scratch(m, s, st, 1, a.nh, a.nkv, a.hd);
     } else if (mtp.on) {  // the draft step's gathered positions
       const size_t rows = size_add(b.sink, b.window);

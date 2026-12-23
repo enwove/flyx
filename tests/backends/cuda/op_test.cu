@@ -211,6 +211,7 @@ void test_attention_family() {
   test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
   test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
   test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
+  test_strata(256, 16, 2, 2, 9000, 2, true);   // Qwen4-35B-A3B's MTP layer (G = 8, its copy's 2 bits): past 64 splits
   // NVFP4 K/V caches across VRAM-resident, hot-cache (k_strata_fill), pageable host gather, and Gate 4 (R=1 vs R=16):
   test_strata(128, 32, 2, 16, 500, 2, kv_storage::KvFormat::nvfp4);  // Muse Glimmer global (HD=128, G=16, DPL=4)
   test_strata(256, 24, 4, 16, 500, 3, kv_storage::KvFormat::nvfp4);  // Qwen3.8 27B (HD=256, G=6, DPL=8, compact3 too)

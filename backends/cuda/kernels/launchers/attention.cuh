@@ -37,8 +37,13 @@ struct StrataSel {
 // A sequence's scratch for strata attention: the scan's log-sum-exp per pair and query head ([rows][nh][lse_stride],
 // binary16) and the pairs the selection picked ([rows][nkv][sel_stride], their number [rows][nkv]).
 // The correction's slices: a row's selected positions split among this many blocks a KV head, their changes summed in
-// order after ([rows][nkv][kStrataSlices][G][2 hd + 1] floats in `delta`).
+// order after ([rows][nkv][slices][G][2 hd + 1] floats in `delta`).  A round's caches take kStrataSlices.  The MTP
+// layer's copy, read by one row a draft step over few KV heads, takes kMtpStrataSlices, and kMtpStrataSplits key
+// splits for its scan (regions/layers.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
+// slices and splits never change with the rows, so a row's result does not (rule 4).
 constexpr int kStrataSlices = 16;
+constexpr int kMtpStrataSlices = 128;
+constexpr int kMtpStrataSplits = 128;
 struct StrataScratch {
   __half* lse = nullptr;  // null for recent_only(): the selected pairs need no scores or candidate lists
   int* sel = nullptr;
@@ -53,6 +58,7 @@ struct StrataScratch {
   float* qr = nullptr;  // the rows' query vectors in the copy's basis ([rows][nh][hd])
   int lse_stride = 0, sel_stride = 0;
   StrataSel how;
+  int slices = kStrataSlices;  // the correction's (kStrataSlices above)
 };
 
 // The keys [ks, ke) that split `split` of `splits` gives a row attending to `total` keys: as many splits as its

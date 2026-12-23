@@ -2078,6 +2078,20 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
         ops::attend(&qall[(size_t(ctx + r) * nh + h) * hd], Kr.data(), Vr.data(), ctx + r + 1, nkv, hd, h / G, scale,
                     &exact[(size_t(r) * nh + h) * hd]);
     expect("strata, every pair refined: the cache's attention " + tag, down(dout, exact.size()), exact, 6e-3);
+    // The MTP layer's (runtime/state.cpp: mtp.copy): a row a draft step, its recent pairs refined and no others (here
+    // every pair is a recent one), in kMtpStrataSlices and kMtpStrataSplits.
+    StrataScratch mtp;
+    setup(mtp, 1, 1);
+    mtp.how = {1 << 20, 0, 2 * (total / 2 + 1), total / 2 + 1};
+    mtp.lse = nullptr;
+    mtp.slices = kMtpStrataSlices;
+    mtp.delta = dev<float>(size_t(nkv) * mtp.slices * G * (2 * hd + 1));
+    float* mtp_part = dev<float>(attention_partial_floats(1, nh, hd, kMtpStrataSplits));
+    for (int r = 0; r < rows; ++r)
+      attention_strata(dqr + size_t(r) * nh * hd, kv, mtp, nh, nkv, hd, 1, float(scale), params(ctx + r), nullptr, 0,
+                       dout + size_t(r) * nh * hd, nh * hd, mtp_part, kMtpStrataSplits, TL);
+    expect("strata, the MTP's slices and splits, its recent pairs: the cache's attention " + tag,
+           down(dout, exact.size()), exact, 6e-3);
   }
 }
 

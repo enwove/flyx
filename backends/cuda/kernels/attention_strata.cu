@@ -1918,8 +1918,8 @@ __global__ void __launch_bounds__(256)
 
 // The correction (StrataFlux's equation 8), in two steps.  strata_delta: a slice of a row's selected positions, their
 // copy's contributions (rotated basis) and the cache's own (unrotated), and the change to the softmax's sum, per query
-// head; grid (rows, nkv, kStrataSlices), block 32 * kDeltaWarps (warps in order).  strata_finish: the copy's attention
-// combined, the slices' changes in order, rotated back, normalized, gated; grid (rows, nh), block HD.
+// head; grid (rows, nkv, the scratch's slices), block 32 * kDeltaWarps (warps in order).  strata_finish: the copy's
+// attention combined, the slices' changes in order, rotated back, normalized, gated; grid (rows, nh), block HD.
 constexpr int kDeltaWarps = 2;
 
 // Where strata_delta reads a pair's codes and grids: positions from `from` on (a multiple of 32) in a device buffer
@@ -2619,7 +2619,7 @@ template <int HD, int G>
 void launch_strata_delta_pair(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows,
                               float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
                               int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
-  const dim3 dg(rows, nkv, kStrataSlices);
+  const dim3 dg(rows, nkv, sc.slices);
   switch (kv.format()) {
     case kv_storage::KvFormat::nvfp4:
       prefer_shared_delta<HD, G, kv_storage::KvFormat::nvfp4>();
@@ -2682,23 +2682,23 @@ void launch_strata_select_part(int max_pairs_per_chunk, const float* part, int n
 }
 
 void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P, const float* partial, int slots,
-                          int splits, const float* delta, const float* gate, int ld_gate, Out o, int ld_out, int from,
-                          RelStrata rel, cudaStream_t st) {
+                          int splits, const float* delta, int slices, const float* gate, int ld_gate, Out o, int ld_out,
+                          int from, RelStrata rel, cudaStream_t st) {
   switch (hd) {
     case 32:
-      k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices, gate,
+      k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
       return;
     case 64:
-      k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices, gate,
+      k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
       return;
     case 128:
-      k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices,
+      k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices,
                                                            gate, ld_gate, o, ld_out, from, rel);
       return;
     case 256:
-      k_strata_finish<256><<<dim3(rows, nh), 256, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices,
+      k_strata_finish<256><<<dim3(rows, nh), 256, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices,
                                                            gate, ld_gate, o, ld_out, from, rel);
       return;
   }
@@ -2828,7 +2828,8 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
   }
   launch_strata_delta(hd, g, q, kv, sc, nh, nkv, rows, scale, P, hot_P, partial, slots, splits, st, rel, pb, rf);
   if (chunks && chunks->n > 0) chunks->after(chunks->n - 1);  // the pairs refined: the last chunk's buffer free
-  launch_strata_finish(hd, nh, nkv, rows, P, partial, slots, splits, sc.delta, gate, ld_gate, o, ld_out, from, rel, st);
+  launch_strata_finish(hd, nh, nkv, rows, P, partial, slots, splits, sc.delta, sc.slices, gate, ld_gate, o, ld_out,
+                       from, rel, st);
 }
 
 }  // namespace flyx::cuda

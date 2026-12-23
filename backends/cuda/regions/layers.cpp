@@ -939,7 +939,7 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
     if (split_q8) throw std::logic_error("cuda: low-bit copy MTP attention does not stage 8-bit inputs");
     params_at(s->P, sd.P_window, pos_offset, L.st);
     attention_strata(q, kv.ref(), sd.mtp_strata, nh, nkv, hd, 1, 1.f / std::sqrt(float(hd)), sd.P_window, gate,
-                     ld_proj, out, nh * hd, part, kRoundSplits, L, 0, nullptr, s->P);
+                     ld_proj, out, nh * hd, part, kMtpStrataSplits, L, 0, nullptr, s->P);
   } else if (kv.window > 0) {  // its last positions, gathered
     kv_window(kv.ref(), sd.mtp_window, nkv, hd, kv.window, s->P, sd.P_window, pos_offset, L.st);
     // Not a programmatic dependent: the attention kernels read a row's position before they wait for the kernel

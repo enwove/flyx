@@ -307,6 +307,25 @@ __global__ void k_fill_words(uint32_t* p, size_t n, uint32_t seed) {
     p[i] = weight_hash(i, seed);
 }
 
+// The strata benches' cache of `cap` positions over nkv KV heads at head dim 256: FP8 K/V with random scales (every
+// position on the device) and a random copy of `bits` bits.
+KvRef strata_bench_cache(Buffers& mem, int nkv, int cap, int bits) {
+  const int hd = 256, words = strata_words(hd, bits);
+  const size_t pos = size_t(cap) * nkv;
+  uint8_t* K = mem.filled<uint8_t>(pos * hd, 0x30);  // e4m3 0.75: finite
+  uint8_t* V = mem.filled<uint8_t>(pos * hd, 0x38);
+  float* ks = mem.floats(pos, 5u, 0.01f, 0.02f);
+  float* vs = mem.floats(pos, 6u, 0.01f, 0.02f);
+  const size_t pos_copy = size_t(strata_positions(cap)) * nkv;  // whole tiles
+  uint32_t* kq = mem.alloc<uint32_t>(pos_copy * words);
+  uint32_t* vq = mem.alloc<uint32_t>(pos_copy * words);
+  k_fill_words<<<1024, 256>>>(kq, pos_copy * words, 7u);
+  k_fill_words<<<1024, 256>>>(vq, pos_copy * words, 8u);
+  const std::vector<__half2> scales(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
+  __half2 *kqs = mem.copy(scales), *vqs = mem.copy(scales);
+  return KvRef{K, V, ks, vs, kq, vq, kqs, vqs, bits, words, 0};
+}
+
 // Strata attention of one round over a long context: `cuda_bench strata NH NKV CTX ROWS BITS` (by
 // default the 27B: 24 query heads over 4 KV heads, head dim 256, 531,072 positions, 7 rows, a 3-bit copy), random
 // queries, copy and FP8 cache (every position on the device), 1 pair in 64 refined, at most 256 a row; ms a round.
@@ -321,24 +340,12 @@ void bench_strata(int argc, char** argv) {
     std::printf("strata: not compiled for %d over %d at %d bits\n", nh, nkv, bits);
     return;
   }
-  const int cap = ctx + rows + 16, words = strata_words(hd, bits), slots = 64;
-  const size_t pos = size_t(cap) * nkv;
+  const int cap = ctx + rows + 16, slots = 64;
   Buffers mem;
   float* q = mem.floats(size_t(rows) * nh * hd, 3u, -2.f, 4.f);
   float* out = mem.alloc<float>(size_t(rows) * nh * hd);
   float* part = mem.alloc<float>(attention_partial_floats(rows, nh, hd, slots));
-  uint8_t* K = mem.filled<uint8_t>(pos * hd, 0x30);  // e4m3 0.75: finite
-  uint8_t* V = mem.filled<uint8_t>(pos * hd, 0x38);
-  float* ks = mem.floats(pos, 5u, 0.01f, 0.02f);
-  float* vs = mem.floats(pos, 6u, 0.01f, 0.02f);
-  const size_t pos_copy = size_t(strata_positions(cap)) * nkv;  // whole tiles
-  uint32_t* kq = mem.alloc<uint32_t>(pos_copy * words);
-  uint32_t* vq = mem.alloc<uint32_t>(pos_copy * words);
-  k_fill_words<<<1024, 256>>>(kq, pos_copy * words, 7u);
-  k_fill_words<<<1024, 256>>>(vq, pos_copy * words, 8u);
-  const std::vector<__half2> scales(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
-  __half2 *kqs = mem.copy(scales), *vqs = mem.copy(scales);
-  KvRef kv{K, V, ks, vs, kq, vq, kqs, vqs, bits, words, 0};
+  const KvRef kv = strata_bench_cache(mem, nkv, cap, bits);
   StrataScratch sc;
   sc.how.denom = 64;
   sc.how.least = 32;
@@ -410,6 +417,49 @@ void bench_strata(int argc, char** argv) {
   }, 10);
   std::printf("strata attention: %d over %d heads, %d positions, %d rows, %d bits: %.3f ms a round (a layer)\n", nh,
               nkv, ctx, rows, bits, ms);
+}
+
+// An MTP draft step's strata attention: `cuda_bench strata_mtp NH NKV CTX BITS WINDOW SLICES SPLITS` (by default
+// Qwen4-35B-A3B's MTP layer: 16 query heads over 2 KV heads, head dim 256, 262,144 positions, a 2-bit copy, the last
+// 4,096 positions exact, the layer's slices and splits): one row, the window's pairs refined and no others, random
+// queries, copy and FP8 cache; ms a step, and the output's FNV-1a hash (builds compare their bits).  Under the
+// CUPTI tracer the scan, correction and finish show apart.
+void bench_strata_mtp(int argc, char** argv) {
+  header();
+  const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 2, hd = 256;
+  const int ctx = argc > 4 ? std::atoi(argv[4]) : 262144, bits = argc > 5 ? std::atoi(argv[5]) : 2;
+  const int window = argc > 6 ? std::atoi(argv[6]) : 4096;
+  const int slices = argc > 7 ? std::atoi(argv[7]) : kMtpStrataSlices;
+  const int slots = argc > 8 ? std::atoi(argv[8]) : kMtpStrataSplits;
+  if (!strata_supported(nh, nkv, hd, bits)) {
+    std::printf("strata_mtp: not compiled for %d over %d at %d bits\n", nh, nkv, bits);
+    return;
+  }
+  const int cap = ctx + 16;
+  Buffers mem;
+  float* q = mem.floats(size_t(nh) * hd, 3u, -2.f, 4.f);
+  float* out = mem.alloc<float>(size_t(nh) * hd);
+  float* part = mem.alloc<float>(attention_partial_floats(1, nh, hd, slots));
+  const KvRef kv = strata_bench_cache(mem, nkv, cap, bits);
+  StrataScratch sc;  // as the MTP layer's (runtime/state.cpp: mtp.copy)
+  sc.how.denom = 1 << 20;
+  sc.how.least = 0;
+  sc.how.recent = window;
+  sc.how.most = window / 2;
+  sc.slices = slices;
+  sc.sel_stride = std::max(1, sc.how.groups(cap));
+  sc.sel = mem.alloc<int>(size_t(nkv) * sc.sel_stride);
+  sc.sel_n = mem.alloc<int>(nkv);
+  sc.delta = mem.alloc<float>(size_t(nkv) * slices * (nh / nkv) * (2 * hd + 1));
+  sc.qr = mem.alloc<float>(size_t(nh) * hd);
+  DevParams* P = mem.zeroed<DevParams>(1);
+  CK(cudaMemcpy(&P->position, &ctx, sizeof(int), cudaMemcpyHostToDevice));
+  const double ms = time_ms([&] {
+    attention_strata(q, kv, sc, nh, nkv, hd, 1, 1.f / 16.f, P, nullptr, 0, out, nh * hd, part, slots, BL(0), 0);
+  }, 20);
+  std::printf("strata_mtp: %d over %d heads, %d positions, %d bits, the last %d exact, %d slices, %d splits: %.3f ms "
+              "a step, checksum %016llx\n", nh, nkv, ctx, bits, window, slices, slots, ms,
+              static_cast<unsigned long long>(device_fnv1a(out, size_t(nh) * hd)));
 }
 
 // Fill materialized group keys directly for microbenchmarking (FP32, FP16, or FP8 E4M3 + per-group scale).
@@ -920,6 +970,8 @@ std::vector<Benchmark> attention_benchmarks() {
        kScratch, [](int c, char** v) { return bench_flash(c, v, true), 0; }},
       {"strata", "[NH NKV CTX ROWS BITS]", "a round's strata attention over a long context", kScratch,
        [](int c, char** v) { return bench_strata(c, v), 0; }},
+      {"strata_mtp", "[NH NKV CTX BITS WINDOW SLICES SPLITS]", "an MTP draft step's strata attention", kScratch,
+       [](int c, char** v) { return bench_strata_mtp(c, v), 0; }},
       {"qsa", "[ROWS...] [KEY=VALUE...]", "indexed attention (QSA) at 6K..1M positions", kScratch,
        [](int c, char** v) { return bench_qsa(c, v), 0; }},
       {"gdn", "[27b]", "a gated delta net layer between its projections, in rounds and prefill passes", kScratch,
