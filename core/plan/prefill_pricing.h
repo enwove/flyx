@@ -17,11 +17,13 @@
 // may be bound is the first pass's own projection and walk (PrefillFirstPass).
 //
 // PrefillPricing is built once per (work, shape): pass manifests, step speeds, budgets (one query per distinct pass
-// shape), the decode mask and the move-in codes are read there, never per candidate.  quote() is const and pure (safe
-// from several threads): per pass one projection, one walk (held only while that pass is checked and priced, the first
-// pass's kept as binding data), one fit check and one price.  A one-pass split whose manifest is the candidate's own
-// manifest object is not walked again when the caller hands the walk it made under walk_options() and the projection
-// reproduces the candidate's walk plan field for field (same_as_source).
+// shape), the decode mask and the move-in codes are read there, never per candidate.  What a pass manifest alone
+// decides (its step speeds, its hosted fetch's placement, its WalkIndex) is read once per manifest object however many
+// pricings price it, through the request's PrefillPassMemo.  quote() is const and pure (safe from several threads):
+// per pass one projection, one walk (held only while that pass is checked and priced, the first pass's kept as binding
+// data), one fit check and one price.  A one-pass split whose manifest is the candidate's own manifest object is not
+// walked again when the caller hands the walk it made under walk_options() and the projection reproduces the
+// candidate's walk plan field for field (same_as_source).
 //
 // A session's hosted K/V caches (KvHome::hosted_qsa) are no manifest object: the backend quotes their fetch for the
 // whole model (SessionKvGeometry::hosted_prompt_row_bytes, a prompt row's, every hosted cache together).  Each pass
@@ -34,6 +36,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,6 +63,8 @@ inline uint64_t decode_placement_key(const interfaces::ResourceObject& o, std::o
   }
   return object_key_of(o);
 }
+
+class PrefillPassMemo;
 
 // Everything one (work, shape) is priced against, read once.
 struct PrefillPricingInputs {
@@ -97,6 +102,10 @@ struct PrefillPricingInputs {
   // built once here (build_projection_index_map) and held with it, so quoting a candidate on this very manifest never
   // re-keys the pass manifests.  Any other source is projected as project_pass_walk_plan projects it.
   std::shared_ptr<const interfaces::ResourceManifest> source_manifest;
+  // The request's memo of pass bases (nullable: every basis read here, for this pricing alone).  Read and filled while
+  // the pricing is built, never by a quote; the pricing holds the bases it uses, the memo need not outlive it.  With a
+  // memo, pass_manifest hands out owning pointers only (PrefillPassMemo::keep).
+  PrefillPassMemo* pass_memo = nullptr;
 };
 
 // The time the hosted caches take to fetch `bytes` from host memory alone: their in-place reads at the H2D rate, as the
@@ -151,6 +160,55 @@ int64_t hosted_sparse_prefix(const interfaces::ResourceManifest& m, const interf
 HostedFetchAttribution attribute_hosted_fetch(const interfaces::ResourceManifest& m,
                                               const interfaces::SessionKvGeometry* geometry, int64_t pos,
                                               int64_t rows);
+
+// What PrefillPricing reads of one pass manifest beyond the manifest itself, which that manifest and the pass's
+// position and rows alone decide once the request's speeds, step-work estimate and session geometry are fixed: its
+// step speeds, its hosted fetch's placement (attribute_hosted_fetch) and its WalkIndex, built by the first quote that
+// walks the pass (thread-safe: once).
+struct PrefillPassBasis {
+  PrefillStepSpeeds speeds;
+  HostedFetchAttribution hosted;
+  double hosted_serial_ms = 0.0;  // the hosted fetch placed serially: its time after the walk price (else 0)
+  const WalkIndex& index(const interfaces::ResourceManifest& m) const;
+
+ private:
+  mutable std::once_flag index_once_;
+  mutable std::shared_ptr<const WalkIndex> index_;
+};
+
+// The bases of one request's pass manifests (PrefillPricingInputs::pass_memo), for every pricing of that request: a
+// pass manifest several pricings share (the same object, handed to each) is read once.  Keyed by the manifest object
+// and the pass's position and rows.  keep() takes owning pointers only: the memo holds the manifest, so while kept its
+// address names no other object (a non-owning pointer, a no-op deleter's, would let a later manifest at the same
+// address find this one's basis).  It must not serve two requests (their speeds, estimates or geometry may differ).
+// Not thread-safe: pricings are built one at a time; quotes only read the bases they hold.
+class PrefillPassMemo {
+ public:
+  PrefillPassMemo() = default;
+  PrefillPassMemo(const PrefillPassMemo&) = delete;
+  PrefillPassMemo& operator=(const PrefillPassMemo&) = delete;
+
+  std::shared_ptr<const PrefillPassBasis> find(const interfaces::ResourceManifest* m, const PrefillPass& p) const;
+  void keep(std::shared_ptr<const interfaces::ResourceManifest> m, const PrefillPass& p,
+            std::shared_ptr<const PrefillPassBasis> basis);
+
+ private:
+  struct Key {
+    const interfaces::ResourceManifest* manifest;
+    int64_t pos;
+    int rows;
+    bool operator<(const Key& o) const {
+      if (manifest != o.manifest) return std::less<const interfaces::ResourceManifest*>()(manifest, o.manifest);
+      if (pos != o.pos) return pos < o.pos;
+      return rows < o.rows;
+    }
+  };
+  struct Entry {
+    std::shared_ptr<const interfaces::ResourceManifest> manifest;
+    std::shared_ptr<const PrefillPassBasis> basis;
+  };
+  std::map<Key, Entry> entries_;
+};
 
 // A shared budget over real walk() calls, charged at the call site.  max_walks = 0 means unlimited (the default
 // everywhere: no walk is ever refused).  take() charges one walk before it is made: a walk that is then refused by
@@ -310,22 +368,14 @@ class PrefillPricing {
   const PrefillBudgets& budgets(int k) const { return passes_[size_t(k)].budgets; }
 
  private:
-  struct LazyIndex {
-    std::once_flag once;
-    std::shared_ptr<const WalkIndex> value;
-  };
   struct PassFacts {
     PrefillPass pass;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
-    PrefillStepSpeeds speeds;
     PrefillBudgets budgets;
-    // The pass's hosted fetch: on its steps (speeds.hosted_read_bytes, priced inside the walk), or serial: then
-    // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
-    HostedFetchAttribution hosted;
-    double hosted_serial_ms = 0.0;
-    // `manifest`'s WalkIndex, built once by the first quote that walks this pass; paired with its once_flag in a
-    // shared cell so quote() is thread-safe and PassFacts / PrefillPricing remain safely copyable and movable.
-    std::shared_ptr<LazyIndex> index = std::make_shared<LazyIndex>();
+    // `manifest`'s step speeds, hosted fetch and WalkIndex.  The hosted fetch: on its steps (speeds.hosted_read_bytes,
+    // priced inside the walk), or serial: then hosted_serial_ms, the same for every candidate (no object moves it), is
+    // added after the walk price.  Shared (PrefillPassMemo), so PassFacts / PrefillPricing stay copyable and movable.
+    std::shared_ptr<const PrefillPassBasis> basis;
     ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
   void build(const PrefillPricingInputs& in);
