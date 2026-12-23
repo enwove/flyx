@@ -235,14 +235,27 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o) {
   return true;
 }
 
-Engine::~Engine() {
-  if (api_) {
-    clear_unified_runtime();
-    plan::free_plans(api_, &plans_);
-    if (bm_) {
-      clear_model_placement(); api_->close(bm_);
-    }
+Engine::~Engine() { close_model(); }
+
+void Engine::close_model() {
+  // Plans are released against the backend that created them, before their model.
+  clear_unified_runtime();
+  plan::free_plans(api_, &plans_);
+  if (bm_) {
+    api_->close(bm_);
+    bm_ = nullptr;
   }
+  cached_prefill_launch_bm_ = nullptr;
+  cached_prefill_launch_rows_ = 0;
+  active_resource_phase_ = -1;
+  load_kv_geometry_.clear();
+  active_draft_weights_.clear();
+  drafter_ = "none";
+  decode_shape_ = {};
+  budget_ = plan::Budget{};
+  ledger_.set_budget(0);
+  host_ledger_.set_budget(0);
+  host_pageable_budget_ = 0;
 }
 
 void apply_environment(EngineOptions* o) {
@@ -601,9 +614,8 @@ void Engine::begin_round_prices(int context) {
                                                    mi.reserve_floor);
 }
 
-bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
-                                      std::string* err) {
-  (void)err;
+void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
+                                      const interfaces::ResourceManifest& manifest) {
   begin_round_prices(/*context=*/64);
 
   // Gather per-drafter weight footprint from the manifest (fallback to model desc if drafter objects were split).
@@ -674,18 +686,12 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
     log::info("flyx: seeded %zu round cost prior(s) from equations (plain %.2f ms, online learning %s)", ms.size(),
               plain_ms, opt_.learn_costs ? "on" : "off");
   }
-  return true;
 }
 
 // The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (a host backend's; CUDA
 // seeds them from its measured rates, seed_unified_round_costs): never a placeholder, so a chooser never compares
 // widths it has no cost for.
 bool Engine::time_load_rounds(std::string* err) {
-  // Reserve ObjectTable fixed VAs (phase 3: no weight migration, no KV pins) BEFORE calibration prefill/round
-  // passes if reserve_load_resource_vas has not already done so for this bmodel.
-  if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
-    if (!reserve_load_resource_vas(err)) return false;
-  }
   begin_round_prices(/*context=*/0);
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
@@ -772,32 +778,11 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
 }
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
-  // Release plans against the backend that created them, even after a failed load.
-  clear_unified_runtime();
-  drafter_ = "none";
+  close_model();
   dense_cpu_fits_.clear();
-  decode_shape_ = {};
   unified_manifest_load_ = false;
-  packed_experts_at_publish_ = false;
-  resource_plan_bm_ = nullptr;
-  active_resource_phase_ = -1;
   resource_vmm_cost_.reset();
-  load_kv_geometry_.clear();
   hand_plan_.reset();
-  clear_model_placement();
-  auto close_attempt = [&] {
-    plan::free_plans(api_, &plans_);
-    if (bm_) {
-      clear_model_placement();
-      api_->close(bm_);
-      bm_ = nullptr;
-    }
-    budget_ = plan::Budget{};
-    ledger_.set_budget(0);
-    host_ledger_.set_budget(0);
-    host_pageable_budget_ = 0;
-  };
-  if (api_) close_attempt();
   grammar_.reset();  // a new tokenizer also invalidates every compiled tag and mask
   prefill_nodes_.clear();  // the next model's prefill program
   opt_ = opt;
@@ -808,7 +793,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   unmerged_chunk_ = 0;
   qsa_auto_rounded_sink_ = 0;
   workspace_at_.clear();
-  active_draft_weights_.clear();
   apply_environment(&opt_);
   placement_ = exec::placement_options(opt_.backend_options);
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
@@ -860,6 +844,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   // The device first: the inputs NVFP4 weights take depend on it.
   if (!load_backend(err)) return false;
+  unified_manifest_load_ = backend_name_ == "cuda";
 
   const std::string initial_backend_opts = opt_.backend_options;
   const std::string req_dw_raw = interfaces::backend_opt_get(initial_backend_opts, "draft_weights");
@@ -914,7 +899,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
   // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
   interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
-  if (backend_name_ == "cuda" && model_->drafters() > 0 && !model_->model_tree() &&
+  if (unified_manifest_load_ && model_->drafters() > 0 && !model_->model_tree() &&
       interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto) {
     const std::string why = model_->model_tree_refusal();
     interfaces::ModelOptions plain = mo;
@@ -990,8 +975,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
     vocab = std::async([this] { grammar(); });
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context, K/V precision ...)
-  bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                             to_abi_draft_weights(cur_dw), ahead.started(), err);
+  const auto open_and_place = [&] {
+    return load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                        to_abi_draft_weights(cur_dw), ahead.started(), err);
+  };
+  bool loaded = open_and_place();
   if (!loaded && trees_leave_weights_off_) {
     // The decode layout solved with the default trees left a weight off the device (load_unified stopped there, before
     // reading any): the same load again with chains alone, whose K/V method no tree round constrains.
@@ -1000,9 +988,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     trees_by_default_ = trees_leave_weights_off_ = false;
     load_kv_geometry_.clear();
     configure_kv();
-    if (err) err->clear();
-    loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                          to_abi_draft_weights(cur_dw), ahead.started(), err);
+    err->clear();
+    loaded = open_and_place();
   }
   if (vocab.valid()) {
     try {
@@ -1647,7 +1634,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     // With demand paging the initial bucket alone says nothing about whether the last token fits.
     // Quote the steady layout at the end of this context. The planner bills the owner's paged K/V
     // and movable weights, while prefill_budgets deducts the session arenas exactly once.
-    if (!refresh_load_kv_geometry(&layout, err)) return std::nullopt;
+    if (!refresh_load_kv_geometry(layout, err)) return std::nullopt;
     interfaces::BoundModelTree bound;
     bound.session.kv_geometry = load_kv_geometry_.get();
     bound.session.context_cap = ctx;
@@ -1786,7 +1773,7 @@ bool Engine::reconcile_post_publish_context(int initial_copy_host, std::string* 
   budget_.session_host_bytes = fitted.host;
   budget_.session_host_mapped = fitted.host_mapped;
   budget_.ctx_limit = limit;
-  if (!refresh_load_kv_geometry(&full_session_.layout, err)) return false;
+  if (!refresh_load_kv_geometry(full_session_.layout, err)) return false;
   {
     flyx_open_options opened = loaded_open_;
     opened.options = loaded_open_text_.c_str();
@@ -1802,47 +1789,20 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const auto& tiers = kv_config_;
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
-  active_draft_weights_.clear();
 
-  auto teardown_open = [&]() {
-    active_draft_weights_.clear();
-    clear_unified_runtime();
-    plan::free_plans(api_, &plans_);
-    drafter_ = "none";
-    decode_shape_ = {};
-    if (bm_) {
-      clear_model_placement();
-      api_->close(bm_);
-      bm_ = nullptr;
-    }
-    cached_prefill_launch_bm_ = nullptr;
-    cached_prefill_launch_rows_ = 0;
-    resource_plan_bm_ = nullptr;
-    active_resource_phase_ = -1;
-    budget_ = plan::Budget{};
-    ledger_.set_budget(0);
-    host_ledger_.set_budget(0);
-    host_pageable_budget_ = 0;
-  };
   auto fail_load = [&](const std::string& r) {
-    teardown_open();
-    if (err) *err = r;
-    return false;
+    close_model();
+    return *err = r, false;
   };
 
-  if (!model_ || !api_) {
-    return fail_load(fit_refusal_reason("unknown_room", "unified load has no model or backend"));
-  }
   if (generations() != 0)
     return fail_load(fit_refusal_reason("unknown_room", "unified load requires no active generations"));
 
   if (const auto why = unsupported_load_option(opt_); !why.empty()) return fail_load(why);
-  const bool cuda = backend_name_ == "cuda";
-  if (cuda && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
-    return fail_load("unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA backend.");
   // Only device slots need a bound VA geometry. Host caches have exactly max_ctx entries and
   // no device round headroom. The reference backend validates the same manifests with static sizes.
-  unified_manifest_load_ = cuda;
+  if (unified_manifest_load_ && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
+    return fail_load("unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA backend.");
 
   opt_.ctx_max = opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0);
   const int trained = model_->trained_ctx();
@@ -1872,7 +1832,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
-  if (cuda) {
+  if (unified_manifest_load_) {
     // Paged plans choose CPU work per expert group, independently of the legacy open-time split.
     if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
         interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
@@ -1907,7 +1867,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.cpu_brand = cores.brand().c_str();
   open_oo.cpu_quota_milli = cores.quota_milli();
   const double t_skel0 = os::now_ms();
-  if (cuda && !model_->model_tree()) {
+  if (unified_manifest_load_ && !model_->model_tree()) {
     const std::string why = model_->model_tree_refusal();
     return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
                      (why.empty() ? std::string() : " (" + why + ")") +
@@ -1929,8 +1889,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     }
     kv_storage::KvFormat refused_fmt = initial_kv;
     for (const kv_storage::KvFormat next : fallbacks) {
-      const char* message = api_->last_error ? api_->last_error() : nullptr;
-      const std::string refusal = message && *message ? message : "backend open failed";
+      const std::string refusal = backend_message("backend open failed");
       if (bm_) api_->close(bm_);
       bm_ = nullptr;
       open_oo.kv_format = int32_t(next);
@@ -1948,14 +1907,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       refused_fmt = next;
     }
   }
-  if (opened != 0) {
-    const char* message = api_->last_error ? api_->last_error() : nullptr;
-    return fail_load(message && *message ? message : "unified backend open failed");
-  }
+  if (opened != 0) return fail_load(backend_message("unified backend open failed"));
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
-  cached_prefill_launch_bm_ = nullptr;
-  cached_prefill_launch_rows_ = 0;
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -2012,26 +1966,20 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   {
     std::string va_err;
-    if (!reserve_load_resource_vas(&va_err, /*ctx_override=*/0, &loaded_layout)) {
-      return fail_load(va_err);
-    }
+    if (!reserve_load_resource_vas(loaded_layout, &va_err)) return fail_load(va_err);
   }
 
   // 4. Query unpaged session size and skeleton memory to initialize Engine ledgers & budgets before phase=2.
   flyx_seq_size real_loaded_size{};
-  if (!api_->seq_size || api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
-    const char* le = api_->last_error ? api_->last_error() : nullptr;
-    return fail_load((le && *le) ? std::string(le) : "seq_size failed after unified open");
-  }
+  if (!api_->seq_size || api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0)
+    return fail_load(backend_message("seq_size failed after unified open"));
   real_loaded_size = loaded_session_size(real_loaded_size, opt_.max_ctx);
 
   flyx_memory_info post_lower_mi{};
   bool have_post_lower_mi = false;
   if (api_->memory) {
-    if (api_->memory(bm_, &post_lower_mi) != 0) {
-      const char* le = api_->last_error ? api_->last_error() : nullptr;
-      return fail_load((le && *le) ? std::string(le) : "memory() failed after unified open");
-    }
+    if (api_->memory(bm_, &post_lower_mi) != 0)
+      return fail_load(backend_message("memory() failed after unified open"));
     have_post_lower_mi = true;
   }
   uint64_t final_device_reserve = 0;
@@ -2066,7 +2014,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   host_pageable_budget_ = host.pageable;
   budget_.host_budget = host.total;
   prices_.clear();
-  if (cuda) initialize_load_prices();
+  if (unified_manifest_load_) initialize_load_prices();
 
   wanted_ctx_ = target_ctx;
   std::string capacity_error;
@@ -2100,16 +2048,13 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // 5. Probe hardware speeds, solve initial prefill layout from Tier::Disk, materialize all weights in one
   //    sequential disk sweep directly into final VRAM/Pinned/Pageable slabs (phase=2), seed RoundCosts,
   //    and publish phase=0.
-  has_full_width_sample_ = false;
-  packed_experts_at_publish_ = cuda;
   // A host backend already has all its weights. Time its actual rounds without a device packing pass.
-  if (!cuda) {
+  if (!unified_manifest_load_) {
     std::string why;
     if (!time_load_rounds(&why)) return fail_load(why);
-    has_full_width_sample_ = true;
   }
   std::unique_ptr<LoadReads> pack_reads;
-  if (cuda) {
+  if (unified_manifest_load_) {
     const bool unbuffered = os::load_reads_unbuffered();
     uint64_t copied = 0;
     if (opt_.load_reads == 0 && unbuffered && !ahead_started) {
@@ -2124,9 +2069,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     }
   }
   std::string pub_err;
-  const bool published = publish_load_resource_manifest(
-      &pub_err, /*publish_initial_decode=*/opt_.resource_plan_file.empty(),
-      /*packs_experts=*/cuda, pack_reads ? pack_reads->abi() : nullptr);
+  const bool published = publish_load_resource_manifest(pack_reads ? pack_reads->abi() : nullptr, &pub_err);
   if (pack_reads) {
     load_reads_ = pack_reads->record();
     const LoadReads::Report& r = load_reads_.report;
@@ -2134,16 +2077,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       log::info("flyx: load reads (unified materialize): %s", pack_reads->what().c_str());
     pack_reads.reset();
   }
-  if (!published) {
-    return fail_load(pub_err.empty() ? (resource_plan_error_.empty() ? "unified load publish failed" : resource_plan_error_)
-                                     : pub_err);
-  }
-  if (cuda && !unified_loop_available())
-    return fail_load("unified CUDA load did not establish an executable resource plan");
-  if (!has_full_width_sample_) {
-    return fail_load(resource_plan_error_.empty() ? "unified load did not initialize round costs"
-                                                  : resource_plan_error_);
-  }
+  if (!published) return fail_load(pub_err.empty() ? "unified load publish failed" : pub_err);
 
   if (!reconcile_post_publish_context(loaded_layout.copy_host, &capacity_error)) return fail_load(capacity_error);
 
@@ -2152,13 +2086,11 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     const exec::SessionCounts counts = session_counts();
     flyx_memory_info live{};
     if (api_->memory(bm_, &live) != 0)
-      return fail_load(api_->last_error && api_->last_error() ? api_->last_error()
-                                                              : "memory() failed at the end of unified load");
+      return fail_load(backend_message("memory() failed at the end of unified load"));
     if (live.total > 0) {
       flyx_seq_size live_size{};
       if (api_->seq_size(bm_, &full_session_.layout, &live_size) != 0)
-        return fail_load(api_->last_error && api_->last_error() ? api_->last_error()
-                                                                : "seq_size failed at the end of unified load");
+        return fail_load(backend_message("seq_size failed at the end of unified load"));
       live_size = loaded_session_size(live_size, opt_.max_ctx);
       exec::CommittedSessionBills bills;
       std::string bills_why;
@@ -2236,19 +2168,14 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   return true;
 }
 
-bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err) {
+bool Engine::refresh_load_kv_geometry(const flyx_seq_layout& layout, std::string* err) {
   if (!unified_manifest_load_) {
     load_kv_geometry_.clear();  // another route's manifests keep the static sizing
     return true;
   }
-  // The layout the load opens its sessions with: the caller's, else the one last asked (a later call of the same
-  // load), else the budget's.  Query the common paged layout independent of the active session,
-  // asked whether or not a resource plan made them yet, so the answer never depends on which pages exist now.
-  OwnedSeqLayout last;
-  const flyx_seq_layout* opened = layout;
-  if (!opened && load_kv_geometry_.layout(&last)) opened = &last.view();
-  if (!opened) opened = &budget_.layout;
-  flyx_seq_layout owner = *opened;
+  // Query the common paged layout independent of the active session, asked whether or not a resource plan made its
+  // slots yet, so the answer never depends on which pages exist now.
+  flyx_seq_layout owner = layout;
   owner.paged_kv = FLYX_PAGED_KV_SESSION;
   std::string why;
   if (owner.max_ctx <= 0) {
@@ -2272,10 +2199,7 @@ bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string
 bool Engine::read_hand_plan(std::string* err) {
   if (opt_.resource_plan_file.empty()) return true;
   plan::HandPlan hand_plan;
-  if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &resource_plan_error_)) {
-    if (err) *err = resource_plan_error_;
-    return false;
-  }
+  if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, err)) return false;
   hand_plan_ = std::move(hand_plan);
   return true;
 }
@@ -2296,16 +2220,41 @@ struct Engine::LoadResources {
   }
 };
 
+// What the backend reports while it reserves or places a layout: its VMM costs, active classes and packed sizes.
+struct Engine::LayoutReport {
+  flyx_res_vmm_cost vmm{};
+  uint32_t active_classes = ~0u;
+  std::vector<uint64_t> object_bytes;
+
+  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0) {
+    layout->out_vmm_cost = &vmm;
+    layout->out_active_classes_mask = &active_classes;
+    layout->out_object_bytes = objects ? object_bytes.data() : nullptr;
+  }
+  LayoutReport(const LayoutReport&) = delete;
+};
+
+void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase) {
+  record_backend_object_bytes(flat, report.object_bytes);
+  resource_active_classes_mask_ = report.active_classes;
+  active_resource_phase_ = phase;
+  plan::VmmCostModel vmm;
+  vmm.granule_bytes = report.vmm.granule_bytes;
+  vmm.map_ms_per_granule = report.vmm.map_ms_per_granule;
+  vmm.unmap_ms_per_granule = report.vmm.unmap_ms_per_granule;
+  vmm.access_ms_per_granule = report.vmm.access_ms_per_granule;
+  if (vmm.valid()) resource_vmm_cost_ = vmm;
+}
+
 // Reservation and publication need the same shapes, each sized from the layout current at that phase.
-bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, const char* phase,
-                                  LoadResources& out, std::string* err) {
+bool Engine::build_load_resources(const flyx_seq_layout& layout, const char* phase, LoadResources& out,
+                                  std::string* err) {
   auto refuse = [&](const std::string& why) {
-    resource_plan_error_ = why;
     log::warn("flyx: %s refused: %s", phase, why.c_str());
-    if (err) *err = std::string(phase) + ": " + why;
-    return false;
+    return *err = std::string(phase) + ": " + why, false;
   };
   if (std::string why; !refresh_load_kv_geometry(layout, &why)) return refuse(why);
+  const int context = opt_.max_ctx;
 
   auto& req = out.primary;
   req.kv_geometry = load_kv_geometry_.get();
@@ -2338,14 +2287,12 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   return true;
 }
 
-bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const flyx_seq_layout* layout) {
-  if (!hand_plan_ && !read_hand_plan(err)) return false;
-  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
-  if (bm_ == resource_plan_bm_ && active_resource_phase_ >= 0) return true;
+bool Engine::reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err) {
+  if (!read_hand_plan(err)) return false;
+  if (!flyx_backend_has_resource_plan(api_)) return true;
 
   LoadResources resources;
-  const int context = ctx_override > 0 ? ctx_override : opt_.max_ctx;
-  if (!build_load_resources(context, layout, "load VA reservation", resources, err)) return false;
+  if (!build_load_resources(layout, "load VA reservation", resources, err)) return false;
   if (!resources.shapes.stated) return true;
   const auto& manifest = resources.shapes.prefill;
 
@@ -2354,42 +2301,22 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
   const plan::WalkPlan floor_wp = plan::floor_plan(manifest);
   const plan::WalkResult wr = plan::walk(manifest, floor_wp, wopt);
   if (!wr.valid) {
-    resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
-    log::warn("flyx: load VA reservation walk failed: %s", resource_plan_error_.c_str());
-    if (err) *err = "load VA reservation walk failed: " + resource_plan_error_;
+    *err = std::string("load VA reservation walk failed: ") + (wr.error ? wr.error : "invalid resource walk");
+    log::warn("flyx: %s", err->c_str());
     return false;
   }
 
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(
       manifest, wr, resources.primary, resources.max_ws_bytes, &resources.max_obj_bytes, &floor_wp);
   flyx_res_layout res_layout = flat.make_layout();
-  flyx_res_vmm_cost measured_vmm{};
-  uint32_t active_mask = ~0u;
-  std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
-  res_layout.out_vmm_cost = &measured_vmm;
-  res_layout.out_active_classes_mask = &active_mask;
-  res_layout.out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
+  LayoutReport report(flat.objects.size(), &res_layout);
   plan_allocator_.invalidate();  // an external publish: whatever the allocator bound no longer holds
   if (api_->reserve_resources(bm_, &res_layout) != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "reserve_resources failed";
-    resource_plan_error_ = berr ? berr : "reserve_resources failed";
-    log::warn("flyx: reserve_resources: %s", resource_plan_error_.c_str());
-    if (err) *err = "reserve_resources: " + resource_plan_error_;
+    *err = "reserve_resources: " + backend_message("reserve_resources failed");
+    log::warn("flyx: %s", err->c_str());
     return false;
   }
-  record_backend_object_bytes(flat, actual_obj_bytes);
-  resource_active_classes_mask_ = active_mask;
-  resource_plan_bm_ = bm_;
-  active_resource_phase_ = 3;
-  if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
-      measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
-    plan::VmmCostModel vm;
-    vm.granule_bytes = measured_vmm.granule_bytes;
-    vm.map_ms_per_granule = measured_vmm.map_ms_per_granule;
-    vm.unmap_ms_per_granule = measured_vmm.unmap_ms_per_granule;
-    vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
-    resource_vmm_cost_ = vm;
-  }
+  take_layout_report(flat, report, /*phase=*/3);
   return true;
 }
 
@@ -2441,32 +2368,8 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
   return exec::committed_session_room(base, bills, counts);
 }
 
-bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode,
-                                            bool packs_experts, const flyx_file_reads* pack_reads) {
-  resource_plan_error_.clear();
-  hand_plan_.reset();
-  session_pinned_keys_.clear();
-  decode_off_gpu_keys_.clear();
-
-  if (!read_hand_plan(err)) return false;
-  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
-
-  LoadResources resources;
-  if (!build_load_resources(opt_.max_ctx, &budget_.layout, "load resource manifest", resources, err)) return false;
-  const auto& shapes = resources.shapes;
-  if (!shapes.stated) {
-    if (hand_plan_) {
-      const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    return true;
-  }
-  const auto& primary_req = resources.primary;
-  const auto& kv_geometry = primary_req.kv_geometry;
-  const auto& manifest = shapes.prefill;
-
+// The heat the load's placement and its decode layout are solved with: the model's prior, then this machine's profile.
+void Engine::seed_expert_heat(const interfaces::ResourceManifest& manifest) {
   expert_heat_.clear();
   phys_to_first_visit_.clear();
   phys_expert_count_.clear();
@@ -2513,6 +2416,183 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       log::info("flyx: expert heat seeded from this machine's decode expert profile in %d of %zu layers", applied,
                 phys_expert_count_.size());
   }
+}
+
+// What a hand-written plan fixes of the load: where its weights go, and the room its own pass takes.
+struct Engine::HandLoad {
+  plan::LoadReservation reservation;
+  std::optional<plan::HandLoadPlacement> placement;
+};
+
+static constexpr const char* kNoManifestForHandPlan =
+    "hand plan file specified, but this model does not expose a resource manifest";
+
+// Validate a hand-written plan file at load: walk its own shape's manifest (detail on, for the refusal's
+// by-kind breakdown) and refuse it if the peak live bytes, pinned union, or private pageable RAM exceed the
+// budgets the engine already knows.
+bool Engine::check_hand_plan(LoadResources* resources, HandLoad* out, std::string* err) const {
+  const interfaces::ResourceManifest check_m =
+      build_adjusted_manifest(plan::hand_plan_request(*hand_plan_, resources->primary));
+  resources->absorb(check_m);
+  if (!exec::manifest_stated(check_m)) {
+    return *err = check_m.refusal.empty() ? kNoManifestForHandPlan
+                                          : "hand plan shape refused by the model: " + check_m.refusal,
+           false;
+  }
+  plan::WalkPlan wp;
+  {
+    // The same projection a manual publish binds (project_hand_plan_walk), with the facts known at load: the
+    // decode-default pinned/off-GPU sets above. The fixed host tiers are seeded only by the load walk below,
+    // so the allocator reports none here; the publish after seeding re-projects with them.
+    plan::HostTierFacts facts;
+    facts.session_pinned_keys = &session_pinned_keys_;
+    facts.other_phase_off_gpu_keys = &decode_off_gpu_keys_;
+    facts.fixed = plan_allocator_.host_tiers_fixed();
+    facts.fixed_pageable_keys = &plan_allocator_.host_pageable_keys();
+    if (!project_hand_plan_walk(*hand_plan_, check_m, /*target_kv_indexed=*/false, facts, &wp, err)) return false;
+  }
+  out->placement = plan::hand_load_placement(check_m, wp, decode_layout_published_, decode_off_gpu_keys_);
+  plan::PrefillBudgets hand_budgets;
+  if (!prefill_budgets(hand_plan_->shape, &hand_budgets, err)) return false;
+  plan::WalkOptions detail;
+  detail.detail = true;
+  detail.vmm = resource_vmm_cost_;
+  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
+    detail.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+  }
+  detail.stream_arena_kind_mask = resource_active_classes_mask_;
+  detail.include_workspace_in_arena = true;
+  detail.include_lent_in_arena = true;
+  detail.pack_resident_weights_in_pool = true;
+  detail.carried_prefill_bytes = hand_budgets.carried_prefill_bytes;
+  const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
+  if (!check_wr.valid)
+    return *err = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest"), false;
+  if (!plan::check_hand_plan_fit(check_wr, check_m, hand_budgets, err)) return false;
+  out->reservation = {check_wr.host_peak_bytes, check_wr.stream_arena_bytes, check_wr.held_peak_bytes};
+  if (opt_.verbose) {
+    log::info(
+        "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
+        "logical peak %.1f MiB (step %d), pinned peak %.1f MiB (step %d, stage_ring %.1f MiB), "
+        "private pageable %.1f MiB, other-phase host %.1f MiB, pull_ahead=%d, stage_ahead=%d "
+        "[budgets: dev %.1f MiB, pin %.1f MiB, ram %.1f MiB]",
+        opt_.resource_plan_file.c_str(), double(check_wr.held_peak_bytes) / double(1ull << 20),
+        check_wr.held_peak_step, double(check_wr.stream_arena_bytes) / double(1ull << 20),
+        double(check_wr.arena_packing_waste_bytes) / double(1ull << 20),
+        double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
+        double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step,
+        double(check_wr.stage_ring_bytes) / double(1ull << 20),
+        double(check_wr.private_pageable_bytes) / double(1ull << 20),
+        double(check_wr.other_phase_host_bytes) / double(1ull << 20), wp.pull_ahead, wp.stage_ahead,
+        double(hand_budgets.device_bytes) / double(1ull << 20),
+        double(hand_budgets.pinned_bytes) / double(1ull << 20),
+        double(hand_budgets.ram_bytes) / double(1ull << 20));
+  }
+  return true;
+}
+
+exec::AllocateRequest Engine::load_allocate_request(const plan::UnifiedPlan& plan, const plan::WorkBatch& work,
+                                                    const interfaces::BoundModelTree* binding) const {
+  exec::AllocateRequest request;
+  request.api = api_;
+  request.bmodel = bm_;
+  request.bound_model = binding;
+  request.plan = &plan;
+  request.work = work;
+  request.include_lent_in_arena = plan.phase == 0;
+  if (steady_decode_budgets_) request.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
+  request.active_classes_mask = resource_active_classes_mask_;
+  request.vmm_cost = resource_vmm_cost_;
+  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
+    request.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+  request.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
+  return request;
+}
+
+// With a hand plan the first request runs its prefill pass, so the load ends in that plan rather than in decode.
+bool Engine::enter_hand_prefill(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* binding,
+                                std::string* err) {
+  const auto refuse = [&](const std::string& why) {
+    return *err = "initial hand prefill resource plan failed: " + why, false;
+  };
+  if (!unified_loop_available() || !decode.ok)
+    return refuse(decode.error.empty() ? "no unified decode layout to return to" : decode.error);
+  decode_layout_published_ = !decode.layers.empty();
+  plan_allocator_.seed_last_decode_keys(decode.resident_keys);
+  const plan::WorkBatch work = make_unified_work_batch(hand_plan_->shape.rows, /*pos_begin=*/0, /*is_decode_round=*/false);
+  const exec::LoopContext loop = make_unified_loop_context();
+  plan::PlanRequest request = exec::make_plan_request(loop, binding, work);
+  request.state = exec::snapshot_runtime_state(loop, work);
+  const plan::UnifiedPlan prefill = unified_planner_.plan(request);
+  if (!prefill.ok || prefill.phase != 0)
+    return refuse(prefill.error.empty() ? "hand plan solve failed" : prefill.error);
+  exec::AllocateRequest allocate = load_allocate_request(prefill, work, binding);
+  // Only a prefill bind carries the live-budget query: prepare() checks its actual pass shape before touching the
+  // backend. A steady decode round was solved against the steady budgets and its fast path makes no query.
+  allocate.budget_for_shape = loop.budget_for_shape;
+  const exec::PreparedExecution bound = plan_allocator_.prepare(allocate);
+  if (!bound.ok) return refuse(bound.error);
+  active_resource_phase_ = 0;
+  return true;
+}
+
+void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan::WorkBatch& work) const {
+  if (!hardware_speeds_.cold_layer_caps.empty()) {
+    int eligible = 0, exact = 0, whole = 0, dense_exec = 0, dense_exact = 0;
+    for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
+      const auto caps = hardware_speeds_.cold_layer_caps[size_t(layer)];
+      exact += (caps & FLYX_COLD_CAP_CPU_EXACT) != 0;
+      whole += (caps & FLYX_COLD_CAP_CPU_WHOLE) != 0;
+      eligible += hardware_speeds_.cold_cpu_auto_eligible(layer);
+      dense_exec += (caps & FLYX_COLD_CAP_DENSE_MLP_CPU) != 0;
+      dense_exact += (caps & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
+    }
+    log::info("flyx: cold CPU policy: allowed=%d forced=%d experts(exact=%d whole=%d auto_eligible=%d) "
+              "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
+              int(work.allow_host_compute), int(work.force_host_compute), exact, whole, eligible,
+              dense_exec, dense_exact, dense_cpu_fits_.size(), decode.host_compute_keys.size());
+  }
+  if (decode.ok) {
+    int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
+    for (size_t li = 1; li + 1 < decode.layers.size(); ++li) {
+      ++n_layers;
+      if (decode.layers[li].dense_on_device) ++dense_gpu;
+      if (decode.layers[li].cold_on_cpu) ++cpu_cold_layers;
+      min_exp = std::min(min_exp, decode.layers[li].resident_experts);
+      max_exp = std::max(max_exp, decode.layers[li].resident_experts);
+    }
+    if (min_exp == INT32_MAX) min_exp = 0;
+    const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+    const auto& lays = decode.layers;
+    log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
+              "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
+              decode.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
+              dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
+              lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
+              double(decode.held_peak_bytes) / double(1ull << 20),
+              double(solve_budget) / double(1ull << 20),
+              double(solve_budget > decode.held_peak_bytes ? solve_budget - decode.held_peak_bytes : 0) /
+                  double(1ull << 20));
+  }
+}
+
+bool Engine::publish_load_resource_manifest(const flyx_file_reads* pack_reads, std::string* err) {
+  session_pinned_keys_.clear();
+  decode_off_gpu_keys_.clear();
+  if (!flyx_backend_has_resource_plan(api_)) return true;
+
+  LoadResources resources;
+  if (!build_load_resources(budget_.layout, "load resource manifest", resources, err)) return false;
+  const auto& shapes = resources.shapes;
+  if (!shapes.stated) {
+    if (hand_plan_) return *err = kNoManifestForHandPlan, false;
+    return true;
+  }
+  const auto& primary_req = resources.primary;
+  const auto& kv_geometry = primary_req.kv_geometry;
+  const auto& manifest = shapes.prefill;
+
+  seed_expert_heat(manifest);
 
   // Query default decode residency once before validating any hand plan:
   // 1. Any weight kept Keep::resident across both the prefill plan and default decode never leaves the GPU
@@ -2534,7 +2614,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   bool pre_decode_layout_solved = false;
   uint64_t pre_decode_held_peak = 0;
   plan::UnifiedPlan pre_decode_plan;
-  if (packs_experts && hardware_speeds_.valid()) {
+  if (unified_manifest_load_ && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     const plan::WorkBatch pre_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
@@ -2567,96 +2647,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                 "experts %lld/%lld on the GPU), so the model runs chains (--draft-trees keeps trees)",
                 dense_gpu, layers, experts_gpu, experts);
       trees_leave_weights_off_ = true;
-      resource_plan_error_ = "draft trees on by default leave weights off the device";
-      if (err) *err = resource_plan_error_;
-      return false;
+      return *err = "draft trees on by default leave weights off the device", false;
     }
   }
 
-  // Validate a hand-written plan file at load: walk its own shape's manifest (detail on, for the refusal's
-  // by-kind breakdown) and refuse it if the peak live bytes, pinned union, or private pageable RAM exceed the
-  // budgets the engine already knows.
-  plan::LoadReservation hand_reservation{};
-  std::optional<plan::HandLoadPlacement> hand_placement;
-  if (hand_plan_) {
-    const interfaces::ResourceManifest check_m =
-        build_adjusted_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
-    resources.absorb(check_m);
-    if (!exec::manifest_stated(check_m)) {
-      const std::string why =
-          check_m.refusal.empty() ? "hand plan file specified, but this model does not expose a resource manifest"
-                                  : "hand plan shape refused by the model: " + check_m.refusal;
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    plan::WalkPlan wp;
-    std::string why;
-    {
-      // The same projection a manual publish binds (project_hand_plan_walk), with the facts known at load: the
-      // decode-default pinned/off-GPU sets above. The fixed host tiers are seeded only by the load walk below,
-      // so the allocator reports none here; the publish after seeding re-projects with them.
-      plan::HostTierFacts facts;
-      facts.session_pinned_keys = &session_pinned_keys_;
-      facts.other_phase_off_gpu_keys = &decode_off_gpu_keys_;
-      facts.fixed = plan_allocator_.host_tiers_fixed();
-      facts.fixed_pageable_keys = &plan_allocator_.host_pageable_keys();
-      if (!project_hand_plan_walk(*hand_plan_, check_m, /*target_kv_indexed=*/false, facts, &wp, &why)) {
-        resource_plan_error_ = why;
-        if (err) *err = why;
-        return false;
-      }
-    }
-    hand_placement = plan::hand_load_placement(check_m, wp, decode_layout_published_, decode_off_gpu_keys_);
-    plan::PrefillBudgets hand_budgets;
-    if (!prefill_budgets(hand_plan_->shape, &hand_budgets, &why)) {
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    plan::WalkOptions detail;
-    detail.detail = true;
-    detail.vmm = resource_vmm_cost_;
-    if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-      detail.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-    }
-    detail.stream_arena_kind_mask = resource_active_classes_mask_;
-    detail.include_workspace_in_arena = true;
-    detail.include_lent_in_arena = true;
-    detail.pack_resident_weights_in_pool = true;
-    detail.carried_prefill_bytes = hand_budgets.carried_prefill_bytes;
-    const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
-    if (!check_wr.valid) {
-      why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    if (!plan::check_hand_plan_fit(check_wr, check_m, hand_budgets, &why)) {
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    hand_reservation = {check_wr.host_peak_bytes, check_wr.stream_arena_bytes, check_wr.held_peak_bytes};
-    if (opt_.verbose) {
-      log::info(
-          "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
-          "logical peak %.1f MiB (step %d), pinned peak %.1f MiB (step %d, stage_ring %.1f MiB), "
-          "private pageable %.1f MiB, other-phase host %.1f MiB, pull_ahead=%d, stage_ahead=%d "
-          "[budgets: dev %.1f MiB, pin %.1f MiB, ram %.1f MiB]",
-          opt_.resource_plan_file.c_str(), double(check_wr.held_peak_bytes) / double(1ull << 20),
-          check_wr.held_peak_step, double(check_wr.stream_arena_bytes) / double(1ull << 20),
-          double(check_wr.arena_packing_waste_bytes) / double(1ull << 20),
-          double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
-          double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step,
-          double(check_wr.stage_ring_bytes) / double(1ull << 20),
-          double(check_wr.private_pageable_bytes) / double(1ull << 20),
-          double(check_wr.other_phase_host_bytes) / double(1ull << 20), wp.pull_ahead, wp.stage_ahead,
-          double(hand_budgets.device_bytes) / double(1ull << 20),
-          double(hand_budgets.pinned_bytes) / double(1ull << 20),
-          double(hand_budgets.ram_bytes) / double(1ull << 20));
-    }
-  }
+  std::optional<HandLoad> hand;
+  if (hand_plan_ && !check_hand_plan(&resources, &hand.emplace(), err)) return false;
 
   // The load-time solves and publishes below are for the primary (owner) session, whose geometry is the snapshot
   // this load took -- but no session exists yet, so they carried no bound model and the planner/allocator keyed
@@ -2665,16 +2661,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
   // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
   // snapshot is reused as-is: no further backend ask.
-  auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
-                                const interfaces::BoundModelTree* binding) {
-    plan::PlanRequest pf_req = exec::make_plan_request(lctx, binding, pf_work);
-    pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
-    return unified_planner_.plan(pf_req);
-  };
-
-  const bool can_seed_rounds = packs_experts && unified_manifest_load_ &&
-                               hardware_speeds_.valid() && step_work_model_ && step_work_model_->valid();
-
   plan::LoadPlacementInput load{manifest, resources.max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,
                                 expert_heat_, phys_expert_count_};
   load.options.vmm = resource_vmm_cost_;
@@ -2704,17 +2690,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
   }
-  load.hand = hand_placement ? &*hand_placement : nullptr;
+  load.hand = hand ? &*hand->placement : nullptr;
   session_resident_keys_.clear();
   if (!load.hand) {
     if (!prefill_budgets({0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load.budgets, err)) return false;
   }
   auto placement = plan::plan_load_placement(load, pre_decode_layout_solved ? &pre_decode_plan : nullptr);
-  if (!placement.error.empty()) {
-    resource_plan_error_ = placement.error;
-    if (err) *err = placement.error;
-    return false;
-  }
+  if (!placement.error.empty()) return *err = placement.error, false;
   if (opt_.verbose)
     log::info("flyx: load placement: %zu weights direct (%zu dual-copy, %zu single-copy), %zu spilled, "
               "held %.1f MiB, pinned %.1f MiB (budgets: dev %.1f pin %.1f ram %.1f MiB)",
@@ -2728,29 +2710,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       manifest, placement.walk, primary_req, resources.max_ws_bytes, &resources.max_obj_bytes, &placement.plan, nullptr,
       &placement.pool_layout);
   flyx_res_layout layout = flat.make_layout();
-  plan::set_load_reservation(layout, hand_plan_ ? &hand_reservation : nullptr, pre_decode_held_peak);
-  flyx_res_vmm_cost measured_vmm{};
-  uint32_t active_mask = ~0u;
-  std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
+  plan::set_load_reservation(layout, hand ? &hand->reservation : nullptr, pre_decode_held_peak);
+  LayoutReport report(flat.objects.size(), &layout);
   std::vector<uint8_t> actual_host_pageable(flat.objects.size(), uint8_t(0xFFu));
-  layout.out_vmm_cost = &measured_vmm;
-  layout.out_active_classes_mask = &active_mask;
-  layout.out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
   layout.out_object_host_tier = actual_host_pageable.empty() ? nullptr : actual_host_pageable.data();
   // ABI 114: the reads the open was given, for this call's packing of the experts it deferred alone.
-  layout.file_reads = packs_experts ? pack_reads : nullptr;
+  layout.file_reads = pack_reads;
   plan_allocator_.invalidate();
-  const int published = api_->place_weights(bm_, &layout);
-  layout.file_reads = nullptr;
-  layout.out_object_host_tier = nullptr;
-  if (published != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "place_weights failed";
-    resource_plan_error_ = berr ? berr : "place_weights failed";
-    log::warn("flyx: place_weights: %s", resource_plan_error_.c_str());
-    if (err) *err = "place_weights: " + resource_plan_error_;
+  if (api_->place_weights(bm_, &layout) != 0) {
+    *err = "place_weights: " + backend_message("place_weights failed");
+    log::warn("flyx: %s", err->c_str());
     return false;
   }
-  (void)record_backend_object_bytes(flat, actual_obj_bytes);
+  take_layout_report(flat, report, /*phase=*/2);
   for (size_t i = 0; i < flat.objects.size(); ++i) {
     const uint8_t live = actual_host_pageable[i];
     if (live > 1u) continue;
@@ -2763,36 +2735,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       placement.pageable.erase(fo.key);
     }
   }
-  resource_active_classes_mask_ = active_mask;
-  resource_plan_bm_ = bm_;
-  active_resource_phase_ = 2;
-  if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
-      measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
-    plan::VmmCostModel vm;
-    vm.granule_bytes = measured_vmm.granule_bytes;
-    vm.map_ms_per_granule = measured_vmm.map_ms_per_granule;
-    vm.unmap_ms_per_granule = measured_vmm.unmap_ms_per_granule;
-    vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
-    resource_vmm_cost_ = vm;
-  }
   unified_planner_.clear_cache();
   plan_allocator_.clear();
   session_pinned_keys_ = std::move(placement.pinned);
-  plan_allocator_.seed_host_pageable_keys(placement.pageable, packs_experts && placement.single_copy_experts);
-  if (packs_experts) {
-    plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &actual_obj_bytes);
-    plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &actual_obj_bytes);
+  plan_allocator_.seed_host_pageable_keys(placement.pageable,
+                                          unified_manifest_load_ && placement.single_copy_experts);
+  if (unified_manifest_load_) {
+    plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &report.object_bytes);
+    plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &report.object_bytes);
   }
   unified_manifest_ready_ = true;
   // The published plan made the paged K/V slots an OWNER quote binds: the bills are priced again (before it, the quote
   // found none).
   invalidate_session_bills();
 
-  if (!packs_experts) {
-    initialize_load_prices();
-  } else {
+  if (unified_manifest_load_) {
     // Phase-2 publish just bound paged_weights: refresh ABI-112 cold_layer_caps before solving decode layout.
     refresh_cold_layer_caps();
+  } else {
+    initialize_load_prices();
   }
 
   // Solve canonical steady-state decode layout directly from the manifest walk (Lane A2) whenever the backend
@@ -2833,53 +2794,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     bump_decode_state_epoch();
   } else {
     solve_load_decode();
-    if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
-      int eligible = 0, exact = 0, whole = 0, dense_exec = 0, dense_exact = 0;
-      for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
-        const auto caps = hardware_speeds_.cold_layer_caps[size_t(layer)];
-        exact += (caps & FLYX_COLD_CAP_CPU_EXACT) != 0;
-        whole += (caps & FLYX_COLD_CAP_CPU_WHOLE) != 0;
-        eligible += hardware_speeds_.cold_cpu_auto_eligible(layer);
-        dense_exec += (caps & FLYX_COLD_CAP_DENSE_MLP_CPU) != 0;
-        dense_exact += (caps & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
-      }
-      log::info("flyx: cold CPU policy: allowed=%d forced=%d experts(exact=%d whole=%d auto_eligible=%d) "
-                "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
-                int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
-                dense_exec, dense_exact, dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
-    }
-    if (load_decode_plan.ok && opt_.verbose) {
-      int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
-      for (size_t li = 1; li + 1 < load_decode_plan.layers.size(); ++li) {
-        ++n_layers;
-        if (load_decode_plan.layers[li].dense_on_device) ++dense_gpu;
-        if (load_decode_plan.layers[li].cold_on_cpu) ++cpu_cold_layers;
-        min_exp = std::min(min_exp, load_decode_plan.layers[li].resident_experts);
-        max_exp = std::max(max_exp, load_decode_plan.layers[li].resident_experts);
-      }
-      if (min_exp == INT32_MAX) min_exp = 0;
-      const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
-      const auto& lays = load_decode_plan.layers;
-      log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
-                "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
-                load_decode_plan.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
-                dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
-                lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
-                double(load_decode_plan.held_peak_bytes) / double(1ull << 20),
-                double(solve_budget) / double(1ull << 20),
-                double(solve_budget > load_decode_plan.held_peak_bytes ? solve_budget - load_decode_plan.held_peak_bytes : 0) /
-                    double(1ull << 20));
-    }
+    if (opt_.verbose) log_load_decode_layout(load_decode_plan, load_dec_work);
   }
-  if (packs_experts && (!unified_loop_available() || !load_decode_plan.ok)) {
-    if (err) *err = load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
-    return false;
+  const auto no_decode_layout = [&] {
+    return load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
+  };
+  if (unified_manifest_load_) {
+    if (!unified_loop_available() || !load_decode_plan.ok) return *err = no_decode_layout(), false;
+    if (!step_work_model_ || !step_work_model_->valid())
+      return *err = "unified load did not initialize round costs", false;
   }
-  auto sync_post_decode_solve = [&]() -> bool {
-    if (can_seed_rounds) {
-      if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
-      has_full_width_sample_ = true;
-    }
+  auto sync_post_decode_solve = [&] {
+    if (unified_manifest_load_) seed_unified_round_costs(load_decode_plan, manifest);
     plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
     plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();
@@ -2887,64 +2813,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     plan_allocator_.set_decode_pool_fragment_bytes(frag);
     if (opt_.verbose && frag > 0)
       log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
-    return true;
   };
-  if (!sync_post_decode_solve()) return false;
-  auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
-                            const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
-    exec::AllocateRequest areq;
-    areq.api = api_;
-    areq.bmodel = bm_;
-    areq.bound_model = load_bound_model_ptr;
-    areq.plan = &up;
-    areq.work = wb;
-    areq.include_lent_in_arena = include_lent;
-    // Only a prefill bind carries the live-budget query: prepare() checks its actual pass shape before touching the
-    // backend. A steady decode round was solved against the steady budgets and its fast path makes no query.
-    if (up.phase == 0) areq.budget_for_shape = budget_for_shape;
-    if (steady_decode_budgets_ && steady_decode_budgets_->device_bytes > 0) {
-      areq.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
-    }
-    areq.active_classes_mask = resource_active_classes_mask_;
-    areq.vmm_cost = resource_vmm_cost_;
-    if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-      areq.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-    }
-    areq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    return areq;
-  };
+  sync_post_decode_solve();
   if (hand_plan_) {
-    // Load-time prefill preparation: when a hand plan is active, request 0 runs that prefill plan first.
-    if (!unified_loop_available() || !load_decode_plan.ok) {
-      resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") +
-                             (load_decode_plan.error.empty() ? "no unified decode layout to return to"
-                                                             : load_decode_plan.error);
-      if (err) *err = resource_plan_error_;
-      return false;
-    }
-    {
-      decode_layout_published_ = !load_decode_plan.layers.empty();
-      plan_allocator_.seed_last_decode_keys(load_decode_plan.resident_keys);
-      const plan::WorkBatch hp_work =
-          make_unified_work_batch(hand_plan_->shape.rows, /*pos_begin=*/0, /*is_decode_round=*/false);
-      const exec::LoopContext lctx = make_unified_loop_context();
-      const plan::UnifiedPlan hp_plan = solve_load_prefill(lctx, hp_work, load_bound_model_ptr);
-      if (!hp_plan.ok || hp_plan.phase != 0) {
-        resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") +
-                               (hp_plan.error.empty() ? "hand plan solve failed" : hp_plan.error);
-        if (err) *err = resource_plan_error_;
-        return false;
-      }
-      const exec::PreparedExecution pf_prep = plan_allocator_.prepare(
-          make_base_areq(hp_plan, hp_work, /*include_lent=*/true, lctx.budget_for_shape));
-      if (!pf_prep.ok) {
-        resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") + pf_prep.error;
-        if (err) *err = resource_plan_error_;
-        return false;
-      }
-      active_resource_phase_ = 0;
-    }
-  } else if (publish_initial_decode && load_decode_plan.ok) {
+    if (!enter_hand_prefill(load_decode_plan, load_bound_model_ptr, err)) return false;
+  } else if (load_decode_plan.ok) {
     // Stage 1 lands directly in the steady decode layout whose weights were already placed in monotonic
     // shared-pool slots during place_weights (dual-copy prefix [0..D_dual) + single-copy suffix): zero default-prefill
     // relocation churn. The first real request slides the prefill watermark [0..W) on demand.
@@ -2954,13 +2827,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         plan::apply_load_ownership(*load_decode_plan.manifest, placement.dual_copy_keys, placement.single_copy_keys,
                                    &load_decode_plan.walk_plan);
       }
-      const exec::PreparedExecution prep = plan_allocator_.prepare(
-          make_base_areq(load_decode_plan, load_dec_work, /*include_lent=*/false));
-      if (!prep.ok) {
-        resource_plan_error_ = std::string("initial unified decode layout failed: ") + prep.error;
-        if (err) *err = resource_plan_error_;
-        return false;
-      }
+      const exec::PreparedExecution prep =
+          plan_allocator_.prepare(load_allocate_request(load_decode_plan, load_dec_work, load_bound_model_ptr));
+      if (!prep.ok) return *err = "initial unified decode layout failed: " + prep.error, false;
       active_resource_phase_ = 1;
       return true;
     };
@@ -2984,13 +2853,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                     double(room.shortfall) / double(1ull << 20));
         invalidate_session_bills();
         solve_load_decode();
-        if (!load_decode_plan.ok) {
-          resource_plan_error_ = load_decode_plan.error.empty() ? "unified decode layout unavailable"
-                                                                : load_decode_plan.error;
-          if (err) *err = resource_plan_error_;
-          return false;
-        }
-        if (!sync_post_decode_solve()) return false;
+        if (!load_decode_plan.ok) return *err = no_decode_layout(), false;
+        sync_post_decode_solve();
         {
           // Compact the post-gather retry decode layout strictly within its new budget (<= B2 - P_stage)
           // without retaining stale pass-1 holes in swap fragment headroom; restore on scope exit so

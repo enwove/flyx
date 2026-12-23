@@ -92,7 +92,7 @@ rule over a kind the manifest does not carry (today's prefill manifests carry no
 generated manifest carries a `graph` object: the session's `seq_size` room pays the round graphs) matches
 nothing and is allowed.
 
-At load (`Engine::publish_load_resource_manifest`), the engine walks the plan's own shape with detail on
+At load (`Engine::check_hand_plan`), the engine walks the plan's own shape with detail on
 and refuses the load if it does not fit: peak live bytes against the device budget (device total less the
 reserve floor), host-backed bytes (`WalkResult::host_bytes_needed`) against the backend's pinned capacity.
 A refusal names the peak step, what is live there (by kind and by placement), the need, the budget and the

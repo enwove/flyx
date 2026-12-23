@@ -429,24 +429,6 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before the load places a weight (phase 3, zero
-  // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
-  // `layout` (reserve): the layout the load opens its sessions with, for the K/V geometry the manifests are sized
-  // from (refresh_load_kv_geometry); null: the layout last asked, else budget_.layout.  The publish asks on
-  // budget_.layout.
-  bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
-                                 const flyx_seq_layout* layout = nullptr);
-  // pack_reads (ABI 114): the reads of the file the open was given, for the phase-2 publish's packing of the experts
-  // that open deferred (packs_experts alone); valid for the call.
-  bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true,
-                                      bool packs_experts = false,
-                                      const flyx_file_reads* pack_reads = nullptr);
-  // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
-  // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
-  // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
-  // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
-  // published from a manifest without it.
-  bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
@@ -456,11 +438,10 @@ class Engine {
   // Unified execution loop entry points (core/exec/execution_loop.h):
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
-  // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
-  // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
-  // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
+  // The load is CUDA's: its weights are packed and placed when the load publishes, and its manifests are sized from the
+  // primary session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  A host backend has its
+  // weights at open and keeps the static sizing, even where the unified loop runs on it.
   bool unified_manifest_load() const { return unified_manifest_load_; }
-  bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
@@ -487,7 +468,6 @@ class Engine {
   bool ingest_router_hits(bool is_decode, bool mid_decode = false);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
-  void clear_unified_runtime();
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate
@@ -606,9 +586,39 @@ class Engine {
 
  private:
   struct LoadResources;
+  struct LayoutReport;
+  struct HandLoad;
+  void clear_unified_runtime();
+  // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
+  // end.
+  void close_model();
+  // The backend's message for the call that just failed, `otherwise` where it gave none.
+  std::string backend_message(const char* otherwise) const {
+    const char* why = api_->last_error ? api_->last_error() : nullptr;
+    return why && *why ? why : otherwise;
+  }
   bool read_hand_plan(std::string* err);
-  bool build_load_resources(int context, const flyx_seq_layout* layout, const char* phase,
-                            LoadResources& out, std::string* err);
+  bool build_load_resources(const flyx_seq_layout& layout, const char* phase, LoadResources& out, std::string* err);
+  // Reserves the paged objects' fixed addresses for sessions of `layout` and learns the packed sizes and the VMM costs
+  // (phase 3): no weight is placed and nothing is mapped.
+  bool reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err);
+  // Solves where the weights live, places them there (phase 2) and enters the decode layout, or a hand plan's prefill
+  // pass.  pack_reads (ABI 114): the reads of the file the open was given, for the experts that open deferred; valid
+  // for the call.
+  bool publish_load_resource_manifest(const flyx_file_reads* pack_reads, std::string* err);
+  void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
+  void seed_expert_heat(const interfaces::ResourceManifest& manifest);
+  bool check_hand_plan(LoadResources* resources, HandLoad* out, std::string* err) const;
+  bool enter_hand_prefill(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* binding,
+                          std::string* err);
+  exec::AllocateRequest load_allocate_request(const plan::UnifiedPlan& plan, const plan::WorkBatch& work,
+                                              const interfaces::BoundModelTree* binding) const;
+  void log_load_decode_layout(const plan::UnifiedPlan& decode, const plan::WorkBatch& work) const;
+  // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
+  // on CUDA's load alone, asked under FLYX_PAGED_KV_OWNER on `layout` and kept as load_kv_geometry_, asked again only
+  // when the layout or the backend model changed.  Any other load asks nothing and keeps no snapshot (its manifests
+  // keep the static sizing).  false: *err says why; nothing may be reserved or published from a manifest without it.
+  bool refresh_load_kv_geometry(const flyx_seq_layout& layout, std::string* err);
   // The sessions' room after the shared workspace changed with the prefill passes (set_pass_rows): the room at load
   // less the weights' and the workspace's leases.
   void plan_update_session_room();
@@ -640,10 +650,10 @@ class Engine {
                            const SessionChange& change = {});
   bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
-  // opens a metadata-only backend skeleton (zero target weight I/O, zero LayerRing/MappedExperts),
-  // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
-  // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
-  // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
+  // opens a metadata-only backend skeleton (zero target weight I/O),
+  // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
+  // the weights still on disk, materializes all weights in a single sequential file sweep directly into their final
+  // VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and enters the decode layout (phase=1).
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
   bool load_backend(std::string* err);
@@ -651,8 +661,7 @@ class Engine {
   bool time_load_rounds(std::string* err);
   // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
-  bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
-                                std::string* err);
+  void seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest);
   void refresh_cold_layer_caps();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
@@ -681,7 +690,6 @@ class Engine {
   mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int batch_rows_ = FLYX_MAX_ROWS;
-  bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   int compute_unified_decode_round_width() const;
   uint64_t compute_decode_pool_fragment_room() const;
@@ -706,12 +714,6 @@ class Engine {
   exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
   mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
-  void clear_model_placement() {
-    resource_plan_bm_ = nullptr;
-    active_resource_phase_ = -1;
-    backend_weight_bytes_by_key_.clear();
-    load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
-  }
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
   std::unique_ptr<Grammar> grammar_;
@@ -755,21 +757,18 @@ class Engine {
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
   exec::HostKeepMonitor host_keep_{host_ledger_};
-  // Backend-measured per-granule VMM costs and active ObjectClass bitmask reported by set_resource_plan (ABI 100/103),
-  // plus last error (F-12).
+  // Backend-measured per-granule VMM costs and active ObjectClass bitmask, as the load's phases 3 and 2 reported them.
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> decode_off_gpu_keys_;
   std::unordered_set<uint64_t> session_resident_keys_;
-  // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
+  // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
-  std::string resource_plan_error_;
   bool decode_layout_published_ = false;  // has_paged_resource_plan
   mutable std::recursive_mutex resource_plan_mu_;
-  const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
 
   // Unified 2D offload planner + exact step work + compiled PlanAllocator.
@@ -793,17 +792,14 @@ class Engine {
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   std::optional<uint64_t> decode_pool_fragment_room_override_;
   bool unified_manifest_ready_ = false;
-  // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
-  // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
-  bool unified_manifest_load_ = false;
-  bool packed_experts_at_publish_ = false;
+  bool unified_manifest_load_ = false;  // unified_manifest_load()
   // This load's draft trees came on by default (Model::draft_trees_by_default), not asked for; and the decode layout it
   // solved with them left a weight off the device (plan::keeps_draft_trees), so Engine::load opens it again with
   // chains, before any weight is read.
   bool trees_by_default_ = false;
   bool trees_leave_weights_off_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
-  // that names no geometry.  Dropped whenever the backend model is closed (clear_model_placement).
+  // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;
 };
 

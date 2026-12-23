@@ -1354,7 +1354,6 @@ void test_expert_publish(const std::string& dir) {
       opt.verbose = 1;
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, stem + " " + opt.backend_options);
       require(e.unified_manifest_load() && e.unified_loop_available(), stem + ": automatic tree load");
-      require(e.packed_experts_at_publish(), stem + ": exercised the requested expert loading path");
       greedy = fresh_generate(e, make_text_req(prompt, 24, false));
       sampled = fresh_generate(e, make_text_req(prompt, 24, true));
       require(!greedy.empty() && !sampled.empty(), stem + ": both requests generated tokens");
@@ -1391,7 +1390,7 @@ void test_expert_publish(const std::string& dir) {
       opt.prefill_chunk = 32;
       opt.load_reads = reads;
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, what);
-      require(e.packed_experts_at_publish(), what + ": exercised the requested expert loading path");
+      require(e.unified_manifest_load(), what + ": exercised the requested expert loading path");
       if (reads < 0) {
         check(!e.load_reads().offered, what + ": load_reads=-1 offers no reads to the open or the publish");
       } else {
@@ -3758,7 +3757,7 @@ void test_load_reads(const std::string& dir) {
     Engine e;
     load(e, 1);
     const std::string what = c.file + (c.options.empty() ? " at full residency" : c.options);
-    require(e.unified_manifest_load() && e.packed_experts_at_publish(), what + ": unified expert publish");
+    require(e.unified_manifest_load(), what + ": unified expert publish");
     check_expert_load_reads(e, what);
     check(fresh_generate(e, greedy) == want, what + ": the mapping's greedy tokens");
   }

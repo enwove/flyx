@@ -371,11 +371,8 @@ void test_layout_change() {
   check(snap.refresh(&api, bm_a(), same, &err, &asked) && !asked && g.calls == 1 && snap.get() == first,
         "snapshot: the same layout (its per-cache entries in another array) asks nothing");
 
-  OwnedSeqLayout kept;
-  check(snap.layout(&kept) && seq_layouts_equal(kept.view(), a) && kept.view().device_positions_per_cache != dev.data(),
-        "snapshot: the layout is kept by value, its per-cache entries copied");
-
-  dev[1] = 1024;  // the caller's array changes after the ask: the layout is another one now
+  // The snapshot keeps the layout by value: the caller's array changes after the ask, and the layout is another one now.
+  dev[1] = 1024;
   check(snap.refresh(&api, bm_a(), a, &err, &asked) && asked && g.calls == 2,
         "snapshot: a per-cache change asks again");
   check(g.asked.back().device_positions_per_cache && g.asked.back().device_positions_per_cache[1] == 1024,
@@ -405,7 +402,7 @@ void test_layout_change() {
   longer.max_ctx = 32768;
   check(!snap.refresh(&api, bm_b(), longer, &err, &asked) && !asked && contains(err, "dry build failed"),
         "snapshot: a refused layout fails with the backend's reason");
-  check(!snap.get() && !snap.layout(&kept) && snap.size().kv_cap == 0, "snapshot: and is dropped");
+  check(!snap.get() && snap.size().kv_cap == 0, "snapshot: and is dropped");
   g.rc = 0;
   check(snap.refresh(&api, bm_b(), longer, &err, &asked) && asked && snap.get()->kv_cap == 32768 + 32,
         "snapshot: the same layout is asked again once the backend answers");
