@@ -379,6 +379,17 @@ void PlanAllocator::evict_lru_if_full() {
   }
 }
 
+bool PlanAllocator::keeps_every_expert() const noexcept {
+  if (!active_valid_ || active_phase_ != 1) return false;
+  bool experts = false;
+  for (const plan::LayerResidency2D& l : active_layers_) {
+    if (l.total_experts <= 0) continue;
+    if (l.resident_experts < l.total_experts) return false;
+    experts = true;
+  }
+  return experts;
+}
+
 bool PlanAllocator::has_active_decode_session(uint64_t session_id) const noexcept {
   if (!active_valid_ || active_phase_ != 1) return false;
   if (active_.key.session_id == session_id) return true;

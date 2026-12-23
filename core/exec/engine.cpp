@@ -4016,6 +4016,16 @@ void Engine::clear_active_decode_heat() {
 bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int pass_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  // A decode on a layout with every expert on the device moves none: its routes come off the counters (the next
+  // prompt's reading is its own) and shift no heat; nor do the routes a mid-decode check took in while the reply's
+  // layout lacked experts (a decode budget grows where another session lets go of memory), which left in the table
+  // would weigh in the next prompt's layout.
+  if (is_decode && plan_allocator_.keeps_every_expert()) {
+    (void)read_router_hits(/*commit=*/true);
+    const uint64_t version = expert_heat_.version();
+    expert_heat_.clear_active_decode();
+    return expert_heat_.version() != version;
+  }
   const double ingest_t0 = os::now_ms();
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {

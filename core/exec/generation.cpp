@@ -1673,6 +1673,9 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   if (max_new_ > 0 && remaining_tok < 64) return;
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
   if (unified_loop_.expert_cache_takes_every_miss()) return;  // (no router reads)
+  // A layout with every expert on the device has none to bring in: no route counts read (a copy and a wait each layer)
+  // and no candidate layout solved (some 20 ms of host time on a 40-layer MoE) between its rounds.
+  if (e_->plan_allocator().keeps_every_expert()) return;
   const int total_rounds = result_.usage.rounds;
   const auto prefix = std::exchange(previous_routes_, e_->sample_decode_routes(total_rounds));
   if (prefix.hits.empty() || previous_routes_.hits.empty()) return;
