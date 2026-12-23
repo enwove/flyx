@@ -27,6 +27,7 @@ struct KvReadConfig {
   int64_t ram = -1;
   int method = FLYX_KV_READ_ALL, method_arg = 0;
   int strata_from = FLYX_STRATA_INHERIT;
+  int copy_host = 0;  // the copies past copy_gpu a session with positions in host memory keeps there (sized at load)
   std::optional<interfaces::KvIndexerSpec> indexer;
 
   flyx_seq_layout layout(int ctx) const {
@@ -36,6 +37,7 @@ struct KvReadConfig {
     sl.method = method;
     sl.method_arg = method_arg;
     sl.strata_from = method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, strata_from);
+    if (sl.device_positions < ctx) sl.copy_host = copy_host;
     return sl;
   }
 

@@ -17,9 +17,11 @@ removed.
 1. Open the backend skeleton and obtain its row limits. Reserve virtual addresses and measure packed
    object sizes (phase 3). This step does not read the weight payload into its final placement.
 2. Budget device and host memory for weights, workspace and session state. An explicit `--ctx N`
-   must fit. With no length or `--ctx max`, find the largest feasible context for one active session,
-   bounded by the training length when known and the engine limit of 16,777,216 tokens. The search
-   uses the session layout and memory budgets before the weight sweep.
+   must fit. With no length or `--ctx max`, find the largest feasible context for one active session
+   (to 1/4096 of its length), bounded by the training length when known and the engine limit of
+   16,777,216 tokens. The search (`Engine::settle_context`) uses the session layout and memory budgets
+   before the weight sweep, and runs again on the budgets the sweep left where the context no longer fits
+   them.
 3. Choose the initial weight placement using the decode layout and the available host and device memory.
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
