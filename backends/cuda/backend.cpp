@@ -940,6 +940,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("mtp_sink", &KernelOptions::mtp_sink),
       kernel_flag_opt("mtp_ring", &KernelOptions::mtp_ring),
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
+      kernel_flag_opt("kept_taps", &KernelOptions::kept_taps),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
@@ -1415,6 +1416,7 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
     if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
   }
   m->head_once_rows = head_wide_rows(m);
+  m->kept_tap_rows = m->opt.kernels.kept_taps && m->drafters.dflash_block() >= 0 ? 4 * m->wide_rows : 0;
 }
 
 static void advance_placement_epoch(flyx_bmodel& model) {
@@ -2062,6 +2064,13 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   try {
     paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
+    // A prefill plan may stream the block drafter's weights its context step reads, which have no device pages
+    // outside that plan's steps: the rows every sequence kept (flyx_seq::KeptTaps) settle first, on the decode
+    // layout's weights, and the drain below waits for them.  A prefill pass then has none to settle.
+    if (!is_decode && m->kept_tap_rows > 0) {
+      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+      for (flyx_seq* seq : m->active_seqs) settle_kept(seq);
+    }
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
     if (paged::has_paged_weights(m) &&

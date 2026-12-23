@@ -246,7 +246,11 @@ class Scheduler {
   std::unique_ptr<Engine> engine_;
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;  // kept across idle unload for count_tokens()
   std::atomic<bool> has_vision_{false};
+  // The engine's round prices the batches are planned by, as of the engine's round_prices_epoch() (a move of the
+  // drafters' layout installs others).
   BatchCostModel batch_cost_;
+  uint64_t batch_cost_epoch_ = 0;
+  void build_batch_cost();
   mutable std::shared_mutex engine_mu_;
   std::shared_ptr<Telemetry> telemetry_;
   double load_s_ = 0;   // the last load took

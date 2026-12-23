@@ -682,6 +682,8 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
 }
 
 // Batched DFlash2 context update: shares b.fc and b.ctx across all bp.rows rows (same bits as solo draft_context()).
+// A sequence that keeps its taps (flyx_seq::KeptTaps) comes with none kept (launch_batch: settle_kept), and has the
+// step's rows up to its position after.
 void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
   const RowView& v = bp.v;
   const int H = b.hidden, R = bp.rows, F = b.n_taps * b.target_hidden;
@@ -693,6 +695,7 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
     const KvBuf& kv = ps.s->kv[size_t(b.kv)];
     draft_ctx_kv(ps.v.b.ckv, ps.v.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, ps.rows,
                  ps.s->P, kPosStart, true, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+    if (ps.s->kept_taps.taps) kept_context_end(ps.s->P, 0, st);
   }
 }
 

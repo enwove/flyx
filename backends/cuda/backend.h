@@ -205,6 +205,7 @@ inline void destroy_side(SideStream& s) {
 //                         for: none, then its first mtp_sink=N exactly, 64);
 //                         mtp_ring=0: its cache a slot a position, not a ring (tests)
 //                         dflash_ring=0: a sliding-window DFlash2 cache flat, not a ring (tests)
+//                         kept_taps=0: every round runs its block drafter's context step (flyx_seq::KeptTaps; tests)
 //   qsa_host=auto|0|1     a QSA layer's K/V in host memory, its selected groups read through a device cache
 //                         (auto: where the layout puts positions in host memory, the cache as large as its device
 //                         positions); ablations: qsa_slots=N the cache's groups (at least 8 x the layer's kept
@@ -1172,6 +1173,9 @@ struct flyx_bmodel : ModelAllocations {
   // lie in the lead sequence's row buffers, and every sequence chooses among its rows of the lead's logits),
   // FLYX_MAX_ROWS under wide=auto, on a stack of a shared round and where the model has what only a stack runs.
   int batch_rows = FLYX_MAX_ROWS;
+  // The rows of taps a sequence keeps for its block drafter's context step (flyx_seq::KeptTaps; settle_rows): four
+  // of the widest rounds, 0 where the model has no block drafter or kept_taps=0.
+  int kept_tap_rows = 0;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
@@ -1561,6 +1565,21 @@ struct flyx_seq {
 
   // The step and block drafters' scratch (drafter_family.h), each null where the model has no such drafter.
   flyx::cuda::SeqDrafterState drafter;
+  // A block drafter's (DFlash2's, DSpine's) context step reads a row's taps alone, so a round need not run it: a
+  // round of the sequence's own keeps its rows' taps instead (draft_context), and a round that drafts from the block
+  // first runs the step on the last FLYX_MAX_ROWS positions (kept_context, in its graph), the rows before them ahead
+  // of it (settle_kept), as a round that does not draft does on every row waiting where its rows would overrun the
+  // taps kept.  So does a call that reads or copies the drafter's cache or runs the step itself (a prompt pass, a
+  // checkpoint, a round of several sequences), and the publish of a prefill plan, for every sequence (its weights may
+  // have no pages outside its steps).  The K and V rows are the bits the step writes a round at a time (a row's bits
+  // whatever rows run beside it).  P->context_end: the position below which the step ran.
+  struct KeptTaps {
+    // [flyx_bmodel::kept_tap_rows][the block's n_taps * target_hidden]: position p's taps at row p % kept_tap_rows.
+    float* taps = nullptr;
+    // The rows of the rounds launched since the step last ran: at least the positions waiting, P->context_end to
+    // P->position (a rewind lowers those, not this bound, which a settle or a restore sets again).
+    int span = 0;
+  } kept_taps;
   int* oracle = nullptr;
   int oracle_cap = 0;
   // gen.drafts: written where the oracle is read, through a ring of pinned
@@ -2336,6 +2355,11 @@ struct Pass {
   const int32_t* pos_3d = nullptr;
   const int32_t* mtp_pos_3d = nullptr;
   RowView v{};           // the rows it works on (rows_of(s) for a sequence's own pass)
+  // A round of a sequence that keeps its taps (flyx_seq::KeptTaps): its context step keeps its rows' taps, and it
+  // first runs the step on the kept rows of the last kept_chunks * FLYX_MAX_ROWS positions (a round that drafts from
+  // the block: one chunk; settle_kept: those it gives).
+  bool keeps_taps = false;
+  int kept_chunks = 0;
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
@@ -2408,6 +2432,11 @@ void forward_target(const Pass& ps, int copy_prefix = 0);
 void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
 void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
 void draft_step_range(const Pass& ps, int start, int end);
+// The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks), but
+// the last `leave` positions, in the pass's row buffers before its own rows fill them; settle_kept: every such row
+// but the last `leave`, out of a round.
+void kept_context(const Pass& ps, int leave = 0);
+void settle_kept(flyx_seq* s, int leave = 0);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);

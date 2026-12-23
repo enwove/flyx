@@ -448,6 +448,9 @@ class WeightBlock {
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
+  // drafter_weights only: a round's context step of this part may wait for a later round that drafts
+  // (ResourceObject::context_may_wait).
+  bool context_may_wait = false;
   // drafter_weights only: the drafter's prefill context step reads the target's head_weights object (head.norm in
   // plain non-HC MTP context and kv-shared MTP context), so StepKind::drafter_context adds a read of head_weights.
   bool context_reads_target_head = false;

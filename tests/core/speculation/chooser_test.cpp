@@ -2612,5 +2612,23 @@ int main() {
     check(probed_again, "releasing unlearned/unemitted in-flight probes does not lock out a drafter");
   }
 
+  // What a decode layout's rounds are rated by (SpecController::layout_tokens): the guess before the engine's sessions
+  // saw any, then what they saw, below the guess too.
+  {
+    SharedTokens fresh, accepting, rejecting;
+    const double guess = SpecController::layout_tokens(fresh, 0, 15);
+    for (int k = 0; k < 4000; ++k) {
+      accepting.add_accepted(0, 15, 15);
+      rejecting.add_accepted(0, 15, 0);
+    }
+    const double high = SpecController::layout_tokens(accepting, 0, 15),
+                 low = SpecController::layout_tokens(rejecting, 0, 15);
+    check(SpecController::layout_tokens(fresh, -1, 15) == 1.0 && SpecController::layout_tokens(fresh, 0, 0) == 1.0,
+          "layout tokens: plain decoding gives one");
+    check(guess > 2.0 && guess < 8.0 && high > 15.0 && low < 1.1,
+          "layout tokens: the guess (" + std::to_string(guess) + "), every draft accepted (" + std::to_string(high) +
+              "), none (" + std::to_string(low) + ")");
+  }
+
   return flyx::test::finish("chooser_test");
 }

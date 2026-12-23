@@ -5666,6 +5666,10 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   const int H = b.hidden, R = ps.rows, F = b.n_taps * b.target_hidden;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  if (ps.keeps_taps) {  // the step runs on them later (kept_context_rows)
+    keep_taps(rv.b.feats + b.feats_offset, rv.ld_feats, F, R, s->P, s->kept_taps.taps, s->m->kept_tap_rows, st);
+    return;
+  }
   const PagedRowState* paged =
       !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty() ? ps.res->paged_rows : nullptr;
   // The pass's rows the context runs on, [first, R): a paged tap window's (the taps hold none before it), and of a
@@ -5711,6 +5715,25 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
                ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
 }
 
+
+void kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave) {
+  const RowView& rv = ps.v;
+  auto* s = ps.s;
+  const KvBuf& kv = s->kv[size_t(b.kv)];
+  const int H = b.hidden, F = b.n_taps * b.target_hidden, n = FLYX_MAX_ROWS;
+  cudaStream_t st = rv.L.st;
+  float* taps = rv.b.feats + b.feats_offset;
+  // A chunk: the rows of positions P->position - back + [0, n), as a round of n rows runs its context step on them.
+  for (int back = leave + ps.kept_chunks * n; back > leave; back -= n) {
+    kept_taps_rows(s->kept_taps.taps, s->m->kept_tap_rows, F, s->P, back, n, taps, rv.ld_feats, st);
+    gemm(taps, rv.ld_feats, b.fc, H, F, rv.b.cx, H, n, false, rv.L);
+    norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, rv.L, fused);
+    shift_params(s->P, s->P_shift, -back, st);
+    draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, s->P_shift,
+                 kPosKept, false, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+  }
+  kept_context_end(s->P, leave, st);
+}
 
 void compact_path(const Pass& ps) {
   const RowView& rv = ps.v;

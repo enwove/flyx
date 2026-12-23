@@ -262,6 +262,11 @@ class SpecController {
   double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
   // Tokens round i is expected to give (a tree: its trunk's and its branches').
   double round_tokens(size_t round, bool drafter_estimate = false) const;
+  // Tokens a chain of `width` drafts of `drafter` gives by the engine's sessions' acceptance (SharedTokens), each
+  // position's guess counting as kGuessRounds rounds: what a decode layout's rounds are rated by
+  // (Engine::choose_draft_layout).  Unlike a session's start, not raised to the guess: a layout is chosen by what
+  // the sessions saw, the probes that keep it honest are each session's own (kRetryShare).
+  static double layout_tokens(const SharedTokens& shared, int drafter, int width);
   // Round i's cost at a context of `context` tokens: the cost model's (reset's `costs`), else the load's; kLeastMs at
   // least (the rates divide by it).
   static constexpr double kLeastMs = 1e-3;

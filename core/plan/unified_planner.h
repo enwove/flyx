@@ -64,6 +64,15 @@ struct WorkBatch {
   std::optional<interfaces::KvIndexerSpec> kv_indexer;  // indexer-agnostic parameters (nullopt -> generic defaults)
   std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
   bool speculation = false;
+  // Of the decode rounds, the share that draft (draft_steps steps of a drafter each: a block drafter's one pass, a
+  // sequential drafter's step a draft): what the drafter's weights its draft step alone reads save a round held on the
+  // device.  Its context step runs every round, a plain one too (ResourceObject::read_by_context), but where the
+  // backend keeps a round's taps for a later round (context_kept_rows > 0, flyx_backend_abilities): a part whose
+  // context may wait (ResourceObject::context_may_wait) is read by the rounds that draft, and by one of the others
+  // in context_kept_rows rows.
+  double draft_share = 1.0;
+  int draft_steps = 1;
+  int context_kept_rows = 0;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
   bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_hybrid=1)
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
@@ -321,6 +330,16 @@ uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, 
                                   const HandPlanShape& shape, int phase, uint32_t active_classes_mask,
                                   bool kv_indexed = false);
 
+// A decode layout's publish invalidates every captured round graph (plain, adaptive, fixed draft widths, lookup) and
+// resets the round costs and stoppers' observations: the recapture and re-probe latency past the timed plan and bind.
+inline constexpr double kLayoutGraphRecaptureMs = 25.0;
+
+// What publishing decode layout `to` in place of `from` costs before its first round, its solve aside: the weights `to`
+// holds on the device that `from` does not, copied from where `from` keeps them in host memory (each weight either
+// leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, and the
+// graphs' recapture.  Both carry their manifests.
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds);
+
 // Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
   int added_experts = 0;
@@ -429,6 +448,9 @@ class UnifiedPlanner {
     uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
     bool prev_kv_indexed = false;
     bool speculation = false;
+    double draft_share = 1.0;    // WorkBatch::draft_share
+    int draft_steps = 1;         // WorkBatch::draft_steps
+    int context_kept_rows = 0;   // WorkBatch::context_kept_rows
     bool allow_host_compute = false;
     bool force_host_compute = false;
     bool host_tiers_fixed = false;
