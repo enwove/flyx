@@ -597,7 +597,9 @@ bool Generation::prefill() {
     in.score = &score_spec;
   }
   const bool sample = pass.last && !req_.prefill_only && !req_.score;
+  if (unified_active_ && !pass.last) compile_next_pass_ahead();
   const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+  if (unified_active_) unified_loop_.join_ahead();
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, is_oom_rc(rc));
   if (pass.last && req_.score) {
@@ -1883,6 +1885,15 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
     return adopt(prep.allocated);
   }
+}
+
+void Generation::compile_next_pass_ahead() {
+  const plan::PrefillPassSchedule& sched = prefill_schedule_;
+  plan::PrefillPassCursor at = sched.cursor;
+  plan::PrefillPass next;
+  if (!sched.split || !sched.split->next(&at, &next)) return;
+  unified_loop_.compile_prefill_pass_ahead(unified_work_batch(next.rows, next.pos, false), unified_prefill_plan_, next,
+                                           *sched.split);
 }
 
 void Generation::end_prefill_timing() {

@@ -28,9 +28,14 @@
 // rows), whose K/V spans hold every position the passes before it read (ManifestRequest::prompt_begin: a sliding
 // window's earlier rows too).  That bind is refused, and the pass binds its own manifest, where a K/V or state object
 // of it stays off the device, where it is over the live budgets, or where its K/V does not fit beside the pool the
-// decode left (no slot moves for it); sizes alone decide, and the prompt's later passes of that width are not tried
-// again.  Otherwise the prompt's passes of that width hit the fast path: the first maps the K/V of them all, the others
-// compile, publish and map nothing.
+// decode left (no slot moves for it); sizes alone decide, and the prompt's later passes of that width do not try it
+// again (the last refusal stands until the session's next prompt).  Otherwise the prompt's passes of that width hit
+// the fast path: the first maps the K/V of them all, the others compile, publish and map nothing.
+//
+// A prefill pass's compile can run while the pass before it is on the device (compile_ahead): on a thread of its own,
+// from the request and this allocator as they stand, calling no backend.  The pass's prepare takes what was compiled
+// ahead only where it compiles that very bind (the same CompileKey, device limit and epoch) and compiles its own
+// otherwise, so a bind never depends on whether, or when, it was compiled ahead.
 #pragma once
 
 #include <atomic>
@@ -40,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -72,6 +78,9 @@ struct AllocateRequest {
   // The MLPs the CPU can run (PlanRequest::dense_cpu_fits; null: none): a decode plan's dense ring is sized by them.
   const std::vector<plan::DenseCpuFit>* dense_cpu_fits = nullptr;
   plan::BuildManifestForRequestFn build_manifest;
+  // build_manifest's manifest where it needs no backend call, which compile_ahead's thread never makes; nullopt where
+  // it would.  Unset: nothing is compiled ahead.
+  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
   // is not the planner's own is checked against them before the backend is touched. A callback that returns nullopt
@@ -132,6 +141,11 @@ struct PreparedExecution {
 
 class PlanAllocator {
  public:
+  PlanAllocator() = default;
+  ~PlanAllocator() { join_ahead(); }
+  PlanAllocator(const PlanAllocator&) = delete;
+  PlanAllocator& operator=(const PlanAllocator&) = delete;
+
   // Prepare the backend for `req.plan`:
   //   - Fast path: the bound state already is this request's compiled plan -> returns immediately (0 compile/moves);
   //     a prefill pass's peaks are re-checked against the live budgets first (a decode round's never are).
@@ -140,6 +154,19 @@ class PlanAllocator {
   //     through api->set_resource_plan. Any refusal before that call is PrepareFailure::rejected.
   //   - A prefill pass of a prompt longer than it tries the prompt's shared manifest first (file comment).
   PreparedExecution prepare(const AllocateRequest& req);
+  // A new prompt of the session tries its shared bind against the budgets and pool it meets: the refusal remembered
+  // from the session's last prompt is dropped.
+  void forget_refused_share(uint64_t session_id) {
+    if (refused_share_ && refused_share_->session_id == session_id) refused_share_.reset();
+  }
+
+  // Starts compiling, on a thread of its own, the binds prepare(req) would compile now (a prefill pass's, while the
+  // pass before it runs: file comment), and returns.  Until join_ahead() the caller changes nothing that thread reads:
+  // it calls nothing else here, and keeps what serializes prepares.  Nothing is compiled for a request that is not a
+  // prefill pass with a resource plan and build_manifest_ahead, or that the fast path or the cache serves.
+  void compile_ahead(const AllocateRequest& req);
+  // Waits for compile_ahead's thread, as prepare and clear do.  What it compiled serves only the next prepare.
+  void join_ahead();
 
   // Zero-publish, allocation-free check for an already-active phase=1 decode plan (matches_active). Returns true and
   // fills *out (ok=true, already_active=true) when the bound state already matches `req`; returns false with no side
@@ -250,6 +277,8 @@ class PlanAllocator {
   uint64_t compile_cache_hits() const { return compile_hits_; }
   uint64_t compile_cache_misses() const { return compile_misses_; }
   uint64_t fast_path_skips() const { return fast_path_skips_; }
+  // Compiles a prepare took from compile_ahead (each also counted a cache miss).
+  uint64_t ahead_hits() const { return ahead_hits_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
   uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
 
@@ -321,6 +350,12 @@ class PlanAllocator {
   };
 
   static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
+  // The key a position-invariant entry is stored and bound under: every position's, a prompt's shared bind's too.
+  static CompileKey any_position(CompileKey k) {
+    k.pos_begin = kAnyPos;
+    k.prompt_begin = -1;
+    return k;
+  }
   static constexpr size_t kCompileCacheCap = 64;
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
@@ -329,6 +364,18 @@ class PlanAllocator {
   // `prefetched`: a prefill pass's live budgets, queried once by prepare().
   PreparedExecution prepare_on(const AllocateRequest& req, const std::optional<plan::PrefillBudgets>* prefetched,
                                bool shared);
+  // What a compile of a bind the cache does not hold made of it.
+  enum class Compile : uint8_t {
+    entry,            // `compiled`
+    refused,          // rejected before the backend: out.failure and out.error
+    nothing_to_bind,  // an empty manifest: out.ok and out.already_active
+    needs_backend,    // ahead: the manifest needs a backend call (build_manifest_ahead gave none)
+  };
+  // prepare_on's compile of `mr` (keyed `ckey`) under the device limit `limit` and its decode `room`; `ahead`: on
+  // compile_ahead's thread, building the manifest with build_manifest_ahead.  Reads this allocator, changes nothing.
+  Compile compile(const AllocateRequest& req, const interfaces::ManifestRequest& mr, const CompileKey& ckey,
+                  uint64_t limit, uint64_t room, uint64_t carried_bytes, bool shared, bool ahead,
+                  CompiledEntry& compiled, PreparedExecution& out) const;
   bool matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const;
   bool is_active_cache_key(const CompileKey& k) const noexcept;
   void evict_lru_if_full();
@@ -340,10 +387,16 @@ class PlanAllocator {
                                 const std::optional<plan::PrefillBudgets>* prefetched = nullptr);
 
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
+  // The compiled bind of `key`: its position-invariant entry, else its own; cache_.end() where there is none.
+  decltype(cache_)::iterator find_compiled(const CompileKey& key) {
+    const auto it = cache_.find(any_position(key));
+    return it != cache_.end() ? it : cache_.find(key);
+  }
   // make_key's geometry identities (make_key is const; the interner only memoizes).
   mutable plan::KvGeometryInterner kv_geometries_;
   // The last shared bind refused (K/V or state off the device, over the live budgets, or no room beside the pool), by
-  // the manifest it was: the prompt's later passes of its rows bind their own manifests without compiling it again.
+  // the manifest it was: its prompt's later passes of its rows bind their own manifests without compiling it again,
+  // until another is refused or the session's next prompt (forget_refused_share).
   struct SharedBind {
     uint64_t session_id = 0;
     int64_t prompt_begin = -1;
@@ -352,6 +405,44 @@ class PlanAllocator {
     bool operator==(const SharedBind&) const = default;
   };
   std::optional<SharedBind> refused_share_;
+  static SharedBind shared_bind_of(const interfaces::ManifestRequest& mr) {
+    return {mr.session_id, mr.prompt_begin, mr.pos_begin, mr.rows};
+  }
+  // The manifest request of the prompt's shared bind prepare(req) tries first: none where the pass shares no bind
+  // (shares_prompt_bind) or where that bind is the one last refused.
+  std::optional<interfaces::ManifestRequest> shared_request(const AllocateRequest& req,
+                                                            const plan::UnifiedPlan& p) const;
+
+  // compile_ahead: what its thread compiles (the request, with each job's manifest request built on the caller's
+  // thread), and what it compiled, for the compile of the same key under the same device limit at the same epoch.
+  struct AheadJob {
+    interfaces::ManifestRequest mr;
+    CompileKey key;
+    bool shared = false;
+  };
+  struct AheadWork {
+    AllocateRequest req;
+    uint64_t carried_bytes = 0;
+    uint64_t limit = 0;
+    uint64_t epoch = 0;
+    std::vector<AheadJob> jobs;  // the prompt's shared bind then the pass's own, or one of them
+  };
+  struct CompiledAhead {
+    CompileKey key;
+    uint64_t limit = 0;
+    uint64_t epoch = 0;
+    bool refused = false;
+    CompiledEntry entry;
+    PrepareFailure failure = PrepareFailure::none;
+    std::string error;
+  };
+  void run_ahead(const AheadWork& work);
+  // The compile compile_ahead made for this one (taken once); nullopt: none.
+  std::optional<Compile> take_ahead(const CompileKey& key, uint64_t limit, CompiledEntry& compiled,
+                                    PreparedExecution& out);
+  std::thread ahead_thread_;
+  std::vector<CompiledAhead> ahead_;  // written by ahead_thread_ until joined
+  uint64_t ahead_hits_ = 0;
 
   // Bound state (valid only while active_valid_).
   bool active_valid_ = false;

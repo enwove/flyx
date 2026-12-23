@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -484,7 +485,14 @@ class Engine {
   // weights at open and keeps the static sizing, even where the unified loop runs on it.
   bool unified_manifest_load() const { return unified_manifest_load_; }
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
-  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
+  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
+    return adjusted_manifest(req, nullptr);
+  }
+  // build_adjusted_manifest's manifest where every workspace floor it needs was quoted before
+  // (prefill_workspace_minimum asked once a load), so that no backend call is made; nullopt where one was not.  Any
+  // thread, while the load stands.
+  std::optional<interfaces::ResourceManifest> build_adjusted_manifest_quoted(
+      const interfaces::ManifestRequest& req) const;
   bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes over the model's routed
@@ -641,6 +649,9 @@ class Engine {
   struct PlacedWeights;
   struct LoadRoom;
   void clear_unified_runtime();
+  // The model's manifest for `req` with the backend's workspace floors and packed weight sizes; `unquoted` set: a floor
+  // not quoted before is not asked, and *unquoted says one was missing.
+  interfaces::ResourceManifest adjusted_manifest(const interfaces::ManifestRequest& req, bool* unquoted) const;
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
   void close_model();
@@ -968,6 +979,10 @@ class Engine {
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
+  // The backend's prefill workspace floors by (rows, enclosing rows, step kind): pure host answers from what the load
+  // settled, asked once a load (build_adjusted_manifest).
+  mutable std::mutex workspace_floors_mu_;
+  mutable std::map<std::tuple<int32_t, int32_t, int32_t>, uint64_t> workspace_floors_;
   bool decode_layout_published_ = false;  // has_paged_resource_plan
   mutable std::recursive_mutex resource_plan_mu_;
   int active_resource_phase_ = -1;
