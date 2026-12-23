@@ -230,10 +230,56 @@ void test_pageable_ws_lock_budget() {
 #endif
 }
 
+// Linux's memory files as a pod (cgroup v2 limit of 175 GiB on a 1.5 TB machine) and a plain machine give them.
+void test_linux_memory_sample() {
+  using flyx::cuda::LinuxMemoryFiles;
+  using flyx::cuda::linux_memory_sample;
+  constexpr uint64_t kGiB = uint64_t(1) << 30;
+  const std::string meminfo =
+      "MemTotal:       1584398336 kB\nMemFree:        415236096 kB\nMemAvailable:   1156579328 kB\n"
+      "Buffers:          123456 kB\n";
+  const std::string status = "Name:\tflyx\nVmPeak:\t  999 kB\nVmRSS:\t 1048576 kB\nRssAnon:\t  524288 kB\n";
+
+  LinuxMemoryFiles pod;
+  pod.cgroup_max = "187999997952\n";
+  pod.cgroup_current = std::to_string(180 * kGiB) + "\n";
+  pod.cgroup_stat = "anon " + std::to_string(170 * kGiB) + "\nfile " + std::to_string(10 * kGiB) +
+                    "\ninactive_anon 0\nactive_anon " + std::to_string(170 * kGiB) + "\ninactive_file " +
+                    std::to_string(6 * kGiB) + "\nactive_file " + std::to_string(4 * kGiB) + "\n";
+  pod.meminfo = meminfo;
+  pod.self_status = status;
+  const auto in_pod = linux_memory_sample(pod);
+  check(in_pod.total_phys_bytes == 187999997952ull, "a cgroup's limit below the RAM is the total");
+  check(in_pod.avail_phys_bytes == 187999997952ull - 170 * kGiB,
+        "the cgroup's room: its limit less what it holds, its page cache counted free");
+  check(in_pod.working_set_bytes == 1024 * 1024 * 1024ull && in_pod.private_bytes == 512 * 1024 * 1024ull,
+        "VmRSS and RssAnon in kB");
+
+  LinuxMemoryFiles full = pod;
+  full.cgroup_current = std::to_string(190 * kGiB) + "\n";  // more than the limit with the cache: no room
+  full.cgroup_stat = "active_file 0\ninactive_file 0\n";
+  check(linux_memory_sample(full).avail_phys_bytes == 0, "a cgroup at its limit has no room");
+
+  LinuxMemoryFiles machine = pod;
+  machine.cgroup_max = "max\n";
+  const auto plain = linux_memory_sample(machine);
+  check(plain.total_phys_bytes == 1584398336ull * 1024 && plain.avail_phys_bytes == 1156579328ull * 1024,
+        "no cgroup limit: MemTotal and MemAvailable");
+
+  LinuxMemoryFiles wide = pod;
+  wide.cgroup_max = std::to_string(4096 * kGiB) + "\n";  // a limit above the RAM does not bind
+  check(linux_memory_sample(wide).total_phys_bytes == 1584398336ull * 1024, "a limit above the RAM is not the total");
+
+  const auto nothing = linux_memory_sample(LinuxMemoryFiles{});
+  check(nothing.total_phys_bytes == 0 && nothing.avail_phys_bytes == 0 && nothing.working_set_bytes == 0,
+        "nothing read, nothing known");
+}
+
 }  // namespace
 
 int main() {
   test_pageable_ws_lock_budget();
+  test_linux_memory_sample();
   const auto path =
       std::filesystem::temp_directory_path() / ("flyx-working-set-" + std::to_string(flyx::os::process_id()) + ".bin");
   test_mapping(path);

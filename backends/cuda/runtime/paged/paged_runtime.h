@@ -448,6 +448,7 @@ class PagedRuntime {
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   size_t simulated_peak_dev_bytes_ = 0;
   size_t reserved_host_pool_bytes_ = 0;
+  size_t published_host_peak_bytes_ = 0;  // the largest pinned + pageable peak of a plan published since the load
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;

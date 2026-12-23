@@ -10950,6 +10950,26 @@ void test_prefill_warm_trim_target_wddm_pressure() {
   EXPECT(prefill_warm_trim_target(created, lent, 100 * kMiB, lent, kGran, 0, 768 * kMiB) == 0);
 }
 
+// Short of host RAM, a decode publish keeps the idle pinned granules a long prompt's evicted weights had, up to the
+// host footprint a published plan reached, so the next prompt copies its evicted weights into backed granules.
+// Flash MXFP4 on an RTX PRO 6000 (175 GiB cgroup), a decode after a 6K prompt: the prompt's plan peaked at 124.4 GB
+// pinned + 48.1 GB pageable, the decode's at 108.5 + 42.1 GB, and the 9.1 GB its weights left idle stay.
+void test_ram_short_publish_keeps_idle_pinned_within_published_peak() {
+  constexpr uint64_t kMB = 1000 * 1000;
+  const uint64_t prompt_peak = 124384 * kMB + 48119 * kMB;
+  const uint64_t decode_peak = 108462 * kMB + 42101 * kMB;
+  const size_t idle = size_t(9146 * kMB);
+  const size_t kept = ram_short_idle_pinned_keep(/*need_idle=*/0, decode_peak, prompt_peak);
+  EXPECT(kept >= idle);
+  EXPECT(kept == size_t(prompt_peak - decode_peak));
+  // The plan's own need is kept whatever the footprint.
+  EXPECT(ram_short_idle_pinned_keep(size_t(30000 * kMB), decode_peak, prompt_peak) == size_t(30000 * kMB));
+  // A plan as large as any published keeps its own need only, and so does a plan of unknown peaks.
+  EXPECT(ram_short_idle_pinned_keep(size_t(5 * kMB), prompt_peak, prompt_peak) == size_t(5 * kMB));
+  EXPECT(ram_short_idle_pinned_keep(size_t(5 * kMB), 0, prompt_peak) == size_t(5 * kMB));
+  EXPECT(ram_short_idle_pinned_keep(0, decode_peak, 0) == 0);
+}
+
 // Phase R2: verify ObjectTable O(1) owner/key/backed-VA indexes, O(log N) find_device_address parity against
 // linear scan (pool-resident + fixed-VA + grow_device_va), zero-allocation resolve_arena_span (single, multi-span
 // out-of-order, gap, conflicting linear bases), collapsed HostTier state, and sparse release_host_granule_range
@@ -11682,6 +11702,8 @@ int main() {
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
+  run("test_ram_short_publish_keeps_idle_pinned_within_published_peak",
+      test_ram_short_publish_keeps_idle_pinned_within_published_peak);
   run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
   run("test_object_table_weight_changes_and_totals", test_object_table_weight_changes_and_totals);
