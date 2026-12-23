@@ -2,7 +2,11 @@
 
 Each section is one model, each table one workload: a row for every GPU, a column for every engine. A cell is that
 engine at its best on that GPU. For llama.cpp, SGLang and Basalt that is the fastest of the settings tried by hand
-([below](#settings-of-each-cell)); flyx picks its own with `--auto`, which is on by default.
+([below](#settings-of-each-cell)); flyx picks its own with `--auto`, which is on by default, at either of its levels
+([models.md](models.md#automatic-settings---auto)): `default` loses precision only where it was measured to cost
+nothing noticeable on that model at that length, `aggressive` also where it costs a little (a KL of at most 0.03).
+Where both levels take the same setup, the two flyx cells are one measurement. A cell marked pending is still being
+measured.
 
 "Fastest" means the whole request done soonest: the wait for the first token, plus 512 new tokens at the decode speed.
 The fastest engine of a row is in bold. A dash means the engine cannot hold the model and the prompt on that GPU.
@@ -15,12 +19,12 @@ Basalt runs only on Blackwell GPUs (sm_120), so it has a dash on the RTX 4090 an
 A prompt of 260,000 tokens of C++ source, then 512 new tokens of Python, greedy. Each cell is the time to the first
 token, then the decode speed in tokens a second.
 
-| GPU | flyx `--auto` | llama.cpp | SGLang | Basalt |
-|---|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 71 s, 146 tok/s | 132 s, 38 tok/s | 114 s, 63 tok/s | **50 s, 193 tok/s** |
-| RTX 4090 (24 GB) | **165 s, 104 tok/s** | 184 s, 62 tok/s | - | - |
-| RTX 3090 (24 GB) | **384 s, 55 tok/s** | 386 s, 15 tok/s | - | - |
-| RTX 5080 (16 GB) | **197 s, 32 tok/s** | 334 s, 18 tok/s | - | - |
+| GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 (32 GB) | 71 s, 146 tok/s | pending | 132 s, 38 tok/s | 114 s, 63 tok/s | **50 s, 193 tok/s** |
+| RTX 4090 (24 GB) | **165 s, 104 tok/s** | pending | 184 s, 62 tok/s | - | - |
+| RTX 3090 (24 GB) | **384 s, 55 tok/s** | pending | 386 s, 15 tok/s | - | - |
+| RTX 5080 (16 GB) | **197 s, 32 tok/s** | pending | 334 s, 18 tok/s | - | - |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -62,12 +66,12 @@ basalt --serve --model Qwen3.8-27B-QUASAR-NVFP4.basalt --max-context 262144 --kv
 
 The same request, its source text cut to 260,000 of this model's tokens.
 
-| GPU | flyx `--auto` | llama.cpp | SGLang | Basalt |
-|---|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 11 s, 600 tok/s | 44 s, 146 tok/s | 13 s, 431 tok/s | **8 s, 831 tok/s** |
-| RTX 4090 (24 GB) | **24 s, 202 tok/s** | 58 s, 104 tok/s | - | - |
-| RTX 3090 (24 GB) | **59 s, 169 tok/s** | 91 s, 75 tok/s | - | - |
-| RTX 5080 (16 GB) | 28 s, 238 tok/s | 66 s, 92 tok/s | - | **22 s, 156 tok/s** |
+| GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 (32 GB) | 11 s, 600 tok/s | 11 s, 600 tok/s | 44 s, 146 tok/s | 13 s, 431 tok/s | **8 s, 831 tok/s** |
+| RTX 4090 (24 GB) | **24 s, 202 tok/s** | **24 s, 202 tok/s** | 58 s, 104 tok/s | - | - |
+| RTX 3090 (24 GB) | **59 s, 169 tok/s** | **59 s, 169 tok/s** | 91 s, 75 tok/s | - | - |
+| RTX 5080 (16 GB) | 28 s, 238 tok/s | 28 s, 238 tok/s | 66 s, 92 tok/s | - | **22 s, 156 tok/s** |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -114,12 +118,12 @@ basalt --serve --model Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --max-context 2621
 
 The same request, its source text cut to 260,000 of this model's tokens.
 
-| GPU | flyx `--auto` | llama.cpp | SGLang | Basalt |
-|---|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **31 s, 251 tok/s** | 203 s, 101 tok/s | 41 s, 96 tok/s | 32 s, 252 tok/s |
-| RTX 4090 (24 GB) | **59 s, 128 tok/s** | 188 s, 67 tok/s | - | - |
-| RTX 3090 (24 GB) | **124 s, 66 tok/s** | 358 s, 41 tok/s | - | - |
-| RTX 5080 (16 GB) | 72 s, 69 tok/s | 339 s, 49 tok/s | - | **59 s, 53 tok/s** |
+| GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 (32 GB) | **31 s, 251 tok/s** | **31 s, 251 tok/s** | 203 s, 101 tok/s | 41 s, 96 tok/s | 32 s, 252 tok/s |
+| RTX 4090 (24 GB) | **59 s, 128 tok/s** | **59 s, 128 tok/s** | 188 s, 67 tok/s | - | - |
+| RTX 3090 (24 GB) | **124 s, 66 tok/s** | **124 s, 66 tok/s** | 358 s, 41 tok/s | - | - |
+| RTX 5080 (16 GB) | 72 s, 69 tok/s | 72 s, 69 tok/s | 339 s, 49 tok/s | - | **59 s, 53 tok/s** |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -165,12 +169,12 @@ basalt --serve --model Inkling-2-Mini-NVFP4-MX8.basalt --max-context 262144 --kv
 
 The same request, its source text cut to 260,000 of this model's tokens.
 
-| GPU | flyx `--auto` | llama.cpp | SGLang | Basalt |
-|---|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **44 s, 283 tok/s** | 62 s, 74 tok/s | 63 s, 107 tok/s | 66 s, 100 tok/s |
-| RTX 4090 (24 GB) | **62 s, 188 tok/s** | 68 s, 75 tok/s | 86 s, 106 tok/s | - |
-| RTX 3090 (24 GB) | **149 s, 142 tok/s** | 146 s, 49 tok/s | 405 s, 34 tok/s | - |
-| RTX 5080 (16 GB) | **85 s, 145 tok/s** | 131 s, 50 tok/s | - | 122 s, 56 tok/s |
+| GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 (32 GB) | **44 s, 283 tok/s** | **44 s, 283 tok/s** | 62 s, 74 tok/s | 63 s, 107 tok/s | 66 s, 100 tok/s |
+| RTX 4090 (24 GB) | **62 s, 188 tok/s** | **62 s, 188 tok/s** | 68 s, 75 tok/s | 86 s, 106 tok/s | - |
+| RTX 3090 (24 GB) | **149 s, 142 tok/s** | **149 s, 142 tok/s** | 146 s, 49 tok/s | 405 s, 34 tok/s | - |
+| RTX 5080 (16 GB) | **85 s, 145 tok/s** | **85 s, 145 tok/s** | 131 s, 50 tok/s | - | 122 s, 56 tok/s |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -236,12 +240,12 @@ basalt --serve --model Gemma-4-26B-A4B-it-NVFP4-F8.basalt --max-context 262144 -
 
 The same request, its source text cut to 260,000 of this model's tokens.
 
-| GPU | flyx `--auto` | llama.cpp | SGLang | Basalt |
-|---|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **49 s, 200 tok/s** | 65 s, 69 tok/s | 102 s, 202 tok/s | 57 s, 156 tok/s |
-| RTX 4090 (24 GB) | **113 s, 121 tok/s** | 115 s, 114 tok/s | 134 s, 39 tok/s | - |
-| RTX 3090 (24 GB) | **253 s, 69 tok/s** | 252 s, 37 tok/s | 326 s, 38 tok/s | - |
-| RTX 5080 (16 GB) | **148 s, 70 tok/s** | 170 s, 95 tok/s | - | - |
+| GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 (32 GB) | **49 s, 200 tok/s** | **49 s, 200 tok/s** | 65 s, 69 tok/s | 102 s, 202 tok/s | 57 s, 156 tok/s |
+| RTX 4090 (24 GB) | **113 s, 121 tok/s** | **113 s, 121 tok/s** | 115 s, 114 tok/s | 134 s, 39 tok/s | - |
+| RTX 3090 (24 GB) | **253 s, 69 tok/s** | **253 s, 69 tok/s** | 252 s, 37 tok/s | 326 s, 38 tok/s | - |
+| RTX 5080 (16 GB) | **148 s, 70 tok/s** | **148 s, 70 tok/s** | 170 s, 95 tok/s | - | - |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -326,6 +330,8 @@ The request, for each model:
 python bench/prompts/make_coding_prompt.py --flyx bin/flyx --model MODEL.gguf --tokens 260000 -o prompt.txt
 python -c 'import json; print(json.dumps({"messages": [{"role": "user", "content": open("prompt.txt").read()}]}))' > prompt.jsonl
 flyx bench MODEL.gguf --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --json flyx.json
+flyx bench MODEL.gguf --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision \
+  --auto aggressive --json flyx-aggressive.json
 python bench/ab/server_bench.py flyx.json --api llamacpp --url http://127.0.0.1:8080 --json llamacpp.json
 ```
 
@@ -362,7 +368,7 @@ Google's assistant for Gemma 4.
 
 ### Settings of each cell
 
-What flyx's `--auto` took:
+What flyx's `--auto` took (`--auto aggressive` the same, but for the cells still pending above):
 
 | Model | GPU | K/V | Drafter |
 |---|---|---|---|
