@@ -7,7 +7,7 @@
 //           (Engine::encode_image, on a cache miss): a vision encoder kept on disk pages in while the CPU works;
 //   beat 1  the image's encode, as before: the prompt's tokens and embedding rows final;
 //   beat 2  a prefill pass's token tables (FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED: PLE n-gram rows, embedding rows),
-//           before its planning and publish (Generation::prefill), for a text prompt or one with images alike: the
+//           before its planning and publish (Generation::read_ahead), for a text prompt or one with images alike: the
 //           backend reads what the tokens of the coming passes will look up while the core plans them.
 //
 // Every call is a hint: the backend reads only what it keeps off the device, the later work takes what was read only
@@ -27,30 +27,14 @@ constexpr int kEarlyPrefetchCap = 65536;
 // The tokens before the range the backend is given for its n-gram rows (the orders models use).
 constexpr int kMaxPrevTokens = 8;
 
-// Where the next prefill pass at `pos` of an `n`-token prompt may end, as Generation::prefill cuts its passes.
-struct PassWindow {
-  int pos = 0;
-  int n = 0;
-  int align = 1;               // the backend's prefill alignment (prefill_align)
-  int explicit_chunk = 0;      // the request's or the load's prefill_chunk; 0: automatic
-  bool unified = false;        // the unified loop's passes (else the engine's own chunks)
-  int active_chunk = 0;        // outside the unified loop: the engine's chunk for the session (0: none)
-  int planned_next_rows = 0;   // the unified split schedule's next pass at pos, where it has one (0: none)
-  std::span<const int> cuts;   // the prompt's checkpoint cuts, ascending
-  size_t cut = 0;              // the first of them past pos
-};
-
-// The rows from w.pos to read ahead: up to kEarlyPrefetchCap, never past an explicit chunk (aligned); with automatic
-// passes in the unified loop, across passes and cuts to the prompt's end, else the next pass (the schedule's, or up to
-// the cut it stops at: with an alignment above 1 a pass may cross one cut, never a second).  0 at or past the end.
-int lookahead_rows(const PassWindow& w);
-
 // Beat 0: FLYX_PREFETCH_VISION.  Nothing where the backend has no prefetch_inputs or there is no model.
 void prefetch_vision(const flyx_backend_api* api, const flyx_bmodel* m);
 
-// Beat 2: FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED for prompt[pos, pos + rows), with the kMaxPrevTokens tokens before
-// it (fewer at the prompt's start).  Nothing without prefetch_inputs, a model, a session, or rows in the prompt.
+// Beat 2: FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED for the prompt's rows from `pos`, with the kMaxPrevTokens tokens
+// before them (fewer at the prompt's start): one pass of `chunk` rows where the passes were asked for at that width,
+// else (0) on through passes and cuts, so that the reads stream across the passes' boundaries; kEarlyPrefetchCap rows
+// at most either way.  Nothing without prefetch_inputs, a model, a session, or rows of the prompt past `pos`.
 void prefetch_prompt_tables(const flyx_backend_api* api, const flyx_bmodel* m, flyx_seq* seq,
-                            std::span<const int32_t> prompt, int pos, int rows);
+                            std::span<const int32_t> prompt, int pos, int chunk);
 
 }  // namespace flyx::input_prep

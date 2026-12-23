@@ -275,7 +275,7 @@ class Generation {
 
   bool start();
   bool admit(bool wait);
-  bool prefill(bool wait);
+  bool prefill();
   bool finish_prefill();
   bool checkpoint_prompt_end();
   // The checkpoints at the cuts the last pass crossed (crossed_), at alignment 1.
@@ -288,6 +288,14 @@ class Generation {
   // alignment above 1 or passes of a round's rows: no round tails there).
   plan::FreshPasses fresh_passes() const;
   const flyx_seq_limits& prefill_limits();
+  // The pass width asked for (the request's, else the load's --prefill-chunk) at the backend's alignment; 0: none.
+  int explicit_chunk() const;
+  // Asks the backend to read ahead the token tables of the prompt's rows from `pos` (input_prep.h: beat 2), once for a
+  // position: as the request is admitted, then as each later pass starts, before its planning.
+  void read_ahead(int pos);
+  // What prefill_ex takes for `pass`: its tokens, the image rows inside it (their indices in *embed_rows, which must
+  // outlive the call) and its positions.  snap_pos: what prefill_snapshot was told (-1: nothing).
+  flyx_prefill_input prefill_input(const plan::PrefillPass& pass, int snap_pos, std::vector<int32_t>* embed_rows) const;
   // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows with the
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
   // holds it.
@@ -350,7 +358,6 @@ class Generation {
   std::optional<flyx_seq_limits> prefill_limits_;
   std::vector<int> cuts_;          // prompt positions a checkpoint is taken at: a pass ends there or keeps the state
   std::vector<int> dynamic_cuts_;  // subset of cuts_ injected from learned divergence signatures
-  size_t cut_ = 0;
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it
@@ -362,8 +369,8 @@ class Generation {
                                    // the first token is the kept one
   bool end_dynamic_ = false;       // the last pass crossed a dynamic divergence cut
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
-  int early_prefetched_pos_ = -1;  // Beat 2 prefetch issued in start() to overlap admit/plan (-1: none)
-  int early_prefetched_rows_ = 0;
+  int read_ahead_pos_ = -1;        // where read_ahead was last asked from (-1: nowhere)
+  plan::PrefillPassSchedule prefill_schedule_;  // the prompt's passes (prefill_passes.h) and the next one
   int saved_prefill_chunk_ = 0;  // A positive width must be restored on completion, failure or destruction.
   void restore_forced_width();
   plan::FreshPasses fresh_;        // fresh_passes()
@@ -401,9 +408,6 @@ class Generation {
   bool unified_active_ = false;
   plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
   plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
-  // The latest solve's passes (prefill_passes.h): the next one, and PlanAllocator::epoch() after the last prepare.
-  plan::PrefillPassSchedule unified_prefill_schedule_;
-  flyx_plan* unified_prefill_handle_ = nullptr;
   double unified_prefill_pass_t0_ = 0.0;
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
@@ -427,10 +431,17 @@ class Generation {
   // the backend's bound plan may be another session's, even when its geometry and capacity are identical.
   void unified_bind_session(int pos_begin);
   void unified_check_mid_decode_heat_rebalance();
-  bool unified_prepare_prefill_pass(int align, int* end_out, plan::PrefillCuts* crossed_out, flyx_plan** handle_out);
-  // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
-  plan::PrefillPassInputs prefill_pass_inputs(int align) const;
-  exec::PreparedStep plan_remaining_prefill(int align, exec::PrefillPreview* preview = nullptr);
+  // The pass from pos_ and the plan it runs on.  With resource plans (unified_active_) the remaining prompt is solved
+  // once, each pass published before it runs, and solved again only where another session's publish came between or
+  // the allocator refused the pass; without, its passes have the session's own width and run on the load's plan.
+  // False: failed.
+  bool next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // What decides where the remaining prompt's passes end, besides their planned shape.
+  plan::PrefillPassInputs prefill_pass_inputs() const;
+  plan::PrefillPassLimitsReader pass_limits_reader();
+  exec::PreparedStep plan_remaining_prefill(exec::PrefillPreview* preview = nullptr);
+  // The timed pass in flight has run (prefill_schedule_'s next one starts, or its token was read): its sample.
+  void end_prefill_timing();
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
 };

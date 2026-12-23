@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 140. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 141. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -17,9 +17,11 @@ removed.
 1. Open the backend skeleton and obtain its row limits. Reserve virtual addresses and measure packed
    object sizes (phase 3). This step does not read the weight payload into its final placement.
 2. Budget device and host memory for weights, workspace and session state. An explicit `--ctx N`
-   must fit. With no length or `--ctx max`, find the largest feasible context for one active session,
-   bounded by the training length when known and the engine limit of 16,777,216 tokens. The search
-   uses the session layout and memory budgets before the weight sweep.
+   must fit. With no length or `--ctx max`, find the largest feasible context for one active session
+   (to 1/4096 of its length), bounded by the training length when known and the engine limit of
+   16,777,216 tokens. The search (`Engine::settle_context`) uses the session layout and memory budgets
+   before the weight sweep, and runs again on the budgets the sweep left where the context no longer fits
+   them.
 3. Choose the initial weight placement using the decode layout and the available host and device memory.
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
@@ -31,13 +33,14 @@ can move more hot groups to the device or use pageable memory for streamed weigh
 placement checks the resulting memory budgets before the backend receives the plan. A manual plan
 keeps its validated placement.
 
-Before packing, a calibration plan can guide the first weight sweep. Only a plan for the
-requested width can be reused after packing, and only when object sizes still match and its
-peak fits the measured decode pool. Otherwise the planner solves again if pinned memory
-allows, or starts in decode. The shared virtual address range can cover both phases without
-mapping all of it. A positive `pinned_host_mb` limits both solves and the weight sweep, even
-when high-priority decode weights must move to pageable RAM. Zero selects pageable storage
-for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
+The decode layout solved before packing decides where the weights go. After packing, the load
+settles on the memory they left (`Engine::settle_load`). The planner solves the decode layout
+again, keeping the experts already packed into the device's pool, and enters it. If scratch
+that entry enabled leaves the sessions too little room, this happens once more. The context
+and the sessions the load commits to are then checked against what is left. The shared
+virtual address range can cover both phases without mapping all of it. A positive
+`pinned_host_mb` limits both solves and the weight sweep, even when high-priority decode
+weights must move to pageable RAM. Zero selects pageable storage for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
 
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`

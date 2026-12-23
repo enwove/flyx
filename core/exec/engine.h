@@ -201,7 +201,7 @@ struct EngineOptions {
   PathAllowFn allow_path;
   // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
   // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
-  // shape a request does not run, is refused (see publish_load_resource_manifest).
+  // shape a request does not run, is refused (see check_hand_plan).
   std::string resource_plan_file;
 };
 
@@ -399,8 +399,8 @@ class Engine {
   // Bench applies a width to a single sequential request. Restore the previous width even if lowering fails.
   bool apply_per_request_prefill_chunk(int rows, std::string* err);
   bool restore_prefill_chunk(int saved_rows, std::string* err);
-  // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
-  // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
+  // The load's own pass size, under any width a request asked for since: where a prompt's passes end in a pass of a
+  // round's rows or fewer (a round's bits, numerics.md: K) goes by it, however wide the passes are.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
   // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), bounded by the
   // opened backend model's pass-by-pass launch limit (flyx_backend_abilities::prefill_launch_rows) once open.
@@ -418,17 +418,10 @@ class Engine {
     }
     return cap;
   }
-  // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
-  int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
   // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
-  // The prefill plan, pass width and pass ends `s` runs off the unified loop (a backend without resource plans): the
-  // load's plan at the session's own pass rows.
-  flyx_plan* active_prefill_plan(const Session& s) const;
-  int active_prefill_chunk(const Session& s) const;
-  int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
@@ -588,6 +581,8 @@ class Engine {
   struct LoadResources;
   struct LayoutReport;
   struct HandLoad;
+  struct PlacedWeights;
+  struct LoadRoom;
   void clear_unified_runtime();
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
@@ -602,10 +597,17 @@ class Engine {
   // Reserves the paged objects' fixed addresses for sessions of `layout` and learns the packed sizes and the VMM costs
   // (phase 3): no weight is placed and nothing is mapped.
   bool reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err);
-  // Solves where the weights live, places them there (phase 2) and enters the decode layout, or a hand plan's prefill
-  // pass.  pack_reads (ABI 114): the reads of the file the open was given, for the experts that open deferred; valid
-  // for the call.
-  bool publish_load_resource_manifest(const flyx_file_reads* pack_reads, std::string* err);
+  // Solves where the weights live and places them there (phase 2).  pack_reads (ABI 114): the reads of the file the
+  // open was given, for the experts that open deferred; valid for the call.
+  bool place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err);
+  // Then enters the decode layout (phase 1), or a hand plan's prefill pass, and fits the context and the sessions the
+  // load commits to into the memory the weights left.
+  bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
+  bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
+  plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
+  void sync_steady_decode_budgets();
+  bool read_load_room(LoadRoom* out, std::string* err) const;
+  bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
   void seed_expert_heat(const interfaces::ResourceManifest& manifest);
   bool check_hand_plan(LoadResources* resources, HandLoad* out, std::string* err) const;
@@ -632,23 +634,25 @@ class Engine {
   int load_pass_rows_ = 0;      // the prefill passes' rows the load lowered (set_pass_rows' base grid)
   uint64_t room_at_load_ = 0;   // the sessions' room at load (plan_update_session_room)
 
-  // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
-  // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
-  // keeps in host memory, else 0.
-  int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
-                             const std::string& backend_options, int ctx) const;
+  // What qsa_auto_rounded_sink_ holds for the open model at the context it serves: the first QSA sink where the
+  // backend's automatic store rounds the positions it keeps in host memory, else 0.
+  int qsa_auto_rounding_sink() const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
-  bool fit_load_context(const flyx_memory_info& memory, std::string* err);
-  bool check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
-                           KvForecast* incoming, const plan::SessionPlan* requested,
-                           plan::CtxLimit* limit_out = nullptr,
-                           std::string* why_out = nullptr, bool* fatal_out = nullptr,
-                           const SessionChange& change = {});
-  bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
+  // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.
+  bool take_context(int ctx, std::string* err);
+  // Keep the context where `check` passes it.  Short of memory, --ctx N refuses the load and --ctx max takes the
+  // longest one that passes.  `when` goes into the refusal.  The load settles it twice: before the weights are read,
+  // so that no model is read for a context it cannot serve, and on the budgets their placement left.
+  bool settle_context(const char* when, plan::ContextFit (Engine::*check)(), std::string* err);
+  plan::ContextFit context_fits_before_weights();
+  plan::ContextFit context_fits_after_weights();
+  plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                                       KvForecast* incoming, const plan::SessionPlan* requested,
+                                       const SessionChange& change = {});
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
@@ -690,7 +694,7 @@ class Engine {
   mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int batch_rows_ = FLYX_MAX_ROWS;
-  int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
+  int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
@@ -730,8 +734,7 @@ class Engine {
   // (qsa_auto_rounding_sink; 0: it never rounds here, or the options fix the store or its hosting).  qsa_rounds reads
   // it so a layout change (plan_for_capacity, a request plan's placement) never changes the store's arithmetic.
   int qsa_auto_rounded_sink_ = 0;
-  // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
-  // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).
+  // The options the model was opened with (their text apart: `options` is null here).
   flyx_open_options loaded_open_{};
   std::string loaded_open_text_;
   bool qsa_rounds(const flyx_seq_layout& l) const {

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The manifests a unified load reserves fixed VAs and publishes from (Engine::reserve_load_resource_vas,
-// Engine::publish_load_resource_manifest): the primary prefill pass, the optional layer-by-layer prefill and the decode
+// Engine::place_load_weights): the primary prefill pass, the optional layer-by-layer prefill and the decode
 // round.  The VA capacity round (capacity_round_rows) is asked first; on the tree route a model that refuses it is asked
 // the round a request without a drafter runs (one row), so a model stating only that round still loads and one stating
 // the wide round keeps it.  On the tree route a required manifest (prefill, decode) that is empty or refused fails the

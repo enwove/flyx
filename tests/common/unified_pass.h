@@ -18,14 +18,14 @@
 namespace flyx::test {
 
 // One prompt pass of exactly `n` rows from `at`, published the way a request's unified prefill pass is
-// (Generation::unified_bind_session, unified_prepare_prefill_pass): the session's own binding (its K/V geometry and
+// (Generation::unified_bind_session, next_prefill_pass): the session's own binding (its K/V geometry and
 // capacity) at `at`, the engine's work batch for those rows with their pass inputs, the planner's solve (a
 // --resource-plan-file's rules where the engine has one) and the allocator's publish, then the prefill plan lowered for
 // the shape bound.  The backend runs a pass under the published plan only where its rows match it
 // (PagedPassScope::decide), so the pass must be the whole work batch: a split into more passes, or a bound shape of any
 // other width, is refused here (std::runtime_error naming `where`), never run.  The caller holds
 // engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.  `chunk`: the
-// pass width a request asks for (Request::prefill_chunk_override, Generation::unified_prefill_inputs), -1 the engine's
+// pass width a request asks for (GenerateRequest::prefill_chunk_override), -1 the engine's
 // --prefill-chunk: a pass wider than the session's own passes (and so than the rings its rows_cap sized) that way.
 inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where,
                                        int chunk = -1) {
@@ -41,7 +41,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
   plan::WorkBatch work = unified_session_work_batch(
       engine.make_unified_work_batch(n, at, /*is_decode_round=*/false, s.plan_session_id()),
       loop.bound_model().session.kv_geometry.get(), s.capacity());
-  plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
+  plan::PrefillPassInputs in;  // Generation::prefill_pass_inputs, for a prompt that ends with this pass
   in.begin = at;
   in.end = int64_t(at) + n;
   in.align = std::max(engine.prefill_align(), 1);

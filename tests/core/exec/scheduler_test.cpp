@@ -552,7 +552,6 @@ int gate_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t 
   }
   return cpu->prefill(plan, seq, tokens, n, params);
 }
-// The unified path's text passes (prefill_ex, ABI 112's return_to_decode), gated alike.
 int gate_prefill_ex(flyx_plan* plan, flyx_seq* seq, const flyx_prefill_input* in, const flyx_gen_params* params) {
   if (passes_until_pause > 0 && --passes_until_pause == 0) {
     fourth_pass.set_value();

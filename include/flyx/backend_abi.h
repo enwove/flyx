@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 140u
+#define FLYX_BACKEND_ABI_VERSION 141u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1744,7 +1744,8 @@ typedef struct flyx_backend_api {
 
   /* Run tokens at the current position.  sample != NULL: also choose the next
    * token from the last row with these parameters, make it the anchor and
-   * emit it as a ring entry. */
+   * emit it as a ring entry.  prefill_ex of the tokens alone: a probe's or a
+   * measurement's pass (a request's go through prefill_ex). */
   int (*prefill)(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
   /* Enqueue one round.  Returns without waiting. */
   int (*launch)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
@@ -1860,8 +1861,8 @@ typedef struct flyx_backend_api {
    * NULL when the backend does not implement vision blocks. */
   int (*encode_vision)(flyx_plan* vision_plan, const flyx_vision_input* in, float* out_embeds,
                        int32_t out_cap_rows, int32_t* out_rows);
-  /* Extended prefill pass supporting external embeddings (vision/audio) and 3D MRoPE positions.
-   * NULL: text-only backend (engine falls back to prefill() when inputs are text-only). */
+  /* A prefill pass of a request: prefill() with what else its rows take (flyx_prefill_input: external embeddings and
+   * 3D MRoPE positions, the tokens before the pass, whether the plan returns to decode after it).  Never NULL. */
   int (*prefill_ex)(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
   /* optional, before any open.  The host bytes a position of the target's QSA layers takes in host memory
    * under `opts` (its options' qsa_host and qsa_host_store, its kv_format): *out_bytes 0 where no QSA layer is hosted
