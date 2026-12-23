@@ -54,6 +54,9 @@ namespace {
 using namespace ggml;
 using Tables = BlockTables;
 
+// Two blocks of threads on an SM where a block's shared memory allows it (the registers are then held to half).
+constexpr size_t kSmemOfTwo = 49 * 1024;
+
 // ---- loads, bytes, binary16 pairs ---------------------------------------------------------------
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ uint2 ld64(const uint8_t* p) { return *reinterpret_cast<const uint2*>(p); }

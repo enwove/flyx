@@ -336,8 +336,6 @@ constexpr int kRowsK = 32, kRowsM = 128, kRowsN = 64;
 __device__ __forceinline__ int piece_at(int r, int c, int pieces) {
   return 8 * (c ^ (pieces >= 8 ? r & 7 : pieces == 4 ? (r >> 1) & 3 : (r >> 2) & 1));
 }
-// Two blocks of threads on an SM where a block's shared memory allows it (the registers are then held to half).
-constexpr size_t kSmemOfTwo = 49 * 1024;
 constexpr float kSumsOver = 64.f;  // a run's sum over this is a binary16 value: 32 values under 2^16
 
 template <class F>

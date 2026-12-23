@@ -1823,9 +1823,18 @@ struct MoeMmqSmem {
   typename F::Local local;
 };
 
+// Two blocks an SM where the shared memory allows them hold the registers to 128 (a few spill), measured faster on
+// sm_89 and sm_120. Other archs keep the compiler's own register count (on sm_86 the cap adds spills sm_120 does not
+// have): the bound names no minimum there, 0, as a minimum of one block would let the compiler take more registers.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
+constexpr bool kMmqTwoBlocks = true;
+#else
+constexpr bool kMmqTwoBlocks = false;
+#endif
+
 // MACT: gpt-oss's activation where it fuses one (moe_act_round), mact at the end where the other instances read none.
 template <class F, bool IS_DOWN, bool MACT = false>
-__global__ void __launch_bounds__(32 * kMmqWarps)
+__global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmqSmem<F>) <= kSmemOfTwo ? 2 : 0)
     k_moe_blocks_q8_mmq(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS,
