@@ -8,6 +8,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -74,6 +76,16 @@ inline bool window_ring_keeps(int64_t pos, int room, int64_t end) { return end <
 // of them, so none until it takes one a round to have them all by then, for the reply may end before.
 inline int late_blocks_due(int left, double kept, int64_t rows_left) {
   return double(rows_left) <= kept ? left : int(left * kept / double(rows_left));
+}
+// The positions a checkpoint slot's page-locked block is made for, for a checkpoint at `pos`, where the block holds
+// `least` bytes at no position and `whole` (no less) at every one: every position (INT_MAX) where the windows add no
+// more than an eighth to what it holds at any (the recurrent states), so that the block a sequence pins before its
+// first prompt (seq_commit) serves a prompt of any length; else pos to a power of two, at least 256, so that a short
+// conversation pins what it holds, not every layer's window.
+inline int checkpoint_block_positions(int pos, size_t least, size_t whole) {
+  constexpr unsigned kLeastPositions = 256;
+  if (whole - least <= least / 8) return INT_MAX;
+  return int(std::min(std::bit_ceil(std::max(unsigned(pos), kLeastPositions)), 1u << 30));
 }
 // How a checkpoint slot comes by a page-locked block with room for a checkpoint at `pos` (flyx_seq::ckp_spare): the
 // narrowest of the sequence's spare blocks of its kind with room (`spares`: the furthest checkpoint each has room for);
