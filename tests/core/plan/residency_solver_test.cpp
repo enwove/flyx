@@ -929,6 +929,48 @@ void test_row_result_hold_decision() {
   verify_json_roundtrip_and_fit(m3, mixed, in3.budgets, "row_result_mixed_hold");
 }
 
+// A drafter part the prompt never reads stays off the device for the pass: its pinned host copy is in the pinned peak
+// the solve prices and reports, and a pinned budget short of it is refused rather than overrun.
+void test_unread_weight_counts_its_host_copy() {
+  ResourceManifest m;
+  const int w0 = add_obj(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
+  const int w1 = add_obj(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 256);
+  const int dr = add_obj(m, "drafter layer", ObjectKind::drafter_weights, OwnerKind::model, 0, 512);
+  m.steps.push_back(make_step("l0", StepKind::layer, 0, 0, 16, 10, {{w0, 0, 256, Access::read}}));
+  m.steps.push_back(make_step("l1", StepKind::layer, 1, 1, 16, 10, {{w1, 0, 256, Access::read}}));
+
+  plan::WalkOptions fw_opt;
+  fw_opt.held_granule_bytes = 1;
+  const plan::WalkResult floor_wr = plan::walk(m, plan::floor_plan(m), fw_opt);
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::pass_by_pass, 0, 0};
+  in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
+  in.budgets.pinned_bytes = 4096;
+  in.speeds.step_compute_ms = {1.0, 1.0};
+  in.speeds.pcie_h2d_bytes_per_ms = 256.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 256.0;
+  in.speeds.stage_bytes_per_ms = 128.0;
+  in.held_granule_bytes = 1;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.fixed_host_pageable = {0, 0, 0};  // every host copy pinned
+
+  const ResidencySolverResult res = plan::solve_prefill_residency(in);
+  check(res.ok, "a prompt with an unread drafter part solves (" + res.error + ")");
+  if (res.ok) {
+    check(res.walk_plan.keep[size_t(dr)] == Keep::streamed, "the unread drafter part stays off the device");
+    uint64_t pulled_pinned = 0;  // the read weights' pinned copies the solve streams
+    for (int id : {w0, w1})
+      if (res.walk_plan.keep[size_t(id)] == Keep::streamed) pulled_pinned += 256;
+    check(res.pinned_peak_bytes == res.walk_result.host_peak_bytes && res.pinned_peak_bytes == 512 + pulled_pinned,
+          "its pinned host copy is in the solve's pinned peak beside the pulled weights'");
+  }
+  in.budgets.pinned_bytes = 400;  // short of the drafter part's copy alone, wherever the pulled weights go
+  const ResidencySolverResult tight = plan::solve_prefill_residency(in);
+  check(!tight.ok, "a pinned budget short of the unread drafter part's host copy is refused");
+}
+
 void test_pinned_in_other_phase_constraint() {
   ResourceManifest m;
   const int w0 = add_obj(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
@@ -1641,6 +1683,7 @@ int main(int argc, char** argv) {
   test_long_prompt_slices();
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
+  test_unread_weight_counts_its_host_copy();
   test_pinned_in_other_phase_constraint();
   test_decode_transition_ttft_formula(false);
   test_decode_transition_ttft_formula(true);

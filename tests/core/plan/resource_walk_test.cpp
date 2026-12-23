@@ -1871,6 +1871,35 @@ int main() {
     check(!plan::walk(m, wp).valid, "mismatched moves_off_device_in_other_phase length is refused");
   }
   {
+    // A weight the pass keeps off the device lives in its host copy for the whole pass even when no step reads it
+    // (a drafter part a prompt never reads): pinned, it is in the pinned peak; pageable, in the private pageable bytes.
+    ResourceManifest m;
+    const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 300);
+    const int dr = add(m, "drafter layer", ObjectKind::drafter_weights, OwnerKind::model, 0, 700);
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    m.steps.push_back(step("s0", 0, {rd(w0, 300)}));
+    m.steps.push_back(step("s1", 0, {rd(w0, 300)}));
+
+    plan::WalkPlan wp = test::keep_everything(m, plan::Keep::resident);
+    wp.keep[size_t(dr)] = plan::Keep::streamed;
+    const auto pinned = plan::walk(m, wp);
+    check(pinned.valid && pinned.resident_bytes == 300 && pinned.h2d_total == 0 && pinned.host_peak_bytes == 700 &&
+              pinned.host_bytes_ever_needed == 700 && pinned.pageable_bytes == 0,
+          "an unread weight kept off the device counts its pinned host copy in the pass's pinned peak");
+
+    wp.host_pageable.assign(m.objects.size(), 0);
+    wp.host_pageable[size_t(dr)] = 1;
+    const auto pageable = plan::walk(m, wp);
+    check(pageable.valid && pageable.host_peak_bytes == 0 && pageable.pageable_bytes == 700 &&
+              pageable.private_pageable_bytes == 700,
+          "an unread weight kept off the device in pageable RAM counts in the private pageable bytes");
+
+    wp = test::keep_everything(m, plan::Keep::resident);
+    const auto resident = plan::walk(m, wp);
+    check(resident.valid && resident.resident_bytes == 1000 && resident.host_peak_bytes == 0,
+          "an unread weight kept on the device needs no host copy");
+  }
+  {
     // Multi-plane FP8 KV sparse write-back + non-visit drafter K/V decode exclusion:
     // 1) A 1M-capacity FP8 KV plane writing 16 MiB data + 0.5 MiB scales emits two sparse write_back pieces
     //    and bills only the touched sparse host granules (20 MiB), not full 1,058 MiB capacity.

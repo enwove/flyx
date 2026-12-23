@@ -317,6 +317,10 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
           r.resident_spans.push_back({o.id, 0, iv.second - iv.first, iv.first});
         }
       }
+    } else if (plan.keep[id] == Keep::streamed && is_weight_object_kind(o.kind)) {
+      // A weight the pass keeps off the device lives in its host copy for the whole pass, whether a step pulls it or
+      // none does (a drafter part a prompt never reads, moved off the device for the prompt's arena).
+      needs_host[id] = 1;
     }
   }
   std::vector<std::vector<Interval>> host_touched_intervals(m.objects.size());

@@ -454,9 +454,10 @@ void test_active_state_bytes_match_reference() {
 
 // The digest of test_walk_digest's results as walk(), price_walk_pass() and project_pass_walk_plan() returned them
 // before their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim, staged-piece
-// chains); any change to what they return changes it.  Recorded again since for one change: a detailed walk of a
-// manifest broken in two ways names a missing object before a bad range, as any other walk always did.
-constexpr uint64_t kWalkDigest = 0xfbeb7a8a1e56ee78ull;
+// chains); any change to what they return changes it.  Recorded again since for two changes: a detailed walk of a
+// manifest broken in two ways names a missing object before a bad range, as any other walk always did; a weight kept
+// off the device counts its host copy whether a step pulls it or none does.
+constexpr uint64_t kWalkDigest = 0x87f6dddfb392c001ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -1422,6 +1423,21 @@ void test_dflash2_host_codebooks_placement() {
         if (u.object == p3) used_in_prefill = true;
     }
     check(p3 >= 0 && !used_in_prefill, "prefill pass never uses DFlash2 selector codebooks");
+    // Off the device for the pass, an unread drafter part lives in its host copy, read in place or not: kept off the
+    // device without a reader, its copy stays in the prompt's pinned peak.
+    if (p3 >= 0 && pp.walk_plan.keep[size_t(p3)] != Keep::resident) {
+      plan::WalkPlan unread = pp.walk_plan;
+      unread.keep[size_t(p3)] = Keep::streamed;
+      if (size_t(p3) < unread.host_pageable.size()) unread.host_pageable[size_t(p3)] = 0;
+      if (size_t(p3) < unread.host_tier.size()) unread.host_tier[size_t(p3)] = int8_t(FLYX_RES_HOST_PINNED);
+      plan::WalkPlan on_device = unread;
+      on_device.keep[size_t(p3)] = Keep::resident;
+      const plan::WalkResult off = plan::walk(*pp.manifest, unread);
+      const plan::WalkResult on = plan::walk(*pp.manifest, on_device);
+      check(off.valid && on.valid && off.h2d_total == on.h2d_total &&
+                off.host_peak_bytes == on.host_peak_bytes + pp.manifest->objects[size_t(p3)].bytes,
+            "tight VRAM prefill: the unread codebooks kept off the device, never pulled, count their pinned copy");
+    }
   }
 }
 
