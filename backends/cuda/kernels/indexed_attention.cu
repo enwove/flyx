@@ -812,26 +812,31 @@ __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
                                                inv_sqrt_dim, ws);
 }
 
-// Bytes of k_score_groups_tc's query staging: `parts` binary16 copies of 64 query vectors' `dims` (padded by 8).
-constexpr size_t score_tc_q_bytes(int parts, int dims) { return size_t(parts) * 64 * (dims + 8) * sizeof(kv16); }
+// Bytes of k_score_groups_tc's query staging: `parts` binary16 copies of `vectors` query vectors' `dims` (padded by 8).
+constexpr size_t score_tc_q_bytes(int parts, int vectors, int dims) {
+  return size_t(parts) * vectors * (dims + 8) * sizeof(kv16);
+}
 
-// k_score_groups_tc's tiles and shared memory, for the kernel and its launcher.
-template <int D, int H, int PREC>
+// k_score_groups_tc's tiles and shared memory, for the kernel and its launcher: WARPS warps a block, 16 query vectors
+// (rows x heads) a warp.
+template <int D, int H, int PREC, int WARPS>
 struct ScoreTcShape {
+  static constexpr int kThreads = 32 * WARPS;
+  static constexpr int kVectors = 16 * WARPS;
   static constexpr int kParts = PREC == kIndexFp32 ? 2 : 1;
   static constexpr int kKd = D / 16;
   static constexpr int kRowsPerWarp = 16 / H;
-  static constexpr int kBmRows = 4 * kRowsPerWarp;  // 4 warps, 64 query vectors (rows x heads)
+  static constexpr int kBmRows = WARPS * kRowsPerWarp;
   static constexpr int kBn = (D == 256) ? (kParts == 2 ? 16 : 32) : (kParts == 2 ? 32 : 64);
   static constexpr int kLd = D + 8;
   static constexpr size_t kKBytes = size_t(2) * kParts * kBn * kLd * sizeof(kv16);
   static constexpr size_t kScaleBytes = PREC == kIndexFp8 ? size_t(2) * kBn * sizeof(float) : 0;
   // The queries are staged kQc dims at a time, every part at once, in no more shared memory than the K tiles take.
-  static constexpr int kQc = score_tc_q_bytes(kParts, D) <= kKBytes       ? D
-                             : score_tc_q_bytes(kParts, D / 2) <= kKBytes ? D / 2
-                                                                          : D / 4;
+  static constexpr int kQc = score_tc_q_bytes(kParts, kVectors, D) <= kKBytes       ? D
+                             : score_tc_q_bytes(kParts, kVectors, D / 2) <= kKBytes ? D / 2
+                                                                                    : D / 4;
   static constexpr size_t kSmem = kKBytes + kScaleBytes;
-  static_assert(score_tc_q_bytes(kParts, kQc) <= kKBytes && kQc % 16 == 0 && D % kQc == 0);
+  static_assert(score_tc_q_bytes(kParts, kVectors, kQc) <= kKBytes && kQc % 16 == 0 && D % kQc == 0);
 };
 
 // Tensor Core MMA score_groups for wide prefill (!tree, D in {32, 64, 128, 256}, H in {1, 2, 4, 8}).
@@ -839,17 +844,20 @@ struct ScoreTcShape {
 // then fuses ReLU + cross-head warp shuffle sum + rsqrt(D) in registers with zero shared memory for the epilogue.
 // PARTS = 2 splits FP32 Q and K into high + low binary16 parts (22+ bits mantissa, <1e-6 error vs FP32);
 // PARTS = 1 is used for FP16/FP8 materialized keys (where K is already exact in 1 binary16 part).
-// A block takes the 64 query vectors of BM_ROWS rows (blockIdx.y) and a contiguous run of their K tiles (an even share
-// of ceil(seen / BN) over gridDim.x): it reads its queries from global memory once, every part at once (float4), for
-// the whole run, and the blocks sharing blockIdx.x read the same K tiles at about the same time (L2).  The next tile
-// is read while the MMAs run on this one (FP32 and FP8 keys into registers, written to the other buffer as binary16
-// after the MMAs; FP16 keys by cp.async), one barrier a tile.  A score's bits do not depend on the grid, the run or
-// the row count: every one is the same MMAs over kd = 0 .. KD - 1 into the same accumulators.
-template <int D, int H, int PREC>
-__global__ void __launch_bounds__(128)
+// A block takes the 16 WARPS query vectors of BM_ROWS rows (blockIdx.y) and a contiguous run of their K tiles (an
+// even share of ceil(seen / BN) over gridDim.x): it reads its queries from global memory once, every part at once
+// (float4), for the whole run, and the blocks sharing blockIdx.x read the same K tiles at about the same time (L2).
+// The next tile is read while the MMAs run on this one (FP32 and FP8 keys into registers, written to the other buffer
+// as binary16 after the MMAs; FP16 keys by cp.async), one barrier a tile.  A score's bits do not depend on the grid,
+// the run or the row count: every one is the same MMAs over kd = 0 .. KD - 1 into the same accumulators.  The 8-warp
+// instances ask for 2 blocks an SM; the others name no minimum (0), as a minimum of 1 lets the compiler take more
+// registers than it does with none.
+template <int D, int H, int PREC, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS, WARPS == 8 ? 2 : 0)
     k_score_groups_tc(SparseIndex ix, const float* __restrict__ proj, IndexCache cache, int first, int rows,
                       float* __restrict__ scores, int stride, const DevParams* p) {
-  using S = ScoreTcShape<D, H, PREC>;
+  using S = ScoreTcShape<D, H, PREC, WARPS>;
+  constexpr int THREADS = S::kThreads;
   static_assert(D % 32 == 0 && (H == 1 || H == 2 || H == 4 || H == 8));
   constexpr int PARTS = S::kParts;
   constexpr int KD = S::kKd;
@@ -889,7 +897,7 @@ __global__ void __launch_bounds__(128)
   // FP16 keys: cp.async straight into a buffer (zeros past `seen`).
   auto copy_fp16 = [&](int g0, int buf) {
     const kv16* src_base = static_cast<const kv16*>(cache.groups);
-    for (int i = tid; i < BN * (D / 8); i += 128) {
+    for (int i = tid; i < BN * (D / 8); i += THREADS) {
       const int r = i / (D / 8), c = 8 * (i % (D / 8));
       const int g = g0 + r;
       const bool ok = g < seen;
@@ -901,14 +909,14 @@ __global__ void __launch_bounds__(128)
   // FP32 keys: a tile's float4s are read into registers (fetch_fp32) before the MMAs of the tile ahead of it and
   // written to the other buffer as high and low binary16 parts (store_fp32) after them: the same kv16_of high part and
   // nearest binary16 of the exact remainder, and zeros past `seen`.
-  constexpr int kFp32Loads = PREC == kIndexFp32 ? BN * (D / 4) / 128 : 1;
-  static_assert(PREC != kIndexFp32 || BN * (D / 4) % 128 == 0);
+  constexpr int kFp32Loads = PREC == kIndexFp32 ? BN * (D / 4) / THREADS : 1;
+  static_assert(PREC != kIndexFp32 || BN * (D / 4) % THREADS == 0);
   float4 fp32_raw[kFp32Loads];
   auto fetch_fp32 = [&](int g0) {
     const float* src_base = static_cast<const float*>(cache.groups);
 #pragma unroll
     for (int v = 0; v < kFp32Loads; ++v) {
-      const int i = tid + 128 * v, r = i / (D / 4), c = 4 * (i % (D / 4)), g = g0 + r;
+      const int i = tid + THREADS * v, r = i / (D / 4), c = 4 * (i % (D / 4)), g = g0 + r;
       fp32_raw[v] = g < seen ? *reinterpret_cast<const float4*>(src_base + size_t(g) * D + c)
                              : make_float4(0.f, 0.f, 0.f, 0.f);
     }
@@ -916,7 +924,7 @@ __global__ void __launch_bounds__(128)
   auto store_fp32 = [&](int buf) {
 #pragma unroll
     for (int v = 0; v < kFp32Loads; ++v) {
-      const int i = tid + 128 * v, r = i / (D / 4), c = 4 * (i % (D / 4));
+      const int i = tid + THREADS * v, r = i / (D / 4), c = 4 * (i % (D / 4));
       const float4 x = fp32_raw[v];
       const __half h0 = kv16_of(x.x), h1 = kv16_of(x.y), h2 = kv16_of(x.z), h3 = kv16_of(x.w);
       *reinterpret_cast<uint2*>(&Ks[buf][0][r][c]) = make_uint2(pack_halves(h0, h1), pack_halves(h2, h3));
@@ -930,15 +938,15 @@ __global__ void __launch_bounds__(128)
 
   // FP8 keys: the same register prefetch of a tile's e4m3 bytes and scales (fetch_fp8), written as binary16
   // (store_fp8) with the same e4m3x4_to_f16bits conversion and zeros past `seen`.
-  constexpr int kFp8Loads = PREC == kIndexFp8 ? BN * (D / 8) / 128 : 1;
-  static_assert(PREC != kIndexFp8 || BN * (D / 8) % 128 == 0);
+  constexpr int kFp8Loads = PREC == kIndexFp8 ? BN * (D / 8) / THREADS : 1;
+  static_assert(PREC != kIndexFp8 || BN * (D / 8) % THREADS == 0);
   uint2 fp8_raw[kFp8Loads];
   float fp8_scale = 0.f;
   auto fetch_fp8 = [&](int g0) {
     const uint8_t* src_base = static_cast<const uint8_t*>(cache.groups);
 #pragma unroll
     for (int v = 0; v < kFp8Loads; ++v) {
-      const int i = tid + 128 * v, r = i / (D / 8), c = 8 * (i % (D / 8)), g = g0 + r;
+      const int i = tid + THREADS * v, r = i / (D / 8), c = 8 * (i % (D / 8)), g = g0 + r;
       fp8_raw[v] = g < seen ? *reinterpret_cast<const uint2*>(src_base + size_t(g) * D + c) : make_uint2(0u, 0u);
     }
     if (tid < BN) fp8_scale = g0 + tid < seen ? cache.group_scales[g0 + tid] : 0.f;
@@ -946,7 +954,7 @@ __global__ void __launch_bounds__(128)
   auto store_fp8 = [&](int g0, int buf) {
 #pragma unroll
     for (int v = 0; v < kFp8Loads; ++v) {
-      const int i = tid + 128 * v, r = i / (D / 8), c = 8 * (i % (D / 8));
+      const int i = tid + THREADS * v, r = i / (D / 8), c = 8 * (i % (D / 8));
       uint4 out_h = make_uint4(0, 0, 0, 0);
       if (g0 + r < seen) {
         uint32_t hw[4];
@@ -963,17 +971,17 @@ __global__ void __launch_bounds__(128)
   if constexpr (PREC == kIndexFp32) fetch_fp32(t_lo * BN);
   else if constexpr (PREC == kIndexFp8) fetch_fp8(t_lo * BN);
 
-  // Stage the block's 64 query vectors (BM_ROWS x H) through shared memory into warp MMA A registers, QC dims at a
+  // Stage the block's query vectors (BM_ROWS x H) through shared memory into warp MMA A registers, QC dims at a
   // time: one float4 read of each 4 dims gives every part (kv16_of high part, nearest binary16 of the remainder).
   uint32_t aq_hi[KD][4];
   uint32_t aq_lo[PARTS == 2 ? KD : 1][4];
   {
-    auto Qs = reinterpret_cast<kv16 (*)[64][QC + 8]>(sm_raw);
+    auto Qs = reinterpret_cast<kv16 (*)[S::kVectors][QC + 8]>(sm_raw);
     const bool q_vec4 = (reinterpret_cast<uintptr_t>(proj) & 15) == 0;
 #pragma unroll
     for (int c0 = 0; c0 < D; c0 += QC) {
 #pragma unroll 4
-      for (int i = tid; i < 64 * (QC / 4); i += 128) {
+      for (int i = tid; i < S::kVectors * (QC / 4); i += THREADS) {
         const int qr = i / (QC / 4), c = 4 * (i % (QC / 4));
         const int lr = r_tile + qr / H, h = qr % H;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -3846,15 +3854,19 @@ __global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
 template <int D, int H, int PREC>
 void launch_score_tc_parts(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                            int stride, const DevParams* p, cudaStream_t st) {
-  using S = ScoreTcShape<D, H, PREC>;
+  // 8 warps a block where one binary16 part of the queries and keys leaves registers for 2 blocks an SM (D <= 128):
+  // a K tile converted once for twice the rows, 16 warps an SM to keep the tensor cores busy; else 4.
+  constexpr int kWarps = (PREC != kIndexFp32 && D <= 128) ? 8 : 4;
+  using S = ScoreTcShape<D, H, PREC, kWarps>;
   static ResidentCache resident;
   const int gy = ceil_div(n, S::kBmRows);
   // About two waves of resident blocks over the grid, each row block's tiles split into gx contiguous runs (the
   // kernel splits ceil(seen / BN), at most ceil(stride / BN) tiles): every block stages its queries once for a run of
   // tiles, and gy blocks read each tile.
-  const int two_waves = 2 * resident.get(k_score_groups_tc<D, H, PREC>, 128, S::kSmem);
+  const int two_waves = 2 * resident.get(k_score_groups_tc<D, H, PREC, kWarps>, S::kThreads, S::kSmem);
   const int gx = std::clamp(ceil_div(two_waves, gy), 1, std::max(1, ceil_div(stride, S::kBn)));
-  k_score_groups_tc<D, H, PREC><<<dim3(gx, gy), 128, S::kSmem, st>>>(ix, proj, cache, first, n, scores, stride, p);
+  k_score_groups_tc<D, H, PREC, kWarps><<<dim3(gx, gy), S::kThreads, S::kSmem, st>>>(ix, proj, cache, first, n, scores,
+                                                                                      stride, p);
 }
 
 template <int D, int H>
