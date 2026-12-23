@@ -6,10 +6,10 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each one the reference does not run
-// refused as not implemented, beside blocks built zeroed of the kinds it extends, which open (one_block.h
-// ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
-// rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases);
+// once open (BesideExpertsModel); and backend ABI 142's modes and fields: blocks built zeroed of the kinds it extends
+// open (one_block.h ExtendedKinds), and each mode is held to its rules: a wide residual of HC READ and WRITE opens,
+// and each rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual,
+// hc_rule_cases);
 // the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
 // broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases);
 // latent_experts.h's (NemoChonk's squared-ReLU MLP and latent experts, the bias on the logits, FLYX_ACT_F32), each
@@ -28,13 +28,6 @@
 #include "tests/common/check.h"
 
 namespace {
-
-namespace checks = flyx::interfaces::abi_checks;
-
-// What the reference runs of ABI 142's modes (backends/cpu_ref/cpu_ref.cpp kImplemented): its gate refuses the rest.
-constexpr checks::Implemented kReferenceRuns{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
 
 using flyx::test::check;
 using flyx::test::cpu_ref::kHead;
@@ -266,9 +259,8 @@ int main() {
       api->close(bm);
     }
   }
-  // Backend ABI 142: blocks built zeroed of each kind it extends open; each of its modes and fields, set alone, is
-  // refused in core/interfaces/abi_checks.h's words where the reference does not run it, and held to its rules where
-  // it does (below), never refused as not implemented.
+  // Backend ABI 142: blocks built zeroed of each kind it extends open; each of its modes and fields is held to its
+  // rules (below).
   {
     namespace rules = flyx::interfaces::abi_checks;
     using flyx::test::cpu_ref::ExtendedKinds;
@@ -276,18 +268,8 @@ int main() {
     const std::string why = refusal(zeroed);
     check(why.empty(), "zeroed HC, GDN, attention, MLP, MoE and MTP blocks: open" +
                            (why.empty() ? std::string() : " (refused: " + why + ")"));
-    for (const flyx::test::cpu_ref::Abi140Case& c : flyx::test::cpu_ref::abi142_cases()) {
-      ExtendedKinds model;
-      c.set(model);
-      const std::string got = refusal(model);
-      if (!checks::unimplemented(model.desc, kReferenceRuns).empty())
-        check(got == c.refusal, std::string(c.what) + ": refused as not implemented (" + got + ")");
-      else
-        check(got.find(checks::kNotImplemented) == std::string::npos,
-              std::string(c.what) + ": run, so not refused as not implemented (" + got + ")");
-    }
     // Two modes' rules broken together: refused for the first in the reference's order, the weights' (FLYX_ACT_F32's)
-    // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's gate refuses them
+    // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's rules refuse them
     // (tests/backends/cuda/loader_test.cpp abi142_modes_refused).
     {
       using M = ExtendedKinds;

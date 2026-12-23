@@ -2592,13 +2592,6 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
-// What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules
-// with abi_checks.h's strings at open, before the bind (abi_modes_implemented: hc_read_write_refusal,
-// gated_delta_product_refusal, abi142_refusal and the dsa_refusal it runs among each block's rules).
-constexpr interfaces::abi_checks::Implemented kImplemented{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
-
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
 // first refusal, "" where the description keeps them.  The target's blocks are those of no drafter (an MTP's layer and
@@ -2910,8 +2903,7 @@ std::string abi142_refusal(const flyx_model_desc& d) {
 }  // namespace
 
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
-  *why = interfaces::abi_checks::unimplemented(d, kImplemented);
-  if (why->empty()) *why = hc_read_write_refusal(d);  // the modes this backend runs, held to their rules
+  *why = hc_read_write_refusal(d);
   if (why->empty()) *why = gated_delta_product_refusal(d);
   if (why->empty()) *why = abi142_refusal(d);  // DSA's among each block's, after FLYX_ACT_F32's weights
   return why->empty();

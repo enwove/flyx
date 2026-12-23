@@ -3,11 +3,7 @@
 // delta product, DSA indexer, squared-ReLU and latent experts, FLYX_ACT_F32), in one place for both backends, so that
 // cpu_ref and CUDA refuse a description in the same words:
 //   * the refusal's form, "<kind> block <index>: <reason>";
-//   * the gate both backends run first at open, which names the first ABI 142 mode or field a description uses that
-//     the backend does not run ("... is not implemented by this backend"; a block built zeroed passes it: every new
-//     field's zero keeps the block's kind's meaning);
-//   * every rule's reason (the design's 2.3-2.8), which a backend that runs a mode checks in place of the gate's line.
-// A backend's Implemented names the features it runs, and its rules use these strings.
+//   * every rule's reason, which each backend checks at open.
 #pragma once
 
 #include <cstdint>
@@ -56,119 +52,6 @@ inline std::string state_refusal(int32_t state_kind, int index, std::string_view
 
 // "weight <index>: <reason>".
 inline std::string weight_refusal(int index, std::string_view reason) { return named("", "weight", index, reason); }
-
-// ---- the gate: what a backend does not run --------------------------------------------------------------------------
-
-inline constexpr const char* kNotImplemented = " is not implemented by this backend";
-
-// What a backend runs of ABI 142's modes and fields; open refuses the rest (unimplemented).
-struct Implemented {
-  bool hc_read_write = false;          // HC READ and WRITE and their fields
-  bool gated_delta_product = false;    // a GDN block's updates, q, k and v apart, decay_min, gate_first and
-                                       // out_norm_heads; a state's updates
-  bool dsa = false;                    // an attention block's index_mode DSA and its index_* fields
-  bool act_f32 = false;                // FLYX_ACT_F32 weights
-  bool router_bias_on_logits = false;  // an MoE block's router_bias_on_logits
-  bool relu2 = false;                  // an MLP's FLYX_MOE_RELU2, and RELU2's act_limit there and on experts
-  bool latent_moe = false;             // an MoE block's latent, latent_down, latent_up, latent_norm and
-                                       // routed_from_side
-  bool mtp_moe_side = false;           // an MTP block's has_side and side_norm
-};
-
-inline bool norm_set(const flyx_norm& n) { return n.w != 0 || n.pad0 != 0 || n.offset != 0.0 || n.eps != 0.0; }
-inline bool vnorm_set(const flyx_vnorm& n) {
-  return n.kind != 0 || n.w != 0 || n.b != 0 || n.pad0 != 0 || n.offset != 0.0 || n.eps != 0.0;
-}
-
-// The first ABI 142 mode or non-zero ABI 142 field of a block, by name; null where it has none (it keeps its kind's
-// meaning).
-inline const char* hc_new_mode(const flyx_hc_block& b) {
-  if (b.phase == FLYX_HC_READ) return "HC READ";
-  if (b.phase == FLYX_HC_WRITE) return "HC WRITE";
-  if (b.weights) return "weights";
-  if (b.retain) return "retain";
-  if (b.has_side) return "has_side";
-  if (b.side_weights) return "side_weights";
-  if (norm_set(b.side_norm)) return "side_norm";
-  return nullptr;
-}
-inline const char* gdn_new_mode(const flyx_gdn_block& b) {
-  if (b.updates < 0 || b.updates > 1) return "updates (the gated delta product)";  // 0 and 1: one step
-  if (b.qkv < 0 || b.q || b.k || b.v) return "q, k and v apart";  // qkv -1: the mode; q, k, v: its fields
-  if (b.decay_min != 0.0) return "decay_min";
-  if (b.gate_first) return "gate_first";
-  if (b.out_norm_heads) return "out_norm_heads";
-  return nullptr;
-}
-inline const char* state_new_mode(const flyx_state& s) {
-  return s.updates < 0 || s.updates > 1 ? "updates (the gated delta product)" : nullptr;
-}
-inline const char* attn_new_mode(const flyx_attn_block& b) {
-  if (b.index_mode == FLYX_INDEX_DSA) return "index_mode DSA";
-  if (b.index_mode) return "index_mode";
-  if (b.index_w) return "index_w";
-  if (b.index_key_bits) return "index_key_bits";
-  if (vnorm_set(b.index_q_in)) return "index_q_in";
-  if (vnorm_set(b.index_k_out)) return "index_k_out";
-  return nullptr;
-}
-inline const char* mlp_new_mode(const flyx_mlp_block& b) {
-  if (b.act == FLYX_MOE_RELU2) return "RELU2";
-  if (b.act_limit != 0.f) return "act_limit";
-  return nullptr;
-}
-// RELU2 experts are ABI 138's (Nemotron-H); their act_limit is ABI 142's.
-inline const char* moe_relu2_mode(const flyx_moe_block& b) {
-  return b.act == FLYX_MOE_RELU2 && b.act_limit != 0.f ? "RELU2's act_limit" : nullptr;
-}
-inline const char* moe_latent_mode(const flyx_moe_block& b) {
-  if (b.latent) return "latent";
-  if (b.latent_down) return "latent_down";
-  if (b.latent_up) return "latent_up";
-  if (norm_set(b.latent_norm)) return "latent_norm";
-  if (b.routed_from_side) return "routed_from_side";
-  return nullptr;
-}
-inline const char* moe_logit_bias_mode(const flyx_moe_block& b) {
-  return b.router_bias_on_logits ? "router_bias_on_logits" : nullptr;
-}
-// An MTP block's MoE without hyper-connections (2.8) is no new field: each backend's rules take it (kMtpFfn: an MLP
-// or MoE block that is no body, beside an output norm; kMtpMoeNorm: an MoE with its own norm).
-inline const char* mtp_new_mode(const flyx_mtp_block& t) {
-  if (t.has_side) return "has_side";
-  if (norm_set(t.side_norm)) return "side_norm";
-  return nullptr;
-}
-
-// The refusal of the first ABI 142 mode or field the description uses that `has` leaves out (its blocks in order,
-// then its states, then its weights); empty where there is none.
-inline std::string unimplemented(const flyx_model_desc& d, const Implemented& has) {
-  for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    const char* mode = nullptr;
-    switch (b.kind) {
-      case FLYX_BLOCK_HC: mode = has.hc_read_write ? nullptr : hc_new_mode(b.hc); break;
-      case FLYX_BLOCK_GDN: mode = has.gated_delta_product ? nullptr : gdn_new_mode(b.gdn); break;
-      case FLYX_BLOCK_ATTN: mode = has.dsa ? nullptr : attn_new_mode(b.attn); break;
-      case FLYX_BLOCK_MLP: mode = has.relu2 ? nullptr : mlp_new_mode(b.mlp); break;
-      case FLYX_BLOCK_MOE:
-        if (!has.relu2) mode = moe_relu2_mode(b.moe);
-        if (!mode && !has.latent_moe) mode = moe_latent_mode(b.moe);
-        if (!mode && !has.router_bias_on_logits) mode = moe_logit_bias_mode(b.moe);
-        break;
-      case FLYX_BLOCK_MTP: mode = has.mtp_moe_side ? nullptr : mtp_new_mode(b.mtp); break;
-      default: break;
-    }
-    if (mode) return block_refusal(b.kind, i, std::string(mode) + kNotImplemented);
-  }
-  for (int i = 0; d.states && i < d.n_states; ++i)
-    if (const char* mode = has.gated_delta_product ? nullptr : state_new_mode(d.states[i]))
-      return state_refusal(d.states[i].kind, i, std::string(mode) + kNotImplemented);
-  for (int i = 0; d.weights && i < d.n_weights; ++i)
-    if (!has.act_f32 && d.weights[i].activations == FLYX_ACT_F32)
-      return weight_refusal(i, std::string("FLYX_ACT_F32") + kNotImplemented);
-  return {};
-}
 
 // ---- the rules: each reason as block_refusal (or state_refusal, weight_refusal) gives it ------------------------
 // Frozen with ABI 142 (the design's 2.3-2.8 and its addendum); the commit that implements a mode in a backend checks

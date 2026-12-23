@@ -42,12 +42,6 @@ namespace {
 
 thread_local std::string g_error;
 
-// What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
-// open_model with core/interfaces/abi_checks.h's strings (DSA: index_mode_refusal).
-constexpr flyx::interfaces::abi_checks::Implemented kImplemented{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
-
 int fail(const std::string& msg) {
   g_error = msg;
   return -1;
@@ -2835,10 +2829,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
-    // ABI 142's modes and fields this backend does not run (the gate), before anything else reads the description.
-    if (const std::string why = flyx::interfaces::abi_checks::unimplemented(*desc, kImplemented); !why.empty())
-      throw std::runtime_error(why);
-    check_hc_read_write(*desc);  // and the rules of those it runs: HC READ and WRITE
+    check_hc_read_write(*desc);  // ABI 142's rules, before anything else reads the description
     check_gated_delta_product(*desc);
     // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
     // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the

@@ -1729,11 +1729,6 @@ void nvfp4_cache_shapes_and_refusals() {
   }
 }
 
-// What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
-constexpr interfaces::abi_checks::Implemented kRuns{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
-
 // Opens a description as a model's file gives it, with the backend's `options`: "" where it opens (then closed), else
 // the backend's error.
 std::string open_refusal(const flyx_model_desc& desc, const char* options = nullptr) {
@@ -1750,11 +1745,10 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
   return error && *error ? error : "(refused without a message)";
 }
 
-// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its gate passes blocks built zeroed of each kind
+// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its rules take blocks built zeroed of each kind
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
-// cpu_ref opens), and open refuses each mode or field set alone that this backend does not run (kRuns) before any
-// device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one it runs is never
-// refused as not implemented, and its rules decide (below; wide_residual_rules, gated_delta_product_open, dsa_rules).
+// cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
+// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules).
 // Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
 // qwen4exp_cuda).
 void abi142_modes_refused() {
@@ -1764,34 +1758,18 @@ void abi142_modes_refused() {
     const ExtendedKinds zeroed;
     std::string why = "unset";
     require(abi_modes_implemented(zeroed.desc, &why) && why.empty(),
-            "the gate passes zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
+            "the rules take zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
     // An MTP layer over an MoE without hyper-connections names no new field (drafter_oom_names_drafter opens one)
     ExtendedKinds moe_mtp;
     moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
     require(abi_modes_implemented(moe_mtp.desc, &why) && why.empty(),
-            "the gate passes an MTP layer over an MoE without hyper-connections");
-  }
-  for (const ::flyx::test::cpu_ref::Abi140Case& c : ::flyx::test::cpu_ref::abi142_cases()) {
-    ExtendedKinds model;
-    c.set(model);
-    std::string why;
-    const bool passes = abi_modes_implemented(model.desc, &why);
-    const std::string error = open_refusal(model.desc);
-    if (!interfaces::abi_checks::unimplemented(model.desc, kRuns).empty()) {
-      require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
-      require(error == c.refusal,
-              (std::string(c.what) + ": open refuses it as not implemented (" + error + ")").c_str());
-    } else {
-      const auto unrun = std::string(interfaces::abi_checks::kNotImplemented);
-      require(why.find(unrun) == std::string::npos && error.find(unrun) == std::string::npos,
-              (std::string(c.what) + ": run, so not refused as not implemented (" + error + ")").c_str());
-    }
+            "the rules take an MTP layer over an MoE without hyper-connections");
   }
   // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits and of a squared-ReLU MLP and squared-ReLU
-  // experts (bind.cpp abi142_refusal, relu2_rule), each broken alone, refused by the gate and by open before any device
+  // experts (bind.cpp abi142_refusal, relu2_rule), each broken alone, refused by the rules and by open before any device
   // work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then the blocks' in order (an
   // attention block's DSA rules among them, as cpu_ref's block loop checks them), a block's RELU2 rules in theirs (the
-  // limit, the gate, up and down, the stages beside) before its bias on the logits; kept, the gate passes them.
+  // limit, the gate, up and down, the stages beside) before its bias on the logits; kept, the rules take them.
   using M = ExtendedKinds;
   struct Rule {
     const char* what;
@@ -2095,19 +2073,19 @@ void abi142_modes_refused() {
     std::string why = "unset";
     const bool passes = abi_modes_implemented(model.desc, &why);
     if (c.refusal.empty()) {
-      require(passes && why.empty(), (std::string(c.what) + ": the gate passes it (" + why + ")").c_str());
+      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
       continue;
     }
-    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     const std::string error = open_refusal(model.desc);
     require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
   // Latent experts and their side rows (bind.cpp abi142_refusal's moe_latent_side_rule) with the rest of NemoChonk's
   // FFN rules, on cpu_ref's description of its FFN blocks (tests/backends/cpu_ref/latent_experts.h): each broken alone
-  // refused by the gate and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
-  // weight's or a block's), in cpu_ref's order; kept, the gate passes them.  A rule cpu_ref words its own way (an MLP
-  // beside experts on the hidden rows without its norm after down) is bind's moe(), past the gate.
-  auto gate_words = [](const std::string& refusal) {
+  // refused by the rules and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
+  // weight's or a block's), in cpu_ref's order; kept, the rules take them.  A rule cpu_ref words its own way (an MLP
+  // beside experts on the hidden rows without its norm after down) is bind's moe(), past the rules.
+  auto rule_words = [](const std::string& refusal) {
     for (const char* lead : {"weight ", "mlp block ", "moe block "})
       if (refusal.rfind(lead, 0) == 0) return true;
     return false;
@@ -2117,11 +2095,11 @@ void abi142_modes_refused() {
     c.set(model);
     std::string why = "unset";
     const bool passes = abi_modes_implemented(model.desc, &why);
-    if (!gate_words(c.refusal)) {
-      require(passes && why.empty(), (std::string(c.what) + ": the gate passes it (" + why + ")").c_str());
+    if (!rule_words(c.refusal)) {
+      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
       continue;
     }
-    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     const std::string error = open_refusal(model.desc);
     require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
@@ -2137,7 +2115,7 @@ void wide_residual_rules() {
     const WideResidual wide;
     std::string why = "unset";
     require(abi_modes_implemented(wide.desc, &why) && why.empty(),
-            ("the gate passes a wide residual of HC READ and WRITE (" + why + ")").c_str());
+            ("the rules take a wide residual of HC READ and WRITE (" + why + ")").c_str());
     const std::string error = open_refusal(wide.desc);
     require(error.empty(), ("a wide residual of HC READ and WRITE opens (" + error + ")").c_str());
     // No stack shares its rounds of several sequences (regions/batch_hc.cpp hc_model): each runs its own.
@@ -2192,7 +2170,7 @@ void owned_weights_of_side_reads() {
 
 // The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
 // updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
-// updates, pass the gate and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
+// updates, keep the rules and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
 // broken alone (gdp_rule_cases) is refused before any device work in core/interfaces/abi_checks.h's words, as cpu_ref
 // refuses it (tests/backends/cpu_ref/open_test.cpp).
 void gated_delta_product_open() {
@@ -2203,7 +2181,7 @@ void gated_delta_product_open() {
     const std::string tag = "a gated delta product of " + std::to_string(updates) + " updates";
     std::string why;
     require(abi_modes_implemented(model.desc, &why) && why.empty(),
-            (tag + ": the gate passes it (" + why + ")").c_str());
+            (tag + ": the rules take it (" + why + ")").c_str());
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
     const int rc = api->open(&model.desc, &opts, &bm);
@@ -2224,7 +2202,7 @@ void gated_delta_product_open() {
     c.set(model);
     std::string why;
     require(!abi_modes_implemented(model.desc, &why) && why == c.refusal,
-            (std::string(c.what) + ": the gate's rules refuse it (" + why + ")").c_str());
+            (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
     const int rc = api->open(&model.desc, &opts, &bm);
@@ -2255,7 +2233,7 @@ void dsa_rules() {
     std::string why;
     abi_modes_implemented(model.desc, &why);
     const std::string want = c.reason ? rules::block_refusal(FLYX_BLOCK_ATTN, DsaModel::kAttn, c.reason) : "";
-    require(why == want, (std::string(c.what) + ": the gate's rules (" + why + ")").c_str());
+    require(why == want, (std::string(c.what) + ": the rules (" + why + ")").c_str());
     const std::string error = open(model);
     require(error == want, (std::string(c.what) + (c.reason ? ": refused (" : ": opens (") + error + ")").c_str());
   }
