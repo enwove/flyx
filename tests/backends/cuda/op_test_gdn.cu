@@ -1706,8 +1706,10 @@ void test_sparse_index_rollback_and_prec() {
 // radix passes), all zeros and zeros at the cut (bin 0 of equal keys), denormals beside the zeros at the cut (bin 0 of
 // unequal keys), a bin taken whole at the first pass and at the second.  Rows of 8192 groups keeping 2048 and 512
 // (Qwen4's 32K), short rows and rows that keep every group (n <= keep), 16384 (the most registers), 20000 without
-// scratch (the select reading its scores again a sweep) and with it (2-stage), 40000 keeping 1024 (2-stage, the
-// merge past its registers).  Every row's groups, bit for bit.
+// scratch (the select reading its scores again a sweep) and with it (2-stage), 65539 keeping 512 (sweeps of eight
+// steps, the last batch partial), and 2-stage rows whose merge holds its keys in registers, 40000, 20000 and 33000
+// keeping 1024 (every chunk full; every chunk short of keep; the last chunk alone short), or sweeps past them, 66000
+// and 70000 keeping 2048 (the last chunk short; every chunk full, read in place).  Every row's groups, bit for bit.
 void test_qsa_select() {
   std::printf("qsa select\n");
   struct Config {

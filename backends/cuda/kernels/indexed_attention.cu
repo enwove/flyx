@@ -1428,8 +1428,11 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
   if (!threadIdx.x) cand_counts[lr * kQsaSelectChunks + c] = ix.keep;
 }
 
+// A row's merge of its chunks' candidates is one block: as many threads as a block holds, each sweeping fewer keys.
+constexpr int kSelectStage2Threads = 1024;
+
 template <int MAXJ, class Key = QsaKey>
-__global__ void __launch_bounds__(kSelectThreads, 2)
+__global__ void __launch_bounds__(kSelectStage2Threads, 1)
     k_select_groups_stage2(SparseIndex ix, const float* cand_scores, const int* cand_ids, const int* cand_counts,
                            int* __restrict__ selected, int first, const DevParams* p, const TreeRows* tree) {
   pdl_wait();
@@ -1438,7 +1441,7 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
   const int r = first + lr, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
   selected += size_t(lr) * ix.keep;
   if (n <= ix.keep) {
-    for (int i = threadIdx.x; i < n; i += kSelectThreads) selected[i] = i;
+    for (int i = threadIdx.x; i < n; i += kSelectStage2Threads) selected[i] = i;
     return;
   }
   __shared__ int c_off[kQsaSelectChunks + 1];
@@ -1471,7 +1474,7 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
     }
     return size_t(lo) * ix.keep + (i - c_off[lo]);
   };
-  select_top_ordered<kSelectThreads, MAXJ, Key>(
+  select_top_ordered<kSelectStage2Threads, MAXJ, Key>(
       total, ix.keep, [&](int i) { return Key::of(row_cs[locate(i)]); },
       [&](int out_i, int i) { selected[out_i] = row_ci[locate(i)]; });
 }
@@ -4088,12 +4091,12 @@ void launch_decode_gqa_hd(int hd, SparseIndex ix, const int* selected, const flo
   else run(std::integral_constant<int, 256>{});
 }
 
-// The register slots a select lane takes for a row of up to `keys` keys (kSelectThreads * slots of them): the fewest
-// that hold them, at most 32 (past that the select reads its keys again each sweep).
-template <class Launch>
+// The register slots a select lane of a THREADS-thread block takes for a row of up to `keys` keys (THREADS * slots of
+// them): the fewest that hold them, at most 32 (past that the select reads its keys again each sweep).
+template <int THREADS = kSelectThreads, class Launch>
 void with_select_slots(int keys, Launch launch) {
-  if (keys <= kSelectThreads * 8) launch(std::integral_constant<int, 8>{});
-  else if (keys <= kSelectThreads * 16) launch(std::integral_constant<int, 16>{});
+  if (keys <= THREADS * 8) launch(std::integral_constant<int, 8>{});
+  else if (keys <= THREADS * 16) launch(std::integral_constant<int, 16>{});
   else launch(std::integral_constant<int, 32>{});
 }
 
@@ -4117,14 +4120,14 @@ void select_groups(SparseIndex ix, const float* scores, int stride, int* selecte
         k_select_groups_stage1<S, Key><<<dim3(kQsaSelectChunks, n), kSelectThreads, 0, st>>>(
             ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
     });
-    with_select_slots(kQsaSelectChunks * ix.keep, [&](auto slots) {
+    with_select_slots<kSelectStage2Threads>(kQsaSelectChunks * ix.keep, [&](auto slots) {
       constexpr int S = decltype(slots)::value;
       if (L)
-        launch_dependent(k_select_groups_stage2<S, Key>, dim3(n), dim3(kSelectThreads), qsa_launch(*L, st), ix,
+        launch_dependent(k_select_groups_stage2<S, Key>, dim3(n), dim3(kSelectStage2Threads), qsa_launch(*L, st), ix,
                          cand_scores, cand_ids, cand_counts, selected, first, p, tree);
       else
-        k_select_groups_stage2<S, Key><<<n, kSelectThreads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts, selected,
-                                                                     first, p, tree);
+        k_select_groups_stage2<S, Key><<<n, kSelectStage2Threads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts,
+                                                                           selected, first, p, tree);
     });
   } else {
     with_select_slots(max_groups, [&](auto slots) {
