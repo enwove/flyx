@@ -186,8 +186,8 @@ void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<in
 }
 
 // The fewest rows at which decode_once_stage_need names staging (RowNeeds::decode_once_from): a candidate's
-// min_rows is INT_MAX exactly where its codes or scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero
-// from the least min_rows on.
+// min_rows is INT_MAX exactly where its scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero from the
+// least min_rows on.
 int decode_once_first_width(const flyx_bmodel* m) {
   const int tuning = m->opt.kernels.tuning;
   int from = INT_MAX;
@@ -1161,7 +1161,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
       b->scratch.pass_reg_b_bytes = t_hi > t_reg_b_lo ? size_t(t_hi - t_reg_b_lo) : 0;
       b->scratch.pass_f32_tail_bytes = t_hi > t_f32_lo ? size_t(t_hi - t_f32_lo) : 0;
     }
-    if (!lay.w_stage_q8.empty() && !lay.w_stage_scale.empty()) {
+    if (!lay.w_stage_scale.empty()) {
       b->scratch.w_stage_q8 = lay.w_stage_q8.ptr<int8_t>(base);
       b->scratch.w_stage_scale = lay.w_stage_scale.ptr<float>(base);
       b->scratch.w_stage_q8_cap = lay.w_stage_q8.bytes;

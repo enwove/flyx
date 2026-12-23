@@ -445,7 +445,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.scratch_rows = s_rows;
     out.scratch_k_max = km;
     out.scratch = cur.take_bytes(bytes);
-    if (s_rows > FLYX_MAX_ROWS && spec.decode_once_codes_bytes > 0 && spec.decode_once_scales_bytes > 0) {
+    if (s_rows > FLYX_MAX_ROWS && spec.decode_once_scales_bytes > 0) {  // codes may be none (in the blocks)
       out.w_stage_q8 = cur.take_bytes(spec.decode_once_codes_bytes);
       out.w_stage_scale = cur.take_bytes(spec.decode_once_scales_bytes);
     }

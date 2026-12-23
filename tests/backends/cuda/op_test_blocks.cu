@@ -2325,8 +2325,10 @@ void test_blocks_decode_once() {
       !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q6_K, K) &&
       !gemm_blocks_decode_once_supported(FLYX_DT_GGML_IQ3_XXS, 320) &&
       gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX &&
-      gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_Q4_K, N, K) == size_t(N) * (K / 16) * sizeof(float);
-  std::printf("  %-4s unsupported type / non-256 K / defaults rejected; Q4_K's minimums staged\n",
+      gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_Q4_K, N, K) == size_t(N) * (K / 16) * sizeof(float) &&
+      gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_Q4_K, N, K) == 0 &&
+      gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_Q5_K, N, K) == size_t(N) * K;
+  std::printf("  %-4s unsupported type / non-256 K / defaults rejected; Q4_K's minimums staged, its codes not\n",
               unsupported_ok ? "ok" : "FAIL");
   g_fail += !unsupported_ok;
 
@@ -2343,6 +2345,10 @@ void test_blocks_decode_once() {
     view.nbytes = file.size();
     BlockMat W = up_blocks(bt.dtype, file, N);
     W.q8 = true;
+    // No codes staging where a type stages none (Q4_K reads its codes from its blocks), as the runtime carves it.
+    const size_t codes = gemm_blocks_decode_once_codes_bytes(bt.dtype, N, K);
+    sc.w_stage_q8 = codes > 0 ? w_q8 : nullptr;
+    sc.w_stage_q8_cap = codes;
 
     Vec want(size_t(R) * N);
     ops::linear_a8(x.data(), R, K, &view, N, want.data());

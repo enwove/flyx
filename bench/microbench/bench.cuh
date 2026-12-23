@@ -116,7 +116,8 @@ struct Buffers {
     for (void* p : host) CK(cudaFreeHost(p));
   }
   template <class T>
-  T* alloc(size_t n) {
+  T* alloc(size_t n) {  // null for none (a staging plane a type does not have)
+    if (n == 0) return nullptr;
     T* p;
     CK(cudaMalloc(&p, n * sizeof(T)));
     device.push_back(p);

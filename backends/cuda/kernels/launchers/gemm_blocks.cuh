@@ -103,8 +103,8 @@ bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const
 // Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on GGML block
 // weights of 256 values (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S, Q4_K, Q5_K; kSub=16: IQ2_S, IQ2_XS, Q3_K,
 // IQ1_M): decodes the packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale (Q4_K's and Q5_K's minimums
-// after their scales) and multiplies with L2-swizzled 128x128 int8 tensor-core tiles, producing k_gemm_blocks_q8's
-// exact bits (0 bit diffs).
+// after their scales; Q4_K's codes are read from its blocks, so its codes take no staging) and multiplies with
+// L2-swizzled 128x128 int8 tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
 bool gemm_blocks_decode_once_supported(int dtype, int K);
 int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K);
 bool gemm_blocks_decode_once_takes(int tuning, const BlockMat& W, int K, int rows, const Scratch* sc);

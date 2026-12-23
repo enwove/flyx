@@ -618,7 +618,7 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   const bool overlay = prefill && d.moe_experts > 0;
   const int s_rows = op_sizing::scratch_rows(rows, d);
   out.prefix = a(gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
-  if (prefill && s_rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0)
+  if (prefill && s_rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
     out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   const int index = index_rows(d);
   if (index > 0 && !overlay) out.prefix += a(r * uint64_t(index) * sizeof(float));
@@ -697,7 +697,7 @@ inline uint64_t head_op_workspace_bytes(int rows, int hidden, const GenericWorks
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   const int km = d.k_max > 0 ? std::max(64, std::min(round_up_64(d.k_max), round_up_64(hidden))) : round_up_64(hidden);
   uint64_t b = a(gemm_scratch_bytes(rows, km, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
-  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0)
+  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
     b += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   b += a(uint64_t(rows) * uint64_t(hidden) * sizeof(float));
   if (d.lora > 0) b += a(uint64_t(rows) * uint64_t(d.lora) * sizeof(float));
@@ -726,7 +726,7 @@ inline uint64_t drafter_context_workspace_bytes(int rows, const GenericWorkspace
   const uint64_t r = uint64_t(rows);
   const int s_rows = scratch_rows(rows, d);
   uint64_t off = gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
-  if (s_rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
+  if (s_rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0) {
     off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
           align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
   }
