@@ -4505,9 +4505,11 @@ void test_hc() {
       CK(cudaMemcpy(hc1.data(), d_c1, hc1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
       check_flag(hi0 == hi1 && same_f32_bits(d_w0, d_w1, size_t(rc_r) * rc_k) && hc0 == hc1,
                  "moe_route_counted(E=256, K=8, R=8) == moe_route + moe_place_ids bit-exact");
-      // Also verify single-warp R=1 and fused single-CTA task grouping across R=1, 2, 8, 16, softmax & sigmoid + bias.
+      // Also verify single-warp R=1 and fused single-CTA task grouping across R=1, 2, 8, 16, softmax & sigmoid + bias,
+      // and each of them with an expert's scale on every weight (Gemma 4's routers).
       for (const int test_r : {1, 2, 8, 16}) {
-        for (const int sig : {0, 1}) {
+        for (const int sig : {0, 1, 2, 3}) {
+          const bool scaled = sig >= 2;
           seed("moe_route_group", test_r * 10 + sig, rc_e);
           Vec lg = randv(size_t(test_r) * rc_e, 1.0);
           // Inject ties and a NaN to verify exact tie-breaking and NaN-to-bottom ordering vs moe_route.
@@ -4515,9 +4517,12 @@ void test_hc() {
             lg[3] = lg[7];
             lg[size_t(rc_e) + 11] = std::numeric_limits<double>::quiet_NaN();
           }
-          const Vec bvec = sig ? randv(rc_e, 0.25) : Vec{};
+          const Vec bvec = sig & 1 ? randv(rc_e, 0.25) : Vec{};
+          Vec svec = scaled ? randv(rc_e, 0.5) : Vec{};
+          for (double& v : svec) v = std::exp(v);
           auto* dl = up(lg);
-          auto* db = sig ? up(bvec) : nullptr;
+          auto* db = sig & 1 ? up(bvec) : nullptr;
+          auto* ds = scaled ? up(svec) : nullptr;
           const int M = test_r * rc_k;
           auto* di0 = dev<int>(M);
           auto* di1 = dev<int>(M);
@@ -4532,10 +4537,10 @@ void test_hc() {
           gsc.tasks = dev<MoeTask>(M);
           gsc.n_tasks = dev<int>(1);
           CK(cudaMemset(gsc.n_tasks, 0, sizeof(int)));
-          moe_route(dl, db, test_r, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di0, dw0, TL);
+          moe_route(dl, db, test_r, rc_e, rc_k, (sig & 1) != 0, true, 1e-6f, 1.f, di0, dw0, TL, nullptr, false, ds);
           moe_place_ids(di0, M, rc_e, nullptr, dc0, nullptr, 0);
-          const bool grouped = moe_route_counted(dl, db, test_r, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di1, dw1, dc1,
-                                                 TL, test_r >= 2 ? &gsc : nullptr, test_r >= 2 ? 4 : 0);
+          const bool grouped = moe_route_counted(dl, db, test_r, rc_e, rc_k, (sig & 1) != 0, true, 1e-6f, 1.f, di1, dw1,
+                                                 dc1, TL, test_r >= 2 ? &gsc : nullptr, test_r >= 2 ? 4 : 0, ds);
           std::vector<int> i0(M), i1(M);
           std::vector<uint32_t> c0(rc_e), c1(rc_e);
           CK(cudaMemcpy(i0.data(), di0, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
@@ -4569,13 +4574,46 @@ void test_hc() {
             ok &= (nt == want_nt) && (total_nb == M);
           }
           char msg[128];
-          std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, E=%d, K=%d, sig=%d, grp=%d) bit-exact", test_r, rc_e,
-                        rc_k, sig, int(grouped));
+          std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, E=%d, K=%d, sig=%d, scales=%d, grp=%d) bit-exact",
+                        test_r, rc_e, rc_k, sig & 1, int(scaled), int(grouped));
           check_flag(ok, msg);
-          for (void* p : std::initializer_list<void*>{dl, db, di0, di1, dw0, dw1, dc0, dc1, gsc.pairs, gsc.tasks,
+          for (void* p : std::initializer_list<void*>{dl, db, ds, di0, di1, dw0, dw1, dc0, dc1, gsc.pairs, gsc.tasks,
                                                       gsc.n_tasks})
             if (p) CK(cudaFree(p));
         }
+      }
+      // More than 256 experts (k_moe_route_512 and its counts), with and without the experts' scales.
+      for (const bool scaled : {false, true}) {
+        const int e512 = 384, r512 = 3, m512 = r512 * rc_k;
+        seed("moe_route_counted_512", e512, int(scaled));
+        Vec lg = randv(size_t(r512) * e512, 1.0), svec = scaled ? randv(e512, 0.5) : Vec{};
+        lg[5] = lg[300];
+        for (double& v : svec) v = std::exp(v);
+        auto* dl = up(lg);
+        auto* ds = scaled ? up(svec) : nullptr;
+        auto* di0 = dev<int>(m512);
+        auto* di1 = dev<int>(m512);
+        auto* dw0 = dev<float>(m512);
+        auto* dw1 = dev<float>(m512);
+        auto* dc0 = dev<uint32_t>(e512);
+        auto* dc1 = dev<uint32_t>(e512);
+        CK(cudaMemset(dc0, 0, size_t(e512) * sizeof(uint32_t)));
+        CK(cudaMemset(dc1, 0, size_t(e512) * sizeof(uint32_t)));
+        moe_route(dl, nullptr, r512, e512, rc_k, false, true, 1e-6f, 1.f, di0, dw0, TL, nullptr, /*force_generic=*/true,
+                  ds);
+        moe_place_ids(di0, m512, e512, nullptr, dc0, nullptr, 0);
+        moe_route_counted(dl, nullptr, r512, e512, rc_k, false, true, 1e-6f, 1.f, di1, dw1, dc1, TL, nullptr, 0, ds);
+        std::vector<int> i0(m512), i1(m512);
+        std::vector<uint32_t> c0(e512), c1(e512);
+        CK(cudaMemcpy(i0.data(), di0, size_t(m512) * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(i1.data(), di1, size_t(m512) * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(c0.data(), dc0, size_t(e512) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(c1.data(), dc1, size_t(e512) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check_flag(i0 == i1 && same_f32_bits(dw0, dw1, size_t(m512)) && c0 == c1,
+                   scaled ? "moe_route_counted(E=384, K=8, R=3, scales) == k_moe_route + moe_place_ids bit-exact"
+                          : "moe_route_counted(E=384, K=8, R=3) == k_moe_route + moe_place_ids bit-exact");
+        for (void* p : std::initializer_list<void*>{dl, ds, di0, di1, dw0, dw1, dc0, dc1})
+          if (p) CK(cudaFree(p));
       }
       for (void* p : std::initializer_list<void*>{d_lg, d_i0, d_i1, d_w0, d_w1, d_c0, d_c1}) CK(cudaFree(p));
     }

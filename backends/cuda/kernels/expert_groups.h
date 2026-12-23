@@ -172,13 +172,14 @@ int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta,
                                int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
                                const ExpertGroupTable* gt = nullptr, int grouped_in = 0);
 
-// Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping, logit bias,
-// or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).
+// Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping or logit bias:
+// bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts), each weight times its expert's
+// scale where expert_scale gives them (Gemma 4's) as moe_route's.
 // When group_sc && group_bm > 0 on small decode shapes (2 <= rows <= 16, E <= 256, top_k <= 16), also fuses
 // k_moe_group_tasks into the same single-CTA launch and returns true so the downstream MoE GEMM skips grouping.
 bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                        bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
                        uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc = nullptr,
-                       int group_bm = 0);
+                       int group_bm = 0, const float* expert_scale = nullptr);
 
 }  // namespace flyx::cuda
