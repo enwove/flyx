@@ -454,6 +454,8 @@ static bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L) 
 }
 
 namespace {
+bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+
 // The gated norm and out projection of a GDN block's outputs o, rows ld_o apart.  The gated delta product's norm
 // (ABI 142) where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
 // delta product's pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one
@@ -464,6 +466,9 @@ void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused
   const int H = g.hidden, C = gd.C(), vd = g.v_width();
   const float* z = v.b.proj + C;
   const bool gdp_norm = gd.gate_first || gd.norm_per_head || ld_o != vd;
+  // Where gemm takes the gated norm's float32 rows to per-row INT8 (try_gemm_i8_row_tma_f32), the fused path writes
+  // them too: rows the norm staged in 8 bits would reach that GEMM quantized twice (gemm_presplit's per-row repack).
+  if (fused && !add16 && lin_i8_row_f32_takes(g.w_out, vd, R, v.L)) fused = false;
   if (fused) {
     if (gdp_norm)
       gdp_gated_norm_split(o, ld_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());

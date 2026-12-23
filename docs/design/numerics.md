@@ -262,7 +262,11 @@ output `rn(float(sum) * rn(a_scale * w_scale))`, bit-identical across tile sizes
 counts. Inputs come directly from float32 rows via `i8_row_quant_f32` (`gemm_blocks` non-staged passes), from direct
 per-row INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`, `gdn_gated_norm_split_o16_row_i8`, and
 `gemm_i8_row_tma_hc_down_split`'s fused `act_i8` epilogue), or from `Q8_0` weights/staged activations via single-pass
-`i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0`. Rounds (`rows <= 16` / `L.round_rows`), narrow passes (`rows < 512`, or layers a GPU's `[[i8_row_tma]]` rules do
+`i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0`. Staged rows repacked so are quantized twice (k_stage_q8's groups,
+then a row's scale), other bits than `i8_row_quant_f32`'s: a fused producer stages a Q8_0 GEMM's rows in 8 bits only
+where fusion=0's `gemm` would not take its float32 rows to per-row INT8 (`lin_i8_row_f32_takes`: the HC MIX's rows for
+the block after it, `next_reads_pass_q8`; a GDN's gated norm, `gdn_out_project_from`; a latent MoE's `latent_norm`),
+else it writes the float32 rows and runs `gemm`, so a fused pass gives fusion=0's bits (gate 2). Rounds (`rows <= 16` / `L.round_rows`), narrow passes (`rows < 512`, or layers a GPU's `[[i8_row_tma]]` rules do
 not take: the RTX 5070 Ti's take a layer of at least 1024 columns from 768 rows where K >= 4096, from 1024 with 2048
 columns and K >= 1024, from 2048 with K >= 512, and no other, its per-row path the slower there), and `q8_tma=0` keep
 `Q8_0` block-32 scales unchanged (a row's bits by its pass's rows and its layer's shape, never by a drafter: rule 4). Gate 1 float64 op tests live in `test_hc_prefill_tma_mix`
