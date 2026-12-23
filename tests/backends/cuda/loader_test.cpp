@@ -945,6 +945,13 @@ void tuning_ahead_blocks() {
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_rel_round_wide_least(-1) == 0,
           "the tables' blocks of a wide round's relative attention");
+  // The widest 8-bit row of which a one-row round's sandwich norm is one launch: a table's own, else none.
+  require(gemm_tuning_round_sandwich_q8(gemm_tuning_named("rtx5080")) == 2816 &&
+              gemm_tuning_round_sandwich_q8(gemm_tuning_named("rtx5090")) == 0 &&
+              gemm_tuning_round_sandwich_q8(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_round_sandwich_q8(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_round_sandwich_q8(-1) == 0,
+          "the tables' widest row of a one-row round's sandwich norm in one launch");
   const int pro6000 = gemm_tuning_named("rtxpro6000");
   require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
               arch_cc == 0,

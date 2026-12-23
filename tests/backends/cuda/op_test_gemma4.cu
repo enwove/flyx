@@ -55,9 +55,10 @@ void norm_add_case() {
 }
 
 // Fused sandwich-norm (norm_add_rmsnorm_split) vs float64 ops::rmsnorm (Gate 1), vs unfused norm_add + rmsnorm_split
-// (0-ULP bit-exact, Gate 2), and row-count independence R > 1 vs R = 1 (Gate 4), across H in {256, 2048, 5120, 6656,
-// 8192, 8704} (covering kNormCache = 16 boundary and post-cache tail), R in {1, 4, 8, 16, 37}, offset in {0, 1},
-// q8 in {false, true}, bf16 in {false, true}, and scale in {null, 1.0, != 1.0}.
+// (0-ULP bit-exact, Gate 2), and row-count independence R > 1 vs R = 1 (Gate 4), across H in {256, 2048, 2560, 2816,
+// 4096, 5120, 6656, 8192, 8704} (covering kNormCache = 16 boundary and post-cache tail, and the rows of Gemma 4 E4B
+// and 26B-A4B, which a one-row round takes in the one launch where its GPU's table says: sandwich_q8_takes), R in {1,
+// 4, 8, 16, 37}, offset in {0, 1}, q8 in {false, true}, bf16 in {false, true}, and scale in {null, 1.0, != 1.0}.
 void norm_add_rmsnorm_split_case() {
   auto download_u32 = [](const float* p, size_t count) {
     CK(cudaDeviceSynchronize());
@@ -90,7 +91,7 @@ void norm_add_rmsnorm_split_case() {
   const float* scales[3] = {nullptr, ds_one, ds_val};
   const double scale_d[3] = {1.0, 1.0, double(float(0.6182))};
 
-  for (const int H : {256, 2048, 4096, 5120, 6656, 8192, 8704}) {
+  for (const int H : {256, 2048, 2560, 2816, 4096, 5120, 6656, 8192, 8704}) {
     for (const int R : {1, 4, 8, 16, 37}) {
       seed("norm_add_rmsnorm_split", H, R);
       Vec x0 = randv(size_t(R) * H, 4.0), y = randv(size_t(R) * H, 30.0);
@@ -466,6 +467,17 @@ void norm_add_rmsnorm_split_case() {
                     static_cast<void*>(dpw), static_cast<void*>(dnw), static_cast<void*>(d_gen),
                     static_cast<void*>(sc_mem)})
       CK(cudaFree(p));
+  }
+
+  {  // Where 8-bit staged rows take the one launch: any rows up to kSandwichQ8, a one-row round up to its GPU's width.
+    const bool ok = sandwich_q8_takes(kSandwichQ8, 0, 0) && sandwich_q8_takes(kSandwichQ8, 37, 0) &&
+                    sandwich_q8_takes(kSandwichQ8, 6, 2816) && !sandwich_q8_takes(kSandwichQ8 + 32, 0, 8192) &&
+                    !sandwich_q8_takes(2816, 1, 0) && sandwich_q8_takes(2816, 1, 2816) &&
+                    sandwich_q8_takes(2560, 1, 2816) && !sandwich_q8_takes(2560, 2, 2816) &&
+                    !sandwich_q8_takes(2816, FLYX_MAX_ROWS, 2816) && !sandwich_q8_takes(3840, 1, 2816) &&
+                    !sandwich_q8_takes(1040, 1, 2816) && !sandwich_q8_takes(2832, 1, 2816);
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "sandwich_q8_takes: a pass's width, one row's by its table");
+    g_fail += !ok;
   }
 
   CK(cudaFree(ds_one));

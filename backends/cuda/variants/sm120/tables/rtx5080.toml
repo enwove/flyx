@@ -12,6 +12,12 @@
 sku = "rtx5080"
 devices = ["NVIDIA GeForce RTX 5080"]
 pdl = true
+# A one-row round's sandwich norm in one launch up to the 26B-A4B's rows.  Gemma 4 UD-Q4_K_XL, driver 595.99.02, 250
+# W, decode without a drafter, six pairs of runs in turns (bench/ab/gguf_tables.md's command and prompts; the same
+# answers): E4B (rows of 2560) 249.0 -> 257.0 tok/s, +3.2%, and the 26B-A4B (2816) 261.9 -> 267.3, +2.1%, each six of
+# six.  No wider: the 12B (3840) 115.1 -> 114.9, -0.2%, none of six.  No more rows: the 26B-A4B's rounds with its
+# assistant -0.2%, two of six.
+round_sandwich_q8 = 2816
 
 # Gemma 4 12B's and 26B-A4B's Q4_0 projections (the QAT files' UD-Q4_K_XL) on gemm_q8_0_pass's tiles instead of
 # blocks_q8 (`cuda_bench passtiles Q4_0 30720x3840 3840x15360 8192x3840 8704x3840 3840x4096 3840x8192` and

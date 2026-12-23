@@ -1190,6 +1190,10 @@ void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float 
   }
 }
 
+bool sandwich_q8_takes(int n, int round_rows, int round_most) {
+  return n % 32 == 0 && (n <= kSandwichQ8 || (round_rows == 1 && n <= round_most));
+}
+
 void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
                             float post_eps, const float* scale, const float* next_w, float next_offset,
                             float next_eps, int rows, int n, const Launch& L, bool q8, float* also, bool hi_only) {

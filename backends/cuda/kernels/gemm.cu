@@ -244,6 +244,9 @@ int gemm_tuning_round_wide(int tuning) {
 int gemm_tuning_rel_round_wide_least(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kRelRoundWideLeast[tuning] : 0;
 }
+int gemm_tuning_round_sandwich_q8(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kRoundSandwichQ8[tuning] : 0;
+}
 
 bool gemm_tuning_skinny_l1(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].skinny_l1;

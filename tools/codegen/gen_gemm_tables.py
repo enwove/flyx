@@ -126,6 +126,12 @@ its architecture's takes, else 0 (never).  attn_far_pairs changes no bit.
 attn_round_far does (the float32 kernel's bits without it): a table names it
 for the GPUs it was timed on, with the count its accuracy was held with
 (docs/design/numerics.md), and every other GPU keeps 0.
+And the widest row of 8-bit inputs of which a round of one row norms a
+block's output into the residual and the next block's input in one launch
+(norm_add_rmsnorm_split; launchers/rows.cuh: sandwich_q8_takes),
+``round_sandwich_q8 = 2816``: a table's own count, which no table inherits and
+no GPU that runs the table as its architecture's takes, else 0 (the width a
+prompt pass has it at); it changes no bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -285,7 +291,8 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
               ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
               ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
-              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"))
+              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"),
+              ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
@@ -1323,7 +1330,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "times controllers of a loop_control launch from which a gate block takes two outputs, and four (0: the "
                "table names none); the far key tiles of relative attention from which a round's row takes them on "
                "binary16 tensor cores (0: never) and the rows times far keys from which a prompt pass takes them on a "
-               "kernel of their own (0: never).")
+               "kernel of their own (0: never); the widest 8-bit row a one-row round's sandwich norm is one launch "
+               "of (0: a prompt pass's width).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
