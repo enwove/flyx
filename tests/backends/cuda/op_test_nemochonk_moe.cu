@@ -1242,7 +1242,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     CK(cudaFree(r.ring));
     free_all({d_res});
   }
-  {  // gathered rounds (P2): every cold expert of the round copied, then one alone (the others read in place)
+  {  // gathered rounds: every cold expert of the round copied, then one alone (the others read in place)
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
@@ -1778,10 +1778,11 @@ void relu2_bf16_experts_case(int H, int I) {
 // rows (and swiglu_moe_q8 into the grouped down GEMM's rows), a pass of 40 on the group tables where
 // moe_grouped_blocks_takes (MXFP4 too), else a bank a group and moe_sum_slots; the pass gathered (paged_pass_gather.h:
 // the cold experts it routes to copied in waves of all of them, of 3 and of 1, the device's experts read through the
-// tables, its plan checked; refused for a ring of no copy, a round's rows and no cold expert); gathered rounds (P2, the
-// 5090's decode: gather_plan, gather_copy_grouped's copies in one buffer, gate|up's then down's, the grouped GEMMs in
-// place over every expert and a bank on the copies, moe_sum_slots) of 1, 4 and 8 rows, every cold expert of the round
-// copied, then one alone (the others read in place from host memory).  Then bf16 rows (bind's bf16 experts).
+// tables, its plan checked; refused for a ring of no copy, a round's rows and no cold expert); gathered rounds (a
+// decode round that copies its cold experts: gather_plan, gather_copy_grouped's copies in one buffer, gate|up's then
+// down's, the grouped GEMMs in place over every expert and a bank on the copies, moe_sum_slots) of 1, 4 and 8 rows,
+// every cold expert of the round copied, then one alone (the others read in place from host memory).  Then bf16 rows
+// (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
   struct Types {
@@ -1813,7 +1814,7 @@ struct LatentCase {
 
 // Where a run's routed experts are read: one matrix in device memory (MoeRun::resident_experts: an MTP layer's MoE);
 // paged groups through their ExpertGroupTable, half of them in device memory and half read in place from mapped host
-// memory (a target layer's, P0 and P1); a gathered round (P2): the cold experts' copies beside the table.
+// memory (a target layer's); a gathered round: the cold experts' copies beside the table.
 enum class Experts { resident, paged, gathered };
 
 struct LatentRun {
@@ -2156,8 +2157,8 @@ void latent_case(const LatentCase& c) {
     expect_bits("moe_latent add_rows: x + (mlp + routed) in float32" + tag, rounds[16], want);
   }
 
-  // The tables (risk R8: no per-expert addresses baked on the host): the grouped dp4a GEMMs take every round, the
-  // group tables every pass (moe_grouped_blocks_takes (MXFP4 too)), the bits of the resident experts'
+  // The tables (no per-expert addresses baked on the host): the grouped dp4a GEMMs take every round, the group tables
+  // every pass (moe_grouped_blocks_takes (MXFP4 too)), the bits of the resident experts'
   bool tables = moe_grouped_blocks_takes(wu.w, kRows, K, Lt, &msc, TL, true) &&
                 moe_grouped_blocks_takes(wd.w, kRows, K, F, &msc, TL, true);
   for (const int R : {1, 4, 16})
@@ -2172,7 +2173,7 @@ void latent_case(const LatentCase& c) {
     if (fused) expect_bits("moe_latent paged = resident" + tag + name({fused, false}, kRows), y, pass64);
     else expect_bits("moe_latent paged = resident" + tag + name({fused, false}, kRows), y, st64.y);
   }
-  // P2: gathered rounds of rows whose experts are some in device memory and some not, the resident experts' bits
+  // Experts::gathered: rounds of rows whose experts are some in device memory and some not, the resident experts' bits
   for (const bool fused : {true, false})
     for (const int R : {1, kGatherRows}) {
       const int r0 = mixed_rows(st64.idx, K, R, kRows, dev_groups * G);
@@ -2196,21 +2197,21 @@ void latent_case(const LatentCase& c) {
 }  // namespace
 
 // A latent MoE layer (ABI 142's latent experts, NemoChonk's: moe_layer's latent path) spelled out in its launchers
-// (cuda_op_test links no regions): the router (FLYX_ACT_F32, sigmoid gating, the bias on the scores or the logits)
-// and latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts latent wide (MXFP4 up and
-// down, in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU MLP (Q8_0): both bodies
-// (an HC layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into post_raw, latent_up onto
-// it, add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over 3,072; the experts' F cut
-// to 256 and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6 latent 96, over 256), each
-// both ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8 RELU2 into a round's down
-// GEMM) = fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64 (fusion=0's stages, each on
-// the device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5, the routing on the device's
+// (cuda_op_test links no regions): the router (FLYX_ACT_F32, sigmoid gating, the bias on the scores or the logits) and
+// latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts latent wide (MXFP4 up and down,
+// in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU MLP (Q8_0): both bodies (an HC
+// layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into post_raw, latent_up onto it,
+// add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over 3,072; the experts' F cut to 256
+// and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6 latent 96, over 256), each both
+// ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8 RELU2 into a round's down GEMM) =
+// fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64 (fusion=0's stages, each on the
+// device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5, the routing on the device's
 // logits (the same experts, weights 1e-5), latent_down, up, the experts' sum, the MLP and the output 5e-5, relu2 1e-6
 // of each value, latent_norm 1e-5; up's values about the limit and past it.  R: a row alone the bits it has among 16.
-// add_rows' sum x + (mlp + routed) rounded once.  The tables (risk R8): the grouped dp4a GEMMs take every round and
-// moe_grouped_blocks_takes (MXFP4 too) every pass; paged groups (half in device memory, half read in place from mapped
-// host memory) through them, rounds of 1, 4 and 16 and the pass of 64, and gathered rounds (P2) of 1 and 4 rows, the
-// resident experts' bits.
+// add_rows' sum x + (mlp + routed) rounded once.  The tables (no per-expert addresses baked on the host): the grouped
+// dp4a GEMMs take every round and moe_grouped_blocks_takes (MXFP4 too) every pass; paged groups (Experts::paged: half
+// in device memory, half read in place from mapped host memory) through them, rounds of 1, 4 and 16 and the pass of 64,
+// and gathered rounds (Experts::gathered) of 1 and 4 rows, the resident experts' bits.
 void test_moe_latent() {
   std::printf("moe_latent\n");
   // NemoChonk's: Flash's bias on the logits beside HC bodies on side rows, and the other way about
