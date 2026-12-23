@@ -21,17 +21,17 @@ token, then the decode speed in tokens a second.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 71 s, 146 tok/s | pending | 132 s, 38 tok/s | 114 s, 63 tok/s | **50 s, 193 tok/s** |
+| RTX 5090 (32 GB) | **45 s, 151 tok/s** | **45 s, 151 tok/s** | 136 s, 37 tok/s | 114 s, 63 tok/s | 51 s, 199 tok/s |
 | RTX 4090 (24 GB) | **165 s, 104 tok/s** | pending | 184 s, 62 tok/s | - | - |
 | RTX 3090 (24 GB) | **384 s, 55 tok/s** | pending | 386 s, 15 tok/s | - | - |
-| RTX 5080 (16 GB) | **197 s, 32 tok/s** | pending | 334 s, 18 tok/s | - | - |
+| RTX 5080 (16 GB) | 187 s, 44 tok/s | **186 s, 129 tok/s** | 334 s, 18 tok/s | - | - |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 28 -tb 28 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048
 
 # llama.cpp, RTX 4090
@@ -312,11 +312,13 @@ Every answer was checked for the code hidden in the middle of the prompt.
 | RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) |
 
 Qwen4-35B-A3B and the Basalt column on the RTX 5080 ran on a second RTX 5080 machine of the same driver, power limit
-and CPU, flyx, llama.cpp and Basalt back to back.
+and CPU, flyx, llama.cpp and Basalt back to back. Qwen3.8-27B's flyx, llama.cpp and Basalt cells on the RTX 5090 ran
+back to back on a second RTX 5090 machine of the same driver and power limit, with an AMD EPYC 7V13 (28). Its flyx
+cells on the RTX 5080 ran on a third RTX 5080 machine, the same CPU without a quota (112), driver 580.178.04, 350 W.
 
 - **flyx**: built as its release package is, with CUDA 13.5.79 on Ubuntu 24.04. A model named by its Hugging Face
-  repository brings its drafter along; the runs named both files, except Qwen4-35B-A3B on the RTX 5080, which ran from
-  its model file alone (the file holds its MTP layer).
+  repository brings its drafter along; the runs named both files, except Qwen3.8-27B and Qwen4-35B-A3B on the RTX
+  5080, which ran from their model files alone (the files hold their MTP layers).
 - **llama.cpp**: commit `ca717f3`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to those cores.
 - **SGLang**: v1.0.1, its Docker image; for Muse Glimmer, the image `lmsysorg/sglang:dev-muse-glimmer-15`.
 - **Basalt**: v0.10.0, its release archive `basalt-v0.10.0-linux-x64.tar.gz`, run from the unpacked folder. Its
@@ -368,12 +370,13 @@ Google's assistant for Gemma 4.
 
 ### Settings of each cell
 
-What flyx's `--auto` took (`--auto aggressive` the same, but for the cells still pending above):
+What flyx's `--auto` took (`--auto aggressive` the same, but where a row names it and in the cells still pending above):
 
 | Model | GPU | K/V | Drafter |
 |---|---|---|---|
-| Qwen3.8-27B | RTX 5090 | FP8 | MTP |
+| Qwen3.8-27B | RTX 5090 | FP8, prompt attention in e4m3 | MTP |
 | | RTX 4090, RTX 3090, RTX 5080 | NVFP4 | MTP |
+| | RTX 5080, `--auto aggressive` | FP8, the positions past the GPU's first 38,368 read through the 2-bit copy | MTP |
 | Qwen4-35B-A3B | RTX 5090 | FP8 | MTP, then DFlash2 |
 | | RTX 4090, RTX 3090, RTX 5080 | FP8 | MTP |
 | Inkling-2-Mini | RTX 5090, RTX 4090, RTX 3090 | FP8 | DSpark |
