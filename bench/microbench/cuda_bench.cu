@@ -82,6 +82,8 @@
 //   cuda_bench graphs [K]  what an instantiated graph takes of the device's memory, by the nodes it holds (graphs.cu)
 //   cuda_bench paging KIND STEP [PIECE [FILL_TO]]  where the driver stops keeping allocations of a size on the GPU
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
+//   cuda_bench granules [RANGE]  mapping, making accessible and unmapping RANGE MiB of device memory, by the size of
+//                          the handles it is mapped from (paging.cu)
 //   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head: the prefill
 //                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
 //                          configuration (bf16_mt), us and GB/s of weights
@@ -5264,6 +5266,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
+  if (what == "granules") return bench_granules(argc, argv);  // the same
   if (what == "sample") {
     bench_sample(argc, argv);
     return 0;
@@ -5323,7 +5326,7 @@ int main(int argc, char** argv) {
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|passbands|decode_once|stack|group|mma|"
                 "host_read|stream|graphs|paging|"
                 "sample|"
-                "mt|qsa|planes|planes4\n");
+                "mt|qsa|planes|planes4|granules\n");
     return 2;
   }
   return 0;

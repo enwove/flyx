@@ -115,6 +115,9 @@ struct ObjectRecord {
   // Indexed by granule slot [0, va_bytes / granule): 0 = unmapped, non-zero = lent 1-granule handle.
   std::vector<uint64_t> device_granules;
   std::vector<uint32_t> device_refs;
+  // By granule slot, the handle the slot's granule went back to the pool at rest with (rest_device); 0 = none, and
+  // empty until the object first rests.  The pool says whether it still is there (PagePool::take_at_rest).
+  std::vector<uint64_t> device_rest;
   std::vector<ArenaBinding> arena_bindings;  // active placements inside ObjectTable's streaming arena
   // Active placement inside ObjectTable's shared pre-mapped phase pool (stream_arena_va_) for phase-switching
   // resident objects (zero VMM on prefill <-> decode transitions; kNoPoolOffset when not pool-resident).
@@ -310,6 +313,12 @@ class ObjectTable {
   // refcounts. This is the teardown path; per-piece releases stay with release_device_range. Never touches host_pool_.
   // Precondition: no GPU stream is accessing `id`.
   void unmap_device(int id, VmmStats* stats = nullptr);
+
+  // As unmap_device, with no driver call: the granules go back to device_pool_ at rest (page_pool.h), mapped where
+  // they are, and the next acquire_device_range or map_device of `id` takes back those the pool has not used since.
+  // For an object whose next use wants the same ranges: a session's objects when the session ends.
+  // Precondition: no GPU stream is accessing `id`.
+  void rest_device(int id);
 
   void add_host_valid_range(int id, size_t offset, size_t bytes);
   void clear_host_valid_range(int id, size_t offset, size_t bytes);

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace flyx::cuda::paged {
 
@@ -469,6 +470,7 @@ ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool regist
 
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
+  device_pool_.unmap_at_rest();  // the granules at rest are mapped in the objects' ranges freed below
   if (stream_arena_audit_token_) audit::dynamic_drop(stream_arena_audit_token_.get());
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
     VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
@@ -641,6 +643,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.mapped_bytes = 0;
     rec.device_granules.assign(n_granules, 0);
     rec.device_refs.assign(n_granules, 0);
+    rec.device_rest.clear();
     rec.host_va = 0;
     rec.host_mapped_bytes = 0;
     rec.host_granules.assign(n_granules, 0);
@@ -704,6 +707,8 @@ void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
                            "' has mapped pages; growing its VA reservation is only valid between passes");
   }
   if (rec.device_va && rec.va_bytes > 0) {
+    if (!rec.device_rest.empty()) device_pool_.unmap_at_rest();  // none may stay mapped in the range freed here
+    rec.device_rest.clear();
     device_va_index_.erase(rec.device_va);
     free_object_va(rec.device_va, rec.va_bytes);
     rec.device_va = 0;
@@ -1642,14 +1647,36 @@ void ObjectTable::prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats
 namespace {
 // The caller enforces the mapping mode. Only newly mapped pages participate in rollback.
 void acquire_device_granules(PagePool& pool, ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
-  std::vector<size_t> missing;
+  const size_t gran = pool.granule();
+  std::vector<size_t> missing, rested;
   for (size_t g = first_g; g < end_g; ++g) {
-    if (!rec.device_granules[g]) missing.push_back(g);
+    if (rec.device_granules[g]) continue;
+    // The slot's granule at rest, where the pool still holds it: mapped and accessible as rest_device left it.
+    const uint64_t h = g < rec.device_rest.size() ? std::exchange(rec.device_rest[g], 0) : 0;
+    if (h && pool.take_at_rest(h, rec.device_va + g * gran)) {
+      rec.device_granules[g] = h;
+      rec.mapped_bytes += gran;
+      rested.push_back(g);
+    } else {
+      missing.push_back(g);
+    }
   }
   if (!missing.empty()) {
     VmmGranuleBacking db{&pool, rec.device_va, &rec.device_granules, &rec.mapped_bytes, /*cpu_access=*/false,
                          &rec.device_refs, nullptr};
-    vmm_map_slots(db, missing, stats, "mapping device pages");
+    try {
+      vmm_map_slots(db, missing, stats, "mapping device pages");
+    } catch (...) {
+      // Only newly mapped pages roll back there; the ones taken from rest go back to it.
+      std::vector<PagePool::Mapped> back;
+      for (size_t g : rested) back.push_back({rec.device_granules[g], rec.device_va + g * gran});
+      pool.give_back_at_rest(back);
+      for (size_t g : rested) {
+        rec.device_rest[g] = std::exchange(rec.device_granules[g], 0);
+        rec.mapped_bytes -= gran;
+      }
+      throw;
+    }
   }
   for (size_t g = first_g; g < end_g; ++g) {
     rec.device_refs[g] += 1;
@@ -1776,6 +1803,26 @@ void ObjectTable::unmap_device(int id, VmmStats* stats) {
   auto& rec = get(id);
   // Teardown path for either mode: force-unmap every mapped granule and clear refcounts.
   force_unmap_granule_range(rec, 0, rec.device_granules.size(), stats);
+  rec.map_mode = DeviceMapMode::none;
+}
+
+void ObjectTable::rest_device(int id) {
+  auto& rec = get(id);
+  const size_t gran = device_pool_.granule();
+  std::vector<PagePool::Mapped> rest;
+  for (size_t g = 0; g < rec.device_granules.size(); ++g) {
+    if (rec.device_granules[g]) rest.push_back({rec.device_granules[g], rec.device_va + g * gran});
+  }
+  if (!rest.empty()) {
+    rec.device_rest.resize(rec.device_granules.size(), 0);
+    device_pool_.give_back_at_rest(rest);
+    for (size_t g = 0; g < rec.device_granules.size(); ++g) {
+      if (!rec.device_granules[g]) continue;
+      rec.device_rest[g] = std::exchange(rec.device_granules[g], 0);
+      rec.device_refs[g] = 0;
+    }
+    rec.mapped_bytes = 0;
+  }
   rec.map_mode = DeviceMapMode::none;
 }
 

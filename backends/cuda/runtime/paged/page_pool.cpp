@@ -29,6 +29,12 @@ PagePool::~PagePool() {
     released += granule_;
   }
   free_.clear();
+  for (const auto& [h, va] : rest_) {
+    (void)api.unmap(va, granule_);
+    api.release(h);
+    released += granule_;
+  }
+  rest_.clear();
   if (!lent_handles_.empty()) {
     std::fprintf(stderr,
                  "flyx-cuda: paged PagePool (%s) destroyed with %zu handles still lent (%zu B) -- "
@@ -68,8 +74,37 @@ size_t PagePool::release_idle_locked(size_t needed_bytes, VmmStats* stats) {
     created_bytes_ -= granule_;
     freed += granule_;
   }
+  while (freed < needed_bytes) {
+    const uint64_t h = unmap_one_at_rest_locked(stats);
+    if (!h) break;
+    const auto t0 = vmm::Clock::now();
+    api.release(h);
+    if (stats) {
+      stats->release_calls += 1;
+      stats->release_ms += vmm::elapsed_ms(t0);
+    }
+    free_bytes_ -= granule_;
+    created_bytes_ -= granule_;
+    freed += granule_;
+  }
   if (freed > 0) notify_delta_locked(-int64_t(freed));
   return freed;
+}
+
+uint64_t PagePool::unmap_one_at_rest_locked(VmmStats* stats) noexcept {
+  for (auto it = rest_.begin(); it != rest_.end(); ++it) {
+    const auto t0 = vmm::Clock::now();
+    if (vmm::driver().unmap(it->second, granule_) != CUDA_SUCCESS) continue;
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += 1;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+    const uint64_t h = it->first;
+    rest_.erase(it);
+    return h;
+  }
+  return 0;
 }
 
 void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmStats* stats) {
@@ -89,7 +124,15 @@ void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmSta
       taken.push_back(h);
     }
 
-    // 2. Create physical handles for any remaining granules.
+    // 2. Then granules at rest, out of the mappings they were left in.
+    while (taken.size() < count) {
+      const uint64_t h = unmap_one_at_rest_locked(stats);
+      if (!h) break;
+      free_bytes_ -= granule_;
+      taken.push_back(h);
+    }
+
+    // 3. Create physical handles for any remaining granules.
     while (taken.size() < count) {
       if (cap_bytes_ < std::numeric_limits<size_t>::max() && created_bytes_ + granule_ > cap_bytes_) {
         const std::string detail = "paged pool cap reached (" + std::to_string(cap_bytes_) + " B, need +" +
@@ -154,6 +197,42 @@ void PagePool::give_back(std::vector<uint64_t>& handles) {
     lent_bytes_ -= granule_;
   }
   handles.clear();
+}
+
+void PagePool::give_back_at_rest(const std::vector<Mapped>& granules) {
+  if (granules.empty()) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  std::unordered_set<uint64_t> seen;
+  seen.reserve(granules.size());
+  for (const Mapped& m : granules) {
+    if (!m.handle || !m.va || !seen.insert(m.handle).second || lent_handles_.find(m.handle) == lent_handles_.end()) {
+      throw std::logic_error("paged PagePool::give_back_at_rest: double or unknown handle return");
+    }
+  }
+  rest_.reserve(rest_.size() + granules.size());
+  for (const Mapped& m : granules) {
+    lent_handles_.erase(m.handle);
+    rest_.emplace(m.handle, m.va);
+    free_bytes_ += granule_;
+    lent_bytes_ -= granule_;
+  }
+}
+
+bool PagePool::take_at_rest(uint64_t handle, uintptr_t va) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = rest_.find(handle);
+  if (it == rest_.end() || it->second != va) return false;
+  rest_.erase(it);
+  lent_handles_.insert(handle);
+  free_bytes_ -= granule_;
+  lent_bytes_ += granule_;
+  if (lent_bytes_ > peak_lent_bytes_) peak_lent_bytes_ = lent_bytes_;
+  return true;
+}
+
+void PagePool::unmap_at_rest(VmmStats* stats) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  while (const uint64_t h = unmap_one_at_rest_locked(stats)) free_.push_back(h);
 }
 
 void PagePool::prewarm(size_t bytes, VmmStats* stats) {

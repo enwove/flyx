@@ -7,6 +7,13 @@
 // Uniform 1-granule handles eliminate size-class fragmentation, allow exact interval mapping/unmapping, and guarantee
 // shrink never discards retained prefix bytes.
 //
+// A granule at rest is idle and still mapped where its borrower left it: cuMemSetAccess and cuMemUnmap cost by the
+// handle (`cuda_bench granules`, RTX 5080, Linux driver 595.99: 512 MiB as 2 MiB handles 22.0 and 11.4 ms, as one
+// 512 MiB handle 0.14 and 0.06 ms, whatever the number of calls), so a borrower whose successor wants the same
+// granules at the same addresses (a session's K/V and state after the session before it) gives them back at rest
+// and takes them back with no driver call.  The pool unmaps one before it lends it to anyone else or releases it,
+// and lends its clean granules first.
+//
 // Lifetime requirement: a PagePool must outlive every ObjectTable that borrows handles from it.
 #pragma once
 
@@ -15,6 +22,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -74,6 +82,19 @@ class PagePool {
   void give_back(uint64_t handle);
   void give_back(std::vector<uint64_t>& handles);
 
+  // A lent granule and the address it is mapped at.
+  struct Mapped {
+    uint64_t handle;
+    uintptr_t va;
+  };
+  // Return borrowed granules that stay mapped at their addresses: idle like any other, at rest until the pool needs
+  // them.  Throws std::logic_error, and changes nothing, if any handle is not currently lent by this pool.
+  void give_back_at_rest(const std::vector<Mapped>& granules);
+  // Borrow `handle` again as it was left, if it is still at rest at `va`; false once the pool has unmapped it.
+  bool take_at_rest(uint64_t handle, uintptr_t va);
+  // Unmap every granule at rest (they stay idle), before the addresses they are mapped at are freed.
+  void unmap_at_rest(VmmStats* stats = nullptr) noexcept;
+
   // Pre-create idle handles at load so serving makes zero cuMemCreate calls up to `bytes`.
   // Does not touch lent_bytes_ or peak_lent_bytes_.
   void prewarm(size_t bytes, VmmStats* stats = nullptr);
@@ -105,6 +126,9 @@ class PagePool {
  private:
   void notify_delta_locked(int64_t delta);
   size_t release_idle_locked(size_t needed_bytes, VmmStats* stats);
+  // One granule at rest out of its mapping and out of rest_: its handle, or 0 where the driver refused the unmap of
+  // all of them.
+  uint64_t unmap_one_at_rest_locked(VmmStats* stats) noexcept;
 
   bool host_ = false;
   int device_ = 0;
@@ -113,6 +137,7 @@ class PagePool {
   ReclaimCallback on_reclaim_;
   mutable std::mutex mu_;
   std::vector<uint64_t> free_;
+  std::unordered_map<uint64_t, uintptr_t> rest_;  // idle and mapped: handle -> address; counted in free_bytes_
   std::unordered_set<uint64_t> lent_handles_;
   size_t cap_bytes_ = std::numeric_limits<size_t>::max();
   size_t created_bytes_ = 0;

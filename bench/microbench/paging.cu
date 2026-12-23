@@ -13,9 +13,15 @@
 // new buffer and of all of them: a buffer the driver placed in host memory reads at the bus's speed.  Until the driver
 // refuses one, or 24 steps past the first that went to host memory.  Run it with the GPU otherwise idle: other
 // programs' allocations move the free memory under it.
+//
+// cuda_bench granules [RANGE]: what mapping one address range of RANGE MiB (512) of device memory costs by the size
+// of the handles it is mapped from (2, 8, 32 and 128 MiB, and one of the whole range): ms to cuMemMap them, to
+// cuMemSetAccess the range in one call and in a call a handle, and to cuMemUnmap it, the best of three each.  The
+// numbers behind PagePool's granules at rest (backends/cuda/runtime/paged/page_pool.h).
 #include <cuda.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -307,6 +313,81 @@ bool gpu_clock_power(unsigned* sm_mhz, double* watts) {
   *sm_mhz = mhz;
   *watts = milliwatts / 1000.0;
   return true;
+}
+
+int bench_granules(int argc, char** argv) {
+  const long long range_mib = argc > 2 ? std::atoll(argv[2]) : 512;
+  if (range_mib < 128 || range_mib % 128) {
+    std::fprintf(stderr, "usage: cuda_bench granules [RANGE_MIB]  (a multiple of 128; 512 by default)\n");
+    return 2;
+  }
+  const size_t range = size_t(range_mib) << 20;
+  CK(cudaFree(nullptr));
+  const auto create = driver<decltype(&cuMemCreate)>("cuMemCreate");
+  const auto release = driver<decltype(&cuMemRelease)>("cuMemRelease");
+  const auto reserve = driver<decltype(&cuMemAddressReserve)>("cuMemAddressReserve");
+  const auto free_range = driver<decltype(&cuMemAddressFree)>("cuMemAddressFree");
+  const auto map = driver<decltype(&cuMemMap)>("cuMemMap");
+  const auto unmap = driver<decltype(&cuMemUnmap)>("cuMemUnmap");
+  const auto access = driver<decltype(&cuMemSetAccess)>("cuMemSetAccess");
+  if (!(create && release && reserve && free_range && map && unmap && access)) {
+    std::fprintf(stderr, "cuda_bench granules: the driver maps no memory (VMM)\n");
+    return 1;
+  }
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  CUmemAllocationProp dp{};
+  dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, dev};
+  CUmemAccessDesc rw{};
+  rw.location = {CU_MEM_LOCATION_TYPE_DEVICE, dev};
+  rw.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  using Clock = std::chrono::steady_clock;
+  const auto ms = [](Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  };
+  std::printf("%zu MiB of device memory in one address range, ms (the best of three)\n", range >> 20);
+  std::printf("%-16s %9s %12s %14s %9s\n", "handles", "map", "access once", "access a handle", "unmap");
+  for (const size_t piece : {size_t(2) << 20, size_t(8) << 20, size_t(32) << 20, size_t(128) << 20, range}) {
+    const size_t n = range / piece;
+    CUdeviceptr va = 0;
+    std::vector<CUmemGenericAllocationHandle> handles;
+    bool ok = reserve(&va, range, 0, 0, 0) == CUDA_SUCCESS;
+    for (size_t i = 0; ok && i < n; ++i) {
+      CUmemGenericAllocationHandle h = 0;
+      ok = create(&h, piece, &dp, 0) == CUDA_SUCCESS;
+      if (ok) handles.push_back(h);
+    }
+    double t_map = 1e30, t_once = 1e30, t_each = 1e30, t_unmap = 1e30;
+    for (int rep = 0; ok && rep < 6; ++rep) {  // three with one access call, three with a call a handle
+      auto t0 = Clock::now();
+      for (size_t i = 0; ok && i < n; ++i) ok = map(va + i * piece, piece, 0, handles[i], 0) == CUDA_SUCCESS;
+      t_map = std::min(t_map, ms(t0));
+      t0 = Clock::now();
+      if (rep < 3) {
+        ok = ok && access(va, range, &rw, 1) == CUDA_SUCCESS;
+        t_once = std::min(t_once, ms(t0));
+      } else {
+        for (size_t i = 0; ok && i < n; ++i) ok = access(va + i * piece, piece, &rw, 1) == CUDA_SUCCESS;
+        t_each = std::min(t_each, ms(t0));
+      }
+      if (ok) {  // mapped memory that was used, and is no longer when it is unmapped
+        CK(cudaMemset(reinterpret_cast<void*>(va), 1, range));
+        CK(cudaDeviceSynchronize());
+      }
+      t0 = Clock::now();
+      ok = ok && unmap(va, range) == CUDA_SUCCESS;
+      t_unmap = std::min(t_unmap, ms(t0));
+    }
+    for (const CUmemGenericAllocationHandle h : handles) release(h);
+    if (va) free_range(va, range);
+    if (!ok) {
+      std::printf("%5zu x %4zu MiB  the driver refused\n", n, piece >> 20);
+      return 1;
+    }
+    std::printf("%5zu x %4zu MiB %9.3f %12.3f %14.3f %9.3f\n", n, piece >> 20, t_map, t_once, t_each, t_unmap);
+  }
+  return 0;
 }
 
 }  // namespace flyx::bench

@@ -1297,6 +1297,96 @@ void test_map_mode_exclusivity() {
   EXPECT(dev_pool.lent_bytes() == 0);
 }
 
+// Granules at rest: an object that rests gives its granules back idle and still mapped, the same ranges come back
+// with no driver call and the bytes they held, and the pool takes one out of its mapping before another borrower or
+// a trim gets it, its clean granules first.
+void test_granules_at_rest() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  {
+    ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+    ObjectDesc d;
+    d.name = "rest_kv";
+    d.va_bytes = 8 * g;
+    d.bytes = 8 * g;
+    const int kv = table.add_object(d);
+    d.name = "rest_other";
+    const int other = table.add_object(d);
+
+    VmmStats first;
+    table.acquire_device_range(kv, 0, 3 * g, &first);
+    EXPECT(first.map_granules == 3 && first.access_granules == 3 && first.create_calls == 3);
+    uint8_t* const p = table.get(kv).device_ptr();
+    CK(cudaMemset(p, 0x5a, 3 * g));
+    table.rest_device(kv);
+    EXPECT(table.get(kv).mapped_bytes == 0 && table.get(kv).map_mode == DeviceMapMode::none);
+    EXPECT(dev_pool.lent_bytes() == 0 && dev_pool.free_bytes() == 3 * g && dev_pool.created_bytes() == 3 * g);
+    table.rest_device(kv);  // nothing mapped: nothing to do
+    EXPECT(dev_pool.free_bytes() == 3 * g);
+
+    // The same ranges and one granule more: driver calls for the new one alone, the bytes as they were left.
+    VmmStats again;
+    table.acquire_device_range(kv, 0, 4 * g, &again);
+    EXPECT(again.map_granules == 1 && again.access_granules == 1 && again.create_calls == 1);
+    EXPECT(again.unmap_granules == 0);
+    EXPECT(table.get(kv).mapped_bytes == 4 * g && table.get(kv).map_mode == DeviceMapMode::interval);
+    EXPECT(dev_pool.lent_bytes() == 4 * g && dev_pool.free_bytes() == 0);
+    std::vector<uint8_t> held(3 * g);
+    CK(cudaMemcpy(held.data(), p, held.size(), cudaMemcpyDeviceToHost));
+    EXPECT(std::all_of(held.begin(), held.end(), [](uint8_t b) { return b == 0x5a; }));
+    VmmStats released;
+    table.release_device_range(kv, 0, 4 * g, &released);  // a release is an unmap as before
+    EXPECT(released.unmap_granules == 4 && table.get(kv).mapped_bytes == 0 && dev_pool.free_bytes() == 4 * g);
+
+    // Another borrower: the two clean granules, then one at rest, out of its mapping first.
+    table.acquire_device_range(kv, 0, 2 * g);
+    table.rest_device(kv);
+    VmmStats others;
+    table.acquire_device_range(other, 0, 3 * g, &others);
+    EXPECT(others.map_granules == 3 && others.unmap_granules == 1 && others.create_calls == 0);
+    EXPECT(dev_pool.lent_bytes() == 3 * g && dev_pool.free_bytes() == g);
+    // The first object again: the slot whose granule still rests takes it, the other maps a new one.
+    VmmStats half;
+    table.acquire_device_range(kv, 0, 2 * g, &half);
+    EXPECT(half.map_granules == 1 && half.create_calls == 1 && half.unmap_granules == 0);
+    EXPECT(table.get(kv).mapped_bytes == 2 * g && dev_pool.lent_bytes() == 5 * g && dev_pool.free_bytes() == 0);
+
+    // A whole-prefix object rests and comes back the same way.
+    table.unmap_device(other);
+    table.map_device(other, 2 * g);
+    table.rest_device(other);
+    VmmStats prefix;
+    table.map_device(other, 2 * g, &prefix);
+    EXPECT(prefix.map_granules == 0 && prefix.access_granules == 0 && prefix.unmap_granules == 0);
+    EXPECT(table.get(other).map_mode == DeviceMapMode::whole_prefix && table.get(other).mapped_bytes == 2 * g);
+    table.unmap_device(other);
+
+    // A trim releases the granules at rest too, unmapped; the slots map new ones afterwards.
+    table.rest_device(kv);
+    EXPECT(dev_pool.lent_bytes() == 0 && dev_pool.free_bytes() == 5 * g);
+    VmmStats trimmed;
+    dev_pool.trim(0, &trimmed);
+    EXPECT(trimmed.unmap_granules == 2 && trimmed.release_calls == 5 && dev_pool.created_bytes() == 0);
+    VmmStats fresh;
+    table.acquire_device_range(kv, 0, 2 * g, &fresh);
+    EXPECT(fresh.map_granules == 2 && fresh.create_calls == 2);
+
+    // A range grown while granules rest in it: they are unmapped before the old range is freed.
+    table.rest_device(kv);
+    table.grow_device_va(kv, 16 * g);
+    EXPECT(table.get(kv).va_bytes == 16 * g && dev_pool.free_bytes() == 2 * g);
+    VmmStats grown;
+    table.acquire_device_range(kv, 0, 2 * g, &grown);
+    EXPECT(grown.map_granules == 2 && grown.create_calls == 0 && grown.unmap_granules == 0);
+    table.rest_device(kv);  // left at rest: the table's end unmaps them
+  }
+  EXPECT(dev_pool.lent_bytes() == 0 && dev_pool.free_bytes() == 2 * g);
+  VmmStats end;
+  dev_pool.trim(0, &end);
+  EXPECT(end.unmap_granules == 0 && end.release_calls == 2 && dev_pool.created_bytes() == 0);
+}
+
 // A repeated early reader, a later reader and a direct host read compete for one granule.
 void test_pressure_reclaims_farthest_read() {
   PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
@@ -10093,6 +10183,7 @@ int main() {
   run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
   run("test_host_backing_bounds_checked", test_host_backing_bounds_checked);
   run("test_map_mode_exclusivity", test_map_mode_exclusivity);
+  run("test_granules_at_rest", test_granules_at_rest);
   run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
   run("test_refuses_plan_over_device_budget", test_refuses_plan_over_device_budget);
   run("test_pull_ahead_ring", test_pull_ahead_ring);
