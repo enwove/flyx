@@ -113,7 +113,6 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.executor_.release_stage_ring();
   rt.executor_.clear_high_zone_sources();
   rt.plan_pinned_peak_bytes_ = 0;
-  rt.published_host_peak_bytes_ = 0;
   rt.observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   rt.lists_ = {};
   rt.manifest_to_table_.clear();
@@ -128,14 +127,6 @@ size_t prefill_warm_trim_target(size_t created_bytes, size_t lent_bytes, size_t 
   const size_t raw_deficit = wddm_floor - live_free_vram;
   const size_t deficit = gran > 0 ? vmm::round_up(raw_deficit, gran) : raw_deficit;
   return free_bytes > deficit ? std::max(min_idle, free_bytes - deficit) : min_idle;
-}
-
-size_t ram_short_idle_pinned_keep(size_t need_idle, uint64_t plan_host_peak_bytes,
-                                  uint64_t published_host_peak_bytes) noexcept {
-  if (plan_host_peak_bytes == 0 || published_host_peak_bytes <= plan_host_peak_bytes) return need_idle;
-  const uint64_t room = std::min<uint64_t>(published_host_peak_bytes - plan_host_peak_bytes,
-                                           std::numeric_limits<size_t>::max());
-  return std::max(need_idle, size_t(room));
 }
 
 PhaseSwitch::PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,
@@ -1654,13 +1645,7 @@ void PhaseSwitch::commit_bindings() {
   rt_.lists_ = std::move(tp_.lists);
   rt_.pull_ahead_ = tp_.pull_ahead;
   if (tp_.simulate_pools) rt_.simulated_peak_dev_bytes_ = tp_.peak_dev_bytes;
-  const size_t plan_host_peak = size_t(plan_.host_peak_bytes + plan_.host_pageable_peak_bytes);
   rt_.plan_pinned_peak_bytes_ = size_t(plan_.host_peak_bytes);
-  if (plan_.phase == 2u) {
-    rt_.published_host_peak_bytes_ = plan_host_peak;
-  } else {
-    rt_.published_host_peak_bytes_ = std::max(rt_.published_host_peak_bytes_, plan_host_peak);
-  }
   rt_.plan_rows_ = plan_.rows;
   rt_.plan_sub_rows_ = plan_.sub_rows;
   rt_.plan_order_ = plan_.order;
@@ -2096,18 +2081,6 @@ void PhaseSwitch::issue_post_commit_copies() {
       const size_t lent = rt_.active_host_lent_bytes();
       const size_t keep_idle = tight_pool_cap > lent ? (tight_pool_cap - lent) : 0;
       rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
-    } else if ((plan_.phase == 0u || plan_.phase == 1u) && host_ram_pressure_high(rt_.active_pageable_lent_bytes())) {
-      // Short of RAM: idle granules go back to the OS, but not those a published plan's footprint already held.
-      // Page-locking a 2 MiB granule and letting it go again took about 1.8 ms on Linux (RTX PRO 6000 host): 7 s for
-      // the 9 GB of weights a long prompt moves off the device and the decode after it moves back.
-      const size_t lent = rt_.active_host_lent_bytes();
-      const size_t keep_idle =
-          ram_short_idle_pinned_keep(prewarm_target > lent ? (prewarm_target - lent) : 0,
-                                     plan_.host_peak_bytes + plan_.host_pageable_peak_bytes,
-                                     rt_.published_host_peak_bytes_);
-      if (rt_.host_pool_.created_bytes() > lent + keep_idle + (size_t(256) << 20)) {
-        rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
-      }
     }
     for (int tid : tp_.host_read_kv_tids) {
       const auto& rec = rt_.table_.get(tid);

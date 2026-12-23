@@ -28,13 +28,6 @@ void clear_active_plan(PagedRuntime& rt);
 size_t prefill_warm_trim_target(size_t created_bytes, size_t lent_bytes, size_t free_bytes, size_t total_dev_target,
                                 size_t gran, size_t live_free_vram, size_t wddm_floor) noexcept;
 
-// The idle pinned bytes a publish keeps when host RAM is short: what this plan's own pinned need leaves idle and, past
-// it, what the largest host footprint (pinned + pageable peak) of a plan published since the load leaves over this
-// plan's, so a prompt's copies into pinned memory land on granules the decode before it kept backed.  RAM then never
-// holds more than a published plan's footprint did.  A plan of unknown peaks keeps its own need only.
-size_t ram_short_idle_pinned_keep(size_t need_idle, uint64_t plan_host_peak_bytes,
-                                  uint64_t published_host_peak_bytes) noexcept;
-
 class PhaseSwitch {
  public:
   PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,
