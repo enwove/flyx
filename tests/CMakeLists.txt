@@ -251,6 +251,7 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
+flyx_add_unit_test(prefill_checkpoints_test core/exec/prefill_checkpoints_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
 flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
@@ -726,6 +727,8 @@ add_test(NAME image_budget COMMAND image_budget_test)
 add_test(NAME memory_budget COMMAND budget_test)
 # The unified prefill pass list (positions, cuts, limits, first-pass bind once, epoch recompute; pure CPU, no CUDA).
 add_test(NAME prefill_passes COMMAND prefill_passes_test)
+# The checkpoints a prompt's passes take, whole tables (cuts, anchors, round tails, images; no model, no CUDA).
+add_test(NAME prefill_checkpoints COMMAND prefill_checkpoints_test)
 # Prefill candidate pricing over a work's real passes (fenced peaks, summed flows, one move-in; pure CPU, no CUDA).
 add_test(NAME prefill_pricing COMMAND prefill_pricing_test)
 add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
