@@ -28,6 +28,7 @@
 #include "core/interfaces/model.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
 
@@ -61,6 +62,9 @@ struct LoopContext {
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
   PublishOverhead* publish_overhead = nullptr;  // the engine's (null: the loop's own, reset when it binds)
+  // The measured share of experts a prompt pass touches, which build_manifest prices prompt manifests with (its
+  // version: PlanRequest::manifest_revision).
+  const plan::PromptTouchTable* prompt_touch = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;

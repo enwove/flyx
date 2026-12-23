@@ -264,6 +264,22 @@ machine, `runtime/offload/ddr_envelope.h`) shows the GPU keeping 95% of its read
 server's memory channels do, the copies take that many, up to the engine's workers (`threads_beside_gpu_reads`): two
 threads there leave the pass waiting on its copies.
 
+A pass touches fewer of a layer's cold experts than its rows taken as independent draws would (the share
+`WeightBlock::read_in_place_bytes` states, which reaches every expert of a large layer at a thousand rows): the rows of
+one prompt route alike. After each prompt the engine reads the router's hit counts (`router_hits`), and
+`PromptTouchTable` (`core/plan/prompt_touch.h`) keeps, per layer and per power of two of the prompt's rows, the share
+of that size's prompts that touched each expert (the last eight weigh alike). The engine's manifest builder bills a
+prompt step's expert uses at that share where a prompt of the step's size was measured (`price_measured_expert_touch`:
+the use's bytes times the share of the group's experts, an expert none of them touched a byte; then the pass rate
+above), and at the model's share where none was: a fresh process, a size not seen yet, a step of more rows than one
+MoE slice. So a prompt kept on the decode layout (the stay-home plan) is quoted at the cold experts that pass reads in
+place or gathers: the host-read groups' billed bytes over the mapped rate, which for a measured size are the bytes of
+the cold experts such prompts touched; every other plan that leaves experts in host memory for a pass is billed the
+same way, with a drafter or without. The table's version is `PlanRequest::manifest_revision`: the planner reuses no
+prompt manifest or wide plan made at another. It moves at a size's first prompt, when the size's mean share moves by
+more than two points and every eight of its prompts, so the first prompt of a size is planned at the model's share and
+the next ones at the measured share.
+
 ### Prompt passes on the decode layout
 
 Below the first wide kernel width (`min_shape_rows`) the planner keeps the decode layout for a prompt: its prompt

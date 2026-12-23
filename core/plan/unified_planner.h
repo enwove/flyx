@@ -375,6 +375,9 @@ struct PlanRequest {
   bool reusable_tree_manifest = false;
   // What a publish costs past its copies (exec::PublishOverhead): a prompt on its own layout pays two.
   double publish_overhead_ms = 0.0;
+  // What build_manifest folds into a prompt's manifests beyond the request (the measured share of experts a prompt
+  // pass touches: PromptTouchTable::version): a prompt manifest or plan made at another revision is not reused.
+  uint64_t manifest_revision = 0;
 };
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
@@ -518,6 +521,7 @@ class UnifiedPlanner {
     interfaces::ManifestRequest request;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
     bool canonical_sessions = false;
+    uint64_t revision = 0;  // PlanRequest::manifest_revision it was built at (a prompt manifest's)
   };
   std::array<ManifestAnchor, 5> anchors_;  // exact/indexed decode, one row, width estimate, short pass
   std::shared_ptr<const UnifiedPlan> last_decode_;

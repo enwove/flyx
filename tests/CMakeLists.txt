@@ -292,6 +292,7 @@ flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
 flyx_add_unit_test(step_position_test models/common/step_position_test.cpp)
 flyx_add_unit_test(shared_blocks_test models/common/shared_blocks_test.cpp)
 flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
+flyx_add_unit_test(prompt_touch_test core/plan/prompt_touch_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
 flyx_add_unit_test(unified_execution_loop_test core/exec/unified_execution_loop_test.cpp)
@@ -860,6 +861,8 @@ add_test(NAME step_position COMMAND step_position_test)
 # What architectures share to build their descriptions, on tables made in the test (no file).
 add_test(NAME shared_blocks COMMAND shared_blocks_test)
 add_test(NAME cold_layer_caps COMMAND cold_layer_caps_test)
+# The measured share of experts a prompt pass touches, and the prompt manifests billed at it (pure CPU).
+add_test(NAME prompt_touch COMMAND prompt_touch_test)
 # A tied head's whole-table read keeps the embedding's table on the card in the decode layout (pure CPU).
 add_test(NAME tied_head_decode COMMAND tied_head_decode_test)
 add_test(NAME unified_execution_loop COMMAND unified_execution_loop_test)

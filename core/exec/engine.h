@@ -38,6 +38,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/key_set.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/step_work.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -475,7 +476,8 @@ class Engine {
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
-  bool ingest_router_hits(bool is_decode, bool mid_decode = false);
+  // A prompt's routes (is_decode false) also measure the share of experts its `prompt_rows` rows touched.
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int prompt_rows = 0);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   // The planner's caches of decode layouts and the one kept for a heat past its own (KeptDecodeRent), as tests read
@@ -855,6 +857,7 @@ class Engine {
   plan::SpeedFeedbackQueue speed_feedback_;
   plan::ExpertHeatTable expert_heat_;
   exec::PublishOverhead publish_overhead_;  // every request's loop learns a swap's price from the ones before it
+  plan::PromptTouchTable prompt_touch_;  // what prompt manifests bill their passes' expert reads at
   std::map<int, int> phys_to_first_visit_;
   std::map<int, int> phys_expert_count_;
   plan::RouterHits read_router_hits(bool commit);

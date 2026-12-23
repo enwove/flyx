@@ -2274,6 +2274,7 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
 // The heat the load's placement and its decode layout are solved with: the model's prior, then this machine's profile.
 void Engine::seed_expert_heat(const interfaces::ResourceManifest& manifest) {
   expert_heat_.clear();
+  prompt_touch_.clear();
   phys_to_first_visit_.clear();
   phys_expert_count_.clear();
   last_router_hits_by_phys_.clear();
@@ -3158,6 +3159,7 @@ void Engine::clear_unified_runtime() {
   steady_decode_budgets_.reset();
   expert_heat_.clear();
   publish_overhead_ = {};
+  prompt_touch_.clear();
   phys_to_first_visit_.clear();
   phys_expert_count_.clear();
   last_router_hits_by_phys_.clear();
@@ -3237,8 +3239,12 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
     }
   };
   take_backend_bytes(m);
-  // A prompt pass's experts read in place where its layer does not copy them: at the rate such a pass reads them.
-  if (bound.phase == interfaces::ManifestPhase::prefill) plan::price_pass_in_place_reads(&m, hardware_speeds_);
+  // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier prompts of
+  // its size; where its layer does not copy them, at the rate such a pass reads them.
+  if (bound.phase == interfaces::ManifestPhase::prefill) {
+    plan::price_measured_expert_touch(&m, prompt_touch_);
+    plan::price_pass_in_place_reads(&m, hardware_speeds_);
+  }
   return m;
 }
 
@@ -3278,6 +3284,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.feedback_queue = &speed_feedback_;
   ctx.expert_heat = &expert_heat_;
   ctx.publish_overhead = &publish_overhead_;
+  ctx.prompt_touch = &prompt_touch_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
   ctx.dense_cpu_fits = dense_cpu_fits_;
@@ -3490,7 +3497,7 @@ void Engine::clear_active_decode_heat() {
   expert_heat_.clear_active_decode();
 }
 
-bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
+bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int prompt_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
   const double ingest_t0 = os::now_ms();
@@ -3514,6 +3521,7 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
     }
     if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
+    if (!is_decode && prompt_rows > 0) prompt_touch_.observe(phys, prompt_rows, delta);
     const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)
                                   : (mid_decode ? expert_heat_.observe_active_decode(phys, delta)
                                                 : expert_heat_.observe_decode(phys, delta));

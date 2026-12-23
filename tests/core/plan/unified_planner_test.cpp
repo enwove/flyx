@@ -43,6 +43,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -2476,6 +2477,122 @@ void test_stay_home_prices_the_backends_cold_reads() {
                                    std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
 }
 
+// A stay-home prompt bills its host-read cold experts at the share of them a pass of its rows touches as measured on
+// earlier prompts of its size (PromptTouchTable, priced into the prompt manifests the way the engine's builder does),
+// not the model's share of independent uniform rows, which is ~1 at 154 rows of top-6 of 64.  One measured prompt that
+// touched three experts in four: a touched expert's use reads its bytes, an untouched one's a byte, and the pass's
+// host reads drop by exactly the difference.  The same planner serves the second prompt from no cache built under the
+// model's share (PlanRequest::manifest_revision: here its wide-plan cache); a size no prompt was measured at keeps the
+// model's share.
+void test_stay_home_bills_the_measured_touch() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
+  rig.hw.host_read_bytes_per_ms = 24.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 300.0e9;
+  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
+  constexpr int kRows = 154;
+
+  PromptTouchTable touch;
+  const auto touched = [](int e) { return e % 4 != 0; };
+  {
+    std::vector<uint64_t> counts(size_t(sh.experts), 0);
+    for (int e = 0; e < sh.experts; ++e) counts[size_t(e)] = touched(e) ? uint64_t(3 + e) : 0;
+    for (int l = 0; l < sh.layers; ++l) touch.observe(l, kRows, counts);
+  }
+  check(touch.version() > 0, "measured touch: a size's first prompt moves the version");
+  check(touch.share(0, 200, 0, 4) == std::optional<double>(0.75) && touch.share(0, 1, 1, 1) == std::nullopt &&
+            touch.share(0, 4096, 1, 1) == std::nullopt,
+        "measured touch: a range's share is its experts' mean at the measured size, none at another");
+
+  const BuildManifestForRequestFn model_share = rig.req.build_manifest;
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest && !dec.host_read_keys.empty(), "measured touch: decode has cold host_read experts");
+
+  PlanRequest pr = dr;
+  pr.state.decode_budgets = dr.state.budgets;
+  pr.state.weights_on_disk = false;
+  pr.work.is_decode_round = false;
+  pr.work.rows = kRows;
+  pr.work.pos_begin = 0;
+  const UnifiedPlan uni = planner.plan(pr);
+  pr.build_manifest = [&](const ManifestRequest& mr) {
+    ResourceManifest m = model_share(mr);
+    if (mr.phase == interfaces::ManifestPhase::prefill) price_measured_expert_touch(&m, touch);
+    return m;
+  };
+  pr.manifest_revision = touch.version();
+  const UnifiedPlan mea = planner.plan(pr);
+  check(uni.ok && uni.manifest && mea.ok && mea.manifest, "measured touch: both 154-row plans ok: " + uni.error +
+                                                              mea.error);
+  if (!uni.ok || !uni.manifest || !mea.ok || !mea.manifest) return;
+
+  // Each plan's host-read expert uses as its walk bills them, and what the measured share makes of them.
+  struct Reads {
+    uint64_t billed = 0, measured = 0;
+    std::set<uint64_t> keys;
+  };
+  const auto expert_reads = [&](const UnifiedPlan& p) {
+    Reads r;
+    for (const auto& st : p.manifest->steps) {
+      for (const auto& u : st.uses) {
+        const auto& o = p.manifest->objects[size_t(u.object)];
+        if (o.kind != ObjectKind::expert_group || p.walk_plan.keep[size_t(u.object)] != Keep::host_read) continue;
+        r.billed += u.read_in_place_bytes ? u.read_in_place_bytes : o.bytes;
+        r.measured += touched(int(o.expert_first)) ? u.bytes : 1;
+        r.keys.insert(object_key_of(o));
+      }
+    }
+    return r;
+  };
+  const Reads ru = expert_reads(uni), rm = expert_reads(mea);
+  check(!ru.keys.empty() && ru.keys == rm.keys, "measured touch: the stay-home plans read the same cold experts (" +
+                                                    std::to_string(ru.keys.size()) + " and " +
+                                                    std::to_string(rm.keys.size()) + ")");
+  check(rm.billed == rm.measured && ru.billed > rm.billed,
+        "measured touch: a touched expert bills its bytes, an untouched one a byte (billed " +
+            std::to_string(rm.billed) + ", measured " + std::to_string(rm.measured) + ", model " +
+            std::to_string(ru.billed) + ")");
+  check(uni.walk_result.host_read_total - mea.walk_result.host_read_total == ru.billed - rm.billed,
+        "measured touch: the pass's host reads drop by what the measured share leaves unread (" +
+            std::to_string(uni.walk_result.host_read_total) + " -> " +
+            std::to_string(mea.walk_result.host_read_total) + ")");
+
+  // Another size: the measured prompt says nothing about it.
+  PromptTouchTable other;
+  std::vector<uint64_t> counts(size_t(sh.experts), 1);
+  for (int l = 0; l < sh.layers; ++l) other.observe(l, 4096, counts);
+  ManifestRequest mr;
+  mr.rows = kRows;
+  mr.pass_rows = kRows;
+  mr.context = pr.work.max_ctx;
+  mr.session_id = pr.work.session_id;
+  ResourceManifest a = model_share(mr);
+  ResourceManifest b = a;
+  price_measured_expert_touch(&b, other);
+  bool same = a.steps.size() == b.steps.size();
+  for (size_t s = 0; same && s < a.steps.size(); ++s)
+    for (size_t i = 0; same && i < a.steps[s].uses.size(); ++i)
+      same = a.steps[s].uses[i].read_in_place_bytes == b.steps[s].uses[i].read_in_place_bytes;
+  check(same, "measured touch: a prompt of another size keeps the model's share");
+}
+
 // A prompt's arena is placed against the decode pool as it is bound (RuntimeStateSnapshot::decode_pool), not against a
 // fresh layout of the home plan's residents: earlier publishes and the expert cache's swaps leave the bound slots
 // elsewhere.  The rig of test_shared_pool_repack_beats_stay_home, whose fresh layout puts head_weights at offset 0,
@@ -2592,6 +2709,7 @@ int main(int argc, char** argv) {
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
   test_stay_home_prices_the_backends_cold_reads();
+  test_stay_home_bills_the_measured_touch();
   test_stay_home_places_the_arena_in_the_bound_pool();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();

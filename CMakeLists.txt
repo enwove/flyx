@@ -202,6 +202,7 @@ add_library(flyx_core STATIC
   core/plan/walk_projection.cpp
   core/plan/stream_arena.cpp
   core/plan/expert_heat.cpp
+  core/plan/prompt_touch.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp

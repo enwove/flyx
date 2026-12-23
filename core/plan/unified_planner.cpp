@@ -245,6 +245,7 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, st.decode_budgets->ram_bytes);
   }
   h = fnv1a_mix(h, req.expert_heat ? req.expert_heat->version() : 0ull);
+  h = fnv1a_mix(h, req.manifest_revision);
   // decode layout's payback horizons: a wide plan priced toward a decode layout solved under one policy is not served under
   // another, even where both decode layouts hash alike.
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.expert_swap_rounds)));
@@ -3562,8 +3563,16 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::settled_layout(const PlanRequ
   return plan;
 }
 
-// A bound model's manifest only depends on its request. Keep one entry per
-// recurring geometry. Heat, prices, tiers and budgets are never stored here.
+namespace {
+// The revision a manifest is built at: a prompt's is PlanRequest::manifest_revision, any other's 0.
+uint64_t manifest_revision_of(const PlanRequest& req, const ManifestRequest& mr) {
+  return mr.phase == interfaces::ManifestPhase::prefill ? req.manifest_revision : 0;
+}
+}  // namespace
+
+// A bound model's manifest only depends on its request, and a prompt's on the revision of what the builder folds in
+// (PlanRequest::manifest_revision). Keep one entry per recurring geometry. Heat, prices, tiers and budgets are never
+// stored here.
 std::shared_ptr<const ResourceManifest> UnifiedPlanner::manifest_for(
     const PlanRequest& req, const ManifestRequest& mr, size_t slot) {
   if (!req.reusable_tree_manifest || !req.bound_model || !req.bound_model->valid())
@@ -3571,7 +3580,7 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::manifest_for(
   bool kept = false, canonical = false;
   auto m = session_manifest(req, mr, slot, &kept, &canonical);
   if (m && !kept && m->refusal.empty() && !m->objects.empty())
-    anchors_[slot] = {req.bound_model->tree, mr, m, canonical};
+    anchors_[slot] = {req.bound_model->tree, mr, m, canonical, manifest_revision_of(req, mr)};
   return m;
 }
 
@@ -3579,16 +3588,18 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::session_manifest(const P
                                                                          const ManifestRequest& mr, size_t slot,
                                                                          bool* kept, bool* canonical) const {
   *kept = *canonical = false;
+  const uint64_t revision = manifest_revision_of(req, mr);
   // The width estimate and the short pass can describe the very same request.
   for (const auto& cached : anchors_) {
-    if (cached.manifest && cached.tree == req.bound_model->tree && same_manifest_request(cached.request, mr)) {
+    if (cached.manifest && cached.tree == req.bound_model->tree && cached.revision == revision &&
+        same_manifest_request(cached.request, mr)) {
       *kept = true;
       *canonical = cached.canonical_sessions;
       return cached.manifest;
     }
   }
   const auto& a = anchors_[slot];
-  if (a.manifest && a.canonical_sessions && a.tree == req.bound_model->tree) {
+  if (a.manifest && a.canonical_sessions && a.tree == req.bound_model->tree && a.revision == revision) {
     auto shape = a.request;
     shape.session_id = mr.session_id;
     if (same_manifest_request(shape, mr)) {
