@@ -883,6 +883,7 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
   drain_evictions();
   note_backing_change();
   preserve_and_release_direct_holds(*this, preserve_resident_kv);
+  decode_device_keep_ = kNoDecodeDeviceTrim;  // an earlier decode publish's, which its bind never reached
   if (!plan) {
     clear_active_plan(*this);
     return;

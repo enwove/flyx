@@ -1827,7 +1827,16 @@ void PhaseSwitch::issue_post_commit_copies() {
       keep = std::min(keep, prefill_warm_trim_target(pool.created(), pool.lent, pool.idle, pool.lent + required,
                                                     gran, fr, wddm_budget_reserve(fr, pieces_floor())));
 #endif
-    if (keep < pool.idle) rt_.dev_pool_.trim(keep, &rt_.load_vmm_stats_);
+    // A decode plan's bind takes its dense ring and pageable expert stage from the pool right after this publish
+    // (take_pageable_stage, within the device bytes the plan was admitted with): the idle pages wait for it, and
+    // what it leaves past `keep` goes then (trim_device_pool_after_decode_bind): a page released here costs 0.4 ms
+    // (RTX PRO 6000) and the bind makes it anew.
+    if (keep < pool.idle) {
+      if (plan_.phase == 1u)
+        rt_.decode_device_keep_ = keep;
+      else
+        rt_.dev_pool_.trim(keep, &rt_.load_vmm_stats_);
+    }
   }
   rt_.table_.free_transient_host_spans();
   // When entering decode (phase=1), the prior prefill stage_ring is no longer needed; release it before stepC

@@ -221,6 +221,14 @@ class PagedRuntime {
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
   // The device pool's trim, counted in the publish's VMM calls (it may give back the stream arena's held granules).
   void trim_device_pool(size_t target_free_bytes) { dev_pool_.trim(target_free_bytes, &load_vmm_stats_); }
+  // A decode publish's trim of the idle device pages its plan does not hold, run once the buffers its bind takes from
+  // the pool next (the dense ring and the pageable expert stage: take_pageable_stage) took theirs: they reuse the
+  // pages the trim would give the driver, instead of making them anew.  Nothing pending: no call.
+  void trim_device_pool_after_decode_bind() {
+    const size_t keep = decode_device_keep_;
+    decode_device_keep_ = kNoDecodeDeviceTrim;
+    if (keep != kNoDecodeDeviceTrim && dev_pool_.free_bytes() > keep) dev_pool_.trim(keep, &load_vmm_stats_);
+  }
   size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
   size_t reserved_host_pool_bytes() const { return reserved_host_pool_bytes_; }
   int plan_rows() const { return plan_rows_; }
@@ -449,6 +457,9 @@ class PagedRuntime {
   size_t simulated_peak_dev_bytes_ = 0;
   size_t reserved_host_pool_bytes_ = 0;
   size_t published_host_peak_bytes_ = 0;  // the largest pinned + pageable peak of a plan published since the load
+  static constexpr size_t kNoDecodeDeviceTrim = std::numeric_limits<size_t>::max();
+  size_t decode_device_keep_ = kNoDecodeDeviceTrim;  // the idle device bytes the bound decode plan keeps once its bind
+                                                     // took its buffers (trim_device_pool_after_decode_bind)
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;

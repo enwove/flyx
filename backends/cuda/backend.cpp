@@ -2221,6 +2221,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     if (plan->out_active_classes_mask) *plan->out_active_classes_mask = m->paged->active_classes_mask();
     if (is_decode && m->paged) {
       paged::take_pageable_stage(m);
+      m->paged->trim_device_pool_after_decode_bind();
     } else if (!is_decode && plan->carried_prefill_bytes == 0 && m->paged &&
                m->paged->device_pool().free_bytes() > 0) {
       m->paged->trim_device_pool(0);

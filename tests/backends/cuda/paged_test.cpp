@@ -1560,6 +1560,42 @@ void test_refuses_plan_over_device_budget() {
   }
 }
 
+// A decode publish leaves the idle device pages its plan does not hold for the buffers its bind takes from the pool
+// next (the dense ring and the pageable expert stage), and gives back only what they leave past the plan's need.
+void test_decode_publish_trims_device_pool_after_its_bind() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  flyx::plan::FlatResourcePlan flat;
+  hand_add_object(flat, "resident dense", /*kind=*/0, /*key=*/701, 2 * g, /*resident=*/1);
+  hand_step(flat, {}, {}, {}, {});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1);
+  rt.device_pool().prewarm(5 * g);  // what a prompt's arena and the last stage left idle
+  rt.reset_load_vmm_stats();
+  publish_flat(rt, flat);
+  EXPECT(rt.device_pool().lent_bytes() == 2 * g);
+  EXPECT(rt.load_vmm_stats().release_calls == 0 && rt.device_pool().free_bytes() == 3 * g);
+
+  // The stage takes two of them and makes none; the trim after the bind gives back the third.
+  VmmStats st;
+  std::vector<uint64_t> stage;
+  rt.device_pool().acquire_granules(2, &stage, &st);
+  EXPECT(st.create_calls == 0);
+  rt.trim_device_pool_after_decode_bind();
+  EXPECT(rt.load_vmm_stats().release_calls == 1 && rt.device_pool().free_bytes() == 0 &&
+         rt.device_pool().created_bytes() == 4 * g);
+  rt.device_pool().give_back(stage);
+  rt.trim_device_pool_after_decode_bind();  // once a publish: the stage given back stays for the next publish
+  EXPECT(rt.load_vmm_stats().release_calls == 1 && rt.device_pool().free_bytes() == 2 * g);
+
+  // The next publish drops a trim its decode bind never ran.
+  publish_flat(rt, flat);
+  EXPECT(rt.device_pool().free_bytes() == 2 * g);
+  rt.clear();
+  const size_t idle = rt.device_pool().free_bytes();
+  rt.trim_device_pool_after_decode_bind();
+  EXPECT(rt.device_pool().free_bytes() == idle);
+}
+
 // Event ring: with pull_ahead k, step i's pull_for_next targets step i+k and each piece waits on its issuing
 // step's slot. Exercised for k = 1, 2, 3 with no per-step host synchronisation.
 void test_pull_ahead_ring() {
@@ -11609,6 +11645,7 @@ int main() {
   run("test_granules_at_rest", test_granules_at_rest);
   run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
   run("test_refuses_plan_over_device_budget", test_refuses_plan_over_device_budget);
+  run("test_decode_publish_trims_device_pool_after_its_bind", test_decode_publish_trims_device_pool_after_its_bind);
   run("test_pull_ahead_ring", test_pull_ahead_ring);
   run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);
   run("test_pull_clears_dirty_on_completion", test_pull_clears_dirty_on_completion);
