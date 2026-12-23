@@ -46,6 +46,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
+#include "core/plan/file_fit.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pool_layout.h"
@@ -61,6 +62,30 @@ namespace flyx {
 namespace {
 // Where --auto reads K/V in host memory through its low-bit copy: the positions the GPU keeps at least, read exactly.
 constexpr int kLeastExactKv = 4096;
+
+// Where --ple auto keeps a table it can read from its file, as the model listing places it (plan::fit_file): whole in
+// host memory where that holds it beside the weights the GPU leaves there, so a pass reads its rows there rather than
+// from the file, else read from the file through its row cache.  On WDDM memory the page-locked room the offloaded
+// weights need is not known before the load opens, so the table stays in its file there.
+int auto_file_table_placement(const flyx_model_desc& d, uint64_t table_bytes, const flyx_device_info& dev,
+                              int64_t vram_reserve, uint64_t host_room, uint64_t hot_bytes) {
+  const bool gpu_paged = os::gpu_memory_paged();
+  if (plan::wddm_device_memory(gpu_paged, dev.reserve_floor)) return FLYX_PLE_DISK;
+  uint64_t total = 0;
+  for (int i = 0; i < d.n_weights; ++i)
+    for (const flyx_tensor_view* t : {d.weights[i].t, d.weights[i].scale, d.weights[i].scale2})
+      if (t) total += t->nbytes;
+  const uint64_t reserve = plan::effective_device_reserve(dev.mem_total, gpu_paged, vram_reserve, dev.reserve_floor);
+  plan::FitRoom room;
+  room.gpu = dev.mem_free > reserve ? dev.mem_free - reserve : 0;
+  room.host = host_room;
+  room.ple_hot_bytes = hot_bytes;
+  const plan::FileFit fit = plan::fit_file({total, table_bytes, 0}, room);
+  // Everything fits the GPU: the table still stays off it, whole on the host where the host holds it.
+  if (fit.ple_placement == FLYX_PLE_GPU)
+    return interfaces::host_ple_placement(table_bytes, /*file_backed=*/true, host_room, hot_bytes);
+  return fit.ple_placement == FLYX_PLE_HOST ? FLYX_PLE_HOST : FLYX_PLE_DISK;
+}
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -2315,11 +2340,13 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
   open_oo.ple_host_room = plan::ple_host_room(
       os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
-  // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
-  // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file
-  // to read stays whole on the host.
+  // Auto keeps a table with no file to read whole on the host, and one it can read where auto_file_table_placement
+  // says (DISK reads rows through a row cache of ple_hot_bytes, none at 0).
   if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
-    open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+    open_oo.ple_placement =
+        ple->read_at ? auto_file_table_placement(model_->desc(), ple->nbytes, device_, opt_.vram_reserve,
+                                                 open_oo.ple_host_room, opt_.ple_hot_bytes)
+                     : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
   open_oo.auto_from = tiers.open_auto_from();
   open_oo.kv_format = int32_t(opt_.kv_format());

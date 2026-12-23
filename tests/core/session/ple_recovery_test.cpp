@@ -8,6 +8,8 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
+#include "core/os/os.h"
+#include "core/plan/budget.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -335,9 +337,9 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   return cuda_backend || late_member_failure(engine, err);
 }
 
-// The engine resolves AUTO itself (from the host's room) and opens
-// with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
-// otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
+// The engine resolves AUTO itself: a file-backed table this small goes whole into host memory, which holds it beside
+// the weights, except on WDDM memory, where it stays in its file; a table the options keep in host memory is copied
+// whole.  Either way the load generates.
 bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -356,8 +358,8 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
     open_placement = -1;
     Engine engine;
     if (!engine.load(file, options, err)) return false;
-    // load_unified resolves FLYX_PLE_AUTO to FLYX_PLE_DISK on file-backed PLE tables for every backend.
-    const int expected = placement == FLYX_PLE_AUTO ? FLYX_PLE_DISK : placement;
+    const bool wddm = plan::wddm_device_memory(os::gpu_memory_paged(), device.reserve_floor);
+    const int expected = placement != FLYX_PLE_AUTO ? placement : wddm ? FLYX_PLE_DISK : FLYX_PLE_HOST;
     check(open_placement == expected,
           "the file-backed table follows the load's default or explicit home (expected " +
               std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");
