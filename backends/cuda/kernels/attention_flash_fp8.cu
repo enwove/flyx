@@ -5,6 +5,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mma_e4m3.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -23,19 +24,16 @@ namespace {
 // What bounds the speed is the instructions beside the MMAs (the moves of binary16 sums into float32 above all), so a
 // sum covers as much as binary16 holds: a whole score, a tile's P V.
 //
-// Q K^T: each query times the power of two that takes its norm to at most kQueryNorm, then rounded to e4m3 (the
+// Q K^T: each query times the power of two that takes its norm to at most kE4m3QueryNorm, then rounded to e4m3 (the
 // rounding the reference makes first); a score is one binary16 sum over the head's dims, moved into float32 once: a
 // key's bytes have a norm of at most 16 x 448, so no partial sum leaves binary16.
 // P V: a key's slot in P's A fragment is (2 t, 2 t + 1, 2 t + 8, 2 t + 9)[i] at 4 t + i (+16 for the second half) of
 // its 32 keys, the keys a lane holds of the scores, so P needs no shuffle; V's B fragments read the same keys from
 // ldmatrix.trans words (two byte_perms a pair of output dims).  Each query's p times its key's value scale, over the
-// tile, is scaled to add up to kProbSum and rounded to e4m3: 448 times their sum stays in binary16, and a key that
+// tile, is scaled to add up to kE4m3ProbSum and rounded to e4m3: 448 times their sum stays in binary16, and a key that
 // carries a share of the tile's mass keeps e4m3's precision.  A tile's sums go into float32 at once.
 constexpr int kKeys = 64, kQueries = 16, kWarps = 8;
 static_assert(kFlashWindowAlign % kKeys == 0, "windows and split parts start on a tile");
-constexpr float kQueryNorm = 8.f;   // 2^3: (8 + its e4m3 rounding) x 16 x 448 < 65504
-constexpr float kProbSum = 128.f;   // (128 + its e4m3 rounding) x 448 < 65504
-constexpr float kProbFloor = 1e-30f;  // a tile whose p v-scale sum is below it adds nothing (its inverse stays finite)
 
 template <int HD>
 constexpr size_t kTilesBytes = size_t(2) * 2 * kKeys * HD;  // [buffer][K, V][key][HD]
@@ -43,27 +41,6 @@ template <int HD>
 constexpr size_t kQueryBytes = size_t(kWarps) * (HD / 32) * 32 * sizeof(uint4);  // [warp][32-dim step][lane]
 template <int HD>
 constexpr size_t kSmemFp8 = kTilesBytes<HD> + kQueryBytes<HD> + size_t(2) * 2 * kKeys * sizeof(float);
-
-__device__ __forceinline__ float pow2_f32(int e) { return __int_as_float((e + 127) << 23); }
-
-// D += A B on mma.m16n8k32: e4m3 inputs, binary16 accumulators two to a register.
-__device__ __forceinline__ void mma_e4m3_sum16(uint32_t* c, const uint32_t* a, const uint32_t* b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-               : "+r"(c[0]), "+r"(c[1])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-  (void)c, (void)a, (void)b;
-  __trap();
-#endif
-}
-
-// Four values as e4m3 bytes (nearest, saturated to 448), the first in the lowest.
-__device__ __forceinline__ uint32_t pack_e4m3x4(float a, float b, float c, float d) {
-  const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
-  const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
-  return lo | (hi << 16);
-}
 
 template <int HD>
 __global__ void __launch_bounds__(32 * kWarps)
@@ -149,10 +126,8 @@ __global__ void __launch_bounds__(32 * kWarps)
       }
     n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
     n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
-    const int e = int((__float_as_uint(n2) >> 23) & 0xFFu) - 127;  // |q|^2 < 2^(e + 1)
-    const int k = max(min(3 - ((e + 2) >> 1), 100), -100);         // |q| 2^k <= kQueryNorm
-    const float fit = pow2_f32(k);
-    unit[half] = scale * 1.4426950408889634f * pow2_f32(-k);
+    float fit;
+    e4m3_query_fit(n2, scale, &fit, &unit[half]);
 #pragma unroll
     for (int s = 0; s < KS; ++s)
 #pragma unroll
@@ -238,8 +213,8 @@ __global__ void __launch_bounds__(32 * kWarps)
         s[j][2 + e] *= k;
       }
 
-    // The online softmax, then P times the value scales, scaled to kProbSum a query, as e4m3.  All: every query of the
-    // warp sees every key of the tile, the same operations without the mask's tests.
+    // The online softmax, then P times the value scales, scaled to kE4m3ProbSum a query, as e4m3.  All: every query of
+    // the warp sees every key of the tile, the same operations without the mask's tests.
     float alpha[2], undo[2];
     auto softmax = [&](auto all) {
       constexpr bool All = decltype(all)::value;
@@ -274,8 +249,8 @@ __global__ void __launch_bounds__(32 * kWarps)
         l[half] = __fadd_rn(__fmul_rn(l[half], alpha[half]), sum);
         mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 1));
         mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 2));
-        const float fit = mass > kProbFloor ? kProbSum / mass : 0.f;
-        undo[half] = mass > kProbFloor ? mass * (1.f / kProbSum) : 0.f;
+        const float fit = mass > kE4m3ProbFloor ? kE4m3ProbSum / mass : 0.f;
+        undo[half] = mass > kE4m3ProbFloor ? mass * (1.f / kE4m3ProbSum) : 0.f;
 #pragma unroll
         for (int j = 0; j < SG; ++j)
 #pragma unroll
