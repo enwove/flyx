@@ -4,9 +4,11 @@
 // split; seq_limits are read once, before the solve, and the solve and the bind share them; another publish makes the
 // schedule recompute the whole remaining prompt; a prompt whose K/V stays on the device binds the passes of its split's
 // width on the last of them, sharing a bind that holds what every one reads, unless that K/V does not fit beside the
-// pool a decode left (pure CPU, mock backend, no CUDA).
+// pool a decode left; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare
+// (pure CPU, mock backend, no CUDA).
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -21,6 +23,7 @@
 #include "core/plan/prefill_passes.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "tests/common/abi_recorder.h"
 
 namespace {
 
@@ -173,6 +176,7 @@ struct MockBackend {
   int calls = 0;
   std::vector<uint32_t> phases;
   std::vector<KvRange> prefill_kv;  // each prefill publish: the K/V it holds on the device
+  std::vector<std::string> prefill_plans;  // each prefill publish: its plan (abi_recorder's pass_plan) and budget
 };
 
 int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
@@ -192,6 +196,8 @@ int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
     }
   }
   mock->prefill_kv.push_back(kv);
+  mock->prefill_plans.push_back(flyx::test::abi_detail::pass_plan(plan) + " budget=" +
+                                 std::to_string(plan ? plan->device_budget_bytes : 0));
   return 0;
 }
 int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
@@ -637,9 +643,16 @@ struct BindsAfterDecode {
   KvRange first;
   int64_t width_end = 0;  // the end of the last pass of the split's width
   bool own_manifests = true;
+  std::vector<std::string> plans;  // every prefill publish's plan and budget
+  uint64_t compiles = 0;        // the allocator's compile cache misses
+  uint64_t ahead_hits = 0;
 };
 
-BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true) {
+// How each pass after the first is prepared: alone, or compiled ahead while the pass before it would run, under the
+// budgets its prepare sees or (other_budget) under a device budget a MiB larger.
+enum class Ahead { none, same_budget, other_budget };
+
+BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true, Ahead ahead = Ahead::none) {
   Fixture f(KvSpans::global);
   LoopContext ctx = f.loop.context();
   ctx.snapshot_state = [base = ctx.snapshot_state, device_mib](const WorkBatch& w) {
@@ -647,9 +660,11 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
     st.budgets.device_bytes = device_mib * kMiB;
     return st;
   };
-  ctx.budget_for_shape = [device_mib](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+  auto compiling_ahead = std::make_shared<bool>(false);
+  ctx.budget_for_shape = [device_mib, compiling_ahead,
+                          ahead](const HandPlanShape&) -> std::optional<PrefillBudgets> {
     PrefillBudgets b;
-    b.device_bytes = device_mib * kMiB;
+    b.device_bytes = (device_mib + (*compiling_ahead && ahead == Ahead::other_budget ? 1 : 0)) * kMiB;
     b.pinned_bytes = 4096 * kMiB;
     b.ram_bytes = 8192 * kMiB;
     return b;
@@ -684,10 +699,23 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
                       out.first.end == pass_reads(p, KvSpans::global).end;
   for (PrefillPassSchedule all = sched; all.next(&p);)
     if (p.rows == prep.passes->width()) out.width_end = p.end();
+  // As the generation does: the next pass's compile starts before this one runs and ends before the next prepare.
+  const auto compile_next = [&] {
+    PrefillPassSchedule peek = sched;
+    PrefillPass next;
+    if (ahead == Ahead::none || !peek.next(&next)) return;
+    *compiling_ahead = true;
+    f.loop.compile_prefill_pass_ahead(f.prompt(next.pos, next.end()), prep.plan, next, *prep.passes);
+    *compiling_ahead = false;
+    f.loop.join_ahead();
+  };
+  const uint64_t misses0 = f.alloc.compile_cache_misses();
+  compile_next();
   while (sched.next(&p)) {
     const int calls = f.mock.calls;
     const auto pass = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, *prep.passes);
     CHECK(pass.ok);
+    compile_next();
     const KvRange reads = pass_reads(p, KvSpans::global);
     CHECK(f.mock.prefill_kv.back().holds(reads));
     if (f.mock.calls == calls) continue;
@@ -695,6 +723,9 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
     out.own_manifests = out.own_manifests && f.mock.prefill_kv.back().begin == reads.begin &&
                         f.mock.prefill_kv.back().end == reads.end;
   }
+  out.plans = f.mock.prefill_plans;
+  out.compiles = f.alloc.compile_cache_misses() - misses0;
+  out.ahead_hits = f.alloc.ahead_hits();
   return out;
 }
 
@@ -708,6 +739,23 @@ void test_shared_bind_fits_beside_pool() {
   for (const BindsAfterDecode& shared : {binds_after_decode(40, /*decode_first=*/false), binds_after_decode(64)}) {
     CHECK(shared.passes >= 4 && !shared.own_manifests && shared.bound >= 1 && shared.bound <= 2);
     CHECK(shared.first.begin == 0 && shared.first.end == uint64_t(shared.width_end) * 1024ull);
+  }
+}
+
+// A pass compiled ahead binds exactly what its prepare compiles alone: every publish the same plan, the same compiles.
+// Each compile is taken from the one made ahead where the budgets it was made under are the prepare's, and none where
+// they are not (a device budget a MiB larger).
+void test_compile_ahead_binds_the_same() {
+  for (const uint64_t device_mib : {40ull, 64ull}) {
+    const BindsAfterDecode alone = binds_after_decode(device_mib);
+    const BindsAfterDecode ahead = binds_after_decode(device_mib, true, Ahead::same_budget);
+    const BindsAfterDecode other = binds_after_decode(device_mib, true, Ahead::other_budget);
+    CHECK(alone.bound >= 1 && alone.compiles >= uint64_t(alone.bound) && alone.ahead_hits == 0);
+    for (const BindsAfterDecode* run : {&ahead, &other}) {
+      CHECK(run->plans == alone.plans && run->bound == alone.bound && run->compiles == alone.compiles);
+      CHECK(run->own_manifests == alone.own_manifests);
+    }
+    CHECK(ahead.ahead_hits == ahead.compiles && other.ahead_hits == 0);
   }
 }
 
@@ -744,6 +792,7 @@ int main() {
   test_epoch_recompute_from_position();
   test_prompt_passes_share_binds();
   test_shared_bind_fits_beside_pool();
+  test_compile_ahead_binds_the_same();
   test_optional_prefetch_inputs();
   std::printf("prefill_pass_bind_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
