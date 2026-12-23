@@ -167,9 +167,10 @@ bool hc_round_target(const flyx_plan* p) {
 // launches of a round of its own, attn_round_seq and qsa_round_seq) and PLE window on its own rows.  No adapters,
 // no block reading per-layer inputs, a PLE table the kernels read where it is (not one fetched through a sequence's
 // stage), no QSA layer with a norm after o (attn_seqs' out projection adds it, a round of its own of such a layer does
-// not: attn_layer) or with an output bias (no test shares its rounds), no drafter but the stack's own MTP layer, and no
-// static READs and WRITEs (hc_static, whose sequences each run a round of their own).  Where its weights are is the
-// live decode plan's, asked at each launch (shares_round), not the open's.
+// not: attn_layer) or with an output bias (both add that one, but no test checks a shared round of such a layer against
+// rounds of their own), no drafter but the stack's own MTP layer, and no static READs and WRITEs (hc_static, whose
+// sequences each run a round of their own).  Where its weights are is the live decode plan's, asked at each launch
+// (shares_round), not the open's.
 bool hc_model(const flyx_bmodel* m) {
   if (m->need.hc_streams == 0 || m->hc_static || m->need.lora > 0 || m->need.per_layer > 0) return false;
   for (const DrafterKind k : kAllDrafters)

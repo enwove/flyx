@@ -4580,8 +4580,8 @@ struct MoeRun {
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
   // ABI 142's latent experts (NemoChonk's): latent_down takes the rows the router reads (route: the pass's side rows
   // with from_side, else the block's normed ones) into latent_in, the experts' input, Hx = latent wide; their sum into
-  // latent_out, normed (latent_norm) and projected back by latent_up (latent_tail).  Hx is H for every other block:
-  // every expert call's widths as they were.
+  // latent_out, normed (latent_norm) and projected back by latent_up (latent_tail).  Hx is H for every other block,
+  // whose expert calls take H and I.
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
   // The layer's expert cache (paged_experts).  In a round of a latent block, its copies run beside what this stream
@@ -5229,7 +5229,7 @@ void MoeRun::paged_experts() {
     expert_cache_fill(*f.paged_cache, st);
   }
   if (tables) {
-    // (gateless experts' MXFP4 blocks on the block kernels too, so that every pass of NemoChonk's reads the table)
+    // (gateless experts' MXFP4 blocks on the block kernels too, so that every pass of a gateless layer reads the table)
     if (!f.separate_gate_up) gu_by = moe_grouped_kernel(f.gate_up, R, K, Hx, msc, L, biased, gateless);
     dn_by = moe_grouped_kernel(f.down, R, K, I, msc, L, biased, gateless);
   }

@@ -78,7 +78,7 @@ class GgufMeta {
     return first;
   }
   // A per-block integer array of exactly len entries, each >= min; a scalar key of that name gives len copies of it (as
-  // llama.cpp's get_key_or_arr and the landed reference read both).
+  // llama.cpp's get_key_or_arr and python/reference/flyx_ref/nemochonk.py's per_block read both).
   std::vector<int64_t> counts(const std::string& key, int len, int64_t min = 0) const {
     const auto& v = at(key);
     const std::string name = "GGUF " + prefix_ + key;

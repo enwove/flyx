@@ -2961,7 +2961,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       case StatePart::gdn: {
         const GdnDims& gd = m->states.gdn[i];
         add(size_mul(size_mul(size_mul(gd.nv, gd.dv), gd.dk), sizeof(float)));
-        add(size_mul(size_mul(gd.ck - 1, gd.C()), sizeof(float)));  // the window, d.updates steps a row wide
+        add(size_mul(size_mul(gd.ck - 1, gd.C()), sizeof(float)));  // the window, gd.updates steps a row wide
         break;
       }
       case StatePart::sconv: {
