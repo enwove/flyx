@@ -162,7 +162,9 @@ sequence's row buffers and logits hold.  Past 16 rows in all its rows' nodes run
 round's do, on the GEMMs above, as do the projections of MTP's, DFlash2's and EAGLE-4's contexts, which take all the
 rows at once; what reads a sequence's own state (attention, the gated delta net's convolution and recurrence, the
 choice, the accept, the commit, the rest of a drafter's context) runs on that sequence's rows with the kernels of
-its round alone (the rest of EAGLE-4's context: the launches of several sequences below, at any number of rows):
+its round alone (the rest of EAGLE-4's context: the launches of several sequences below, at any number of rows; a
+block drafter's context step: on the round's rows, where a sequence's round alone keeps their taps and the step
+runs on the kept rows later, `flyx_seq::KeptTaps`, the K and V it writes the same bits either way):
 every row has the bits of its sequence's own round (R, F).  `cuda_wide_batch` holds each sequence's
 ring entries, logits and checkpoint in such rounds to its rounds alone.
 
