@@ -354,6 +354,11 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
           if (want.empty() && n == names.front()) return unusable(n);
           continue;
         }
+        if (!api->prefill_ex) {
+          tried += "\n  built-in " + n + ": backend does not provide prefill_ex";
+          if (want.empty() && n == names.front()) return unusable(n);
+          continue;
+        }
         *out_lib = nullptr;
         *out_api = api;
         *out_info = info;
@@ -384,6 +389,10 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       flyx_device_info info{};
       if (api->probe(&info) != 0) {
         failures += "\n  " + path + ": " + api->last_error();
+        continue;
+      }
+      if (!api->prefill_ex) {
+        failures += "\n  " + path + ": backend does not provide prefill_ex";
         continue;
       }
       *out_lib = std::move(lib);

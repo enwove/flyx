@@ -35,6 +35,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/execution_loop.h"
+#include "core/exec/prefill_checkpoints.h"
 #include "core/exec/reply_text.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -44,10 +45,6 @@
 #include "flyx/flyx.h"
 
 namespace flyx {
-
-// A conversation's disk and prompt-prefix anchors: a checkpoint at the first pass start of each run of this many
-// tokens (Generation::prefill).
-inline constexpr int kAnchorTokens = 10 * 1024;
 
 class GrammarMatcher;
 
@@ -277,13 +274,13 @@ class Generation {
   bool admit(bool wait);
   bool prefill();
   bool finish_prefill();
+  // Takes them of the state at pos_, in their order; false where one the prompt needs was not taken.
+  bool take_checkpoints(const std::vector<CheckpointTake>& takes);
   bool checkpoint_prompt_end();
-  // The checkpoints at the cuts the last pass crossed (crossed_), at alignment 1.
-  bool checkpoint_crossed();
-  bool is_dynamic_cut(int at) const;
-  // The cuts a prefill from `from` takes for the request's message boundaries (the last two past it, at multiples of
-  // the backend's prefill alignment, outside any image), ascending.
-  std::vector<int> message_cuts(int from) const;
+  // The prompt's images as the session takes them (null: none).
+  const std::vector<interfaces::MediaSpan>* media() const {
+    return req_.media_spans.empty() ? nullptr : &req_.media_spans;
+  }
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   plan::FreshPasses fresh_passes() const;
@@ -294,8 +291,8 @@ class Generation {
   // position: as the request is admitted, then as each later pass starts, before its planning.
   void read_ahead(int pos);
   // What prefill_ex takes for `pass`: its tokens, the image rows inside it (their indices in *embed_rows, which must
-  // outlive the call) and its positions.  snap_pos: what prefill_snapshot was told (-1: nothing).
-  flyx_prefill_input prefill_input(const plan::PrefillPass& pass, int snap_pos, std::vector<int32_t>* embed_rows) const;
+  // outlive the call) and its positions.  kept_at: where the backend keeps a state inside it (-1: nowhere).
+  flyx_prefill_input prefill_input(const plan::PrefillPass& pass, int kept_at, std::vector<int32_t>* embed_rows) const;
   // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows with the
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
   // holds it.
@@ -356,19 +353,9 @@ class Generation {
   double started_ms_ = 0, decoding_ms_ = 0;
   // prefill
   std::optional<flyx_seq_limits> prefill_limits_;
-  std::vector<int> cuts_;          // prompt positions a checkpoint is taken at: a pass ends there or keeps the state
-  std::vector<int> dynamic_cuts_;  // subset of cuts_ injected from learned divergence signatures
+  PrefillCheckpoints ckpts_;       // which checkpoints the prompt's passes take, and where
+  std::optional<plan::PrefillPass> ran_;  // the last pass submitted (none: the state is the reused one)
   int pos_ = 0;                    // prompt tokens given to the device
-  int keep_ = -1;                  // the cut whose checkpoint is kept
-  bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it
-  bool checkpoint_due_ = false;    // the pass in flight ends at a cut, or crosses one: its checkpoint, once it has run
-  plan::PrefillCuts crossed_;      // the cuts the last pass crossed, their checkpoints still to take
-  bool due_keep_ = false;          // that checkpoint is the kept one (keep_)
-  CkptKind due_kind_ = CkptKind::kMessage;  // kind of the pending cut checkpoint
-  bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
-                                   // the first token is the kept one
-  bool end_dynamic_ = false;       // the last pass crossed a dynamic divergence cut
-  bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   int read_ahead_pos_ = -1;        // where read_ahead was last asked from (-1: nowhere)
   plan::PrefillPassSchedule prefill_schedule_;  // the prompt's passes (prefill_passes.h) and the next one
   int saved_prefill_chunk_ = 0;  // A positive width must be restored on completion, failure or destruction.
