@@ -106,6 +106,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     bool is_pageable = false;
     bool is_pinned = false;
     bool dflash2_codebooks = false;
+    size_t open_pieces = 0;  // the pieces of page-locked memory opened before it may be written (AccessPipeline)
   };
   std::vector<PendingDense> dense_list;
   auto push_dense = [&](int tid, ObjectClass kind, int layer_index, std::span<const int> wls,
@@ -168,6 +169,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     std::vector<int> pinned_gis, pageable_gis, no_host_gis, pool_gis, dual_pool_gis;
     std::vector<uint8_t*> resident_dst;
     std::vector<ObjectTable::PinnedAccessRange> deferred_access;
+    size_t open_pieces = 0;  // as PendingDense's
   };
   std::vector<PendingSkelExpert> exp_list;
   if (pack_experts) {
@@ -390,21 +392,27 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     host_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
 
-  // Background WDDM cuMemSetAccess pipeline: item 0 = dense pinned ranges, items 1..E = expert layers 0..E-1.
-  struct SkelAccessPipeline {
+  // Opening page-locked memory to the CPU and the GPU (cuMemSetAccess) commits and locks its pages, about 3 GB/s on
+  // WDDM.  A thread of its own does it, piece by piece in the order the weights are packed below, and the packing waits
+  // for the pieces an object lies on alone.
+  struct AccessPipeline {
+    std::vector<ObjectTable::PinnedAccessRange> pieces;
     std::mutex mu;
     std::condition_variable cv;
-    size_t ready_count = 0;
+    size_t open = 0;  // of `pieces`, the first so many
     bool stop = false;
     std::exception_ptr err;
-    VmmStats bg_vmm{};
+    VmmStats vmm{};
+    double waited_s = 0.0;
     std::thread worker;
-    void wait_item(size_t idx) {
+    void wait_open(size_t n) {
+      const auto t0 = std::chrono::steady_clock::now();
       std::unique_lock<std::mutex> lk(mu);
-      cv.wait(lk, [&] { return ready_count > idx || err != nullptr; });
+      cv.wait(lk, [&] { return open >= n || err != nullptr; });
       if (err) std::rethrow_exception(err);
+      waited_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
-    ~SkelAccessPipeline() {
+    ~AccessPipeline() {
       {
         std::lock_guard<std::mutex> lk(mu);
         stop = true;
@@ -413,26 +421,35 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     }
   } access_pipe;
   {
+    auto& pieces = access_pipe.pieces;
+    const size_t gran = rt.host_pool().granule();
+    const size_t piece_g = std::max<size_t>(1, (size_t(128) << 20) / gran);
+    for (const auto& r : dense_deferred_access)
+      for (size_t g = r.first_g; g < r.end_g; g += piece_g) pieces.push_back({g, std::min(r.end_g, g + piece_g)});
+    for (PendingDense& pd : dense_list) {
+      if (!pd.is_pinned || pd.slab_bytes == 0) continue;
+      const HostSpan& span = tbl.get(pd.tid).host_span;
+      const size_t first_g = span.offset / gran, end_g = (span.offset + span.bytes + gran - 1) / gran;
+      for (size_t i = 0; i < pieces.size(); ++i)
+        if (pieces[i].first_g < end_g && pieces[i].end_g > first_g) pd.open_pieces = i + 1;
+    }
+    for (PendingSkelExpert& pe : exp_list) {
+      pieces.insert(pieces.end(), pe.deferred_access.begin(), pe.deferred_access.end());
+      pe.open_pieces = pieces.size();
+    }
     const int dev = rt.host_pool().device();
     access_pipe.worker = std::thread([&, dev] {
       try {
         CK(cudaSetDevice(dev));
-        for (const auto& range : dense_deferred_access) tbl.apply_pinned_arena_access(range, &access_pipe.bg_vmm);
-        {
-          std::lock_guard<std::mutex> lk(access_pipe.mu);
-          access_pipe.ready_count = 1;
-        }
-        access_pipe.cv.notify_all();
-        for (size_t li = 0; li < exp_list.size(); ++li) {
+        for (const auto& piece : access_pipe.pieces) {
           {
             std::lock_guard<std::mutex> lk(access_pipe.mu);
             if (access_pipe.stop) return;
           }
-          for (const auto& range : exp_list[li].deferred_access)
-            tbl.apply_pinned_arena_access(range, &access_pipe.bg_vmm);
+          tbl.apply_pinned_arena_access(piece, &access_pipe.vmm);
           {
             std::lock_guard<std::mutex> lk(access_pipe.mu);
-            access_pipe.ready_count = 2 + li;
+            ++access_pipe.open;
           }
           access_pipe.cv.notify_all();
         }
@@ -459,11 +476,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   int tied_heads = 0;
   size_t dense_bytes_total = 0;
   {
-    const auto w0 = std::chrono::steady_clock::now();
-    access_pipe.wait_item(0);
     const auto d0 = std::chrono::steady_clock::now();
-    host_wait_s += std::chrono::duration<double>(d0 - w0).count();
     for (const PendingDense& pd : dense_list) {
+      access_pipe.wait_open(pd.open_pieces);
       uint8_t* const dst = pd.slab_bytes == 0
                                ? nullptr
                                : (pd.is_device ? tbl.current_device_base_ptr(pd.tid) : tbl.get(pd.tid).host_ptr());
@@ -616,17 +631,15 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
           embed_blocks_materialized > 1)
         st.embed_kept = true;
     }
-    dense_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count();
+    dense_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count() - access_pipe.waited_s;
   }
 
   // 6. Materialize all expert layers directly Disk -> Final Slab (AVX2 direct-to-host / async-to-VRAM).
   size_t expert_bytes_total = 0;
   for (size_t li = 0; li < exp_list.size(); ++li) {
     PendingSkelExpert& pe = exp_list[li];
-    const auto w0 = std::chrono::steady_clock::now();
-    access_pipe.wait_item(1 + li);
+    access_pipe.wait_open(pe.open_pieces);
     const auto e0 = std::chrono::steady_clock::now();
-    host_wait_s += std::chrono::duration<double>(e0 - w0).count();
 
     const PagedExpertLayer& layer = *pe.layer;
     const int n_groups = int(pe.el.groups.size());
@@ -755,8 +768,10 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   // 7. Single join & sync, build optional 1-bit draft head, lock pageable working set, and free skeleton metadata.
-  if (access_pipe.worker.joinable()) access_pipe.worker.join();
-  host_vmm.add(access_pipe.bg_vmm);
+  access_pipe.wait_open(access_pipe.pieces.size());
+  access_pipe.worker.join();
+  host_vmm.add(access_pipe.vmm);
+  host_wait_s += access_pipe.waited_s;
   const auto s0 = std::chrono::steady_clock::now();
   lanes.sync(FenceStream::kH2DCritical);
   L.sync_staging();
