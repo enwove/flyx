@@ -216,6 +216,8 @@ class PlanAllocator {
   bool active_kv_indexed() const { return active_kv_indexed_; }
   uint64_t active_layout_hash() const { return active_.layout_hash; }
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
+  // The active decode layout holds every routed expert of every layer on the device: no expert heat moves one.
+  bool keeps_every_expert() const noexcept;
   // Shared weights the last successful publish bound resident (nullptr: unknown).
   const std::shared_ptr<const plan::ActiveWeightLayout>& active_weights() const { return active_weights_; }
   const plan::KeySet& last_decode_resident_keys() const { return last_decode_resident_keys_; }
