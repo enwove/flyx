@@ -14,6 +14,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "models/formats/calls.h"
 #include "models/formats/gemma4.h"
+#include "models/formats/inkling2.h"
 #include "models/formats/tags.h"
 
 using namespace flyx;
@@ -90,6 +91,11 @@ std::string gemma_call(const std::string& name, const std::string& args) {
   return "<|tool_call>call:" + name + args + "<tool_call|>";
 }
 
+std::string inkling2_call(const std::string& name, const std::string& args) {
+  return "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":\"" + name + "\",\"args\":" + args +
+         "}<|end_message|>";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -164,6 +170,8 @@ int main(int argc, char** argv) {
   std::string person = reply_grammar(kXml, {}, json, true);
   expect(g, tok, "json: fits", person, think + R"({"name": "Ada", "age": 36})", true);
   expect(g, tok, "json: a field missing", person, think + R"({"name": "Ada"})", false);
+  expect(g, tok, "json: duplicate key cannot satisfy missing required field", person,
+         think + R"({"name": "Ada", "name": "Ada"})", false);
   expect(g, tok, "json: text", person, think + "Ada, 36", false);
   json.thinking = false;  // thinking off: the answer at once, no block before it
   std::string person_off = reply_grammar(kJson, {}, json, false);
@@ -342,6 +350,246 @@ int main(int argc, char** argv) {
     expect(g, tok, "gemma, json+tools: two calls back to back", both, thought + paris + tokyo, true);
     expect(g, tok, "gemma, json+tools: a newline between calls", both, thought + paris + "\n" + tokyo, false);
     expect(g, tok, "gemma, json+tools: free text", both, thought + "hello", false);
+  }
+
+  // Tool arguments in arbitrary property order (any_order: true) across XML (qwen_xml), JSON (hermes), Gemma 4
+  // (gemma), and Inkling-2 (inkling2): top-level reversed optional/required fields, nested objects, arrays of objects,
+  // zero-parameter tools, strict: false, and full constraint enforcement (enum, type, unknown keys, required count).
+  {
+    const std::vector<ojson> rich_tools = {
+        kTools[0],
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "update_card",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "contentType": {"type": "string", "enum": ["text", "html"]},
+                "content": {"type": "string"},
+                "textColor": {"type": "string"},
+                "backgroundColor": {"type": "string"},
+                "count": {"type": "integer"},
+                "color": {
+                  "type": "object",
+                  "properties": {
+                    "textColor": {"type": "string"},
+                    "backgroundColor": {"type": "string"}
+                  },
+                  "additionalProperties": false
+                },
+                "body": {
+                  "type": "object",
+                  "properties": {
+                    "contentType": {"type": "string", "enum": ["text", "html"]},
+                    "content": {"type": "string"}
+                  },
+                  "required": ["content"],
+                  "additionalProperties": false
+                },
+                "members": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "roles": {"type": "array", "items": {"type": "string"}},
+                      "displayName": {"type": "string"}
+                    },
+                    "required": ["displayName"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["content"],
+              "additionalProperties": false
+            }
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "ping",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "freeform",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {"a": {"type": "integer"}},
+              "required": ["a"],
+              "additionalProperties": false
+            }
+          }
+        })")};
+
+    // 1. XML (qwen_xml): auto, required, forced.
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kXml, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), true);
+      expect(g, tok, "xml any_order: optional unit before required city", tag,
+             think + xml_call("get_weather", {{"unit", "celsius"}, {"city", "Oslo"}}), true);
+      expect(g, tok, "xml any_order: reversed order still rejects bad enum", tag,
+             think + xml_call("get_weather", {{"unit", "kelvin"}, {"city", "Oslo"}}), false);
+    }
+    const std::string xml_req = reply_grammar(kXml, rich_tools, rules(Rules::kRequired), true);
+    expect(g, tok, "xml any_order: later field before earlier optional fields", xml_req,
+           think + xml_call("update_card", {{"content", "Hello"},
+                                            {"contentType", "html"},
+                                            {"backgroundColor", "#000"},
+                                            {"textColor", "#fff"}}),
+           true);
+    expect(g, tok, "xml any_order: nested object and array-of-objects reversed", xml_req,
+           think + xml_call("update_card", {{"members", R"([{"displayName": "Ada", "roles": ["owner"]}])"},
+                                            {"body", R"({"content": "hi", "contentType": "html"})"},
+                                            {"color", R"({"backgroundColor": "#111", "textColor": "#eee"})"},
+                                            {"count", "3"},
+                                            {"content", "Main"}}),
+           true);
+    expect(g, tok, "xml any_order: nested bad enum rejected", xml_req,
+           think + xml_call("update_card", {{"body", R"({"content": "hi", "contentType": "markdown"})"},
+                                            {"content", "Main"}}),
+           false);
+    expect(g, tok, "xml any_order: wrong type rejected", xml_req,
+           think + xml_call("update_card", {{"count", "five"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown top-level parameter rejected", xml_req,
+           think + xml_call("update_card", {{"bogus", "x"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown nested property rejected", xml_req,
+           think + xml_call("update_card", {{"color", R"({"borderColor": "#f00"})"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown array item property rejected", xml_req,
+           think + xml_call("update_card", {{"members", R"([{"displayName": "Ada", "extra": 1}])"},
+                                            {"content", "Main"}}),
+           false);
+    expect(g, tok, "xml any_order: empty args when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {}), false);
+    expect(g, tok, "xml any_order: empty nested object when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {{"body", "{}"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: empty array item object when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {{"members", "[{}]"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: zero-param ping accepted", xml_req, think + xml_call("ping", {}), true);
+    expect(g, tok, "xml any_order: zero-param ping rejects extra parameter", xml_req,
+           think + xml_call("ping", {{"x", "1"}}), false);
+    expect(g, tok, "xml any_order: strict:false accepts free parameters", xml_req,
+           think + xml_call("freeform", {{"z", "any"}, {"a", "not_int"}}), true);
+    expect(g, tok, "xml any_order: strict:false accepts empty parameters", xml_req,
+           think + xml_call("freeform", {}), true);
+
+    // 2. JSON (hermes): auto, required, forced.
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kJson, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), true);
+      expect(g, tok, "hermes any_order: optional unit before required city", tag,
+             think + json_call("get_weather", R"({"unit": "fahrenheit", "city": "Oslo"})"), true);
+      expect(g, tok, "hermes any_order: reversed order still rejects bad enum", tag,
+             think + json_call("get_weather", R"({"unit": "kelvin", "city": "Oslo"})"), false);
+    }
+    const std::string hermes_req = reply_grammar(kJson, rich_tools, rules(Rules::kRequired), true);
+    expect(g, tok, "hermes any_order: later field before earlier optional fields", hermes_req,
+           think + json_call("update_card",
+                             R"({"content": "Hello", "contentType": "text", "backgroundColor": "#000", "textColor": "#fff"})"),
+           true);
+    expect(g, tok, "hermes any_order: nested object and array-of-objects reversed", hermes_req,
+           think + json_call("update_card",
+                             R"({"members": [{"displayName": "Ada", "roles": ["owner"]}], "body": {"content": "hi", "contentType": "html"}, "color": {"backgroundColor": "#111", "textColor": "#eee"}, "count": 3, "content": "Main"})"),
+           true);
+    expect(g, tok, "hermes any_order: top-level bad enum rejected", hermes_req,
+           think + json_call("update_card", R"({"content": "hi", "contentType": "markdown"})"), false);
+    expect(g, tok, "hermes any_order: nested bad enum rejected", hermes_req,
+           think + json_call("update_card", R"({"body": {"content": "hi", "contentType": "markdown"}, "content": "Main"})"),
+           false);
+    expect(g, tok, "hermes any_order: wrong type rejected", hermes_req,
+           think + json_call("update_card", R"({"count": "five", "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown top-level property rejected", hermes_req,
+           think + json_call("update_card", R"({"bogus": "x", "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown nested property rejected", hermes_req,
+           think + json_call("update_card", R"({"color": {"borderColor": "#f00"}, "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown array item property rejected", hermes_req,
+           think + json_call("update_card", R"({"members": [{"displayName": "Ada", "extra": 1}], "content": "Main"})"),
+           false);
+    expect(g, tok, "hermes any_order: empty args when required>=1 rejected", hermes_req,
+           think + json_call("update_card", "{}"), false);
+    expect(g, tok, "hermes any_order: empty nested object when required>=1 rejected", hermes_req,
+           think + json_call("update_card", R"({"body": {}, "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: zero-param ping accepted", hermes_req, think + json_call("ping", "{}"), true);
+    expect(g, tok, "hermes any_order: zero-param ping rejects extra property", hermes_req,
+           think + json_call("ping", R"({"x": 1})"), false);
+    expect(g, tok, "hermes any_order: strict:false accepts free object", hermes_req,
+           think + json_call("freeform", R"({"z": "any", "a": "not_int"})"), true);
+    expect(g, tok, "hermes any_order: strict:false accepts empty object", hermes_req,
+           think + json_call("freeform", "{}"), true);
+
+    // 3. Gemma 4 (gemma): auto, required, forced.
+    const std::string gthought = "<|channel>thought\nok<channel|>";
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kGemma4Syntax, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), false);
+      expect(g, tok, "gemma any_order: optional unit before required city", tag,
+             gthought + gemma_call("get_weather", "{unit:<|\"|>celsius<|\"|>,city:<|\"|>Oslo<|\"|>}"), true);
+      expect(g, tok, "gemma any_order: reversed order still rejects bad enum", tag,
+             gthought + gemma_call("get_weather", "{unit:<|\"|>kelvin<|\"|>,city:<|\"|>Oslo<|\"|>}"), false);
+    }
+    const std::string gemma_req = reply_grammar(kGemma4Syntax, rich_tools, rules(Rules::kRequired), false);
+    expect(g, tok, "gemma any_order: later field before earlier optional fields", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{content:<|\"|>Hello<|\"|>,contentType:<|\"|>text<|\"|>,"
+                                 "backgroundColor:<|\"|>#000<|\"|>,textColor:<|\"|>#fff<|\"|>}"),
+           true);
+    expect(g, tok, "gemma any_order: nested object and array-of-objects reversed", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{members:[{displayName:<|\"|>Ada<|\"|>,roles:[<|\"|>owner<|\"|>]}],"
+                                 "body:{content:<|\"|>hi<|\"|>,contentType:<|\"|>html<|\"|>},"
+                                 "color:{backgroundColor:<|\"|>#111<|\"|>,textColor:<|\"|>#eee<|\"|>},"
+                                 "count:3,content:<|\"|>Main<|\"|>}"),
+           true);
+    expect(g, tok, "gemma any_order: nested bad enum rejected", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{body:{content:<|\"|>hi<|\"|>,contentType:<|\"|>markdown<|\"|>},"
+                                 "content:<|\"|>Main<|\"|>}"),
+           false);
+    expect(g, tok, "gemma any_order: wrong type rejected", gemma_req,
+           gthought + gemma_call("update_card", "{count:<|\"|>five<|\"|>,content:<|\"|>Main<|\"|>}"), false);
+    expect(g, tok, "gemma any_order: unknown top-level property rejected", gemma_req,
+           gthought + gemma_call("update_card", "{bogus:<|\"|>x<|\"|>,content:<|\"|>Main<|\"|>}"), false);
+    expect(g, tok, "gemma any_order: unknown nested property rejected", gemma_req,
+           gthought + gemma_call("update_card", "{color:{borderColor:<|\"|>#f00<|\"|>},content:<|\"|>Main<|\"|>}"),
+           false);
+    expect(g, tok, "gemma any_order: empty args when required>=1 rejected", gemma_req,
+           gthought + gemma_call("update_card", "{}"), false);
+    expect(g, tok, "gemma any_order: zero-param ping accepted", gemma_req, gthought + gemma_call("ping", "{}"), true);
+    expect(g, tok, "gemma any_order: zero-param ping rejects extra property", gemma_req,
+           gthought + gemma_call("ping", "{x:1}"), false);
+    expect(g, tok, "gemma any_order: strict:false accepts free object", gemma_req,
+           gthought + gemma_call("freeform", "{z:<|\"|>any<|\"|>,a:<|\"|>not_int<|\"|>}"), true);
+
+    // 4. Inkling-2 (inkling2_reply_grammar): reversed top-level, nested, and constraints.
+    const std::string ink_think = "<|message_model|><|content_thinking|>ok<|end_message|>";
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          inkling2_reply_grammar(rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""));
+      expect(g, tok, "inkling2 any_order: optional unit before required city", tag,
+             ink_think + inkling2_call("get_weather", R"({"unit":"celsius","city":"Oslo"})"), true);
+      expect(g, tok, "inkling2 any_order: reversed order still rejects bad enum", tag,
+             ink_think + inkling2_call("get_weather", R"({"unit":"kelvin","city":"Oslo"})"), false);
+    }
+    const std::string ink_req = inkling2_reply_grammar(rich_tools, rules(Rules::kRequired));
+    expect(g, tok, "inkling2 any_order: nested object and array-of-objects reversed", ink_req,
+           ink_think + inkling2_call(
+                           "update_card",
+                           R"({"members":[{"displayName":"Ada","roles":["owner"]}],"body":{"content":"hi","contentType":"html"},"color":{"backgroundColor":"#111","textColor":"#eee"},"backgroundColor":"#000","textColor":"#fff","count":3,"content":"Main","contentType":"text"})"),
+           true);
+    expect(g, tok, "inkling2 any_order: wrong type rejected", ink_req,
+           ink_think + inkling2_call("update_card", R"({"count":"five","content":"Main"})"), false);
+    expect(g, tok, "inkling2 any_order: unknown property rejected", ink_req,
+           ink_think + inkling2_call("update_card", R"({"bogus":"x","content":"Main"})"), false);
+    expect(g, tok, "inkling2 any_order: empty args when required>=1 rejected", ink_req,
+           ink_think + inkling2_call("update_card", "{}"), false);
+    expect(g, tok, "inkling2 any_order: zero-param ping accepted", ink_req, ink_think + inkling2_call("ping", "{}"),
+           true);
+    expect(g, tok, "inkling2 any_order: strict:false accepts free object", ink_req,
+           ink_think + inkling2_call("freeform", R"({"z":"any","a":"not_int"})"), true);
   }
 
   // Nothing to hold the reply to.
