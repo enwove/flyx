@@ -4660,6 +4660,106 @@ void test_prompt_on_bound_decode_keeps_layout() {
   CHECK(!loop.try_bound_decode_launch(work(600, 1, true)));
 }
 
+// A session the bound decode layout was not walked for (another context: other K/V) joins it with its first short
+// prompt: the layout walked for its objects with every weight where it is, one publish as the decode home of the round
+// after the prompt, and the prompt runs on it.  The first session stays served (nothing it holds moved), neither
+// session's later prompts or rounds publish, and where the walk does not fit the budget the prompt solves as before.
+void test_new_session_joins_bound_decode_layout() {
+  auto model = make_synthetic_model();
+  HardwareSpeeds speeds = make_test_speeds();
+  ExpertHeatTable heat;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  uint64_t device_bytes = 1900ull << 20;
+
+  LoopContext lctx;
+  lctx.api = &mock_api;
+  lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+  lctx.model = &model;
+  lctx.planner = &planner;
+  lctx.allocator = &allocator;
+  lctx.speeds = &speeds;
+  lctx.expert_heat = &heat;
+  lctx.model_name = "synthetic_moe";
+  lctx.reusable_tree_manifest = true;
+  lctx.decode_state_epoch = [] { return uint64_t(1); };
+  lctx.snapshot_state = [&](const WorkBatch&) {
+    RuntimeStateSnapshot st;
+    st.budgets.device_bytes = device_bytes;
+    st.budgets.pinned_bytes = 4096ull << 20;
+    st.budgets.ram_bytes = 8192ull << 20;
+    st.decode_budgets = st.budgets;
+    st.active_classes_mask = ~0u;
+    st.allow_layer_by_layer = true;
+    st.include_lent_in_arena = true;
+    st.min_shape_rows = 512;
+    return st;
+  };
+  auto work = [](uint64_t session, int64_t pos, int rows, bool decode) {
+    WorkBatch w;
+    w.rows = rows;
+    w.pos_begin = pos;
+    w.max_ctx = session == 1 ? 16384 : 4096;
+    w.session_id = session;
+    w.is_decode_round = decode;
+    w.allow_host_compute = true;
+    return w;
+  };
+  auto bind = [&](UnifiedExecutionLoop& loop, uint64_t session) {
+    SessionBinding sb;
+    sb.session_id = session;
+    sb.context_cap = work(session, 0, 1, true).max_ctx;
+    loop.bind(lctx, sb);
+  };
+  UnifiedExecutionLoop loop1, loop2, loop3;
+  bind(loop1, 1);
+  bind(loop2, 2);
+  bind(loop3, 3);
+
+  // Session 1's first prompt: its layout solved and published, then its decode home.
+  CHECK(loop1.prepare_step(work(1, 0, 600, false)).ok);
+  CHECK(loop1.prepare_step(work(1, 600, 1, true)).ok && allocator.active_phase() == 1);
+  const int publishes = mock_bm.set_plan_calls;
+  const auto weights = allocator.active_weights();
+  const std::vector<LayerResidency2D> layers = allocator.active_layers();
+
+  // Session 2 is not one the layout serves: without the round after its prompt it does not join.
+  const WorkBatch prompt2 = work(2, 0, 40, false);
+  const WorkBatch first2 = work(2, 40, 1, true);
+  CHECK(!loop2.decode_layout_bound(prompt2) && loop2.decode_layout_published(prompt2));
+  CHECK(!loop2.prompt_on_bound_decode(prompt2) && mock_bm.set_plan_calls == publishes);
+  // With it, one publish: its objects placed, no weight moved, session 1 still served.
+  CHECK(loop2.prompt_on_bound_decode(prompt2, &first2));
+  CHECK(mock_bm.set_plan_calls == publishes + 1 && loop2.bound_layout_joins() == 1 && loop2.prompt_join_ms() >= 0.0);
+  CHECK(allocator.active_phase() == 1 && allocator.has_active_decode_session(1) &&
+        allocator.has_active_decode_session(2));
+  CHECK(same_weight_layout(allocator.active_weights(), weights) && allocator.active_layers().size() == layers.size());
+  // Its rounds: the joined layout as their home, nothing published.
+  const auto home = loop2.try_bound_decode_launch(first2);
+  CHECK(home && home->ok && home->already_active);
+  for (int i = 0; i < 4; ++i) {
+    const PreparedExecution round = loop2.prepare_decode_launch(work(2, 41 + i, 1, true));
+    CHECK(round.ok && round.already_active);
+  }
+  CHECK(mock_bm.set_plan_calls == publishes + 1);
+
+  // Each session's next short prompt runs on the layout with nothing published, whichever ran last.
+  const WorkBatch first1 = work(1, 650, 1, true);
+  CHECK(loop1.prompt_on_bound_decode(work(1, 610, 40, false), &first1) && loop1.prompt_join_ms() < 0.0);
+  CHECK(loop1.try_bound_decode_launch(first1).value_or(PreparedExecution{}).already_active);
+  const WorkBatch next2 = work(2, 85, 1, true);
+  CHECK(loop2.prompt_on_bound_decode(work(2, 45, 40, false), &next2) && loop2.prompt_join_ms() < 0.0);
+  CHECK(mock_bm.set_plan_calls == publishes + 1 && loop2.bound_layout_joins() == 1);
+
+  // A session whose walk does not fit the budget solves its prompt as before.
+  device_bytes = 64ull << 20;
+  const WorkBatch first3 = work(3, 40, 1, true);
+  CHECK(!loop3.prompt_on_bound_decode(work(3, 0, 40, false), &first3));
+  CHECK(mock_bm.set_plan_calls == publishes + 1 && !allocator.has_active_decode_session(3));
+}
+
 // A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
 // CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.
 void test_prompt_off_decode_layouts_a_pass_cannot_read() {
@@ -5226,6 +5326,7 @@ int main() {
   test_expert_moves_learnt_before_a_solve();
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   test_prompt_on_bound_decode_keeps_layout();
+  test_new_session_joins_bound_decode_layout();
   test_prompt_off_decode_layouts_a_pass_cannot_read();
   test_prompt_on_pageable_decode_layout_priced();
   test_bound_prompt_wider_than_a_round_over_host_dense_solves();

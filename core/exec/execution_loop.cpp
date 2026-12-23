@@ -283,8 +283,39 @@ bool UnifiedExecutionLoop::decode_layout_bound(const plan::WorkBatch& work) cons
          ctx_.allocator->has_active_decode_session(work.session_id);
 }
 
-bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work) {
-  return decode_layout_bound(work) && ctx_.planner->bound_decode(bound_request(work)) != nullptr;
+bool UnifiedExecutionLoop::decode_layout_published(const plan::WorkBatch& work) const {
+  return bound() && !work.is_decode_round && ctx_.allocator->active_phase() == 1;
+}
+
+bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, const plan::WorkBatch* first_round) {
+  prompt_join_ms_ = -1.0;
+  if (!decode_layout_published(work)) return false;
+  plan::PlanRequest preq = bound_request(work);
+  if (ctx_.allocator->has_active_decode_session(work.session_id) && ctx_.planner->bound_decode(preq)) return true;
+  if (!first_round || !first_round->is_decode_round || first_round->session_id != work.session_id) return false;
+  // The walk follows the host-tier facts the allocator binds a decode plan with; the layouts the published one serves
+  // name the weights it holds.
+  ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/true);
+  ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
+  ctx_.allocator->active_decode_layout_hashes(&preq.state.bound_layout_hashes);
+  preq.build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
+  const auto joined = ctx_.planner->join_bound_decode(preq);
+  if (!joined) return false;
+  const double t0 = os::now_ms();
+  sync_session(*first_round, &bound_model_.session);
+  plan::RuntimeStateSnapshot state;
+  if (ctx_.snapshot_state) state = ctx_.snapshot_state(*first_round);
+  const PreparedExecution allocated =
+      ctx_.allocator->prepare(allocate_request(ctx_, &bound_model_, joined.get(), *first_round, state,
+                                               manifest_builder(ctx_, bound_model_.session.kv_geometry)));
+  steady_decode_.valid = false;
+  if (!allocated.ok || !ctx_.allocator->has_active_decode_session(work.session_id)) return false;
+  ++steps_planned_;
+  if (!allocated.already_active) {
+    ++bound_layout_joins_;
+    prompt_join_ms_ = std::max(0.0, os::now_ms() - t0);
+  }
+  return true;
 }
 
 std::optional<PreparedExecution> UnifiedExecutionLoop::try_bound_decode_launch(const plan::WorkBatch& work) {

@@ -51,6 +51,13 @@ int main() {
   check(near(chat.own_layout_ms, double(chat.all_bytes) / rate + 2 * publish), "the other: every copy, two publishes");
   check(chat.pays(), "a chat prompt stages its routed groups");
 
+  // A session the layout was not walked for pays one publish first (its objects joining it): the publish rides on the
+  // routed side, one of the two the other saves.
+  const BoundPassStagePrice joined = price_bound_pass_stage(flash, 40, rate, wait, publish, 1);
+  check(near(joined.routed_ms, chat.routed_ms + publish) && near(joined.own_layout_ms, chat.own_layout_ms) &&
+            joined.pays(),
+        "a joining session: one publish on the routed side, and it still pays");
+
   // Even without publishes a short prompt's routed copies beat copying every group.
   check(price_bound_pass_stage(flash, 40, rate, wait, 0.0).pays(), "fewer bytes pay without the publishes too");
 
@@ -60,6 +67,7 @@ int main() {
   check(near(all.routed_bytes, double(all.all_bytes)), "every group routed");
   check(!all.pays(), "no publishes saved: the waits cost more than streaming them");
   check(price_bound_pass_stage(hot, 400, rate, wait, 1.0).pays(), "two publishes past the waits: it pays");
+  check(!price_bound_pass_stage(hot, 400, rate, wait, 1.0, 1).pays(), "one of them paid to join: the waits decide");
 
   // Unknown top_k prices every group as routed; no groups, no rows or no rate: nothing to stage, no choice.
   const BoundPassStagePrice unknown = price_bound_pass_stage(cold_layers(4, 0.01, 0), 2, rate, wait, 0.0);

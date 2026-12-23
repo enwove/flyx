@@ -141,6 +141,9 @@ inline bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& 
 struct RuntimeStateSnapshot {
   PrefillBudgets budgets;
   uint64_t active_layout_hash = 0;
+  // A prompt's request, phase 1: the layouts of every session the published decode layout serves, which share its
+  // weights (active_layout_hash is the session's own of them, 0 where it is not one); empty otherwise.
+  std::vector<uint64_t> bound_layout_hashes;
   int active_phase = -1;  // 0 = streamed/prefill, 1 = steady/decode, -1 = none
   bool active_kv_indexed = false;  // current active decode KV indexing mode (used for switch hysteresis)
   std::vector<LayerResidency2D> current_layers;
@@ -394,6 +397,16 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 // as `b` does (the cold experts split alike).  The rows each was solved for aside.  Both carry their manifests.
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
 
+// Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
+// takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
+// target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
+// stage, key sets and layout hash are the target's; its layers and round prices stay `from`'s, every weight being
+// where `from` put it.  Refused (ok false, error) where a weight is in one manifest and not the other, `from` names a
+// weight in its session's scope, or carries a decode dense ring.  Pure: the caller checks the walk against its budgets.
+UnifiedPlan decode_layout_for_session(const UnifiedPlan& from,
+                                      std::shared_ptr<const interfaces::ResourceManifest> target,
+                                      const interfaces::ManifestRequest& target_req, const RuntimeStateSnapshot& state);
+
 // Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
   int added_experts = 0;
@@ -469,6 +482,13 @@ class UnifiedPlanner {
   // layout moves nothing; the heat is asked through the layout's rent (KeptDecodeRent): a layout kept until its rent
   // reached one move takes no prompt.  Null where it does not serve `req`.
   std::shared_ptr<const UnifiedPlan> bound_decode(const PlanRequest& req) const;
+  // A prompt of a session the bound decode layout was not walked for (a new session, or one whose own walk another
+  // session's replaced) on that layout too: the layout walked again for the session's own objects with every weight
+  // where it is (decode_layout_for_session), published for it where the session's bound walk is not that one already
+  // (one publish, no weight moved; its objects are its own holds, made with its sequence and counted in its bytes).
+  // Served as bound_decode serves a prompt, with the publish priced on the bound side (bound_pass_stage.h) and the walk
+  // inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
+  std::shared_ptr<const UnifiedPlan> join_bound_decode(const PlanRequest& req);
   // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
   // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
   // inputs move again.  Nothing is solved: its rent for the heat as it is (KeptDecodeRent) is priced, a move costing
@@ -505,6 +525,14 @@ class UnifiedPlanner {
   mutable BoundPassStagePrice bound_stage_;
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
+  // manifest_for's manifest without keeping it as the slot's anchor: *kept, already an anchor's; *canonical, whether
+  // its sessions name only their own objects.
+  std::shared_ptr<const interfaces::ResourceManifest> session_manifest(const PlanRequest& req,
+                                                                       const interfaces::ManifestRequest& mr,
+                                                                       size_t slot, bool* kept, bool* canonical) const;
+  // bound_decode's checks of a prompt on decode layout `d` (its rows, the weights a pass reads, its pageable experts'
+  // price with `publishes` paid first); the price is kept for the log.
+  bool prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const;
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
   // A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
   // shape is unavailable and never replaced by the global budgets; the static state.budgets without one.  Inside

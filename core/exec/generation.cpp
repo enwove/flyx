@@ -1450,9 +1450,11 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
   // The planner (which snapshots the runtime's state) is asked only where the session's decode layout is bound and the
   // sequence keeps a workspace for the pass: none with bound_pass_mb=0.
   const plan::WorkBatch work = unified_work_batch(int(rows), pos_, false);
-  if (rows <= 0 || rows > e_->prefill_chunk() || !unified_loop_.decode_layout_bound(work)) return false;
+  if (rows <= 0 || rows > e_->prefill_chunk() || !unified_loop_.decode_layout_published(work)) return false;
   const flyx_seq_limits& lim = prefill_limits();
-  if (rows > lim.bound_rows || !unified_loop_.prompt_on_bound_decode(work)) return false;
+  // A session the layout was not walked for joins it as the decode home of the round after the prompt.
+  const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
+  if (rows > lim.bound_rows || !unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
   // The rest of the prompt as one pass, cut by the rules every pass is (its checkpoints, the session's limits, a fresh
   // prefill's passes): where they cut it, it is solved as any prompt.
   plan::HandPlanShape shape;
@@ -1491,8 +1493,13 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
                     "for the prompt's own layout",
                     st.layers, st.routed_bytes / 1048576.0, double(st.all_bytes) / 1048576.0, st.routed_ms,
                     st.own_layout_ms);
-    log::info("flyx: prompt pass (rows=%lld, pos=%lld) on the bound decode layout: nothing solved or published%s",
-              (long long)rows, (long long)pos_, staged);
+    const double join_ms = unified_loop_.prompt_join_ms();
+    char joined[96] = "nothing solved or published";
+    if (join_ms >= 0.0)
+      std::snprintf(joined, sizeof(joined),
+                    "nothing solved, the session's objects published onto it (%.1f ms)", join_ms);
+    log::info("flyx: prompt pass (rows=%lld, pos=%lld) on the bound decode layout: %s%s", (long long)rows,
+              (long long)pos_, joined, staged);
   }
   *pass_plan = handle;
   return true;

@@ -10,7 +10,9 @@
 // route to as the rounds do, with the tokens of a prompt that publishes its own layout and streams every one of them.
 // A prompt of exactly the rows the sequence keeps a workspace for (flyx_seq_limits' bound_rows) runs on the bound
 // layout and one of a row more does not; so does a prompt that extends the last (its pass from the reused prefix), with
-// the MTP sidecar drafting, and two sessions taking turns, each reply bound_pass_mb=0's.
+// the MTP sidecar drafting, and two sessions taking turns, each reply bound_pass_mb=0's.  A new session's first short
+// prompt joins the bound layout (UnifiedPlanner::join_bound_decode: one publish of its own objects, no weight moved),
+// a session of the load's capacity and one of what its request asks, with the tokens of a fresh load's first prompt.
 //   bound_pass_test <qwen4exp dir> <nemochonk dir>
 #include <cstdint>
 #include <cstdio>
@@ -93,7 +95,8 @@ size_t count(const std::string& text, const std::string& key) {
 
 // One load: a session answers a prompt, then three more of its length, none sharing a token with another: the last
 // two (greedy, sampled) between the log's markers.  (The second one's rounds may capture graphs again: those the
-// first one's rounds ran were captured before its publishes.)  Fresh sessions answer the last two again.
+// first one's rounds ran were captured before its publishes.)  Fresh sessions answer the last two again, each first
+// prompt joining the bound decode layout.
 struct Run {
   std::vector<int32_t> reused_greedy, reused_sampled, fresh_greedy, fresh_sampled;
   uint64_t session_bytes = 0, epoch_before = 0, epoch_after = 0;
@@ -107,6 +110,8 @@ struct Run {
   // sequence's own memory (close_model's line; -1 where it has none).
   size_t bound_passes_all = 0;
   long long own_ws_passes = -1;
+  // After the markers: the fresh sessions' first prompts that joined the bound layout.
+  size_t fresh_joins = 0;
   // The decode layout the short prompts ran on: its experts read from host memory, pageable and pinned (the stage's
   // line at its publish; -1 where it has no pageable experts).
   int decode_pageable_experts = -1, decode_pinned_experts = -1;
@@ -162,6 +167,7 @@ Run run(const Model& m, int bound_mb, bool cache, const std::string& what, const
   out.staged_passes = count(part, "nothing solved or published; pageable experts in ");
   out.graphs = count(part, "round graph (");
   out.bound_passes_all = count(text, "on the bound decode layout: nothing solved or published");
+  out.fresh_joins = count(text.substr(end), "the session's objects published onto it");
   constexpr std::string_view kOwn = "prompt passes on the bound decode layout: ";
   if (const size_t at = text.find(kOwn); at != std::string::npos)
     out.own_ws_passes = std::atoll(text.c_str() + at + kOwn.size());
@@ -202,6 +208,10 @@ void model_cases(const Model& m) {
     check(on.decode_misses == 0 && on.kept.layout_hash != 0 && on.kept.rounds > 0,
           what + ": the rounds after each such prompt ran on the decode layout kept for them, none solved (" +
               std::to_string(on.decode_misses) + " solved, " + std::to_string(on.kept.rounds) + " rounds kept)");
+    check(on.fresh_joins == 2 && off.fresh_joins == 0 && same_tokens(on.fresh_greedy, off.fresh_greedy) &&
+              same_tokens(on.fresh_sampled, off.fresh_sampled),
+          what + ": the fresh sessions' first prompts joined the bound layout, with bound_pass_mb=0's tokens (" +
+              std::to_string(on.fresh_joins) + " joined)");
   }
 }
 
@@ -312,12 +322,13 @@ void drafter_cases(const Model& m, const std::string& sidecar) {
             std::to_string(on.bound_passes) + " passes, " + std::to_string(on.publishes) + " publishes)");
 }
 
-// Two sessions of one load take turns of two short prompts each, after a prompt each.  The decode layout bound is the
-// last session's (the allocator's active decode), so the first prompt of a turn publishes its own layout and the
-// second runs on the bound one.  Every reply is bound_pass_mb=0's.
+// Two sessions of one load take turns of two short prompts each, after a prompt each (the second session's joining the
+// first's decode layout).  The decode layout bound serves both, so every prompt of a turn runs on it, the first of a
+// turn walking it again for its session (bound already: nothing published), and none publishes a layout of its own.
+// Every reply is bound_pass_mb=0's.
 struct TurnsRun {
   std::vector<std::vector<int32_t>> replies;
-  size_t bound_passes = 0;
+  size_t bound_passes = 0, joins = 0, prompt_publishes = 0;
 };
 
 TurnsRun turns_run(const Model& m, int bound_mb, const std::string& what) {
@@ -350,7 +361,10 @@ TurnsRun turns_run(const Model& m, int bound_mb, const std::string& what) {
   const std::string text = log.finish();
   const size_t begin = text.find(kBegin), end = text.find(kEnd);
   require(begin != std::string::npos && end != std::string::npos, what + ": the log has the markers");
-  out.bound_passes = count(text.substr(begin, end - begin), "on the bound decode layout: nothing solved or published");
+  const std::string part = text.substr(begin, end - begin);
+  out.bound_passes = count(part, "on the bound decode layout: nothing solved or published");
+  out.joins = count(part, "the session's objects published onto it");
+  out.prompt_publishes = count(part, "paged publish (phase=0)");
   return out;
 }
 
@@ -361,9 +375,118 @@ void two_session_cases(const Model& m) {
   bool same = on.replies.size() == off.replies.size();
   for (size_t i = 0; same && i < on.replies.size(); ++i) same = same_tokens(on.replies[i], off.replies[i]);
   check(same, what + ": every reply is bound_pass_mb=0's, greedy and sampled");
-  check(on.bound_passes == 4 && off.bound_passes == 0,
-        what + ": the second prompt of each of the four turns ran on the bound decode layout (" +
-            std::to_string(on.bound_passes) + ")");
+  check(on.bound_passes + on.joins == 8 && on.prompt_publishes == 0 && off.bound_passes == 0,
+        what + ": every prompt of the four turns ran on the bound decode layout (" + std::to_string(on.bound_passes) +
+            " bound, " + std::to_string(on.joins) + " joined, " + std::to_string(on.prompt_publishes) +
+            " prompt layouts)");
+}
+
+// A new session's first short prompt on a load whose decode layout another session's prompt left bound joins it
+// (UnifiedPlanner::join_bound_decode): no prompt layout, one publish placing the session's own objects with every
+// weight where it was, and the tokens of the same prompt as a fresh load's first, greedy and sampled.  The greedy
+// prompt's session has the load's capacity, the sampled one's what its request asks (request_capacity: another K/V
+// geometry, as a server sizes a request's session); with experts in host memory, and with the whole model on the
+// device (the settled layout, whose publish keeps the weights where they are).
+struct JoinRun {
+  std::vector<std::vector<int32_t>> replies;
+  size_t joins = 0, bound = 0, prompt_publishes = 0, decode_publishes = 0, weights_stay = 0, weights_moved = 0;
+};
+
+constexpr int kJoinCtx = 8192;  // past the 5120 positions a short request's session takes
+
+JoinRun join_run(const Model& m, int experts, bool fresh_loads, const std::string& what) {
+  const std::filesystem::path log_file =
+      std::filesystem::temp_directory_path() / ("bound_pass_test_" + m.name + "_join_" + std::to_string(experts) +
+                                                (fresh_loads ? "_fresh" : "") + ".log");
+  JoinRun out;
+  test::StderrCapture log(log_file);
+  {
+    std::string err;
+    const auto load = [&] {
+      auto e = std::make_unique<Engine>();
+      EngineOptions o = options(64, false, experts, "");
+      o.max_ctx = kJoinCtx;
+      if (!e->load(m.file, o, &err)) throw std::runtime_error(what + ": " + err);
+      return e;
+    };
+    const auto greedy = test::seeded_prompt(30, 90, 13, 150), sampled = test::seeded_prompt(30, 70, 17, 150);
+    const auto open = [&](Engine& e, Session& s, bool sized) {
+      if (!sized) return require(s.init(&err), what + ": " + err);
+      const int capacity = request_capacity(e, request(sampled, 16, true));
+      require(capacity < kJoinCtx, what + ": the sampled request asks less than the load's capacity");
+      require(s.init(e.plan_for_capacity(capacity), &err), what + ": " + err);
+    };
+    try {
+      if (fresh_loads) {
+        for (const bool sized : {false, true}) {
+          auto e = load();
+          Session s(e.get());
+          open(*e, s, sized);
+          out.replies.push_back(reply(s, request(sized ? sampled : greedy, 16, sized)));
+        }
+      } else {
+        auto e = load();
+        Session a(e.get()), b(e.get()), c(e.get());
+        open(*e, a, false);
+        (void)reply(a, request(test::seeded_prompt(30, 10, 7, 150), 16, false));
+        open(*e, b, false);
+        open(*e, c, true);
+        std::fflush(stderr);
+        std::fputs(kBegin, stderr);
+        out.replies.push_back(reply(b, request(greedy, 16, false)));
+        out.replies.push_back(reply(c, request(sampled, 16, true)));
+        std::fputs(kEnd, stderr);
+        std::fflush(stderr);
+      }
+    } catch (...) {
+      log.finish();
+      throw;
+    }
+  }
+  const std::string text = log.finish();
+  if (fresh_loads) return out;
+  const size_t begin = text.find(kBegin), end = text.find(kEnd);
+  require(begin != std::string::npos && end != std::string::npos, what + ": the log has the markers");
+  const std::string part = text.substr(begin, end - begin);
+  out.joins = count(part, "the session's objects published onto it");
+  out.bound = count(part, "on the bound decode layout: nothing solved or published");
+  out.prompt_publishes = count(part, "paged publish (phase=0)");
+  // Each decode publish: the weights it kept where they were (weights=stay), or the ones it relocated, promoted or
+  // copied in.
+  for (size_t at = part.find("paged publish (phase=1)"); at != std::string::npos;
+       at = part.find("paged publish (phase=1)", at + 1)) {
+    const std::string line = part.substr(at, part.find('\n', at) - at);
+    ++out.decode_publishes;
+    if (line.find(" weights=stay") != std::string::npos) ++out.weights_stay;
+    if (line.find("promo=0(") == std::string::npos || line.find("reloc=0(") == std::string::npos ||
+        line.find("stepC=0(") == std::string::npos)
+      ++out.weights_moved;
+  }
+  return out;
+}
+
+void join_cases(const Model& m) {
+  for (const int experts : {m.experts, -1}) {
+    const std::string what = m.name + ", a new session joining the bound decode layout" +
+                             (experts < 0 ? ", the whole model on the device" : ", experts in host memory");
+    const JoinRun fresh = join_run(m, experts, true, what + ", fresh loads");
+    const JoinRun on = join_run(m, experts, false, what);
+    std::printf("%s: %zu joined, %zu bound, %zu prompt layouts, %zu decode publishes (%zu keeping the weights, %zu "
+                "moving one)\n",
+                what.c_str(), on.joins, on.bound, on.prompt_publishes, on.decode_publishes, on.weights_stay,
+                on.weights_moved);
+    check(on.replies.size() == 2 && fresh.replies.size() == 2 && same_tokens(on.replies[0], fresh.replies[0]) &&
+              same_tokens(on.replies[1], fresh.replies[1]),
+          what + ": a new session's first prompt gives a fresh load's tokens, greedy and sampled, the load's capacity "
+                 "and what the request asks");
+    check(on.joins == 2 && on.bound == 0 && on.prompt_publishes == 0 && on.decode_publishes == 2,
+          what + ": both sessions' first prompts joined the bound layout, one publish each and no prompt layout (" +
+              std::to_string(on.joins) + " joined, " + std::to_string(on.prompt_publishes) + " prompt layouts, " +
+              std::to_string(on.decode_publishes) + " decode publishes)");
+    check(on.weights_moved == 0 && (experts >= 0 || on.weights_stay == on.decode_publishes),
+          what + ": no weight moved (" + std::to_string(on.weights_moved) + " publishes moved one, " +
+              std::to_string(on.weights_stay) + " kept them)");
+  }
 }
 
 // A decode layout with experts in pageable host memory (no pinned room for weights): its rounds stage the experts they
@@ -419,6 +542,7 @@ int main(int argc, char** argv) {
     limit_cases(models[0]);
     drafter_cases(models[0], nemo + "/mtp-nemochonk-nano-MXFP4.gguf");
     two_session_cases(models[0]);
+    join_cases(models[0]);
   } catch (const std::exception& e) {
     check(false, e.what());
   }

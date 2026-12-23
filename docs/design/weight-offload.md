@@ -283,8 +283,9 @@ still moves experts within a reply where its own price says the move pays: the m
 plus what the publishes of the moves before it cost past their copies (`exec::PublishOverhead`, the engine's, so a
 reply's first move is priced on the replies before it: a publish that unmaps and maps granules costs seconds on a
 large model where its copies cost a fraction of one). With the decode expert cache on the rent is 0, the rounds
-bringing in the experts they route to. A longer prompt, another session's layout, or a position past the
-layout's K/V bucket solves and publishes as before. So does a prompt on a decode layout that leaves a weight where a
+bringing in the experts they route to. A longer prompt or a position past the layout's K/V bucket solves and
+publishes as before (a session the layout was not walked for joins it, below). So does a prompt on a decode layout
+that leaves a weight where a
 pass would not read it as the rounds do: experts or dense layers the CPU computes, dense layers streamed through the
 decode dense ring, which serves rounds alone. A prompt's own layout streams such weights through its arena. The
 planner checks the bound layout's placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under such a layout.
@@ -346,14 +347,24 @@ passes and the wider workspace keep 100 to 300 MiB fewer experts on the device (
 first token in 67 to 80 ms on the bound layout against 95 to 107 ms at `bound_pass_mb=0`. A machine that leaves more
 of a model off the device (a 32 GB card) is unmeasured.
 
-A prompt runs on the bound layout only where that layout names its session. The layout's manifest names the K/V and
-state objects of the session it was published for; another session's are its own fixed holds, made with its sequence
-and counted in its bytes, and a publish of the layout for that session would bind them. The server also sizes a new
-session to its request (0.75 and 1.67 GB in the sets above), so the layout would be walked again for its K/V. So the
-first prompt of a new session, and of a session whose layout another session's prompt replaced, publishes its own
-layout: on Flash its first token takes 4.2 to 4.4 s (a 0.7 s publish, then a pass streaming every cold expert), and
-its first round publishes the decode layout again (1.0 to 1.5 s). The tenth follow-up above, given a new session by
-the server, was such a prompt (5.3 s).
+A session the bound layout was not walked for, a new one or one whose walk the planner last replaced with another
+session's, joins it with its short prompt (`UnifiedPlanner::join_bound_decode`). The layout's manifest names the K/V
+and state objects of the session it was walked for; another session's are its own fixed holds, made with its sequence
+and counted in its bytes, and the server sizes a new session to its request (0.75 and 1.67 GB in the sets above), so
+its K/V differ in size too. The planner walks the layout again on the session's own manifest
+(`decode_layout_for_session`): each object takes the decision the layout made for the object of its key, the
+session's objects named as the new session's, so every weight stays where it is and only the session's objects and
+the walk's peaks are its own; the walk is checked against the live budgets as any decode layout is. Where that walk
+is not bound already, the allocator publishes it as the decode home of the round after the prompt: one decode
+publish that keeps every other session's entry (the same weights, pool and layers) and binds the session's objects.
+The pass is priced as any prompt on the bound layout, the publish on its side (`bound_pass_stage.h`). Where the walk
+does not fit the budgets, or the prompt would not take the bound layout, it publishes its own layout as before. A
+session the layout serves already, whose walk the planner last replaced, is walked again the same way: its own walk
+is bound, so nothing is published. On Flash, a server forced to a new session for each conversation (the chat set,
+a 1K prompt of another session before each), the join publishes in 0.45 to 0.52 s (no weight moved; most of it
+releases idle pool granules), the 35- and 40-row prompts take 1.0 to 1.1 s and their first text arrives in 1.5 to
+1.6 s; a first prompt that publishes its own layout takes 11 to 13 s there (an 8 s publish moving the experts the 1K
+prompt displaced, then the decode layout again).
 
 ### Decode expert cache
 

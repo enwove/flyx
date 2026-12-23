@@ -1853,6 +1853,106 @@ bool kv_on_device(const UnifiedPlan& p) {
 }
 
 // The requests a settled layout answers only as the solve would, or leaves to it: each against a planner without one.
+// A decode layout walked again for another session (decode_layout_for_session): every weight where the layout put
+// it, the session's own objects placed as the layout placed the first session's, the walk the session's own (a
+// quarter of the context: smaller K/V).  Walked for its own session, it is the layout itself.  Refused where the
+// manifests do not list the same objects, a weight is in the session's scope, or the layout carries a decode dense
+// ring.
+void test_decode_layout_for_session() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  rig.req.bound_model = &bound;
+  rig.req.reusable_tree_manifest = true;
+  const auto solve = [&](uint64_t session, int64_t max_ctx) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 2200 * kMiB;  // experts in host memory too
+    r.work.session_id = bound.session.session_id = session;
+    r.work.max_ctx = max_ctx;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = 1;
+    UnifiedPlanner planner;
+    return std::pair{planner.solve_decode_layout(r, r.work.post_ctx()), r.state};
+  };
+  const auto [from, state] = solve(3, 65536);
+  const auto [other, other_state] = solve(4, 16384);
+  check(from.ok && other.ok && !holds_every_weight(from), "join walk: two sessions' layouts are solved");
+  if (!from.ok || !other.ok) return;
+
+  const UnifiedPlan joined = decode_layout_for_session(from, other.manifest, other.manifest_req, state);
+  check(joined.ok && joined.manifest == other.manifest && joined.manifest_req.session_id == 4,
+        "join walk: walked on the session's manifest: " + joined.error);
+  if (!joined.ok) return;
+  std::unordered_map<uint64_t, Keep> keep_of;  // `from`'s decisions by key, its session objects by kind, owner, part
+  const auto key = [](const interfaces::ResourceObject& o) {
+    return o.scope != interfaces::ObjectScope::session ? object_key_of(o)
+                                                        : interfaces::default_object_key(o.kind, o.owner, o.part);
+  };
+  for (const auto& o : from.manifest->objects) keep_of[key(o)] = from.walk_plan.keep[size_t(o.id)];
+  bool same = joined.walk_plan.keep.size() == joined.manifest->objects.size();
+  uint64_t kv_from = 0, kv_joined = 0;
+  for (const auto& o : joined.manifest->objects) {
+    const auto it = keep_of.find(key(o));
+    same = same && it != keep_of.end() && it->second == joined.walk_plan.keep[size_t(o.id)];
+    if (o.kind == ObjectKind::kv_exact) kv_joined += o.bytes;
+  }
+  for (const auto& o : from.manifest->objects)
+    if (o.kind == ObjectKind::kv_exact) kv_from += o.bytes;
+  check(same, "join walk: every object placed where the layout placed the object of its key, or of its session's");
+  // (A decode walk leaves the K/V to the sequence's own memory: the pool it holds is no larger.)
+  check(kv_joined > 0 && kv_joined < kv_from && joined.walk_result.valid &&
+            joined.held_peak_bytes <= from.held_peak_bytes,
+        "join walk: the walk is the session's own, its K/V those of a quarter of the context");
+  check(joined.layers.size() == from.layers.size() && joined.exec_ms == from.exec_ms &&
+            joined.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
+        "join walk: its layers, prices and pageable stage are the layout's");
+  check(joined.layout_hash != from.layout_hash &&
+            joined.layout_hash == compute_plan_layout_hash(*joined.manifest, joined.walk_plan, joined.shape, 1,
+                                                           state.active_classes_mask, joined.kv_indexed),
+        "join walk: named by its own walk");
+  std::vector<uint64_t> weights_from, weights_joined;
+  for (const auto& o : from.manifest->objects)
+    if (is_weight_object_kind(o.kind) && from.resident_keys.contains(object_key_of(o)))
+      weights_from.push_back(object_key_of(o));
+  for (const auto& o : joined.manifest->objects)
+    if (is_weight_object_kind(o.kind) && joined.resident_keys.contains(object_key_of(o)))
+      weights_joined.push_back(object_key_of(o));
+  std::sort(weights_from.begin(), weights_from.end());
+  std::sort(weights_joined.begin(), weights_joined.end());
+  check(!weights_from.empty() && weights_from == weights_joined, "join walk: the same weights on the device");
+
+  const UnifiedPlan itself = decode_layout_for_session(from, from.manifest, from.manifest_req, state);
+  check(itself.ok && itself.layout_hash == from.layout_hash &&
+            itself.walk_result.held_peak_bytes == from.walk_result.held_peak_bytes &&
+            itself.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
+        "join walk: walked for its own session it is the layout itself");
+
+  auto fewer = std::make_shared<ResourceManifest>(*other.manifest);
+  fewer->objects.pop_back();
+  check(!decode_layout_for_session(from, fewer, other.manifest_req, state).ok,
+        "join walk: refused where the session's manifest lacks an object of the layout");
+  UnifiedPlan scoped = from;
+  auto scoped_manifest = std::make_shared<ResourceManifest>(*from.manifest);
+  for (auto& o : scoped_manifest->objects) {
+    if (!is_weight_object_kind(o.kind)) continue;
+    o.scope = interfaces::ObjectScope::session;
+    break;
+  }
+  scoped.manifest = scoped_manifest;
+  check(!decode_layout_for_session(scoped, other.manifest, other.manifest_req, state).ok,
+        "join walk: refused for a weight in its session's scope");
+  UnifiedPlan ring = from;
+  ring.decode_ring_bytes = 1;
+  check(!decode_layout_for_session(ring, other.manifest, other.manifest_req, state).ok,
+        "join walk: refused for a layout with a decode dense ring");
+}
+
 void test_settled_decode_layout_guards() {
   using Kv = SettledCase::Kv;
   {
@@ -2405,6 +2505,7 @@ int main(int argc, char** argv) {
   test_default_trees_need_every_weight_on_device();
   test_settled_decode_layout();
   test_settled_decode_layout_guards();
+  test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
   test_stay_home_prices_the_backends_cold_reads();

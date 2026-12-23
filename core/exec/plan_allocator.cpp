@@ -390,6 +390,14 @@ uint64_t PlanAllocator::active_decode_layout_hash(uint64_t session_id) const noe
   return 0;
 }
 
+void PlanAllocator::active_decode_layout_hashes(std::vector<uint64_t>* out) const {
+  out->clear();
+  if (!active_valid_ || active_phase_ != 1) return;
+  out->push_back(active_.layout_hash);
+  for (const ActiveEntry& e : active_decode_keys_)
+    if (e.layout_hash != active_.layout_hash) out->push_back(e.layout_hash);
+}
+
 uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const noexcept {
   if (active_valid_ && active_phase_ == 1) {
     if (active_.key.session_id == session_id) return active_.resident_hash;

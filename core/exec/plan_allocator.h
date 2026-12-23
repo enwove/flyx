@@ -181,6 +181,8 @@ class PlanAllocator {
   void fill_decode_identity(plan::RuntimeStateSnapshot* st, uint64_t session_id) const;
   bool has_active_decode_session(uint64_t session_id) const noexcept;
   uint64_t active_decode_layout_hash(uint64_t session_id) const noexcept;
+  // The layouts of every session the published decode layout serves (none outside phase 1), into *out.
+  void active_decode_layout_hashes(std::vector<uint64_t>* out) const;
   uint64_t active_decode_resident_hash(uint64_t session_id) const noexcept;
   uint64_t last_decode_resident_hash() const { return last_decode_resident_keys_.hash(); }
 
