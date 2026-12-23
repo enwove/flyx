@@ -164,7 +164,17 @@ struct WalkOptions {
   // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
   // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
   uint64_t carried_prefill_bytes = 0;
+  // The pinned stage ring the passes before this one used (0: none).  The walk sizes its ring with
+  // kept_stage_ring_bytes, so a pass whose need that ring holds keeps it instead of page-locking a new one.
+  uint64_t stage_ring_floor_bytes = 0;
 };
+
+// The pinned stage ring a pass takes, given its own need and the ring the passes before it used (`held`, 0: none).
+// Page-locking a ring of gigabytes takes seconds, and each prompt's need moves by a few percent, so a held ring that
+// covers the need is kept while it is at most twice the need.  A new ring next to a held one gets an eighth of the
+// need as slack, so the next prompt's slightly larger need fits too.  The walk counts the returned size in the pinned
+// peak, so the planner prices the slack and places the pinned weights around it.
+uint64_t kept_stage_ring_bytes(uint64_t need, uint64_t held);
 
 struct WalkResult {
   std::vector<StepWalk> steps;
@@ -175,6 +185,7 @@ struct WalkResult {
   std::vector<Piece> resident_spans;
   double stage_ms_total = 0.0;
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
+  uint64_t stage_ring_floor_bytes = 0;  // WalkOptions::stage_ring_floor_bytes the ring was sized with
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
   uint64_t private_pageable_bytes = 0;  // pageable host bytes backed by private allocations (not file mapping; checked vs RAM)
   uint64_t host_pageable_peak_bytes = 0; // simultaneous peak live pageable-host bytes across all steps (3-tier accounting)
@@ -215,6 +226,11 @@ struct WalkResult {
 // accounting), else the logical peak.  walk_device_need (core/plan/pageable_stage.h) adds the decode stage beside it.
 inline uint64_t walk_pool_need(const WalkResult& w) {
   return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+}
+
+// The pinned stage ring a walk page-locks: none when it keeps the ring the passes before it used.
+inline uint64_t walk_stage_ring_alloc_bytes(const WalkResult& w) {
+  return w.stage_ring_bytes == w.stage_ring_floor_bytes ? 0 : w.stage_ring_bytes;
 }
 
 // The VRAM a walk holds: its held peak, else its arena peak.

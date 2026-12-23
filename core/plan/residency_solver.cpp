@@ -413,7 +413,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       if (ev.timing.valid && input.price_move_in && !pricer.pricing) {
         ev.timing.move_in = count_move_in(m, cand_wp, input.move_in_source, input.must_be_resident,
                                           input.move_in_outside, move_in_gran, input.pack_resident_weights_in_pool);
-        ev.timing.move_in.stage_ring_alloc_bytes = ev.wr.stage_ring_bytes;
+        ev.timing.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(ev.wr);
         ev.timing.move_in.ms = price_move_in_ms(ev.timing.move_in, input.speeds);
         ev.timing.total_ms += ev.timing.move_in.ms;
       }
@@ -2276,6 +2276,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
   wopt.carried_prefill_bytes = input.budgets.carried_prefill_bytes;
+  wopt.stage_ring_floor_bytes = input.stage_ring_floor_bytes;
 
   // Apply the same memory contract to every pass, including a narrower tail.
   CandidatePricer pricer;

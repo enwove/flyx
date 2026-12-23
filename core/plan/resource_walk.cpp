@@ -7,6 +7,7 @@
 #include "core/plan/walk_index.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -148,6 +149,15 @@ uint64_t compute_stage_ring_bytes(const ResourceManifest& m, const WalkResult& r
 }
 
 }  // namespace
+
+uint64_t kept_stage_ring_bytes(uint64_t need, uint64_t held) {
+  if (need == 0 || held == 0) return need;
+  if (held >= need && held / 2 <= need) return held;
+  constexpr uint64_t kAlign = 256;  // compute_stage_ring_bytes' piece alignment
+  const uint64_t slack = need / 8;
+  if (need > std::numeric_limits<uint64_t>::max() - slack - kAlign) return need;
+  return (need + slack + kAlign - 1) / kAlign * kAlign;
+}
 
 WalkPlan floor_plan(const ResourceManifest& m) {
   WalkPlan p;
@@ -921,7 +931,9 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
     // floored at (pull_ahead + 1) slots of the largest staged piece (the depth capped at the step count), counted in
     // the pinned peak under staging.
-    r.stage_ring_bytes = compute_stage_ring_bytes(m, r, plan.pull_ahead, max_stage_piece_bytes);
+    r.stage_ring_bytes = kept_stage_ring_bytes(compute_stage_ring_bytes(m, r, plan.pull_ahead, max_stage_piece_bytes),
+                                               options.stage_ring_floor_bytes);
+    r.stage_ring_floor_bytes = options.stage_ring_floor_bytes;
     if (r.stage_ring_bytes > 0 && n > 0) {
       host_diff[0][size_t(ObjectKind::staging)] += int64_t(r.stage_ring_bytes);
       host_diff[n][size_t(ObjectKind::staging)] -= int64_t(r.stage_ring_bytes);

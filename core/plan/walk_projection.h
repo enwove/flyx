@@ -50,6 +50,7 @@ struct PassWalkContract {
   uint64_t held_granule_bytes = 2ull << 20;  // the granule when `vmm` names none
   bool include_lent_in_arena = true;         // prefill passes only (a decode round never packs lent rows)
   uint64_t carried_prefill_bytes = 0;        // prefill passes only (reserved [0, carried) arena prefix)
+  uint64_t stage_ring_floor_bytes = 0;       // prefill passes only (WalkOptions::stage_ring_floor_bytes)
 };
 
 uint64_t contract_granule_bytes(const PassWalkContract& c);

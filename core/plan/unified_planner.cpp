@@ -486,6 +486,7 @@ class PrefillPricer {
     contract_.vmm = st.vmm_cost;
     contract_.held_granule_bytes = st.held_granule_bytes;
     contract_.include_lent_in_arena = st.include_lent_in_arena;
+    contract_.stage_ring_floor_bytes = st.stage_ring_floor_bytes;
     facts_.session_pinned_keys = &st.session_pinned_keys;
     facts_.other_phase_off_gpu_keys = &st.other_phase_off_gpu_keys;
     facts_.fixed = st.host_tiers_fixed;
@@ -766,6 +767,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
 size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const noexcept {
   uint64_t h = 14695981039346656037ull;
   h = fnv1a_mix(h, uint64_t(k.rows));
+  h = fnv1a_mix(h, k.stage_ring_floor_bytes);
   h = fnv1a_mix(h, uint64_t(k.pos_begin));
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, k.kv_geometry.hash);
@@ -3428,15 +3430,20 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       p.budget_live_ = nullptr;
     }
   } reading(*this, req);
+  // A prompt pass's walks were all sized with the request's stage ring floor: its bind walks with the same.
+  auto with_ring_floor = [&req](UnifiedPlan p) {
+    p.stage_ring_floor_bytes = p.phase == 0 ? req.state.stage_ring_floor_bytes : 0;
+    return p;
+  };
   // A short prefill can borrow the *published* layout, priced with the residents it was solved with.  A decode solve
   // never does: a decode layout to publish is solved with the current heat and prices.
   if (!req.work.is_decode_round) {
     if (const auto bound = bound_decode(req); bound && req.state.prev_decode_resident_keys == bound->resident_keys) {
       auto borrowed = plan_request(req, bound.get());
-      if (borrowed.ok) return borrowed;
+      if (borrowed.ok) return with_ring_floor(std::move(borrowed));
     }
   }
-  return plan_request(req, nullptr);
+  return with_ring_floor(plan_request(req, nullptr));
 }
 
 UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPlan* home) {
@@ -3529,6 +3536,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     wopt.include_lent_in_arena = req.state.include_lent_in_arena;
     wopt.pack_resident_weights_in_pool = true;
     wopt.carried_prefill_bytes = b->carried_prefill_bytes;
+    wopt.stage_ring_floor_bytes = req.state.stage_ring_floor_bytes;
     WalkResult wr = walk(m, wp, wopt);
     if (!wr.valid) {
       out.error = wr.error ? wr.error : "hand plan walk failed";
@@ -3585,6 +3593,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   const uint64_t speeds_ver = req.speeds ? req.speeds->version : 0;
   WideCacheKey wkey;
   wkey.rows = rows;
+  wkey.stage_ring_floor_bytes = req.state.stage_ring_floor_bytes;
   wkey.pos_begin = std::max<int64_t>(req.work.pos_begin, 0);
   wkey.session_id = req.work.session_id;
   wkey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
@@ -3879,6 +3888,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     swopt.include_lent_in_arena = req.state.include_lent_in_arena;
     swopt.pack_resident_weights_in_pool = true;
     swopt.carried_prefill_bytes = stay_b->carried_prefill_bytes;
+    swopt.stage_ring_floor_bytes = req.state.stage_ring_floor_bytes;
     PrefillBudgets sb = *stay_b;
     if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
       sb.device_bytes = (sb.device_bytes == 0)
@@ -4797,9 +4807,12 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       const double t_home = tr_speeds.price_transition_ms(tr);
 
       // The move in: single-copy residents displaced by the shape's arena save to their host tier (the pageable
-      // share bounces through the CPU), and the shape's stage ring is allocated even when nothing leaves.
+      // share bounces through the CPU), and the shape's stage ring is allocated even when nothing leaves, unless the
+      // ring held from the passes before is kept for it (kept_stage_ring_bytes).
       MoveInCost mc{};
-      mc.stage_ring_alloc_bytes = uint64_t(std::llround(stage_ring_est));
+      const uint64_t shape_ring =
+          kept_stage_ring_bytes(uint64_t(std::llround(stage_ring_est)), req.state.stage_ring_floor_bytes);
+      mc.stage_ring_alloc_bytes = shape_ring == req.state.stage_ring_floor_bytes ? 0 : shape_ring;
       const uint64_t v_cur_u = move_src.bound_retirable_bytes();
       if (sb.device_bytes > 0 && v_cur_u > 0) {
         const double v_cur = double(v_cur_u);
@@ -4861,6 +4874,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   sin.model_name = req.model_name;
   sin.stream_arena_kind_mask = req.state.active_classes_mask;
   sin.include_lent_in_arena = req.state.include_lent_in_arena;
+  sin.stage_ring_floor_bytes = req.state.stage_ring_floor_bytes;
   sin.held_granule_bytes =
       (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0) ? req.state.vmm_cost->granule_bytes
                                                                     : req.state.held_granule_bytes;
@@ -5209,6 +5223,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       rwopt.include_lent_in_arena = req.state.include_lent_in_arena;
       rwopt.pack_resident_weights_in_pool = true;
       rwopt.carried_prefill_bytes = sb_rep.carried_prefill_bytes;
+      rwopt.stage_ring_floor_bytes = req.state.stage_ring_floor_bytes;
       const double solved_eff_ms = solved.prefill_quote->keys.total_ms + solved_repack;
       WalkPlan cand_wp;
       WalkResult cand_wr;

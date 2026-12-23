@@ -147,6 +147,9 @@ struct RuntimeStateSnapshot {
   bool allow_layer_by_layer = true;
   bool include_lent_in_arena = true;
   uint64_t held_granule_bytes = 2ull << 20;
+  // The pinned stage ring of the last prompt pass bound (0: none).  Every prompt-pass walk sizes its ring with it
+  // (WalkOptions::stage_ring_floor_bytes), and the plan carries it to its bind (UnifiedPlan::stage_ring_floor_bytes).
+  uint64_t stage_ring_floor_bytes = 0;
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
@@ -229,6 +232,9 @@ struct UnifiedPlan {
   bool walk_include_lent = false;
   uint64_t walk_granule_bytes = 0;
   uint64_t walk_carried_prefill_bytes = 0;
+  // A prompt pass's RuntimeStateSnapshot::stage_ring_floor_bytes, which its walks were sized with: its bind walks with
+  // the same (0 for a decode plan).
+  uint64_t stage_ring_floor_bytes = 0;
   // A decode plan's rounds its pageable expert stage covers (walk_result.pageable_stage_bytes): what PlanAllocator
   // prices a walk plan of its own for this plan with (decode_pageable_stage_bytes); none for a prefill plan.
   PageableStageRounds pageable_stage_rounds;
@@ -613,6 +619,7 @@ class UnifiedPlanner {
   // (ResourceStep::pos_begin), so the exact start and session are part of the key; steady decode keeps decode_layout_cache_.
   struct WideCacheKey {
     int rows = 0;
+    uint64_t stage_ring_floor_bytes = 0;  // RuntimeStateSnapshot's: every pass walk sizes its ring with it
     int64_t pos_begin = 0;
     uint64_t session_id = 0;
     KvGeometryKey kv_geometry;  // the bound session's K/V geometry (canonical, held), as DecodeLayoutCacheKey's

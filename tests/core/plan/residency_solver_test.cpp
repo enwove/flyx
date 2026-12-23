@@ -447,6 +447,49 @@ void test_pinned_tier_shrinks_stage_ring() {
   verify_json_roundtrip_and_fit(m, res, in.budgets, "stage_ring_shrink");
 }
 
+// The previous prompt's ring (1024 B, everything staged) is held: the solver keeps it and places the pinned weights
+// around it, rather than pinning the embed to shrink the ring to 512 B (which a backend at its pinned ceiling can only
+// do by freeing the ring and page-locking a new one, every prompt).  The kept ring is not priced as an allocation.
+void test_held_stage_ring_is_kept() {
+  ResourceManifest m;
+  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 512);
+  int w[4];
+  for (int i = 0; i < 4; ++i) w[i] = add_obj(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 256);
+  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10, {{emb, 0, 512, Access::read}}));
+  for (int i = 0; i < 4; ++i)
+    m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
+
+  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::layer_by_layer, 16};
+  in.budgets.device_bytes = floor_wr.arena_peak_bytes;
+  in.budgets.pinned_bytes = 1100;
+  in.budgets.ram_bytes = 4096;
+  in.speeds.step_compute_ms = {10.0, 20.0, 20.0, 20.0, 20.0};
+  in.speeds.pcie_h2d_bytes_per_ms = 50.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 50.0;
+  in.speeds.stage_bytes_per_ms = 25.0;
+  in.speeds.host_pin_alloc_bytes_per_ms = 1.0;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
+  in.price_move_in = true;
+
+  const auto fresh = plan::solve_prefill_residency(in);
+  check(fresh.ok && fresh.walk_result.stage_ring_bytes == 512 && fresh.timing.move_in.stage_ring_alloc_bytes == 512,
+        "with no ring held the embed is pinned and a 512 B ring is page-locked: " + fresh.error);
+
+  in.stage_ring_floor_bytes = 1024;
+  const auto kept = plan::solve_prefill_residency(in);
+  check(kept.ok, "a held ring leaves a plan: " + kept.error);
+  check(kept.walk_result.stage_ring_bytes == 1024 && kept.walk_result.stage_ring_floor_bytes == 1024,
+        "the held ring is kept");
+  check(kept.walk_plan.host_pageable[size_t(emb)] == 1 && kept.pinned_peak_bytes <= in.budgets.pinned_bytes,
+        "the pinned weights fit around the kept ring (the embed stays pageable)");
+  check(kept.timing.move_in.stage_ring_alloc_bytes == 0, "the kept ring is not priced as a new allocation");
+}
+
 void test_tight_ram_solved_by_gpu_residency() {
   // 4 layers of 200 B each (800 B model). RAM budget = 500 B -> streaming all 4 layers (800 B host) does NOT fit RAM!
   // With ample VRAM and moves_off_device_in_other_phase = 0, keeping >= 2 layers resident cuts host RAM to <= 400 B.
@@ -1591,6 +1634,7 @@ int main(int argc, char** argv) {
   test_exact_solver_and_json_roundtrip();
   test_r1_decode_and_fixed_tier_are_not_exchangeable();
   test_pinned_tier_shrinks_stage_ring();
+  test_held_stage_ring_is_kept();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
   test_slice_boundary();

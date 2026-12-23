@@ -110,6 +110,7 @@ plan::WalkResult peak_fields(const plan::WalkResult& wr) {
   p.pageable_stage_bytes = wr.pageable_stage_bytes;
   p.host_peak_bytes = wr.host_peak_bytes;
   p.private_pageable_bytes = wr.private_pageable_bytes;
+  p.stage_ring_bytes = wr.stage_ring_bytes;
   return p;
 }
 
@@ -279,6 +280,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.vmm_unmap_bits);
   h = mix(h, k.vmm_access_bits);
   h = mix(h, k.carried_prefill_bytes);
+  h = mix(h, k.stage_ring_floor_bytes);
   h = mix(h, k.inputs_version);
   h = mix(h, k.decode_pool_hash);
   return size_t(h);
@@ -317,6 +319,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
     k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
   }
   k.carried_prefill_bytes = carried_prefill_bytes;
+  k.stage_ring_floor_bytes = p.phase == 0 ? p.stage_ring_floor_bytes : 0;
   k.inputs_version = inputs_version_;
   // Only prefill passes emit clobbers[] / promotions against the live decode pool layout; decode plans key by their
   // own layout_hash so returning to a previously compiled decode layout hits the cache even across invalidations.
@@ -461,6 +464,7 @@ void PlanAllocator::clear() {
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
   expert_cache_live_layers_.clear();
+  stage_ring_bytes_ = 0;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -776,13 +780,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     contract.held_granule_bytes = req.held_granule_bytes;
     contract.include_lent_in_arena = req.include_lent_in_arena;
     contract.carried_prefill_bytes = carried_bytes;
+    contract.stage_ring_floor_bytes = p.stage_ring_floor_bytes;
     const plan::WalkOptions wopt = plan::pass_walk_options(contract);
 
     const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
                             p.walk_arena_mask == wopt.stream_arena_kind_mask &&
                             p.walk_include_lent == wopt.include_lent_in_arena &&
                             p.walk_granule_bytes == wopt.held_granule_bytes &&
-                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes;
+                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
+                            p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
@@ -1316,6 +1322,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_recheck_ = p.phase == 0;
+  if (p.phase == 0) stage_ring_bytes_ = next_peaks.stage_ring_bytes;
   active_peaks_ = std::move(next_peaks);
   if (!layers_same) active_layers_.swap(next_layers);
   active_weights_ = std::move(next_weights);

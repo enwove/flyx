@@ -2022,27 +2022,12 @@ void PhaseSwitch::issue_post_commit_copies() {
                                      /*record_oom=*/false);
         }
       }
-      const size_t post_reclaim_pin =
-          rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
-      const size_t cur_ring_after = rt_.executor_.stage_ring_bytes();
-      const size_t non_ring_pin = post_reclaim_pin > cur_ring_after ? (post_reclaim_pin - cur_ring_after) : 0;
-      const size_t live_ring_room =
-          (live_pinned_ceiling_ < std::numeric_limits<size_t>::max())
-              ? (live_pinned_ceiling_ > non_ring_pin ? std::max(tp_.sim_stage_ring_bytes, live_pinned_ceiling_ - non_ring_pin)
-                                                     : tp_.sim_stage_ring_bytes)
-              : std::numeric_limits<size_t>::max();
-      const size_t plan_ring_room =
-          (tight_pin_cap < std::numeric_limits<size_t>::max())
-              ? (tight_pin_cap > desired_pool ? std::max(tp_.sim_stage_ring_bytes, tight_pin_cap - desired_pool)
-                                              : tp_.sim_stage_ring_bytes)
-              : std::numeric_limits<size_t>::max();
-      const size_t ring_max = std::min(live_ring_room, plan_ring_room);
       const auto t_sr1 = vmm::Clock::now();
       try {
-        rt_.executor_.preallocate_stage_ring(rt_.lists_, ring_max);
+        rt_.executor_.preallocate_stage_ring(rt_.lists_);
       } catch (...) {
         (void)cudaGetLastError();
-        // Reclaim every recreatable pinned transfer buffer and idle host pool page before retrying at exact need.
+        // Reclaim every recreatable pinned transfer buffer and idle host pool page before retrying.
         try {
           rt_.drain_evictions();
         } catch (...) {
@@ -2050,10 +2035,10 @@ void PhaseSwitch::issue_post_commit_copies() {
         rt_.transfer_engine_.release_transient_buffers();
         rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
         try {
-          rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
+          rt_.executor_.preallocate_stage_ring(rt_.lists_);
         } catch (...) {
           reclaim_pinned_for_prefill(tp_.sim_stage_ring_bytes, /*post_commit=*/true);
-          rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
+          rt_.executor_.preallocate_stage_ring(rt_.lists_);
         }
       }
       rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr1);

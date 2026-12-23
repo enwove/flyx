@@ -40,7 +40,7 @@ StepExecutor::~StepExecutor() {
   }
 }
 
-void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_bytes) {
+void StepExecutor::preallocate_stage_ring(const StepLists& lists) {
   const size_t want = lists.stage_ring_bytes;
   const size_t max_piece = lists.largest_stage();
   if (max_piece > want) throw std::invalid_argument("paged: stage piece exceeds planned ring capacity");
@@ -57,20 +57,11 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_byt
     drain_stage_workers();
     release_stage_ring();
   }
-  size_t alloc_bytes = want;
-  // For multi-hundred-MiB streaming rings, round up to a 64 MiB boundary with >= 32 MiB slack (clamped to
-  // max_bytes) so slight prompt-length variations (e.g. 16384 -> 15810 rows) reuse the contiguous WC ring
-  // without ~170 ms WDDM cudaFreeHost + cudaHostAlloc churn.
-  if (want >= (size_t(64) << 20)) {
-    constexpr size_t kSlack = size_t(32) << 20;
-    constexpr size_t kRound = size_t(64) << 20;
-    if (want > std::numeric_limits<size_t>::max() - kSlack - (kRound - 1))
-      throw std::invalid_argument("paged: staging ring padding overflow");
-    const size_t padded = ((want + kSlack + kRound - 1) / kRound) * kRound;
-    alloc_bytes = (max_bytes >= want) ? std::min(padded, max_bytes) : want;
-  }
+  // The plan's ring, byte for byte: core sizes it with the slack it prices (kept_stage_ring_bytes keeps the ring the
+  // passes before used, so the next prompt's slightly different need reuses it), and a larger ring would take pinned
+  // memory the plan gave to weights, to be freed and page-locked again at the next publish at the pinned ceiling.
   double alloc_ms = 0.0;
-  (void)transfer_engine_->allocate_pass_stage_ring(alloc_bytes, &alloc_ms);
+  (void)transfer_engine_->allocate_pass_stage_ring(want, &alloc_ms);
   if (trace_enabled_) {
     trace_stage_pool_alloc_ms_ += alloc_ms;
   }

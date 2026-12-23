@@ -137,6 +137,10 @@ class PlanAllocator {
   // core learns before it plans again.  A prompt pass's plan has none; invalidate() leaves them, as the backend does.
   const std::vector<int>& expert_cache_live_layers() const noexcept { return expert_cache_live_layers_; }
   bool expert_cache_live() const noexcept { return !expert_cache_live_layers_.empty(); }
+  // The pinned stage ring of the last prompt pass published (0: none): the backend keeps it through the decode rounds,
+  // and the next prompt's walks size their ring with it (RuntimeStateSnapshot::stage_ring_floor_bytes).  invalidate()
+  // leaves it, as the backend does.
+  uint64_t stage_ring_bytes() const noexcept { return stage_ring_bytes_; }
 
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes), which the caller's
   // steady decode budget leaves out: prepare() adds it to a decode pass's device budget, both for the layout's hard
@@ -237,6 +241,7 @@ class PlanAllocator {
     uint64_t vmm_unmap_bits = 0;
     uint64_t vmm_access_bits = 0;
     uint64_t carried_prefill_bytes = 0;
+    uint64_t stage_ring_floor_bytes = 0;
     uint64_t inputs_version = 0;
     uint64_t decode_pool_hash = 0;
     bool operator==(const CompileKey&) const = default;
@@ -301,6 +306,7 @@ class PlanAllocator {
   std::vector<ActiveEntry> active_decode_keys_;
   int active_phase_ = -1;
   std::vector<int> expert_cache_live_layers_;  // expert_cache_live_layers()
+  uint64_t stage_ring_bytes_ = 0;              // stage_ring_bytes()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks

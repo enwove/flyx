@@ -1055,6 +1055,66 @@ void next_use_predicts_streamed_weight_liveness() {
   }
 }
 
+// A held ring that covers a pass's need is kept while it is at most twice the need; a pass that outgrows it, or needs
+// far less, takes a new ring with an eighth of slack.  The walk counts the ring in the pinned peak, and only a new ring
+// is page-locked (walk_stage_ring_alloc_bytes).
+void a_held_stage_ring_is_kept() {
+  check(plan::kept_stage_ring_bytes(3072, 0) == 3072, "no ring held: the pass's own need");
+  check(plan::kept_stage_ring_bytes(0, 3072) == 0, "a pass that stages nothing takes no ring");
+  check(plan::kept_stage_ring_bytes(3072, 3072) == 3072, "the held ring of the need's size is kept");
+  check(plan::kept_stage_ring_bytes(2560, 3072) == 3072, "a held ring that covers the need is kept");
+  check(plan::kept_stage_ring_bytes(1536, 3072) == 3072, "a held ring of twice the need is kept");
+  check(plan::kept_stage_ring_bytes(1535, 3072) == 1792, "past twice the need: a new ring, an eighth of slack, 256 B");
+  check(plan::kept_stage_ring_bytes(3584, 3072) == 4096, "a need past the held ring grows it with an eighth of slack");
+
+  ResourceManifest m;
+  const uint64_t piece_bytes = 512;
+  std::vector<int> w_ids;
+  for (int s = 0; s < 5; ++s) {
+    w_ids.push_back(add(m, ("w" + std::to_string(s) + "_a").c_str(), ObjectKind::dense_weights, OwnerKind::layer, s,
+                        piece_bytes));
+    w_ids.push_back(add(m, ("w" + std::to_string(s) + "_b").c_str(), ObjectKind::expert_group, OwnerKind::layer, s,
+                        piece_bytes));
+  }
+  const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+  for (int s = 0; s < 5; ++s)
+    m.steps.push_back(step("s", s, {rd(w_ids[size_t(s * 2)], piece_bytes), rd(w_ids[size_t(s * 2 + 1)], piece_bytes)}));
+  plan::WalkPlan all_pageable = plan::floor_plan(m);
+  all_pageable.host_pageable.assign(m.objects.size(), 1);
+  all_pageable.pull_ahead = 1;
+  all_pageable.stage_ahead = 2;
+  // Every layer's experts pinned: a pass that stages half as much (a prompt whose experts moved).
+  plan::WalkPlan fewer = all_pageable;
+  for (int s = 0; s < 5; ++s) fewer.host_pageable[size_t(w_ids[size_t(s * 2 + 1)])] = 0;
+
+  const auto big = plan::walk(m, all_pageable);
+  const auto small = plan::walk(m, fewer);
+  check(big.valid && small.valid && small.stage_ring_bytes < big.stage_ring_bytes &&
+            2 * small.stage_ring_bytes >= big.stage_ring_bytes,
+        "the two placements need rings within twice of each other (" + std::to_string(small.stage_ring_bytes) + ", " +
+            std::to_string(big.stage_ring_bytes) + ")");
+  check(plan::walk_stage_ring_alloc_bytes(big) == big.stage_ring_bytes, "with no ring held the pass page-locks its own");
+
+  plan::WalkOptions held;
+  held.stage_ring_floor_bytes = big.stage_ring_bytes;
+  const auto kept = plan::walk(m, fewer, held);
+  check(kept.valid && kept.stage_ring_bytes == big.stage_ring_bytes && kept.stage_ring_floor_bytes == big.stage_ring_bytes,
+        "the smaller need keeps the held ring");
+  check(kept.host_peak_by_kind[size_t(ObjectKind::staging)] == kept.stage_ring_bytes &&
+            kept.host_peak_bytes == small.host_peak_bytes + (big.stage_ring_bytes - small.stage_ring_bytes),
+        "the kept ring counts whole in the pinned peak");
+  check(plan::walk_stage_ring_alloc_bytes(kept) == 0, "a kept ring is not page-locked again");
+
+  held.stage_ring_floor_bytes = small.stage_ring_bytes;
+  const auto grown = plan::walk(m, all_pageable, held);
+  check(grown.valid && grown.stage_ring_bytes == plan::kept_stage_ring_bytes(big.stage_ring_bytes, small.stage_ring_bytes) &&
+            grown.stage_ring_bytes > big.stage_ring_bytes,
+        "the larger need grows the held ring with slack");
+  check(plan::walk_stage_ring_alloc_bytes(grown) == grown.stage_ring_bytes, "a grown ring is page-locked");
+  check(grown.steps.size() == big.steps.size() && grown.stage_before_first == big.stage_before_first,
+        "the ring's size moves no stage or pull");
+}
+
 void piece_fifo_matches_exact_ranges() {
   const auto m = three_layers();
   plan::PieceFifo pending(m);
@@ -1113,6 +1173,7 @@ int main() {
   deep_depths_stay_defined();
   use_timeline_follows_repeated_and_shared_uses();
   next_use_predicts_streamed_weight_liveness();
+  a_held_stage_ring_is_kept();
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;

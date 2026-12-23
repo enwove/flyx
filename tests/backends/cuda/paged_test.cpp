@@ -7773,9 +7773,9 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   rt.clear();
 }
 
-// Regression test: when a phase-0 plan carries a tight plan->host_peak_bytes budget, load_plan must clamp stage_ring
-// slack rounding, release transient D2H/H2D bounce buffers, and trim idle host_pool_ handles so total pinned memory
-// stays within plan->host_peak_bytes.
+// Regression test: when a phase-0 plan carries a tight plan->host_peak_bytes budget, load_plan must allocate the plan's
+// stage ring byte for byte, release transient D2H/H2D bounce buffers, and trim idle host_pool_ handles so total pinned
+// memory stays within plan->host_peak_bytes.
 static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -7783,8 +7783,7 @@ static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
 
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*audit=*/false);
   const size_t gran = rt.host_pool().granule();
-  // Two 36 MiB pageable objects streamed back-to-back push sim_stage_ring_bytes >= 64 MiB so
-  // StepExecutor::preallocate_stage_ring would otherwise add +32..64 MiB slack padding.
+  // Two 36 MiB pageable objects streamed back-to-back: a ring of 64 MiB or more.
   const size_t obj_bytes = vmm::round_up(size_t(36) << 20, gran);
   ResourceManifest m;
   for (int i = 0; i < 2; ++i) {
@@ -8773,6 +8772,117 @@ static void test_expert_swap_publish_reuses_the_swapped_memory() {
   EXPECT(rt.host_pool().created_bytes() == created && rt.objects().pinned_span_mapped_bytes() == backed);
   for (int e = 0; e < kExperts; ++e) EXPECT(e < kSwap || e >= 2 * kSwap ? device_holds(e) : host_holds(e));
   rt.clear();
+}
+
+// Two prompts whose stage needs differ (the second stages two batches ahead instead of three): core's walk keeps the
+// ring the first one page-locked (kept_stage_ring_bytes), so the second publish, with pinned memory at its ceiling,
+// neither frees nor page-locks a ring, and its pass stages every piece through the larger ring intact.
+static void test_prompt_passes_keep_the_stage_ring() {
+  using namespace flyx::interfaces;
+  std::mutex mu;
+  std::vector<int64_t> pinned_deltas;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {},
+                  [&](int64_t d) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    pinned_deltas.push_back(d);
+                  },
+                  /*register_audit=*/true);
+  constexpr size_t kPiece = size_t(768) << 10;  // rings of 3 and 4.5 MiB: no pool granule has their size
+  constexpr int kSteps = 5;
+  ResourceManifest m;
+  for (int s = 0; s < kSteps; ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = s;
+    st.physical_layer = s;
+    for (int p = 0; p < 2; ++p) {
+      ResourceObject o;
+      o.name = st.name + "_p" + std::to_string(p);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, s};
+      o.part = p;
+      o.bytes = kPiece;
+      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.host_pageable.assign(m.objects.size(), 1);
+  wp.pull_ahead = 1;
+  auto ring_deltas = [&](size_t ring) {
+    std::lock_guard<std::mutex> lk(mu);
+    return std::count_if(pinned_deltas.begin(), pinned_deltas.end(),
+                         [&](int64_t d) { return size_t(d < 0 ? -d : d) == ring; });
+  };
+  CudaStream compute;
+  compute.create();
+  auto run_pass = [&] {
+    rt.executor().reset_stats();
+    rt.executor().start_pass(rt.lists(), compute);
+    for (int s = 0; s < kSteps; ++s) {
+      rt.executor().begin_step(size_t(s));
+      for (const StepUse& u : m.steps[size_t(s)].uses) {
+        const uint8_t* dptr = rt.objects().current_device_ptr(rt.find_object_by_key(m.objects[size_t(u.object)].key));
+        uint32_t first_w = 0, last_w = 0;
+        CK(cudaMemcpyAsync(&first_w, dptr, 4, cudaMemcpyDeviceToHost, compute));
+        CK(cudaMemcpyAsync(&last_w, dptr + kPiece - 4, 4, cudaMemcpyDeviceToHost, compute));
+        CK(cudaStreamSynchronize(compute));
+        const uint32_t tag = 0x52000000u + uint32_t(u.object) * 0x10000u;
+        EXPECT(first_w == tag && last_w == tag + uint32_t(kPiece / 4 - 1));
+      }
+      rt.executor().end_step(size_t(s));
+    }
+    rt.executor().finish_pass();
+    EXPECT(rt.executor().stats().stage_bytes == m.objects.size() * kPiece);
+  };
+
+  // The first prompt stages three batches ahead: a 4.5 MiB ring, page-locked once.
+  flyx::plan::WalkPlan first = wp;
+  first.stage_ahead = 2;
+  const auto wr1 = flyx::plan::walk(m, first);
+  EXPECT(wr1.valid && wr1.stage_ring_bytes == 6 * kPiece);
+  const auto arena1 = flyx::plan::plan_stream_arena(m, first, wr1);
+  ManifestRequest req;
+  req.rows = 1;
+  req.pass_rows = 1;
+  const auto flat1 = flyx::plan::flatten_resource_plan(m, wr1, req, 0, nullptr, &first, &arena1);
+  publish_flat(rt, flat1);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    const int tid = rt.find_object_by_key(m.objects[i].key);
+    rt.objects().ensure_host_backing(tid, kPiece, HostTier::pageable);
+    uint8_t* buf = rt.objects().get(tid).host_ptr();
+    for (size_t off = 0; off < kPiece; off += 4) {
+      const uint32_t v = 0x52000000u + uint32_t(i) * 0x10000u + uint32_t(off / 4);
+      std::memcpy(buf + off, &v, 4);
+    }
+    rt.objects().add_host_valid_range(tid, 0, kPiece);
+  }
+  run_pass();
+  const size_t ring = rt.executor().stage_ring_bytes();
+  const uint8_t* ring_buf = rt.transfer_engine().pass_stage_buf();
+  EXPECT(ring == wr1.stage_ring_bytes && ring_deltas(ring) == 1);
+
+  // The second stages two batches ahead: it needs 3 MiB, and the walk keeps the held 4.5 MiB ring.
+  flyx::plan::WalkPlan second = wp;
+  second.stage_ahead = 1;
+  EXPECT(flyx::plan::walk(m, second).stage_ring_bytes == 4 * kPiece);
+  flyx::plan::WalkOptions held;
+  held.stage_ring_floor_bytes = ring;
+  const auto wr2 = flyx::plan::walk(m, second, held);
+  EXPECT(wr2.valid && wr2.stage_ring_bytes == ring && flyx::plan::walk_stage_ring_alloc_bytes(wr2) == 0);
+  const auto arena2 = flyx::plan::plan_stream_arena(m, second, wr2);
+  const auto flat2 = flyx::plan::flatten_resource_plan(m, wr2, req, 0, nullptr, &second, &arena2);
+  const size_t at_ceiling = rt.host_pool().created_bytes() + rt.transfer_engine().total_accounted_pinned_bytes();
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    pinned_deltas.clear();
+  }
+  publish_flat(rt, flat2, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(), at_ceiling);
+  EXPECT(ring_deltas(ring) == 0 && ring_deltas(wr2.stage_ring_bytes) == 0);
+  EXPECT(rt.executor().stage_ring_bytes() == ring && rt.transfer_engine().pass_stage_buf() == ring_buf);
+  EXPECT(rt.last_load_diag().stage_ring_ms < 1.0);
+  run_pass();
 }
 
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
@@ -11549,6 +11659,7 @@ int main() {
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);
+  run("test_prompt_passes_keep_the_stage_ring", test_prompt_passes_keep_the_stage_ring);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",

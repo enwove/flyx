@@ -36,7 +36,7 @@ bool same_walk_options(const WalkOptions& a, const WalkOptions& b) {
          a.exclude_decode_lent_rows == b.exclude_decode_lent_rows &&
          a.pack_resident_weights_in_pool == b.pack_resident_weights_in_pool &&
          a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms &&
-         a.carried_prefill_bytes == b.carried_prefill_bytes;
+         a.carried_prefill_bytes == b.carried_prefill_bytes && a.stage_ring_floor_bytes == b.stage_ring_floor_bytes;
 }
 
 std::string pass_name(const PrefillPass& p) {
@@ -485,7 +485,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         if (k == 0 && price_move_in_) {
           q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                     move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
-          q.move_in.stage_ring_alloc_bytes = wr.stage_ring_bytes;  // as the one-walk eval prices it, bit for bit
+          q.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
           q.move_in.ms = price_move_in_ms(q.move_in, pf.speeds);
         }
         if (last) last_timing = std::move(t);
