@@ -20,10 +20,12 @@
 // shape), the decode mask and the move-in codes are read there, never per candidate.  What a pass manifest alone
 // decides (its step speeds, its hosted fetch's placement, its WalkIndex) is read once per manifest object however many
 // pricings price it, through the request's PrefillPassMemo.  quote() is const and pure (safe from several threads):
-// per pass one projection, one walk (held only while that pass is checked and priced, the first pass's kept as binding
-// data), one fit check and one price.  A one-pass split whose manifest is the candidate's own manifest object is not
-// walked again when the caller hands the walk it made under walk_options() and the projection reproduces the
-// candidate's walk plan field for field (same_as_source).
+// per pass one projection, one walk, one fit check and one price.  The passes are computed apart, up to
+// PrefillPricingInputs::threads at once (each walk held until its pass is read, the first pass's kept as binding data),
+// and read in pass order exactly as one thread reads them (the walk budget charged, the first refusal stopping the
+// quote), so a quote is the same to the bit for every thread count.  A one-pass split whose manifest is the
+// candidate's own manifest object is not walked again when the caller hands the walk it made under walk_options() and
+// the projection reproduces the candidate's walk plan field for field (same_as_source).
 //
 // A session's hosted K/V caches (KvHome::hosted_qsa) are no manifest object: the backend quotes their fetch for the
 // whole model (SessionKvGeometry::hosted_prompt_row_bytes, a prompt row's, every hosted cache together).  Each pass
@@ -106,6 +108,9 @@ struct PrefillPricingInputs {
   // the pricing is built, never by a quote; the pricing holds the bases it uses, the memo need not outlive it.  With a
   // memo, pass_manifest hands out owning pointers only (PrefillPassMemo::keep).
   PrefillPassMemo* pass_memo = nullptr;
+  // Threads a quote computes its passes on, the caller's own among them (1: every pass on the caller's thread).  A pass
+  // past a refusal that stops the quote may still be computed (at most threads - 1 of them), never read.
+  int threads = 1;
 };
 
 // The time the hosted caches take to fetch `bytes` from host memory alone: their in-place reads at the H2D rate, as the
@@ -210,15 +215,17 @@ class PrefillPassMemo {
   std::map<Key, Entry> entries_;
 };
 
-// A shared budget over real walk() calls, charged at the call site.  max_walks = 0 means unlimited (the default
-// everywhere: no walk is ever refused).  take() charges one walk before it is made: a walk that is then refused by
-// walk() itself still counts, a reused walk (PrefillPricing::quote's one-pass reuse) is never charged again, and
-// once walks_used reaches a positive max_walks the next take() refuses and latches `exhausted`.  Exhaustion is
-// sticky and caller-owned: quote() with a budget mutates it, so one budget must not be shared across threads
-// (without one, quote() stays const and pure as before).
+// A shared budget over the walk() calls quotes read, charged at the call site in pass order: exactly the walks a
+// one-thread quote makes.  max_walks = 0 means unlimited (the default everywhere: no walk is ever refused).  take()
+// charges one pass's walk: a walk refused by walk() itself still counts, a reused walk (PrefillPricing::quote's
+// one-pass reuse) is never charged again, and once walks_used reaches a positive max_walks the next take() refuses
+// and latches `exhausted`; a pass the budget refuses is never walked.  A quote on several threads
+// (PrefillPricingInputs::threads) may walk a pass before charging it, and up to threads - 1 passes past a refusal
+// that stops the quote are walked, never charged.  Exhaustion is sticky and caller-owned: quote() with a budget
+// mutates it, so one budget must not be shared across threads (without one, quote() stays const and pure).
 struct PrefillWalkBudget {
   size_t max_walks = 0;    // 0 = unlimited
-  size_t walks_used = 0;   // walks actually made under this budget, refused ones included
+  size_t walks_used = 0;   // walks read under this budget, refused ones included
   bool exhausted = false;  // latched when a take() at the cap refused a walk (the search was truncated there)
   bool take() {
     if (max_walks != 0 && walks_used >= max_walks) {
@@ -281,10 +288,12 @@ struct PrefillQuote {
   // The first refusal in pass order: vram, pinned or ram (a pass over that budget: need and budget), or other (a
   // projection, walk or price refused, the pricing itself unusable, or a callback that threw or answered nothing).
   ResidencyFailKind fail_kind = ResidencyFailKind::none;
-  // Real walk() calls this quote made, settled at each call site on every return (refused quotes included): a walk
-  // refused by walk() counts, a pass refused before its walk (projection, depth) does not, and a reused source walk
-  // is never counted here (the caller already made it).  budget_exhausted: a PrefillWalkBudget refused a pass walk
-  // and the quote stopped mid-way; its peaks are then partial (valid/feasible stay false).
+  // The walk() calls this quote read in pass order (a one-thread quote's walks), settled at each call site on every
+  // return (refused quotes included): a walk refused by walk() counts, a pass refused before its walk (projection,
+  // depth) does not, and a reused source walk is never counted here (the caller already made it), nor is a pass
+  // walked on another thread past a refusal that stopped the quote (threads - 1 at most).  budget_exhausted: a
+  // PrefillWalkBudget refused a pass walk and the quote stopped mid-way; its peaks are then partial (valid/feasible
+  // stay false).
   size_t walks_evaluated = 0;
   bool budget_exhausted = false;
   int fail_pass = -1;
@@ -378,10 +387,14 @@ class PrefillPricing {
     std::shared_ptr<const PrefillPassBasis> basis;
     ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
+  struct PassQuote;  // one pass's part of a quote, computed apart (prefill_pricing.cpp)
   void build(const PrefillPricingInputs& in);
   bool refuse(std::string why);
+  PassQuote quote_pass(size_t k, const WalkSource& src, const WalkResult* walked, const WalkOptions* walked_with,
+                       bool may_walk) const;
 
   bool ok_ = false;
+  int threads_ = 1;
   std::string error_;
   std::vector<PassFacts> passes_;
   std::shared_ptr<const interfaces::ResourceManifest> source_manifest_;  // held: its address keys from_source
