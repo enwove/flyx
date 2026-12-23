@@ -18,10 +18,6 @@
 namespace flyx::models::nemochonk {
 namespace {
 
-void require(bool ok, const std::string& what) {
-  if (!ok) throw std::runtime_error("nemochonk: " + what);
-}
-
 constexpr flyx_norm kNoNorm{-1, 0, 0.0, 0.0};
 
 // Whether the sidecar's `name` (companion i) holds the model's tensor: the same type and shape, and 256 rows spread

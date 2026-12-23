@@ -22,6 +22,10 @@ std::runtime_error refused(const std::string& why) { return std::runtime_error("
 // text model embeds the token itself.
 constexpr const char* kImgBreakRow = "v.token_embd.img_break";
 
+// A file's patch side and image side at most these, as models/model.h bounds its widths: far past any tower's, and
+// the products the description takes of them fit an int with room.
+constexpr int kMaxPatchSize = 64, kMaxImageSize = 1 << 15;
+
 }  // namespace
 
 bool is_pixtral_mmproj(const json& header) {
@@ -59,12 +63,12 @@ PixtralConfig read_pixtral_mmproj(const json& header, const std::vector<std::str
     throw refused("its feed-forward is not gated SiLU (clip.use_silu), as NemoChonk's is");
   if (c.out_hidden != target.hidden)
     throw refused("it projects to " + std::to_string(c.out_hidden) + " wide embeddings, the text model's are " +
-                  std::to_string(target.hidden) + " wide: the projector of another model (Mistral Small 3.x's?)");
+                  std::to_string(target.hidden) + " wide: the projector of another model");
   if (c.hidden % c.heads) throw refused("embedding_length is not a whole number of heads");
   c.head_dim = c.hidden / c.heads;
   if (c.head_dim % 4 || c.hidden > kMaxWidth / (c.merge_size * c.merge_size) || c.inter > kMaxWidth ||
-      c.layers > kMaxLayers || c.heads > kMaxHeads || c.patch_size > 64 || c.max_image_size > (1 << 15) ||
-      c.out_hidden > kMaxWidth)
+      c.layers > kMaxLayers || c.heads > kMaxHeads || c.patch_size > kMaxPatchSize ||
+      c.max_image_size > kMaxImageSize || c.out_hidden > kMaxWidth)
     throw refused("dimensions out of range");
   read_rgb_normalization(meta, "pixtral mmproj", &c.mean, &c.std);
   for (const int32_t id : {target.image_token, target.break_token, target.end_token})

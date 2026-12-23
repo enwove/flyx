@@ -7,12 +7,18 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
 
 namespace flyx::models::nemochonk {
+
+// Every refusal of the model's files: "nemochonk: " and what, where ok is false.
+inline void require(bool ok, const std::string& what) {
+  if (!ok) throw std::runtime_error("nemochonk: " + what);
+}
 
 // The squared ReLU's limit in every FFN, act(s) = (16 tanh(max(s, 0) / 16))^2.  No key carries it: llama.cpp's
 // nemochonk graph hard-codes it, as the float64 reference does (ACT_CLAMP).

@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -15,10 +14,6 @@
 
 namespace flyx::models::nemochonk {
 namespace {
-
-void require(bool ok, const std::string& what) {
-  if (!ok) throw std::runtime_error("nemochonk: " + what);
-}
 
 std::string str(int64_t v) { return std::to_string(v); }
 
@@ -91,7 +86,7 @@ int updates_of(const ModelFile& file, const NemoConfig& c, int b) {
   require(v == u * heads * kSsmValue && beta == u * heads,
           p + "attn_v.weight and ssm_beta.weight: " + str(v) + " and " + str(beta) + " rows, not attn_k.weight's " +
               str(u) + " updates");
-  return int(std::min<int64_t>(u, 1 << 20));
+  return int(std::min<int64_t>(u, kMaxWidth));
 }
 
 // A wide-residual retention (hc_*_mix): only its diagonal is a write's (the streams kept apart), so a file whose other
@@ -123,7 +118,8 @@ NemoConfig read_config(const ModelFile& file) {
   const GgufMeta m(file);
   NemoConfig c;
   c.blocks_total = m.count("block_count");
-  require(c.blocks_total <= kMaxLayers, "block_count " + str(int64_t(c.blocks_total)) + ": more than 4096 blocks");
+  require(c.blocks_total <= kMaxLayers,
+          "block_count " + str(int64_t(c.blocks_total)) + ": more than " + str(int64_t(kMaxLayers)) + " blocks");
   c.nextn = m.count_or("nextn_predict_layers", 0, 0);
   require(c.nextn <= 1 && c.nextn < c.blocks_total,
           "nextn_predict_layers " + str(int64_t(c.nextn)) + " of block_count " + str(int64_t(c.blocks_total)) +
@@ -178,7 +174,7 @@ NemoConfig read_config(const ModelFile& file) {
   c.experts_used = m.count("expert_used_count");
   require(c.experts_used <= c.experts && c.experts <= kMaxExperts,
           "expert_used_count " + str(int64_t(c.experts_used)) + " of expert_count " + str(int64_t(c.experts)) +
-              ": 1 <= used <= count <= 512");
+              ": 1 <= used <= count <= " + str(int64_t(kMaxExperts)));
   const int shared = m.count("expert_shared_count", 0), gating = m.count("expert_gating_func", 0);
   require(shared == 1, "expert_shared_count " + str(int64_t(shared)) + ": one shared expert");
   require(gating == 2, "expert_gating_func " + str(int64_t(gating)) + ": 2 (sigmoid)");
@@ -222,7 +218,8 @@ NemoConfig read_config(const ModelFile& file) {
   require(c.decay_min <= 0, "ssm.decay_min " + str(c.decay_min) + ": a floor on the log-decay, at most 0");
 
   c.streams = m.count("hyper_connection.count");
-  require(c.streams <= kMaxStreams, "hyper_connection.count " + str(int64_t(c.streams)) + ": 1 to 8 streams");
+  require(c.streams <= kMaxStreams,
+          "hyper_connection.count " + str(int64_t(c.streams)) + ": 1 to " + str(int64_t(kMaxStreams)) + " streams");
   c.trained_ctx = m.count_or("context_length", 0, 0);
 
   // What the tensors hold: the update count (the first gated delta product's, every one's), diagonal retentions,
