@@ -14,9 +14,11 @@ using kv_storage::KvFormat;
 
 // The models measured.  Qwen3.8-27B: 64 layers (48 gated delta nets, 16 of attention), 24 query heads over 4 K/V heads
 // of 256, an MLP in each layer.  Muse-Glimmer-1.5-30B: 52 layers, 32 query heads over 2 K/V heads of 128, an MLP in
-// each layer.
+// each layer.  Inkling-2-Mini: 24 layers stored, its 12-layer core run three times (48 layers), 24 query heads over 8
+// K/V heads of 128, 128 experts in each layer.
 constexpr ModelShape kQwen38_27B{"qwen35", 5120, 64, 24, 4, 256, 0};
 constexpr ModelShape kMuseGlimmer30B{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+constexpr ModelShape kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128};
 
 // Qwen3.8-27B: the 256K coding prompt and War and Peace, 8,192 positions from 236,000 tokens on.
 constexpr PrecisionRecord kRecords[] = {
@@ -28,6 +30,11 @@ constexpr PrecisionRecord kRecords[] = {
     {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
+    // Inkling-2-Mini: the same texts and positions.
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.01060, 0, 244192, 0, "code"},
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.00301, 0, 244192, 0, "prose"},
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", true},
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", true},
 };
 
 // Muse-Glimmer-1.5-30B with its DFlash2 drafter: the 256K coding prompt, 512 tokens, the least of the runs (UD-IQ3_XXS
@@ -123,7 +130,9 @@ PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSet
   v.loss = most;
   v.allowed = level == AutoLevel::kAggressive ? most <= kAggressiveMostKl
                                               : v.verified && most <= std::max(kDefaultMostKl, r->noise_kl);
-  const std::string over = most != r->kl ? text(", %.4f more than %s", most, kv_name(base).c_str()) : "";
+  const std::string over = most == r->kl ? ""
+                           : most < 0    ? text(", %.4f less than %s", -most, kv_name(base).c_str())
+                                         : text(", %.4f more than %s", most, kv_name(base).c_str());
   const std::string on = r->text.empty() ? "" : " on " + std::string(r->text);
   v.why = text("KL %.4f%s%s up to %d tokens%s%s", r->kl, over.c_str(), on.c_str(), r->measured_ctx,
                own ? "" : " on another model of the architecture", v.verified ? "" : ", not verified at this context");

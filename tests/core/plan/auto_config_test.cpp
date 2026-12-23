@@ -21,7 +21,8 @@ constexpr int kFull = 262144;
 constexpr uint64_t kMiB = 1 << 20;
 constexpr ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}, kOther{"other", 5120};
 // The models measured, as model_shape reads them.
-constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0},
+                     kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128};
 
 // A model as model_shape reads it: its blocks, and each layer's mixer and FFN among them.
 class Described final : public flyx::interfaces::Model {
@@ -233,6 +234,10 @@ void test_prompt_e4m3() {
   check(prompt_e4m3_precision(kD, kQwen38, kFp8, kFp8, 262144).allowed &&
             !prompt_e4m3_precision(kA, kQwen38, kNvfp4, kFp8, 262144).allowed,
         "Qwen3.8-27B's records: e4m3 prompts over FP8 K/V, verified at its whole context");
+  const PrecisionVerdict inkling = prompt_e4m3_precision(kA, kInkling2Mini, kFp8, kFp8, 262144);
+  check(inkling.allowed && inkling.why.find("0.0003 less than FP8 K/V on prose") != std::string::npos &&
+            !prompt_e4m3_precision(kD, kInkling2Mini, kFp8, kFp8, 262144).allowed,
+        "Inkling-2-Mini's records: e4m3 prompts over FP8 K/V, closer to exact than FP8 alone, aggressive only");
 }
 
 void test_setups() {
