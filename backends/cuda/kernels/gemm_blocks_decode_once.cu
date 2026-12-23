@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Decode-once + exact block-scaled int8 GEMM for large prefill passes on GGML block weights of 256 values
 // (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S, and Q4_K and Q5_K, which have a minimum; kSub=16: IQ2_S, IQ2_XS,
-// Q3_K, IQ1_M).
+// Q3_K, Q6_K, IQ1_M).
 //
 // Stage 1 (k_decode_once<F>) decodes the packed weight matrix [N, K] once per pass into contiguous int8 codes
 // [N][K] and per-subblock float32 scales [N][K/kSub] in the prefill workspace (Scratch::w_stage_q8 / w_stage_scale),
@@ -600,6 +600,7 @@ int gemm_blocks_decode_once_sub(int dtype) {
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_Q3_K:
+    case FLYX_DT_GGML_Q6_K:
     case FLYX_DT_GGML_IQ1_M: return 16;
     default: return 0;
   }
@@ -697,6 +698,7 @@ void decode_weights(const BlockMat& W, int K, const Launch& L) {
     case FLYX_DT_GGML_IQ2_S: launch_decode<FIQ2_S>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_IQ2_XS: launch_decode<FIQ2_XS>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_Q3_K: launch_decode<FQ3_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
+    case FLYX_DT_GGML_Q6_K: launch_decode<FQ6_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_IQ1_M: launch_decode<FIQ1_M>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_Q4_K: launch_decode<FQ4_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
     case FLYX_DT_GGML_Q5_K: launch_decode<FQ5_K>(W, K, sc.w_stage_q8, sc.w_stage_scale, L); break;
