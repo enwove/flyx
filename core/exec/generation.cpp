@@ -1449,26 +1449,30 @@ void Generation::end_prefill_timing() {
 bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
   const int64_t rows = int64_t(n_) - pos_;
   // The planner (which snapshots the runtime's state) is asked only where the session's decode layout is bound and the
-  // sequence keeps a workspace for the pass: none with bound_pass_mb=0.
+  // sequence keeps room for the pass (flyx_seq_limits::bound_rows; none at EngineOptions::bound_pass_rows 0), and the
+  // rest of the prompt is one pass of the split its own layout would take.  A pass wider than the load's own runs the
+  // bound plan, in the row buffers the sequence keeps for it.
   const plan::WorkBatch work = unified_work_batch(int(rows), pos_, false);
-  if (rows <= 0 || rows > e_->prefill_chunk() || !unified_loop_.decode_layout_published(work)) return false;
+  if (rows <= 0 || !unified_loop_.decode_layout_published(work)) return false;
   const flyx_seq_limits& lim = prefill_limits();
-  // A session the layout was not walked for joins it as the decode home of the round after the prompt.
-  const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
-  if (rows > lim.bound_rows || !unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
-  // The rest of the prompt as one pass, cut by the rules every pass is (its checkpoints, the session's limits, a fresh
-  // prefill's passes): where they cut it, it is solved as any prompt.
+  const bool wide = rows > e_->prefill_chunk();
+  if (rows > lim.bound_rows || (wide && !e_->bound_prefill_plan())) return false;
   plan::HandPlanShape shape;
   shape.rows = shape.pass_rows = int(rows);
   shape.order = interfaces::ManifestOrder::pass_by_pass;
+  // The rest of the prompt as one pass, cut by the rules every pass is (its checkpoints, the session's limits, an
+  // explicit prefill_chunk, a fresh prefill's passes): where they cut it, it is solved as any prompt.
   plan::PrefillPassSplit split;
   std::string split_err;
   if (plan::PrefillPassSplit::make(prefill_pass_inputs(), shape, pass_limits_reader(), &split, &split_err) !=
           plan::PrefillSplitStatus::ok ||
       split.passes() != 1)
     return false;
+  // A session the layout was not walked for joins it as the decode home of the round after the prompt.
+  const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
+  if (!unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
   std::string low_err;
-  flyx_plan* const handle = e_->acquire_unified_prefill_plan(shape, &low_err);
+  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : e_->acquire_unified_prefill_plan(shape, &low_err);
   if (!handle) return false;
   plan::PrefillPassSchedule& sched = prefill_schedule_;
   sched.begin(std::move(split));

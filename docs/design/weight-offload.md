@@ -287,10 +287,11 @@ layout holds the decode layout's experts and adds only the pass's workspace. Pub
 decode layout again after the pass and publishing it back cost host time on every short prompt, and the publishes drop
 the session's round graphs. So a prompt of a session whose decode layout is bound runs on it as it is, nothing solved
 or published, where `UnifiedPlanner::bound_decode` says the bound layout serves it (the decode request of its
-position, the live budgets, the rows below `min_shape_rows`, no hand plan), one pass takes the rest of the prompt and
-the session holds the pass's workspace (`Generation::unified_bound_prefill_pass`). The pass runs the permanent prefill
-plan with no published plan matching it; its experts are where the decode layout put them, read or copied as any
-prompt pass's. The decode home after it keeps the bound layout through the allocator's fast path
+position, the live budgets, the rows below `min_shape_rows` or within the room the session keeps for such passes, no
+hand plan), one pass takes the rest of the prompt and the session holds the room for that pass
+(`Generation::unified_bound_prefill_pass`). The pass runs the permanent prefill plan, or the bound plan where it is
+wider (below), with no published plan matching it; its experts are where the decode layout put them, read or copied
+as any prompt pass's. The decode home after it keeps the bound layout through the allocator's fast path
 (`UnifiedExecutionLoop::try_bound_decode_launch`), and the planner keeps it as the layout of the heat and prices the
 prompt left (`UnifiedPlanner::keep_decode_layout`), so the rounds after it take the steady path too: a prompt's routes
 alone do not move experts at once. Keeping a layout for a heat that moved past it is a rent (`KeptDecodeRent`): each
@@ -342,31 +343,80 @@ tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or ad
 MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows` of 0 under a layout keeping pageable
 experts there, and a pass that reaches pageable experts any other way fails rather than read the placeholders.
 
-The workspace is the session's own: CUDA keeps it in every sequence's memory, counted in its bytes, and `seq_limits`
-reports the widest pass it holds as `bound_rows` (ABI 142): the most any op of the pass carves
-(`prefill_pass_workspace_bytes`), the layers', a DFlash or DSpark drafter's context with its tap stage, and the head's
-last row. Without it the pass would map its workspace from the pool, outside what the decode layout and the sequences
-report. By default (`bound_pass_mb=auto`) it is the workspace of a 128-row pass of the model (`kBoundPassAutoRows`):
-a chat turn's prompt, or a short follow-up with the reply before it read again, whatever that takes on the model
-(157 MiB on NemoChonk Flash MXFP4, 100 MiB on Nano). A size in MiB holds a different number of rows on
-each model: 64 MiB holds 29 rows of Flash, short of most of its chat and code prompts (25 to 59 tokens), and 67 of
-Nano. `bound_pass_mb=N` keeps N MiB and takes the widest pass they hold; `bound_pass_mb=0` keeps none, and every
-prompt publishes its own layout. A longer prompt still gains from skipping the publishes, but its pass is wider: a
-reserve for it would be held by every session whether its prompts use it or not, and is a choice (`bound_pass_mb`)
-for a server whose prompts are known to be that long.
+The room is the session's own: every sequence keeps it in its memory, counted in its bytes
+(`flyx_seq_layout::bound_pass_rows`, ABI 142), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
+a pass of those rows, the most any op of the pass carves (`prefill_pass_workspace_bytes`: the layers', a DFlash or
+DSpark drafter's context with its tap stage, and the head's last row), and where the pass is wider than the shared
+prefill buffers (`pass_cap`) its row buffers too, laid out as a temporary plan's of one pass with the pass rings its
+window caches take (`flyx_seq::bound_bufs`). A pass that wide runs the bound plan (`flyx_program::bound`, lowered once,
+`Plans::bound`), which allocates no buffers of its own and runs each pass in its sequence's. Without the room the pass
+would map its workspace from the pool, outside what the decode layout and the sequences report.
 
-What it costs and saves, on one RTX PRO 6000 (96 GB) with 188 GB of RAM, NemoChonk Flash MXFP4, `flyx serve -v`, five
-prompts of each of the chat and code sets: the decode layout keeps about 3,400 experts in pageable memory beside
-8,630 pinned, and a prompt of 31 to 59 tokens that runs on it (`bound_pass_mb=160`, 131 rows) gives its first token
-in 0.73 to 0.99 s, staging 100 to 450 MiB of the 40 GB of pageable experts it is expected to route to, where one that
-publishes its own layout (64 MiB) takes 4.4 to 5.9 s; decode runs at the same speed (31.5 and 29.9 tok/s against
-31.5 and 29.0) and the texts are the same. In conversations (five chat prompts, each followed by two short
-follow-ups, 24 tokens a reply), nine of the ten follow-ups ran on the bound layout with the default, their first
-tokens in 0.46 to 0.83 s, where `bound_pass_mb=0` took 4.1 to 7.5 s, the texts the same. The stage priced for such
-passes and the wider workspace keep 100 to 300 MiB fewer experts on the device (the decode layout holds 91.05 to
-91.25 GB where it held 91.35). Nano, whose decode layouts keep every expert on the device there, gives a follow-up its
-first token in 67 to 80 ms on the bound layout against 95 to 107 ms at `bound_pass_mb=0`. A machine that leaves more
-of a model off the device (a 32 GB card) is unmeasured.
+The engine chooses the rows at load, once the decode layout is solved (`Engine::priced_bound_pass_rows`). For each width
+from two rounds' rows (32), doubling, up to one pass of the load (the backend's widest, the context, a hosted ring's
+bound), it quotes what the room costs and what it saves: its bytes on the device for every session the decode layouts
+are solved for (`seq_size` with and without it); the decode layout solved again with that much less device memory and
+with its pageable stage sized for passes of those rows (`WorkBatch::bound_pass_rows`), whose decoded token is what the
+room costs decoding; and what one pass of those rows saves on that layout (`plan::bound_pass_saving_ms`): the prompt's
+own layout streams every pageable group and publishes twice where the pass stages the groups its rows route to
+(`bound_pass_stage.h`; with no pageable groups, the two publishes), a publish at what one has cost past its copies
+(`exec::PublishOverhead`; before any has run, half the median of three solves of the prompt's own layout under the
+whole budget and the decode layout it returns to, each from nothing, timed at load on a planner of its own
+(`plan::publish_from_solves_ms`), and the granules that layout's walk needs past the decode layout's, which its publish
+maps and the publish back unmaps: `plan::own_layout_vmm_ms`), the weights the publish back moves into the decode
+layout, as the planner prices that layout's move to decode (`UnifiedPlan::move_to_decode_ms`, `plan::OwnLayoutExtras`;
+its move in is priced from the weights bound at the time, which the load has not bound yet), and the round graphs the
+publish back drops, which the pass keeps (`plan::kLayoutGraphRecaptureMs`, 25 ms, as a swap of experts is priced). It
+keeps the
+widest width whose pass saves more than the room adds to a decoded token over a conversation's tokens
+(`DecodeLayoutAmortization::bound_pass_tokens`, 1,024: the conversation's first prompt is the wide one, its later
+prompts read the replies back, and four replies of 256 tokens follow it; `plan::choose_bound_pass_rows`); none where no
+width does. Plain decoding's token is the round the solve prices. A drafter's rounds run at the width the speculation
+chooser picks and give more than a token each, where the solve prices one round at the expected width (its verify rows
+and draft steps): a token is the layout's round plans priced as the chooser starts from them
+(`Engine::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens the acceptance a
+session starts from expects of it, the round giving the most tokens a millisecond (`plan::decoded_token_price`). The
+room never takes what the load promises its sessions (`plan::BoundPassSessionPromise`): where the decode
+layout holds every weight, the load holds as many sessions at full context as fit past the weights, up to its session
+limit (`kDefaultSessions` without one), and a width is quoted only while those sessions keep their K/V, their arenas and
+the room past every weight, whatever the round time; where the layout keeps weights off the device, the committed
+sessions are the promise and the room displaces weights, which the round time prices. The sessions' bills grow by the
+room and the decode layout is solved again with them. `EngineOptions::bound_pass_rows` fixes the width (0: none, every
+prompt publishes its own layout). A prompt runs on the bound layout only where the split its own
+layout would take (`plan::PrefillPassSplit`) leaves it one pass: no wider than an explicit `prefill_chunk` (the load's
+or a request's), crossing only the cuts the backend keeps; a load with an explicit `prefill_chunk` keeps no room wider
+than it.
+
+What it costs and saves, on one RTX PRO 6000 (96 GB) with 188 GB of RAM, `flyx serve -v --drafter none`. NemoChonk Flash
+MXFP4 with its defaults (16,384 positions, the decode layouts solved for two sessions, the load holding one at full
+context; the decode layout keeps 41,320 MiB of experts in pageable memory): the room adds 0.05 ms to a 30.34 ms round
+at 32 rows (132 MiB for the two sessions), 0.90 ms at 1,024 rows (2,304 MiB) and 23.4 ms at 16,384 (36,868 MiB), and a
+pass on the bound layout saves 1.3 to 1.6 s, a publish timed at 43 to 118 ms and the move back priced at 95 to 383 ms.
+The engine keeps 1,024 rows: 0.90 ms over 1,024 tokens is 0.92 s against the 1.38 s such a pass saves, where 2,048 rows
+would cost 1.9 s for 1.42 s. Decode runs at 32.4 and 26.6 tok/s (five chat and five code prompts, 256 tokens each). A
+1,003-token prompt runs on the bound layout, staging 4,484 to 12,378 MiB of the pageable experts it is expected to
+route to, in 2.9 to 3.4 s (its first token streamed in 2.95 to 2.99 s); a 5,577-token one, wider than the room,
+publishes its own layout (4.9 s at best). In conversations (five chat prompts, each followed by two short follow-ups,
+24 tokens a reply) every follow-up runs on the bound layout, its first token in 0.47 to 0.84 s. With its MTP sidecar
+(`--drafter-file`, the drafter chosen per round) a token costs 29.54 ms, the chooser's round of one draft giving the
+1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five drafts costs 129 ms:
+the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the bound layout in 3.2 s (its
+first token streamed in 3.0 s).
+
+NemoChonk Nano MXFP4 at 40,960 positions, whose decode layout holds every weight on the device, rounds at 5.33 ms
+whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows (2,610
+MiB a session, a session 3.07 GB in all) is the widest whose room leaves all eight their K/V and arenas past the
+weights. A 1,003-token prompt runs on the bound layout, its first token streamed in 153 to 156 ms; a 5,577-token one
+publishes its own layout, its first token in 525 to 543 ms, a 33,384-token one in 3.16 to 3.26 s. On an RTX 5090 (32 GB,
+16,384 positions, the learned expert profile) the decode layout reads experts from host memory: the room adds 0.14 ms to
+an 8.73 ms round at 256 rows against the 184 ms a pass saves (its own layout's move back priced at 111 ms), and 0.27 ms
+at 512 against 204 ms, so the engine keeps 256 rows; decode runs at 146 tok/s, where a load keeping 64 runs at 148 (ten
+chat prompts, back to back, the same text). With the MTP sidecar a token costs 8.18 ms, the chooser's round of one draft
+giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64 rows add 0.054 ms a token against 72 ms
+saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten chat prompts run on the bound layout
+(their first tokens in 172 to 267 ms, decode at 164 tok/s). The room is device memory every session holds whether its
+prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the room (348 MiB on
+the RTX 5090), which the price does not count.
 
 A session the bound layout was not walked for, a new one or one whose walk the planner last replaced with another
 session's, joins it with its short prompt (`UnifiedPlanner::join_bound_decode`). The layout's manifest names the K/V

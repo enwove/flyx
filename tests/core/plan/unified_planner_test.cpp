@@ -41,6 +41,7 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/bound_pass_stage.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/prompt_touch.h"
@@ -2679,6 +2680,192 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
 
 }  // namespace
 
+// The room every session keeps for prompt passes on its bound decode layout (Engine::priced_bound_pass_rows), on a
+// MoE whose decode layout keeps the experts it leaves off the device in pageable host memory, a publish costing half a
+// second past its copies.  A width's quote: the decode layout solved with what that room takes for three sessions off
+// the device, and what a pass of its rows saves on it (bound_pass_saving_ms: the groups its rows route to staged, where
+// the prompt's own layout streams every pageable group and publishes twice; on a layout holding every expert, the two
+// publishes alone; on both, the round graphs the publish back drops).  Where a row's room displaces few experts (here
+// 48 KiB a row for 18 GiB of experts; NemoChonk Flash: about a MiB a row for each session against 210 GB) the room for
+// passes of 1,024 rows and more pays over a conversation's rounds; where a row displaces many experts every round
+// slows more, over those rounds, than its passes save, and none is kept.
+void test_bound_pass_width_quotes() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 128;
+  sh.top_k = 10;
+  sh.expert_bytes_per_layer = 128 * 12 * kMiB;  // 12 MiB an expert
+  MoeRig rig(sh);
+  // The routed experts a row, which the pageable stage's price reads (bound_pass_stage.h).
+  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
+    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+    w.moe_top_k = k;
+    return w;
+  };
+  rig.req.state.budgets.device_bytes = 12 * kGiB;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.publish_overhead_ms = 500.0;
+  UnifiedPlanner planner;
+  // A decode layout holding every expert on the device: a pass on it saves its own layout's two publishes.
+  {
+    PlanRequest all = rig.req;
+    all.state.budgets.device_bytes = 64 * kGiB;
+    all.state.decode_budgets = all.state.budgets;
+    const UnifiedPlan d = planner.solve_decode_layout(all, all.work.post_ctx(), /*use_cache=*/false);
+    PlanRequest pass = all;
+    pass.work.rows = 64;
+    pass.work.pos_begin = 0;
+    pass.work.is_decode_round = false;
+    const auto saved = d.ok ? bound_pass_saving_ms(d, pass, 64) : std::nullopt;
+    check(saved && std::abs(*saved - (2.0 * all.publish_overhead_ms + kLayoutGraphRecaptureMs)) < 1e-9,
+          "bound pass room: every expert on the device, a pass saves its own layout's two publishes and the round "
+          "graphs the publish back drops (" +
+              std::to_string(saved.value_or(-1.0)) + " ms)");
+  }
+  const UnifiedPlan first = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(first.ok, "bound pass room: plan ok: " + first.error);
+  if (!first.ok) return;
+  rig.req.state.host_tiers_fixed = true;
+  for (const auto& o : first.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  const uint64_t budget = rig.req.state.budgets.device_bytes;
+  constexpr uint64_t kSessions = 3;
+  auto quote = [&](int rows, uint64_t row_bytes) {
+    PlanRequest r = rig.req;
+    BoundPassWidthQuote q{rows, uint64_t(rows) * row_bytes * kSessions, 0.0, std::nullopt};
+    r.state.budgets.device_bytes = budget - std::min(budget, q.device_bytes);
+    r.state.decode_budgets = r.state.budgets;
+    r.work.bound_pass_rows = rows;
+    const UnifiedPlan d = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    q.token_ms = d.ok ? d.exec_ms : 1e300;
+    if (!d.ok) return q;
+    PlanRequest pass = r;
+    pass.work.rows = rows;
+    pass.work.pos_begin = 0;
+    pass.work.is_decode_round = false;
+    q.saved_ms = bound_pass_saving_ms(d, pass, rows);
+    return q;
+  };
+  const double base_ms = quote(0, 0).token_ms;
+  auto choose = [&](const char* what, uint64_t row_bytes) {
+    std::vector<BoundPassWidthQuote> quotes;
+    for (int rows = 2 * FLYX_MAX_ROWS; rows <= 4096 && uint64_t(rows) * row_bytes * kSessions < budget; rows *= 2)
+      quotes.push_back(quote(rows, row_bytes));
+    const int chosen = choose_bound_pass_rows(quotes, base_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+    std::printf("bound pass room, %s (a token %.3f ms without it): %d rows;", what, base_ms, chosen);
+    for (const auto& q : quotes)
+      std::printf(" %d: %.0f MiB, a token %.3f ms, saves %.0f ms;", q.rows, double(q.device_bytes) / double(kMiB),
+                  q.token_ms, q.saved_ms.value_or(-1.0));
+    std::printf("\n");
+    return std::make_pair(chosen, quotes);
+  };
+  const auto [cheap, cheap_quotes] = choose("16 KiB a row", 16 * 1024);
+  const auto [dear, dear_quotes] = choose("64 MiB a row", 64 * kMiB);
+  bool saves = !cheap_quotes.empty();
+  for (const auto& q : cheap_quotes) saves = saves && q.saved_ms && *q.saved_ms > 0.0;
+  check(saves, "bound pass room: a pass on the bound layout saves what its own layout costs more, at every width");
+  check(cheap >= 1024, "bound pass room: 16 KiB a row keeps room for passes of 1,024 rows or more (" +
+                           std::to_string(cheap) + ")");
+  check(!dear_quotes.empty() && dear == 0,
+        "bound pass room: where a row displaces 64 MiB of experts the rounds lose more than the passes save: none (" +
+            std::to_string(dear) + " rows)");
+}
+
+// The room on a model the device holds whole (NemoChonk Nano resident: 54 GB of weights, 41 GB past them): the
+// rounds lose nothing to it, and what keeps it from growing is what the load promises.  The load holds eight
+// full-context sessions there (Scheduler::load's count, kDefaultSessions); a width is quoted only while eight sessions
+// keep their K/V and its room beside every weight (BoundPassSessionPromise), however little a round would lose: the
+// widest such, not the widest the decode budget holds for two.  Where the K/V of the eight takes all the device holds
+// past the weights, no width; where the layout keeps experts off the device, the committed session is the promise and
+// the rounds price the room.
+void test_bound_pass_room_keeps_full_context_sessions() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 128;
+  sh.top_k = 10;
+  sh.expert_bytes_per_layer = 128 * 12 * kMiB;
+  MoeRig rig(sh);
+  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
+    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+    w.moe_top_k = k;
+    return w;
+  };
+  rig.req.state.budgets.device_bytes = 64 * kGiB;
+  rig.req.state.decode_budgets = rig.req.state.budgets;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.publish_overhead_ms = 500.0;
+  UnifiedPlanner planner;
+  const UnifiedPlan decode = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(decode.ok && holds_every_weight(decode), "full-context room: the decode layout holds every weight");
+  if (!decode.ok) return;
+  constexpr uint64_t kRowBytes = kMiB;  // a session's room a row
+  BoundPassSessionPromise promise;
+  promise.decode_budget = rig.req.state.budgets.device_bytes;
+  promise.held_bytes = decode.held_peak_bytes;
+  promise.holds_every_weight = holds_every_weight(decode);
+  promise.bill_bytes = 256 * kMiB;
+  promise.committed_sessions = 1;
+  promise.decode_sessions = 2;
+  promise.ceiling = 8;
+  // Eight sessions' K/V and arenas leave 1.5 GiB a session past the weights: room for 1,024 rows, not 2,048.
+  const uint64_t beside = promise.decode_budget + promise.bill_bytes - promise.held_bytes;
+  promise.session_bytes = (beside - 8 * (kGiB + kGiB / 2)) / 8;
+  check(promise.full_sessions() == 8, "full-context room: eight sessions at full context beside every weight (" +
+                                          std::to_string(promise.full_sessions()) + ")");
+  auto choose = [&](const BoundPassSessionPromise& p, uint64_t* widest_quoted) {
+    std::vector<BoundPassWidthQuote> quotes;
+    for (int rows = 2 * FLYX_MAX_ROWS; rows <= 4096; rows *= 2) {
+      const uint64_t room = uint64_t(rows) * kRowBytes;
+      const std::optional<uint64_t> budget = p.budget_with_room(room);
+      if (!budget) break;
+      PlanRequest r = rig.req;
+      r.state.budgets.device_bytes = *budget;
+      r.state.decode_budgets = r.state.budgets;
+      r.work.bound_pass_rows = rows;
+      const UnifiedPlan d = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+      if (!d.ok) break;
+      PlanRequest pass = r;
+      pass.work.rows = rows;
+      pass.work.pos_begin = 0;
+      pass.work.is_decode_round = false;
+      quotes.push_back({rows, room * uint64_t(p.full_sessions()), d.exec_ms, bound_pass_saving_ms(d, pass, rows)});
+      *widest_quoted = uint64_t(rows);
+    }
+    return choose_bound_pass_rows(quotes, decode.exec_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+  };
+  uint64_t quoted = 0;
+  const int kept = choose(promise, &quoted);
+  check(kept == 1024 && quoted == 1024,
+        "full-context room: the widest room eight full-context sessions keep beside every weight, 1,024 rows (" +
+            std::to_string(kept) + " kept, " + std::to_string(quoted) + " quoted)");
+  check(8 * (promise.session_bytes + uint64_t(kept) * kRowBytes) <= beside,
+        "full-context room: the eight sessions' K/V and rooms fit beside every weight");
+  // Priced for the two sessions the decode layouts are solved for alone, the room would grow to 4,096 rows.
+  BoundPassSessionPromise two = promise;
+  two.ceiling = 1;
+  two.session_bytes = 0;
+  uint64_t two_quoted = 0;
+  check(choose(two, &two_quoted) == 4096,
+        "full-context room: without the promise, the decode budget for two sessions holds 4,096 rows");
+  // The eight sessions' K/V takes all there is past the weights: no room at all, however cheap for the rounds.
+  BoundPassSessionPromise full = promise;
+  full.session_bytes = beside / 8;
+  uint64_t full_quoted = 0;
+  check(full.full_sessions() == 8 && !full.budget_with_room(kMiB) && choose(full, &full_quoted) == 0,
+        "full-context room: eight sessions' K/V taking all past the weights leaves no room");
+  // A layout keeping weights off the device promises the committed session: its room comes off the decode budget, as
+  // the rounds price it.
+  BoundPassSessionPromise off = promise;
+  off.holds_every_weight = false;
+  const auto off_budget = off.budget_with_room(kGiB);
+  check(off.full_sessions() == 1 && off_budget && *off_budget == off.decode_budget - 2 * kGiB,
+        "full-context room: experts off the device, the committed session promised, two rooms off the budget");
+}
+
 int main(int argc, char** argv) {
   FILE* dump = nullptr;
   std::map<std::string, uint64_t> expect;
@@ -2711,6 +2898,8 @@ int main(int argc, char** argv) {
   test_stay_home_prices_the_backends_cold_reads();
   test_stay_home_bills_the_measured_touch();
   test_stay_home_places_the_arena_in_the_bound_pool();
+  test_bound_pass_width_quotes();
+  test_bound_pass_room_keeps_full_context_sessions();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   test_layer_major_winner_against_pass_major();

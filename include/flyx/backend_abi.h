@@ -1044,6 +1044,11 @@ typedef struct {
   int32_t order;
   /* maximum rows per sub-pass for explicit layer_by_layer. Required in that order, zero otherwise. */
   int32_t sub_rows;
+  /* A pass-by-pass prefill plan for prompt passes on a session's bound decode layout wider than the shared prefill
+   * buffers (nonzero): lower allocates no row buffers and leaves the shared ones as they are; a pass of it runs in the
+   * row buffers and workspace its sequence keeps (flyx_seq_layout::bound_pass_rows) and is refused past them.  Not
+   * with temporary. */
+  int32_t bound;
 } flyx_program;
 /* flyx_program path values (0 = auto in each axis). */
 enum {
@@ -1315,8 +1320,9 @@ typedef struct {
   /* Local checkpoints strictly before this position necessarily expire by prompt_end, even if saved in
    * a separate pass. Zero when none are known to expire. Independent snapshots remain usable. */
   int32_t checkpoint_floor;
-  /* The widest prompt pass the session runs on its bound decode layout with nothing published, its workspace in the
-   * session's own memory (CUDA: bound_pass_mb); 0 where none does. */
+  /* The widest prompt pass the session runs on its bound decode layout with nothing published, its workspace (and, for
+   * a pass wider than the shared prefill buffers, its row buffers) in the session's own memory: the layout's
+   * bound_pass_rows where the backend takes it; 0 where none does. */
   int32_t bound_rows;
 } flyx_seq_limits;
 
@@ -1414,6 +1420,11 @@ typedef struct {
   int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE) */
   uint64_t session_id; /* 0 for the load template and sequences that bind no slots, nonzero for live sessions */
   int64_t demand_end; /* seq_size only: quote demand_device at this token end (0 = full capacity). */
+  /* The widest prompt pass the session runs on its bound decode layout with nothing published (seq_limits'
+   * bound_rows): the sequence keeps that pass's workspace, and its row buffers where they are wider than the shared
+   * prefill buffers, in its own memory, which seq_size counts in device.  The engine chooses it (0: none); a backend
+   * that runs no such pass ignores it. */
+  int32_t bound_pass_rows;
 } flyx_seq_layout;
 
 /* Where one of the target's K/V caches lives (flyx_backend_api::seq_kv_geometry); 0 is never written. */

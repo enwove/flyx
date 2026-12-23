@@ -166,7 +166,8 @@ inline std::string program(const flyx_program* p) {
   std::ostringstream o;
   o << "prog{phase=" << p->phase << " width=" << p->width << " max_rows=" << p->max_rows << " nodes=" << p->n_nodes
     << ":" << nodes.hex() << " cps=" << array(p->checkpoints, p->n_checkpoints) << " stop=" << p->stop_mode
-    << " temp=" << p->temporary << " cold=" << p->cold_path << " order=" << p->order << " sub=" << p->sub_rows << "}";
+    << " temp=" << p->temporary << " cold=" << p->cold_path << " order=" << p->order << " sub=" << p->sub_rows
+    << " bound=" << p->bound << "}";
   return o.str();
 }
 
@@ -199,7 +200,7 @@ inline std::string layout(const flyx_seq_layout* l) {
     << l->method_arg << " copy=" << l->copy_host << " strata=" << l->strata_from
     << " dev_per=" << array(l->device_positions_per_cache, l->n_device_positions)
     << " copy_per=" << array(l->copy_host_per_cache, l->n_copy_host) << " paged=" << l->paged_kv
-    << " " << session(l->session_id) << " demand=" << l->demand_end << "}";
+    << " " << session(l->session_id) << " demand=" << l->demand_end << " bound_pass=" << l->bound_pass_rows << "}";
   return o.str();
 }
 

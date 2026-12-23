@@ -936,9 +936,16 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // (fixed with the plan), or the shared buffers' (another session's plan may lay them out again, under prefill_mu),
     // read under the lock where it is free.  A pass that would wait for the lock begins its reads as one batch before
     // it waits, so that they run beside the wait.
+    // A bound plan's pass runs in its sequence's own row buffers where it keeps them (flyx_seq::bound_bufs), no wider
+    // than the sequence keeps room for on its bound decode layout.
+    const bool seq_bufs = p->bound && s->bound_bufs_bytes > 0;
+    if (p->bound && n > s->own.bound_pass_rows)
+      return fail("prefill: a pass of " + std::to_string(n) + " rows on the bound decode layout, past the " +
+                  std::to_string(s->own.bound_pass_rows) + " its sequence keeps room for");
+    const bool own_bufs = p->owned_prefill_alloc || seq_bufs;
     std::unique_lock lock(m->prefill_mu, std::defer_lock);
-    if (!p->owned_prefill_alloc) (void)lock.try_lock();
-    const bool layout_known = p->owned_prefill_alloc || lock.owns_lock();
+    if (!own_bufs) (void)lock.try_lock();
+    const bool layout_known = own_bufs || lock.owns_lock();
     std::vector<int> boundaries;
     if (layout_known && layer_major_rows_of(p) > 0 && n > layer_major_rows_of(p))
       boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
@@ -948,10 +955,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (!lock.owns_lock()) lock.lock();
     if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
-    if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
-        (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
+    if ((!own_bufs && n > s->pass_cap) || (own_bufs && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
       return fail("prefill chunk size out of range for the session's cache rings");
-    if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
+    if (p->pass_by_pass && !own_bufs && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
       return fail("prefill: the shared buffers are laid out for smaller sub-passes");
     s->kept_state = true;  // the pass writes the slots from here on, whatever becomes of it
     const int64_t prefill_end = int64_t(s->position) + int64_t(n);
@@ -967,7 +973,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       }
       paged::ensure_active_paged_kv(m, s, prefill_end, s->st, /*lock_prefill=*/false);
     }
-    RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
+    RowBufs* bufs = seq_bufs ? &s->bound_bufs : p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
     if (p->owned_prefill_in_pool) {
       if (!m->paged || !m->paged->owns_carried_prefill_in_arena(p->max_rows, p->owned_layer_major.sub_rows)) {
@@ -979,7 +985,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         m->paged->wait_evict_fences_for_range(s->st, at, at + p->owned_prefill_pool_bytes);
         CK(cudaMemsetAsync(p->owned_prefill_alloc, 0, p->owned_prefill_pool_bytes, s->st));
       }
-    } else if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    } else if (!own_bufs && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }

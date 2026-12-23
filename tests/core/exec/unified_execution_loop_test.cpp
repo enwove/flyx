@@ -4660,6 +4660,72 @@ void test_prompt_on_bound_decode_keeps_layout() {
   CHECK(!loop.try_bound_decode_launch(work(600, 1, true)));
 }
 
+// A prompt as wide as the planner's shapes (min_shape_rows) runs on the bound decode layout where its session keeps
+// room there for a pass of its rows (WorkBatch::bound_pass_rows: the width the engine priced, Engine::
+// priced_bound_pass_rows), and solves its own layout where that room is narrower or none; a short prompt takes the
+// layout either way.  Nothing is published for either.
+void test_wide_prompt_on_bound_decode_within_its_room() {
+  constexpr int kRows = 600;  // past min_shape_rows (512)
+  for (const int room : {0, 512, 1024}) {
+    auto model = make_synthetic_model();
+    HardwareSpeeds speeds = make_test_speeds();
+    ExpertHeatTable heat;
+    UnifiedPlanner planner;
+    PlanAllocator allocator;
+    MockBackendState mock_bm{};
+    flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+    LoopContext lctx;
+    lctx.api = &mock_api;
+    lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+    lctx.model = &model;
+    lctx.planner = &planner;
+    lctx.allocator = &allocator;
+    lctx.speeds = &speeds;
+    lctx.expert_heat = &heat;
+    lctx.model_name = "synthetic_moe";
+    lctx.reusable_tree_manifest = true;
+    lctx.decode_state_epoch = [] { return uint64_t(1); };
+    lctx.snapshot_state = [&](const WorkBatch&) {
+      RuntimeStateSnapshot st;
+      st.budgets.device_bytes = 1900ull << 20;
+      st.budgets.pinned_bytes = 4096ull << 20;
+      st.budgets.ram_bytes = 8192ull << 20;
+      st.decode_budgets = st.budgets;
+      st.active_classes_mask = ~0u;
+      st.allow_layer_by_layer = true;
+      st.include_lent_in_arena = true;
+      st.min_shape_rows = 512;
+      return st;
+    };
+    UnifiedExecutionLoop loop;
+    SessionBinding sb;
+    sb.session_id = 1;
+    sb.context_cap = 16384;
+    loop.bind(lctx, sb);
+    auto work = [room](int64_t pos, int rows, bool decode) {
+      WorkBatch w;
+      w.rows = rows;
+      w.pos_begin = pos;
+      w.max_ctx = 16384;
+      w.session_id = 1;
+      w.is_decode_round = decode;
+      w.allow_host_compute = true;
+      w.bound_pass_rows = room;
+      return w;
+    };
+    const std::string what = "room for " + std::to_string(room) + " rows: ";
+    flyx::test::check(loop.prepare_step(work(0, kRows, false)).ok && allocator.active_phase() == 0 &&
+                          loop.prepare_step(work(kRows, 1, true)).ok && allocator.active_phase() == 1,
+                      what + "a first prompt and its decode layout");
+    const int publishes = mock_bm.set_plan_calls;
+    const bool wide = loop.prompt_on_bound_decode(work(0, kRows, false));
+    flyx::test::check(wide == (room >= kRows), what + "a prompt of " + std::to_string(kRows) + " rows " +
+                                                   (room >= kRows ? "runs on the bound layout" : "solves its own"));
+    flyx::test::check(loop.prompt_on_bound_decode(work(0, 40, false)), what + "a short prompt runs on the layout");
+    flyx::test::check(mock_bm.set_plan_calls == publishes, what + "nothing published");
+  }
+}
+
 // A session the bound decode layout was not walked for (another context: other K/V) joins it with its first short
 // prompt: the layout walked for its objects with every weight where it is, one publish as the decode home of the round
 // after the prompt, and the prompt runs on it.  The first session stays served (nothing it holds moved), neither
@@ -5326,6 +5392,7 @@ int main() {
   test_expert_moves_learnt_before_a_solve();
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   test_prompt_on_bound_decode_keeps_layout();
+  test_wide_prompt_on_bound_decode_within_its_room();
   test_new_session_joins_bound_decode_layout();
   test_prompt_off_decode_layouts_a_pass_cannot_read();
   test_prompt_on_pageable_decode_layout_priced();

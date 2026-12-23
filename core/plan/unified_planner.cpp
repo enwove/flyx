@@ -987,6 +987,16 @@ bool holds_every_weight(const UnifiedPlan& plan) {
   });
 }
 
+std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanRequest& req, int rows) {
+  if (rows <= 0) return std::nullopt;
+  bool stage_holds = false;
+  const BoundPassStagePrice stage = bound_pass_pageable_price(d, req, rows, &stage_holds, 0);
+  if (!pass_reads_decode_weights(d, req.state, rows, stage.pays() && stage_holds)) return std::nullopt;
+  // Past the copies and publishes, the round graphs its own layout's publish back drops and the pass keeps.
+  return (stage.layers > 0 ? stage.own_layout_ms - stage.routed_ms : 2.0 * std::max(req.publish_overhead_ms, 0.0)) +
+         kLayoutGraphRecaptureMs;
+}
+
 bool holds_every_layer(const UnifiedPlan& plan) {
   if (!plan.ok || !plan.manifest) return false;
   for (const ResourceObject& o : plan.manifest->objects) {
@@ -1154,7 +1164,9 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
 
 bool UnifiedPlanner::prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const {
   const int rows = std::max(req.work.rows, 1);
-  if (req.hand_plan_override || !req.candidate_shapes.empty() || rows >= req.state.min_shape_rows ||
+  // A prompt as wide as the shapes the planner solves takes the layout only where its session keeps room for it there.
+  const bool shaped = rows >= req.state.min_shape_rows && rows > req.work.bound_pass_rows;
+  if (req.hand_plan_override || !req.candidate_shapes.empty() || shaped ||
       (req.state.max_prefill_rows > 0 && rows > req.state.max_prefill_rows) || req.state.weights_on_disk)
     return false;
   bool stage_holds = false;

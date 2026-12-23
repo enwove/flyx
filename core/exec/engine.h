@@ -112,6 +112,10 @@ struct EngineOptions {
   int verbose = 0;
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
+  // The widest prompt pass every session keeps room for on its bound decode layout, so that a prompt no wider runs
+  // there with nothing published (flyx_seq_layout::bound_pass_rows): -1 the load prices it
+  // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
+  int bound_pass_rows = -1;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
   // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: resolved from interfaces::Model::default_kv_format()
@@ -440,6 +444,9 @@ class Engine {
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
+  // The plan of prompt passes on a session's bound decode layout wider than the load's own, up to the rows every
+  // session keeps room for (Plans::bound); null: none.
+  flyx_plan* bound_prefill_plan() const { return plans_.bound; }
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
@@ -676,6 +683,13 @@ class Engine {
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
+  // A session's layout at `ctx` tokens: its K/V reads (kv_config_) and the room it keeps for prompt passes on its bound
+  // decode layout (kept_bound_pass_rows_).
+  flyx_seq_layout context_layout(int ctx) const {
+    flyx_seq_layout layout = kv_config_.layout(ctx);
+    layout.bound_pass_rows = kept_bound_pass_rows_;
+    return layout;
+  }
   // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.
   bool take_context(int ctx, std::string* err);
   // Keep the context where `check` passes it.  Short of memory, --ctx N refuses the load and --ctx max takes the
@@ -687,6 +701,20 @@ class Engine {
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
                                        const SessionChange& change = {});
+  // The widest prompt pass every session keeps room for on its bound decode layout, from the load's decode layout
+  // `decode` (solved with none kept) and its rates: each width from two rounds' rows doubled up to one pass of the
+  // load, its sessions' bytes (seq_size), the decode layout solved with that much less device memory, never with less
+  // than the full-context sessions the load holds without it need (plan::BoundPassSessionPromise), and what a prompt of
+  // that width saves on it (plan::bound_pass_saving_ms, its own layout's publishes at the time solving it takes before
+  // any has run, the median of three: plan::publish_from_solves_ms, with the granules that layout maps past the decode
+  // layout's: plan::own_layout_vmm_ms); the widest whose prompt pays for its room over a conversation's decoded tokens,
+  // a token priced at the round decoding runs (plan::decoded_token_price, plan::choose_bound_pass_rows,
+  // DecodeLayoutAmortization::bound_pass_tokens).  0: none.  Under resource_plan_mu().
+  int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
+                             int64_t post_ctx);
+  // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded
+  // layout and its bills), the plan of passes wider than the shared buffers lowered.  False: refused, nothing kept.
+  bool keep_bound_pass_rows(int rows, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
@@ -802,6 +830,9 @@ class Engine {
   mutable vision::VisionCache vision_cache_;
   // Resolved once after model defaults, before backend open (kv_read_config.h).
   exec::KvReadConfig kv_config_;
+  // The rows every session keeps room for prompt passes on its bound decode layout (flyx_seq_layout::bound_pass_rows):
+  // the options' from the load's start, a priced width once kept (keep_bound_pass_rows); every context keeps it.
+  int kept_bound_pass_rows_ = 0;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it

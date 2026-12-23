@@ -13,10 +13,22 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <span>
+#include <vector>
 
 namespace flyx::plan {
+
+// What one publish of a prompt's own layout costs past its copies, from the times solving that layout and the decode
+// layout it returns to took, each from nothing (what the two publishes solve): half their median, so that one solve
+// slowed or sped by what else runs does not decide it.  0 without a time.
+inline double publish_from_solves_ms(std::vector<double> solves_ms) {
+  if (solves_ms.empty()) return 0.0;
+  const auto mid = solves_ms.begin() + std::ptrdiff_t(solves_ms.size() / 2);
+  std::nth_element(solves_ms.begin(), mid, solves_ms.end());
+  return std::max(0.0, *mid) / 2.0;
+}
 
 // One expert group the bound layout keeps in pageable host RAM: its layer, its bytes, the share of the layer's routed
 // pairs its experts take (the expert heat's), and the layer's routed experts a row (<= 0: unknown, priced as routed).
@@ -65,5 +77,120 @@ inline BoundPassStagePrice price_bound_pass_stage(std::span<const PageableGroupR
   p.own_layout_ms = double(p.all_bytes) / copy_bytes_per_ms + 2.0 * std::max(publish_ms, 0.0);
   return p;
 }
+
+// What a decoded token costs on a decode layout whose round plans cost `round_ms` each and give `round_tokens` tokens
+// each (plain decoding's round one; a drafter's chain the tokens its acceptance expects; 0: a round not rated): the
+// speculation chooser runs the round that gives the most tokens a millisecond, `round` (-1, and 0 ms: none rated).
+struct DecodedTokenPrice {
+  double ms = 0.0;
+  int round = -1;
+};
+inline DecodedTokenPrice decoded_token_price(std::span<const double> round_ms, std::span<const double> round_tokens) {
+  DecodedTokenPrice p;
+  double best = 0.0;
+  for (size_t i = 0; i < round_ms.size() && i < round_tokens.size(); ++i) {
+    if (!(round_ms[i] > 0.0) || !(round_tokens[i] > 0.0) || round_tokens[i] / round_ms[i] <= best) continue;
+    best = round_tokens[i] / round_ms[i];
+    p = {round_ms[i] / round_tokens[i], int(i)};
+  }
+  return p;
+}
+
+// How wide a prompt pass every session keeps room for on its bound decode layout (flyx_seq_layout::bound_pass_rows):
+// a width, what keeping it costs decoding and what a prompt of that many rows saves running on that layout.
+struct BoundPassWidthQuote {
+  int rows = 0;
+  uint64_t device_bytes = 0;  // the sessions' bytes past those of sessions that keep none
+  double token_ms = 0.0;      // a decoded token on the layout solved with that much less device memory
+  // A prompt of `rows` rows on that layout against its own: the pageable groups its own layout streams and its two
+  // publishes against the routed groups staged (BoundPassStagePrice), and what else its own layout costs
+  // (OwnLayoutExtras: its maps past the decode layout's and its move back).  nullopt: that layout does not serve such
+  // a pass (or no layout was solved without the bytes).
+  std::optional<double> saved_ms;
+};
+
+// The mapping a prompt's own layout does that a pass on the bound layout does not: the granules its walk needs past
+// the decode layout's (`own_device_need` and `decode_device_need`, walk_device_need), mapped and made accessible for
+// the pass and unmapped by the publish back, at `cycle_ms_per_granule` the three.  What the decode layout's arena
+// already maps the pass reuses; the bound pass's room stays mapped in its session.
+inline double own_layout_vmm_ms(uint64_t own_device_need, uint64_t decode_device_need, uint64_t granule_bytes,
+                                double cycle_ms_per_granule) {
+  if (granule_bytes == 0 || own_device_need <= decode_device_need) return 0.0;
+  const uint64_t past = own_device_need - decode_device_need;
+  return double(past / granule_bytes + (past % granule_bytes != 0)) * std::max(0.0, cycle_ms_per_granule);
+}
+
+// What a prompt's own layout costs past its publishes and the copies its pass streams (bound_pass_saving_ms), neither
+// of which a pass on the bound layout pays: the granules it maps past the decode layout's (own_layout_vmm_ms), and the
+// weights its publish back moves into the decode layout, as the planner prices that layout's move to decode
+// (UnifiedPlan::move_to_decode_ms).  Its move in is priced from the weights bound at the time (move_in_ms), which a
+// load pricing its room has not bound yet: left out.
+struct OwnLayoutExtras {
+  double maps_ms = 0.0;
+  double move_back_ms = 0.0;
+  double ms() const { return std::max(0.0, maps_ms) + std::max(0.0, move_back_ms); }
+};
+
+// The widest width whose prompt saves more than the room it keeps costs: `tokens` decoded tokens (those of the
+// conversation such a prompt starts, DecodeLayoutAmortization::bound_pass_tokens) of what the bytes add to a token on
+// the layout that keeps none (`base_token_ms`).  Bytes the layout leaves unused cost nothing (BoundPassSessionPromise
+// keeps a width from those its full-context sessions hold); 0: no width pays.
+inline int choose_bound_pass_rows(std::span<const BoundPassWidthQuote> quotes, double base_token_ms, int tokens) {
+  int best = 0;
+  for (const BoundPassWidthQuote& q : quotes) {
+    if (!q.saved_ms || q.rows <= best) continue;
+    const double cost = double(std::max(tokens, 0)) * std::max(0.0, q.token_ms - base_token_ms);
+    if (*q.saved_ms > cost) best = q.rows;
+  }
+  return best;
+}
+
+// What the load promises its sessions, against which the room is priced: the full-context sessions it holds without
+// the room (Scheduler::load's count) keep their K/V and arenas, the room or not.  The decode layout's budget lacks the
+// committed sessions' bills; where the layout holds every weight on the device, what it leaves past them holds more
+// sessions at full context, up to `ceiling` (the load's session limit, kDefaultSessions without one).  Where the layout
+// keeps weights off the device, that budget is the weights' (more experts would take it): the committed sessions are
+// the promise, their K/V paged in beside the weights, and their room displaces weights, which the rounds price.
+struct BoundPassSessionPromise {
+  uint64_t decode_budget = 0;  // the decode layout's device budget without the room (0: unbounded)
+  uint64_t held_bytes = 0;     // what the decode layout solved in that budget holds
+  bool holds_every_weight = false;
+  uint64_t session_bytes = 0;  // a session's device bytes at full context, its K/V included, without the room
+  uint64_t bill_bytes = 0;     // of those, what the decode budget already lacks for each committed session
+  int committed_sessions = 1;  // the sessions the load commits
+  int decode_sessions = 1;     // the sessions the decode layouts are solved for, each keeping its room
+  int ceiling = 1;             // the most sessions the load serves
+
+  // The device bytes past the weights that sessions may take: the budget the layout leaves unused and the committed
+  // sessions' bills (0 where the layout keeps weights off the device).
+  uint64_t beside_weights() const {
+    if (!holds_every_weight || decode_budget == 0) return 0;
+    const uint64_t committed = uint64_t(std::max(committed_sessions, 1));
+    const uint64_t bills = bill_bytes > UINT64_MAX / committed ? UINT64_MAX : bill_bytes * committed;
+    const uint64_t room = decode_budget > UINT64_MAX - bills ? UINT64_MAX : decode_budget + bills;
+    return room > held_bytes ? room - held_bytes : 0;
+  }
+  // The full-context sessions the load holds without the room: as many as fit beside every weight, at least the
+  // committed ones, at most `ceiling`.
+  int full_sessions() const {
+    const int committed = std::max(committed_sessions, 1);
+    if (session_bytes == 0) return committed;
+    return int(std::clamp<uint64_t>(beside_weights() / session_bytes, uint64_t(committed),
+                                    uint64_t(std::max(ceiling, committed))));
+  }
+  // The decode layout's budget where every session keeps `room` bytes: the decode sessions' rooms off it.  nullopt:
+  // nothing would be left, or the full-context sessions that fit beside every weight would no longer fit there with
+  // their rooms; unbounded where the budget is.
+  std::optional<uint64_t> budget_with_room(uint64_t room) const {
+    if (decode_budget == 0) return 0;
+    const double full = double(full_sessions());
+    if (full * double(session_bytes) <= double(beside_weights()) &&
+        full * (double(session_bytes) + double(room)) > double(beside_weights()))
+      return std::nullopt;
+    const double left = double(decode_budget) - double(std::max(decode_sessions, 1)) * double(room);
+    if (!(left >= 1.0)) return std::nullopt;
+    return uint64_t(left);
+  }
+};
 
 }  // namespace flyx::plan

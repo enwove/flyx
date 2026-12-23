@@ -315,14 +315,19 @@ using EstimateWorkForStepFn =
 using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const HandPlanShape&)>;
 
 // How many steady decode rounds each one-time move a decode layout solve weighs must pay itself back over (unit: decode
-// rounds of decode layout's width).  Each prices one choice against a per-round saving:
+// rounds of decode layout's width; bound_pass_tokens: decoded tokens).  Each prices one choice against a per-round
+// saving:
 //   expert_swap_rounds: replace an expert group the previous decode layout holds by a hotter host one (its reload
 //     against the cold reads saved each round);
 //   kv_pin_rounds: pin an indexed K/V plane rather than stage it (VMM map/unmap/access of its granules against the
 //     staging saved each round);
 //   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved);
 //   idle_state_rounds: keep an idle conversation's state on the device rather than park it (the round time of the
-//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it).
+//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it);
+//   bound_pass_tokens: keep room in every session for a prompt pass of a width on the bound decode layout (what the
+//     room adds to every decoded token against what such a prompt saves, once a conversation: its first prompt, the
+//     later ones reading the replies back; four replies of 256 tokens, a drafter's round giving more than one.
+//     Engine::priced_bound_pass_rows, no solve reads it).
 // The defaults are the planner's long-standing values.  Any value < 1 is refused (UnifiedPlan::error), never clamped.
 // decode layout and wide plans are cached per policy: one priced under a policy is never served under another.
 struct DecodeLayoutAmortization {
@@ -330,8 +335,10 @@ struct DecodeLayoutAmortization {
   int kv_pin_rounds = 256;
   int kv_switch_rounds = 64;
   int idle_state_rounds = 64;
+  int bound_pass_tokens = 1024;
   bool valid() const {
-    return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1 && idle_state_rounds >= 1;
+    return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1 && idle_state_rounds >= 1 &&
+           bound_pass_tokens >= 1;
   }
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
@@ -455,6 +462,13 @@ struct KeptDecodeRent {
   double owed_ms() const { return paid_ms + rate_ms * double(rounds); }
   bool due() const { return layout_hash != 0 && swap_ms > 0.0 && owed_ms() >= swap_ms; }
 };
+
+// What a prompt pass of `rows` rows saves running on decode layout `d` rather than on a layout of its own, at `req`'s
+// rates, heat and publish overhead (BoundPassStagePrice: every pageable group its own layout streams and its two
+// publishes, against the routed groups staged), and the round graphs its own layout's publish back drops
+// (kLayoutGraphRecaptureMs): nullopt where `d` does not serve such a pass (a weight where the pass would not read it
+// as the rounds do, or a stage too small for its routed groups).
+std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanRequest& req, int rows);
 
 class UnifiedPlanner {
  public:

@@ -287,10 +287,6 @@ struct BackendOptions {
   // copies beside its projections (else right before its experts' GEMMs).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
-  // The device memory, in MiB, a sequence keeps for the workspace of a prompt pass that runs on its bound decode layout
-  // with nothing published (flyx_seq_limits::bound_rows, the widest pass whose workspace it holds; 0: none; -1, auto:
-  // the workspace of a pass of kBoundPassAutoRows rows of the model, whatever that is in MiB).
-  int bound_pass_mb = -1;
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
   // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
   // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
@@ -555,9 +551,10 @@ struct RowBufs {
   size_t gather_buf_bytes = 0;  // paged_gather_bytes(m, pairs) deferred to build_seq's transient scratch pool
   // paged_pass_gather_bytes as a sizing decided it (-1: not yet): build_sequence carries the dry run's to the live one
   int64_t pass_ring_bytes = -1;
-  // A prompt pass on the bound decode layout (bound_pass_rows): the widest such pass, as the dry run decided it (-1:
-  // not yet; build_sequence carries it), and its workspace, which PagedPassScope carves in place of the pool's.
-  int bound_pass_rows = -1;
+  // A prompt pass on the bound decode layout (bound_pass_rows): the widest such pass, as the layout asked it and the
+  // dry run clamped it (build_sequence carries it), and its workspace, which PagedPassScope carves in place of the
+  // pool's (the pass's row buffers: flyx_seq::bound_bufs).
+  int bound_pass_rows = 0;
   uint8_t* bound_ws = nullptr;
   size_t bound_ws_bytes = 0;
   uint8_t* gathered = nullptr;  // paged_gather_bytes(m, pairs): the selected experts' copies, a projection at a time,
@@ -1329,9 +1326,10 @@ struct flyx_bmodel : ModelAllocations {
   // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   // Passes with no published plan that carved their workspace in the sequence's own memory (PagedPassScope's
-  // own_ws_: prompt passes on the bound decode layout, a calibration pass or an unaligned cut as narrow), and the
-  // workspace the sequence built last keeps with the widest such pass (bound_pass_rows), for close_model's report.
-  std::atomic<uint64_t> bound_passes{0}, bound_ws_bytes{0};
+  // own_ws_: prompt passes on the bound decode layout, a calibration pass or an unaligned cut as narrow), and the room
+  // the session built last keeps for the widest such pass (bound_pass_rows: its workspace and row buffers), for
+  // close_model's report.
+  std::atomic<uint64_t> bound_passes{0}, bound_ws_bytes{0}, bound_bufs_bytes{0};
   std::atomic<int32_t> bound_pass_rows{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
@@ -1499,6 +1497,9 @@ struct flyx_plan {
   flyx::cuda::LayerMajor owned_layer_major;
   bool pass_by_pass = false;
   bool temporary = false;
+  // flyx_program::bound: passes on a session's bound decode layout, in the row buffers the sequence keeps
+  // (flyx_seq::bound_bufs; the shared ones where it keeps none), owned_layer_major a pass-by-pass layout.
+  bool bound = false;
   void* owned_prefill_alloc = nullptr;
   size_t owned_prefill_bytes = 0;
   bool owned_prefill_in_pool = false;
@@ -1632,6 +1633,10 @@ struct flyx_seq {
   float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
   float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_blocks[c][0])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
+  // A prompt pass on the bound decode layout wider than the shared prefill buffers the sequence was built beside
+  // (pass_cap): its row buffers, own.bound_pass_rows rows, which a bound plan's passes (flyx_program::bound) run in.
+  flyx::cuda::RowBufs bound_bufs;
+  size_t bound_bufs_bytes = 0;
   struct Ckpt {
     bool valid = false;
     bool has_head = false;
@@ -2633,7 +2638,7 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
 // temporary plan (a prefill loan's own row buffers hold no layer-major banks: its passes run as one).
 inline const LayerMajor& layer_major_of(const flyx_plan* p) {
-  return p->owned_prefill_alloc ? p->owned_layer_major : p->m->layer_major;
+  return p->owned_prefill_alloc || p->bound ? p->owned_layer_major : p->m->layer_major;
 }
 inline int layer_major_rows_of(const flyx_plan* p) { return p->pass_by_pass ? 0 : layer_major_of(p).sub_rows; }
 LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMajor lm);
@@ -2664,14 +2669,10 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 // (prefill_max_workspace_bytes), a DFlash or DSpark drafter's context (its tap stage among it) and the head's
 // last row: the workspace a sequence keeps for a pass on its bound decode layout covers it (bound_pass_rows).
 size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R);
-// The rows a sequence's workspace for a pass on its bound decode layout holds under bound_pass_mb=auto: a chat turn's
-// prompt, or a short follow-up with the reply before it re-read, on every model (docs/design/weight-offload.md).
-constexpr int kBoundPassAutoRows = 128;
-// The widest prompt pass, of at most `rows` rows, whose workspace (prefill_pass_workspace_bytes) fits the
-// bound_pass_mb a sequence keeps for a pass on its bound decode layout (auto: kBoundPassAutoRows rows, the workspace
-// sized to them); 0 where the option is 0, the model has no paged runtime (its passes carve their plan's own
-// workspace) or not even one row fits.
-int bound_pass_rows(const flyx_bmodel* m, int rows);
+// The widest prompt pass a sequence keeps room for on its bound decode layout: the rows its layout asks
+// (flyx_seq_layout::bound_pass_rows), no more than one pass of the sequence takes (`max_pass_rows`); 0 where the
+// layout asks none or the model has no paged runtime (its passes carve their plan's own workspace).
+int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows);
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
 // staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs

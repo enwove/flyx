@@ -2145,6 +2145,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   p->width = prog->width;
   p->max_rows = prog->max_rows;
   p->temporary = prog->temporary != 0;
+  p->bound = prog->bound != 0;
+  if (p->bound && (prog->phase != FLYX_PHASE_PREFILL || p->temporary || prog->order != FLYX_PROGRAM_ORDER_PASS_BY_PASS))
+    return fail("lower: a bound plan is a pass-by-pass prefill plan of no buffers of its own");
   p->pass_by_pass = prog->order == FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
   std::map<std::string, int> used;
@@ -2246,7 +2249,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (owns_prefill_buffers(*prog)) {
+    if (p->bound) {
+      // Its passes run in their sequence's own row buffers (flyx_seq::bound_bufs, laid out as one pass), or the shared
+      // ones where the sequence keeps none: neither are this plan's, nor counted among prefill_plans.
+      p->owned_layer_major = LayerMajor{};
+    } else if (owns_prefill_buffers(*prog)) {
       p->owned_layer_major = explicit_layout;
       p->owned_layer_major.pass_rings = true;
       if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
@@ -2300,7 +2307,8 @@ void plan_free(flyx_plan* p) {
       if (const auto at = widths.find(width); at != widths.end()) widths.erase(at);
     }
     free_prefill_buffers(p->m, p);
-  } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
+  } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m && !p->bound) {
+    // The buffers keep its rows until a narrower plan is lowered (a bound plan's passes run in their sequences').
     std::lock_guard lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
       p->m->prefill_plans.erase(it);

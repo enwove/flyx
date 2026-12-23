@@ -4987,36 +4987,17 @@ void bound_pass_workspace() {
     context_widest = context_widest || context > layers;
   }
   require(context_widest, "the drafter's context carves more than the layers at some width");
-  // The rows a sequence offers fit what it keeps, one more does not, and at some size the layers alone would have
-  // offered more.
-  bool layers_alone_wider = false;
-  for (const int mb : {2, 4, 8, 16, 32, 64}) {
-    BackendOptions o;
-    o.bound_pass_mb = mb;
-    flyx_bmodel sized(o);
-    describe(sized);
-    sized.paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {},
-                                              /*register_audit=*/false));
-    const size_t room = size_t(mb) << 20;
-    const int rows = bound_pass_rows(&sized, 1024);
-    require(rows > 0 && prefill_pass_workspace_bytes(&sized, rows) <= room, "the bound pass rows fit bound_pass_mb");
-    require(rows == 1024 || prefill_pass_workspace_bytes(&sized, rows + 1) > room, "and are the widest that do");
-    layers_alone_wider =
-        layers_alone_wider || (rows < 1024 && prefill_max_workspace_bytes(&sized, rows + 1, 0) <= room);
-  }
-  require(layers_alone_wider, "the layers' carve alone would offer a wider pass at some bound_pass_mb");
-  // The default, auto: a pass of kBoundPassAutoRows rows (fewer where the sequence takes fewer), its workspace sized to
-  // them on each model, and a whole option string names it.
+  // The rows a sequence keeps room for are the ones its layout asks, no more than one pass of it takes, and none
+  // without a paged runtime or where none are asked.
   BackendOptions o;
-  std::string err;
-  require(o.bound_pass_mb == -1 && parse_options("bound_pass_mb=auto", &o, &err) && o.bound_pass_mb == -1,
-          "bound_pass_mb defaults to auto, and takes it by name");
   flyx_bmodel sized(o);
   describe(sized);
+  require(bound_pass_rows(&sized, 1024, 4096) == 0, "no paged runtime: no room kept");
   sized.paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {},
                                             /*register_audit=*/false));
-  require(bound_pass_rows(&sized, 1024) == kBoundPassAutoRows && bound_pass_rows(&sized, 40) == 40,
-          "auto: a pass of kBoundPassAutoRows rows, or the sequence's widest below it");
+  require(bound_pass_rows(&sized, 1024, 4096) == 1024 && bound_pass_rows(&sized, 1024, 300) == 300 &&
+              bound_pass_rows(&sized, 0, 4096) == 0,
+          "the layout's rows, no wider than a pass of the sequence, none where it asks none");
 }
 
 // prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass

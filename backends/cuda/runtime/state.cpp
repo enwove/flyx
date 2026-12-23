@@ -1320,18 +1320,9 @@ size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R) {
                                                 m->need.moe_experts, nullptr, nullptr));
 }
 
-int bound_pass_rows(const flyx_bmodel* m, int rows) {
-  if (m->opt.bound_pass_mb == 0 || !m->paged || rows <= 0) return 0;
-  if (m->opt.bound_pass_mb < 0) return std::min(rows, kBoundPassAutoRows);
-  const size_t room = size_t(m->opt.bound_pass_mb) << 20;
-  // The workspace grows with the rows: the widest that fits, by bisection.
-  int lo = 0, hi = rows;
-  while (lo < hi) {
-    const int mid = lo + (hi - lo + 1) / 2;
-    if (prefill_pass_workspace_bytes(m, mid) <= room) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
+int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows) {
+  if (!m->paged || asked <= 0 || max_pass_rows <= 0) return 0;
+  return std::min(asked, max_pass_rows);
 }
 
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
@@ -2295,7 +2286,9 @@ bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* 
   if (!layout || !m) return false;
   if (layout->n_device_positions < 0 || layout->n_copy_host < 0) return false;
   if (!paged::paged_kv_mode_known(layout->paged_kv)) return false;  // ABI 113: no such FLYX_PAGED_KV_*
+  if (layout->bound_pass_rows < 0) return false;
   s->paged_kv_mode = layout->paged_kv;
+  s->own.bound_pass_rows = layout->bound_pass_rows;  // build_seq clamps it to the passes the sequence takes
   const int t_kv = target_kv_count(m);
   s->device_positions_per_cache.clear();
   if (layout->n_device_positions > 0) {
@@ -4297,20 +4290,39 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
+  // A prompt pass on the bound decode layout (seq_limits' bound_rows), as wide as the layout asks and one pass of the
+  // sequence takes: its pass ring covers it too.
+  s->own.bound_pass_rows = bound_pass_rows(m, s->own.bound_pass_rows, s->max_pass_rows);
   if (s->own.pass_ring_bytes < 0)
-    s->own.pass_ring_bytes = int64_t(paged_pass_gather_bytes(m, std::max(s->pass_cap, s->rows_cap)));
+    s->own.pass_ring_bytes =
+        int64_t(paged_pass_gather_bytes(m, std::max({s->pass_cap, s->rows_cap, s->own.bound_pass_rows})));
   m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
   const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
   if (pass_ring_b > 0) s->pass_count_host = s->pinned_alloc<int>(1);
-  // A prompt pass on the bound decode layout (seq_limits' bound_rows) carves its workspace here, beside everything a
-  // pass reads (PagedPassScope's own_ws_): nothing is mapped for it, and the sequence's bytes count it.
-  if (s->own.bound_pass_rows < 0) s->own.bound_pass_rows = bound_pass_rows(m, std::min(s->pass_cap, s->max_pass_rows));
+  // Its workspace is carved here, beside everything a pass reads (PagedPassScope's own_ws_), and where the pass is
+  // wider than the shared prefill buffers (pass_cap) its row buffers too, laid out as a temporary plan's of one pass
+  // (with the pass rings max_pass_rows counts on): nothing is mapped for either, and the sequence's bytes count both.
   if (s->own.bound_pass_rows > 0) {
     s->own.bound_ws_bytes = align256(prefill_pass_workspace_bytes(m, s->own.bound_pass_rows));
     s->own.bound_ws = s->alloc<uint8_t>(s->own.bound_ws_bytes);
+    if (s->own.bound_pass_rows > s->pass_cap) {
+      LayerMajor one_pass;
+      one_pass.pass_rings = true;
+      s->bound_bufs_bytes = prefill_carried_bytes(m, s->own.bound_pass_rows, one_pass, nullptr);
+      uint8_t* const base = s->alloc<uint8_t>(s->bound_bufs_bytes);
+      size_t off = 0;
+      carve_prefill(m, s->own.bound_pass_rows, &one_pass, &s->bound_bufs, [&](size_t bytes) {
+        void* q = bytes ? base + off : nullptr;
+        off += align256(bytes);
+        return q;
+      });
+    }
   }
-  m->bound_ws_bytes.store(s->own.bound_ws_bytes, std::memory_order_relaxed);
-  m->bound_pass_rows.store(std::max(s->own.bound_pass_rows, 0), std::memory_order_relaxed);
+  if (!s->dry && s->own.bound_pass_rows > 0) {  // a session's room (not seq_size's quote, nor a scratch sequence)
+    m->bound_ws_bytes.store(s->own.bound_ws_bytes, std::memory_order_relaxed);
+    m->bound_bufs_bytes.store(s->bound_bufs_bytes, std::memory_order_relaxed);
+    m->bound_pass_rows.store(s->own.bound_pass_rows, std::memory_order_relaxed);
+  }
   const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));
