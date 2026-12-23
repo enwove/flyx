@@ -1921,6 +1921,9 @@ __global__ void __launch_bounds__(256)
 // head; grid (rows, nkv, the scratch's slices), block 32 * kDeltaWarps (warps in order).  strata_finish: the copy's
 // attention combined, the slices' changes in order, rotated back, normalized, gated; grid (rows, nh), block HD.
 constexpr int kDeltaWarps = 2;
+// The blocks of strata_delta a multiprocessor holds: six, or four where a thread's 2 G HD / 32 accumulators pass 96
+// (G = 8 at head dim 256, 16 at 128), so that they stay in registers.
+constexpr int delta_min_blocks(int hd, int g) { return 2 * g * (hd / 32) > 96 ? 4 : 12 / kDeltaWarps; }
 
 // Where strata_delta reads a pair's codes and grids: positions from `from` on (a multiple of 32) in a device buffer
 // addressed by position as the home is (a copy in host memory: its last chunk in the copy ring,
@@ -2101,7 +2104,7 @@ __device__ __forceinline__ void nvfp4_unpack_dpl(uint32_t codes, uint8_t bs, int
 }
 
 template <int HD, int G, kv_storage::KvFormat FMT>
-__global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
+__global__ void __launch_bounds__(32 * kDeltaWarps, delta_min_blocks(HD, G))
     k_strata_delta(const float* __restrict__ q, const float* __restrict__ qr, KvRef kv, int nh, int nkv, float scale,
                    const DevParams* P, const DevParams* P_hot,
                    const float* __restrict__ part, int slots, int used_cap, const int* __restrict__ sel,
