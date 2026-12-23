@@ -776,3 +776,15 @@ types = ["Q4_K", "Q5_K"]
 n = 4096
 k = 6656
 min_rows = 589
+
+# Qwen4-35B-A3B UD-IQ3_XXS's Q6_K matrices decoded once a pass, from the row count they were ahead at every larger
+# width measured (`cuda_bench passtiles Q6_K` on the shape below, 2026-12-23, RTX 5080 16 GB (350 W), driver
+# 580.178.04, CUDA 13.5.79, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - GDN q|k|v|gate (12288 x 2048), from 129 rows: Q6_K 128 94.8 / 108.3, 192 163.8 / 144.6, 1024 628.1 / 439.2,
+#   8192 4466.8 / 3042.5.
+[[blocks_decode_once]]
+types = ["Q6_K"]
+n = 12288
+k = 2048
+min_rows = 129
