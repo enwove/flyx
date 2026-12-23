@@ -204,6 +204,7 @@ class KvCache {
 
   // Exact non-overlapping physical slot spans touched by `step` ([read_lo, pos_end) read, [pos_begin, pos_end) written),
   // honoring sink, ring_pad, and KvRef::slot_of wrapping without double-counting when the step spans >= ring period.
+  // A request whose prompt's passes share its bind (ManifestRequest::prompt_begin) reads from its prompt's first row.
   std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step) const {
     const int64_t slots = total_slots(req);
     if (slots <= 0 || step.pos_end <= 0) return {};
@@ -238,7 +239,8 @@ class KvCache {
 
     const uint64_t rb = row_bytes(req);
     if (rb == 0) return {};
-    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, pos_begin - window + 1) : 0;
+    const int64_t first_read = req.prompt_begin >= 0 ? std::min(pos_begin, req.prompt_begin) : pos_begin;
+    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, first_read - window + 1) : 0;
 
     if (!is_ring(req)) {
       const int64_t seen = std::min<int64_t>(pos_end, slots);

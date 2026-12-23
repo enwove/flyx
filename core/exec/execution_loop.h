@@ -175,8 +175,9 @@ class UnifiedExecutionLoop {
   // layout of the heat and prices the prompt left (UnifiedPlanner::keep_decode_layout), so the rounds after it take
   // the steady fast path.  std::nullopt with nothing published where it does not (a full prepare_step then).
   std::optional<PreparedExecution> try_bound_decode_launch(const plan::WorkBatch& work);
+  // `split`: the solve's, `pass` one of its passes; its passes of the split's width share binds (PlanAllocator).
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
-                                         const plan::PrefillPass& pass);
+                                         const plan::PrefillPass& pass, const plan::PrefillPassSplit& split);
 
   // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);

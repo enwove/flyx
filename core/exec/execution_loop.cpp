@@ -70,6 +70,14 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   return areq;
 }
 
+// A pass of its split's width shares the bind of its prompt's passes (PlanAllocator); a narrower one (ending at a cut,
+// or the prompt's last) binds its own manifest.
+void share_prompt_bind(const plan::PrefillPassSplit& split, int rows, AllocateRequest* req) {
+  if (rows != split.width()) return;
+  req->prompt_begin = split.inputs().begin;
+  req->prompt_end = split.inputs().end;
+}
+
 // Copy only the scalar fields read by UnifiedPlanner::active_decode() and PlanAllocator::try_active_decode(),
 // avoiding hash-set and layer-vector copies on steady decode rounds.
 plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnapshot& src) {
@@ -550,6 +558,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
   auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, preq.build_manifest);
   areq.pass_shape = out.bound_shape;
+  if (out.passes) share_prompt_bind(*out.passes, out.passes->first().rows, &areq);
   const double t_alloc0 = os::now_ms();
   out.allocated = ctx_.allocator->prepare(areq);
   out.allocate_ms = std::max(0.0, os::now_ms() - t_alloc0);
@@ -618,9 +627,10 @@ void UnifiedExecutionLoop::reply_ended() {
 
 PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
                                                              const plan::UnifiedPlan& solved,
-                                                             const plan::PrefillPass& pass) {
+                                                             const plan::PrefillPass& pass,
+                                                             const plan::PrefillPassSplit& split) {
   if (!bound() || !solved.ok || solved.phase != 0 || work.is_decode_round || pass.rows != work.rows ||
-      pass.pos != work.pos_begin) {
+      pass.pos != work.pos_begin || pass.pos < split.inputs().begin || split.inputs().end < pass.end()) {
     PreparedExecution out;
     out.failure = PrepareFailure::rejected;
     out.error = "prefill pass does not match its bound work or plan";
@@ -634,6 +644,7 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   auto req = allocate_request(ctx_, &bound_model_, &solved, work, state,
                               manifest_builder(ctx_, bound_model_.session.kv_geometry));
   req.pass_shape = plan::prefill_pass_shape(pass);
+  share_prompt_bind(split, pass.rows, &req);
   return ctx_.allocator->prepare(req);
 }
 
