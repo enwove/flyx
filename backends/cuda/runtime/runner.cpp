@@ -9,7 +9,6 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
-#include <bit>
 #include <climits>
 #include <condition_variable>
 #include <cstddef>
@@ -220,25 +219,25 @@ void unpin_checkpoint_block(flyx_seq* s, flyx_seq::CkpBlock& b) {
 
 // Checkpoint slot c's `block` with room for a checkpoint at `pos`; false where it has none and gets none now: the
 // driver pins no more host memory, or making room would wait and the caller does not (may_wait).  A checkpoint there
-// holds no more of a window than its positions, so a block is pinned for those, to a power of two: a short
-// conversation pins what it holds, not every layer's window.  The block the slot gives up holds the checkpoint the one
-// at pos replaces; it joins the sequence's spares (flyx_seq::ckp_spare), and the slot takes the narrowest spare with
-// room, or a new block (pick_checkpoint_block).  Unpinning waits for the whole device, every stream's work queued
+// holds no more of a window than its positions, so a block is pinned for the positions checkpoint_block_positions
+// gives (every one, or pos to a power of two).  The block the slot gives up holds the checkpoint the one at pos
+// replaces; it joins the sequence's spares (flyx_seq::ckp_spare), and the slot takes the narrowest spare with room, or
+// a new block (pick_checkpoint_block).  Unpinning waits for the whole device, every stream's work queued
 // (cudaFreeHost), so blocks are unpinned only where they would pass what dry_host_bytes counts of them, and only by a
 // caller that waits anyway.  Every copy of a checkpoint goes on the session's stream, so a spare taken again holds no
 // copy but those queued before the next.
 bool ensure_checkpoint_block(flyx_seq* s, int c, size_t block, int pos, bool may_wait) {
-  constexpr unsigned kLeastPositions = 256;
   if (checkpoint_block_ready(s, c, block, pos)) return true;
   const size_t blocks = checkpoint_blocks(s);
   s->ckp_blocks[c].resize(blocks);
   s->ckp_spare.resize(blocks);
   std::vector<flyx_seq::CkpBlock>& spare = s->ckp_spare[block];
   flyx_seq::CkpBlock& own = s->ckp_blocks[c][block];
-  const int positions = int(std::min(std::bit_ceil(std::max(unsigned(pos), kLeastPositions)), 1u << 30));
-  const size_t bytes = checkpoint_block_bytes(s, c, block, positions);
+  const size_t whole = checkpoint_block_bytes(s, c, block, INT_MAX);
+  const int positions = checkpoint_block_positions(pos, checkpoint_block_bytes(s, c, block, 0), whole);
+  const size_t bytes = positions == INT_MAX ? whole : checkpoint_block_bytes(s, c, block, positions);
   flyx_seq::CkpBlock got;
-  got.positions = bytes == checkpoint_block_bytes(s, c, block, INT_MAX) ? INT_MAX : positions;
+  got.positions = bytes == whole ? INT_MAX : positions;
   BlockPick pick;
   if (bytes > 0) {
     std::vector<int> fits;

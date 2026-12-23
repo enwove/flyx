@@ -8,7 +8,8 @@
 // MTP layer's entries (a position behind the sequence's) as a sliding-window layer's rows.  The pass ring a pass wider
 // than a sliding-window layer's ring room writes and reads through: its slots for any window and pass, its copies'
 // runs, the plan's layout of them, and on the ring model that every row of a wide pass finds its window there and the
-// session's ring ends as narrow passes leave it, with the session's ring no larger.
+// session's ring ends as narrow passes leave it, with the session's ring no larger.  The page-locked blocks the copies
+// go to: when they are made beside rounds, which one a checkpoint slot takes, and for how many positions.
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "tests/common/check.h"
@@ -21,6 +22,7 @@
 namespace {
 
 using flyx::cuda::BlockPick;
+using flyx::cuda::checkpoint_block_positions;
 using flyx::cuda::late_blocks_due;
 using flyx::cuda::pick_checkpoint_block;
 using flyx::cuda::pass_ring_layout;
@@ -513,6 +515,27 @@ void checkpoint_block_picks() {
   check(own.pin && !own.unpin_spares && own.unpin_own, "  then the slot's own narrower block");
 }
 
+// The positions a checkpoint slot's block is made for (checkpoint_block_positions), from what it holds at no position
+// and at every one: every position where the windows add no more than an eighth, so that the block pinned before a
+// sequence's first prompt serves a prompt of any length; else the checkpoint's position to a power of two, from 256.
+void checkpoint_block_sizes() {
+  constexpr size_t kStates = size_t{64} << 20;  // the recurrent states, at every position
+  check(checkpoint_block_positions(0, kStates, kStates) == INT_MAX, "recurrent states alone: every position");
+  check(checkpoint_block_positions(0, kStates, kStates + kStates / 8) == INT_MAX,
+        "  windows of an eighth of them: every position, from a checkpoint at 0");
+  check(checkpoint_block_positions(1000, kStates, kStates + kStates / 8 + 1) == 1024,
+        "  a byte more: the checkpoint's position to a power of two");
+  check(checkpoint_block_positions(0, 100, 112) == INT_MAX && checkpoint_block_positions(0, 100, 113) == 256,
+        "  an eighth rounded down");
+  check(checkpoint_block_positions(0, kStates, 2 * kStates) == 256 && checkpoint_block_positions(255, 0, 1) == 256 &&
+            checkpoint_block_positions(256, 0, 1) == 256 && checkpoint_block_positions(257, 0, 1) == 512,
+        "  at least 256 positions");
+  check(checkpoint_block_positions(262144, 0, 1) == 262144 && checkpoint_block_positions(262145, 0, 1) == 524288 &&
+            checkpoint_block_positions(INT_MAX - 1, 0, 1) == 1 << 30,
+        "  a power of two, at most 2^30");
+  check(checkpoint_block_positions(5000, 0, 0) == INT_MAX, "  a block that holds nothing: every position");
+}
+
 int main() {
   constexpr size_t gran = 2097152, spill = 78592;
   for (size_t arena : {gran - spill, gran - spill + 1, gran}) {
@@ -532,5 +555,6 @@ int main() {
   copies();
   late_blocks();
   checkpoint_block_picks();
+  checkpoint_block_sizes();
   return flyx::test::finish("window_ring_test");
 }
