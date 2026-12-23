@@ -4085,16 +4085,19 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         rel_attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, q_dim);
       } else {
         const bool direct_kv = s->reads_direct(kb, R, ps.round);
+        const KvRef& kv_read = (kb.vk && !direct_kv) ? kb.staged() : kb.ref();
         q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
                    o_reads_q8 && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) &&
-                   ko.attention != kAttnSplit && ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
+                   ko.attention != kAttnSplit && kv_read.fp8();
         if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
         // A prompt pass far into a global layer lends its rows' softmax state to the far key tiles' kernel (option
-        // attn_far_tiles).
+        // attn_far_tiles), on FP8 tensor cores under option flash_fp8 where the load keeps its K/V on the device, the
+        // same for every session of it: their windowed passes would take those keys in binary16.
         RelWindow lent;
-        if (!ps.round && rv.b.attn_state && rel_far_pass(L, s->position, R, a.rel_extent, a.window))
+        lent.far_e4m3 = ko.flash_fp8 && kv_read.fp8() && s->kv_on_device();
+        if (!ps.round && rv.b.attn_state && rel_far_pass(L, s->position, R, a.rel_extent, a.window, lent.far_e4m3))
           lent.far_state = rv.b.attn_state;
-        rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink,
+        rel_attention(rv.b.qbuf, rv.b.rel_q, kv_read, a.rel_bias, rv.b.sink,
                       nh, rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,
                       split || q8_out || q8_flash ? nullptr : rv.b.act, q_dim, rv.b.part,
                       ps.round ? kRoundSplits : kPrefillSplits, L, 0, lent, q8_out || q8_flash);

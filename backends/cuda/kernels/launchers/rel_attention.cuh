@@ -48,14 +48,19 @@ struct RelWindow {
   bool first = true, last = true;
   // A prompt pass without key windows (state null) whose rows have keys beyond the bias extent: room for the rows'
   // softmax state, [rows][nh][kFlashStateFloats(hd)], with which the far key tiles run on a kernel of their own
-  // (option attn_far_tiles; rel_far_pass says which passes gain).  Null: every tile on one kernel.  The same bits.
+  // (option attn_far_tiles; rel_far_pass says which passes take it).  Null: every tile on one kernel.  The same bits
+  // unless far_e4m3.
   float* far_state = nullptr;
+  // The far key tiles on FP8 tensor cores (an FP8 cache under option flash_fp8 in a load that keeps its K/V on the
+  // device, flyx_seq::kv_on_device): each row's own far keys in e4m3 whatever pass the row is in, so other bits.
+  bool far_e4m3 = false;
 };
 // Whether a prompt pass of `rows` rows from `position` takes the far kernel on the launch's GPU: its rows times the
 // keys its last row has beyond the bias extent are the launch's attn_far_pairs or more (KernelOptions: the pairs
-// from which the second launch pays on that GPU, its own table's; 0: no pass does).  A group of 16 rows without far
-// keys takes no part in it.
-bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window);
+// from which the second launch pays on that GPU, its own table's; 0: no pass does).  With the far tiles in e4m3
+// (RelWindow::far_e4m3) every pass whose last row has a far key does, so that no row's keys take the binary16
+// tiles in one pass and e4m3 in another (gate 4).  A group of 16 rows without far keys takes no part in it.
+bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window, bool e4m3);
 // k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
 // rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
 constexpr int kAttnRelMaxSplits = 48;

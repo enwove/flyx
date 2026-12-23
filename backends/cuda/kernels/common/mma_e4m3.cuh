@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What prompt attention on FP8 tensor cores computes with (KernelOptions::flash_fp8: k_flash_gqa_fp8): the product,
-// the roundings to e4m3 and the bounds that keep binary16 sums finite.
+// What the prompt attention kernels on FP8 tensor cores share (KernelOptions::flash_fp8: k_flash_gqa_fp8 and
+// k_rel_flash_prefill_far_fp8): the product, the roundings to e4m3 and the bounds that keep binary16 sums finite.
 #pragma once
 
 #include <cuda_fp8.h>

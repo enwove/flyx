@@ -107,9 +107,12 @@ inline double log_pos_scale(int pos, int floor_n, double alpha) {
 // K, V are [n_keys, n_kv, hd] (indexed by absolute position 0..q_pos).  rel_bias is [rel_extent, d_rel].
 // Distance d = q_pos - j in [0, rel_extent) adds dot(rel_bias[d], r); d >= rel_extent adds 0.
 // Virtual sink has logit 0 after subtracting `sink` from every key logit.
+// q_far (optional): the query the keys before far_keys take instead, as the far key tiles' kernel on FP8 tensor cores
+// rounds it; far_weighed (optional, [hd]): those keys' share of the output's p |v|, the scale of their P's rounding.
 inline void attend_rel(const double* q, const double* r, const double* K, const double* V, const double* rel_bias,
                        double sink, int q_pos, int window, int n_kv, int hd, int d_rel, int rel_extent, int kv_head,
-                       double scale, double* out) {
+                       double scale, double* out, const double* q_far = nullptr, int far_keys = 0,
+                       double* far_weighed = nullptr) {
   const int j0 = (window > 0 && q_pos - window + 1 > 0) ? (q_pos - window + 1) : 0;
   const int n = q_pos - j0 + 1;
   std::vector<double> btab(static_cast<size_t>(rel_extent) + 1, 0.0);
@@ -124,8 +127,9 @@ inline void attend_rel(const double* q, const double* r, const double* K, const 
   for (int t = 0; t < n; ++t) {
     const int j = j0 + t;
     const double* k = K + (size_t(j) * size_t(n_kv) + size_t(kv_head)) * size_t(hd);
+    const double* qj = q_far && j < far_keys ? q_far : q;
     double dot = 0.0;
-    for (int i = 0; i < hd; ++i) dot += q[i] * k[i];
+    for (int i = 0; i < hd; ++i) dot += qj[i] * k[i];
     const int dist = q_pos - j;
     const double b = (dist >= 0 && dist < rel_extent) ? btab[size_t(dist)] : 0.0;
     s[size_t(t)] = dot * scale + b - sink;
@@ -134,11 +138,15 @@ inline void attend_rel(const double* q, const double* r, const double* K, const 
   double sum = std::exp(0.0 - mx);
   for (int t = 0; t < n; ++t) sum += (s[size_t(t)] = std::exp(s[size_t(t)] - mx));
   for (int i = 0; i < hd; ++i) out[i] = 0.0;
+  if (far_weighed)
+    for (int i = 0; i < hd; ++i) far_weighed[i] = 0.0;
   for (int t = 0; t < n; ++t) {
     const int j = j0 + t;
     const double* v = V + (size_t(j) * size_t(n_kv) + size_t(kv_head)) * size_t(hd);
     const double p = s[size_t(t)] / sum;
     for (int i = 0; i < hd; ++i) out[i] += p * v[i];
+    if (far_weighed && j < far_keys)
+      for (int i = 0; i < hd; ++i) far_weighed[i] += p * std::fabs(v[i]);
   }
 }
 

@@ -129,7 +129,8 @@ struct KernelOptions {
                               // bits: every pass of a session takes the same
   bool flash_fp8 = false;     // ... over an FP8 cache at those head dims on FP8 tensor cores, q and p rounded to e4m3
                               // and the sums in binary16 (k_flash_gqa_fp8: twice the products a cycle of binary16
-                              // inputs).  Other bits; the backend keeps it to GPUs and code of sm_89 and later
+                              // inputs; Inkling-2's far key tiles, k_rel_flash_prefill_far_fp8, with attn_far_tiles).
+                              // Other bits; the backend keeps it to GPUs and code of sm_89 and later
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
   bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
                               // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'
@@ -258,10 +259,13 @@ struct KernelOptions {
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
-                                   // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
+                                   // (12 warps a block), its softmax state handed to the other (RelWindow::far_state);
+                                   // under flash_fp8 in a load that keeps an FP8 cache on the device, in e4m3, other
+                                   // bits (RelWindow::far_e4m3)
   int attn_far_pairs = 0;          // ... in the passes whose rows times the keys their last row has beyond the bias
-                                   // extent number this many or more (rel_far_pass); 0: in no pass.  The backend: the
-                                   // GPU's own table's (gemm_tuning_attn_far) unless option attn_far_pairs says
+                                   // extent number this many or more (rel_far_pass); 0: in no pass.  In e4m3 every
+                                   // pass with a far key takes them, whatever this says.  The backend: the GPU's own
+                                   // table's (gemm_tuning_attn_far) unless option attn_far_pairs says
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, at head dim 128 a low-bit copy of
                                    // up to 16 words on either grid): a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
