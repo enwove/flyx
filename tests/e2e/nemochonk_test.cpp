@@ -1,10 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk (Mistral 5) end to end against the float64 reference (python/reference/flyx_ref/nemochonk.py), design
-// 10.4: both flavours of tests/e2e/make_nemochonk.py's tiny model, each on its three file sets (F32 with the MTP layer
-// inside; BF16 and ggml-org's MXFP4 types, each with its mtp-*.gguf beside), against golden_nemochonk_<flavour>.json.
-// The golden holds the reference twice over: as float64 computes it (reference64, the cases' tokens and rounds) and,
-// for each file set, as the engine computes that set (its "engine" copy: 8-bit inputs for the weights the set stores
-// in GGML blocks, binary16 index keys), which cpu_ref computes exactly.  One function an area:
+// NemoChonk (Mistral 5) end to end against the float64 reference (python/reference/flyx_ref/nemochonk.py): both
+// flavours of tests/e2e/make_nemochonk.py's tiny model, each on its three file sets (F32 with the MTP layer inside;
+// BF16 and ggml-org's MXFP4 types, each with its mtp-*.gguf beside), against golden_nemochonk_<flavour>.json.  The
+// golden holds the reference twice over: as float64 computes it (reference64, the cases' tokens and rounds) and, for
+// each file set, as the engine computes that set (its "engine" copy: 8-bit inputs for the weights the set stores in
+// GGML blocks, binary16 index keys), which cpu_ref computes exactly.  One function an area:
 //   test_logits    every logits entry's rows, from prompt passes of 1, 5, 16 and 32 rows and from plain rounds: within
 //                  5e-6 of the set's engine copy and bit-equal to one another on cpu_ref; within max(4 coarse_max_abs,
 //                  1e-3 max|reference64|) of reference64 (beside what the set's 8-bit inputs alone move, where that is

@@ -387,8 +387,8 @@ add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
 # TIMEOUT: minutes of numpy on every core, half an hour on a busy machine.
 set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny TIMEOUT 3600)
-# NemoChonk end to end (design 10.4): both flavours on every file set of the fixture against the float64 goldens; the
-# reference backend here, CUDA's cases as their arguments say.
+# NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
+# backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
 add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
 add_test(NAME nemochonk_cpu_ref COMMAND nemochonk_e2e_test ${nemochonk_assets})

@@ -281,8 +281,8 @@ int main() {
   }
   close_model(bm);
 
-  // The side-writer rule (design 5.9): an HC READ with has_side between the MoE and its layer's mixer, or leading
-  // that mixer; an MTP layer's MoE, its MTP block's has_side.
+  // The side-writer rule (abi_checks.h's kRoutedFromSide): an HC READ with has_side between the MoE and its layer's
+  // mixer, or leading that mixer; an MTP layer's MoE, its MTP block's has_side.
   using B = std::vector<flyx_block>;
   const std::string none = ac::kRoutedFromSide;
   const flyx_block E = kind(FLYX_BLOCK_EMBED), X = hc(FLYX_HC_EXPAND), Rs = hc(FLYX_HC_READ, 1),

@@ -1128,14 +1128,14 @@ void nemochonk_shaped_layers() {
   }
 }
 
-// NemoChonk's description as weight_layers() reads it, in design 5.9's order: embed, HC EXPAND, the blocks M-, *E, ME,
-// M (each its READ, mixer, WRITE and, with an FFN, the FFN's READ, body and WRITE; an MoE's shared MLP after them; the
-// READ of a block with experts with side rows, its MoE routed from them), the head's READ (no norm), the head, then the
-// MTP drafter (its attention, its MoE and the MLP beside it, the MTP block); and its prefill program (every target block
-// but the beside MLPs, the head on the last row, the MTP's context).  Each READ and WRITE weight is a tensor of 2^k bytes
-// of its own (k >= 10), so a sum of them names the set; the fields READ and WRITE do not read (a READ's side read
-// without has_side, its retention; a WRITE's norm) name one weight of 1 byte; the bodies and the head read none (weight
-// 0, every zeroed field's, has no tensor).
+// NemoChonk's description as weight_layers() reads it, in models/nemochonk/'s order (a WRITE right after its body):
+// embed, HC EXPAND, the blocks M-, *E, ME, M (each its READ, mixer, WRITE and, with an FFN, the FFN's READ, body and
+// WRITE; an MoE's shared MLP after them; the READ of a block with experts with side rows, its MoE routed from them),
+// the head's READ (no norm), the head, then the MTP drafter (its attention, its MoE and the MLP beside it, the MTP
+// block); and its prefill program (every target block but the beside MLPs, the head on the last row, the MTP's
+// context).  Each READ and WRITE weight is a tensor of 2^k bytes of its own (k >= 10), so a sum of them names the set;
+// the fields READ and WRITE do not read (a READ's side read without has_side, its retention; a WRITE's norm) name one
+// weight of 1 byte; the bodies and the head read none (weight 0, every zeroed field's, has no tensor).
 struct NemoDesc {
   std::vector<flyx_block> blocks;
   std::vector<char> draft;

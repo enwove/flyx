@@ -467,8 +467,8 @@ static void dsa_tree_scores(int D, int Q, int prec) {
   for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_tree, d_w, tproj, p, tscores}) CK(cudaFree(ptr));
 }
 
-// DSA's index (design 5.4, ABI 142): the query input's LayerNorm, the key write and the scores (above), at NemoChonk's
-// indexer widths (4 and 8 heads of 128) and others of every lane layout (96: not contiguous, 32 and 256).
+// DSA's index (ABI 142's index_mode DSA): the query input's LayerNorm, the key write and the scores (above), at
+// NemoChonk's indexer widths (4 and 8 heads of 128) and others of every lane layout (96: not contiguous, 32 and 256).
 void test_dsa_index() {
   std::printf("dsa_index\n");
   dsa_query_layernorm();
@@ -697,10 +697,10 @@ static std::vector<int> dsa_upto(int p) {
   return all;
 }
 
-// NemoChonk's attention without its indexer (design 5.4): 16 and 32 query heads over one K/V head of 256, no rotary,
-// scale 1/16, binary16 K/V, through attention() as attn_layer runs it (a round: one binary16 part at G > 4; a pass of
-// more rows than a round's: the tensor-core flash kernels), rows 1, 4, 16, 37 and 300 after 240 positions against
-// ops::attend.  A round's rows each alone give the same bits (R); a pass split in two passes the same bits (K).
+// NemoChonk's attention without its indexer: 16 and 32 query heads over one K/V head of 256, no rotary, scale 1/16,
+// binary16 K/V, through attention() as attn_layer runs it (a round: one binary16 part at G > 4; a pass of more rows
+// than a round's: the tensor-core flash kernels), rows 1, 4, 16, 37 and 300 after 240 positions against ops::attend.  A
+// round's rows each alone give the same bits (R); a pass split in two passes the same bits (K).
 void test_attention_mqa256() {
   std::printf("attention_mqa256\n");
   constexpr int hd = 256, nkv = 1, ctx = 240, kMaxRows = 300;
@@ -755,10 +755,10 @@ void test_attention_mqa256() {
   }
 }
 
-// A DSA layer's rows (design 5.4) at NemoChonk's attention: nh query heads over one K/V head of 256 (binary16, every
-// position), an indexer of Q heads of 128 keeping `keep`, the prefix's index keys (binary16) straight into the cache;
-// the rows' indexer queries ([rows][(Q + 1) 128], their key part NaN: a DSA row's key is read apart), head weights
-// [rows][ldw], projected keys [rows][ldk] (index_k's rows in w_in, as attn_layer reads them) and attention queries.
+// A DSA layer's rows at NemoChonk's attention: nh query heads over one K/V head of 256 (binary16, every position), an
+// indexer of Q heads of 128 keeping `keep`, the prefix's index keys (binary16) straight into the cache; the rows'
+// indexer queries ([rows][(Q + 1) 128], their key part NaN: a DSA row's key is read apart), head weights [rows][ldw],
+// projected keys [rows][ldk] (index_k's rows in w_in, as attn_layer reads them) and attention queries.
 struct DsaLayer {
   static constexpr int kHd = 256, kDim = 128, kRing = 1024;
   int nh = 0, Q = 0, keep = 0, base = 0, rows = 0, cap = 0, ldw = 0, ldk = 0;
@@ -1018,9 +1018,8 @@ static void dsa_attention_tree(int nh, int Q, int keep, int base, int R) {
   for (void* ptr : std::initializer_list<void*>{d_tree, out, scores, selected}) CK(cudaFree(ptr));
 }
 
-// indexed_attention in DSA mode (design 5.4, 10.3) at NemoChonk's shapes (16 / 1 x 256 with 4 x 128, 32 / 1 x 256
-// with 8 x 128): a round's rows and a prompt pass's across the dense-to-sparse boundary and past it, tree rows, and
-// compact_index.
+// indexed_attention in DSA mode at NemoChonk's shapes (16 / 1 x 256 with 4 x 128, 32 / 1 x 256 with 8 x 128): a round's
+// rows and a prompt pass's across the dense-to-sparse boundary and past it, tree rows, and compact_index.
 void test_dsa_attention() {
   std::printf("dsa_attention\n");
   dsa_attention_rows(16, 4, 64, 56, 16, false);    // rows 0..7 every position, 8..15 the best 64

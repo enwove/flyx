@@ -7,16 +7,16 @@
 //     head's READ and the head; the same on every file set (F32 with the MTP inside, BF16 and MXFP4 with a sidecar);
 //   - the update count from the gated delta products' shapes (3), decay_min on Flash alone (-20), the router's bias
 //     on the logits on Flash alone, the MTP's side rows (its own ffn_pre_exp_norm) on Nano alone;
-//   - the inputs each weight takes (design D9): float32 (FLYX_ACT_F32) for every router and every DSA indexer's head
+//   - the inputs each weight takes, llama.cpp's: float32 (FLYX_ACT_F32) for every router and every DSA indexer's head
 //     weights (index_w), the trunk's and the MTP's, on every file set; 8-bit (FLYX_ACT_Q8) for every matrix in GGML
 //     blocks (Q8_0, MXFP4);
-//   - the refusals of design 6.3 and 6.7 on the fixture's bad/ copies, each naming what it refuses; the sidecar whose
-//     token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights for, and
-//     MXFP4 experts given inputs other than 8-bit ones (--activations bf16, mxfp8, mxfp8/q8, exact), refused;
+//   - the model files' and the sidecars' refusals on the fixture's bad/ copies, each naming what it refuses; the
+//     sidecar whose token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights
+//     for, and MXFP4 experts given inputs other than 8-bit ones (--activations bf16, mxfp8, mxfp8/q8, exact), refused;
 //     --activations exact on the F32 file set, whose experts are not in GGML blocks, opens;
-//   - its Pixtral mmproj (design 6.8): claimed on every file set, the text model and its MTP beside it as without it,
-//     the images written with the tokenizer's [IMG], [IMG_BREAK] and [IMG_END]; unread with --no-vision; refused where
-//     the tokenizer has other ids for them, beside another projector, and where it is another tower's.
+//   - its Pixtral mmproj: claimed on every file set, the text model and its MTP beside it as without it, the images
+//     written with the tokenizer's [IMG], [IMG_BREAK] and [IMG_END]; unread with --no-vision; refused where the
+//     tokenizer has other ids for them, beside another projector, and where it is another tower's.
 //
 //   nemochonk_open_test <nemochonk assets dir>
 #include <cstdio>
@@ -256,7 +256,7 @@ void refused(const std::string& what, const Opened& o, const std::string& reason
 void test_refusals(const std::string& dir) {
   // The bad sidecars open beside the good model they are copies against.
   const std::string bad = dir + "/bad/", model = dir + "/nemochonk-nano-MXFP4.gguf";
-  // The model files' own (6.3).
+  // The model files' own.
   refused("a retention off the diagonal", open(bad + "nemochonk-nano-MXFP4-mix.gguf"),
           "nemochonk: blk.7.hc_attn_mix.weight: a retention that mixes streams");
   refused("a decay that grows", open(bad + "nemochonk-nano-MXFP4-decay.gguf"),
@@ -265,7 +265,7 @@ void test_refusals(const std::string& dir) {
           "nemochonk: router_bias_space 'other': score or logit");
   refused("two updates a token", open(bad + "nemochonk-nano-MXFP4-u2.gguf"),
           "nemochonk: blk.0: a gated delta product of 2 updates (1 and 3 are built)");
-  // The sidecars' (6.7), beside the good model the copies are made against.
+  // The sidecars', beside the good model the copies are made against.
   const Opened good = open(model);
   check(good.model && std::string(good.model->drafter()) == "none", "the model alone opens: " + good.error);
   refused("a sidecar of another block count", open(model, {bad + "mtp-nemochonk-nano-MXFP4-block-count.gguf"}),
@@ -311,7 +311,7 @@ void test_refusals(const std::string& dir) {
   check(f32.model != nullptr, "--activations exact on the F32 file set (float32 experts): " + f32.error);
 }
 
-// The mmproj beside the model (6.8).
+// The mmproj beside the model.
 void test_projector(const std::string& dir) {
   interfaces::ModelOptions unread;
   unread.vision = false;
