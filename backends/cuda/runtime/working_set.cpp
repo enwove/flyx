@@ -6,10 +6,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <system_error>
+
+#include "backends/cuda/runtime/read_text.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -157,16 +157,6 @@ size_t trim_mapped_pages(const void* p, size_t bytes) {
 constexpr bool kTrimsPages = false;
 
 #if defined(__linux__)
-namespace {
-std::string read_text(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::ostringstream text;
-  text << in.rdbuf();
-  return text.str();
-}
-}  // namespace
-
 ProcessMemorySample sample_process_memory() {
   LinuxMemoryFiles files;
   // The process's cgroup (v2), "0::<path>" in /proc/self/cgroup: "/" in a container with its own cgroup namespace.

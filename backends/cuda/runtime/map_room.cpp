@@ -2,12 +2,12 @@
 #include "backends/cuda/runtime/map_room.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <mutex>
-#include <sstream>
 #include <string>
+
+#include "backends/cuda/runtime/read_text.h"
 
 namespace flyx::cuda {
 
@@ -43,11 +43,9 @@ PinnedMapRoom pinned_map_room(uint64_t held_bytes, uint64_t granule) {
   std::call_once(once, [&] {
     uint64_t max_map_count = 0;
     if (std::ifstream f("/proc/sys/vm/max_map_count"); !(f >> max_map_count)) return;
-    std::ifstream maps("/proc/self/maps");
-    if (!maps) return;
-    std::ostringstream text;
-    text << maps.rdbuf();
-    const uint64_t c = pinned_map_cap(max_map_count, other_maps(count_maps(text.str()), held_bytes, granule), granule);
+    const std::string maps = read_text("/proc/self/maps");
+    if (maps.empty()) return;
+    const uint64_t c = pinned_map_cap(max_map_count, other_maps(count_maps(maps), held_bytes, granule), granule);
     cap = c == std::numeric_limits<uint64_t>::max() ? 0 : std::max<uint64_t>(c, 1);
   });
   room.cap = cap;
