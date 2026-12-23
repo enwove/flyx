@@ -633,6 +633,7 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   p.seq_no = s->seq_no;
   p.rope_delta = s->rope_delta;
   CK(cudaMemcpyAsync(s->P, &p, offsetof(DevParams, oracle_len), cudaMemcpyHostToDevice, s->st));
+  if (s->kept_taps.taps) kept_context_below(s->P, position, s->st);  // the kept rows before it stay kept
   s->position = position;
   s->kept_state = position > 0;
   s->round = round;
@@ -642,6 +643,32 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
     }
   }
   s->update_write_hi();
+}
+
+// The state set_params gave is one whose drafter's context step ran on every row before its position (a checkpoint's,
+// a snapshot's): no kept row waits.
+static void context_whole(flyx_seq* s) {
+  if (!s->kept_taps.taps) return;
+  kept_context_end(s->P, 0, s->st);
+  s->kept_taps.span = 0;
+}
+
+void settle_kept(flyx_seq* s, int leave) {
+  auto& kept = s->kept_taps;
+  if (!kept.taps || kept.span <= leave) return;
+  Pass ps{nullptr, s, 0, true, false};
+  ps.v = rows_of(s);
+  ps.kept_chunks = (kept.span - leave + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
+  kept_context(ps, leave);
+  kept.span = leave;
+}
+
+// Ahead of a round of s's own (flyx_seq::KeptTaps): the kept rows its graph's context step leaves, those before the
+// chunk of a round that drafts, every one where the rows of a round that does not would overrun the taps kept.
+static void settle_ahead(flyx_seq* s, const Pass& ps) {
+  if (!ps.keeps_taps) return;
+  if (ps.kept_chunks > 0) settle_kept(s, ps.kept_chunks * FLYX_MAX_ROWS);
+  else if (s->kept_taps.span + ps.rows > s->m->kept_tap_rows) settle_kept(s);
 }
 
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
@@ -681,6 +708,7 @@ void reset_state(flyx_seq* s, int anchor) {
   s->head_pos = -1;
   s->ring_hi = s->ring_from = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
+  s->kept_taps.span = 0;
   s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
   s->want_snap = -1;
@@ -1005,6 +1033,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     check_idle(s);  // also guarantees the staging buffer is free
     leave_lead(s);
     late_before(s, n, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
+    // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
+    // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
+    settle_kept(s);
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
@@ -2485,6 +2516,14 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   copy_for(s, ps.strata, rows, r->prefix);
   r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
+  // A sequence that keeps its taps (flyx_seq::KeptTaps): the round keeps its rows', and one that drafts from the block
+  // first runs the context step on the last chunk of positions (settle_ahead: the rows before them), a graph of the
+  // plan's whatever rows wait.
+  if (s->kept_taps.taps) {
+    ps.keeps_taps = true;
+    for (size_t i = 0; i < target_start(p); ++i)
+      if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->nodes[i].block == s->m->drafters.dflash_block()) ps.kept_chunks = 1;
+  }
   if (s->m->cpu_workers()) {
     ensure_seq_hybrid_box(s->m, s);
     r->ps.v.b.hybrid_box = s->own.hybrid_box;
@@ -2750,6 +2789,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
       paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/true);
     }
+    settle_ahead(s, ps);
     flyx::cuda::audit::step("round", 0, ps.rows);
     // Its MoE layers may ring the CPU's workers.
     auto wake = [&] {
@@ -2853,6 +2893,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       ++s->graph_stats.without_graph;
     }
     own_entry(s, 'R', ps.rows);
+    if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
     if (s->session_id) plan_ran(s->m, p);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     s->update_write_hi();
@@ -3079,8 +3120,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // nothing and leaves it unset).  A failure before that refuses the batch: nothing of the round ran, and the caller
   // launches its rounds one by one (what went out ahead of it writes no sequence's state: on the sequences' own
   // streams their requests' parameters, their prefixes' copies and the zeros of the windows of a sequence with no row
-  // yet, which a round of each alone sends again; on the batch's stream the round's tables, the model's).  From then
-  // on a failure is its sequences' own (below).
+  // yet, which a round of each alone sends again, and the context step on the taps their rounds kept (settle_kept),
+  // whose rows are the ones a round of each alone writes; on the batch's stream the round's tables, the model's).
+  // From then on a failure is its sequences' own (below).
   bool out = false;
   const int rc = guarded([&] {
     if (any_qsa) {
@@ -3123,6 +3165,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
       copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);  // on the sequence's stream, before the batch's waits
       late_before(s, seq_rows, true);  // (a checkpoint's rings these rows would reach: ahead too)
+      settle_kept(s);  // the round's context step writes its rows, after every row before them
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -3621,6 +3664,7 @@ int checkpoint(flyx_seq* s, int32_t c) {
   std::shared_lock residency(s->m->residency_mu);
   return guarded([&] {
     check_idle(s);
+    settle_kept(s);  // the drafter's window it keeps (DraftRing::keep), every row there
     s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     s->ckp[c].valid = s->ckp[c].has_head = false;
     const int snap_pos = s->m->prefill_align == 1 ? std::exchange(s->snap_pos, -1) : s->snap_pos;
@@ -3752,6 +3796,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // on read of them; the rounds rewinds go back to are those after it.
     s->ring_hi = s->ring_from = s->ckp[c].pos;
     set_params(s, s->ckp[c].pos, anchor, s->round);
+    context_whole(s);
     s->dring.restored(c);
     s->reload_page_ring(s->position);
     if (failed) {
@@ -4409,6 +4454,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
     s->ring_hi = s->ring_from = h.pos;  // as restore: the rings hold the snapshot's window and sink
     set_params(s, h.pos, anchor, s->round);
+    context_whole(s);
     // A paged copy is never in a snapshot (saved_copy): what it held from the snapshot's start on no longer follows the
     // K/V just loaded, so the next round materializes it again from there (sync_paged_kv_pointers).
     for (size_t i = 0; i < s->kv.size(); ++i) {

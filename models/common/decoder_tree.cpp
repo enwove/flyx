@@ -420,7 +420,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   // The head holds the output norm and its own matrix (ABI 109 reports the exact packed bytes from the head block);
   // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
   // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
-  // own adapter (none a decoder builds today) is carved and pinned with it.
+  // own adapter is carved and pinned with it.
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;
   root.children.push_back(tb.make_head(d.hidden, vocab_out,

@@ -246,6 +246,7 @@ flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
 flyx_add_unit_test(tree_calibration_test core/speculation/tree_calibration_test.cpp)
 flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
+flyx_add_unit_test(draft_layout_test core/plan/draft_layout_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(image_budget_test core/exec/image_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
@@ -727,6 +728,9 @@ add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
 # on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
+# When decoding moves the drafters' weights to their other layout: once the time lost against it pays for the move
+# (no model, no GPU).
+add_test(NAME draft_layout COMMAND draft_layout_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # An image's token budget by its detail, the context and the model's own most; the adapters within it (no model).

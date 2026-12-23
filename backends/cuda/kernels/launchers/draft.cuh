@@ -220,8 +220,21 @@ void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int ro
 // [rows, ld_out] output (`t * H` offset per tap). Exact float32 copy for DFlash2 context GEMM staging.
 void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int rows, int H, float* out, int ld_out,
                    cudaStream_t st);
+// A block drafter's taps its rounds keep (flyx_seq::KeptTaps, F floats a row, position p at row p % kept_rows):
+// keep_taps the round's rows [rows, ld] at positions P->start + r (none after a round that did nothing, P->noop);
+// kept_taps_rows those of positions P->position - back + r into out [rows, ld_out], zeros below P->context_end.
+// Exact float32 copies.
+void keep_taps(const float* taps, int ld, int F, int rows, const DevParams* P, float* kept, int kept_rows,
+               cudaStream_t st);
+void kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P, int back, int rows, float* out,
+                    int ld_out, cudaStream_t st);
+// P->context_end = max(P->context_end, P->position - leave) (the context step ran on every row before the last
+// `leave`), or min(P->context_end, pos) (the rows from pos on are gone: a rewind).
+void kept_context_end(DevParams* P, int leave, cudaStream_t st);
+void kept_context_below(DevParams* P, int pos, cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
-// ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
+// ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).  kPosKept: the
+// rows at positions below P->context_end write nothing.
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);

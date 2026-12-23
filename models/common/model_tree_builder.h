@@ -165,7 +165,7 @@ class ModelTreeBuilder {
                                     bool normed);
 
   // Attach one drafter_weights block per drafter weight part (part = its index), in `dtype`.  Part: any type with
-  // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context,
+  // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context, context_may_wait,
   // context_reads_target_head, draft_embed_read, context_embed_read, sparse_read_bytes_per_step).
   template <class Part>
   static void add_drafter_weight_blocks(interfaces::ModuleNode& drafter, const std::vector<Part>& parts,
@@ -178,6 +178,7 @@ class ModelTreeBuilder {
       w.dtype = dtype;
       w.part = int(k);
       w.read_by_context = parts[k].read_by_context;
+      w.context_may_wait = parts[k].context_may_wait;
       w.context_reads_target_head = parts[k].context_reads_target_head;
       w.embed_read = parts[k].draft_embed_read;
       w.context_embed_read = parts[k].context_embed_read;

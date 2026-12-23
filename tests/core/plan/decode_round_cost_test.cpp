@@ -12,6 +12,8 @@
 //     bounds it, then a step up a row), streamed ones what their copies add past the round's other work;
 //   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
 //     a dense read grows); K/V read in place from host memory costs more;
+//   * plan::price_drafter_reads: a drafter's weights by where they live (device, pinned in place, pageable copied),
+//     a sparse codebook by what a round reads of it, the context step's parts apart;
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -264,6 +266,52 @@ void kv_follows_the_step_work() {
         "K/V read in place from host memory: dearer (" + ms(hosted.ms) + " against " + ms(d32) + ")");
 }
 
+// A drafter of a context part (64 MiB, its context step may wait), a draft part (256 MiB) and a sparse codebook
+// (128 MiB, 1 MiB a round).
+void drafter_reads_where_they_live() {
+  const HardwareSpeeds sp = speeds();
+  Model x = make();
+  ResourceManifest& m = x.m;
+  const int ctx = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 64 * kMiB, 0);
+  const int draft = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 256 * kMiB, 1);
+  const int book = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 128 * kMiB, 2);
+  m.objects[size_t(ctx)].read_by_context = true;
+  m.objects[size_t(ctx)].context_may_wait = true;
+  ResourceStep d;
+  d.kind = StepKind::drafter_round;
+  d.rows = 1;
+  StepUse sparse{book, 0, 128 * kMiB};
+  sparse.read_in_place_bytes = kMiB;
+  d.uses = {StepUse{ctx, 0, 64 * kMiB}, StepUse{draft, 0, 256 * kMiB}, sparse};
+  m.steps.push_back(d);
+  WalkPlan wp = resident(x);
+  const auto price = [&] { return price_drafter_reads({&m, &wp, nullptr, estimate(), nullptr, &sp}); };
+  const DrafterReadPrice held = price();
+  const double hbm = sp.gpu_hbm_bytes_per_ms;
+  check(std::fabs(held.bytes - 448.0 * double(kMiB)) < 1.0 &&
+            std::fabs(held.draft_ms - 321.0 * double(kMiB) / hbm) < 1e-9 &&
+            std::fabs(held.context_ms - 64.0 * double(kMiB) / hbm) < 1e-9 && held.waiting_ms == held.context_ms &&
+            held.draft_hbm_ms == held.draft_ms,
+        "held on the device: every part at its rate, the codebook by what a round reads of it (" + ms(held.draft_ms) +
+            ", context " + ms(held.context_ms) + ")");
+  wp.keep[size_t(draft)] = Keep::host_read;
+  wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+  const DrafterReadPrice pinned = price();
+  check(pinned.draft_ms > held.draft_ms && pinned.context_ms == held.context_ms &&
+            pinned.draft_hbm_ms == held.draft_hbm_ms,
+        "the draft part read in place from pinned memory: dearer draft step (" + ms(pinned.draft_ms) +
+            "), the context step as dear as held");
+  wp.host_tier[size_t(draft)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  const DrafterReadPrice pageable = price();
+  check(std::fabs(pageable.draft_ms - pinned.draft_ms + 256.0 * double(kMiB) / DenseRates::of(sp).mapped_bytes_per_ms -
+                  sp.pcie_transfer_ms(256 * kMiB, true, false)) < 1e-6,
+        "from pageable memory: copied over the link (" + ms(pageable.draft_ms) + ")");
+  wp.keep[size_t(ctx)] = Keep::host_read;
+  const DrafterReadPrice ctx_off = price();
+  check(ctx_off.context_ms > held.context_ms && ctx_off.waiting_ms == ctx_off.context_ms,
+        "the context part off the device: its step pays more (" + ms(ctx_off.context_ms) + ")");
+}
+
 void nothing_without_inputs() {
   const HardwareSpeeds sp = speeds();
   HardwareSpeeds none;
@@ -286,6 +334,7 @@ int main() {
   cold_experts_where_they_live();
   dense_layers_where_they_run();
   kv_follows_the_step_work();
+  drafter_reads_where_they_live();
   nothing_without_inputs();
   return flyx::test::finish("decode_round_cost_test");
 }

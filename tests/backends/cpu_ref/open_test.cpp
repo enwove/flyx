@@ -1,12 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the float64 reference backend refuses at open of an MLP or attention block, as the CUDA backend refuses it
-// (backends/cuda/loader/bind.cpp mlp(); regions/plan.cpp supported() for the MLP beside an MoE block's experts and
-// for an attention block's adapters), so that the reference never runs a file the engine turns away: adapters (ABI
-// 43) on any MLP but a plain one (SwiGLU added as it is) and on an attention block with a norm after o, and a layer
-// scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
-// MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
-// own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel).
+// What the float64 reference backend opens and refuses at open of an MLP or attention block, matching the CUDA backend
+// (backends/cuda/loader/bind.cpp attention()/mlp(); regions/plan.cpp supported() for the MLP beside an MoE block's
+// experts and for an attention block's adapters), so that the reference never runs a file the engine turns away:
+// adapters (ABI 43, ABI 142) are allowed on SwiGLU MLPs (with or without a norm after down) and on attention blocks
+// (including with a norm after o, separate gate_lora, and interleaved RoPE), while refused on an MLP with another
+// activation, an out scale, a per-layer stage, body_only, or beside an MoE block's experts; gate_lora is refused
+// without FLYX_GATE_SEPARATE; body_only is refused with a norm after o; and a layer scalar or per-layer stage is
+// refused without the norm after down.  Each descriptor is made here: one block in float32, an MLP of 64 over 96 or an
+// attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its own), an adapter of rank 4
+// on each of its linears where asked.  And what it reports of a model of several blocks once open (BesideExpertsModel).
 #include <cstdio>
 #include <memory>
 #include <string>

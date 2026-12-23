@@ -341,6 +341,7 @@ use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to
 | `mtp_sink` | `N` (≥ 0) | `64` | Initial sink positions kept exact for MTP when `mtp_copy=0`. |
 | `mtp_ring` | `0` \| `1` | `1` | Ring buffer storage for MTP exact window: the window, one prefill pass and the sink, of which every checkpoint copies the window and the sink to host memory, as of a sliding-window layer's ring (`0` = linear slots, tests). A rewind whose window later positions overwrote in the ring is refused, and the session recomputes instead. |
 | `dflash_ring` | `0` \| `1` | `1` | Ring buffer storage for sliding-window DFlash2 context K/V (`0` = linear slots, tests). The most recent replayable prompt end keeps one drafter window in pageable host memory for local retries after long replies. Other checkpoints, snapshots and rewinds still require their window in the ring. |
+| `kept_taps` | `0` \| `1` | `1` | A round that does not draft from a DFlash2 or DSpine drafter keeps its rows' feature taps, and the next round that drafts runs the drafter's context step on them (`0` = every round runs it, tests). The drafter's cache holds the same bits either way. |
 
 #### QSA storage sizes
 

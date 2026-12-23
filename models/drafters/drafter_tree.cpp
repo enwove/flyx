@@ -288,6 +288,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         h.bytes += bytes(l.k) + bytes(l.v);
       }
       h.draft_embed_read = draft_read(df.embed, df.head);
+      h.context_may_wait = true;
       out.push_back(std::move(h));
       for (int i = 0; i < df.layers; ++i) {
         const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
@@ -327,6 +328,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         h.bytes += bytes(l.k) + bytes(l.v);
       }
       h.draft_embed_read = draft_read(sp.embed, sp.head);
+      h.context_may_wait = true;
       out.push_back(std::move(h));
       for (int i = 0; i < sp.layers; ++i) {
         const auto& l = d.blocks[sp.first_layer + i].dspine_layer;

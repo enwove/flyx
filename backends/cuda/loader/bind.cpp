@@ -480,7 +480,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     // interleaved: PLAIN's rotation of q's and k's rows uploaded in the halves order (q_rows and k_rows below)
     expect(b.rope_kind == FLYX_ROPE_PLAIN || b.rope_kind == FLYX_ROPE_INTERLEAVED, "unknown rotary kind");
     expect(b.rope_kind == FLYX_ROPE_PLAIN ||
-               (b.rot_dim >= 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
+               (b.rot_dim >= 0 && b.rot_dim <= b.head_dim && b.head_dim > 0 &&
+                (b.rot_dim > 0 ? b.rot_dim : b.head_dim) % 2 == 0 && b.mrope_section[0] == 0 &&
                 b.mrope_section[1] == 0 && b.mrope_section[2] == 0 && !a.yarn.active() && !b.v_from_k &&
                 !b.has_indexer),
            "interleaved rotary over more dims than the head's, with 3D sections, YaRN, v from k or an indexer");

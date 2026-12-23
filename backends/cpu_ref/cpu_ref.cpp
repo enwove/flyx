@@ -313,7 +313,7 @@ struct RefSeq {
   // ABI 44: optional external embeddings & 3D positions for the current prefill pass only
   std::unordered_map<int, const float*> embed_override;
   const int32_t* pos_3d = nullptr;
-  const flyx_activation_capture* capture = nullptr;  // ABI 142: active during prefill_ex only
+  const flyx_activation_capture* capture = nullptr;  // ABI 143: active during prefill_ex only
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
   Vec pli;  // ABI 91: the pass's per-layer inputs (FLYX_BLOCK_PER_LAYER_INPUT), rows x layers x dim
@@ -2870,7 +2870,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->total_taps += b.dspark.n_taps;
       }
       // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
-      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 141).
+      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 142).
       if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN ||
           k == FLYX_BLOCK_MOE || k == FLYX_BLOCK_HEAD) {
         flyx_lora attn_l[5]{};

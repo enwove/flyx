@@ -4269,6 +4269,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->hid = s->alloc<float>(size_t(B) * d->sel_rank);
     blk.dflash.alloc(*d, size_t(B), floats);
     s->ld_ckv = n.ckv;
+    if (m->kept_tap_rows > 0)
+      s->kept_taps.taps = s->alloc<float>(size_t(m->kept_tap_rows) * size_t(d->n_taps) * size_t(d->target_hidden));
     if (const DSpineBridge& br = d->dspine) {
       const size_t n_rows = size_t(d->block), c = size_t(d->sel_topk), C = size_t(br.code), Rk = size_t(br.rank);
       const size_t cands = (n_rows - 1) * c, senders = 1 + (n_rows - 2) * c;
