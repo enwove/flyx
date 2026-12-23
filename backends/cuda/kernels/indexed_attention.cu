@@ -237,7 +237,10 @@ __global__ void __launch_bounds__(kMatWarps * 32)
   store_group_key_warp<E>(cache, g, ix.dim, k);
 }
 
-constexpr int kMatPassWarps = 4;
+// One warp a block: a warp's float64 pows (rope_inv, ahead of pdl_wait) hold an SM's few float64 units for
+// microseconds, so a round's one or two new groups take as many SMs; a prompt pass's groups kMatPassBlocks of them.
+constexpr int kMatPassWarps = 1;
+constexpr int kMatPassBlocks = 1120;
 
 // Multi-row non-tree group materialization reading new keys directly from `proj` (and `cache.raw` only for any
 // incomplete leading group prefix with pos < base), hoisting FP64 rope_inv once per warp before looping over groups.
@@ -4174,7 +4177,7 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
       constexpr int E = decltype(e_tag)::value;
       if (cache.max_groups > 0) {
         const int max_new = std::min(cache.max_groups, (rows + ix.group - 1) / ix.group);
-        const int blocks = std::min((max_new + kMatPassWarps - 1) / kMatPassWarps, 280);
+        const int blocks = std::min((max_new + kMatPassWarps - 1) / kMatPassWarps, kMatPassBlocks);
         if (blocks > 0) {
           const size_t m_smem = size_t(kMatPassWarps) * ix.dim * sizeof(float);
           if (L)
