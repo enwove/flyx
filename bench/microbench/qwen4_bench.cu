@@ -386,17 +386,27 @@ void bench_hc_decode(const Args& a) {
     std::function<void(const HcSet&, int)> run;
     // the bytes a call must move at least at R rows
     std::function<double(int)> moved;
+    // What a call writes: the streams (wide, hc_norm), the down's outputs (act, inject), x_out, the rows it stages in
+    // 8 bits (staged_k wide); stage_first: it reads the rows hc_scatter_rmsnorm stages.
+    struct Writes {
+      bool streams, down_out, x, staged;
+      size_t staged_k;
+      bool stage_first;
+    } writes{};
     const double scat_rows = 4.0 * (H + kStreams + 2 * kWide + kWide) + kWide * (1.0 + 4.0 / 32 + 4.0 / 32);
     const double down_rows = kWide * (1.0 + 4.0 / 32) + 4.0 * (kRank + kStreams);
     const double up_rows = 4.0 * (kRank + kWide + H) + H * (1.0 + 4.0 / 32);
     if (op == "hc_scatter_rmsnorm") {
       run = scatter;
+      writes = {true, false, false, true, size_t(kWide), false};
       moved = [&](int R) { return 4.0 * kWide + R * scat_rows; };
     } else if (op == "hc_down_silu_q8") {
       run = down;
+      writes = {false, true, false, false, 0, true};
       moved = [&](int R) { return double(block_bytes(FLYX_DT_GGML_Q8_0, kRank + kStreams, kWide)) + R * down_rows; };
     } else if (op == "hc_up_mix_q8") {
       run = up;
+      writes = {false, false, true, true, size_t(H), false};
       moved = [&](int R) { return double(block_bytes(FLYX_DT_GGML_Q8_0, kWide, kRank)) + R * up_rows; };
     } else {
       run = [&](const HcSet& s, int R) {
@@ -404,8 +414,45 @@ void bench_hc_decode(const Args& a) {
         down(s, R);
         up(s, R);
       };
+      writes = {true, true, true, true, size_t(H), false};
       moved = [](int) { return double(hc_weight_bytes()); };  // the block's weights alone, the bound a round is held to
     }
+    // The first copy's buffers the calls write, as they were made (the same seeds), to start the hashed call from.
+    const HcSet& s0 = sets[0];
+    const size_t wide_n = size_t(most) * kWide;
+    const float* wide0 = b.mem.floats(wide_n, 41u, -1.f, 2.f);
+    const float* inject0 = b.mem.floats(size_t(most) * kStreams, 37u, -1.f, 2.f);
+    const float* hc_norm0 = b.mem.floats(wide_n, 47u, -1.f, 2.f);
+    const float* act0 = b.mem.floats(size_t(most) * kRank, 53u, -1.f, 2.f);
+    CK(cudaDeviceSynchronize());  // filled on the default stream
+    // FNV-1a of what one call writes at R rows (writes), from those inputs.
+    auto outputs_fnv = [&](int R) {
+      const Scratch& sc = b.scratch;
+      CK(cudaMemcpyAsync(s0.wide, wide0, wide_n * sizeof(float), cudaMemcpyDeviceToDevice, b.st));
+      CK(cudaMemcpyAsync(s0.inject, inject0, size_t(most) * kStreams * sizeof(float), cudaMemcpyDeviceToDevice, b.st));
+      CK(cudaMemcpyAsync(s0.hc_norm, hc_norm0, wide_n * sizeof(float), cudaMemcpyDeviceToDevice, b.st));
+      CK(cudaMemcpyAsync(s0.act, act0, size_t(most) * kRank * sizeof(float), cudaMemcpyDeviceToDevice, b.st));
+      CK(cudaMemsetAsync(s0.x_out, 0, size_t(most) * H * sizeof(float), b.st));
+      if (writes.stage_first) scatter(s0, R);
+      run(s0, R);
+      CK(cudaStreamSynchronize(b.st));
+      uint64_t h = 14695981039346656037ull;
+      if (writes.streams) {
+        h = device_fnv1a(s0.wide, size_t(R) * kWide, h);
+        h = device_fnv1a(s0.hc_norm, size_t(R) * kWide, h);
+      }
+      if (writes.down_out) {
+        h = device_fnv1a(s0.act, size_t(R) * kRank, h);
+        h = device_fnv1a(s0.inject, size_t(R) * kStreams, h);
+      }
+      if (writes.x) h = device_fnv1a(s0.x_out, size_t(R) * H, h);
+      if (writes.staged) {
+        h = device_fnv1a(sc.q8, size_t(R) * writes.staged_k, h);
+        h = device_fnv1a(sc.q8_scale, size_t(R) * writes.staged_k / 32, h);
+        h = device_fnv1a(sc.q8_sums, size_t(R) * writes.staged_k / 16, h);
+      }
+      return h;
+    };
     size_t at = 0;
     warm_clocks([&] { run(sets[at++ % sets.size()], most); }, b.st);
     for (const int R : rows) {
@@ -417,6 +464,7 @@ void bench_hc_decode(const Args& a) {
       CK(cudaGetLastError());
       r.gbps = moved(R) / r.s.med / 1e3;
       r.model_ms = r.s.med * kHcBlocks / 1e3;
+      r.fnv = outputs_fnv(R);
       print(r);
     }
   }
