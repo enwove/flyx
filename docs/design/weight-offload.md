@@ -50,7 +50,10 @@ driver then refuses the access as out of memory, however much RAM is free. So CU
 the limit leaves once the mappings the process holds at its first query and a reserve for their growth (a sixteenth of
 the limit, 4,096 at least: thread stacks, malloc's arenas, `cudaHostAlloc` buffers, sessions opened later) are taken
 (`runtime/map_room.h`): about 120 GiB at the default limit, which the weights past it leave for pageable memory. A
-machine with a raised `vm.max_map_count` pins more.
+machine with a raised `vm.max_map_count` pins more. The host RAM the weights may take, pinned and pageable together,
+is the available RAM less what `--ram-reserve` keeps free (automatically `host_keep`: the kernel's watermark band, the
+executable's working set and the runtime's growth past its plan), the reserve the host K/V tier and the PLE table
+leave too (`compute_prefill_budgets`).
 
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`

@@ -866,9 +866,10 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
   if (in.ram_available_bytes > 0) {
     const uint64_t total_ram_pool = saturating_add(
         saturating_add(in.ram_available_bytes, in.legacy_freed_host_bytes), in.live_paged_host_bytes);
-    out.ram_bytes = total_ram_pool > in.pending_session_pinned_host_bytes
-                        ? std::max<uint64_t>(1, total_ram_pool - in.pending_session_pinned_host_bytes)
-                        : 1;
+    // What the host keeps free (the kernel's watermark, the executable's pages, the runtime's growth past its plan,
+    // or --ram-reserve) is no weight's, as the K/V tier and the PLE table leave it (host_room_for).
+    const uint64_t ram_need = saturating_add(in.pending_session_pinned_host_bytes, in.ram_keep_bytes);
+    out.ram_bytes = total_ram_pool > ram_need ? std::max<uint64_t>(1, total_ram_pool - ram_need) : 1;
   }
   return out;
 }

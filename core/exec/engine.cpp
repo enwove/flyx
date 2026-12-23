@@ -2997,6 +2997,8 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
     }
   }
   in.ram_available_bytes = os::system_memory().available;
+  in.ram_keep_bytes = opt_.ram_reserve >= 0 ? uint64_t(opt_.ram_reserve)
+                                            : plan::host_keep(os::host_memory(), host_keep_.profile());
   // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
   // the paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
   if (in.ram_available_bytes > 0 && pending_pageable_host > 0) {

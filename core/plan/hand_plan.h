@@ -161,6 +161,7 @@ struct PrefillBudgetInputs {
   uint64_t ram_available_bytes = 0;           // os::system_memory().available (MEMORYSTATUSEX.ullAvailPhys)
   uint64_t legacy_freed_host_bytes = 0;       // legacy host caches (pinned + pageable) freed on migration
   uint64_t live_paged_host_bytes = 0;         // current PagedRuntime host pool + HostSlab pinned + pageable weights
+  uint64_t ram_keep_bytes = 0;                // kept free of the RAM budget: --ram-reserve, else host_keep()
 };
 
 // Device reserve used by both paged prefill planning/budgeting and Engine::lower_temporary_prefill: when the backend

@@ -667,6 +667,19 @@ void prefill_budgets_and_reserve_fit() {
   check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
         "compute_prefill_budgets credits legacy freed host bytes and deducts pending session pinned");
 
+  // What the host keeps free (--ram-reserve, else host_keep) is no weight's: it comes off the RAM budget with the
+  // pending sessions' pinned bytes, and off nothing else; a keep past the pool leaves the known no-room value.
+  plan::PrefillBudgetInputs keep_in = home_in;
+  keep_in.ram_keep_bytes = 4 * kGiB;
+  const plan::PrefillBudgets kept = plan::compute_prefill_budgets(keep_in);
+  check(kept.ram_bytes == 24 * kGiB - (60 * kMiB), "compute_prefill_budgets keeps --ram-reserve off the RAM budget");
+  check(kept.device_bytes == b.device_bytes && kept.pinned_bytes == b.pinned_bytes,
+        "the RAM keep leaves the device and pinned budgets alone");
+  keep_in.ram_keep_bytes = 28 * kGiB;
+  check(plan::compute_prefill_budgets(keep_in).ram_bytes == 1, "a keep of the whole pool leaves no RAM room (1)");
+  keep_in.ram_keep_bytes = std::numeric_limits<uint64_t>::max();
+  check(plan::compute_prefill_budgets(keep_in).ram_bytes == 1, "a saturated keep never wraps into room");
+
   const ResourceManifest m = three_layers();
   plan::WalkPlan wp = plan::floor_plan(m);
   wp.keep = {Keep::streamed, Keep::streamed, Keep::streamed};
