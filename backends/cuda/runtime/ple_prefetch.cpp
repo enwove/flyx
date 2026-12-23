@@ -447,15 +447,24 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
     const Offer o = lane_offer(lane, history, b.dims.ngram, pos0, tokens, n, prev_tokens, given);
     // 1. Full: `pass` (or `pass` and its contiguous lookahead) holds every row: no re-hash, no re-read.
     if (o.cover == Cover::kFull) continue;
-    // 2. Prefix: keep `pass` untouched and queue only the uncovered tail [pass.end_pos(), pos0 + n) into `next`.
+    // 2. Prefix: keep `pass` untouched and queue only the uncovered tail [pass.end_pos(), pos0 + n) into `next`.  A
+    //    `next` that already holds the tail's first rows stays as it is, nothing more queued, while `pass` and `next`
+    //    hold more rows from pos0 than the prompt's widest pass so far: a pass no wider ends before `next` does, `next`
+    //    stays until it is promoted, and the rows past it are queued then; dropping it would wait for its reads in
+    //    flight only to read its rows again.  Where they hold no more, `next` takes the whole tail: a pass that wide
+    //    could run past it (and read the rest at its own start) or end where it ends, leaving nothing to promote.
     if (o.cover == Cover::kPrefix) {
       const int32_t prefix_n = o.covered;
       const int32_t tail_pos = pos0 + prefix_n;
       const int32_t tail_n = n - prefix_n;
       const int32_t tail_history = std::min(tail_pos, b.dims.ngram - 1);
-      lane.next.reset();
       try {
         build_tail_prev(pos0, tokens, prefix_n, prev_tokens, given, tail_history, &tail_prev);
+        if (lane.next.pos0 == tail_pos && lane.next.rows < tail_n && prefix_n + lane.next.rows > widest_pass_ &&
+            matches_range(lane.next, tail_history, tail_pos, tokens + prefix_n, lane.next.rows,
+                          tail_history > 0 ? tail_prev.data() : nullptr, tail_history))
+          continue;
+        lane.next.reset();
         const std::vector<int> tail_ends = build_early_ends(tail_n);
         ids_.resize(size_mul(size_t(tail_n), size_t(lane.heads)));
         ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), tail_pos,
@@ -500,6 +509,7 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
   Offer taken;  // the lanes' offers merged as offer() merges them, each taken before its lane issues anything
   taken.kind = interfaces::PrefetchKind::kPleTable;
   if (lanes_.empty() || !tokens || n <= 0) return taken;  // no lane: no offer (rows 0)
+  widest_pass_ = std::max(widest_pass_, n);
   taken.pos0 = pos0;
   taken.rows = n;
   // The sub-passes' row ends (sub_bounds[1 ..]) where they cut the pass in ascending slices; else one slice.
@@ -605,6 +615,7 @@ void PlePrefetcher::end_prefill() noexcept {
     if (lane->pass.has_storage()) lane->pass.reset();
   }
   if (!ids_.empty()) std::vector<int32_t>().swap(ids_);
+  widest_pass_ = 0;
 }
 
 // A pass's rows hashed on the device, from its window: copied to the host once the stream reaches them, then read.

@@ -11319,6 +11319,74 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
   seq.ple_prefetch.end_prefill();
 
+  // Case W: a lookahead wider than `pass` + `next` (the unified loop's, a fixed window sliding over passes narrower
+  // than it) keeps `next` where it already holds the tail's first rows and the two hold more rows than the widest pass
+  // so far: nothing cancelled, no row read twice.  Once `next` is promoted, the rows past it are queued.
+  store->reset_stats();
+  const uint64_t cancelled_w = flyx::backends::PackedRows::cancelled_batches_for_test();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 8, nullptr, 0);
+  verify_materialize(0, 8, tokens.data(), nullptr, 0);
+  seq.ple_prefetch.finish_prefill_pass(8);
+  seq.ple_prefetch.prefetch_prompt(&m, 8, tokens.data() + 8, 32, tokens.data(), 8);
+  EXPECT(store->stats().batches == 2);  // `next` [32, 40)
+  seq.ple_prefetch.begin_prefill(&m, 8, tokens.data() + 8, 8, tokens.data(), 8);
+  verify_materialize(8, 8, tokens.data() + 8, tokens.data(), 8);
+  seq.ple_prefetch.finish_prefill_pass(16);
+  seq.ple_prefetch.prefetch_prompt(&m, 16, tokens.data() + 16, 32, tokens.data() + 8, 8);
+  EXPECT(store->stats().batches == 2);  // [16, 48): `next` [32, 40) kept, [40, 48) not yet queued
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.begin_prefill(&m, 16, tokens.data() + 16, 16, tokens.data() + 8, 8);
+  verify_materialize(16, 16, tokens.data() + 16, tokens.data() + 8, 8);
+  seq.ple_prefetch.finish_prefill_pass(32);  // promotes `next` [32, 40)
+  seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [40, 64) into `next`
+  seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 16, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [32, 48) across the promoted `pass` and the new `next`
+  verify_materialize(32, 16, tokens.data() + 32, tokens.data() + 24, 8);
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.end_prefill();
+
+  // Where the two hold no more rows than the widest pass, `next` takes the window's whole tail (its first rows read
+  // again): the pass that reaches past `pass` finds its rows read ahead, whether it ends where the narrow `next` ended
+  // ([24, 36)) or runs past it ([24, 38)), and `next` is promoted after it, so the pass after that finds its rows read
+  // ahead too.
+  for (const int32_t cross : {12, 14}) {
+    store->reset_stats();
+    seq.ple_prefetch.reset_stats();
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+    seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 4, nullptr, 0);
+    verify_materialize(0, 4, tokens.data(), nullptr, 0);
+    seq.ple_prefetch.finish_prefill_pass(4);
+    seq.ple_prefetch.prefetch_prompt(&m, 4, tokens.data() + 4, 32, tokens.data(), 4);
+    EXPECT(store->stats().batches == 2);  // `next` [32, 36)
+    seq.ple_prefetch.begin_prefill(&m, 4, tokens.data() + 4, 14, tokens.data(), 4);  // the widest pass: 14 rows
+    verify_materialize(4, 14, tokens.data() + 4, tokens.data(), 4);
+    seq.ple_prefetch.finish_prefill_pass(18);
+    seq.ple_prefetch.prefetch_prompt(&m, 18, tokens.data() + 18, 32, tokens.data() + 10, 8);
+    EXPECT(store->stats().batches == 2);  // 14 + 4 rows from 18, more than 14: `next` [32, 36) kept
+    seq.ple_prefetch.begin_prefill(&m, 18, tokens.data() + 18, 6, tokens.data() + 10, 8);
+    verify_materialize(18, 6, tokens.data() + 18, tokens.data() + 10, 8);
+    seq.ple_prefetch.finish_prefill_pass(24);
+    seq.ple_prefetch.prefetch_prompt(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
+    EXPECT(store->stats().batches == 3);  // 8 + 4 rows from 24, no more than 14: `next` [32, 56)
+    const Offer crossing = seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, cross, tokens.data() + 16, 8);
+    EXPECT(crossing.cover == PlePrefetcher::Cover::kFull && store->stats().batches == 3);
+    verify_materialize(24, cross, tokens.data() + 24, tokens.data() + 16, 8);
+    const int32_t after = 24 + cross;
+    seq.ple_prefetch.finish_prefill_pass(after);  // promotes `next` [32, 56)
+    EXPECT(seq.ple_prefetch.offer(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8).cover ==
+           PlePrefetcher::Cover::kFull);
+    seq.ple_prefetch.prefetch_prompt(&m, after, tokens.data() + after, 32, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);  // [56, after + 32) into `next`
+    seq.ple_prefetch.begin_prefill(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);
+    verify_materialize(after, 12, tokens.data() + after, tokens.data() + after - 8, 8);
+    EXPECT(seq.ple_prefetch.stats().early_full_hits == 5 && seq.ple_prefetch.stats().early_tail_issues == 0 &&
+           seq.ple_prefetch.stats().misses == 0);
+    seq.ple_prefetch.end_prefill();
+  }
+
   // Case P: the backend's entry (prefetch_inputs, ABI 131) with FLYX_PREFETCH_PLE beside EMBED and VISION (which have
   // nothing to read here) reads ahead the rows a pass then takes whole.  Tokens past the vocabulary and negative ones
   // (a prompt's image placeholders, whatever their ids) hash to rows of the table, as on the device.  A request for a
