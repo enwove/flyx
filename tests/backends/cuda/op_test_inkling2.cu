@@ -13,6 +13,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/attn_res_paged.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/regions/paged_gather.h"
@@ -7480,6 +7481,141 @@ void a4_quantizers_case(int K, int rows, int pad, const Launch& L) {
   for (void* p : {(void*)dx, (void*)dx16f, (void*)dx16}) cudaFree(p);
 }
 
+// A shared expert's gate and up GEMM on the rows stage_x_both stages: moe_quant_a4_4over6_i8's per-row INT8 rows in
+// L.scratch, then gemm_blocks_i8_row_staged, give gemm_blocks' bits on the same float32 rows (its float32 -> per-row
+// INT8 path), added to y or not.  Against float64: those 8-bit rows times the Q8_0 weights' per-row INT8 form, as
+// i8_row_repack_w_q8_0 rounds it (d = max |s_b|, each code rn(q * rn(s_b * rn(1 / d))), float32 steps).
+void i8_staged_case(int rows, int N, int K, const Launch& base) {
+  const std::string tag = "rows=" + std::to_string(rows) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+  seed("gemm_blocks_i8_row_staged", rows, N, K);
+  Vec x = randv(size_t(rows) * K, 1.0);
+  std::fill_n(x.begin() + ptrdiff_t(rows / 2) * K, K, 0.0);  // a zero row: its scale 0, every code 0
+  const Vec y0 = randv(size_t(rows) * N, 1.0);
+  const std::vector<float> y0f(y0.begin(), y0.end());
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const BlockLayout bl = blocks_layout(bt.dtype);
+  const size_t nb = size_t(N) * (K / 32);
+  const std::vector<uint8_t> raw = random_blocks(bt, nb);
+  std::vector<uint8_t> codes(nb * bl.stride);
+  std::vector<uint16_t> scales(nb * bl.scales);
+  blocks_pack(bt.dtype, raw.data(), nb, codes.data(), scales.data());
+  std::vector<int8_t> wq(size_t(N) * K);
+  Vec wd(static_cast<size_t>(N));
+  for (int n = 0; n < N; ++n) {
+    const uint16_t* s = scales.data() + size_t(n) * (K / 32);
+    float d = 0.f;
+    for (int b = 0; b < K / 32; ++b) d = std::max(d, std::fabs(float(from_f16(s[b]))));
+    const float inv = d > 0.f ? 1.f / d : 0.f;
+    wd[size_t(n)] = d;
+    for (int k = 0; k < K; ++k) {
+      const float r = float(from_f16(s[k / 32])) * inv;
+      const float v = float(int8_t(codes[size_t(n) * K + k])) * r;
+      wq[size_t(n) * K + k] = int8_t(std::clamp(int(std::nearbyint(v)), -128, 127));
+    }
+  }
+  float* dx = up(x);
+  uint8_t* dw = dev<uint8_t>(codes.size());
+  uint16_t* dws = dev<uint16_t>(scales.size());
+  CK(cuda_copy(dw, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dws, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+  BlockMat W{};
+  W.data = dw;
+  W.scales = dws;
+  W.rows = N;
+  W.dtype = FLYX_DT_GGML_Q8_0;
+  W.q8 = true;
+  const size_t sc_bytes = scratch_bytes(rows, K);
+  void* sc_mem = dev<uint8_t>(sc_bytes);
+  Scratch sc = scratch_in(sc_mem, sc_bytes, rows, K);
+  KernelOptions ko = opts(base);
+  ko.q8_tma = true;
+  ko.tuning = -1;  // gemm_i8_row_takes without a GPU's table: 512 rows and more
+  Launch L = base;
+  L.opt = &ko;
+  L.scratch = &sc;
+  uint8_t* planes = dev<uint8_t>(moe_a4_fast_bytes(rows, K, 1));
+  float *y_ref = dev<float>(y0f.size()), *y = dev<float>(y0f.size());
+  const auto flag = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  flag(gemm_blocks_i8_row_f32_takes(W, K, rows, L), "gemm_blocks takes its per-row INT8 path " + tag);
+  // float64's sums over K of the rows' codes times the weights' (one quantization: the same bytes every time)
+  moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
+  CK(cudaDeviceSynchronize());
+  std::vector<int8_t> xq(size_t(rows) * K);
+  std::vector<float> xs(static_cast<size_t>(rows));
+  CK(cuda_copy(xq.data(), sc.q8, xq.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(xs.data(), sc.row_scale, xs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  Vec dots(y0f.size());
+  for (int r = 0; r < rows; ++r)
+    for (int n = 0; n < N; ++n) {
+      const int8_t *a = xq.data() + size_t(r) * K, *w = wq.data() + size_t(n) * K;
+      int64_t sum = 0;
+      for (int k = 0; k < K; ++k) sum += int32_t(a[k]) * int32_t(w[k]);
+      dots[size_t(r) * N + n] = double(sum) * double(xs[size_t(r)]) * wd[size_t(n)];
+    }
+  for (bool acc : {false, true}) {
+    for (float* p : {y_ref, y}) CK(cuda_copy(p, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    gemm_blocks(dx, K, W, K, y_ref, N, rows, acc, L);
+    // the rows gemm_blocks left in L.scratch overwritten: the staged GEMM reads the quantizer's alone
+    CK(cudaMemset(sc.q8, 0x5a, xq.size()));
+    CK(cudaMemset(sc.row_scale, 0x5a, xs.size() * sizeof(float)));
+    moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
+    const bool staged = gemm_blocks_i8_row_staged(W, K, y, N, rows, acc, L);
+    const Vec got = down(y, y0f.size());
+    Vec want = dots;
+    if (acc)
+      for (size_t i = 0; i < want.size(); ++i) want[i] += double(y0f[i]);
+    const std::string how = (acc ? " added to y " : " ") + tag;
+    flag(staged, "gemm_blocks_i8_row_staged takes" + how);
+    expect_bits("on moe_quant_a4_4over6_i8's rows == gemm_blocks" + how, got, down(y_ref, y0f.size()));
+    expect("gemm_blocks_i8_row_staged vs float64" + how, got, want, 1e-5);
+  }
+  for (void* p : {(void*)dx, (void*)dw, (void*)dws, sc_mem, (void*)planes, (void*)y_ref, (void*)y}) cudaFree(p);
+}
+
+// moe_quant_a4_4over6_i8, both roundings of x from one read: its planes moe_quant_a4_4over6's and its per-row INT8 rows
+// and scales i8_row_quant_f32's, byte for byte, with ties, a negative zero, a zero row, an infinity and NaNs (among
+// finite values, and a row of them alone) in the rows.
+void a4_i8_case(int K, int rows, int pad, const Launch& L) {
+  seed("moe_quant_a4_4over6_i8", K, rows, pad);
+  const int ldx = K + pad;
+  Vec x = randv(size_t(rows) * ldx, 1.0);
+  const double ties[8] = {0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 6.0 * 448.0, -0.0};
+  std::copy(ties, ties + 8, x.begin());
+  const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+  if (rows > 1) x[size_t(ldx) + 3] = nan;
+  if (rows > 2) std::fill_n(x.begin() + 2 * ptrdiff_t(ldx), K, 0.0);
+  if (rows > 3) x[3 * size_t(ldx) + size_t(K / 2)] = -inf;
+  if (rows > 4) std::fill_n(x.begin() + 4 * ptrdiff_t(ldx), K, nan);
+  float* dx = up(x);
+  const size_t bytes = moe_a4_fast_bytes(rows, K, 1), codes = size_t(rows) * K;
+  uint8_t *planes = dev<uint8_t>(bytes), *planes_ref = dev<uint8_t>(bytes);
+  int8_t *q8 = dev<int8_t>(codes), *q8_ref = dev<int8_t>(codes);
+  float *scale = dev<float>(size_t(rows)), *scale_ref = dev<float>(size_t(rows));
+  moe_quant_a4_4over6(dx, ldx, rows, K, planes_ref, L);
+  for (int r = 0; r < rows; ++r)
+    i8_row_quant_f32(dx + size_t(r) * ldx, 1, K, q8_ref + size_t(r) * K, scale_ref + r, L.st);
+  moe_quant_a4_4over6_i8(dx, ldx, rows, K, planes, q8, scale, L);
+  CK(cudaDeviceSynchronize());
+  const auto same = [](const void* a, const void* b, size_t n) {
+    std::vector<uint8_t> ha(n), hb(n);
+    CK(cuda_copy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+    return ha == hb;
+  };
+  const bool p_ok = same(planes, planes_ref, bytes), q_ok = same(q8, q8_ref, codes),
+             s_ok = same(scale, scale_ref, size_t(rows) * sizeof(float));
+  if (!p_ok || !q_ok || !s_ok)
+    std::printf("  FAIL moe_quant_a4_4over6_i8 K=%d rows=%d pad=%d:%s%s%s\n", K, rows, pad,
+                p_ok ? "" : " planes not moe_quant_a4_4over6's", q_ok ? "" : " codes not i8_row_quant_f32's",
+                s_ok ? "" : " row scales not i8_row_quant_f32's");
+  g_fail += !p_ok + !q_ok + !s_ok;
+  for (void* p : {(void*)dx, (void*)planes, (void*)planes_ref, (void*)q8, (void*)q8_ref, (void*)scale, (void*)scale_ref})
+    cudaFree(p);
+}
+
 // GGML block experts over K past 4,096 (gate|up on rows of 6,144 values), in a pass of 40 rows under moe_mmq=0: the
 // wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_impl.cuh moe_wide_room:
 // H100's and B200's, not a 99 KB GPU's), the 16-row MMA kernel elsewhere, the rounds' bits either way.  The pass's
@@ -7577,6 +7713,15 @@ void test_moe_prompt_fast() {
         for (int pad : {0, 4}) a4_quantizers_case(K, rows, pad, LF);
     std::printf("  moe_quant_a4, moe_quant_a4_4over6 against the host's rounding, float32 and bf16 rows: K 64 to %d\n",
                 kMoeA4MaxK);
+    for (int K : {64, 512, 1152, 1536, 2048, 2560, 4096, 8192, kMoeA4MaxK})
+      for (int rows : {1, 5, 37})
+        for (int pad : {0, 4}) a4_i8_case(K, rows, pad, LF);
+    std::printf("  moe_quant_a4_4over6_i8: moe_quant_a4_4over6's planes and i8_row_quant_f32's rows, K 64 to %d\n",
+                kMoeA4MaxK);
+    // a Qwen4-35B-A3B shared expert's gate and up at the fewest rows the path takes; tiles cut in rows, columns and K
+    if (gemm_i8_row_tma_supported())
+      for (const auto& [rows, N, K] : {std::array{512, 1024, 2048}, std::array{777, 264, 320}})
+        i8_staged_case(rows, N, K, LF);
     {  // outside their contract they throw: no other form takes such rows
       const int K = 512;
       float* d_x = dev<float>(size_t(2) * K);

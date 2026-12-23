@@ -2680,7 +2680,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (rc != rows || !tiles_serve(grouped_in, a4_rows, rc))
         group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
       grouped = rc == rows ? a4_rows : 0;
-      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) {
+      if (stage_inputs(staged, terms == 1 ? MoeStaged::a4_one : MoeStaged::a4, rc, rows)) {
         const float* xc = x + size_t(r0) * ldx;
         if (terms == 1) moe_quant_a4_4over6(xc, ldx, rc, K, sc->a4, L);
         else moe_quant_a4(xc, ldx, rc, K, sc->a4, L);
@@ -2901,7 +2901,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       const int mt = max_work_tiles(M, W.n_experts, a4_rows);
       if (rc != rows || !tiles_serve(grouped, a4_rows, rc))
         group_tasks(ec, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
-      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) {
+      if (stage_inputs(staged, terms == 1 ? MoeStaged::a4_one : MoeStaged::a4, rc, rows)) {
         if (is16) {
           const bf16* a16 = act16 + size_t(r0) * top_k * ld_act;
           if (terms == 1) moe_quant_a4_4over6(a16, ld_act, M, K, sc->a4, L);
@@ -5043,6 +5043,15 @@ bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, 
   nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, H % kA4GateSpan == 0, &a4_gu, gu_terms);
   nvfp4_chunk_rows(L, rows, n_experts, top_k, I, size_t(top_k) * size_t(I), sc, true, &a4_dn, dn_terms);
   return a4_gu && a4_dn;
+}
+
+bool moe_nvfp4_gu_planes_whole(const Launch& L, int rows, int n_experts, int top_k, int H, const MoeScratch* sc,
+                               int terms) {
+  if (rows <= 0 || H % kA4GateSpan != 0 || !sc || !sc->tasks || !sc->n_tasks || !sc->pairs ||
+      n_experts > sc->max_experts || top_k > sc->max_top_k)
+    return false;
+  bool a4 = false;
+  return nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, true, &a4, terms) >= rows && a4;
 }
 
 int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,

@@ -596,8 +596,9 @@ void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t*
                    ResidentRoutes resident = {});
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
-// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
-enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
+// nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the
+// 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;

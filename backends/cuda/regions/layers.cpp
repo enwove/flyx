@@ -5116,6 +5116,12 @@ struct MoeRun {
   bool shared_sum_deferred = false;
   SharedExpertSum shared_pass;
   bool shexp_pass_q8 = false;  // set around the one call that runs the shared expert before anything writes L.scratch
+  // x's two roundings from one read before the shared expert runs (stage_x_both): its gate|up's per-row INT8 rows in
+  // L.scratch (shexp_x_i8, set around that call) and the routed experts' one-term FP4 planes in the MoE stage buffer,
+  // which their gate|up reads as they are (x_planes).
+  bool stage_x_both();
+  bool shexp_x_i8 = false;
+  MoeStaged x_planes = MoeStaged::none;
 
   // The routed experts, a slice of the rows at a time: those whose pairs the scratch holds at once (group_rows).
   struct Slice {
@@ -5508,7 +5514,9 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
       gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
     } else {
       if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
-      else gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
+      else if (!(shexp_x_i8 && L_sh.scratch == L.scratch &&
+                 gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, rv.b.proj, gu_n, R, false, L_sh)))
+        gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
       if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
         swiglu_split(rv.b.proj, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
         gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
@@ -5733,8 +5741,9 @@ void MoeRun::paged_experts() {
     // k_moe_route_pass256, which reads x itself, and its ids placed in place).
     shexp_pass_q8 = x_pass_q8 && staged_ok && route_pass256 && !has_pending && !mlp_y && f.loop_rank == 0 &&
                     !f.router_in && !f.lora;
+    shexp_x_i8 = !shexp_pass_q8 && stage_x_both();
     run_shared_body();
-    shexp_pass_q8 = false;
+    shexp_pass_q8 = shexp_x_i8 = false;
     if (dn_by == GroupedMoe::nvfp4 && msc->down16) shared_pass = {rv.b.x, moe_in, f.shared_router, rv.b.post_raw};
   }
   if (gathered_round()) return;
@@ -6014,6 +6023,36 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
   if (!activated) activate(x, a, dn_q8() && activation_to_q8());
 }
 
+// Where the shared expert's gate|up takes the float32 -> per-row INT8 GEMM and the routed experts' gate|up (a gate
+// and up stored apart, in one act16 launch) one-term planes of every row at once, moe_quant_a4_4over6_i8 writes both
+// from one read of x, the bytes each would write: so long as nothing the shared expert writes (its rows in proj, act
+// and post_raw, and L.scratch, which the workspace carves apart) lies over the planes.
+bool MoeRun::stage_x_both() {
+  const ExpertMat &gate = f.gate_up, &up = f.up;
+  const Scratch* sc = L.scratch;
+  const int I_sh = f.shared_inter, gu_n = gateless ? I_sh : 2 * I_sh;
+  if (!fused || ps.round || L.round_rows || R <= FLYX_MAX_ROWS || x_staged_lin || !f.separate_gate_up || gateless ||
+      slice_rows() < R || !tables || biased || !act16_pass(R) || s->m->opt.moe_a4_gu_terms != 1 || gate.N != I ||
+      up.N != I || !moe_grouped_nvfp4_takes(gate, R, K, H, msc, L) || !moe_grouped_nvfp4_takes(up, R, K, H, msc, L) ||
+      !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !lin_i8_row_f32_takes(f.shared_gu, H, R, L) ||
+      !sc || !sc->q8 || !sc->row_scale || (reinterpret_cast<uintptr_t>(moe_in) & 15u))
+    return false;
+  const auto apart = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+    return pa + a_bytes <= pb || pb + b_bytes <= pa;
+  };
+  const size_t rows_f32 = size_t(R) * H * sizeof(float), planes = moe_a4_fast_bytes(R, H, 1);
+  if (!apart(msc->a4, planes, moe_in, rows_f32) || !apart(msc->a4, planes, sc->q8, size_t(R) * H) ||
+      !apart(msc->a4, planes, sc->row_scale, size_t(R) * sizeof(float)) ||
+      !apart(msc->a4, planes, rv.b.proj, size_t(R) * gu_n * sizeof(float)) ||
+      !apart(msc->a4, planes, rv.b.act, size_t(R) * I_sh * sizeof(float)) ||
+      !apart(msc->a4, planes, rv.b.post_raw, rows_f32) || !apart(sc->q8, size_t(R) * H, moe_in, rows_f32))
+    return false;
+  moe_quant_a4_4over6_i8(moe_in, H, R, H, msc->a4, sc->q8, sc->row_scale, L);
+  x_planes = MoeStaged::a4_one;
+  return true;
+}
+
 // A gate and up stored apart (each group's object holds planes of both), in one launch where a kernel reads both.
 void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   const ExpertMat &gate = f.gate_up, &up = f.up;
@@ -6050,7 +6089,8 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
     if (fused && gate.N == I && up.N == I) {
       a.act16 = act16;
       a.grouped = act16 ? moe_bank_gate_up_grouped_nvfp4_act16(x.in, Hx, gate, gt_gu, x.idx, rows, K, I, Hx, f.act,
-                                                               act_as_bf16(), I, msc, L, &gt_up, nullptr, 0, terms)
+                                                               act_as_bf16(), I, msc, L, &gt_up,
+                                                               x.whole ? &x_planes : nullptr, 0, terms)
                         : moe_bank_gate_up_grouped_nvfp4(x.in, Hx, gate, gt_gu, x.idx, rows, K, I, Hx, f.act, true,
                                                          rv.b.moe_act, I, msc, L, &gt_up);
       return;

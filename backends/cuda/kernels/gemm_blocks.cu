@@ -806,6 +806,16 @@ bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Laun
   return i8_row_f32_carve(W, K, rows, L, w_row, w_rs);
 }
 
+bool gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L) {
+  int8_t* w_row = nullptr;
+  float* w_rs = nullptr;
+  if (ldy < W.rows || !y || !i8_row_f32_carve(W, K, rows, L, w_row, w_rs)) return false;
+  const Scratch& sc = scratch(L);
+  return i8_row_repack_w_q8_0(W.data, W.scales, W.rows, K, w_row, w_rs, L.st) &&
+         gemm_i8_row_tma(sc.q8, sc.row_scale, w_row, w_rs, W.rows, K, y, ldy, rows, accumulate, L.st);
+}
+
 void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
   if (try_gemm_i8_row_tma_f32(x, ldx, W, K, y, ldy, rows, accumulate, L)) return;

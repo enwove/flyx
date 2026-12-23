@@ -34,6 +34,11 @@ void moe_quant_a4_bf16(const bf16* x, int ldx, int rows, int K, uint8_t* planes,
 // [1][rows][K/16], inv [rows].  moe_quant_a4's contract on x, ldx and K.
 void moe_quant_a4_4over6(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
+// The same planes from float32 rows, and from the same read the rows' per-row INT8 form, the bytes of
+// i8_row_quant_f32(x, rows, K, q8, q8_scale) (x's rows K values apart there): q8 [rows][K], 4-byte aligned, and
+// q8_scale [rows], neither overlapping x or the planes.
+void moe_quant_a4_4over6_i8(const float* x, int ldx, int rows, int K, uint8_t* planes, int8_t* q8, float* q8_scale,
+                            const Launch& L);
 
 // Grouped W4A4 prefill GEMM on `terms`-term planes (1 or 2; sm_120a, moe_nvfp4=2): one launch over every expert in gt,
 // bit-identical to unified moe_w4a4 on two-term planes.  act16 (paired && fuse): write the activated columns as bf16
@@ -72,6 +77,10 @@ inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, 
 // moe_bank_down_grouped_nvfp4_act16[_keep].
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
                            int gu_terms, int dn_terms);
+// Whether such a pass's grouped gate|up of `rows` rows stages them as `terms`-term planes of all of them in one chunk
+// (MoeStaged::a4_one for one term), which a caller that staged those planes itself passes it as staged.
+bool moe_nvfp4_gu_planes_whole(const Launch& L, int rows, int n_experts, int top_k, int H, const MoeScratch* sc,
+                               int terms);
 
 // A fused gate|up (or gateless experts' up) grouped NVFP4 prefill pass writing its I activation columns in bf16 into
 // `out` [pairs][ld_out], and the down pass on those bf16 activation rows: terms == 1 quantizes with
