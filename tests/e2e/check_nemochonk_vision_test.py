@@ -1,14 +1,15 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""check_nemochonk.py's V7 holds flyx to the image llama.cpp takes: kld run as V7 runs it takes an image whole, and
-kld's line an image tells a shrunk one apart.  On the tiny Qwen4Exp VLM (cpu_ref), whose mmproj merges 16-pixel
-patches 2 x 2 into a token: a 1024 x 1024 image takes 32 x 32 = 1024 tokens at its own size.
+"""check_nemochonk.py's vision step holds flyx to the image llama.cpp takes: kld run as that step runs it takes an image
+whole, and kld's line an image tells a shrunk one apart.  On the tiny Qwen4Exp VLM (cpu_ref), whose mmproj merges
+16-pixel patches 2 x 2 into a token: a 1024 x 1024 image takes 32 x 32 = 1024 tokens at its own size.
 
-    check_nemochonk_v7_test.py KLD QWEN4EXP_ASSET_DIR
+    check_nemochonk_vision_test.py KLD QWEN4EXP_ASSET_DIR
 
-V7's kld command (v7_kld_command, with a chat template the tiny model's file lacks) must take it whole: kld's line
-(kld_image) gives 1024 tokens of 1024, and the prompt holds them.  The same command at kld's own default context
-(2048: an image gets at most 888 tokens, Engine::image_token_budget_for) must shrink it, and the line must say so: that
-is the mismatch V7 fails an image for.  A 64 x 64 image (scaled up to 256 x 256: 64 tokens) is whole at both.
+The vision step's kld command (vision_kld_command, with a chat template the tiny model's file lacks) must take it whole:
+kld's line (kld_image) gives 1024 tokens of 1024, and the prompt holds them.  The same command at kld's own default
+context (2048: an image gets at most 888 tokens, Engine::image_token_budget_for) must shrink it, and the line must say
+so: that is the mismatch the vision step fails an image for.  A 64 x 64 image (scaled up to 256 x 256: 64 tokens) is
+whole at both.
 """
 
 import os
@@ -73,32 +74,32 @@ def image_line(cmd, what):
 
 def main():
     kld, assets = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-    tmp = Path(tempfile.mkdtemp(prefix="flyx-v7-"))
+    tmp = Path(tempfile.mkdtemp(prefix="flyx-vision-"))
     try:
         template = tmp / "template.jinja"
         template.write_text(TEMPLATE, encoding="utf-8")
         answer = tmp / "answer.txt"
         answer.write_text("A square of colored stripes, bright and dark in turn.", encoding="utf-8")
         a = SimpleNamespace(bin=kld.parent, model=assets / "qwen4exp_parent.gguf",
-                            mmproj=assets / "qwen4exp_mmproj.gguf", v7_prompt="What is in it?")
+                            mmproj=assets / "qwen4exp_mmproj.gguf", vision_prompt="What is in it?")
         for side, own in ((1024, 1024), (64, 64)):
             image = tmp / f"square{side}.png"
             image.write_bytes(png(side, side, side % 251))
             saved = tmp / f"square{side}.bin"
-            v7 = check_nemochonk.v7_kld_command(a, image, answer, TOKENS, saved) + ["--chat-template", template]
-            ctx = v7.index("--ctx") if "--ctx" in v7 else None
-            check(ctx is not None and v7[ctx + 1] == check_nemochonk.V7_CTX == 8192,
-                  "V7's kld runs at --ctx 8192, llama-server's -c")
-            line = image_line(v7, f"{side} x {side}, V7's command")
+            cmd = check_nemochonk.vision_kld_command(a, image, answer, TOKENS, saved) + ["--chat-template", template]
+            ctx = cmd.index("--ctx") if "--ctx" in cmd else None
+            check(ctx is not None and cmd[ctx + 1] == check_nemochonk.VISION_CTX == 8192,
+                  "the vision step's kld runs at --ctx 8192, llama-server's -c")
+            line = image_line(cmd, f"{side} x {side}, the vision step's command")
             if line:
                 taken, whole, prompt = line
                 check(taken == whole == own and prompt > taken,
-                      f"{side} x {side} at V7's context: {taken} tokens of its own {whole} ({own}), "
+                      f"{side} x {side} at the vision step's context: {taken} tokens of its own {whole} ({own}), "
                       f"in a prompt of {prompt}")
                 tokens, rows = check_nemochonk.read_kld_save(saved)
                 check(len(tokens) == TOKENS + 1 and rows.shape[0] == TOKENS,
                       f"{side} x {side}: the saved file holds {TOKENS} positions of the answer")
-            default = v7[:ctx] + v7[ctx + 2:] if ctx is not None else v7
+            default = cmd[:ctx] + cmd[ctx + 2:] if ctx is not None else cmd
             line = image_line(default, f"{side} x {side}, kld's default context")
             if line:
                 taken, whole, _ = line
@@ -109,7 +110,7 @@ def main():
                     check(taken == whole == own, f"{side} x {side} at kld's default context: {taken} of {whole}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print("check_nemochonk_v7:", "ALL OK" if failures == 0 else f"{failures} FAILED")
+    print("check_nemochonk_vision:", "ALL OK" if failures == 0 else f"{failures} FAILED")
     return 1 if failures else 0
 
 

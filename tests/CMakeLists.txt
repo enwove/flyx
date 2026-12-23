@@ -982,9 +982,10 @@ flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py
 # refused.
 flyx_add_py_test(kld_llama_cpp ${CMAKE_SOURCE_DIR}/tests/bench/quality/kld_llama_cpp_test.py
                  ARGS $<TARGET_FILE:kld> ${ASSETS}/tiny.flyx FIXTURES assets)
-# tests/e2e/check_nemochonk.py's V7 on the tiny Qwen4Exp VLM (cpu_ref): kld run as V7 runs it (llama-server's context)
-# takes a 1024-token image whole, and kld's line an image shows it shrunk at kld's default context.
-flyx_add_py_test(check_nemochonk_v7 ${CMAKE_SOURCE_DIR}/tests/e2e/check_nemochonk_v7_test.py
+# tests/e2e/check_nemochonk.py's vision step on the tiny Qwen4Exp VLM (cpu_ref): kld run as the step runs it
+# (llama-server's context) takes a 1024-token image whole, and kld's line an image shows it shrunk at kld's default
+# context.
+flyx_add_py_test(check_nemochonk_vision ${CMAKE_SOURCE_DIR}/tests/e2e/check_nemochonk_vision_test.py
                  ARGS $<TARGET_FILE:kld> ${qwen4exp_assets} FIXTURES qwen4exp_models)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
