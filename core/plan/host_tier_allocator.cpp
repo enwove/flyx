@@ -40,7 +40,7 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
     distinct_sizes.push_back(c.logical_bytes);
   }
 
-  if (eligible.empty() || req.pinned_budget_bytes == 0) {
+  if (eligible.empty() || !req.pinned_budget.capped()) {
     out.feasible = true;
     for (const auto& c : eligible) {
       out.pinned_assigned_bytes += c.logical_bytes;
@@ -112,9 +112,9 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
     for (const auto& c : eligible) {
       if (c.logical_bytes > max_pg_piece) forced_pinned += c.logical_bytes;
     }
-    if (fixed_base + ring_bytes + forced_pinned > req.pinned_budget_bytes) continue;
+    if (fixed_base + ring_bytes + forced_pinned > req.pinned_budget.bytes()) continue;
 
-    uint64_t room = req.pinned_budget_bytes - fixed_base - ring_bytes - forced_pinned;
+    uint64_t room = req.pinned_budget.bytes() - fixed_base - ring_bytes - forced_pinned;
     std::vector<uint8_t> cand_pg(req.num_objects, 0);
     for (const auto& c : eligible) {
       if (c.logical_bytes <= max_pg_piece) cand_pg[size_t(c.id)] = 1;
@@ -241,7 +241,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
     return est;
   };
 
-  if (req.pinned_budget_bytes == 0) {
+  if (!req.pinned_budget.capped()) {
     out.all_fit_pinned = true;
     out.accounted_pinned_bytes = req.non_candidate_pinned_bytes + total_cand_logical;
     return out;
@@ -268,7 +268,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
       const uint64_t packed = round_up_granule(all_groups[slot].logical, gran);
       all_cand_phys += slot_max[slot] > 0 ? std::min(packed, slot_max[slot]) : packed;
     }
-    if (req.non_candidate_pinned_bytes + all_cand_phys <= req.pinned_budget_bytes) {
+    if (req.pinned_budget.holds(req.non_candidate_pinned_bytes + all_cand_phys)) {
       out.all_fit_pinned = true;
       out.accounted_pinned_bytes = req.non_candidate_pinned_bytes + all_cand_phys;
       return out;
@@ -317,7 +317,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
       const uint64_t cost_before = group_physical_cost(slot, before);
       const uint64_t cost_after = group_physical_cost(slot, after);
       delta = cost_after > cost_before ? (cost_after - cost_before) : 0;
-      if (c.must_be_pinned || used_pinned + delta <= req.pinned_budget_bytes) {
+      if (c.must_be_pinned || req.pinned_budget.holds(used_pinned + delta)) {
         pinned_groups[size_t(slot)] = after;
         used_pinned += delta;
         out.is_pageable[size_t(c.id)] = 0;
@@ -328,7 +328,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
       }
     } else {
       delta = c.aligned_granule_bytes;
-      if (c.must_be_pinned || used_pinned + delta <= req.pinned_budget_bytes) {
+      if (c.must_be_pinned || req.pinned_budget.holds(used_pinned + delta)) {
         used_pinned += delta;
         out.is_pageable[size_t(c.id)] = 0;
       } else {

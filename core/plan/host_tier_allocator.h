@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/plan/pinned_cap.h"
+
 namespace flyx::plan {
 
 struct HostTierCandidate {
@@ -30,7 +32,7 @@ struct PrefillTierRequest {
   size_t num_objects = 0;
   std::vector<HostTierCandidate> candidates;
   uint64_t base_pinned_bytes = 0;           // non-candidate pinned peak + must-pin candidates
-  uint64_t pinned_budget_bytes = 0;         // hard pinned RAM budget (0 = unlimited)
+  PinnedCap pinned_budget;                  // hard pinned RAM limit (none by default)
   int pull_ahead = 1;
   uint64_t granule_bytes = 2ull << 20;
   // Optional overrides for second-pass re-pack when exact walk `stage_ring_bytes` exceeded the analytic lower bound.
@@ -55,7 +57,7 @@ struct DecodeTierRequest {
   size_t num_objects = 0;
   std::vector<HostTierCandidate> candidates;  // non-resident host_read candidates eligible to spill to Pageable
   uint64_t non_candidate_pinned_bytes = 0;    // exact pinned bytes held by KV / non-candidate objects
-  uint64_t pinned_budget_bytes = 0;           // hard pinned RAM budget (0 = unlimited)
+  PinnedCap pinned_budget;                    // hard pinned RAM limit (none by default)
   uint64_t granule_bytes = 2ull << 20;
   // Worst-case extra shared boundary granules per scattered pinned object inside a packed host arena (1 for 2 MiB
   // packed expert arenas, 0 for dedicated per-object allocations). Per-group totals are capped by

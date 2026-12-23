@@ -299,13 +299,13 @@ bool passes_fixed_by_inputs(const WorkBatch& work, const HandPlanShape& shape) {
 // or another session's publish), where the budgets moving is the reason to solve again.
 bool peaks_serve(uint64_t device_need_bytes, uint64_t pinned_peak_bytes, uint64_t private_ram_bytes,
                  const PrefillBudgets& solved, const PrefillBudgets& live, uint64_t band) {
-  auto fits = [](uint64_t need, uint64_t cap) { return cap == 0 || need <= cap; };
+  auto fits = [](uint64_t need, uint64_t cap) { return cap == 0 || need <= cap; };  // (the device's and the RAM's)
   auto grew = [band](uint64_t was, uint64_t now) {
     if (was == 0) return false;  // solved without a limit: no larger budget exists
     if (now == 0) return true;   // a limit lifted
     return now > was && now - was > band;
   };
-  return fits(device_need_bytes, live.device_bytes) && fits(pinned_peak_bytes, live.pinned_bytes) &&
+  return fits(device_need_bytes, live.device_bytes) && live.pinned_cap().holds(pinned_peak_bytes) &&
          fits(private_ram_bytes, live.ram_bytes) && !grew(solved.device_bytes, live.device_bytes) &&
          !grew(solved.pinned_bytes, live.pinned_bytes) && !grew(solved.ram_bytes, live.ram_bytes);
 }
@@ -996,7 +996,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
     return {};
   const auto b = req.state.decode_budgets.value_or(req.state.budgets);
   const auto& wr = last_decode_->walk_result;
-  if ((b.device_bytes && walk_device_need(wr) > b.device_bytes) || (b.pinned_bytes && wr.host_peak_bytes > b.pinned_bytes) ||
+  if ((b.device_bytes && walk_device_need(wr) > b.device_bytes) || !b.pinned_cap().holds(wr.host_peak_bytes) ||
       (b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes))
     return {};
   return last_decode_;
@@ -2186,7 +2186,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       uint64_t ram = base.host_peak_bytes + base.pageable_bytes;
       if (wp.moves_off_device_in_other_phase.size() != N) wp.moves_off_device_in_other_phase.assign(N, 0);
       for (const Need& need : needs) {
-        if (!base.valid || (home_b.pinned_bytes != 0 && pinned + need.copies + need.cold > home_b.pinned_bytes) ||
+        if (!base.valid || !home_b.pinned_cap().holds(pinned + need.copies + need.cold) ||
             (home_b.ram_bytes != 0 && ram + need.copies > home_b.ram_bytes))
           break;
         pinned += need.copies + need.cold;
@@ -2202,12 +2202,12 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    if (home_b.pinned_bytes > 0) {
+    if (home_b.pinned_cap().capped()) {
       WalkResult pin_check = walk(index, wp, wopt);
-      if (pin_check.valid && pin_check.host_peak_bytes > home_b.pinned_bytes) {
+      if (pin_check.valid && !home_b.pinned_cap().holds(pin_check.host_peak_bytes)) {
         DecodeTierRequest dreq;
         dreq.num_objects = m.objects.size();
-        dreq.pinned_budget_bytes = home_b.pinned_bytes;
+        dreq.pinned_budget = home_b.pinned_cap();
         dreq.granule_bytes = gran_host;
         dreq.packed_boundary_granules_per_obj = 1;
 
@@ -2295,9 +2295,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
         if (largest_dense_candidate > 0) {
           // A spilled dense weight is staged through the pinned ring, pull_ahead + 1 slots of the largest one: room
-          // the pinned copies leave it (the walk sizes the ring exactly; the pinned fix-up below takes any rest).
+          // the pinned copies leave it (the walk sizes the ring exactly; the pinned fix-up below takes any rest).  A
+          // budget the ring fills leaves the copies no room.
           const uint64_t ring = largest_dense_candidate * uint64_t(std::max(wp.pull_ahead, 1) + 1);
-          dreq.pinned_budget_bytes = dreq.pinned_budget_bytes > ring ? dreq.pinned_budget_bytes - ring : 0;
+          dreq.pinned_budget = dreq.pinned_budget.less(ring);
         }
         dreq.non_candidate_pinned_bytes =
             pin_check.host_peak_bytes > candidate_host_logical
@@ -2520,13 +2521,13 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             }
           }
         }
-        if (req.state.decode_streamed_weights && home_b.pinned_bytes > 0) {
+        if (req.state.decode_streamed_weights && home_b.pinned_cap().capped()) {
           // The pinned fix-up: the stage ring and any resident the arena displaced may pass the pinned budget.  The
           // overflow dense copies still pinned move to pageable memory (and so stream), the last layers first, until
           // the walk's pinned peak fits.
           for (;;) {
             const WalkResult hw = walk(index, wp, wopt);
-            if (!hw.valid || hw.host_peak_bytes <= home_b.pinned_bytes) break;
+            if (!hw.valid || home_b.pinned_cap().holds(hw.host_peak_bytes)) break;
             int pick = -1;
             int pick_cpu = -1;
             for (const ResourceObject& o : m.objects) {
@@ -2616,8 +2617,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // its misses are priced as any layer's.  Its residents keep no copy for the cache's sake.
     if (!slot_copies.empty()) {
       const WalkResult w = walk(index, wp, wopt);
-      if (!w.valid || (home_b.pinned_bytes != 0 && w.host_peak_bytes > home_b.pinned_bytes))
-        drop_slot_copies([](int) { return true; });
+      if (!w.valid || !home_b.pinned_cap().holds(w.host_peak_bytes)) drop_slot_copies([](int) { return true; });
     }
     std::erase_if(cached_layers, [&](const std::pair<const int, int>& cached) {
       const auto& [layer, top_k] = cached;
@@ -2785,7 +2785,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // host RAM/pinned budgets (384K-1M), stay `single_copy` so resident weights release host backing for host KV.
     WalkResult wr;
     bool have_wr = false;
-    if (req.state.host_tiers_fixed && home_b.pinned_bytes > 0) {
+    if (req.state.host_tiers_fixed) {
       WalkPlan wp_keep = wp;
       wp_keep.moves_off_device_in_other_phase.assign(N, 0);
       bool any_flipped = false;
@@ -2809,7 +2809,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       if (any_flipped) {
         WalkResult wr_keep = walk(index, wp_keep, wopt);
         const uint64_t keep_ram = wr_keep.host_peak_bytes + wr_keep.pageable_bytes;
-        const bool pinned_ok = wr_keep.host_peak_bytes <= home_b.pinned_bytes;
+        const bool pinned_ok = home_b.pinned_cap().holds(wr_keep.host_peak_bytes);
         const bool ram_ok = (home_b.ram_bytes == 0) || (keep_ram <= home_b.ram_bytes);
         if (wr_keep.valid && pinned_ok && ram_ok) {
           wp = std::move(wp_keep);
@@ -3092,7 +3092,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       !unlimited_vram && req.speeds && (req.state.decode_streamed_weights || !req.dense_cpu_fits.empty());
   const auto host_fits = [&](const UnifiedPlan& p) {
     if (!p.ok) return false;
-    if (home_given.pinned_bytes > 0 && p.walk_result.host_peak_bytes > home_given.pinned_bytes) return false;
+    if (!home_given.pinned_cap().holds(p.walk_result.host_peak_bytes)) return false;
     const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
     return home_given.ram_bytes == 0 || ram <= home_given.ram_bytes;
   };
@@ -3129,7 +3129,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     SteadyCandidate exact = solve_dense(/*use_indexed=*/false, /*native_kv_host=*/false);
     auto indexed_fits_host = [&](const UnifiedPlan& p) {
       if (!p.ok) return false;
-      if (home_b.pinned_bytes > 0 && p.walk_result.host_peak_bytes > home_b.pinned_bytes) return false;
+      if (!home_b.pinned_cap().holds(p.walk_result.host_peak_bytes)) return false;
       const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
       if (home_b.ram_bytes > 0 && ram > home_b.ram_bytes) return false;
       return true;
@@ -3893,7 +3893,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       return r.valid && (sb.device_bytes == 0 || device_need(r) <= sb.device_bytes);
     };
     auto fits_stay = [&](const WalkResult& r) {
-      return fits_device(r) && (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
+      return fits_device(r) && sb.pinned_cap().holds(r.host_peak_bytes);
     };
 
     // The decode pool (pool_layout.h) holds the drafter and the head lowest, then the layers from the highest down, the
@@ -4241,7 +4241,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       // (`keep_host_for_streaming`), preserve that ownership on stay-home prefill whenever pinned and host RAM
       // budgets still hold it, rather than flipping those weights to `single_copy` on Prompt 1 and forcing
       // Step C to tear down and cuMemUnmap GiBs of pinned host backing inside Prompt 1's TTFT.
-      if (home_m && !home_wp.ownership.empty() && req.state.host_tiers_fixed && sb.pinned_bytes > 0) {
+      if (home_m && !home_wp.ownership.empty() && req.state.host_tiers_fixed) {
         std::unordered_set<uint64_t> home_dual_keys;
         bool built_dual_keys = false;
         auto home_keeps_host = [&](size_t sid, uint64_t key) -> bool {
@@ -4723,7 +4723,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         const double w_pin_after_sc = std::max(0.0, double(g_w_pinned_fixed) - v_keep);
         const double pinned_lb = w_pin_after_sc + stage_ring_lb;
         const double ram_lb = pinned_lb + double(g_w_pageable);
-        if (sb.pinned_bytes > 0 && pinned_lb > double(sb.pinned_bytes)) pinned_ok = false;
+        if (sb.pinned_cap().capped() && pinned_lb > double(sb.pinned_bytes)) pinned_ok = false;
         if (sb.ram_bytes > 0 && ram_lb > double(sb.ram_bytes)) ram_ok = false;
       }
 
@@ -4746,7 +4746,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             (w_pg_shape > 0.0) ? std::min(w_pg_shape, double(std::max(g_max_layer_pg, g_w_pair_max))) : 0.0;
       } else {
         const double w_host_need = req.state.single_copy_experts ? w_stream_unique : double(g_w_total);
-        const double w_pg_raw = (sb.pinned_bytes > 0 && w_host_need > double(sb.pinned_bytes))
+        const double w_pg_raw = (sb.pinned_cap().capped() && w_host_need > double(sb.pinned_bytes))
                                     ? (w_host_need - double(sb.pinned_bytes))
                                     : 0.0;
         const double ring_cap = double(g_w_pair_max);

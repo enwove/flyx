@@ -144,7 +144,7 @@ CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const P
   c.pageable_bytes = wr.pageable_bytes;
   c.device_bounded = b.device_bytes > 0;
   c.device_fits = b.device_bytes == 0 || c.held_vram_bytes <= b.device_bytes;
-  c.pinned_fits = b.pinned_bytes == 0 || c.pinned_peak_bytes <= b.pinned_bytes;
+  c.pinned_fits = b.pinned_cap().holds(c.pinned_peak_bytes);
   c.ram_fits = b.ram_bytes == 0 || c.private_ram_bytes <= b.ram_bytes;
   c.device_spare_bytes = b.device_bytes > c.held_vram_bytes ? b.device_bytes - c.held_vram_bytes : 0;
   c.device_deficit_bytes = c.device_fits ? 0 : c.held_vram_bytes - b.device_bytes;
@@ -178,7 +178,7 @@ CandidateMeasure measure_quote(const PrefillQuote& q, const PrefillPricing& pric
         c.device_deficit_bytes = std::max(c.device_deficit_bytes, p.held_vram_bytes - b.device_bytes);
       }
     }
-    if (b.pinned_bytes > 0 && p.pinned_peak_bytes > b.pinned_bytes) {
+    if (!b.pinned_cap().holds(p.pinned_peak_bytes)) {
       c.pinned_deficit_bytes = std::max(c.pinned_deficit_bytes, p.pinned_peak_bytes - b.pinned_bytes);
     }
     if (b.ram_bytes > 0 && p.private_ram_bytes > b.ram_bytes) {
@@ -762,7 +762,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
 
   PrefillTierRequest tier_req;
   tier_req.num_objects = m.objects.size();
-  tier_req.pinned_budget_bytes = input.budgets.pinned_bytes;
+  tier_req.pinned_budget = input.budgets.pinned_cap();
   tier_req.pull_ahead = pull_ahead;
   tier_req.granule_bytes = input.held_granule_bytes;
   tier_req.candidates.reserve(streamed_weights.size());
@@ -798,11 +798,11 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
   if (pricer.pricing && all_pinned.quote) {
     bool bound = false;
     for (size_t k = 0; k < all_pinned.quote->passes.size() && int(k) < pricer.pricing->passes(); ++k) {
-      const uint64_t budget = pricer.pricing->budgets(int(k)).pinned_bytes;
-      if (budget == 0) continue;
+      const PinnedCap budget = pricer.pricing->budgets(int(k)).pinned_cap();
+      if (!budget.capped()) continue;
       const uint64_t base = base_of(all_pinned.quote->passes[k].pinned_peak_bytes);
-      if (!bound || budget + tier_req.base_pinned_bytes < tier_req.pinned_budget_bytes + base) {
-        tier_req.pinned_budget_bytes = budget;
+      if (!bound || budget.bytes() + tier_req.base_pinned_bytes < tier_req.pinned_budget.bytes() + base) {
+        tier_req.pinned_budget = budget;
         tier_req.base_pinned_bytes = base;
         bound = true;
       }
@@ -2318,7 +2318,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (!wr.valid) return ResidencyFailKind::other;
     if (input.budgets.device_bytes > 0 && walk_held_vram(wr) > input.budgets.device_bytes)
       return ResidencyFailKind::vram;
-    if (input.budgets.pinned_bytes > 0 && wr.host_peak_bytes > input.budgets.pinned_bytes)
+    if (!input.budgets.pinned_cap().holds(wr.host_peak_bytes))
       return ResidencyFailKind::pinned;
     if (input.budgets.ram_bytes > 0 && private_ram_of(wr) > input.budgets.ram_bytes) return ResidencyFailKind::ram;
     return ResidencyFailKind::other;

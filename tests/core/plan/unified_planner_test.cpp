@@ -2125,6 +2125,35 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     check(tight_ram <= tight_pr.state.budgets.ram_bytes,
           "stay-home dual-copy preserve: tight ram_bytes respected (" + std::to_string(tight_ram) + " <= " +
               std::to_string(tight_pr.state.budgets.ram_bytes) + ")");
+
+    // 6. Nothing capping pinned memory (a pinned budget of 0, as the backend reports where neither a WDDM budget nor
+    //    a commit limit applies) holds what a budget that fits does: the decode layout keeps the dense mirrors, and a
+    //    stay-home prompt keeps decode's dual copies.
+    const auto dense_resident = [](const UnifiedPlan& p, OwnershipPolicy own) {
+      int n = 0;
+      for (const auto& o : p.manifest->objects)
+        n += o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+             p.walk_plan.ownership[size_t(o.id)] == own;
+      return n;
+    };
+    UnifiedPlanner free_planner;
+    PlanRequest fdr = kdr;
+    fdr.state.budgets.pinned_bytes = 0;
+    const UnifiedPlan fdec = free_planner.solve_decode_layout(fdr, fdr.work.post_ctx(), /*use_cache=*/false);
+    check(fdec.ok && fdec.manifest, "pinned budget 0: decode layout ok: " + fdec.error);
+    check(fdec.ok && dense_resident(fdec, OwnershipPolicy::keep_host_for_streaming) == dec_dual_res,
+          "pinned budget 0: the decode layout keeps the dual-copy dense mirrors (" +
+              std::to_string(fdec.ok ? dense_resident(fdec, OwnershipPolicy::keep_host_for_streaming) : -1) + " of " +
+              std::to_string(dec_dual_res) + ")");
+    PlanRequest fpr = kpr;
+    fpr.state.budgets.pinned_bytes = 0;
+    const UnifiedPlan fpf = keep_planner.plan(fpr);
+    check(fpf.ok && fpf.manifest, "pinned budget 0: prefill plan ok: " + fpf.error);
+    check(fpf.ok && dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) == dec_dual_res &&
+              dense_resident(fpf, OwnershipPolicy::single_copy) == 0,
+          "pinned budget 0: a stay-home prompt keeps decode's dual copies (dual=" +
+              std::to_string(fpf.ok ? dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) : -1) +
+              ", single=" + std::to_string(fpf.ok ? dense_resident(fpf, OwnershipPolicy::single_copy) : -1) + ")");
   }
 }
 

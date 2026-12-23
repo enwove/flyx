@@ -894,7 +894,7 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const 
                          fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(budgets.device_bytes) +
                          " by shortfall " + fmt_bytes(device_need - budgets.device_bytes));
   }
-  if (budgets.pinned_bytes > 0 && wr.host_peak_bytes > budgets.pinned_bytes) {
+  if (!budgets.pinned_cap().holds(wr.host_peak_bytes)) {
     if (!err) return false;
     return fail(err, "hand plan does not fit the pinned host budget at step " +
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +

@@ -412,7 +412,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     pp.fits = check_hand_plan_fit(wr, m, pf.budgets, nullptr);
     const PrefillBudgets& b = pf.budgets;
     const bool dev_ok = b.device_bytes == 0 || pp.device_need_bytes <= b.device_bytes;
-    const bool pin_ok = b.pinned_bytes == 0 || pp.pinned_peak_bytes <= b.pinned_bytes;
+    const bool pin_ok = b.pinned_cap().holds(pp.pinned_peak_bytes);
     const bool ram_ok = b.ram_bytes == 0 || pp.private_ram_bytes <= b.ram_bytes;
     q.device_fits = q.device_fits && dev_ok;
     q.pinned_fits = q.pinned_fits && pin_ok;

@@ -13,6 +13,7 @@
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/key_set.h"
+#include "core/plan/pinned_cap.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -127,6 +128,12 @@ struct PrefillBudgets {
   uint64_t pinned_bytes = 0;           // live pinned host limit (non-weight pinned + pinned weights + staging ring)
   uint64_t ram_bytes = 0;              // available private host RAM (pinned peak + private pageable weights)
   uint64_t carried_prefill_bytes = 0;  // carried prefill row buffers reserved inside stream_arena [0, carried)
+
+  // pinned_bytes as a limit, the one reading every planner check takes: 0 caps nothing (the backend names no limit on
+  // page-locked host memory, as host_pinned does where neither a WDDM budget nor a commit limit applies; the RAM
+  // budget still holds the copies), and a limit with no room left is 1 (compute_prefill_budgets).  A limit derived
+  // from it is a PinnedCap, so taking bytes off it leaves a limit of 0, never no limit.
+  PinnedCap pinned_cap() const { return pinned_bytes != 0 ? PinnedCap::of(pinned_bytes) : PinnedCap::none(); }
 };
 
 // Runtime state inputs to compute_prefill_budgets (the single source of truth shared by load fit and solver).

@@ -32,7 +32,7 @@ void test_prefill_tier_priority_and_ring_selection() {
   req.base_pinned_bytes = 10ull << 20;
   // Total candidate bytes = 8 + 16 + 32 + 32 = 88 MiB; budget = 90 MiB -> base 10 + must_pin 8 + ring 32 (M=16)
   // leaves 40 MiB room: startup(16) + high-benefit 2(8) + 3(8) + one 8 MiB tie-breaker fit in Pinned, rest spill.
-  req.pinned_budget_bytes = 84ull << 20;
+  req.pinned_budget = PinnedCap::of(84ull << 20);
 
   // 0: must_be_pinned (8 MiB)
   // 1: startup_critical (16 MiB)
@@ -69,7 +69,7 @@ void test_prefill_tier_priority_and_ring_selection() {
   CHECK(res.is_pageable[3] == 0);
   // Total pinned (base + must_pin + ring + assigned_pinned) must stay <= budget.
   CHECK(req.base_pinned_bytes + (8ull << 20) + res.estimated_ring_bytes + res.pinned_assigned_bytes <=
-        req.pinned_budget_bytes);
+        req.pinned_budget.bytes());
   CHECK(res.pageable_assigned_bytes > 0);
 }
 
@@ -97,7 +97,7 @@ void test_close_densities_keep_the_densest_pinned() {
     DecodeTierRequest dreq;
     dreq.num_objects = kObjects;
     dreq.candidates = cands;
-    dreq.pinned_budget_bytes = kBytes * kObjects / 2;
+    dreq.pinned_budget = PinnedCap::of(kBytes * kObjects / 2);
     const DecodeTierResult d = HostTierAllocator::solve_decode(dreq);
     CHECK(d.spilled_count == kObjects / 2);
     for (int id = 0; id < kObjects; ++id) CHECK((d.is_pageable[size_t(id)] == 0) == (density_of(id) >= kObjects / 2));
@@ -105,7 +105,7 @@ void test_close_densities_keep_the_densest_pinned() {
     PrefillTierRequest preq;
     preq.num_objects = kObjects;
     preq.candidates = cands;
-    preq.pinned_budget_bytes = kBytes * kObjects / 2;
+    preq.pinned_budget = PinnedCap::of(kBytes * kObjects / 2);
     const PrefillTierResult p = HostTierAllocator::solve_prefill(preq);
     CHECK(p.feasible && p.priority_order.size() == size_t(kObjects));
     for (size_t i = 0; i < p.priority_order.size(); ++i)
@@ -143,7 +143,7 @@ void test_rounding_does_not_break_a_density_tie() {
   }
   CHECK(lowest < highest);  // the case is real: the quotients are not all one double
   req.num_objects = req.candidates.size();
-  req.pinned_budget_bytes = 100ull << 20;
+  req.pinned_budget = PinnedCap::of(100ull << 20);
   const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
   CHECK(res.feasible && res.priority_order.size() == req.candidates.size());
   for (size_t i = 1; i < res.priority_order.size(); ++i)
@@ -169,7 +169,7 @@ void test_decode_granule_ledger_no_magic_ratios() {
   req.packed_boundary_granules_per_obj = 1;
   // 20 MiB non-candidate pinned KV + 100 MiB pinned budget = 80 MiB room for cold experts.
   req.non_candidate_pinned_bytes = 20ull << 20;
-  req.pinned_budget_bytes = 100ull << 20;
+  req.pinned_budget = PinnedCap::of(100ull << 20);
 
   // 2 layers x 16 experts of 4.5 MiB each (72 MiB per layer, 144 MiB total > 80 MiB room).
   // With 2 MiB granule + 1 boundary granule: each isolated 4.5 MiB expert costs ceil(4.5/2)+1 = 4 granules = 8 MiB,
@@ -189,14 +189,47 @@ void test_decode_granule_ledger_no_magic_ratios() {
 
   const DecodeTierResult res = HostTierAllocator::solve_decode(req);
   CHECK(!res.all_fit_pinned);
-  CHECK(res.accounted_pinned_bytes <= req.pinned_budget_bytes);
+  CHECK(res.accounted_pinned_bytes <= req.pinned_budget.bytes());
   CHECK(res.spilled_count > 0);
   // Layer 0 experts (hottest, ids 0..15) pack cleanly into 72 MiB (capped by arena_group_max_bytes!) and stay Pinned!
   for (int i = 0; i < 16; ++i) CHECK(res.is_pageable[size_t(i)] == 0);
   // Remaining 8 MiB accommodates exactly 1 expert of layer 1 (6 MiB aligned + 2 MiB boundary = 8 MiB), spilling 15!
   CHECK(res.is_pageable[16] == 0);
   for (int i = 17; i < 32; ++i) CHECK(res.is_pageable[size_t(i)] == 1);
-  CHECK(res.accounted_pinned_bytes == req.pinned_budget_bytes);
+  CHECK(res.accounted_pinned_bytes == req.pinned_budget.bytes());
+}
+
+// The decode layout takes the dense staging ring off its pinned limit before it places the cold copies.  A limit the
+// ring fills is a limit with no room: every copy goes to pageable memory.  It never reads as no limit, which would keep
+// every copy pinned past the budget.
+void test_decode_ring_fills_the_pinned_limit() {
+  const uint64_t ring = 2 * (280ull << 20);  // two slots of the largest streamed dense layer
+  DecodeTierRequest req;
+  req.num_objects = 8;
+  for (int id = 0; id < 8; ++id) {
+    HostTierCandidate c;
+    c.id = id;
+    c.logical_bytes = 64ull << 20;
+    c.pinned_benefit_ms = double(8 - id);  // lower ids are hotter
+    c.tie_key = id;
+    req.candidates.push_back(c);
+  }
+  for (const uint64_t cap : {ring - uint64_t(2ull << 20), ring}) {
+    req.pinned_budget = PinnedCap::of(cap).less(ring);
+    CHECK(req.pinned_budget.capped() && req.pinned_budget.bytes() == 0);
+    CHECK(req.pinned_budget.holds(0) && !req.pinned_budget.holds(1));
+    const DecodeTierResult res = HostTierAllocator::solve_decode(req);
+    CHECK(!res.all_fit_pinned && res.spilled_count == req.candidates.size() && res.accounted_pinned_bytes == 0);
+  }
+  // Room for two copies past the ring: the two hottest stay pinned.
+  req.pinned_budget = PinnedCap::of(ring + (128ull << 20)).less(ring);
+  const DecodeTierResult two = HostTierAllocator::solve_decode(req);
+  CHECK(two.spilled_count == 6 && two.is_pageable[0] == 0 && two.is_pageable[1] == 0);
+  // No limit stays no limit whatever the ring takes: every copy pinned.
+  req.pinned_budget = PinnedCap::none().less(ring);
+  CHECK(!req.pinned_budget.capped());
+  const DecodeTierResult all = HostTierAllocator::solve_decode(req);
+  CHECK(all.all_fit_pinned && all.spilled_count == 0);
 }
 
 void test_ddr5_conservation_roofline_in_price_walk_pass() {
@@ -1349,6 +1382,7 @@ int main() {
   test_rounding_does_not_break_a_density_tie();
   test_sort_value();
   test_decode_granule_ledger_no_magic_ratios();
+  test_decode_ring_fills_the_pinned_limit();
   test_ddr5_conservation_roofline_in_price_walk_pass();
   test_native_grouped_indexer_spec();
   test_m4_4_kv_indexer_spec_and_decode_host_spill_priority();
