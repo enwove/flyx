@@ -6487,6 +6487,10 @@ void tuning_unlisted_device() {
                   block(unlisted.kernels, fp8, window) == 1,
               "an unlisted GPU: no [[rel_flash_block]] entry of the table it runs (the group's block of 64 rows)");
     }
+  const BackendOptions rtx5080 = settled_on("NVIDIA GeForce RTX 5080", 120);
+  for (bool fp8 : {false, true})
+    require(block(rtx5080.kernels, fp8, 0) == 0 && rtx5080.kernels.attn_far_pairs == 0,
+            "the RTX 5080: its table's [[rel_flash_block]] entries, a head a block, and no far kernel");
   // (Every own-table key and rule list of the tables is held here, `named` against `unlisted`.)
   // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
   // row and KV head

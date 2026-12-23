@@ -13,6 +13,29 @@ pdl = true
 # assistant -0.2%, two of six.
 round_sandwich_q8 = 2816
 
+# Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
+# KV head's group at every pass measured.  `cuda_bench relflash ROWS POSITION` (passes of 32 to 4,096 rows at 1,088 to
+# 132,096; RTX 5080 16 GB, driver 580.178.04, 350 W), a global visit over FP8 caches, ms a launch, a head a block / a
+# KV head's group: 32 rows at 132,096 5.26 / 9.04, 256 7.11 / 12.39, 1,024 21.57 / 24.56, 4,096 72.88 / 86.81; 4,096
+# at 33,792 19.82 / 23.86; over binary16 caches 4,096 at 132,096 74.97 / 87.33.  The far key tiles on their own kernel
+# (attn_far_pairs) beside a head a block lose here (76.41 over FP8 caches).  End to end, the 256K coding prompt of
+# Inkling-2-Mini-UD-IQ3_XXS (`flyx bench MODEL --prompts PROMPT -n 512 --ignore-eos --no-think --ctx 262144
+# --no-vision`, FP8 caches, runs in turns, the same 512 tokens in every run): its prompt 73.8 s with the group, 64.4
+# and 64.4 with a head a block, 65.0 and 64.9 with the far kernel beside it.
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "binary16"
+attn_gqa_block = 0  # a head a block
+
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "fp8"
+attn_gqa_block = 0
+
 # Gemma 4 12B's and 26B-A4B's Q4_0 projections (the QAT files' UD-Q4_K_XL) on gemm_q8_0_pass's tiles instead of
 # blocks_q8 (`cuda_bench passtiles Q4_0 30720x3840 3840x15360 8192x3840 8704x3840 3840x4096 3840x8192` and
 # `cuda_bench passtiles Q4_0 4224x2816 2816x2112 8192x2816 9216x2816 2816x4096 2816x8192`, 2026-12-22, RTX 5080
