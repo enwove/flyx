@@ -37,6 +37,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 Generation::~Generation() {
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
+  e_->note_decoded(emitted_);
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -1156,6 +1157,9 @@ bool Generation::ensure_decode_home(std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
+  // Alone on the engine, the session may move the drafters' weights to their other decode layout
+  // (Engine::choose_draft_layout); the work below is then solved for it.
+  if (e_->generations() <= 1) e_->choose_draft_layout();
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   if (e_->generations() <= 1) e_->release_unified_prefill_plans();
   // A home already active is the allocator's fast path (no publish).

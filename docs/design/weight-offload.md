@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 140. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 141. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -71,6 +71,46 @@ the optional `trim` callback null. The shared KV pools still reclaim idle pages 
 The head and the dense layers compete for the device's room by the time a round saves for each byte held there. Off the
 device the head is read in place on every round. A dense layer whose MLP the CPU may run costs what that path costs, not
 its read over the link, so where layers' MLPs run on the CPU the head stays on the device ahead of them.
+
+## Drafter weights
+
+A drafter's weights are worth their room by the rounds that read them. The parts its context step reads
+(`WeightBlock::read_by_context`: DFlash2's shared weights, an MTP's context part) are read by every decode round, a
+plain or a lookup round too. The parts its draft step alone reads are read by the rounds that draft: each step of a
+sequential drafter, one pass of a block drafter (`WorkBatch::draft_steps`), in the share of rounds that draft
+(`WorkBatch::draft_share`). A sparse part (DFlash2's selector codebooks) is worth what its uses say a round of drafts
+reads of it.
+
+A block drafter's context step (DFlash2's, DSpine's) reads a row's taps alone (`WeightBlock::context_may_wait`). Where
+the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`; CUDA: four of the widest rounds,
+`flyx_seq::KeptTaps`), a round of the sequence keeps its rows' taps in place of the step, and the next round that
+drafts from the block runs the step on every kept row before it drafts. A round whose rows would overrun the rows
+kept, a prompt pass, a checkpoint and a round of several sequences run it on the kept rows first, then their own step
+on their rows. The drafter's K and V rows are the bits the step writes a round at a time (`kept_taps_like_each_round`).
+Its context part is then read by the rounds that draft and once in `context_kept_rows` rows of the others
+(`WorkBatch::context_kept_rows`): a plain or a lookup round reads none of the drafter's weights.
+
+Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
+differ: with the draft parts held (share 1), the model's layers or experts give up the room, and every round, a plain
+one too, reads them from host memory; with the draft parts in host memory (share 0), plain rounds run at the full
+model's speed and a drafted round reads its drafter's parts in place. Which is faster depends on the text: a chat
+reply accepts a few drafts a round, code continued or a passage copied accepts many. Each layout is rated by its best
+round's tokens a millisecond (`Engine::layout_rate`): its rounds priced on that placement (`plan::price_drafter_reads`
+beside `plan::price_decode_round`), the tokens a chain gives by the acceptance the engine's sessions saw
+(`SpecController::layout_tokens`). The load decodes in the better of the two by the guess a session starts from, and
+keeps the other one reachable: every weight either layout leaves off the device gets its host copy, pinned where
+either reads it in place. In the host-memory layout the sessions still try their drafters
+(`SpecController::kRetryShare`), so their acceptance keeps being measured.
+
+A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
+again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
+other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
+ended), the engine adds the time the tokens decoded since it last looked lost in the current layout against the other
+(`plan::DraftLayoutRental`), moves once that loss reaches the move's cost, and forgets the loss when the current
+layout leads again. Like renting skis before buying: weighed after every token, this would spend at most twice what
+the better of never moving and moving at once would have spent, however long the other layout leads; weighed only
+where a move can happen, each weighing can add past that bound what the tokens since the one before lost. A move
+installs the new layout's round prices, so the chooser and the scheduler's batches start from that layout's costs.
 
 ## Per-request plans
 

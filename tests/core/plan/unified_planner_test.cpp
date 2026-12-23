@@ -1019,6 +1019,121 @@ void test_dflash2_host_codebooks_placement() {
   }
 }
 
+// A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part
+// every round, its draft parts the rounds that draft, a block drafter once a round.  The model of 2 GiB of experts
+// beside 1.2 GiB of dense weights and a block drafter of 576 MiB on 3 GiB: every round drafting keeps the drafter on
+// the device; none drafting leaves its draft parts in host memory, their room to the experts, and its context part
+// held, but where the backend keeps the taps its context step may wait on (WorkBatch::context_kept_rows), read once
+// in so many rows, that part leaves too.  The share and the kept rows are part of the decode layout's cache key.
+void test_drafter_weights_by_draft_share() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 29);
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = 2048;
+  auto add_part = [&](int part, const char* name, uint64_t bytes, bool ctx) {
+    WeightBlock w;
+    w.name = name;
+    w.kind = ObjectKind::drafter_weights;
+    w.part = part;
+    w.bytes = bytes;
+    w.read_by_context = ctx;
+    drafter.weights.push_back(std::move(w));
+  };
+  add_part(0, "drafter 0 shared weights", 64 * kMiB, true);
+  add_part(1, "drafter 0 layer 0", 256 * kMiB, false);
+  add_part(2, "drafter 0 layer 1", 256 * kMiB, false);
+  drafter.weights[0].context_may_wait = true;
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+
+  auto request = [&](double share, int kept_rows = 0, uint64_t device_bytes = 3 * kGiB) {
+    PlanRequest r = rig.req;
+    r.work.context_kept_rows = kept_rows;
+    r.state.budgets.device_bytes = device_bytes;
+    r.state.budgets.pinned_bytes = 6 * kGiB;
+    r.state.budgets.ram_bytes = 16 * kGiB;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = 7;
+    r.work.rows = 8;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    return r;
+  };
+  auto keep_of = [](const UnifiedPlan& p, int part) {
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return p.walk_plan.keep[size_t(o.id)];
+    return Keep::resident;
+  };
+  auto context_flag = [](const UnifiedPlan& p, int part) {
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.read_by_context;
+    return false;
+  };
+  auto waits = [](const UnifiedPlan& p, int part) {
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.context_may_wait;
+    return false;
+  };
+  auto expert_bytes_held = [](const UnifiedPlan& p) {
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < p.manifest->objects.size(); ++i)
+      if (p.manifest->objects[i].kind == ObjectKind::expert_group && p.walk_plan.keep[i] == Keep::resident)
+        bytes += p.manifest->objects[i].bytes;
+    return bytes;
+  };
+
+  UnifiedPlanner planner;
+  const PlanRequest drafting = request(1.0), plain = request(0.0);
+  const UnifiedPlan held = planner.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/false);
+  const UnifiedPlan read = planner.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/false);
+  check(held.ok && held.manifest && read.ok && read.manifest,
+        "draft share: both decode layouts solved: " + held.error + read.error);
+  if (!held.manifest || !read.manifest) return;
+  check(context_flag(held, 0) && !context_flag(held, 1) && !context_flag(held, 2),
+        "draft share: the manifest marks the part the context step reads");
+  check(keep_of(held, 0) == Keep::resident && keep_of(held, 1) == Keep::resident &&
+            keep_of(held, 2) == Keep::resident,
+        "draft share 1: a block drafter read once a round stays on the device");
+  check(keep_of(read, 0) == Keep::resident && keep_of(read, 1) != Keep::resident &&
+            keep_of(read, 2) != Keep::resident,
+        "draft share 0: the draft parts leave the device, the context part (read every round) stays");
+  check(expert_bytes_held(read) > expert_bytes_held(held) && read.layout_hash != held.layout_hash,
+        "draft share 0: the drafter's room goes to experts (" + std::to_string(expert_bytes_held(read) / kMiB) +
+            " MiB against " + std::to_string(expert_bytes_held(held) / kMiB) + ")");
+
+  // On 2.5 GiB the experts no longer all fit beside the dense weights.
+  const PlanRequest tight = request(0.0, 0, 2560 * kMiB), kept = request(0.0, /*kept_rows=*/64, 2560 * kMiB);
+  const UnifiedPlan eager = planner.solve_decode_layout(tight, tight.work.post_ctx(), /*use_cache=*/false);
+  const UnifiedPlan parked = planner.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/false);
+  check(eager.ok && eager.manifest && parked.ok && parked.manifest,
+        "draft share 0 on 2.5 GiB: solved: " + eager.error + parked.error);
+  if (!eager.manifest || !parked.manifest) return;
+  check(waits(parked, 0) && !waits(parked, 1) && !waits(parked, 2),
+        "draft share: the manifest marks the context part whose step may wait");
+  check(keep_of(eager, 0) == Keep::resident && keep_of(parked, 0) != Keep::resident &&
+            keep_of(parked, 1) != Keep::resident && keep_of(parked, 2) != Keep::resident &&
+            expert_bytes_held(parked) > expert_bytes_held(eager),
+        "draft share 0 on 2.5 GiB: the context part read every round stays, read once in 64 rows it leaves, its "
+        "room to the experts (" + std::to_string(expert_bytes_held(parked) / kMiB) + " MiB against " +
+            std::to_string(expert_bytes_held(eager) / kMiB) + ")");
+
+  UnifiedPlanner cached;
+  const UnifiedPlan c1 = cached.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/true);
+  const UnifiedPlan c0 = cached.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/true);
+  const UnifiedPlan ck = cached.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/true);
+  check(c1.ok && c0.ok && ck.ok && c1.layout_hash == held.layout_hash && c0.layout_hash == read.layout_hash &&
+            ck.layout_hash == parked.layout_hash,
+        "draft share: a cached layout of one share or kept rows is not served for another");
+}
+
 // Draft trees on by default stay only where the decode layout holds every weight on the device
 // (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
 // experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
@@ -1343,6 +1458,7 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_dflash2_host_codebooks_placement();
+  test_drafter_weights_by_draft_share();
   test_default_trees_need_every_weight_on_device();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();

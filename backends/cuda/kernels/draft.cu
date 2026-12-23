@@ -711,6 +711,43 @@ struct TapPackPtrs {
   const float* p[kMaxPagedTaps];
 };
 
+// grid (rows, F chunks of 4096): round row r at position P->start + r into kept row (position % kept).
+__global__ void k_keep_taps(const float* taps, int ld, int F, const DevParams* P, float* kept, int kept_rows) {
+  pdl_trigger();
+  if (P->noop) return;
+  const int r = blockIdx.x;
+  const float* src = taps + size_t(r) * ld;
+  float* dst = kept + size_t((P->start + r) % kept_rows) * F;
+  const int end = min(F, int(blockIdx.y + 1) * 4096);
+  for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+}
+
+// grid (rows, F chunks of 4096): row r of out the kept taps of position P->position - back + r; zeros below
+// P->context_end (a row the context step ran on, or none).
+__global__ void k_kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P, int back, float* out,
+                                 int ld_out) {
+  pdl_trigger();
+  const int r = blockIdx.x, pos = P->position - back + r;
+  float* dst = out + size_t(r) * ld_out;
+  const int end = min(F, int(blockIdx.y + 1) * 4096);
+  if (pos < P->context_end) {
+    for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = 0.f;
+    return;
+  }
+  const float* src = kept + size_t(pos % kept_rows) * F;
+  for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void k_kept_context_end(DevParams* P, int leave) {
+  pdl_trigger();
+  P->context_end = max(P->context_end, P->position - leave);
+}
+
+__global__ void k_kept_context_below(DevParams* P, int pos) {
+  pdl_trigger();
+  P->context_end = min(P->context_end, pos);
+}
+
 __global__ void k_tap_pack_rows(TapPackPtrs taps, int n_taps, int row_offset, int H, float* __restrict__ out,
                                   int ld_out) {
   pdl_trigger();
@@ -743,6 +780,7 @@ __device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, cons
   if (skip_if_noop && P->noop) return;
   const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, d = threadIdx.x;
   const int pos = (pos_sel == kPosStart ? P->start : P->position) + r;
+  if (pos_sel == kPosKept && pos < P->context_end) return;  // (the whole block: pos is the row's)
   const float* row = kv + size_t(r) * ld + size_t(layer) * 2 * nkv * hd;
   const float v = row[kh * hd + d];
   const float inv = rsqrtf(block_sum(v * v) / hd + eps);
@@ -1170,6 +1208,20 @@ void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int row
   for (int t = 0; t < n_taps; ++t) pt.p[t] = taps[t];
   k_tap_pack_rows<<<dim3(rows, n_taps), 256, 0, st>>>(pt, n_taps, row_offset, H, out, ld_out);
 }
+
+void keep_taps(const float* taps, int ld, int F, int rows, const DevParams* P, float* kept, int kept_rows,
+               cudaStream_t st) {
+  k_keep_taps<<<dim3(rows, ceil_div(F, 4096)), 256, 0, st>>>(taps, ld, F, P, kept, kept_rows);
+}
+
+void kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P, int back, int rows, float* out,
+                    int ld_out, cudaStream_t st) {
+  k_kept_taps_rows<<<dim3(rows, ceil_div(F, 4096)), 256, 0, st>>>(kept, kept_rows, F, P, back, out, ld_out);
+}
+
+void kept_context_end(DevParams* P, int leave, cudaStream_t st) { k_kept_context_end<<<1, 1, 0, st>>>(P, leave); }
+
+void kept_context_below(DevParams* P, int pos, cudaStream_t st) { k_kept_context_below<<<1, 1, 0, st>>>(P, pos); }
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,

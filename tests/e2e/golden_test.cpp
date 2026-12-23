@@ -783,8 +783,9 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
   return e;
 }
 
-// Exercise streamed prefill with the production loader. Decode returns to the solved layout.
-std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
+// Exercise a prefill plan of the given rules (the rest resident) with the production loader. Decode returns to the
+// solved layout.
+std::unique_ptr<Engine> hand_prefill(const std::string& model, EngineOptions opt, const json& rules) {
   auto e = std::make_unique<Engine>();
   std::string err;
   bool ok = false;
@@ -792,8 +793,6 @@ std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions
     const ScratchDir scratch("flyx-streamed");
     std::filesystem::create_directories(scratch.path());
     const auto path = scratch.path() / "plan.json";
-    json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
-    if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
     {
       std::ofstream out(path, std::ios::binary | std::ios::trunc);
       out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
@@ -803,11 +802,18 @@ std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions
     ok = e->load(model, opt, &err);
   }
   if (!ok) {
-    std::fprintf(stderr, "streamed prefill load failed: %s\n", err.c_str());
+    std::fprintf(stderr, "a hand prefill plan's load failed: %s\n", err.c_str());
     std::exit(1);
   }
-  check(e->unified_loop_available(), "streamed prefill uses unified execution");
+  check(e->unified_loop_available(), "a hand prefill plan uses unified execution");
   return e;
+}
+
+// Streamed prefill layers (past the first with keep_first).
+std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
+  json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
+  if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
+  return hand_prefill(model, std::move(opt), rules);
 }
 
 // Every dense layer streamed in decode (FLYX_DECODE_STREAM=all): the rounds copy each layer a layer ahead into the
@@ -2918,6 +2924,159 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
                                              std::to_string(trunks) + " of " + std::to_string(prompts) + " prompts)");
 }
 
+// A block drafter's context step on the taps its rounds keep (CUDA: flyx_seq::KeptTaps, backend option kept_taps=0
+// runs it every round) writes its cache's bits: each round's drafts, their confidences, the drafts accepted and the
+// tokens the same with the taps kept and without, over plain rounds that keep more rows than the taps hold, drafted
+// rounds after them, two rounds in flight, rounds of two sequences (launch_batch) on kept rows, a rewind into the last
+// round, a checkpoint restored and a prompt continued; and a prompt continued under a prefill plan that streams the
+// drafter's weights, which have no device pages outside its steps (its publish settles the rows kept).
+void kept_taps_like_each_round(const std::string& model, const std::vector<int32_t>& prompt) {
+  // Widths chosen every round (-1): the plain round's plan beside the drafted ones.
+  auto kept = make(model, "cuda", true, g_block, KvFormat::binary16, "", false, 1024, -1);
+  auto each = make(model, "cuda", true, g_block, KvFormat::binary16, "kept_taps=0", false, 1024, -1);
+  auto kept_rows = [](Engine* e) {
+    flyx_backend_abilities ab{};
+    check(flyx_backend_query_abilities(e->api(), e->bmodel(), &ab) == 0, "kept taps: the backend's abilities");
+    return ab.context_kept_rows;
+  };
+  const int rows = kept_rows(kept.get());
+  const std::vector<int>& widths = kept->widths();
+  const size_t n = widths.size();
+  size_t plain = n, drafted = n;  // the plain round's plan and the widest drafted one
+  for (size_t i = 0; i < n; ++i) {
+    if (widths[i] == 0) plain = i;
+    else if (drafted == n || widths[i] > widths[drafted]) drafted = i;
+  }
+  if (rows <= 0 || kept_rows(each.get()) != 0 || plain == n || drafted == n || widths != each->widths()) {
+    check(false, "kept taps: " + std::to_string(rows) + " rows kept, " + std::to_string(kept_rows(each.get())) +
+                     " with kept_taps=0, " + std::to_string(n) + " round plans (" +
+                     std::string(plain == n ? "no" : "a") + " plain one, " + std::string(drafted == n ? "no" : "a") +
+                     " drafted one), alike with kept_taps=0: " + (widths == each->widths() ? "yes" : "no"));
+    return;
+  }
+  // Every read's entry and every call's return, in order.
+  auto script = [&](Engine* e, int* drafted_rounds) {
+    const auto* api = e->api();
+    std::vector<int64_t> out;
+    Session s(e);
+    if (!init_checked(s)) return out;
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    std::vector<int32_t> stream = prompt;  // the prompt, then every token emitted: stream[position] is the anchor
+    auto note = [&](const flyx_round_result& r) {
+      out.insert(out.end(), {r.position, r.n_tokens, r.n_accepted, r.n_drafts});
+      out.insert(out.end(), r.tokens, r.tokens + r.n_tokens);
+      out.insert(out.end(), r.drafts, r.drafts + r.n_drafts);
+      for (int i = 0; i < std::min(r.n_drafts, int32_t(FLYX_MAX_ROWS)); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &r.draft_prob[i], sizeof(bits));
+        out.push_back(bits);
+      }
+      stream.resize(size_t(r.position - r.n_tokens + 1));
+      stream.insert(stream.end(), r.tokens, r.tokens + r.n_tokens);
+      *drafted_rounds += r.n_drafts > 0;
+    };
+    auto read = [&] {
+      flyx_round_result r{};
+      if (api->read(s.seq(), &r) != 0) return false;
+      note(r);
+      return true;
+    };
+    auto launch = [&](size_t plan) { return launch_on(e, e->round_plan(plan), s, &g); };
+    auto rounds = [&](size_t plan, int n) {
+      for (int i = 0; i < n; ++i)
+        if (!launch(plan) || !read()) return false;
+      return true;
+    };
+    flyx_round_result r{};
+    bool ok = api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0 &&
+              api->read(s.seq(), &r) == 0;
+    if (ok) note(r);
+    // past the rows the taps hold, then drafted
+    ok = ok && rounds(drafted, 1) && rounds(plain, rows + 6) && rounds(drafted, 2) && rounds(plain, 5) &&
+         rounds(drafted, 1);
+    // two in flight, either order
+    ok = ok && launch(plain) && launch(drafted) && read() && read() && launch(drafted) && launch(plain) && read() &&
+         read();
+    // rounds of two sequences on the rows the first kept (launch_batch runs the step on them first), plain and
+    // drafted, then the first's own rounds again
+    Session other(e);
+    ok = ok && init_checked(other) &&
+         api->prefill(e->prefill_plan(), other.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0 &&
+         api->read(other.seq(), &r) == 0 && rounds(plain, 5);
+    for (const size_t plan : {plain, plain, drafted}) {
+      const std::vector<flyx_plan*> plans(2, e->round_plan(plan));
+      const std::vector<Session*> both{&s, &other};
+      const std::vector<const flyx_gen_params*> gens(2, &g);
+      flyx_round_result o{};
+      ok = ok && launch_together(e, plans, both, gens) && read() && api->read(other.seq(), &o) == 0;
+      if (ok) {
+        out.insert(out.end(), {o.position, o.n_tokens, o.n_accepted, o.n_drafts});
+        out.insert(out.end(), o.tokens, o.tokens + o.n_tokens);
+      }
+    }
+    ok = ok && rounds(plain, 3) && rounds(drafted, 1);
+    // a rewind into the last round
+    ok = ok && rounds(plain, 3);
+    if (ok) {
+      const int32_t pos = int32_t(stream.size()) - 2;
+      out.push_back(api->rewind(s.seq(), pos, stream[size_t(pos)]));
+      stream.resize(size_t(pos) + 1);
+      ok = out.back() == 1 && rounds(drafted, 2) && rounds(plain, 4) && rounds(drafted, 1);
+    }
+    // a checkpoint, rounds past it, its restore
+    if (ok) {
+      const int32_t at = api->checkpoint(s.seq(), 0);
+      out.push_back(at);
+      const std::vector<int32_t> back = stream;  // the stream at the checkpoint: its anchor at `at`
+      ok = at == int32_t(stream.size()) - 1 && rounds(plain, 6) && rounds(drafted, 1);
+      if (ok) {
+        out.push_back(api->restore(s.seq(), 0, back.back()));
+        stream = back;
+        ok = out.back() == at && rounds(drafted, 1) && rounds(plain, 20) && rounds(drafted, 1);
+      }
+    }
+    // a prompt continued after kept rows
+    if (ok) {
+      stream.insert(stream.end(), prompt.begin(), prompt.begin() + std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)));
+      const std::vector<int32_t> more(stream.end() - std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)) - 1,
+                                      stream.end());  // the anchor, then the new tokens
+      ok = api->prefill(e->prefill_plan(), s.seq(), more.data(), int32_t(more.size()), &g) == 0 &&
+           api->read(s.seq(), &r) == 0;
+      if (ok) {
+        note(r);
+        ok = rounds(drafted, 1) && rounds(plain, 3) && rounds(drafted, 1);
+      }
+    }
+    if (!ok) out.push_back(-1);
+    return out;
+  };
+  int with_kept = 0, with_each = 0;
+  const std::vector<int64_t> a = script(kept.get(), &with_kept), b = script(each.get(), &with_each);
+  check(!a.empty() && a.back() != -1 && a == b && with_kept > 10,
+        "kept taps: " + std::to_string(with_kept) + " drafted rounds, their drafts, confidences and tokens those of " +
+            "every round's context step (" + std::to_string(a.size()) + " values against " +
+            std::to_string(b.size()) + ")");
+  const json streamed_drafter = json::array({{{"kind", "drafter_weights"}, {"keep", "streamed"}}});
+  auto continued = [&](Engine* e) {
+    Session s(e);
+    std::vector<int32_t> out;
+    if (!init_checked(s)) return out;
+    out = gen(s, prompt, 24).tokens;
+    std::vector<int32_t> longer = prompt;
+    longer.insert(longer.end(), out.begin(), out.end());
+    longer.insert(longer.end(), prompt.begin(), prompt.begin() + std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)));
+    const std::vector<int32_t> more = gen(s, longer, 24).tokens;
+    out.insert(out.end(), more.begin(), more.end());
+    return out;
+  };
+  const std::vector<int32_t> ta = continued(hand_prefill(model, kept->options(), streamed_drafter).get()),
+                             tb = continued(hand_prefill(model, each->options(), streamed_drafter).get());
+  check(ta.size() == 48 && ta == tb,
+        "kept taps beside a prefill plan streaming the drafter's weights: a continued prompt's tokens those of every "
+        "round's context step");
+}
+
 // DFlash2's trees by default (Model::draft_trees_by_default): with the width chosen every round, its trees beside its
 // chains on an attention-only target (a gated delta net's target drafts chains unless trees are asked for), the
 // reference's tokens and plain decoding's for one seed; a pinned width (--width N) its chain of N, unless trees are
@@ -4523,6 +4682,8 @@ int main(int argc, char** argv) {
       if (g_block == "dflash2" || (g_block == "eagle4" && backend == "cuda"))
         drafted_trees(model, backend, prompt, want, oracle);
       if (g_block == "dflash2") dflash2_trees_by_default(model, backend, prompt, want);
+      if (backend == "cuda" && (g_block == "dflash2" || g_block == "dflash" || g_block == "dspine"))
+        kept_taps_like_each_round(model, prompt);
     }
 
     // MTP drafter: same tokens; drafts equal to the reference's; state kept
