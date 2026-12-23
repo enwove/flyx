@@ -2438,34 +2438,55 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
   }
 }
 
-// grid (rows, nh), block HD: one query head's output, a thread a dimension (reads across the threads in a row).
+// grid (rows, nh), block HD: one query head's output, a thread a dimension (reads across the threads in a row).  Every
+// thread reads a split's maximum and sum at once (the head's maximum in any order is the same), and each sum runs in
+// the order of its splits and slices with the values it reads fetched ahead of it: the head's terms of the first
+// kStaged splits and slices into shared memory by all the block's threads, a dimension's own kFinishAhead at a time
+// into registers.  The loads overlap; the operations and their order are the bits'.
 template <int HD>
 __global__ void __launch_bounds__(HD)
     k_strata_finish(int nh, int nkv, const DevParams* P, const float* __restrict__ part, int slots, int used_cap,
                     const float* __restrict__ delta, int slices, const float* gate, int ld_gate, Out out, int ld_out,
                     int from, RelStrata rel = {}) {
+  constexpr int kStaged = 128, kFinishAhead = 32;
+  static_assert(kRoundSplits <= kStaged && kMtpStrataSplits <= kStaged && kStrataSlices <= kStaged &&
+                    kMtpStrataSlices <= kStaged,
+                "the caches' splits and slices staged whole");
   pdl_trigger();
   __shared__ float sA[HD];
-  __shared__ float s_w[128];
-  __shared__ float s_M, s_L;
+  __shared__ float s_w[kStaged], s_l[kStaged], s_dl[kStaged], s_max[HD / 32];
+  __shared__ float s_L;
   const int r = blockIdx.x, h = blockIdx.y, G = nh / nkv, kvh = h / G, g = h - kvh * G, d = threadIdx.x;
   if (P->position + r < from) return;  // exact attention's row
   const int total = P->position + r + 1, used = attn_split_used(total, used_cap);
-  const float* dr = delta + (size_t(r) * nkv + kvh) * slices * G * (2 * HD + 1) + size_t(g) * (2 * HD + 1);
+  const size_t slice_floats = size_t(G) * (2 * HD + 1);
+  const float* dr = delta + (size_t(r) * nkv + kvh) * slices * slice_floats + size_t(g) * (2 * HD + 1);
   const float* pr = part + (size_t(r) * nh + h) * slots * (HD + 2);
   const float sk = rel.sink ? rel.sink[size_t(r) * rel.ld_sink + h] : -INFINITY;
-  if (d < 32) {
-    float M = sk;
-    for (int s = d; s < used; s += 32) M = fmaxf(M, pr[s * (HD + 2)]);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
-    if (d == 0) s_M = M;
+  float M = sk;
+  for (int s = d; s < used; s += HD) {
+    const float pm = pr[s * (HD + 2)];
+    M = fmaxf(M, pm);
+    if (s < kStaged) {
+      s_w[s] = pm;
+      s_l[s] = pr[s * (HD + 2) + 1];
+    }
   }
+  for (int s = d; s < slices && s < kStaged; s += HD) s_dl[s] = dr[size_t(s) * slice_floats + 2 * HD];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+  if (d % 32 == 0) s_max[d / 32] = M;
   __syncthreads();
-  const float M = s_M;
+#pragma unroll
+  for (int i = 0; i < HD / 32; ++i) M = fmaxf(M, s_max[i]);
+  auto weight = [&](int s) {  // split s's share of the copy's attention
+    if (s < kStaged) return s_w[s];
+    const float pm = pr[s * (HD + 2)];
+    return pm == -INFINITY ? 0.f : __expf(pm - M);
+  };
   if (M != -INFINITY) {
-    for (int s = d; s < used && s < 128; s += HD) {
-      const float pm = pr[s * (HD + 2)];
+    for (int s = d; s < used && s < kStaged; s += HD) {
+      const float pm = s_w[s];
       s_w[s] = pm == -INFINITY ? 0.f : __expf(pm - M);
     }
   }
@@ -2474,23 +2495,40 @@ __global__ void __launch_bounds__(HD)
     float L = rel.sink ? __expf(sk - M) : 0.f;
     if (M != -INFINITY) {
       for (int s = 0; s < used; ++s) {
-        const float w = s < 128 ? s_w[s] : (pr[s * (HD + 2)] == -INFINITY ? 0.f : __expf(pr[s * (HD + 2)] - M));
-        if (w != 0.f) L += pr[s * (HD + 2) + 1] * w;
+        const float w = weight(s);
+        if (w != 0.f) L += (s < kStaged ? s_l[s] : pr[s * (HD + 2) + 1]) * w;
       }
     }
-    for (int s = 0; s < slices; ++s) L += dr[size_t(s) * G * (2 * HD + 1) + 2 * HD];
+    for (int s = 0; s < slices; ++s) L += s < kStaged ? s_dl[s] : dr[size_t(s) * slice_floats + 2 * HD];
     s_L = L;
   }
   float A = 0.f, f = 0.f;  // the copy's attention, as the combine; the slices' changes in order
   if (M != -INFINITY)
-    for (int s = 0; s < used; ++s) {
-      const float w = s < 128 ? s_w[s] : (pr[s * (HD + 2)] == -INFINITY ? 0.f : __expf(pr[s * (HD + 2)] - M));
-      if (w != 0.f) A += pr[s * (HD + 2) + 2 + d] * w;
+    for (int s0 = 0; s0 < used; s0 += kFinishAhead) {
+      float v[kFinishAhead];
+#pragma unroll
+      for (int k = 0; k < kFinishAhead; ++k) v[k] = s0 + k < used ? pr[(s0 + k) * (HD + 2) + 2 + d] : 0.f;
+#pragma unroll
+      for (int k = 0; k < kFinishAhead; ++k) {
+        if (s0 + k >= used) break;
+        const float w = weight(s0 + k);
+        if (w != 0.f) A += v[k] * w;
+      }
     }
-  for (int s = 0; s < slices; ++s) {
-    const float* ds = dr + size_t(s) * G * (2 * HD + 1);
-    A -= ds[HD + d];
-    f += ds[d];
+  for (int s0 = 0; s0 < slices; s0 += kFinishAhead) {
+    float c[kFinishAhead], e[kFinishAhead];
+#pragma unroll
+    for (int k = 0; k < kFinishAhead; ++k) {
+      const bool in = s0 + k < slices;
+      c[k] = in ? dr[size_t(s0 + k) * slice_floats + HD + d] : 0.f;
+      e[k] = in ? dr[size_t(s0 + k) * slice_floats + d] : 0.f;
+    }
+#pragma unroll
+    for (int k = 0; k < kFinishAhead; ++k) {
+      if (s0 + k >= slices) break;
+      A -= c[k];
+      f += e[k];
+    }
   }
   sA[d] = A;
   fwht<HD>(sA, 1);  // back from the rotated basis (also synchronizes s_L before the divide)
