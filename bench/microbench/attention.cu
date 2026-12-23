@@ -637,7 +637,7 @@ void bench_qsa(int argc, char** argv) {
     k_fill_group_keys<<<1024, 256>>>(cache, max_groups, dim, 53u);
     k_fill_index_raw<<<256, 256>>>(cache.raw, raw_ring, dim, 55u);
     void* sel_scratch = nullptr;
-    const int att_tile = qsa_attend_rows(tile, ctx);
+    const int att_tile = max_rows;  // a pass's selections hold all its rows (its workspace's): one launch
     float* scores = here.alloc<float>(size_t(tile) * stride);
     int* selected = here.alloc<int>(size_t(att_tile) * keep);
     float* part = here.alloc<float>(size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2));

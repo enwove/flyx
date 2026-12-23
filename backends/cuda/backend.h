@@ -535,6 +535,9 @@ struct RowBufs {
   float *ple_embed = nullptr, *ple_input = nullptr;
   int* ple_ids = nullptr;
   float* index_proj = nullptr;
+  // A prompt pass's selections, QSA's or a DSA indexer's, all its rows' (RowNeeds::index_keep groups a row; a round's
+  // are the session's: flyx_seq::index_selected).
+  int* index_selected = nullptr;
   float *hc_wide = nullptr, *hc_norm = nullptr, *hc_inject = nullptr;
   float *res_bank = nullptr, *prelude_cur = nullptr, *prelude_blocks = nullptr;
   float *loop_bank = nullptr, *loop_bank_out = nullptr, *loop_msg = nullptr;
@@ -1607,9 +1610,9 @@ struct flyx_seq {
   std::vector<flyx::cuda::ShortConvBuf> sconv;
   std::vector<flyx::cuda::IndexBuf> index_bufs;
   int index_tile = flyx::cuda::kIndexTile;
-  int index_selected_cap = flyx::cuda::kIndexTile;
+  int index_selected_cap = FLYX_MAX_ROWS;  // the rows index_selected holds: a round's (wide_rows)
   float* index_scores = nullptr;
-  int* index_selected = nullptr;
+  int* index_selected = nullptr;  // a round's selections (a prompt pass's: RowBufs::index_selected)
   void* index_select_scratch = nullptr;
   // Every gated delta net's state, window and replay buffers on the device, for a round's commit in two launches
   // (gdn_fold_layers); null where the layers are not alike or their states not 16-byte aligned.

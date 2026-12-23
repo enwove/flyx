@@ -1083,6 +1083,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.ple_heads = n.ple_heads;
   spec.hc_streams = m->hc_static ? 0 : n.hc_streams;  // hc_norm: READ and WRITE norm no stream
   spec.index_proj = n.index_proj;
+  spec.index_keep = n.index_keep;
   spec.max_bank = n.max_bank;
   spec.max_loop_rank = n.max_loop_rank;
   spec.rel_q = n.rel_q;
@@ -1173,6 +1174,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   }
   if (lay.loop_msg.valid()) b->loop_msg = lay.loop_msg.ptr<float>(base);
   if (lay.index_proj.valid()) b->index_proj = lay.index_proj.ptr<float>(base);
+  if (lay.index_selected.valid()) b->index_selected = lay.index_selected.ptr<int>(base);
   if (lay.lora.valid()) b->lora = lay.lora.ptr<float>(base);
   if (lay.lora_part.valid()) b->lora_part = lay.lora_part.ptr<float>(base);
   if (lay.h.valid()) b->h = lay.h.ptr<float>(base);
@@ -3330,7 +3332,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->index_tile = qsa_static_score_tile(stride);
     s->index_scores_bytes =  // tile x stride floats (op_sizing.h)
         size_t(ws_sizing::index_score_floats(s->index_tile, s->cap, m->need.index_group)) * sizeof(float);
-    s->index_selected_cap = qsa_attend_rows(s->index_tile, s->cap);
+    // A round's selections (a prompt pass's are in its workspace: RowBufs::index_selected).
+    s->index_selected_cap = m->wide_rows;
     s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);

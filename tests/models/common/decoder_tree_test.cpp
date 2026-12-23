@@ -2167,7 +2167,7 @@ int main() {
     op_sizing::GenericWorkspaceDims want{};
     want.hidden = H, want.k_max = H, want.proj = stacked, want.act = H, want.q = q_dim;
     want.n_heads = heads, want.head_dim = kHd, want.has_global_attn = true, want.q8_parts = true;
-    want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim;
+    want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim, want.index_keep = 64;  // a prompt pass's selections
     want.decode_once_codes_bytes = uint64_t(stacked) * H;
     want.decode_once_scales_bytes = uint64_t(stacked) * (H / 16) * sizeof(float);
     bool same = ta.children[1].children.size() == 1;

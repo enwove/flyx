@@ -927,14 +927,10 @@ void test_qsa_dynamic_tiling() {
     check("qsa_pass_tiling 32K under 815K cap restores tile=512",
           p32k.stride == 8064 && (p32k.stride & 1) == 0 && p32k.score_tile == kIndexTileMax &&
               p32k.attend_tile == kIndexTileMax && size_t(p32k.score_tile) * size_t(p32k.stride) * sizeof(float) <= sb815);
-    check("qsa_attend_rows: the larger of a score tile and kQsaAttendRowsMax or the capacity, rounded down to 8s",
-          qsa_attend_rows(127, 262176) == kQsaAttendRowsMax && qsa_attend_rows(127, 1000) == 1000 &&
-              qsa_attend_rows(127, 300) == 296 && qsa_attend_rows(299, 256) == 296 &&
-              qsa_attend_rows(512, 300) == 512 && qsa_attend_rows(16, 20) == 16);
-    const QsaPassTiling p32k_wide = qsa_pass_tiling(stride815, st815, sb815, kQsaAttendRowsMax, 4, 32252, true);
-    check("qsa_pass_tiling 32K under 815K cap: tile=512 scored, kQsaAttendRowsMax rows attended",
-          p32k_wide.stride == 8064 && p32k_wide.score_tile == kIndexTileMax &&
-              p32k_wide.attend_tile == kQsaAttendRowsMax &&
+    // A prompt pass's selections hold all its rows (its workspace's): its attention one launch.
+    const QsaPassTiling p32k_wide = qsa_pass_tiling(stride815, st815, sb815, 16384, 4, 32252, true);
+    check("qsa_pass_tiling 16384 rows to 32K under 815K cap: tile=512 scored, the pass's rows attended at once",
+          p32k_wide.stride == 8064 && p32k_wide.score_tile == kIndexTileMax && p32k_wide.attend_tile == 16384 &&
               size_t(p32k_wide.score_tile) * size_t(p32k_wide.stride) * sizeof(float) <= sb815);
 
     const QsaPassTiling p512k = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 524288, true);

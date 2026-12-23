@@ -2585,9 +2585,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
       // and its 8-bit rows only (launched in order on st).
       const Launch* qsa_L = ps.round || prefill_tc ? &L : nullptr;
+      // A prompt pass's selections are in its workspace, every row's (its attention one launch); a round's are the
+      // session's.
+      int* const selected = ps.round ? s->index_selected : rv.b.index_selected;
+      if (!selected) throw std::logic_error("cuda: a prompt pass without its indexer's selections in the workspace");
       const int cap_stride = s->cap / s->m->need.index_group + 1;
       const QsaPassTiling tiling = qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes,
-                                                   s->index_selected_cap, ix.group, s->position + R,
+                                                   ps.round ? s->index_selected_cap : R, ix.group, s->position + R,
                                                    !ps.round && !tree && !s->capture_only);
       if (dense == 0 && qsa && !tree && s->qsa_stage_matches(a.kv)) {
         const int slot = s->qsa_stage_slot();
@@ -2601,28 +2605,21 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         }
         qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
         qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
-        for (int first = 0; first < R; first += tiling.attend_tile) {
-          const int n = std::min(tiling.attend_tile, R - first);
-          for (int sub = 0; sub < n; sub += tiling.score_tile) {
-            const int m = std::min(tiling.score_tile, n - sub);
-            qsa_score_and_select(ix, rv.b.index_proj, cache, first + sub, m, s->index_scores, tiling.stride,
-                                 s->index_selected + size_t(sub) * ix.keep, P, nullptr, st, prefill_tc,
-                                 s->index_select_scratch);
-          }
-          if (first == 0) {
-            s->qsa_stage_wait(st);
-            if (stage_hi > s->position)
-              qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
-          }
-          qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
-                                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
-                                 st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
-                                 s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8, R);
+        for (int sub = 0; sub < R; sub += tiling.score_tile) {
+          const int m = std::min(tiling.score_tile, R - sub);
+          qsa_score_and_select(ix, rv.b.index_proj, cache, sub, m, s->index_scores, tiling.stride,
+                               selected + size_t(sub) * ix.keep, P, nullptr, st, prefill_tc, s->index_select_scratch);
         }
+        s->qsa_stage_wait(st);
+        if (stage_hi > s->position)
+          qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
+        qsa_selected_attention(ix, selected, rv.b.qbuf, kv, nh, nkv, hd, a.gate ? rv.b.proj + nh * hd : nullptr,
+                               rv.ld_proj, rv.b.act, 0, R, P, nullptr, st, rv.b.part, max_splits, prefill_tc,
+                               s->m->qsa_stage_map, s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8, R);
         s->qsa_stage_after(st);
       } else {
         indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores, tiling.stride,
-                          s->index_selected, rv.b.qbuf + dense * q_row, kv, nh, nkv, hd,
+                          selected, rv.b.qbuf + dense * q_row, kv, nh, nkv, hd,
                           a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
                           rv.b.act + dense * q_row, R - dense, P, tree, st, tiling.score_tile, rv.b.part, max_splits,
                           prefill_tc, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile, qsa_L,

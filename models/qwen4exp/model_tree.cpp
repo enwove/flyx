@@ -91,7 +91,7 @@ struct Needs {
   op_sizing::GenericWorkspaceDims draft{};
   int hidden = 0, streams = 1, k = 0, proj = 0, act = 0, q = 0, gdn_o = 0;
   int n_heads = 0, head_dim = 0, qsa_n_heads = 0, qsa_head_dim = 0, gdn_nk = 0, gdn_nv = 0, gdn_dk = 0, gdn_dv = 0;
-  int ple_embed = 0, ple_input = 0, index_proj = 0;
+  int ple_embed = 0, ple_input = 0, index_proj = 0, index_keep = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   flyx_dtype moe_dtype = FLYX_DT_GGML_Q8_0;
   bool q8 = false, glu = false, global_attn = false, hc = false;
@@ -123,6 +123,7 @@ Needs needs_of(const Qwen4Trunk& t) {
     if (L.attention) {
       if (L.qsa) {
         n.index_proj = std::max(n.index_proj, (1 + L.index_heads) * L.index_dim);
+        if (L.index_group > 0) n.index_keep = std::max(n.index_keep, L.index_budget / L.index_group);
         n.qsa_n_heads = std::max(n.qsa_n_heads, L.n_heads);
         n.qsa_head_dim = std::max(n.qsa_head_dim, L.head_dim);
       }
@@ -177,6 +178,7 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
   g.qsa_n_heads = n.qsa_n_heads;
   g.qsa_head_dim = n.qsa_head_dim;
   g.index_proj = n.index_proj;
+  g.index_keep = n.index_keep;
   g.gdn_nk = n.gdn_nk;
   g.gdn_nv = n.gdn_nv;
   g.gdn_dk = n.gdn_dk;
@@ -191,7 +193,7 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
 }
 
 // The model-global generic workspace (WorkspaceOpKind::generic) of one pass of `rows`, as an estimate: scratch, PLE
-// rows, index projection, post_raw, MoE buffers and the three slots (backends/cuda/runtime/state.cpp:
+// rows, index projection, QSA selections, post_raw, MoE buffers and the three slots (backends/cuda/runtime/state.cpp:
 // carve_prefill_workspace).  Items name each piece.
 WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std::string& name) {
   WorkspaceOp op;
@@ -210,9 +212,9 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
   // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
   // overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay PLE rows share slot a,
-  // index_proj sits in slot a right after R * act, and hc_norm sits after non-GDN slot a (overlaying GDN/attention);
-  // without the overlay index_proj stays in the prefix (and a round holds PLE rows in the prefix and hc_norm in its
-  // HC carry).
+  // index_proj and a pass's QSA selections sit in slot a right after R * act, and hc_norm sits after non-GDN slot a
+  // (overlaying GDN/attention); without the overlay those two stay in the prefix (and a round holds PLE rows in the
+  // prefix, hc_norm in its HC carry and its selections in the session).
   op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
   if (n.moe_experts > 0) {
     const uint64_t tk = u(n.moe_topk);
@@ -223,14 +225,15 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
         align256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
   }
   add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
-                               : "GEMM scratch, adapters and index projection (op_sizing::generic_workspace_parts)")
+                               : "GEMM scratch, adapters, index projection and QSA selections "
+                                 "(op_sizing::generic_workspace_parts)")
               : "GEMM scratch, adapters, index projection and PLE rows (op_sizing::generic_workspace_parts)",
       parts.prefix);
   add("post_raw, MoE indices and weights", parts.moe_kept);
   add("h (apart from slot b beside the MoE overlay)", parts.h);
   if (parts.overlay) {
-    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b (PLE and index_proj in a, HC norm "
-        "overlaid)",
+    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b (PLE, index_proj and QSA selections "
+        "in a, HC norm overlaid)",
         std::max(parts.moe_exec, parts.slots));
   } else {
     add("MoE gate|up, activations, pairs, tasks and input stage (estimates)", parts.moe_exec);

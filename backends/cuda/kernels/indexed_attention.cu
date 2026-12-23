@@ -2877,7 +2877,6 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 constexpr int kQsaUnionRows = 8;       // a block's rows, a warp each
 constexpr int kQsaUnionChunk = 512;    // a pass's rows in chunks of this many from its first (launch_prefill_tc)
 constexpr int kQsaUnionMinRows = 128;  // a chunk's rows from which launch_prefill_tc takes the union kernel
-static_assert(kQsaAttendAlign % kQsaUnionRows == 0, "a launch's first row starts a union block");
 static_assert(kQsaCacheTile % kQsaUnionRows == 0, "a hosted pass's tiles of kQsaCacheTile rows start union blocks");
 constexpr int kQsaUnionGroup = 4;      // positions a group
 constexpr int kQsaUnionWindow = 256;   // group IDs a merge window spans (a bitmap word, two groups, a thread)

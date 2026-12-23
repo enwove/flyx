@@ -550,6 +550,7 @@ struct GenericWorkspaceDims {
   int qsa_n_heads = 0;
   int qsa_head_dim = 0;
   int index_proj = 0;
+  int index_keep = 0;  // a row's selected groups, QSA's or a DSA indexer's (a prompt pass's selections: its workspace)
   int hc_streams = 0;
   int ple_embed = 0;
   int ple_input = 0;
@@ -588,11 +589,13 @@ inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
 
 // Pieces of the generic workspace at `rows`, each a sum of 256-byte aligned buffers.
 struct GenericWorkspaceParts {
-  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters (without overlay: index_proj; round: PLE)
+  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters (without overlay: index_proj, a pass's
+                          // selections; round: PLE)
   uint64_t moe_kept = 0;  // post_raw, routed expert ids, adapter ids, routing weights, latent rows in and out
   uint64_t moe_exec = 0;  // gate|up/down, activations, pairs, tasks, task classes, input stage
   uint64_t h = 0;         // normed rows apart from slot b when MoE execution overlays the slots
-  uint64_t slots = 0;     // slots p, a, and b (with overlay: b without h, index_proj in a, hc_norm overlaid)
+  uint64_t slots = 0;     // slots p, a, and b (with overlay: b without h, index_proj and a pass's selections in a,
+                          // hc_norm overlaid)
   bool overlay = false;   // moe_exec and slots share their bytes
   uint64_t total() const { return prefix + moe_kept + h + (overlay ? std::max(moe_exec, slots) : moe_exec + slots); }
 };
@@ -622,6 +625,7 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   const int index = index_rows(d);
   if (index > 0 && !overlay) out.prefix += a(r * uint64_t(index) * sizeof(float));
+  if (prefill && d.index_keep > 0 && !overlay) out.prefix += a(r * uint64_t(d.index_keep) * sizeof(int32_t));
   if (d.lora > 0) out.prefix += a(r * uint64_t(d.lora) * sizeof(float));
   if (d.lora_part > 0) out.prefix += a(uint64_t(std::min(rows, kLoraEarlyRows)) * uint64_t(d.lora_part) * sizeof(float));
   if (!prefill && d.ple_embed > 0)
@@ -674,8 +678,9 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     out.h = a(r * uint64_t(d.hidden) * sizeof(float));
     const uint64_t p_bytes = a(slot_p * sizeof(float));
     uint64_t a_bytes = a(slot_a * sizeof(float));
-    if (index > 0)
-      a_bytes = std::max(a_bytes, a(r * uint64_t(d.act) * sizeof(float)) + a(r * uint64_t(index) * sizeof(float)));
+    const uint64_t index_bytes =
+        a(r * uint64_t(index) * sizeof(float)) + a(r * uint64_t(d.index_keep) * sizeof(int32_t));
+    if (index_bytes) a_bytes = std::max(a_bytes, a(r * uint64_t(d.act) * sizeof(float)) + index_bytes);
     const uint64_t b_bytes = a(slot_b_non_h * sizeof(float));
     const uint64_t hc_bytes = hc_norm ? a(hc_a_floats * sizeof(float)) + a(hc_norm * sizeof(float)) : 0;
     out.slots = p_bytes + std::max(a_bytes + b_bytes, hc_bytes);

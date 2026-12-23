@@ -4270,16 +4270,17 @@ void generic_prefill_moe_overlay() {
   }
 }
 
-// A prefill pass's HC norm, PLE rows and QSA index_proj in the generic carve (carve_prefill_workspace): PLE's embedded
-// and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first
-// writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's index_proj sits in
-// slot a right after R * act and hc_norm sits after non-GDN slot a (apart from h, proj and non-GDN slot a, overlaying
-// GDN and attention), while without the overlay index_proj stays in the prefix and hc_norm sits past h's rows in slot
-// b.  On the overlay test's hybrid attention + GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads
-// of 128, 4 index heads of 128), described on the host: addresses are offsets.
+// A prefill pass's HC norm, PLE rows and QSA index_proj and selections in the generic carve (carve_prefill_workspace):
+// PLE's embedded and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h
+// before it first writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's
+// index_proj sits in slot a right after R * act, its selections right after it, and hc_norm sits after non-GDN slot a
+// (apart from h, proj and non-GDN slot a, overlaying GDN and attention), while without the overlay index_proj and the
+// selections stay in the prefix and hc_norm sits past h's rows in slot b.  On the overlay test's hybrid attention +
+// GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads of 128, 4 index heads of 128, 512 groups
+// kept), described on the host: addresses are offsets.
 void generic_prefill_hc_ple_slots() {
   static const uint8_t payload[16] = {};
-  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128;
+  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128, KEEP = 512;
   auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
   auto describe = [&](flyx_bmodel& m, bool experts) {
     AttnBlock a;
@@ -4319,6 +4320,7 @@ void generic_prefill_hc_ple_slots() {
     m.need.ple_embed = Z;
     m.need.ple_input = W + 1;
     m.need.index_proj = IX;
+    m.need.index_keep = KEEP;
     m.need.proj = std::max(m.need.proj, W);
     m.need.act = std::max(m.need.act, W);
   };
@@ -4336,11 +4338,12 @@ void generic_prefill_hc_ple_slots() {
     const size_t h_bytes = size_t(R) * H * 4, norm_bytes = size_t(R) * W * 4;
     const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * 4);
     const size_t index_proj_bytes = size_t(R) * size_t(n.index_proj) * 4;
+    const size_t selected_bytes = size_t(R) * size_t(n.index_keep) * 4;
     const size_t hc_a_bytes =
         align256(std::max({size_t(R) * size_t(n.act), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4);
     const size_t slot_a_bytes = std::max(
         std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4,
-        experts ? act_only_bytes + index_proj_bytes : size_t(0));
+        experts ? act_only_bytes + align256(index_proj_bytes) + selected_bytes : size_t(0));
     require(b.ple_embed == b.act && b.ple_input == b.act && b.pre.base == b.act,
             (what + ": PLE's embedded and input rows share slot a with the activations").c_str());
     require(apart(u(b.act), slot_a_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
@@ -4357,26 +4360,38 @@ void generic_prefill_hc_ple_slots() {
                 apart(u(b.index_proj), index_proj_bytes, u(b.act), act_only_bytes) &&
                 apart(u(b.index_proj), index_proj_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
             (what + ": index_proj inside the carve, apart from h, proj, act and qbuf").c_str());
+    require(b.index_selected && u(b.index_selected) % 256 == 0 && u(b.index_selected) + selected_bytes <= end &&
+                apart(u(b.index_selected), selected_bytes, u(b.h), h_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.index_selected), selected_bytes, u(b.act), act_only_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.index_proj), index_proj_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
+            (what + ": the QSA selections inside the carve, apart from h, proj, act, index_proj and qbuf").c_str());
     if (experts) {
       require(u(b.hc_norm) == u(b.act) + hc_a_bytes && u(b.h) < u(b.moe_gu),
               (what + ": hc_norm right after non-GDN slot a, h apart below the overlay").c_str());
       require(u(b.index_proj) == u(b.act) + act_only_bytes,
               (what + ": index_proj in slot a right after R * act").c_str());
+      require(u(b.index_selected) == u(b.index_proj) + align256(index_proj_bytes),
+              (what + ": the QSA selections in slot a right after index_proj").c_str());
     } else {
       require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + align256(h_bytes),
               (what + ": hc_norm past h's rows in slot b").c_str());
       require(u(b.index_proj) + index_proj_bytes <= u(b.proj),
               (what + ": index_proj in prefix before slot p").c_str());
+      require(u(b.index_selected) + selected_bytes <= u(b.proj),
+              (what + ": the QSA selections in prefix before slot p").c_str());
     }
-    // Without the HC norm, PLE rows and index_proj the carve is no larger.
+    // Without the HC norm, PLE rows, index_proj and the selections the carve is no larger.
     flyx_bmodel plain;
     describe(plain, experts);
     plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input =
-        plain.need.index_proj = 0;
+        plain.need.index_proj = plain.need.index_keep = 0;
     const size_t plain_total =
         carve_prefill_workspace(&plain, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, nullptr);
-    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes + index_proj_bytes,
-            (what + ": HC norm, PLE rows and index_proj cost less than their own takes").c_str());
+    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes +
+                                                              index_proj_bytes + selected_bytes,
+            (what + ": HC norm, PLE rows, index_proj and the selections cost less than their own takes").c_str());
   }
 
   // Wide index_proj overflowing GDN widens slot a inside the overlay, keeping index_proj strictly apart from qbuf.

@@ -14,14 +14,11 @@
 namespace flyx::cuda {
 
 // QSA (qsa_*, indexed_attention): rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
-// scores' buffer takes them), rows a launch of a prompt pass's attention takes at most (kQsaAttendRowsMax, a multiple
-// of kQsaAttendAlign: qsa_attend_rows), the splits of the decode attention, and the chunks of the 2-stage select (past
+// scores' buffer takes them), the splits of the decode attention, and the chunks of the 2-stage select (past
 // kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
 // misses and the session's spill cells hold that many rows' groups.
 constexpr int kIndexTile = 64;
 constexpr int kIndexTileMax = 512;
-constexpr int kQsaAttendRowsMax = 4096;
-constexpr int kQsaAttendAlign = 8;
 constexpr size_t kQsaScoreBudget = 32ull << 20;
 constexpr int kQsaCacheTile = 8;
 constexpr int kQsaDecodeSplits = 32;
@@ -36,14 +33,6 @@ inline int qsa_static_score_tile(int cap_stride) {
   return std::clamp(int(std::min<size_t>(fit, size_t(kIndexTileMax))), FLYX_MAX_ROWS, kIndexTileMax);
 }
 
-// The rows a session's prompt passes' QSA attention takes a launch (index_selected_cap: its selections hold that many
-// rows), so that the union kernel's blocks of 8 rows fill the GPU: the larger of a score tile's (static_tile, at least
-// FLYX_MAX_ROWS) and kQsaAttendRowsMax or the capacity where smaller, rounded down to a multiple of kQsaAttendAlign (a
-// launch's first row starts a union block, so the bits do not depend on where launches start).
-inline int qsa_attend_rows(int static_tile, int cap) {
-  return std::max(static_tile, std::min(kQsaAttendRowsMax, cap)) / kQsaAttendAlign * kQsaAttendAlign;
-}
-
 struct QsaPassTiling {
   int stride = 1;       // score matrix row stride in floats
   int score_tile = 1;   // rows per qsa_score_and_select launch
@@ -51,7 +40,8 @@ struct QsaPassTiling {
 };
 
 // Size score_stride, score_tile, and attend_tile for a pass within the session's already-allocated index_scores_bytes
-// and index_selected_cap. When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
+// and the rows its selections hold (selected_cap: a prompt pass's rows, its workspace's; a round's wide_rows, the
+// session's). When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
 // across replays), keeps full-capacity stride and static_tile. When dynamic_pos is true (direct prefill pass at known
 // host pos_end = position + rows), shrinks stride to the pass's actual group count (even-aligned when below cap_stride
 // for 8-byte stores) so large-context sessions keep wide score tiles (kIndexTileMax rows at most) at short/medium
