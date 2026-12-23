@@ -223,6 +223,7 @@ add_library(flyx_core STATIC
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
   core/exec/input_prep.cpp
+  core/exec/prefill_checkpoints.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp

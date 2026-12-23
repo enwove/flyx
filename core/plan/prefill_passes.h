@@ -55,7 +55,7 @@ int first_long_pass(int64_t rows, int width);
 // they keep to the width's grid from the stretch's start, the last of them a round's.  Passes from any position follow
 // it (end_prefill_pass), and a state resumes a prompt only where they can (runs_from).
 struct FreshPasses {
-  static constexpr int kMaxRestarts = 2;        // a request's message cuts (Generation::message_cuts)
+  static constexpr int kMaxRestarts = 2;        // a request's message cuts (message_cuts)
   int64_t n = 0;                                // the prompt's rows
   int width = 0;                                // the narrowest pass its prefill takes; 0: no pass computes as a
                                                 // round where others do not (an alignment above 1, which keeps such a
