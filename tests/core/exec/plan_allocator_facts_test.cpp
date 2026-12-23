@@ -1864,11 +1864,14 @@ int main() {
     Fixture f;
     RuntimeStateSnapshot st;
     f.alloc.seed_host_pageable_keys({42}, true);
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
     f.alloc.fill_snapshot(&st, false);
     CHECK(st.single_copy_experts && st.fixed_host_pageable_keys.count(42));
+    CHECK(f.alloc.decode_pool_fragment_bytes() == 16 * kMiB);
     f.alloc.clear();
     f.alloc.fill_snapshot(&st, true);
     CHECK(!st.single_copy_experts && !st.host_tiers_fixed && st.fixed_host_pageable_keys.empty());
+    CHECK(f.alloc.decode_pool_fragment_bytes() == 0);
   }
   test_publish_and_pointer_reuse();
   test_backend_failure_then_same_plan();

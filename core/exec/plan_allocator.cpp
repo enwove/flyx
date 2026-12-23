@@ -393,6 +393,7 @@ void PlanAllocator::clear() {
   has_fixed_host_tiers_ = false;
   single_copy_experts_ = false;
   host_pageable_keys_.clear();
+  decode_pool_fragment_bytes_ = 0;
   mark_inputs_changed();
 }
 

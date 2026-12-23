@@ -2610,9 +2610,18 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
   if ((!placement.dual_copy_keys.empty() || !placement.single_copy_keys.empty()) && decode.manifest)
     plan::apply_load_ownership(*decode.manifest, placement.dual_copy_keys, placement.single_copy_keys,
                                &decode.walk_plan);
-  if (compact) plan_allocator_.set_decode_pool_fragment_bytes(0);
-  const exec::PreparedExecution entered = plan_allocator_.prepare(load_allocate_request(decode, work, load.binding()));
-  plan_allocator_.set_decode_pool_fragment_bytes(swap_room);
+  exec::PreparedExecution entered;
+  {
+    // Compact the retry decode layout strictly within its budget without spending swap fragment room on stale holes;
+    // restore on scope exit even on exception so steady-state expert swaps keep their headroom.
+    struct RestoreDecodePoolFragment {
+      exec::PlanAllocator& alloc;
+      uint64_t bytes;
+      ~RestoreDecodePoolFragment() { alloc.set_decode_pool_fragment_bytes(bytes); }
+    } restore_frag{plan_allocator_, swap_room};
+    if (compact) plan_allocator_.set_decode_pool_fragment_bytes(0);
+    entered = plan_allocator_.prepare(load_allocate_request(decode, work, load.binding()));
+  }
   if (!entered.ok) return *err = "initial unified decode layout failed: " + entered.error, false;
   active_resource_phase_ = 1;
   return true;
@@ -2729,9 +2738,11 @@ bool Engine::settle_load(const PlacedWeights& placed, LoadRoom* room, std::strin
                     double(room->committed.shortfall) / double(1ull << 20));
         invalidate_session_bills();
         if (!enter_load_layout(placed, /*compact=*/true, err)) return false;
+        invalidate_session_bills();
       }
     }
-    // On the sessions' bills from before the publish: steady_headroom_pad already keeps room for the scratch it enabled.
+    // On the sessions' bills from before the publish (or fresh post-retry bills after a compact retry):
+    // steady_headroom_pad already keeps room for the scratch pass 1 enabled.
     sync_steady_decode_budgets();
     (void)read_router_hits(/*commit=*/true);
     // The publish made the paged K/V slots a session's quote binds: it is sized again (before it, the quote found none).
