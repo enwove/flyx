@@ -187,6 +187,11 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // runs after node i and reads what it leaves (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn), or
 // of none (kNoNode, regions/step_spans.h).
 void before_node(Pass& cur, size_t i, size_t next);
+// A gated delta net or attention block's input projection in GGML blocks asked of L2 on the ahead stream from `blocks`
+// blocks of threads (blocks_ahead), behind the kernels ps has launched so far: before_node's, as the MoE block before
+// it ends (KernelOptions::mixer_ahead_blocks).  false: nothing asked (another block, weights not in GGML blocks, no
+// ahead stream, a pass not on its sequence's own stream).
+bool warm_mixer_in(const Pass& ps, const Block& b, int blocks);
 // The node after node i of ps's plan, up to `end`, that runs next on ps's rows: a block's (FLYX_NODE_RUN) that the pass
 // does not skip; else kNoNode.
 size_t next_run(const Pass& ps, size_t i, size_t end);

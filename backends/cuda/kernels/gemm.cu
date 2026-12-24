@@ -240,6 +240,9 @@ int gemm_tuning_ahead_blocks(int tuning) {
 int gemm_tuning_gdn_ahead_blocks(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kGdnAheadBlocks[tuning] : 0;
 }
+int gemm_tuning_mixer_ahead_blocks(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kMixerAheadBlocks[tuning] : 0;
+}
 int gemm_tuning_round_wide(int tuning) {
   const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBlocksRoundWide[tuning] : 0;
   return rows > 16 ? rows : 16;

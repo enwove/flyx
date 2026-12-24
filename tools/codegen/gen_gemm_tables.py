@@ -107,9 +107,11 @@ one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
 one after another, so the blocks set the rate the bytes are asked at), a
 relative attention group's input projections ``ahead_blocks = 8`` (as the
-block starts) and a gated delta net's output projection in GGML blocks
-``gdn_ahead_blocks = 8`` (as its mixer starts: regions/layers.cpp: gdn_layer):
-each the table's own alone (a count is one GPU's
+block starts), a gated delta net's output projection in GGML blocks
+``gdn_ahead_blocks = 8`` (as its mixer starts: regions/layers.cpp: gdn_layer)
+and a gated delta net or attention block's input projection in GGML blocks
+``mixer_ahead_blocks = 8`` (as the MoE block before it ends: regions/plan.cpp:
+before_node): each the table's own alone (a count is one GPU's
 measurement: a table that inherits takes none, and no GPU that runs the table
 as its architecture's takes one), else 0 (the options' defaults of the experts;
 no blocks ahead).  And the rows of a
@@ -319,9 +321,10 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
 # its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
 # experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it, a
-# relative attention group's input projections and a gated delta net's output projection; the rows of a wide round
-# one launch of a packed GEMM in 8 bits takes (blocks_round_wide = true: ROUND_WIDE_ROWS; 0: 16 rows a launch); the
-# least blocks a wide round's relative attention gives a row and KV head (0: the rule of a round of 16 rows or
+# relative attention group's input projections, a gated delta net's output projection and a gated delta net or
+# attention block's input projection; the rows of a wide round one launch of a packed GEMM in 8 bits takes
+# (blocks_round_wide = true: ROUND_WIDE_ROWS; 0: 16 rows a launch); the least blocks a wide round's relative
+# attention gives a row and KV head (0: the rule of a round of 16 rows or
 # fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which a block of
 # its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative attention from
 # which a round's row takes them on binary16 tensor cores (0: never; a count that changes bits) and the rows times far
@@ -335,6 +338,7 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
               ("gdn_ahead_blocks", "kGdnAheadBlocks", 64, "blocks"),
+              ("mixer_ahead_blocks", "kMixerAheadBlocks", 64, "blocks"),
               ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"),
               ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"),
               ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
@@ -1390,7 +1394,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                + ", ".join(f"{v}ull" for v in floats) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
                "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it, a relative "
-               "attention group's input projections and a gated delta net's output projection (0: none are); "
+               "attention group's input projections, a gated delta net's output projection and a gated delta net or "
+               "attention block's input projection (0: none are); "
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the least "
                "blocks a wide round's relative attention gives a row and KV head (0: the rule of 16 rows); the rows "
                "times controllers of a loop_control launch from which a gate block takes two outputs, and four (0: the "

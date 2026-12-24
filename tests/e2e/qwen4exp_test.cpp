@@ -4629,16 +4629,18 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
 }
 
 // A gated delta net's output projection in GGML blocks is asked of L2 ahead of a session's own round (gdn_layer:
-// blocks_ahead) from the blocks gdn_ahead_blocks gives alone: the count of the GPU's own table (the RTX 5090's, the one
-// its rounds were timed with) or the option's, never a relative attention group's (ahead_blocks).  The 35B's shape
-// with every matrix in Q8_0 blocks, after its prompt: plain rounds, then rounds of given drafts at every lookup width
-// up to a round of FLYX_MAX_ROWS rows.  Every row's logits are the same bits asked or not; with gdn_ahead_blocks=8 the
-// graphs the rounds launch from hold the requests (a kernel and a fork more a GDN layer) on sm_90 and later, and are
-// the same graphs before; with ahead_blocks=8 alone they are the graphs of rounds that ask none.  So under the RTX PRO
-// 6000 Blackwell Server Edition's table (tuning=rtxpro6000: ahead_blocks 8 and no gdn_ahead_blocks) none is asked
-// unless the option says; a build without that table's kernels for the loaded code refuses its name, and those runs
-// are passed over.
-void test_gdn_ahead(const std::string& dir, bool fused) {
+// blocks_ahead) from the blocks gdn_ahead_blocks gives alone, and a gated delta net or attention block's input
+// projection as the MoE block before it ends (before_node: warm_mixer_in) from the blocks mixer_ahead_blocks gives
+// alone: each the count of the GPU's own table (the RTX 5090's, the one its rounds were timed with) or the option's,
+// never a relative attention group's (ahead_blocks).  The 35B's shape with every matrix in Q8_0 blocks, after its
+// prompt: plain rounds, then rounds of given drafts at every lookup width up to a round of FLYX_MAX_ROWS rows.  Every
+// row's logits are the same bits asked or not; with gdn_ahead_blocks=8 the graphs the rounds launch from hold the
+// requests (a kernel and a fork more a GDN layer) on sm_90 and later, with mixer_ahead_blocks=8 too (a kernel and a
+// fork more a mixer after a MoE block), and are the same graphs before; with ahead_blocks=8 alone they are the graphs
+// of rounds that ask none.  So under the RTX PRO 6000 Blackwell Server Edition's table (tuning=rtxpro6000:
+// ahead_blocks 8, no gdn_ahead_blocks and no mixer_ahead_blocks) none is asked unless the options say; a build without
+// that table's kernels for the loaded code refuses its name, and those runs are passed over.
+void test_blocks_ahead(const std::string& dir, bool fused) {
   const std::string file = dir + "/qwen4_35b_q8.gguf";
   const auto prompt =
       nlohmann::json::parse(std::ifstream(dir + "/qwen4_35b.json")).at("prompt").get<std::vector<int32_t>>();
@@ -4707,27 +4709,31 @@ void test_gdn_ahead(const std::string& dir, bool fused) {
            std::to_string(a.from_graph) + " and " + std::to_string(b.from_graph) + " rounds from a graph";
   };
   const std::string what = std::string("Q8_0 gated delta nets, ") + (fused ? "fused" : "generic") + " layers: ";
-  flyx_graph_stats none{}, asked{}, attn{};
-  const auto want = rounds("gdn_ahead_blocks=0", &none);
-  check(!want.empty() && same_bits(rounds("gdn_ahead_blocks=8", &asked), want) &&
-            same_bits(rounds("ahead_blocks=8,gdn_ahead_blocks=0", &attn), want),
-        what + "every row's logits the same bits, the output projection asked of L2 ahead or not");
+  flyx_graph_stats none{}, asked{}, attn{}, mixer{};
+  const auto want = rounds("gdn_ahead_blocks=0,mixer_ahead_blocks=0", &none);
+  check(!want.empty() && same_bits(rounds("gdn_ahead_blocks=8,mixer_ahead_blocks=0", &asked), want) &&
+            same_bits(rounds("ahead_blocks=8,gdn_ahead_blocks=0,mixer_ahead_blocks=0", &attn), want) &&
+            same_bits(rounds("gdn_ahead_blocks=0,mixer_ahead_blocks=8", &mixer), want),
+        what + "every row's logits the same bits, the output or input projections asked of L2 ahead or not");
   check(holds_requests(asked, none),
         what + "with gdn_ahead_blocks=8 the rounds' graphs hold the requests (" + said(asked, none) + ")");
+  check(holds_requests(mixer, none),
+        what + "with mixer_ahead_blocks=8 the rounds' graphs hold the requests (" + said(mixer, none) + ")");
   check(same_graphs(attn, none), what + "ahead_blocks=8 alone asks none (" + said(attn, none) + ")");
-  flyx_graph_stats pro{}, pro_none{}, pro_asked{};
+  flyx_graph_stats pro{}, pro_none{}, pro_asked{}, pro_mixer{};
   const auto pro_want = rounds("tuning=rtxpro6000", &pro);
   if (pro_want.empty()) {
     std::printf("%sthe RTX PRO 6000 Blackwell Server Edition's table, not compiled for the loaded code: passed over\n",
                 what.c_str());
     return;
   }
-  check(same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=0", &pro_none), pro_want) &&
-            same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=8", &pro_asked), pro_want),
+  check(same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=0,mixer_ahead_blocks=0", &pro_none), pro_want) &&
+            same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=8", &pro_asked), pro_want) &&
+            same_bits(rounds("tuning=rtxpro6000,mixer_ahead_blocks=8", &pro_mixer), pro_want),
         what + "the RTX PRO 6000 Blackwell Server Edition's table: every row's logits the same bits, asked or not");
-  check(same_graphs(pro, pro_none) && holds_requests(pro_asked, pro_none),
+  check(same_graphs(pro, pro_none) && holds_requests(pro_asked, pro_none) && holds_requests(pro_mixer, pro_none),
         what + "the RTX PRO 6000 Blackwell Server Edition's table asks none (" + said(pro, pro_none) +
-            "), the option asks (" + said(pro_asked, pro_none) + ")");
+            "), the options ask (" + said(pro_asked, pro_none) + "; " + said(pro_mixer, pro_none) + ")");
 }
 
 }  // namespace
@@ -4810,7 +4816,7 @@ int main(int argc, char** argv) {
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);
       test_layer_by_layer(dir, fused);
-      test_gdn_ahead(dir, fused);
+      test_blocks_ahead(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);

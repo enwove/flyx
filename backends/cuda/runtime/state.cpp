@@ -358,6 +358,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max({n.lora, a->lora.in_rank, a->lora.out_rank});
       lora_part(a->lora.in_rank, a->lora.out_rank, a->hidden, a->nh * a->hd);
       if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
+      if (a->w_in.packed()) n.mixer_in_blocks = true;
       ks({a->hidden, a->nh * a->hd, a->lora.max_rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
       n.proj = std::max(n.proj, g->n_in());
@@ -368,6 +369,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(g->lora.in_rank, g->lora.out_rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
       if (g->w_out.packed()) n.gdn_out_blocks = true;
+      if (g->w_in.packed()) n.mixer_in_blocks = true;
       ks({g->hidden, g->v_width(), g->lora.max_rank});
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
       n.per_layer = std::max(n.per_layer, q->width());
@@ -4212,9 +4214,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
     // Weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask them from: an attention
     // group's input projections (ahead_blocks), a gated delta net's output projection in GGML blocks
-    // (gdn_ahead_blocks).
+    // (gdn_ahead_blocks), a gated delta net or attention block's input projection in GGML blocks after a MoE block
+    // (mixer_ahead_blocks).
     const KernelOptions& ko = m->opt.kernels;
-    if (((m->need.round_q8 && ko.ahead_blocks > 0) || (m->need.gdn_out_blocks && ko.gdn_ahead_blocks > 0)) &&
+    if (((m->need.round_q8 && ko.ahead_blocks > 0) || (m->need.gdn_out_blocks && ko.gdn_ahead_blocks > 0) ||
+         (m->need.mixer_in_blocks && m->need.moe_experts > 0 && ko.mixer_ahead_blocks > 0)) &&
         sm90_or_newer())
       create_side(&s->ahead_side);
     if (paged_gather_bytes(m, 1) > 0) {

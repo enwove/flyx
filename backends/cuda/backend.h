@@ -299,6 +299,7 @@ struct BackendOptions {
   bool prefetch_k_given = false; // counts of guessed experts do not apply
   bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
   bool gdn_ahead_blocks_given = false;  // ... option gdn_ahead_blocks: nor that count for gated delta nets
+  bool mixer_ahead_blocks_given = false;  // ... option mixer_ahead_blocks: nor that count for mixers' inputs
   bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
@@ -648,6 +649,9 @@ struct RowNeeds {
   size_t select_q8 = 0;
   bool gdn_out_blocks = false;  // a gated delta net's output projection in GGML blocks, which a round asks of L2
                                 // ahead (gdn_layer; KernelOptions::gdn_ahead_blocks)
+  bool mixer_in_blocks = false;  // a gated delta net or attention block's input projection in GGML blocks, which a
+                                 // round asks of L2 ahead after a MoE block (before_node;
+                                 // KernelOptions::mixer_ahead_blocks)
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank
@@ -2881,8 +2885,9 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // Hyper-Connection down projection takes its K in slices and up to which its up projection takes 4 rows a block
 // (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four), the blocks that
 // ask L2 ahead (ahead_blocks: a relative attention group's input projections; gdn_ahead_blocks: a gated delta net's
-// output projection), whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no
-// table) and whether a target's Q8_0 head is held as planes (head_screen).  A count is the measurement of the GPUs the
+// output projection; mixer_ahead_blocks: a gated delta net or attention block's input projection after a MoE block),
+// whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no table) and whether a
+// target's Q8_0 head is held as planes (head_screen).  A count is the measurement of the GPUs the
 // table names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its
 // architecture's takes the accessors' answers for no table (the options' defaults: round_wide 16, the head as the file
 // lays it out): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such

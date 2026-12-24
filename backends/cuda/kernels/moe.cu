@@ -3701,8 +3701,8 @@ void L2Ranges::add(const BlockMat& W, int K) {
   add(W.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
 }
 
-// The blocks: the caller's, a GPU's tuning table's count unless an option says (ahead_blocks and gdn_ahead_blocks in
-// variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say how each was measured).
+// The blocks: the caller's, a GPU's tuning table's count unless an option says (ahead_blocks, gdn_ahead_blocks and
+// mixer_ahead_blocks in variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say how each was measured).
 bool blocks_ahead(const L2Ranges& r, const Launch& L, int blocks) {
   return blocks > 0 && l2_warm(r, L.st, blocks);
 }

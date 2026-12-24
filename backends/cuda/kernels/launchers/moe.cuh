@@ -195,8 +195,9 @@ bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 // launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
 // l2_warm's pieces from `blocks` blocks at most, as many as the GPU's bus keeps up with (the backend: the count of the
 // GPU's table or the options for the weights asked, KernelOptions::ahead_blocks a relative attention group's input
-// projections', gdn_ahead_blocks a gated delta net's output projection's); the kernel ends once its pieces are in, so
-// the stream is one no other work queues on.  False, nothing launched: no blocks to ask from (0), a GPU before sm_90,
+// projections', gdn_ahead_blocks a gated delta net's output projection's, mixer_ahead_blocks a gated delta net or
+// attention block's input projection's); the kernel ends once its pieces are in, so the stream is one no other work
+// queues on.  False, nothing launched: no blocks to ask from (0), a GPU before sm_90,
 // no bytes.  Changes no result.
 bool blocks_ahead(const L2Ranges& r, const Launch& L, int blocks);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the

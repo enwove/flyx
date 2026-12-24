@@ -3451,6 +3451,15 @@ static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false, int
   return asked;
 }
 
+bool warm_mixer_in(const Pass& ps, const Block& b, int blocks) {
+  L2Ranges r;
+  if (const auto* g = std::get_if<GdnBlock>(&b))
+    for (const BlockMat& w : g->w_in.blk) r.add(w, g->hidden);
+  else if (const auto* a = std::get_if<AttnBlock>(&b))
+    for (const BlockMat& w : a->w_in.blk) r.add(w, a->hidden);
+  return warm_side(ps, r, true, blocks);
+}
+
 // A linear's round weights (Lin::round) of n values: binary16 or float32.
 static void add_round(L2Ranges& r, const Lin& w, size_t n) {
   if (w.round.b16) r.add(w.round.b16, n * 2);

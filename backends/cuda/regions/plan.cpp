@@ -1116,6 +1116,24 @@ void before_node(Pass& cur, size_t i, size_t next) {
   cur.next_moe = nb && !streamed ? std::get_if<MoeBlock>(nb) : nullptr;
   cur.next_attn = nb && !streamed ? std::get_if<RelAttnBlock>(nb) : nullptr;
   cur.next_fused_attn = fused && !streamed ? std::get_if<AttnBlock>(nb) : nullptr;
+  // As a MoE block ends (node i the first after it): the input projection in GGML blocks of the gated delta net or
+  // attention block after it asked of L2 (warm_mixer_in).  The kernels between the two (a hyper-connection's scatter
+  // and mix, a norm) read little, so the weights travel on an idle bus and the projection finds them in L2.  On the
+  // GPUs whose tuning table names the blocks to ask from (mixer_ahead_blocks: measured as its entry in
+  // variants/sm120/tables/rtx5090.toml says; option mixer_ahead_blocks); none for a block a decode plan streams in.
+  const int ahead = opts(cur.v.L).mixer_ahead_blocks;
+  if (ahead > 0 && cur.round && i > 0 && p->nodes[i - 1].kind == FLYX_NODE_RUN && p->block[i - 1] &&
+      std::holds_alternative<MoeBlock>(*p->block[i - 1]))
+    for (size_t j = i; j < p->nodes.size(); ++j) {
+      const Block* b = p->nodes[j].kind == FLYX_NODE_RUN ? p->block[j] : nullptr;
+      if (!b || !(std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
+                  std::holds_alternative<MoeBlock>(*b)))
+        continue;
+      if (!std::holds_alternative<MoeBlock>(*b) &&
+          (!paged::has_paged_weights(m) || paged::is_paged_block_dense_resident(m, p->nodes[j].block)))
+        warm_mixer_in(cur, *b, ahead);
+      break;
+    }
 }
 
 size_t next_run(const Pass& ps, size_t i, size_t end) {
