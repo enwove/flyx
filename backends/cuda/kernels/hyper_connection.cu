@@ -717,12 +717,137 @@ __device__ __forceinline__ void hc_up_mix_cluster_q8(float v, int nb, int r0, co
 #endif
 }
 
+// k_hc_down_silu_q8's sums for Q8_0 down (and Q8_0 inject) weights over clusters of 8 blocks (sm_90+): block s of a
+// cluster (its rank) takes K slice s, the groups warp s of k_hc_down_silu_q8 takes (lane l: half l % 2 of groups
+// 16 s + l / 2 + 128 m, m = 0, 1, ... in that order), for each of the cluster's 8 columns, a warp a column, over up to
+// RB rows of inputs staged once in shared memory: a block reads an eighth of each row.  A lane's partial and the warp's
+// tree (hc_tree_sum) are that warp's; each warp's sums go over distributed shared memory to the block of its column
+// (the cluster's block c finishes its column c), which adds the 8 slices in k_hc_down_silu_q8's tree over its warps:
+// the same bits at every RB.
+template <int RB>
+__global__ void __launch_bounds__(256)
+    k_hc_down_silu_q8_sliced(const int8_t* q8_a, const float* q8_d, const uint8_t* __restrict__ down_data,
+                             const uint16_t* __restrict__ down_scales, const uint8_t* __restrict__ inj_data,
+                             const uint16_t* __restrict__ inj_scales, float* __restrict__ act_out,
+                             float* __restrict__ inj_out, int rows, int streams, int W, int rank, int act_clusters) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  __trap();
+#else
+  static_assert(RB >= 1 && RB <= 32 && (RB & (RB - 1)) == 0, "RB: a power of two up to 32");
+  extern __shared__ uint4 s_in[];  // [RB][slots][32 lanes] the slice's inputs, then [RB][slots][16] their scales
+  __shared__ float s_part[8][RB];  // the column this block finishes: slice s's sum of row rb at [s][rb]
+  hc_cluster_arrive_relaxed();
+  const int s = int(blockIdx.x) & 7;
+  const int cl = int(blockIdx.x) >> 3;
+  const int r0 = int(blockIdx.y) * RB;
+  const int nb = min(RB, rows - r0);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5;
+  const bool inj_cl = cl >= act_clusters;
+  // first: the cluster's first column among the down projection's (or the inject's); ncols of its 8 are real.
+  const int first = inj_cl ? (cl - act_clusters) * 8 : cl * 8;
+  const int ncols = min(8, (inj_cl ? streams : rank) - first);
+  const int nblk = W >> 5;
+  const int slots = (nblk + 127) >> 7;  // groups a lane takes at most (g0 < 128)
+  const int g0 = 16 * s + (lane >> 1), h = lane & 1;
+  const bool col = warp < ncols;
+  const uint4* w16 = nullptr;
+  const uint16_t* wsc = nullptr;
+  if (col) {
+    const bool sep = inj_cl && inj_data != nullptr;
+    const size_t w_row = inj_cl && !sep ? size_t(rank) + size_t(first + warp) : size_t(first + warp);
+    w16 = reinterpret_cast<const uint4*>((sep ? inj_data : down_data) + w_row * W);
+    wsc = (sep ? inj_scales : down_scales) + w_row * nblk;
+  }
+  // The lane's weights of its first two groups in flight before pdl_wait.
+  uint4 wa = make_uint4(0u, 0u, 0u, 0u), wb = wa;
+  float sa = 0.f, sb = 0.f;
+  if (col && g0 < nblk) {
+    wa = w16[2 * g0 + h];
+    sa = __half2float(__ushort_as_half(wsc[g0]));
+    if (g0 + 128 < nblk) {
+      wb = w16[2 * (g0 + 128) + h];
+      sb = __half2float(__ushort_as_half(wsc[g0 + 128]));
+    }
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  float* s_d = reinterpret_cast<float*>(s_in + size_t(RB) * slots * 32);
+  for (int e = tid; e < RB * slots * 32; e += 256) {
+    const int l = e & 31, m = (e >> 5) % slots, rb = (e >> 5) / slots;
+    const int g = 16 * s + (l >> 1) + 128 * m;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (rb < nb && g < nblk) v = *reinterpret_cast<const uint4*>(q8_a + size_t(r0 + rb) * W + round_q8_at(g, nblk, l & 1));
+    s_in[e] = v;
+  }
+  for (int e = tid; e < RB * slots * 16; e += 256) {
+    const int j = e & 15, m = (e >> 4) % slots, rb = (e >> 4) / slots;
+    const int g = 16 * s + j + 128 * m;
+    s_d[e] = rb < nb && g < nblk ? q8_d[size_t(r0 + rb) * nblk + g] : 0.f;
+  }
+  __syncthreads();
+
+  float acc[RB];
+#pragma unroll
+  for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+  if (col) {
+    for (int m = 0; m < slots; ++m) {
+      const int g = g0 + 128 * m;
+      if (g >= nblk) break;
+      uint4 w;
+      float sw;
+      if (m == 0) {
+        w = wa;
+        sw = sa;
+      } else if (m == 1) {
+        w = wb;
+        sw = sb;
+      } else {
+        w = w16[2 * g + h];
+        sw = __half2float(__ushort_as_half(wsc[g]));
+      }
+#pragma unroll
+      for (int rb = 0; rb < RB; ++rb) {
+        if (rb < nb) {
+          const uint4 x = s_in[(rb * slots + m) * 32 + lane];
+          const float dx = s_d[(rb * slots + m) * 16 + (lane >> 1)];
+          int dp = 0;
+          dp = __dp4a(int(w.x), int(x.x), dp);
+          dp = __dp4a(int(w.y), int(x.y), dp);
+          dp = __dp4a(int(w.z), int(x.z), dp);
+          dp = __dp4a(int(w.w), int(x.w), dp);
+          acc[rb] = __fmaf_rn(float(dp), sw * dx, acc[rb]);
+        }
+      }
+    }
+  }
+  hc_tree_sum<RB, RB, 16>(acc, lane);
+  __cluster_barrier_wait();  // every block of the cluster runs (their arrivals at the start)
+  if (col && hc_tree_owner<RB, 16>(lane)) {
+    const int q = hc_tree_index<RB, 16>(lane);
+    *static_cast<float*>(__cluster_map_shared_rank(&s_part[s][q], unsigned(warp))) = acc[0];
+  }
+  __cluster_barrier_arrive();
+  __cluster_barrier_wait();
+  if (s < ncols && tid < nb) {
+    const float s0 = (s_part[0][tid] + s_part[1][tid]) + (s_part[2][tid] + s_part[3][tid]);
+    const float s1 = (s_part[4][tid] + s_part[5][tid]) + (s_part[6][tid] + s_part[7][tid]);
+    const float sum = s0 + s1;
+    const int r = r0 + tid;
+    if (inj_cl) inj_out[size_t(r) * streams + first + s] = sum;
+    else act_out[size_t(r) * rank + first + s] = silu(sum / float(streams));
+  }
+#endif
+}
+
 // Q8_0 up-projection fused with sigmoid stream mix + optional next-layer staging (rank % 32 == 0).
 // NW warps (16 or 32) cover COLS (16 or 32) output columns i = blockIdx.x * COLS .. +(COLS - 1) across up to RB
 // rows (up to 8) per blockIdx.y.  For rows <= 4, COLS = 16 and NW = 16 (512 threads/CTA, 2 CTAs/SM, H / 16 CTAs)
 // assigns 1 col/warp with full rank <= 256 weight preload before pdl_wait(); when Q8 staging is requested on sm_90+,
 // CLUSTER_Q8 pairs adjacent 16-column CTAs into a 2-CTA cluster for bit-exact 32-element Q8 quantization.  For
-// rows >= 5 (and pre-sm_90 Q8-staged rounds), COLS = 32 keeps 32-column CTAs with RB up to 8.  Within each warp,
+// rows >= 5 (and pre-sm_90 Q8-staged rounds), COLS = 32 keeps 32-column CTAs with RB up to 8 (4 up to
+// KernelOptions::hc_up_rows4 rows).  Within each warp,
 // 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte uint4 loads, preloading b = 0 and
 // b = 4 before pdl_wait() and pipelining subsequent slices across the RB rows in registers.  For SINGLE_C (streams <=
 // 4), sub-warps stage warp-reduced gains into padded shared memory (stride COLS + 1, bank-conflict-free) so warps
@@ -1782,6 +1907,48 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
   } else if (down_q8.rows < rank) {
     throw std::runtime_error("hc_down_silu_q8: down weights have fewer than rank rows");
   }
+  // A round of KernelOptions::hc_down_slices rows or more (the GPU's own table's) on sm_90 and later, its inject
+  // weights Q8_0 or none: K in 8 slices over clusters of 8 blocks (k_hc_down_silu_q8_sliced), 1, 2, 4, 8 or 16 rows a
+  // block (a round's rows in one); where a block's staged inputs would pass 48 KB, the blocks below.  The same bits.
+  if (const int from = opts(L).hc_down_slices;
+      from > 0 && rows >= from && !(inject_out && inject_bf16) && sm90_or_newer()) {
+    auto sliced = [&](auto rb_tag) {
+      constexpr int RB = decltype(rb_tag)::value;
+      const int nblk = W >> 5, slots = (nblk + 127) >> 7;
+      const size_t smem = size_t(RB) * slots * (32 * sizeof(uint4) + 16 * sizeof(float));
+      if (smem > 48u * 1024u) return false;
+      const int act_clusters = ceil_div(rank, 8), inj_clusters = inject_out ? ceil_div(streams, 8) : 0;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3(8 * (act_clusters + inj_clusters), ceil_div(rows, RB));
+      cfg.blockDim = dim3(256);
+      cfg.dynamicSmemBytes = smem;
+      cfg.stream = L.st;
+      cudaLaunchAttribute at[2]{};
+      unsigned n = 0;
+      at[n].id = cudaLaunchAttributeClusterDimension;
+      at[n].val.clusterDim.x = 8;
+      at[n].val.clusterDim.y = 1;
+      at[n].val.clusterDim.z = 1;
+      ++n;
+      if (opts(L).pdl) {
+        at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[n++].val.programmaticStreamSerializationAllowed = 1;
+      }
+      cfg.attrs = at;
+      cfg.numAttrs = n;
+      const auto err = cudaLaunchKernelEx(&cfg, k_hc_down_silu_q8_sliced<RB>, L.scratch->q8, L.scratch->q8_scale,
+                                          down_q8.data, down_q8.scales, inj_data, inj_scales, act, inject_out, rows,
+                                          streams, W, rank, act_clusters);
+      if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+      return true;
+    };
+    if (rows == 1   ? sliced(std::integral_constant<int, 1>{})
+        : rows == 2 ? sliced(std::integral_constant<int, 2>{})
+        : rows <= 4 ? sliced(std::integral_constant<int, 4>{})
+        : rows <= 8 ? sliced(std::integral_constant<int, 8>{})
+                    : sliced(std::integral_constant<int, 16>{}))
+      return;
+  }
   // RB rows and NC columns a block: NC * RB accumulators a thread (at most 16 there, no spills), each row's Q8 inputs
   // read once for NC columns; rounds past 8 rows take more blocks in y (the weights then come from L2).
   auto run = [&](auto rb_tag, auto nc_tag) {
@@ -1840,7 +2007,8 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
   // rank <= 256 weight preload before pdl_wait) doubles SM concurrency; when Q8 staging is requested (hidden % 32 == 0),
   // sm_90+ pairs adjacent 16-column CTAs in a 2-CTA cluster for bit-exact 32-element Q8 groups (pre-sm_90 keeps the
   // 32-column path).  For rows >= 5, the 32-column NW = 32 RB = 8 path avoids doubling per-CTA act Q8 quantization and
-  // cluster sync overhead while already filling SMs at R = 9..16 via grid.y = 2 with L2-resident up_q8 weights.
+  // cluster sync overhead while already filling SMs at R = 9..16 via grid.y = 2 with L2-resident up_q8 weights; up to
+  // KernelOptions::hc_up_rows4 rows (the GPU's own table's) RB = 4 gives R = 5..8 two blocks in y as well.
   auto run = [&](auto rb_tag, auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag, size_t rsm) {
     constexpr int RB = decltype(rb_tag)::value;
     constexpr bool SINGLE_C = decltype(sc_tag)::value;
@@ -1900,6 +2068,10 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
         return;
       }
       if constexpr (COLS == 32) {
+        if (rows <= opts(L).hc_up_rows4 && 4u * rsm <= kMaxStaticSmem) {
+          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+          return;
+        }
         if (8u * rsm <= kMaxStaticSmem) {
           run(std::integral_constant<int, 8>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
           return;

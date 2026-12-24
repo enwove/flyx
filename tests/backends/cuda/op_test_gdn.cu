@@ -3587,12 +3587,15 @@ void test_hc() {
       return sums;
     };
 
-    auto run_hc_shape = [&](int r_rows, int streams, int hidden, int rank, bool check_f64_up, const std::string& tag) {
+    // ko: the launches' options (null: the defaults, the kernels' own rules).
+    auto run_hc_shape = [&](int r_rows, int streams, int hidden, int rank, bool check_f64_up, const std::string& tag,
+                            const KernelOptions* ko = nullptr) {
       const int wide = streams * hidden;
       const size_t sc_bytes = scratch_bytes(16, wide, true);
       auto* sc_mem = dev<uint8_t>(sc_bytes);
       const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, wide, true);
-      const Launch L{0, &sc};
+      Launch L{0, &sc};
+      L.opt = ko;
 
       if (rank > 0) {
         const int ld_di = rank + streams;
@@ -4022,11 +4025,18 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     };
 
+    // The GPU tables' launches of a round's HC projections (KernelOptions::hc_down_slices, hc_up_rows4): the down
+    // projection's K in 8 slices over clusters of 8 blocks from one row, the up projection 4 rows a block of 32
+    // columns from 5 rows to 16.
+    KernelOptions ko_tables{};
+    ko_tables.hc_down_slices = 1;
+    ko_tables.hc_up_rows4 = FLYX_MAX_ROWS;
+
     // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
     // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + real Qwen4-35B-A3B
     // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 12 and 15 (two y blocks,
-    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams
-    // (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
+    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1; and so with the
+    // tables' launches) + multi-pass streams (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
@@ -4038,7 +4048,133 @@ void test_hc() {
     run_hc_shape(11, 8, 64, 96, true, "hc streams8(R=11,C=8,H=64)");
     for (int r_rows : {1, 2, 4, 8, 12, 15, 16})
       run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4(R=" + std::to_string(r_rows) + ",H=2048,rk=256)");
+    for (int r_rows : {1, 2, 4, 6, 8, 12, 16})
+      run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4 tables(R=" + std::to_string(r_rows) + ",H=2048,rk=256)",
+                   &ko_tables);
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
+
+    // The tables' launches byte for byte the kernels' own rules, with programmatic dependent launch and without: every
+    // round's rows at Qwen4-35B-A3B's shape (C=4, H=2048, rank 256); five groups a lane (C=8, H=2560, rank 320: one
+    // inject cluster of 8 columns); fewer groups than a cluster's lanes take and a last cluster of 4 columns (C=4,
+    // H=1008, rank 100: the down projection alone).  The down projection with its inject stacked, apart (Q8_0, and
+    // BF16: the kernels' own launch whatever the options) and none; the up projection with the next input staged in
+    // 8 bits and the MoE's (its sums too), and with nothing staged.  Every output poisoned before each call.
+    {
+      KernelOptions ko_tables_pdl = ko_tables;
+      ko_tables_pdl.pdl = true;
+      const KernelOptions ko_rules{};
+      struct HcShape {
+        int streams, hidden, rank;
+        std::vector<int> rows;
+      };
+      std::vector<int> every_round;
+      for (int r = 1; r <= FLYX_MAX_ROWS; ++r) every_round.push_back(r);
+      const HcShape shapes[] = {{4, 2048, 256, every_round}, {8, 2560, 320, {1, 5, 16}}, {4, 1008, 100, {1, 3, 9}}};
+      for (const HcShape& sh : shapes) {
+        const int most = FLYX_MAX_ROWS, wide = sh.streams * sh.hidden, down_n = sh.rank + sh.streams;
+        const bool up_q8 = sh.rank % 32 == 0 && sh.hidden % 32 == 0;
+        const std::string tag = "hc tables(C=" + std::to_string(sh.streams) + ",H=" + std::to_string(sh.hidden) +
+                                ",rk=" + std::to_string(sh.rank) + ")";
+        seed("hc tables", sh.streams, sh.hidden, sh.rank);
+        const size_t sc_bytes = scratch_bytes(most, wide, true);
+        auto* sc_mem = dev<uint8_t>(sc_bytes);
+        const Scratch sc = scratch_in(sc_mem, sc_bytes, most, wide, true);
+        Vec di_w = randv(size_t(down_n) * wide, 0.15), up_w = randv(size_t(wide) * sh.rank, 0.25);
+        round_bf16(di_w);
+        round_bf16(up_w);
+        auto* d_di_bf16 = up_bf16(di_w);
+        auto* d_di_pay = dev<uint8_t>(size_t(down_n) * wide);
+        auto* d_di_sc = dev<uint16_t>(size_t(down_n) * (wide / 32));
+        quantize_q8_0(d_di_bf16, down_n, wide, d_di_pay, d_di_sc, 0);
+        const BlockMat stacked_q8{d_di_pay, d_di_sc, FLYX_DT_GGML_Q8_0, down_n, true};
+        const BlockMat down_only_q8{d_di_pay, d_di_sc, FLYX_DT_GGML_Q8_0, sh.rank, true};
+        const BlockMat inj_only_q8{d_di_pay + size_t(sh.rank) * wide, d_di_sc + size_t(sh.rank) * (wide / 32),
+                                   FLYX_DT_GGML_Q8_0, sh.streams, true};
+        const bf16* d_inj_bf16 = d_di_bf16 + size_t(sh.rank) * wide;
+        auto* d_upw = up_bf16(up_w);
+        auto* d_up_pay = dev<uint8_t>(size_t(wide) * sh.rank);
+        auto* d_up_sc = dev<uint16_t>(size_t(wide) * (sh.rank / 32 + 1));
+        if (up_q8) quantize_q8_0(d_upw, wide, sh.rank, d_up_pay, d_up_sc, 0);
+        const BlockMat up_q8m{d_up_pay, d_up_sc, FLYX_DT_GGML_Q8_0, wide, true};
+        auto* d_norm = up(randv(size_t(most) * wide));
+        auto* d_act_in = up(randv(size_t(most) * sh.rank));
+        auto* d_act = dev<float>(size_t(most) * sh.rank);
+        auto* d_inj = dev<float>(size_t(most) * sh.streams);
+        auto* d_x = dev<float>(size_t(most) * sh.hidden);
+        MoeScratch msc{};
+        msc.stage_elems = size_t(most) * sh.hidden;
+        msc.q8_a = dev<int8_t>(msc.stage_elems);
+        msc.q8_d = dev<float>(msc.stage_elems / 32);
+        msc.q8_s = dev<float>(msc.stage_elems / 16);
+        // Every byte the calls of R rows write.
+        auto outputs = [&](const KernelOptions& ko, int R) {
+          Launch L{0, &sc};
+          L.opt = &ko;
+          std::vector<uint8_t> out;
+          auto take = [&](const void* p, size_t bytes) {
+            CK(cudaDeviceSynchronize());
+            const size_t at = out.size();
+            out.resize(at + bytes);
+            CK(cuda_copy(out.data() + at, p, bytes, cudaMemcpyDeviceToHost));
+          };
+          auto poison = [&] {
+            CK(cudaMemset(d_act, 0xff, size_t(most) * sh.rank * sizeof(float)));
+            CK(cudaMemset(d_inj, 0xff, size_t(most) * sh.streams * sizeof(float)));
+            CK(cudaMemset(d_x, 0xff, size_t(most) * sh.hidden * sizeof(float)));
+          };
+          const size_t act_bytes = size_t(R) * sh.rank * sizeof(float), inj_bytes = size_t(R) * sh.streams * 4;
+          blocks_stage(d_norm, wide, wide, R, L, true);
+          poison();
+          hc_down_silu_q8(stacked_q8, nullptr, nullptr, nullptr, d_act, d_inj, R, sh.streams, sh.hidden, sh.rank, L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, &inj_only_q8, nullptr, nullptr, d_act, d_inj, R, sh.streams, sh.hidden,
+                          sh.rank, L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, nullptr, d_inj_bf16, d_norm, d_act, d_inj, R, sh.streams, sh.hidden, sh.rank,
+                          L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, nullptr, nullptr, nullptr, d_act, nullptr, R, sh.streams, sh.hidden, sh.rank,
+                          L);
+          take(d_act, act_bytes);
+          if (up_q8) {
+            const size_t x_bytes = size_t(R) * sh.hidden * sizeof(float), n = size_t(R) * sh.hidden;
+            poison();
+            poison_q8(sc, n);
+            poison_moe_q8(msc, 0x5a, msc.stage_elems);
+            hc_up_mix_q8(d_act_in, up_q8m, d_norm, d_x, R, sh.streams, sh.hidden, sh.rank, L, true, true, &msc, true);
+            take(d_x, x_bytes);
+            take(sc.q8, n);
+            take(sc.q8_scale, n / 32 * sizeof(float));
+            take(sc.q8_sums, n / 16 * sizeof(float));
+            take(msc.q8_a, n);
+            take(msc.q8_d, n / 32 * sizeof(float));
+            take(msc.q8_s, n / 16 * sizeof(float));
+            poison();
+            hc_up_mix_q8(d_act_in, up_q8m, d_norm, d_x, R, sh.streams, sh.hidden, sh.rank, L, false, false, nullptr,
+                         false);
+            take(d_x, x_bytes);
+          }
+          return out;
+        };
+        bool same = true, same_pdl = true;
+        for (const int R : sh.rows) {
+          const std::vector<uint8_t> want = outputs(ko_rules, R);
+          same = same && outputs(ko_tables, R) == want;
+          same_pdl = same_pdl && outputs(ko_tables_pdl, R) == want;
+        }
+        check_flag(same, tag + " the tables' launches == the kernels' rules, byte for byte");
+        check_flag(same_pdl, tag + " the tables' launches with PDL == the kernels' rules, byte for byte");
+        for (void* p : std::initializer_list<void*>{sc_mem, d_di_bf16, d_di_pay, d_di_sc, d_upw, d_up_pay, d_up_sc,
+                                                    d_norm, d_act_in, d_act, d_inj, d_x, msc.q8_a, msc.q8_d, msc.q8_s})
+          CK(cudaFree(p));
+      }
+    }
 
     // hc_scatter_rmsnorm R=16 (spread) vs R=17 (non-spread) boundary bit-identity.
     {

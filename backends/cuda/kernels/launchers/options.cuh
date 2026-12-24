@@ -192,6 +192,12 @@ struct KernelOptions {
                               // rows.cuh): the widest row one launch takes (norm_add_rmsnorm_split); 0: a prompt
                               // pass's width (kSandwichQ8).  The backend: the GPU's own table's
                               // (gemm_tuning_round_sandwich_q8).  Same bits
+  int hc_down_slices = 0;     // a round's Hyper-Connection down projection (hc_down_silu_q8) from this many rows: its
+                              // K in 8 slices over clusters of 8 blocks on sm_90 and later; 0: never.  The backend
+                              // and cuda_bench: the GPU's own table's (gemm_tuning_hc_down_slices).  Same bits
+  int hc_up_rows4 = 0;        // a round's Hyper-Connection up projection (hc_up_mix_q8) of 5 rows up to this many:
+                              // 4 rows a block of 32 columns, not 8; 0: 8 from 5 rows.  The backend and cuda_bench:
+                              // the GPU's own table's (gemm_tuning_hc_up_rows4).  Same bits
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits

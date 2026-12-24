@@ -152,6 +152,9 @@ bool set_options() {
   // A wide round's relative attention deals its blocks as the engine does here: by the GPU's own table's least
   // blocks, or the named table's (a GPU that runs a table as its architecture's: the rule of a round of 16 rows).
   g_bench_opts.rel_wide_least = gemm_tuning_rel_round_wide_least(own);
+  // A round's Hyper-Connection projections launch as the engine's here: by the GPU's own table's counts.
+  g_bench_opts.hc_down_slices = gemm_tuning_hc_down_slices(own);
+  g_bench_opts.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
   return true;
 }
 

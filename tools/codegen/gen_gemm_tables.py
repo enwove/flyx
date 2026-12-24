@@ -130,6 +130,13 @@ block's output into the residual and the next block's input in one launch
 ``round_sandwich_q8 = 2816``: a table's own count, which no table inherits and
 no GPU that runs the table as its architecture's takes, else 0 (the width a
 prompt pass has it at); it changes no bit.
+And a round's Hyper-Connection projections (kernels/hyper_connection.cu):
+``hc_down_slices = 2``, the rows from which the down projection takes its K in
+8 slices over clusters of 8 blocks (k_hc_down_silu_q8_sliced, sm_90 and later),
+and ``hc_up_rows4 = 8``, the rows up to which the up projection of 5 rows or
+more takes 4 rows a block of 32 columns (8 without); each a table's own count,
+which no table inherits and no GPU that runs the table as its architecture's
+takes, else 0 (never; 8 rows a block).  Neither changes a bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -280,7 +287,9 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which a block of
 # its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative attention from
 # which a round's row takes them on binary16 tensor cores (0: never; a count that changes bits) and the rows times far
-# keys from which a prompt pass takes them on a kernel of their own (0: never).
+# keys from which a prompt pass takes them on a kernel of their own (0: never); the rows from which a round's
+# Hyper-Connection down projection takes its K in slices over clusters of blocks (0: never) and the rows up to which
+# its up projection takes 4 rows a block from 5 (0: 8 rows a block).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -290,7 +299,9 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
               ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
               ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"),
-              ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"))
+              ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"),
+              ("hc_down_slices", "kHcDownSlices", 16, "rows"),
+              ("hc_up_rows4", "kHcUpRows4", 16, "rows"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
@@ -1298,7 +1309,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "table names none); the far key tiles of relative attention from which a round's row takes them on "
                "binary16 tensor cores (0: never) and the rows times far keys from which a prompt pass takes them on a "
                "kernel of their own (0: never); the widest 8-bit row a one-row round's sandwich norm is one launch "
-               "of (0: a prompt pass's width).")
+               "of (0: a prompt pass's width); the rows from which a round's Hyper-Connection down projection takes "
+               "its K in slices (0: never) and the rows up to which its up projection takes 4 rows a block from 5 "
+               "(0: 8 rows a block).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")

@@ -963,6 +963,19 @@ void tuning_ahead_blocks() {
               gemm_tuning_round_sandwich_q8(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_round_sandwich_q8(-1) == 0,
           "the tables' widest row of a one-row round's sandwich norm in one launch");
+  // The rows from which a round's Hyper-Connection down projection takes its K in slices, and up to which its up
+  // projection takes 4 rows a block: the RTX 5090's own, else none (a GPU that runs its table as its architecture's
+  // too).
+  require(gemm_tuning_hc_down_slices(rtx5090) == 2 && gemm_tuning_hc_up_rows4(rtx5090) == 8 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_hc_up_rows4(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_hc_up_rows4(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_hc_down_slices(own_table_of(rtx5090, 120)) == 0 &&
+              gemm_tuning_hc_up_rows4(own_table_of(rtx5090, 120)) == 0 && gemm_tuning_hc_down_slices(-1) == 0 &&
+              gemm_tuning_hc_up_rows4(-1) == 0,
+          "the tables' rows of a round's Hyper-Connection launches");
   const int pro6000 = gemm_tuning_named("rtxpro6000");
   require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
               arch_cc == 0,

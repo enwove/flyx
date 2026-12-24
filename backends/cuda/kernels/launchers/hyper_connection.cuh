@@ -56,7 +56,8 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
                             float* inv_rms_out = nullptr);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
-// Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
+// Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).  From KernelOptions::hc_down_slices
+// rows (sm_90+, no BF16 inject), K in 8 slices over clusters of 8 blocks: the same bits.
 void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
                      float* act, float* inject_out, int rows, int streams, int hidden, int rank, const Launch& L);
 // Fused HC up-projection + sigmoid mix + optional next-layer input staging for 1..16 rows (rank <= 1024):
@@ -67,6 +68,7 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
                const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
 // Q8_0 variant of hc_up_mix (up_q8.dtype == FLYX_DT_GGML_Q8_0, rank % 32 == 0): quantizes act rows to Q8_0 in shared
 // memory and evaluates up-projection via dp4a before sigmoid stream mixing and optional next-layer input staging.
+// Rounds of 5 rows up to KernelOptions::hc_up_rows4 take 4 rows a block, not 8: the same bits.
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);

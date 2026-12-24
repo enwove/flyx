@@ -82,6 +82,18 @@ attn_round_far = 128
 # bench MODEL [--no-spec] --prompts DOCUMENTS --backend cuda --no-vision --ctx max --temperature 0 -n 128`, a build of
 # each count taking turns, or the option; the same answers in every run).
 attn_far_pairs = 1048576
+# A round's Hyper-Connection down projection (kernels/hyper_connection.cu: hc_down_silu_q8) takes its K in 8 slices
+# over clusters of 8 blocks from 2 rows (hc_down_slices), and its up projection (hc_up_mix_q8) 4 rows a block of 32
+# columns at 5 to 8 rows (hc_up_rows4): the same bits as the whole of K and 8 rows a block.  Qwen4-35B-A3B's shape (4
+# streams of 2048, rank 256): `cuda_bench qwen4 --ops hc_decode --rows 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 --reps
+# 20`, us of hc_full_block (a layer's scatter and norm, down and up projections back to back with programmatic
+# dependents) at 2, 4, 6, 8 and 16 rows 7.83 / 8.61 / 9.31 / 9.58 / 12.91 against 7.94 / 8.63 / 10.03 / 10.83 / 13.56
+# under `FLYX_BENCH_TUNING=rtx5070` (this table's rules without its own counts); at 12 rows, a width none of that
+# model's round plans takes with its DFlash2 drafter (1, 2, 3, 4, 6, 8 and 16 rows), 14.29 against 12.86.  RTX 5090
+# 32 GB, driver 595.112.13, 575 W, the mean of two runs' medians.  The RTX 5090's own counts: no table inherits them
+# and a GPU that runs this table as its architecture's takes neither.
+hc_down_slices = 2
+hc_up_rows4 = 8
 
 # Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
 # KV head's group.  The entries are `cuda_bench tune rel_flash`'s: of a head a block and a KV head's three query heads

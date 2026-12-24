@@ -254,6 +254,13 @@ int gemm_tuning_rel_round_wide_least(int tuning);
 // sandwich_q8_takes in launchers/rows.cuh); 0 without a table or where it says none: a prompt pass's width.  It is
 // for the GPUs the table names (take_table_counts).
 int gemm_tuning_round_sandwich_q8(int tuning);
+// The rows from which a round's Hyper-Connection down projection takes its K in 8 slices over clusters of 8 blocks
+// (hc_down_silu_q8), and the rows up to which its up projection of 5 rows or more takes 4 rows a block of 32 columns
+// (hc_up_mix_q8), on the GPUs tuning table `tuning` names (the table's own hc_down_slices and hc_up_rows4, which no
+// table inherits: KernelOptions::hc_down_slices, hc_up_rows4); 0 without a table or where it says none: never, and 8
+// rows a block.  For the GPUs the table names (take_table_counts).
+int gemm_tuning_hc_down_slices(int tuning);
+int gemm_tuning_hc_up_rows4(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).
