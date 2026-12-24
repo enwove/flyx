@@ -419,9 +419,11 @@ inline constexpr double kLayoutGraphRecaptureMs = 25.0;
 
 // What publishing decode layout `to` in place of `from` costs before its first round, its solve aside: the weights `to`
 // holds on the device that `from` does not, copied from where `from` keeps them in host memory (each weight either
-// leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, and the
-// graphs' recapture.  Both carry their manifests.
-double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds);
+// leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, the MLPs
+// `to` runs on the CPU that `from` does not, laid out for the CPU's kernel (their bytes from `fits`, at
+// HardwareSpeeds::dense_cpu_repack_bytes_per_ms), and the graphs' recapture.  Both carry their manifests.
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                      const std::vector<DenseCpuFit>& fits);
 
 // Whether decode layout `a` serves every round at least as well as `b` by where it keeps the weights: each weight `b`
 // keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
@@ -601,7 +603,7 @@ class UnifiedPlanner {
     // >= 15% drift of a rate online calibration moves; price_revision is not read, so calibration inside that band
     // never re-solves decode layout.  rates: one log-scale bucket per rate (filled in solve_decode_layout), each its own
     // slot, the calibrated ones read at their value at the last version bump.  Tables (GEMM anchors, DDR contention
-    // curve, cold layer caps) are not hashed per round: they change only with a version bump.
+    // curve, cold layer caps, dense CPU widths) are not hashed per round: they change only with a version bump.
     static constexpr size_t kRateCount = 21;
     bool has_speeds = false;
     bool speeds_valid = false;

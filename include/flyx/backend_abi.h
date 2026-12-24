@@ -1210,6 +1210,7 @@ typedef struct {
   double gpu_read, cpu_read; /* simultaneous; point 0: the GPU alone (cpu_threads 0) */
 } flyx_ddr_point;
 #define FLYX_MAX_DDR_POINTS 8
+#define FLYX_DENSE_CPU_WIDTHS 4
 typedef struct {
   int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
@@ -1232,6 +1233,12 @@ typedef struct {
   double pass_read_measured; /* a prompt pass's expert GEMM reading the experts in place in host memory mapped as the
                               * backend maps its weights (bytes/s of weights, 0 if unmeasured or every layer's passes
                               * copy them: FLYX_COLD_CAP_PASS_GATHER) */
+  /* The dense MLP kernel the CPU runs for a model with no cold experts, by round width: its weights read per second
+   * (bytes/s) with dense_cpu_rows[i] rows, rows ascending from one; 0 rows past the widths measured. */
+  int32_t dense_cpu_rows[FLYX_DENSE_CPU_WIDTHS];
+  double dense_cpu_read[FLYX_DENSE_CPU_WIDTHS];
+  double dense_cpu_repack; /* bytes/s of weights a layer's MLP is laid out for that kernel at when a plan puts it on the
+                            * CPU, before its first round there (0: the kernel reads the weights in place) */
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */

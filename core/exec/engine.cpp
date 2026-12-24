@@ -548,6 +548,12 @@ void Engine::refresh_cold_layer_caps() {
         const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
         if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
       }
+      // A table the decode layout key reads through the version.
+      if (auto widths = plan::dense_cpu_widths_of(pf); widths != hardware_speeds_.dense_cpu_widths) {
+        hardware_speeds_.dense_cpu_widths = std::move(widths);
+        ++hardware_speeds_.version;
+      }
+      hardware_speeds_.dense_cpu_repack_bytes_per_ms = std::max(0.0, pf.dense_cpu_repack / 1000.0);
       // The pass rate needs the bound experts: read here, once they are bound, never by the load's probe.
       const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
       if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
@@ -863,7 +869,7 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
   const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
   const double rate = layout_rate(price_layout_rounds(from, *from.manifest, 64, cache_layers, together), mix, together);
   const double other = layout_rate(price_layout_rounds(to, *to.manifest, 64, cache_layers, together), mix, together);
-  const double move_ms = plan::layout_move_ms(from, to, hardware_speeds_) + layout_solve_ms_;
+  const double move_ms = plan::layout_move_ms(from, to, hardware_speeds_, dense_cpu_fits_) + layout_solve_ms_;
   const bool move = sessions_rental_.leave(mix.tokens, rate, other, move_ms);
   if (opt_.verbose)
     log::info("flyx: %d session%s decoding together: the layout for %d %.1f tokens/s, for %d %.1f tokens/s: lost %.1f "
@@ -2929,8 +2935,8 @@ plan::UnifiedPlan Engine::choose_draft_layouts(const plan::PlanRequest& request,
                        cache_layers ? *cache_layers : held_plan.expert_cache_layers);
     price_draft_layout(in_host, in_host_plan, *in_host_plan.manifest, /*context=*/64,
                        cache_layers ? *cache_layers : in_host_plan.expert_cache_layers);
-    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_);
-    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_);
+    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_, dense_cpu_fits_);
+    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_, dense_cpu_fits_);
     const double held_rate = draft_layout_rate(held, {}), read_rate = draft_layout_rate(in_host, {});
     best = read_rate > held_rate ? 0 : 1;
     if (opt_.verbose)

@@ -103,6 +103,54 @@ DenseOffloadObject layer_object(int id, int layer, bool bit_exact = true) {
   return o;
 }
 
+// The dense MLP the CPU runs, priced by the widths the backend measured: at each width its weights' bytes at that
+// width's rate, linear in rows between two widths and past the widest along the last two, the level set by the one-row
+// rate the machine runs at; the facts' widths start at one row and ascend, and a wider one is never faster.
+void test_cpu_price_follows_measured_widths() {
+  flyx_plan_facts pf{};
+  const int rows[FLYX_DENSE_CPU_WIDTHS] = {1, 8, 16, 32};
+  const double gbs[FLYX_DENSE_CPU_WIDTHS] = {92.0, 86.0, 64.0, 34.0};
+  for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k) pf.dense_cpu_rows[k] = rows[k], pf.dense_cpu_read[k] = gbs[k] * 1e9;
+  const std::vector<CpuWidthRate> widths = dense_cpu_widths_of(pf);
+  check(widths.size() == 4 && widths[0].rows == 1 && widths[3].rows == 32 && near(widths[2].bytes_per_ms, 64.0e6),
+        "the facts' widths, in bytes per ms");
+  {
+    flyx_plan_facts bad = pf;
+    bad.dense_cpu_read[2] = 90.0e9;
+    const std::vector<CpuWidthRate> held = dense_cpu_widths_of(bad);
+    check(held.size() == 4 && near(held[2].bytes_per_ms, 86.0e6), "a width timed faster than a narrower one: its rate");
+    bad = pf;
+    bad.dense_cpu_rows[0] = 2;
+    check(dense_cpu_widths_of(bad).empty(), "widths that do not start at one row: none");
+    bad = pf;
+    bad.dense_cpu_rows[2] = 8;
+    check(dense_cpu_widths_of(bad).empty(), "widths that do not ascend: none");
+    bad = flyx_plan_facts{};
+    bad.dense_cpu_rows[0] = 1, bad.dense_cpu_read[0] = 92.0e9;
+    check(dense_cpu_widths_of(bad).empty() && dense_cpu_widths_of(flyx_plan_facts{}).empty(),
+          "one width or none: none");
+  }
+
+  HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 400.0);
+  sp.cpu_cold_bytes_per_ms = 92.0e6;
+  const uint64_t bytes = 224 * kMiB, handoff = 2ull * 16ull * 5120ull * 4ull;
+  const double hand = sp.price_host_compute_ms(bytes, handoff) - double(bytes) / sp.cpu_cold_bytes_per_ms;
+  const double roofline16 = sp.price_dense_cpu_mlp_ms(bytes, handoff, 16, 6.0 * 5120.0 * 17408.0);
+  check(near(roofline16, sp.price_host_compute_ms(bytes, handoff, 16.0 * 6.0 * 5120.0 * 17408.0)),
+        "no widths: the roofline");
+  sp.dense_cpu_widths = widths;
+  const auto at = [&](int r) { return sp.price_dense_cpu_mlp_ms(bytes, handoff, r, 6.0 * 5120.0 * 17408.0) - hand; };
+  for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k)
+    check(near(at(rows[k]), double(bytes) / (gbs[k] * 1e6), 1e-9),
+          "a measured width: its rate at " + std::to_string(rows[k]));
+  check(near(at(12), 0.5 * (at(8) + at(16)), 1e-9), "between two widths: linear in rows");
+  check(near(at(64), at(32) + 2.0 * (at(32) - at(16)), 1e-9), "past the widest: along the last two");
+  check(at(16) < 2.0 * at(8), "sixteen rows cost less than twice eight (the M=8 roofline's price)");
+  sp.cpu_cold_bytes_per_ms = 46.0e6;
+  check(near(at(16), 2.0 * double(bytes) / (gbs[2] * 1e6), 1e-9),
+        "the one-row rate the machine runs at sets the level");
+}
+
 void test_prices_follow_formulas() {
   const HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 400.0);
   const DenseRates r = DenseRates::of(sp);
@@ -1482,6 +1530,7 @@ void test_decode_ring_bytes_table() {
 
 int main() {
   test_prices_follow_formulas();
+  test_cpu_price_follows_measured_widths();
   test_ring_round();
   test_extreme_ratios_and_crossover();
   test_gate4();

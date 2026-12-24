@@ -5795,26 +5795,42 @@ RebalanceEval evaluate_mid_decode_rebalance(
   return ev;
 }
 
-double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds) {
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                      const std::vector<DenseCpuFit>& fits) {
   const auto resident = [](const UnifiedPlan& p, const ResourceObject& o) {
     return size_t(o.id) < p.walk_plan.keep.size() && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
   };
-  // `from`'s weights by key: on the device, else whether in pageable memory.
+  // The MLP bytes of a layer's dense weights the plan runs on the CPU (decode_ring_carried_bytes' rule), else 0.
+  const auto cpu_mlp_bytes = [&](const UnifiedPlan& p, const ResourceObject& o) -> uint64_t {
+    const WalkPlan& wp = p.walk_plan;
+    const size_t id = size_t(o.id);
+    if (o.kind != ObjectKind::dense_weights || o.owner.kind != OwnerKind::layer || id >= wp.keep.size() ||
+        wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
+        wp.compute_target[id] != FLYX_RES_COMPUTE_CPU)
+      return 0;
+    for (const DenseCpuFit& f : fits)
+      if (f.physical_layer == o.owner.index) return f.mlp_bytes;
+    return 0;
+  };
+  // `from`'s weights by key: on the device, else whether in pageable memory; and whether the CPU runs their MLP.
   struct Place {
-    bool resident, pageable;
+    bool resident, pageable, cpu_mlp;
   };
   std::unordered_map<uint64_t, Place> was;
   for (const ResourceObject& o : from.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
-    was[object_key_of(o)] = {resident(from, o), id < from.walk_plan.host_tier.size() &&
-                                                    from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)};
+    was[object_key_of(o)] = {resident(from, o),
+                             id < from.walk_plan.host_tier.size() &&
+                                 from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE),
+                             cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
-  uint64_t added = 0, evicted = 0;
+  uint64_t added = 0, evicted = 0, laid_out = 0;
   for (const ResourceObject& o : to.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const auto it = was.find(object_key_of(o));
+    if (it == was.end() || !it->second.cpu_mlp) laid_out += cpu_mlp_bytes(to, o);
     if (it == was.end()) continue;
     const bool held = resident(to, o);
     if (held && !it->second.resident) {
@@ -5825,7 +5841,9 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
     }
   }
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
-  return speeds.price_transition_ms(tr) + kLayoutGraphRecaptureMs;
+  const double layout_ms =
+      speeds.dense_cpu_repack_bytes_per_ms > 0.0 ? double(laid_out) / speeds.dense_cpu_repack_bytes_per_ms : 0.0;
+  return speeds.price_transition_ms(tr) + layout_ms + kLayoutGraphRecaptureMs;
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {

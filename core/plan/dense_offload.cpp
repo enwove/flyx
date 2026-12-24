@@ -52,7 +52,7 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
   if (has_cpu_path(o)) {
     // The rows each way in float32: the normed input down, the MLP's output back.
     const uint64_t handoff = uint64_t(2) * uint64_t(R) * uint64_t(o.cpu.hidden) * sizeof(float);
-    const double cpu = speeds.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row);
+    const double cpu = speeds.price_dense_cpu_mlp_ms(o.cpu.mlp_bytes, handoff, R, o.cpu.mlp_flops_per_row);
     const double rest_flops = std::max(0.0, o.flops_per_row - o.cpu.mlp_flops_per_row);
     const double rest = double(o.bytes - o.cpu.mlp_bytes);
     p.cpu_ms = visits * (cpu + gpu_of(rest, rest_flops));

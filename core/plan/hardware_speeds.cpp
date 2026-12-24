@@ -413,19 +413,57 @@ double HardwareSpeeds::expected_split_ms(const flyx_cold_split& p, int rows, int
   return lo == bounded ? price(lo) : std::lerp(price(lo), price(lo + 1), bounded - lo);
 }
 
+namespace {
+
+// The CPU's one-row read of weights in host memory (bytes/ms).
+double host_compute_bytes_per_ms(const HardwareSpeeds& sp) {
+  return sp.cpu_cold_bytes_per_ms > 0.0 ? sp.cpu_cold_bytes_per_ms : std::max(sp.stage_bytes_per_ms * 0.6, kMinRate);
+}
+
+// The rows' handoff over the link and the host's doorbell poll (none on a CPU backend).
+double host_handoff_ms(const HardwareSpeeds& sp, uint64_t row_handoff_bytes) {
+  const double xfer_ms =
+      row_handoff_bytes > 0 ? double(row_handoff_bytes) / std::max(sp.pcie_h2d_bytes_per_ms, kMinRate) : 0.0;
+  return xfer_ms + (sp.is_cpu_backend ? 0.0 : std::max(0.045, sp.gpu_launch_overhead_ms * 3.0));
+}
+
+}  // namespace
+
+std::vector<CpuWidthRate> dense_cpu_widths_of(const flyx_plan_facts& pf) {
+  std::vector<CpuWidthRate> widths;
+  for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS && pf.dense_cpu_rows[k] > 0; ++k) {
+    const int rows = pf.dense_cpu_rows[k];
+    const double rate = pf.dense_cpu_read[k] / 1000.0;
+    if (!(rate > kMinRate) || !std::isfinite(rate) || (widths.empty() ? rows != 1 : rows <= widths.back().rows))
+      return {};
+    // More rows never take less time: a width timed faster than a narrower one is taken at the narrower one's rate.
+    widths.push_back({rows, widths.empty() ? rate : std::min(rate, widths.back().bytes_per_ms)});
+  }
+  if (widths.size() < 2) return {};
+  return widths;
+}
+
 double HardwareSpeeds::price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes,
                                              double cold_flops) const {
   if (cold_weight_bytes == 0) return 0.0;
-  const double cpu_rate = (cpu_cold_bytes_per_ms > 0.0) ? cpu_cold_bytes_per_ms
-                                                        : std::max(stage_bytes_per_ms * 0.6, kMinRate);
-  const double xfer_rate = std::max(pcie_h2d_bytes_per_ms, kMinRate);
-  const double bw_ms = double(cold_weight_bytes) / cpu_rate;
+  const double bw_ms = double(cold_weight_bytes) / host_compute_bytes_per_ms(*this);
   const double flop_ms =
       (cold_flops > 0.0 && cpu_cold_flops_per_ms > kMinRate) ? (cold_flops / cpu_cold_flops_per_ms) : 0.0;
-  const double handoff_xfer_ms = (row_handoff_bytes > 0) ? (double(row_handoff_bytes) / xfer_rate) : 0.0;
-  // Host doorbell poll + activation handoff floor (0 on pure CPU backend).
-  const double wake_floor_ms = is_cpu_backend ? 0.0 : std::max(0.045, gpu_launch_overhead_ms * 3.0);
-  return std::max(bw_ms, flop_ms) + handoff_xfer_ms + wake_floor_ms;
+  return std::max(bw_ms, flop_ms) + host_handoff_ms(*this, row_handoff_bytes);
+}
+
+double HardwareSpeeds::price_dense_cpu_mlp_ms(uint64_t bytes, uint64_t row_handoff_bytes, int rows,
+                                              double flops_per_row) const {
+  const double r = double(std::max(rows, 1));
+  if (dense_cpu_widths.empty() || bytes == 0) return price_host_compute_ms(bytes, row_handoff_bytes, r * flops_per_row);
+  const std::vector<CpuWidthRate>& w = dense_cpu_widths;
+  size_t hi = 1;
+  while (hi + 1 < w.size() && double(w[hi].rows) < r) ++hi;
+  const CpuWidthRate& a = w[hi - 1];
+  const CpuWidthRate& b = w[hi];
+  const double per_byte = std::lerp(1.0 / a.bytes_per_ms, 1.0 / b.bytes_per_ms, (r - a.rows) / double(b.rows - a.rows));
+  const double one_row_ms = double(bytes) / host_compute_bytes_per_ms(*this);
+  return one_row_ms * per_byte * w.front().bytes_per_ms + host_handoff_ms(*this, row_handoff_bytes);
 }
 
 ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, double cold_distinct_bytes,

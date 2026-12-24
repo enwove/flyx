@@ -1485,6 +1485,44 @@ void test_holds_all_of() {
   check(!holds_all_of(one_row, split) && !holds_all_of(split, one_row), "the cold experts split otherwise: neither");
 }
 
+// plan::layout_move_ms: a move that puts a layer's MLP on the CPU pays for laying its weights out for the CPU's kernel
+// (the layer's MLP bytes at HardwareSpeeds::dense_cpu_repack_bytes_per_ms); one that keeps it there or takes it off
+// does not, nor one whose CPU kernel reads the weights in place.
+void test_layout_move_lays_out_cpu_mlps() {
+  auto m = std::make_shared<ResourceManifest>();
+  for (int layer = 0; layer < 2; ++layer) {
+    interfaces::ResourceObject w;
+    w.kind = ObjectKind::dense_weights;
+    w.owner = {interfaces::OwnerKind::layer, layer};
+    w.bytes = 64 * kMiB;
+    m->add_object(w);
+  }
+  const auto plan_with = [&](bool cpu1) {
+    UnifiedPlan p;
+    p.manifest = m;
+    p.walk_plan.keep.assign(2, Keep::host_read);
+    p.walk_plan.compute_target.assign(2, uint8_t(FLYX_RES_COMPUTE_CPU));
+    p.walk_plan.host_tier.assign(2, int8_t(FLYX_RES_HOST_PINNED));
+    if (!cpu1) p.walk_plan.compute_target[1] = uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ);
+    return p;
+  };
+  std::vector<DenseCpuFit> fits(2);
+  for (int layer = 0; layer < 2; ++layer) {
+    fits[size_t(layer)].physical_layer = layer;
+    fits[size_t(layer)].mlp_bytes = 48 * kMiB;
+  }
+  HardwareSpeeds sp;
+  sp.dense_cpu_repack_bytes_per_ms = 1.0e6;
+  const UnifiedPlan one = plan_with(false), both = plan_with(true);
+  const double still = layout_move_ms(one, one, sp, fits);
+  check(std::fabs(layout_move_ms(one, both, sp, fits) - still - double(48 * kMiB) / 1.0e6) < 1e-9,
+        "the layer whose MLP the move puts on the CPU: its MLP bytes laid out");
+  check(layout_move_ms(both, one, sp, fits) == still && layout_move_ms(both, both, sp, fits) == still,
+        "an MLP kept on the CPU, or taken off it: nothing laid out");
+  sp.dense_cpu_repack_bytes_per_ms = 0.0;
+  check(layout_move_ms(one, both, sp, fits) == still, "a kernel that reads the weights in place: nothing laid out");
+}
+
 // A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part
 // every round, its draft parts the rounds that draft, a block drafter once a round.  The model of 2 GiB of experts
 // beside 1.2 GiB of dense weights and a block drafter of 576 MiB on 3 GiB: every round drafting keeps the drafter on
@@ -2943,6 +2981,7 @@ int main(int argc, char** argv) {
   test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
+  test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
   test_drafter_experts_in_the_fallback();
   test_default_trees_need_every_weight_on_device();

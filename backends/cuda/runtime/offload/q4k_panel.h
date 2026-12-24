@@ -141,6 +141,14 @@ void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const
 struct Q4KPanelRates {
   double bw_gbs = 0.0;
   double gflops = 0.0;
+  // The weights read per second (GB/s) with widths[i] rows, widths ascending from one (0: no width); only
+  // measure_dense_cpu_mlp_rates measures them.
+  static constexpr int kWidths = 4;
+  int widths[kWidths] = {};
+  double width_read_gbs[kWidths] = {};
+  // GB/s of weights a layer is laid out for the kernel at when the CPU takes it (0: read in place); only
+  // measure_dense_cpu_mlp_rates measures it.
+  double repack_gbs = 0.0;
 };
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);

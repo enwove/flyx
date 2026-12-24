@@ -280,6 +280,13 @@ void test_calibration_and_cache() {
               mlp_rates.bw_gbs, mlp_rates.gflops);
   check(mlp_rates.bw_gbs > 0.1 && mlp_rates.gflops > 0.1,
         "measure_dense_cpu_mlp_rates returns positive cold-DRAM BW and GFLOP/s");
+  bool widths_ok = mlp_rates.widths[0] == 1 && mlp_rates.width_read_gbs[0] == mlp_rates.bw_gbs;
+  for (int k = 0; k < Q4KPanelRates::kWidths; ++k)
+    widths_ok = widths_ok && mlp_rates.widths[k] == kDenseCpuMlpWidths[k] && mlp_rates.width_read_gbs[k] > 0.0;
+  check(widths_ok, "measure_dense_cpu_mlp_rates reads at each width, one row's its BW");
+  check((dense_cpu_mlp_layout(q4k_panel_isa_from_cpu_isa(CpuIsa::avx512)) == DenseCpuMlpLayout::panels) ==
+            (mlp_rates.repack_gbs > 0.0),
+        "measure_dense_cpu_mlp_rates times the panels' layout where the kernel reads panels");
 
   // Round-trip serialization for dedicated q4k panel rates cache.
   const uint64_t qkey = q4k_panel_rates_key("TestCPU|2|avx2");
@@ -289,6 +296,16 @@ void test_calibration_and_cache() {
   check(decode_q4k_panel_rates(qenc, qkey, &qdec), "decode_q4k_panel_rates round-trip ok");
   check(std::fabs(qdec.bw_gbs - rates.bw_gbs) < 1e-3 && std::fabs(qdec.gflops - rates.gflops) < 1e-3,
         "decode_q4k_panel_rates preserves values");
+  {
+    Q4KPanelRates wdec{};
+    const std::string wenc = encode_q4k_panel_rates(qkey, mlp_rates);
+    bool same = decode_q4k_panel_rates(wenc, qkey, &wdec);
+    for (int k = 0; k < Q4KPanelRates::kWidths; ++k)
+      same = same && wdec.widths[k] == mlp_rates.widths[k] &&
+             std::fabs(wdec.width_read_gbs[k] - mlp_rates.width_read_gbs[k]) < 1e-3;
+    same = same && std::fabs(wdec.repack_gbs - mlp_rates.repack_gbs) < 1e-3;
+    check(same, "decode_q4k_panel_rates preserves each width's rate and the layout's");
+  }
   check(!decode_q4k_panel_rates(qenc, qkey ^ 1ull, &qdec), "decode_q4k_panel_rates rejects mismatched key");
   std::string tampered = qenc;
   tampered[tampered.find("q4k ") + 4] = '9';
