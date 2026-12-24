@@ -287,7 +287,7 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
   if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips >= flips)) return;
   it->second.bytes = bytes;
   it->second.gathered_at_count = count_gathered_moe(m, p);
-  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, it->second.mtp_steps);
   it->second.cached_at_count = cached.blocks;
   it->second.beside_at_count = cached.beside;
   it->second.counted = true;
@@ -332,7 +332,7 @@ void count_round_graphs(flyx_bmodel* m) {
     if (!current(g)) {
       g.bytes = round_graph_size(const_cast<flyx_plan*>(plan), s).bytes;
       g.gathered_at_count = count_gathered_moe(m, plan);
-      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
       g.cached_at_count = cached.blocks;
       g.beside_at_count = cached.beside;
       g.counted = true;
@@ -451,7 +451,6 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     ++qsa_blocks;
     if (a->kv >= 0 && size_t(a->kv) < s.kv.size() && s.kv[size_t(a->kv)].qsa_host()) ++qsa_hosted_blocks;
   }
-  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false);
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
@@ -513,6 +512,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
     // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it).
+    const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
     const size_t uncached =
         g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
     const size_t unforked = g.counted && cacheable.beside > g.beside_at_count
