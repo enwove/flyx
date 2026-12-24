@@ -789,12 +789,12 @@ class Engine {
   // at load and by choose_draft_layout under resource_plan_mu(), read by any work batch), whether the two layouts
   // differ (else the share stays 1) and each one's round prices and move to the other (plan::layout_move_ms), [0] in
   // host memory and [1] held, what the load's decode solve took (a move solves the other layout), the rental between
-  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as,
-  // priced again beside the one entered once that one is published (seed_unified_round_costs).
+  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as
+  // until the one entered is published, which prices it again beside that one and drops it (seed_unified_round_costs).
   struct DraftLayout {
     LayoutRoundPrices prices;
     double move_ms = 0.0;
-    plan::UnifiedPlan plan;  // (the layout not entered's)
+    plan::UnifiedPlan plan;  // (the layout not entered's, until it is priced)
   };
   std::atomic<double> draft_share_{1.0};
   bool draft_layouts_apart_ = false;

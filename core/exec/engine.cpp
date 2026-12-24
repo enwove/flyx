@@ -658,7 +658,8 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
   if (draft_layouts_apart_) {
     const int here = draft_share_ > 0.0 ? 1 : 0;
     draft_layouts_[here].prices = seeded;
-    if (const plan::UnifiedPlan& other = draft_layouts_[1 - here].plan; other.ok && other.manifest)
+    // The layout not entered is held until now, for this price alone.
+    if (const plan::UnifiedPlan other = std::exchange(draft_layouts_[1 - here].plan, {}); other.ok && other.manifest)
       draft_layouts_[1 - here].prices = price_layout_rounds(other, *other.manifest, prices_.at, cache_layers);
   }
   if (opt_.verbose) {
