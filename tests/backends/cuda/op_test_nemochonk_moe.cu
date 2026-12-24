@@ -40,7 +40,7 @@ std::vector<float> randf(size_t n, double scale) { return as_f32(randv(n, scale)
 
 float* up_f(const std::vector<float>& v) {
   float* p = dev<float>(v.size());
-  CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
   return p;
 }
 
@@ -61,8 +61,8 @@ void expect_bits(const std::string& what, const Vec& a, const Vec& b) {
 
 void expect_device_bits(const std::string& what, const float* got, const float* want, size_t count) {
   std::vector<uint32_t> a(count), b(count);
-  CK(cudaMemcpy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
   const auto mismatch = std::mismatch(a.begin(), a.end(), b.begin());
   if (mismatch.first == a.end()) {
     std::printf("  ok   %-48s bit-identical\n", what.c_str());
@@ -384,7 +384,7 @@ Vec ggml_values(int dtype, const std::vector<uint8_t>& raw, size_t n, size_t fro
 
 int* up_i(const std::vector<int>& v) {
   int* p = dev<int>(v.size());
-  CK(cudaMemcpy(p, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
   return p;
 }
 
@@ -541,7 +541,7 @@ void test_relu2() {
     const std::string tag = " (" + std::to_string(rows) + " rows)";
     const size_t n = size_t(rows) * I;
     float *off = poisoned(n + 1), *off_out = poisoned(n + 1);
-    CK(cudaMemcpy(off + 1, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(off + 1, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
     swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     swiglu(off + 1, I, I, off_out + 1, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     expect_device_bits("swiglu RELU2 off 16 bytes = aligned" + tag, off_out + 1, act, n);
@@ -606,7 +606,7 @@ void test_mlp_relu2() {
   // x0's rows into xo, the MLP on them (its up projection into proj, the norm's rows into h and relu2's into act where
   // fusion=0 writes them)
   auto run = [&](bool fused, const float* x0, int rows, float* xo, float* proj) {
-    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
     region_mlp_body(xo, mlp, rows, h, proj, I, act, I, TL, fused);
   };
   auto unfused = [&](const float* x0, int rows, float* xo, float* proj) { run(false, x0, rows, xo, proj); };
@@ -700,7 +700,7 @@ void with_gains(ExpertSet& s) {
   s.gains.resize(size_t(s.E));
   for (int e = 0; e < s.E; ++e) s.gains[size_t(e)] = float(std::exp2(g[size_t(e)]));
   float* d = dev<float>(size_t(s.E));
-  CK(cudaMemcpy(d, s.gains.data(), s.gains.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, s.gains.data(), s.gains.size() * sizeof(float), cudaMemcpyHostToDevice));
   s.w.rs = d;
 }
 // The same matrix in mapped host memory, which the GEMMs read over the bus.
@@ -801,7 +801,7 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
     mapped.push_back(static_cast<const uint8_t*>(d));
     if (g < dev_groups) {
       uint8_t* v = dev<uint8_t>(pg.bytes);
-      CK(cudaMemcpy(v, h, pg.bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(v, h, pg.bytes, cudaMemcpyHostToDevice));
       pg.vram.push_back(v);
       pg.base_of.push_back(v);
     } else {
@@ -810,8 +810,8 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
   }
   pg.bases = dev<const uint8_t*>(size_t(pg.groups));
   pg.hosts = dev<const uint8_t*>(size_t(pg.groups));
-  CK(cudaMemcpy(pg.bases, pg.base_of.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(pg.hosts, mapped.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cuda_copy(pg.bases, pg.base_of.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cuda_copy(pg.hosts, mapped.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
   return pg;
 }
 void free_paged(const PagedExperts& pg) {
@@ -887,11 +887,11 @@ Q8Rows moe_q8_planes(const MoeScratch& sc, int rows, int K, bool mins) {
   Q8Rows r;
   r.q.resize(size_t(rows) * K);
   r.d.resize(size_t(rows) * K / 32);
-  CK(cudaMemcpy(r.q.data(), sc.q8_a, r.q.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(r.d.data(), sc.q8_d, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.q.data(), sc.q8_a, r.q.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.d.data(), sc.q8_d, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
   if (mins) {
     r.sums.resize(size_t(rows) * K / 16);
-    CK(cudaMemcpy(r.sums.data(), sc.q8_s, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(r.sums.data(), sc.q8_s, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
   }
   return r;
 }
@@ -1163,7 +1163,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), dev_experts, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     PassGatherLayer l;
     l.layer.gate = wu.w;
     l.layer.down = wd.w;
@@ -1214,11 +1214,11 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         int count = -1;
         std::vector<int> order(static_cast<size_t>(E)), gids(static_cast<size_t>(M));
         const uint8_t* at = r.ring;
-        CK(cudaMemcpy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
         at += checkpoint_align(sizeof(int));
-        CK(cudaMemcpy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
         at += checkpoint_align(order.size() * sizeof(int));
-        CK(cudaMemcpy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
         bool plan = count == int(cold.size());
         for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
         for (int q = 0; plan && q < M; ++q) {
@@ -1250,7 +1250,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     int* d_ids = dev<int>(size_t(E));
     int* d_slot = dev<int>(size_t(E));
     uint8_t* gathered = dev<uint8_t>(gather_bytes(pg, E));
@@ -1305,7 +1305,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     PagedGatherLayer l;
     l.gate = wu.w;
     l.down = wd.w;
@@ -1466,8 +1466,8 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   // out's rows r0 .. r0 + rows before a pass: base's where it adds to them, else poison
   auto prime = [&](float* out, bool accumulate, int r0, int rows) {
     if (accumulate)
-      CK(cudaMemcpy(out + size_t(r0) * H, d_base + size_t(r0) * H, size_t(rows) * H * sizeof(float),
-                    cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(out + size_t(r0) * H, d_base + size_t(r0) * H, size_t(rows) * H * sizeof(float),
+                   cudaMemcpyDeviceToDevice));
     else
       poison(out + size_t(r0) * H, size_t(rows) * H);
   };
@@ -1495,7 +1495,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   std::vector<uint8_t> resident_flags(size_t(E), 0);
   std::fill_n(resident_flags.begin(), kDevGroups * G, uint8_t(1));
   uint8_t* d_res = dev<uint8_t>(size_t(E));
-  CK(cudaMemcpy(d_res, resident_flags.data(), size_t(E), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_res, resident_flags.data(), size_t(E), cudaMemcpyHostToDevice));
   auto layer_of = [&](int layer) {
     PassGatherLayer l;
     l.layer.gate = wu[layer].w;
@@ -1607,7 +1607,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
       std::vector<int> few(pairs);
       for (size_t p = 0; p < pairs; ++p) few[p] = int(p % size_t(kDevGroups * G));
       few[pairs / 2] = kDevGroups * G;
-      CK(cudaMemcpy(d_eidx, few.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, few.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       const Vec want_few = resident(0, fuse, false, 0, kRows);
       holds = {};
       prime(y, false, 0, kRows);
@@ -1633,7 +1633,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
       // no pair off the device: no wave where the host read the count, one of each projection where it did not
       std::vector<int> none(pairs);
       for (size_t p = 0; p < pairs; ++p) none[p] = int((p * 5) % size_t(kDevGroups * G));
-      CK(cudaMemcpy(d_eidx, none.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, none.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       const Vec want_none = resident(0, fuse, false, 0, kRows);
       holds = {};
       prime(y, false, 0, kRows);
@@ -1670,7 +1670,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
                         " (" + std::to_string(nodes) + " nodes)",
                     logic && g && nodes == 0);
       }
-      CK(cudaMemcpy(d_eidx, eidx.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, eidx.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       holds = {};
       CK(cudaFree(r.ring));
     }
@@ -1906,7 +1906,7 @@ void latent_case(const LatentCase& c) {
   std::vector<uint8_t> resident(size_t(E), 0);
   std::fill_n(resident.begin(), dev_groups * G, uint8_t(1));
   uint8_t* d_res = dev<uint8_t>(size_t(E));
-  CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
   constexpr int kGatherRows = 4;
   int* g_ids = dev<int>(std::max(pairs, size_t(E)));
   int* g_slot = dev<int>(std::max(pairs, size_t(E)));
@@ -1981,7 +1981,7 @@ void latent_case(const LatentCase& c) {
     for (float* p : {raw, av}) poison(p, pairs * F);
     poison(logits, size_t(kRows) * E);
     poison(w, pairs);
-    CK(cudaMemcpy(xo, d_x + size_t(r0) * H, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(xo, d_x + size_t(r0) * H, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
     const bool fused = run.fused;
     // the MLP: normed rows into post_raw first (its branch), or a body's x = mlp(x) after latent_down
     auto mlp = [&](float* branch) {

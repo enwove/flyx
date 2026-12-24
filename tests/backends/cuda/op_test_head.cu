@@ -25,7 +25,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   std::vector<uint16_t> wb(w.size());
   for (size_t i = 0; i < w.size(); ++i) wb[i] = to_bf16(w[i]), w[i] = from_bf16(wb[i]);
   bf16* dw = dev<bf16>(wb.size());
-  CK(cudaMemcpy(dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
   SignHead h;
   const size_t tiled = size_t(V + 255) / 256 * 256;
   h.bits = dev<uint32_t>(tiled * K / 32);
@@ -34,8 +34,8 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   std::vector<uint32_t> bits(tiled * K / 32);
   std::vector<uint16_t> sc(tiled * K / 64);
   CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sc.data(), h.scales, sc.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sc.data(), h.scales, sc.size() * 2, cudaMemcpyDeviceToHost));
   bool same = true;
   std::vector<double> wq(w.size());
   for (int n = 0; n < V; ++n)
@@ -73,8 +73,8 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     for (int r : {2, 7, 8}) {
       gemm_sign_rough(dxb, K, h, V, K, ys, V, r, TL);
       std::vector<uint32_t> a(size_t(r) * V), b(size_t(r) * V);
-      CK(cudaMemcpy(a.data(), ys, a.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(b.data(), yb, b.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(a.data(), ys, a.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(b.data(), yb, b.size() * 4, cudaMemcpyDeviceToHost));
       bits_same = bits_same && a == b;
     }
     std::printf("  %-4s %-48s\n", bits_same ? "ok" : "FAIL", "rough scores of 2, 7, 8 rows: the 12-row kernel's bits");
@@ -95,12 +95,12 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     std::vector<uint32_t> ref_bits(size_t(rows) * V), got_bits(size_t(rows) * V);
     for (int r = 0; r < rows; ++r) {
       gemm_sign_rough(dx + size_t(r) * K, K, h, V, K, rough, V, 1, TL);
-      CK(cudaMemcpy(ref_bits.data() + size_t(r) * V, rough, size_t(V) * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(ref_bits.data() + size_t(r) * V, rough, size_t(V) * 4, cudaMemcpyDeviceToHost));
     }
     bool exact_same = true;
     for (int mr : {2, 3, 4, rows}) {
       gemm_sign_rough(dx, K, h, V, K, rough, V, mr, TL, true);
-      CK(cudaMemcpy(got_bits.data(), rough, size_t(mr) * V * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got_bits.data(), rough, size_t(mr) * V * 4, cudaMemcpyDeviceToHost));
       exact_same = exact_same && std::equal(got_bits.begin(), got_bits.begin() + size_t(mr) * V, ref_bits.begin());
     }
     std::printf("  %-4s %-48s\n", exact_same ? "ok" : "FAIL", "rough scores, exact_1row (2..5 rows): 1-row bits");
@@ -110,11 +110,11 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     // cores), which are not those of gemm_sign_rough's launch of one row.
     std::vector<uint32_t> many(size_t(rows) * V), alone(V);
     gemm_sign_rough(dx, K, h, V, K, rough, V, rows, TL);
-    CK(cudaMemcpy(many.data(), rough, many.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(many.data(), rough, many.size() * 4, cudaMemcpyDeviceToHost));
     bool one_same = true;
     for (int r = 0; r < rows; ++r) {
       gemm_sign_rough_rows(dx + size_t(r) * K, K, h, V, K, rough, V, 1, TL);
-      CK(cudaMemcpy(alone.data(), rough, alone.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(alone.data(), rough, alone.size() * 4, cudaMemcpyDeviceToHost));
       one_same = one_same && std::equal(alone.begin(), alone.end(), many.begin() + size_t(r) * V);
     }
     one_same = one_same && !std::equal(alone.begin(), alone.end(), ref_bits.begin() + size_t(rows - 1) * V);
@@ -134,10 +134,10 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     float* dl = dev<float>(laid.size());
     std::vector<float> fast_v(laid.size()), gen_v(laid.size());
     for (bool accumulate : {false, true}) {
-      CK(cudaMemcpy(dl, laid.data(), laid.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dl, laid.data(), laid.size() * 4, cudaMemcpyHostToDevice));
       draft_score_bf16(dx, K, dw, nullptr, K, rows, dl, ld, accumulate, 0.f, 0, kDraftCandCap, &TL);
       CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy((accumulate ? gen_v : fast_v).data(), dl, laid.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy((accumulate ? gen_v : fast_v).data(), dl, laid.size() * 4, cudaMemcpyDeviceToHost));
     }
     bool sums_same = true;
     Vec got_v, want_v;
@@ -165,7 +165,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   float* dm = dev<float>(size_t(rows));
   draft_pick(dx, K, h, dw, V, K, rows, k, di, dv, rough, TL, false, dp, dm);
   std::vector<int> gi(size_t(rows) * k);
-  CK(cudaMemcpy(gi.data(), di, gi.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(gi.data(), di, gi.size() * 4, cudaMemcpyDeviceToHost));
   const Vec gv = down(dv, size_t(rows) * k);
   const Vec gp = down(dp, size_t(rows));
   const Vec gm = down(dm, size_t(rows));
@@ -179,7 +179,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     float* dv2 = dev<float>(size_t(rows) * k);
     draft_pick(dx, K, h, dw, V, K, rows, k, di2, dv2, rough, no_sc, false);
     std::vector<int> gi2(size_t(rows) * k);
-    CK(cudaMemcpy(gi2.data(), di2, gi2.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(gi2.data(), di2, gi2.size() * 4, cudaMemcpyDeviceToHost));
     const bool sel_same = gi == gi2 && down(dv2, size_t(rows) * k) == gv;
     std::printf("  %-4s %-48s\n", sel_same ? "ok" : "FAIL", "partitioned draft_select matches single-block bit-for-bit");
     g_fail += !sel_same;
@@ -224,13 +224,13 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     float* wv = dev<float>(size_t(rows) * kw);
     draft_pick(dx, K, h, dw, V, K, rows, kw, wi, wv, rough, TL, false);
     std::vector<int> gwi(size_t(rows) * kw);
-    CK(cudaMemcpy(gwi.data(), wi, gwi.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(gwi.data(), wi, gwi.size() * 4, cudaMemcpyDeviceToHost));
     // The pick of kDraftCands from the same rough scores: its 256 best, every one among the wide pick's (the wide
     // pick's pool is the same; it keeps more of it).
     int* si = dev<int>(size_t(rows) * 256);
     draft_pick(dx, K, h, dw, V, K, rows, 256, si, nullptr, rough, TL);
     std::vector<int> small(size_t(rows) * 256);
-    CK(cudaMemcpy(small.data(), si, small.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(small.data(), si, small.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaFree(si));
     const Vec gwv = down(wv, size_t(rows) * kw);
     Vec exact(size_t(rows) * kw);
@@ -275,13 +275,13 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   if (V <= kDraftCandCap) {
     auto up_raw = [](const std::vector<float>& v) {
       float* p = dev<float>(v.size());
-      CK(cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
       return p;
     };
     auto down_raw = [](const float* p, size_t n) {
       CK(cudaDeviceSynchronize());
       std::vector<float> v(n);
-      CK(cudaMemcpy(v.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
       return v;
     };
     auto softcap_ref = [](double z, double cap) { return cap > 0.0 ? cap * std::tanh(z / cap) : z; };
@@ -358,7 +358,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       expect("draft_combine_cands (rows=3 + bias + cap)", got_v, want_v, 2e-6);
 
       // Softcap-only mode (add == nullptr, bias == nullptr).
-      CK(cudaMemcpy(d_rows, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_rows, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice));
       draft_combine_cands(nullptr, 0, nullptr, 15.f, R_c, d_rows, kDraftPickFloats, 0);
       auto got_sc = down_raw(d_rows, h_rows.size());
       for (int r = 0; r < R_c; ++r) {
@@ -415,7 +415,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       draft_pick_topk(d_row, kDraftPickFloats, 1, 1, d_idx, nullptr, 0, d_p, d_m);
       int got_id = -1;
       CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(&got_id, d_idx, 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&got_id, d_idx, 4, cudaMemcpyDeviceToHost));
       const Vec gp1 = down(d_p, 1), gm1 = down(d_m, 1);
 
       // Tie-break: lower vocab id wins and margin == 0.
@@ -425,11 +425,11 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       t_ci[12] = 120;
       t_row[kDraftCandCap + 5] = 50.f;
       t_row[kDraftCandCap + 12] = 50.f;
-      CK(cudaMemcpy(d_row, t_row.data(), t_row.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_row, t_row.data(), t_row.size() * sizeof(float), cudaMemcpyHostToDevice));
       draft_pick_topk(d_row, kDraftPickFloats, 1, 1, d_idx, nullptr, 0, d_p, d_m);
       int tb_id = -1;
       CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(&tb_id, d_idx, 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&tb_id, d_idx, 4, cudaMemcpyDeviceToHost));
       const Vec tb_m = down(d_m, 1);
       const bool ok_pk = got_id == best_id && std::abs(gp1[0] - 1.0 / zsum) < 1e-5 &&
                          std::abs(gm1[0] - (m1 - m2)) < 1e-5 && tb_id == 120 && tb_m[0] == 0.0;
@@ -456,7 +456,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       DevParams hPs{};
       hPs.position = 137;
       DevParams* d_Ps = dev<DevParams>(1);
-      CK(cudaMemcpy(d_Ps, &hPs, sizeof(hPs), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_Ps, &hPs, sizeof(hPs), cudaMemcpyHostToDevice));
       DevGen* d_Gs = dev<DevGen>(1);
       bool ok_sample = true;
       for (int tc = 0; tc < 4; ++tc) {
@@ -466,19 +466,19 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         hGs.top_p = tc == 3 ? 0.85f : (tc == 1 ? 0.95f : 1.0f);
         hGs.seed = 42ULL + uint64_t(tc) * 997ULL;
         const int pos_add = 1 + tc;
-        CK(cudaMemcpy(d_Gs, &hGs, sizeof(hGs), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_srow, s_row.data(), s_row.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_Gs, &hGs, sizeof(hGs), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_srow, s_row.data(), s_row.size() * sizeof(float), cudaMemcpyHostToDevice));
         draft_pick_topk(d_srow, kDraftPickFloats, 1, 1, d_idx, nullptr, 0, d_p, d_m, d_Ps, pos_add, d_Gs);
         int got_tok = -1, ref_tok = -2;
         if (hGs.temperature > 0.f) {
           sample_rows(d_sdense, Vs, Vs, 1, d_Ps, pos_add, d_Gs, nullptr, d_cz, d_ci, d_ref_tok, 0);
           CK(cudaDeviceSynchronize());
-          CK(cudaMemcpy(&ref_tok, d_ref_tok, 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(&ref_tok, d_ref_tok, 4, cudaMemcpyDeviceToHost));
         } else {
           ref_tok = best_c;  // cand_i[c] == c, so dense argmax equals best_c
         }
         CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(&got_tok, d_idx, 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&got_tok, d_idx, 4, cudaMemcpyDeviceToHost));
         const Vec sp = down(d_p, 1), sm = down(d_m, 1);
         ok_sample = ok_sample && got_tok == ref_tok && sp[0] > 0.0 && sp[0] <= 1.0 + 1e-6 && sm[0] >= 0.0;
       }
@@ -530,14 +530,14 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
           gemm_sign_rough_add(d_xr + size_t(r) * ldx, ldx, sh, d_b, Ns, K_s, d_one + size_t(r) * ldy, ldy, 1, TL);
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> one(init.size()), all(init.size()), was(init.size());
-        CK(cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost));
         std::memcpy(was.data(), init.data(), was.size() * 4);
         bool rows_same = true;
         for (int mr : {2, 3, 4, 5, R}) {
-          CK(cudaMemcpy(d_all, init.data(), init.size() * 4, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_all, init.data(), init.size() * 4, cudaMemcpyHostToDevice));
           gemm_sign_rough_add(d_xr, ldx, sh, d_b, Ns, K_s, d_all, ldy, mr, TL);
           CK(cudaDeviceSynchronize());
-          CK(cudaMemcpy(all.data(), d_all, all.size() * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(all.data(), d_all, all.size() * 4, cudaMemcpyDeviceToHost));
           for (size_t i = 0; i < all.size(); ++i) {
             const bool written = int(i / size_t(ldy)) < mr && int(i % size_t(ldy)) < Ns;
             rows_same = rows_same && all[i] == (written ? one[i] : was[i]);
@@ -589,8 +589,8 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         hg.seed = 7ULL + 31ULL * uint64_t(r);
         dP[r] = dev<DevParams>(1);
         dG[r] = dev<DevGen>(1);
-        CK(cudaMemcpy(dP[r], &hp, sizeof(hp), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dG[r], &hg, sizeof(hg), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dP[r], &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dG[r], &hg, sizeof(hg), cudaMemcpyHostToDevice));
         d_prob[r] = dev<float>(4);
         d_margin[r] = dev<float>(4);
         seqs.e[r] = DSparkSeq{dP[r], dG[r], nullptr, nullptr, nullptr, d_prob[r], d_margin[r]};
@@ -701,7 +701,7 @@ void test_draft_pick_rough(int V, int K) {
   draft_pick_rough(dx, K, dw, V, K, rows, want, k, di, dv, drough, TL, dp);
   std::vector<int> gi(size_t(rows) * k);
   CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(gi.data(), di, gi.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(gi.data(), di, gi.size() * 4, cudaMemcpyDeviceToHost));
   bool order = true;
   Vec wantv(size_t(rows) * k), wantp(static_cast<size_t>(rows));
   for (int r = 0; r < rows; ++r) {
@@ -757,19 +757,19 @@ void test_draft_pick_fp4() {
       w[i] = float(w64[i]);
     }
   uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
-  CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(ds, sc.data(), SB, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+  CK(cuda_copy(ds, sc.data(), SB, cudaMemcpyHostToDevice));
   float* drs = up(Vec(rs.begin(), rs.end()));
 
   std::vector<int> ids(V);
   for (int i = 0; i < V; ++i) ids[size_t(i)] = i;
   int* dids = dev<int>(V);
-  CK(cudaMemcpy(dids, ids.data(), sizeof(int) * V, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dids, ids.data(), sizeof(int) * V, cudaMemcpyHostToDevice));
   float* drows = dev<float>(size_t(V) * K);
   embed_fp4(dids, dq, ds, drs, K, drows, V, 0);
   std::vector<float> wf(size_t(V) * K);
   CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(wf.data(), drows, sizeof(float) * wf.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(wf.data(), drows, sizeof(float) * wf.size(), cudaMemcpyDeviceToHost));
   const bool rows_exact = std::memcmp(wf.data(), w.data(), sizeof(float) * w.size()) == 0;
   std::printf("  %-4s %-48s\n", rows_exact ? "ok" : "FAIL", "embed_fp4: the rows as float32, bit for bit");
   g_fail += !rows_exact;
@@ -783,8 +783,8 @@ void test_draft_pick_fp4() {
   std::vector<uint32_t> bits(tiled * K / 32);
   std::vector<uint16_t> scs(tiled * K / 64);
   CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(scs.data(), h.scales, scs.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(scs.data(), h.scales, scs.size() * 2, cudaMemcpyDeviceToHost));
   bool same = true;
   for (int n = 0; n < V; ++n)
     for (int g = 0; g < K / 64; ++g) {
@@ -820,11 +820,11 @@ void test_draft_pick_fp4() {
     const std::vector<float> xf(x.begin(), x.end());
     for (const bool aligned : {true, false}) {
       int* dbuf = dev<int>(buf.size());
-      CK(cudaMemcpy(dbuf, buf.data(), sizeof(int) * buf.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dbuf, buf.data(), sizeof(int) * buf.size(), cudaMemcpyHostToDevice));
       dots_fp4(dq, ds, drs, K, dbuf, dbuf + 2 * cap, reinterpret_cast<float*>(dbuf + cap), ld, cap,
                aligned ? dx : dxu, aligned ? K : ldu, rows, 0);
       std::vector<uint32_t> got(buf.size());
-      CK(cudaMemcpy(got.data(), dbuf, sizeof(int) * got.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got.data(), dbuf, sizeof(int) * got.size(), cudaMemcpyDeviceToHost));
       bool exact = true;
       for (int r = 0; r < rows; ++r)
         for (int c = 0; c < cap; ++c) {
@@ -861,7 +861,7 @@ void test_draft_pick_fp4() {
   float* dv = dev<float>(size_t(rows) * k);
   draft_pick_fp4(dx, K, h, dq, ds, drs, V, K, rows, k, di, dv, rough, TL);
   std::vector<int> gi(size_t(rows) * k);
-  CK(cudaMemcpy(gi.data(), di, sizeof(int) * gi.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(gi.data(), di, sizeof(int) * gi.size(), cudaMemcpyDeviceToHost));
   bool order = true;
   Vec want(size_t(rows) * k);
   for (int r = 0; r < rows; ++r) {

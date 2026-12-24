@@ -131,7 +131,7 @@ void check(bool ok, const std::string& what) {
 }
 DevParams* params_of(const DevParams& p) {
   DevParams* d = dev<DevParams>(1);
-  CK(cudaMemcpy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -140,7 +140,7 @@ template <class V>
 std::vector<unsigned char> raw_bytes(const V* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<unsigned char> b(n * sizeof(V));
-  CK(cudaMemcpy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
   return b;
 }
 
@@ -193,7 +193,7 @@ void gdp_recur_case(GdnDims d, int rows, bool steep, double tol) {
   // bits; a commit after a stopped round (P->noop) writes nothing
   int* rdev = dev<int>(1);
   const int last = m - 1;
-  CK(cudaMemcpy(rdev, &last, sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rdev, &last, sizeof(int), cudaMemcpyHostToDevice));
   gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, P, nullptr, 0, rdev, kSkipIfNoop,
             0);
   gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, P, 0, rdev, true, 0);
@@ -415,7 +415,7 @@ void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
   t.n_taken = n_taken;
   for (int e = 0; e <= n_taken; ++e) t.taken[e] = t.path[leaf][e];
   TreeRows* dtree = dev<TreeRows>(1);
-  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
   DevParams* P = params(0, 1);
   DevParams hp{};
   hp.round = 1;
@@ -456,10 +456,10 @@ void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
   for (int r = 0; r < rows; ++r) {
     const int n = t.depth[r] + 1;
     for (int e = 0; e < n; ++e)
-      CK(cudaMemcpy(dpath + size_t(e) * L.ld, gp.proj + size_t(t.path[r][e]) * L.ld, size_t(L.ld) * sizeof(float),
-                    cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(gp.S, as_f32(start_S).data(), 4 * ss * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(gp.W, as_f32(start_W).data(), 4 * ws * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dpath + size_t(e) * L.ld, gp.proj + size_t(t.path[r][e]) * L.ld, size_t(L.ld) * sizeof(float),
+                   cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(gp.S, as_f32(start_S).data(), 4 * ss * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(gp.W, as_f32(start_W).data(), 4 * ws * sizeof(float), cudaMemcpyHostToDevice));
     gdp_pass(L, gp, dpath, n, kSlotExplicit + 2, kSlotExplicit + 2, gp.bf, kSlotExplicit + 0, P, dpo);
     const Vec o = down(dpo + size_t(n - 1) * vd, size_t(vd));
     std::copy(o.begin(), o.end(), path_out.begin() + size_t(r) * vd);
@@ -475,12 +475,12 @@ void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
   std::vector<float*> backup;
   for (int l = 0; l < layers; ++l) {
     backup.push_back(dev<float>(rs));
-    CK(cudaMemcpy(backup.back(), gs[size_t(l)].bf.base, rs * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(backup.back(), gs[size_t(l)].bf.base, rs * sizeof(float), cudaMemcpyDeviceToDevice));
   }
   std::vector<GdnLayer> hl;
   for (const GdpDev& g : gs) hl.push_back(GdnLayer{g.S, g.W, g.bf.base});
   GdnLayer* dl = dev<GdnLayer>(hl.size());
-  CK(cudaMemcpy(dl, hl.data(), hl.size() * sizeof(GdnLayer), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dl, hl.data(), hl.size() * sizeof(GdnLayer), cudaMemcpyHostToDevice));
   gdn_compact(dl, layers, gs[0].bf, Pc, dtree, 0);
   for (int l = 0; l < layers; ++l) {
     GdnBufs one = gs[size_t(l)].bf;
@@ -507,7 +507,7 @@ void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
   // the commit: gdn_fold_layers (slot 1 into 3, rows_dev n_taken) against each layer's gdn_recur and gdn_conv_fold
   // (slot 1 into 2); layer 0's, the path decoded's bits
   int* rdev = dev<int>(1);
-  CK(cudaMemcpy(rdev, &n_taken, sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rdev, &n_taken, sizeof(int), cudaMemcpyHostToDevice));
   check(gdn_fold_layers(dl, layers, ss, ws, gs[0].bf, kSlotExplicit + 1, kSlotExplicit + 3, kSlotExplicit + 1, P, rdev,
                         0),
         "gdn_fold_layers takes the layers");
@@ -576,16 +576,16 @@ void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
   gdp_pass(L, g, g.proj, rows, kSlotExplicit + 1, kSlotExplicit + 1, g.bf, kSlotExplicit + 1, P, dall);
   // m1 rows in place on slot 2 (from the start), the checkpoint of slot 2, slot 0 poisoned, the checkpoint restored
   // into slot 0; the next m2 rows verified from slot 0 and folded into slot 3
-  CK(cudaMemcpy(g.S + 2 * ss, as_f32(L.S0).data(), ss * sizeof(float), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(g.W + 2 * ws, as_f32(L.W0).data(), ws * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(g.S + 2 * ss, as_f32(L.S0).data(), ss * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(g.W + 2 * ws, as_f32(L.W0).data(), ws * sizeof(float), cudaMemcpyHostToDevice));
   gdp_pass(L, g, g.proj, m1, kSlotExplicit + 2, kSlotExplicit + 2, g.bf, kSlotExplicit + 0, P, dpre);
   float *ckS = dev<float>(s_floats), *ckW = dev<float>(w_floats);
-  CK(cudaMemcpy(ckS, g.S + 2 * ss, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
-  CK(cudaMemcpy(ckW, g.W + 2 * ws, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(ckS, g.S + 2 * ss, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(ckW, g.W + 2 * ws, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
   CK(cudaMemset(g.S, 0xff, ss * sizeof(float)));
   CK(cudaMemset(g.W, 0xff, ws * sizeof(float)));
-  CK(cudaMemcpy(g.S, ckS, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
-  CK(cudaMemcpy(g.W, ckW, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(g.S, ckS, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(g.W, ckW, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
   const float* next = g.proj + size_t(m1) * L.ld;
   gdp_pass(L, g, next, m2, kSlotExplicit + 0, -1, g.bf, kSlotExplicit + 1, P, dpost);
   gdn_recur(g.S, ss, kSlotExplicit + 0, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, nullptr, m2, nullptr, kSkipNever,
@@ -674,8 +674,8 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
   GdpDev g = gdp_dev(L, rows, 1);
   const size_t ss = g.ss, ws = g.ws;
   for (const int k : {0, 2}) {  // slots 0 and 2 start where slot 1 does; slot 3 takes the snapshot
-    CK(cudaMemcpy(g.S + k * ss, g.S + ss, ss * sizeof(float), cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(g.W + k * ws, g.W + ws, ws * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(g.S + k * ss, g.S + ss, ss * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(g.W + k * ws, g.W + ws, ws * sizeof(float), cudaMemcpyDeviceToDevice));
   }
   DevParams* P = params(pos0, 1);
   const float *b = g.proj + L.C + vd, *a = b + u * d.nv;

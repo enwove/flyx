@@ -92,7 +92,7 @@ struct CacheRig {
     for (int i = 0; i < held + P; ++i) {
       const int e = order[size_t(i)];
       uint8_t* at = pool + size_t(i < held ? i : S + i - held) * B;
-      CK(cudaMemcpy(at, host + size_t(e) * B, B, cudaMemcpyHostToDevice));
+      CK(cuda_copy(at, host + size_t(e) * B, B, cudaMemcpyHostToDevice));
       bases[size_t(e)] = at;
       resident[size_t(e)] = 1;
       model.expert_slot[size_t(e)] = i < held ? i : kExpertCachePinned;
@@ -102,14 +102,14 @@ struct CacheRig {
     auto put = [&](auto*& at, const auto& v) {
       using T = typename std::decay_t<decltype(v)>::value_type;
       T* d = dev<T>(size_t(E));
-      CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
       at = (std::remove_reference_t<decltype(at)>)d;  // (the kernels' view of it: their experts' bytes are const)
     };
     ExpertCacheHead h{};
     h.slots = S;
     h.tick = model.tick;
     t.head = dev<ExpertCacheHead>(1);
-    CK(cudaMemcpy(t.head, &h, sizeof h, cudaMemcpyHostToDevice));
+    CK(cuda_copy(t.head, &h, sizeof h, cudaMemcpyHostToDevice));
     put(t.slot_expert, model.slot_expert);
     put(t.slot_used, model.used);
     put(t.slot_base, slot_base);
@@ -138,7 +138,7 @@ struct CacheRig {
   template <class T>
   std::vector<T> read(const T* p, size_t n) const {
     std::vector<T> v(n);
-    CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return v;
   }
 
@@ -173,7 +173,7 @@ struct CacheRig {
       if (base[size_t(e)] != want) return "expert " + std::to_string(e) + "'s base";
       if (!contents) continue;
       if (s == kExpertCacheHost) continue;  // (its base is the copy the others are held to)
-      CK(cudaMemcpy(got.data(), want, bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got.data(), want, bytes, cudaMemcpyDeviceToHost));
       if (std::memcmp(got.data(), host + size_t(e) * bytes, bytes) != 0)
         return "expert " + std::to_string(e) + "'s bytes";
     }
@@ -203,7 +203,7 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   if (bonus) {
     std::uniform_int_distribution<uint32_t> d(0, 12);
     for (auto& b : rig.model.bonus) b = d(rng);
-    CK(cudaMemcpy(rig.t.expert_bonus, rig.model.bonus.data(), size_t(E) * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(rig.t.expert_bonus, rig.model.bonus.data(), size_t(E) * 4, cudaMemcpyHostToDevice));
   }
   const int pairs = rows * std::min(top_k, E);
   int* ids = dev<int>(size_t(pairs));
@@ -223,7 +223,7 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   for (; at < plans && bad.empty(); ++at) {
     auto r = routes(E, rows, top_k, 3.0);
     if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
-    CK(cudaMemcpy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
     if (graph) {
       CK(cudaGraphLaunch(exec, st));
     } else {

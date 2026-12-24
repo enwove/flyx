@@ -17,7 +17,7 @@ template <class T>
 std::vector<unsigned char> bytes_of(const T* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<unsigned char> b(n * sizeof(T));
-  CK(cudaMemcpy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
   return b;
 }
 
@@ -51,7 +51,7 @@ void poison(float* p, size_t n) {
 }
 
 void copy_on_device(float* dst, const float* src, size_t n) {
-  CK(cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
 }
 
 // Every value as the device holds it (float32), so the reference reads the kernels' inputs.
