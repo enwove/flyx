@@ -37,6 +37,7 @@ OCP format and 2^128 in ggml's, is refused).  `load` reads a model and, when giv
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -116,7 +117,6 @@ class Config:
     n_expert: int
     n_expert_used: int
     expert_weights_scale: float
-    expert_weights_norm: bool
     latent: int
     idx_heads: int
     idx_dim: int
@@ -180,6 +180,9 @@ def config_from_kv(kv: dict, tensors: dict | None = None) -> Config:
         raise ValueError("GDP heads: ssm.time_step_rank must equal ssm.group_count and divide ssm.inner_size")
     if int(get("expert_gating_func")) != 2 or int(get("expert_shared_count")) != 1:
         raise ValueError("NemoChonk routes by sigmoid with one shared expert")
+    norm_weights = get("expert_weights_norm")
+    if not isinstance(norm_weights, (bool, np.bool_)) or not norm_weights:
+        raise ValueError(f"expert_weights_norm {norm_weights!r}: NemoChonk normalizes the kept weights (true)")
     if int(get("attention.key_length")) != int(get("attention.value_length")):
         raise ValueError("attention key and value heads differ in size")
     n_vocab = int(kv.get(f"{ARCH}.vocab_size", 0))
@@ -191,7 +194,7 @@ def config_from_kv(kv: dict, tensors: dict | None = None) -> Config:
         expert_ffn_length=per_block("expert_feed_forward_length"), n_head=int(get("attention.head_count")),
         head_dim=int(get("attention.key_length")), n_expert=int(get("expert_count")),
         n_expert_used=int(get("expert_used_count")), expert_weights_scale=float(get("expert_weights_scale")),
-        expert_weights_norm=bool(get("expert_weights_norm")), latent=int(get("moe_latent_size")),
+        latent=int(get("moe_latent_size")),
         idx_heads=int(get("attention.indexer.head_count")), idx_dim=int(get("attention.indexer.key_length")),
         idx_top_k=int(get("attention.indexer.top_k")), eps_rms=float(get("attention.layer_norm_rms_epsilon")),
         eps_ln=float(get("attention.layer_norm_epsilon")), conv_kernel=int(get("ssm.conv_kernel")),
@@ -507,8 +510,7 @@ class NemoChonk:
         for t in range(T):
             order = np.argsort(-key[t], kind="stable")  # best first, ties to the lower expert
             chosen = order[:K]
-            weight = prob[t, chosen] / prob[t, chosen].sum() if cfg.expert_weights_norm else prob[t, chosen]
-            weight = weight * cfg.expert_weights_scale
+            weight = prob[t, chosen] / prob[t, chosen].sum() * cfg.expert_weights_scale
             if trace is not None:
                 gap = key[t, order[K - 1]] - key[t, order[K]] if K < cfg.n_expert else math.inf
                 trace.experts.append((b, first + t, tuple(int(e) for e in chosen), float(gap)))
@@ -593,8 +595,8 @@ class NemoChonk:
 
 
 def load(path, mtp=None, **options) -> NemoChonk:
-    """A model from its GGUF file and, when given, its MTP layer from an `mtp-*.gguf` sidecar (whose token_embd and
-    output must be the model's)."""
+    """A model from its GGUF file and, when given, its MTP layer from an `mtp-*.gguf` sidecar, which drafts with the
+    model's token_embd and output whatever copies of them the sidecar holds (a warning says where those differ)."""
     kv, tensors = read_gguf(path)
     cfg = config_from_kv(kv, tensors)
     weights = {name: value for name, (value, _) in tensors.items()}
@@ -608,9 +610,9 @@ def load(path, mtp=None, **options) -> NemoChonk:
                 any(getattr(mcfg, k) != getattr(cfg, k) for k in Config.__dataclass_fields__
                     if k not in trunk_part and k not in ("n_layer", "n_nextn")):
             raise ValueError(f"{mtp}: the MTP layer of another model")
-        for name in ("token_embd.weight", "output.weight"):
-            if name in mtensors and not np.array_equal(mtensors[name][0], weights[name]):
-                raise ValueError(f"{mtp}: {name} is not the model's")
+        if any(name in mtensors and not np.array_equal(mtensors[name][0], weights[name])
+               for name in ("token_embd.weight", "output.weight")):
+            warnings.warn(f"{mtp}: the MTP drafts with the trunk's embedding and head (the sidecar's differ)")
         prefix = f"blk.{mcfg.n_layer}."
         extra = set(mtensors) - {"token_embd.weight", "output.weight"}
         if any(not name.startswith(prefix) for name in extra):

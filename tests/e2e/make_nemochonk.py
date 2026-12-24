@@ -91,7 +91,8 @@ Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pr
 The goldens' prompts are token ids, each beginning with <s> as a raw prompt does.
 
 bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the good file but for what it is named for
-(checked here key by key and tensor by tensor; the reference's load refuses each it reads the difference of):
+(checked here key by key and tensor by tensor; the reference's load refuses each it reads the difference of, but the
+token-embd sidecar, which it loads as the engine does):
 
 * nemochonk-nano-MXFP4-mix.gguf: an entry off blk.7.hc_attn_mix's diagonal (a retention that mixes streams);
 * nemochonk-nano-MXFP4-decay.gguf: blk.7.ssm_a's last head positive (a decay that grows);
@@ -102,8 +103,8 @@ bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the go
   block_count 10 (its arrays and tensors those of 9 blocks still); indexer, its attention.indexer.top_k 16 (the
   model's 8); no-experts, its block 8 attention alone (expert_feed_forward_length's last entry 0, none of the block's
   FFN tensors); token-embd, its token_embd's last row negated, the last row an engine compares with the model's: the
-  one copy that loads (the MTP drafting with the model's table, and the load saying so), which the reference refuses
-  (it takes a sidecar's token_embd only where it is the model's);
+  one copy that loads (the MTP drafting with the model's table, and the load saying so), the reference's load too (a
+  warning saying so);
 * nemochonk-nano-MXFP4-image-ids.gguf, its tokenizer's [IMG] and [IMG_BREAK] in each other's place (a load refuses it
   beside the good mmproj-nemochonk-nano.gguf), and mmproj-nemochonk-nano-projector.gguf, its clip.projector_type another
   tower's: the reference reads neither a tokenizer nor a tower.
@@ -116,6 +117,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -202,7 +204,7 @@ def config(fl: Flavour) -> nc.Config:
         ffn_length=tuple(fl.dense_ffn if k.endswith("-") else 0 for k in kinds),
         expert_ffn_length=tuple(fl.expert_ffn if k.endswith("E") else 0 for k in kinds), n_head=fl.n_head,
         head_dim=HEAD_DIM, n_expert=fl.n_expert, n_expert_used=fl.n_expert_used, expert_weights_scale=ROUTED_SCALE,
-        expert_weights_norm=True, latent=fl.latent, idx_heads=fl.idx_heads, idx_dim=INDEX_DIM, idx_top_k=TOP_K,
+        latent=fl.latent, idx_heads=fl.idx_heads, idx_dim=INDEX_DIM, idx_top_k=TOP_K,
         eps_rms=EPS_RMS, eps_ln=EPS_LN, conv_kernel=CONV, ssm_heads=fl.ssm_heads, ssm_dk=SSM_DK, ssm_dv=SSM_DV,
         bias_on_logits=fl.bias_space == "logit", decay_min=fl.decay_min or 0.0, n_stream=3, n_nextn=1)
 
@@ -528,12 +530,19 @@ def differences(a: Path, b: Path) -> set[str]:
 
 def check_bad(out: Path, copies: dict[str, set[str]]):
     """Each copy differs from its good file in what it is named for alone, and the reference's load refuses it (but for
-    a tokenizer's, which the reference does not read)."""
+    a tokenizer's, which the reference does not read, and the token-embd sidecar, which it loads with a warning that
+    the MTP drafts with the model's table)."""
     for name, differs in copies.items():
         sidecar = Path(name).name.startswith("mtp-")
         found = differences(out / f"{'mtp-' if sidecar else ''}{BAD_STEM}.gguf", out / name)
         assert found == differs, (name, sorted(found ^ differs))
         if all(key.startswith("tokenizer.") for key in differs):
+            continue
+        if Path(name).name == f"mtp-{BAD_STEM}-token-embd.gguf":
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name)
+            assert any("drafts with the trunk's embedding and head" in str(w.message) for w in caught), name
             continue
         try:
             nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name) if sidecar else nc.load(out / name)
