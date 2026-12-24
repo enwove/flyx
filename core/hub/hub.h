@@ -217,8 +217,14 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
 // path the policy refuses).
 bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, std::string* err,
                         const PathAllowFn& allow_path = {});
-// Best-effort bounded metadata prefix of an uncached GGUF. Empty when offline or the range is unavailable.
+// The first 64 KiB of a GGUF at r.commit without the file (all of it where shorter), by one ranged request: a split's
+// part past the first holds its metadata and tensor infos there.  "" offline, for a repository read from the cache,
+// where the Hub answers no such range, or where the policy refuses its place in the cache.
 std::string gguf_prefix(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path = {});
+// A GGUF's first bytes at r.commit without the file, as far as its key/value metadata reaches (what gguf_peek_prefix
+// reads): gguf_prefix's, and where the metadata runs on past them (a tokenizer's tables), the rest of its first 16 MiB
+// in one more ranged request.  "" where gguf_prefix gives none, and where the metadata runs past 16 MiB.
+std::string gguf_metadata(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path = {});
 // A small file's text at r.commit, from the cache where fetch would serve its entry there as the file (as
 // safetensors_header), else from the Hub into memory alone (the cache is left as it was).  false, with *err, for a
 // file of more than `max` bytes, one neither has, or one fetch refuses.

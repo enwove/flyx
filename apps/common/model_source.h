@@ -132,8 +132,10 @@ bool fetch_lora_in(const hub::Repo& repo, const std::string& spec, const std::st
 // directory's config.json, a .flyx file's "draft".  The file is not mapped; no name is read for it.
 std::string drafter_kind(const std::string& path, const PathAllowFn& allow_path = {});
 // The same of what a Hub name selects in `r`: a drafter repository's, as its config says (its architecture); a GGUF's,
-// as its header says once the whole file is in the cache, else "" (never from its name): a GGUF of architecture dflash
-// is a DFlash2 or a DSpark drafter by its own header alone, so the repository's architecture names neither.
+// as its header says, the cached file's, else its first bytes from the Hub (hub::gguf_metadata, the file not fetched),
+// "" where those do not come (offline, a mirror that serves no ranges, metadata past 16 MiB).  Never from its name: a
+// GGUF of architecture dflash is a DFlash2 or a DSpark drafter by its own header alone, so the repository's
+// architecture names neither.
 std::string drafter_kind(const hub::Repo& r, const hub::Name& name, const PathAllowFn& allow_path = {});
 
 // Whether `eo` drafts with the MTP layer when the model has one (not --no-spec, not --drafter dflash2 or none).

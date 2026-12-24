@@ -20,8 +20,9 @@
 //                         are in the cache already), its .flyx tiers (flyx pack's) the same way, its MTP file, the
 //                         drafters verified for it, what the Hub says of it (downloads, license, its GGUFs'
 //                         architecture) and whether this build runs that
-//   GET /v1/hub/drafter?name=NAME   the drafter a path or a Hub name holds, as its own fields say: {"name", "kind"};
-//                         400 for neither, 404 for a Hub name the Hub does not have
+//   GET /v1/hub/drafter?name=NAME   the drafter a path or a Hub name holds, as its own fields say: {"name", "kind"}
+//                         (an uncached Hub GGUF's header read from its first bytes, the file not fetched); 400 for
+//                         neither, 404 for a Hub name the Hub does not have
 //   GET /v1/hub/dir?path=PATH   a folder of this machine: the folders in it, and the model files in it and two folders
 //                         down, as names the panel can load; a model file's own path lists that file.  Without
 //                         path: where to start from (the model directories, the home directory, on Windows the disks)
@@ -597,8 +598,9 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
     const auto base = path.substr(path.rfind('/') + 1);
     companions.push_back({{"name", r.id + ":" + base + rev_suffix}, {"path", path}, {"file", base},
                           {"kind", item.cls.drafter_kind.empty() ? item.cls.kind : item.cls.drafter_kind},
-                          // The kind a load may be told: as the cached file's header says it, else none (the
-                          // loader reads it); "kind" above may come from the file's name, for the list alone.
+                          // The kind a load may be told: as the cached file's header says it, else none here
+                          // (GET /v1/hub/drafter reads an uncached file's first bytes, the dashboard asking it
+                          // before a load); "kind" above may come from the file's name, for the list alone.
                           {"drafter_kind", item.header_drafter_kind()},
                           {"size", c.total_size}, {"cached", item.cached}, {"default", is_default}});
     if (&item == preferred_mtp || &item == preferred_mm)
