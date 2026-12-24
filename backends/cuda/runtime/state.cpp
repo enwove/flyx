@@ -4296,7 +4296,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (s->own.pass_ring_bytes < 0)
     s->own.pass_ring_bytes =
         int64_t(paged_pass_gather_bytes(m, std::max({s->pass_cap, s->rows_cap, s->own.bound_pass_rows})));
-  m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
+  if (!s->dry) m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
   const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
   if (pass_ring_b > 0) s->pass_count_host = s->pinned_alloc<int>(1);
   // Its workspace is carved here, beside everything a pass reads (PagedPassScope's own_ws_), and where the pass is

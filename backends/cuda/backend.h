@@ -1311,7 +1311,7 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> pass_count_waits{0};
   // Prompt pass slices that copied their experts off the device into their sequence's ring (regions/paged_pass_gather.h)
   // and those MoeRun admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
-  // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
+  // report, with the ring the last live sequence built reserved for them (paged_pass_gather_bytes).
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   // Passes with no published plan that carved their workspace in the sequence's own memory (PagedPassScope's
   // own_ws_: prompt passes on the bound decode layout, a calibration pass or an unaligned cut as narrow), and the room

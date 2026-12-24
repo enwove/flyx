@@ -12,6 +12,7 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/kernels/launchers/expert_cache.cuh"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
@@ -3187,19 +3188,19 @@ size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
     if (!moe || !paged_pass_gathers(m, *moe, rows, /*sizing=*/true)) continue;
-    const PagedExpertLayer& dl = *moe->described_experts;
-    const size_t per_copy = std::max(projection_copies_bytes(dl.gate_up, 1), projection_copies_bytes(dl.down, 1));
-    if (!per_copy) continue;
-    const int slots =
-        int(std::min<size_t>(size_t(moe->n_experts), std::max<size_t>(1, kPassGatherHalfBytes / per_copy)));
-    half = std::max({half, projection_copies_bytes(dl.gate_up, slots), projection_copies_bytes(dl.down, slots)});
+    // The ring as a pass lays it out (pass_gather_slots): its groups' planes an expert, which any group's geometry
+    // gives (the strides paged_gather_layer reads once the groups are packed).
+    const PagedGroupGeometry g = moe->described_experts->group(1);
+    const PagedProjectionPlanes gu{0, 0, 0, g.gu.data, g.gu.scales}, dn{0, 0, 0, g.dn.data, g.dn.scales};
+    const bool rs = g.offsets.has_rs;
+    const size_t per = std::max(g.gu.data + g.gu.scales, g.dn.data + g.dn.scales) + (rs ? sizeof(float) : 0);
+    const int slots = int(std::min<size_t>(size_t(moe->n_experts), std::max<size_t>(1, kPassGatherHalfBytes / per)));
+    half = std::max({half, pass_gather_half_bytes(gu, rs, slots), pass_gather_half_bytes(dn, rs, slots)});
     experts = std::max(experts, moe->n_experts);
     top_k = std::max(top_k, moe->top_k);
   }
   if (!half) return 0;
-  const size_t pairs = size_mul(size_t(std::min(rows, kMaxPrefillRows)), size_t(top_k));
-  return checkpoint_align(sizeof(int)) + checkpoint_align(size_mul(sizeof(int), size_t(experts))) +
-         checkpoint_align(size_mul(sizeof(int), pairs)) + 2 * half;
+  return pass_gather_header_bytes(experts, std::min(rows, kMaxPrefillRows) * top_k) + 2 * half;
 }
 
 // This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):
