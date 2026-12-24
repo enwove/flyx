@@ -274,8 +274,8 @@ class Generation {
   bool prefill();
   bool finish_prefill();
   // Takes them of the state at pos_, in their order; false where one the prompt needs was not taken.
-  bool take_checkpoints(const std::vector<CheckpointTake>& takes);
-  bool checkpoint_prompt_end();
+  bool take_checkpoints(const std::vector<CheckpointTake>& takes, bool* oom = nullptr);
+  bool checkpoint_prompt_end(bool* oom = nullptr);
   // The prompt's images as the session takes them (null: none).
   const std::vector<interfaces::MediaSpan>* media() const {
     return req_.media_spans.empty() ? nullptr : &req_.media_spans;

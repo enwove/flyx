@@ -201,7 +201,7 @@ class Session {
   // Returns true when the backend captured the checkpoint.
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
                        bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr,
-                       CkptKind kind = CkptKind::kOther);
+                       CkptKind kind = CkptKind::kOther, bool* oom = nullptr);
   // The position of the restore point conversations of the same instructions share (Anchor::System), -1 with none.
   int system_checkpoint() const;
   // Valid local checkpoints currently held in this session's slots as (position, kind) pairs.

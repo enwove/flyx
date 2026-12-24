@@ -693,6 +693,9 @@ void Scheduler::loop() {
       }
     }
     if (over.empty()) continue;
+    // Finish clean completions before failures in the same tick so their sessions clear in_use() and reset
+    // consecutive_oom_ before any sibling OOM item runs reclaim.
+    std::stable_partition(over.begin(), over.end(), [](const auto& r) { return !r->gen->failed(); });
     lock.unlock();
     for (auto& r : over) finish(*r);
     over.clear();  // their sessions are free again
@@ -942,15 +945,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     // memory, or the driver's hold on this process after a shortage), a request to send again (503), as the queue's
     // other cannot-serve-now answers.
     ev.unavailable = choice.refused_memory;
-    if (choice.refused_memory) {
-      if (running_.empty()) {
-        ev.text = handle_oom(nullptr, oom_reclaim_epoch_, ev.text);
-      } else {
-        store_.release_ram();
-        next_due_ = false;
-        next_fits_.reset();
-      }
-    }
+    if (choice.refused_memory) ev.text = handle_oom(nullptr, oom_reclaim_epoch_, ev.text);
     return failed(*r, std::move(ev)), Start::kOver;
   }
   next_due_ |= !history;
@@ -1179,11 +1174,17 @@ std::string Scheduler::handle_oom(Session* failed_session, uint64_t started_oom_
     dropped_idle = prefix_cache_->discard_idle();
   }
   const uint64_t freed_ram = store_.release_ram();
+  if (prefix_cache_) prefix_cache_->refresh_cache_budget();
   next_due_ = false;
   next_fits_.reset();
   if (prefix_cache_) publish_memory(session_slots(*prefix_cache_));
-  log::warn("flyx: OOM reclaim after error (%s): discarded failed=%d, idle=%zu, released host cache=%s",
-            err.c_str(), int(dropped_failed), dropped_idle, gb(freed_ram).c_str());
+  const bool peer_active = !running_.empty() || (prefix_cache_ && prefix_cache_->any_in_use());
+  log::warn("flyx: OOM reclaim after error (%s): discarded failed=%d, idle=%zu, released host cache=%s%s",
+            err.c_str(), int(dropped_failed), dropped_idle, gb(freed_ram).c_str(),
+            peer_active ? " (peer active)" : "");
+  // Only advance the fail-closed circuit breaker when no other session remains active: a concurrent OOM while a
+  // healthy peer holds memory must not permanently latch device_failure_ for the server.
+  if (peer_active) return err;
   if (started_oom_epoch == oom_reclaim_epoch_) {
     ++consecutive_oom_;
     ++oom_reclaim_epoch_;
@@ -1290,6 +1291,9 @@ void Scheduler::finish(Running& r) {
   done.grammar_cached = rec.grammar_cached;
   done.tokens_per_round = rec.tokens_per_round;
   done.superseded = rec.superseded;
+  // Release Generation before notifying or finishing subsequent same-tick items so in_use() is cleared immediately.
+  r.gen.reset();
+  r.session = nullptr;
   r.job->push(std::move(done));
 }
 

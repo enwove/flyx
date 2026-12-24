@@ -6,7 +6,6 @@
 #include <cstring>
 #include <tuple>
 
-#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/host_keep.h"
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -257,6 +256,8 @@ bool PrefixCache::Room::holds(const flyx_seq_size& size) const {
 }
 
 uint64_t PrefixCache::cache_budget(uint64_t pending_host, uint64_t pending_mapped) const {
+  auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+  auto sat_sub = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
   const Room free = room();
   const uint64_t left_total = free.host - std::min(free.host, pending_host);
   // SnapshotStore allocates HostBuffer (cudaHostAlloc / new[]), never cuMemCreate(HOST), so cap it by pageable room too.
@@ -264,22 +265,28 @@ uint64_t PrefixCache::cache_budget(uint64_t pending_host, uint64_t pending_mappe
   const uint64_t left = std::min(left_total, left_pg);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
   uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  const uint64_t store_ram = store_ ? store_->reserved() : 0;
+  const uint64_t store_pinned = store_ ? store_->pinned_reserved() : 0;
   // Tighten against live OS host memory headroom when known (another process may have consumed RAM since load).
+  // Add back the store's own current reservation before subtracting keep and pending_host so a healthy full cache
+  // never evicts itself.
   const os::HostMemory mem = os::host_memory();
-  if (mem.available > 0) {
+  if (mem.total > 0) {
     const plan::HostKeepProfile profile = e_->host_keep_profile();
     const uint64_t avail = plan::host_pinnable_available(mem, profile);
     const uint64_t keep =
         e_->options().ram_reserve >= 0 ? uint64_t(e_->options().ram_reserve) : plan::host_keep(mem, profile);
-    uint64_t live = avail > keep ? avail - keep : 0;
-    live = live > pending_host ? live - pending_host : 0;
+    const uint64_t total_avail = sat_add(avail, store_ram);
+    const uint64_t live = sat_sub(sat_sub(total_avail, keep), pending_host);
     budget = std::min(budget, live);
   }
   // Tighten against live process pinned headroom when the backend reports a cap (Windows WDDM non-local segment).
+  // api_->host_pinned() already returns pinned_cap with interfaces::pinned_left's reserve subtracted, and
+  // pinned_usage already counts the store's own backend-owned pinned buffers.
   uint64_t pinned_usage = 0, pinned_cap = 0;
   if (e_->host_pinned(&pinned_usage, &pinned_cap) && pinned_cap > 0) {
-    uint64_t pinned_room = interfaces::pinned_left(pinned_cap, pinned_usage);
-    pinned_room = pinned_room > pending_host ? pinned_room - pending_host : 0;
+    const uint64_t other_pinned = sat_sub(pinned_usage, store_pinned);
+    const uint64_t pinned_room = sat_sub(sat_sub(pinned_cap, other_pinned), pending_host);
     budget = std::min(budget, pinned_room);
   }
   return budget;
@@ -309,12 +316,16 @@ bool PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, con
   return false;
 }
 
-void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* restore) {
+void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry** restore) {
   if (!store_ || !store_->keeps() || !s.resident_tokens()) return;
-  if (!cache_room(0, 0, restore)) restore = nullptr;
+  const SnapshotStore::Entry* target = restore ? *restore : nullptr;
+  if (!cache_room(0, 0, target)) {
+    target = nullptr;
+    if (restore) *restore = nullptr;
+  }
   if (!store_->keeps()) return;
   std::string why;
-  s.save_to(*store_, &why, restore);
+  s.save_to(*store_, &why, target);
 }
 
 const SnapshotStore::Entry* PrefixCache::stored(const std::vector<int32_t>& prompt,
@@ -331,7 +342,7 @@ bool PrefixCache::release_idle_prefix(const Session* keep, const SnapshotStore::
   if (order.empty()) return false;
   const auto victim = std::find_if(slots_.begin(), slots_.end(),
                                    [&](const Slot& slot) { return slot.s.get() == order.front(); });
-  save_if_resident(*victim->s, restore);
+  save_if_resident(*victim->s, &restore);
   if (victim->id == reserved_) reserved_ = 0;
   slots_.erase(victim);
   cache_room(0, 0, restore);
@@ -371,7 +382,7 @@ void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* 
   if (place) choice->place = slot_of(place)->id;
   for (Session* s : leaving) {
     if (s == place) continue;
-    save_if_resident(*s, restore);
+    save_if_resident(*s, &restore);
     const auto slot = slot_of(s);
     if (slot->id == reserved_) reserved_ = 0;
     slots_.erase(slot);
@@ -402,8 +413,9 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto park = [&](auto victim) {
     if (!store_ || !store_->keeps() || !victim->s->resident_tokens()) return;
     const uint64_t epoch = store_->mutation_epoch();
-    save_if_resident(*victim->s, restore());
-    if (store_->mutation_epoch() != epoch) invalidate_restore();
+    const SnapshotStore::Entry* target = restore();
+    save_if_resident(*victim->s, &target);
+    if (!target || store_->mutation_epoch() != epoch) invalidate_restore();
   };
   auto release = [&](auto victim) {
     if (victim->id == reserved_) reserved_ = 0;
@@ -615,6 +627,10 @@ size_t PrefixCache::discard_idle() {
     ++dropped;
   }
   return dropped;
+}
+
+bool PrefixCache::any_in_use() const {
+  return std::any_of(slots_.begin(), slots_.end(), [](const Slot& slot) { return slot.s->in_use(); });
 }
 
 }  // namespace flyx

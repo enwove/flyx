@@ -517,7 +517,8 @@ int Session::checkpoint_slot() const {
 }
 
 bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor, bool share,
-                              const std::vector<interfaces::MediaSpan>* media, CkptKind kind) {
+                              const std::vector<interfaces::MediaSpan>* media, CkptKind kind, bool* oom) {
+  if (oom) *oom = false;
   const auto& pm = media ? *media : media_;
   // An empty slot, else the lowest-value evictable one; kept and system checkpoints stay.
   const int slot = checkpoint_slot();
@@ -526,6 +527,7 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
   const auto* api = e_->api();
   const int at = api->checkpoint(seq_, slot);
   if (at < 0 || at > pos || vision::inside_media_span(pm, at)) {
+    if (oom && (at == FLYX_ERR_OOM || at == FLYX_ERR_HOST_OOM)) *oom = true;
     ck_[slot] = {};
     return false;
   }
@@ -795,7 +797,14 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     from_disk = e->disk_id || !e->file.empty();
     std::string why;
     const int32_t anchor = size_t(pos) < prompt.size() ? prompt[size_t(pos)] : 0;
-    if (store_->load(e_->api(), seq_, *e, anchor, &why, &failed_end) == pos) break;
+    const int loaded = store_->load(e_->api(), seq_, *e, anchor, &why, &failed_end);
+    if (loaded == pos) break;
+    if (loaded == FLYX_ERR_OOM || loaded == FLYX_ERR_HOST_OOM || loaded == FLYX_ERR_DEVICE) {
+      needs_reset_ = true;
+      clear_live_state();
+      *err = "snapshot_load: " + (why.empty() ? "snapshot load failed" : why);
+      return loaded;
+    }
     if (why.empty()) why = "the restored position did not match its checkpoint";
     if (first_failure.empty()) first_failure = why;
     clear_live_state();

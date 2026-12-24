@@ -12,6 +12,7 @@
 
 #include "core/exec/generation.h"
 #include "core/os/os.h"
+#include "core/plan/host_keep.h"
 #include "core/session/prefix_cache.h"
 
 using namespace flyx;
@@ -481,7 +482,7 @@ int main(int argc, char** argv) {
     auto live = *cpu;
     live.seq_size = [](flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* size) {
       const int dev = std::min(layout->device_positions, layout->max_ctx);
-      const uint64_t host = uint64_t(layout->max_ctx - dev) * 128;
+      const uint64_t host = uint64_t(layout->max_ctx - dev) * host_per_position;
       *size = {8, host, dev, 0, 0, host};
       return 0;
     };
@@ -491,14 +492,16 @@ int main(int argc, char** argv) {
       *cap = mock_pinned_cap;
       return 0;
     };
-    host_per_position = 128;
+    live.host_alloc = [](uint64_t bytes) -> void* { return new uint8_t[bytes]; };
+    live.host_free = [](void* p) { delete[] static_cast<uint8_t*>(p); };
+    host_per_position = 32;
     flyx_test_delegate(&live);
     EngineOptions live_opt;
     live_opt.backend = "test-host-kv";
     live_opt.max_ctx = 64;
     live_opt.speculative = false;
     live_opt.kv_gpu = 0;
-    live_opt.kv_ram = 16384;
+    live_opt.kv_ram = 20480;
     live_opt.kv_method = "exact";
     Engine live_engine;
     if (!live_engine.load(argv[1], live_opt, &err)) return 1;
@@ -512,31 +515,53 @@ int main(int argc, char** argv) {
     check(s1 && s2 && s3 && pool.size() == 3, "discard test: acquired 3 sessions");
     if (s1 && s2 && s3) {
       s1->set_in_use(true);
+      check(pool.any_in_use(), "any_in_use() reports true while a slot is busy");
       check(!pool.discard(s1) && pool.size() == 3, "discard() refuses an in-use session");
       check(pool.discard(s2) && !pool.discard(s2) && pool.size() == 2 && store.size() == 0,
             "discard() removes a non-busy session without parking");
       check(pool.discard_idle() == 1 && pool.size() == 1 && pool.slots().front().id == c1.id && store.size() == 0,
             "discard_idle() removes all idle sessions without parking while preserving busy ones");
       s1->set_in_use(false);
+      check(!pool.any_in_use(), "any_in_use() reports false when all slots are idle");
       check(pool.discard(s1) && pool.size() == 0 && live_engine.host_in_use() == 0,
             "discard() releases the final session and its host lease");
     }
-    // Live host memory tightening shrinks SnapshotStore via refresh_cache_budget().
+    // Live OS host headroom: healthy full cache does NOT self-evict when avail == keep, while genuine deficits
+    // (including available == 0) tighten SnapshotStore cleanly.
     check(store.make_ready(live_engine.api(), 2) && store.make_ready(live_engine.api(), 2) &&
-              store.reserved() == 2 * 4096,
-          "live headroom test: pre-allocated 2 spare pieces");
+              store.reserved() == 2 * 4096 && store.pinned_reserved() == 2 * 4096,
+          "live headroom test: pre-allocated 2 backend-owned pinned spare pieces");
+    const auto make_host_mem = [&](uint64_t avail_delta_from_keep, bool sub_delta, bool force_zero_avail) {
+      os::HostMemory m;
+      m.total = m.host_total = 16ull << 30;
+      m.watermark_headroom = 8192;
+      const uint64_t keep = plan::host_keep(m, live_engine.host_keep_profile());
+      const uint64_t avail = force_zero_avail ? 0
+                             : sub_delta      ? (keep > avail_delta_from_keep ? keep - avail_delta_from_keep : 0)
+                                              : keep + avail_delta_from_keep;
+      m.available = m.host_available = avail;
+      return m;
+    };
     {
-      const os::ScopedHostMemoryForTest tight([] {
-        os::HostMemory m;
-        m.total = m.host_total = 16ull << 30;
-        m.available = m.host_available = 4096;
-        return m;
-      });
+      const os::ScopedHostMemoryForTest balanced([&] { return make_host_mem(0, false, false); });
       pool.refresh_cache_budget();
-      check(store.budget() <= 4096 && store.reserved() <= 4096,
-            "live OS host headroom tightens SnapshotStore budget and releases excess pieces");
+      check(store.budget() == 2 * 4096 && store.reserved() == 2 * 4096 && store.pinned_reserved() == 2 * 4096,
+            "healthy full RAM cache does not self-evict when live OS available == keep");
     }
-    // Live pinned cap exhaustion tightens SnapshotStore to 0.
+    {
+      const os::ScopedHostMemoryForTest deficit([&] { return make_host_mem(4096, true, false); });
+      pool.refresh_cache_budget();
+      check(store.budget() == 4096 && store.reserved() == 4096 && store.pinned_reserved() == 4096,
+            "live OS deficit of 1 piece shrinks SnapshotStore proportionally without wiping it");
+    }
+    {
+      const os::ScopedHostMemoryForTest zero_avail([&] { return make_host_mem(0, false, true); });
+      pool.refresh_cache_budget();
+      check(store.budget() == 0 && store.reserved() == 0 && store.pinned_reserved() == 0,
+            "live OS available == 0 still clamps SnapshotStore to zero (mem.total > 0 guard)");
+    }
+    // Live pinned headroom: healthy full pinned cache does NOT self-evict, no double reserve subtraction (cap < 512M),
+    // and external pinned pressure shrinks or empties the store proportionally.
     {
       const os::ScopedHostMemoryForTest roomy([] {
         os::HostMemory m;
@@ -544,14 +569,98 @@ int main(int argc, char** argv) {
         m.available = m.host_available = 8ull << 30;
         return m;
       });
-      mock_pinned_cap = 1ull << 30;
-      mock_pinned_usage = 1ull << 30;
+      mock_pinned_cap = mock_pinned_usage = 0;
       pool.refresh_cache_budget();
-      check(store.budget() == 0 && store.reserved() == 0,
+      check(store.budget() == 3 * 4096 && store.make_ready(live_engine.api(), 2) &&
+                store.make_ready(live_engine.api(), 2) && store.pinned_reserved() == 2 * 4096,
+            "restored headroom lets SnapshotStore budget recover and re-pin 2 spare pieces");
+      // pinned_cap == 2*4096 (<< 512 MiB) and pinned_usage == 2*4096 (all store's own): must NOT self-evict or
+      // subtract pinned_left's reserve a second time!
+      mock_pinned_cap = 2 * 4096;
+      mock_pinned_usage = 2 * 4096;
+      pool.refresh_cache_budget();
+      check(store.budget() == 2 * 4096 && store.reserved() == 2 * 4096 && store.pinned_reserved() == 2 * 4096,
+            "healthy full pinned store does not self-evict and does not double-subtract pinned_left reserve");
+      // External pinned usage of 4096 (total usage = 3*4096, store = 2*4096 -> other = 4096 -> room = 4096).
+      mock_pinned_usage = 3 * 4096;
+      pool.refresh_cache_budget();
+      check(store.budget() == 4096 && store.reserved() == 4096 && store.pinned_reserved() == 4096,
+            "external pinned usage shrinks SnapshotStore proportionally");
+      // Once usage reflects the freed piece (total usage = 2*4096, store = 4096 -> other = 4096), steady state holds.
+      mock_pinned_usage = 2 * 4096;
+      pool.refresh_cache_budget();
+      check(store.budget() == 4096 && store.reserved() == 4096 && store.pinned_reserved() == 4096,
+            "pinned headroom clamp reaches fixed point without further self-eviction");
+      // External pinned usage consumes entire cap (total usage = 3*4096, store = 4096 -> other = 2*4096 -> room = 0).
+      mock_pinned_usage = 3 * 4096;
+      pool.refresh_cache_budget();
+      check(store.budget() == 0 && store.reserved() == 0 && store.pinned_reserved() == 0,
             "exhausted live host_pinned headroom clamps SnapshotStore budget to zero");
       mock_pinned_cap = mock_pinned_usage = 0;
       pool.refresh_cache_budget();
-      check(store.budget() == 3 * 4096, "restored headroom lets SnapshotStore budget recover");
+      check(store.budget() == 3 * 4096, "cleared pinned cap restores full SnapshotStore budget");
+    }
+    // Regression for restore-pointer UAF in release_idle_prefix() and make_way():
+    // when live OS budget drops to 0 during save_if_resident(), restore is evicted and must be cleared for callers
+    // so subsequent iterations and trailing cache_room() never dereference a freed Entry*.
+    {
+      auto snap_api = live;
+      snap_api.snapshot_bytes = [](flyx_seq*, int, int, uint64_t* n) { *n = 16; return 0; };
+      snap_api.snapshot_save = [](flyx_seq*, int, int, const flyx_host_pieces* dst, uint64_t) {
+        *static_cast<int*>(dst->pieces[0]) = 91;
+        return 2;
+      };
+      std::vector<int32_t> p_restore{1, 2, 3};
+      std::vector<int32_t> p_res{10, 11, 12, 13};
+      GenerateRequest prefill_req;
+      prefill_req.prompt = p_res;
+      prefill_req.prefill_only = true;
+      prefill_req.max_new_tokens = 1;
+      const auto full_plan = live_engine.plan_for_capacity(request_capacity(live_engine, prefill_req));
+      {
+        const os::ScopedHostMemoryForTest roomy([] {
+          os::HostMemory m;
+          m.total = m.host_total = 16ull << 30;
+          m.available = m.host_available = 8ull << 30;
+          return m;
+        });
+        pool.refresh_cache_budget();
+        check(store.put(&snap_api, nullptr, 0, {1, 2}, &err), "restore-UAF setup: seeded restore entry");
+        const auto* restore_entry = store.find(p_restore, 2, 0);
+        PrefixCache::Choice k1, k2;
+        auto* keep = pool.acquire(full_plan, {}, {}, &k1, &err);
+        auto* victim = pool.acquire(full_plan, {}, {}, &k2, &err);
+        GenerateResult gr;
+        check(restore_entry && keep && victim && generate(*victim, prefill_req, {}, &gr, &err) == 0 &&
+                  victim->resident_tokens() == p_res.size(),
+              "restore-UAF setup: resident victim ready for release_idle_prefix");
+        {
+          const os::ScopedHostMemoryForTest zero_budget([&] { return make_host_mem(0, false, true); });
+          check(pool.release_idle_prefix(keep, restore_entry) && pool.size() == 1 && store.reserved() == 0 &&
+                    store.size() == 0,
+                "release_idle_prefix() clears evicted restore pointer before trailing cache_room()");
+        }
+        // Now exercise make_way() with 2 leaving resident sessions so iteration 1 evicts restore and iteration 2 +
+        // trailing cache_room() run safely with restore cleared.
+        pool.refresh_cache_budget();
+        check(store.put(&snap_api, nullptr, 0, {1, 2}, &err), "make_way UAF setup: re-seeded restore entry");
+        const auto* restore2 = store.find(p_restore, 2, 0);
+        PrefixCache::Choice k3, k4;
+        auto* v1 = pool.acquire(full_plan, {}, {}, &k3, &err);
+        auto* v2 = pool.acquire(full_plan, {}, {}, &k4, &err);
+        check(restore2 && v1 && v2 && generate(*v1, prefill_req, {}, &gr, &err) == 0 &&
+                  v1->resident_tokens() == p_res.size() && generate(*v2, prefill_req, {}, &gr, &err) == 0 &&
+                  v2->resident_tokens() == p_res.size(),
+              "make_way UAF setup: 2 resident idle victims ready");
+        {
+          const os::ScopedHostMemoryForTest zero_budget([&] { return make_host_mem(0, false, true); });
+          PrefixCache::Choice mw;
+          pool.make_way(2, keep, 16, &mw, restore2);
+          check(pool.size() == 1 && store.reserved() == 0 && store.size() == 0,
+                "make_way() clears evicted restore pointer across multi-victim loop and trailing cache_room()");
+        }
+        pool.clear();
+      }
     }
     flyx_test_delegate(&delegated);
   }

@@ -56,7 +56,8 @@ int guarded(Fn&& fn) {
   try {
     return fn();
   } catch (const std::exception& e) {
-    return fail_exception(e);
+    const int rc = fail_exception(e);
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
 }
 

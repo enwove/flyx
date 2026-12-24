@@ -115,6 +115,8 @@ class SnapshotStore {
   static_assert(kBounce >= 2, "disk streaming requires at least two bounce pieces");
   // Host memory the store holds: its snapshots' pieces and the spare ones it keeps for the next (within budget()).
   uint64_t reserved() const { return reserved_; }
+  // Backend-owned page-locked host memory currently held in RAM snapshots and spare pieces (subset of reserved()).
+  uint64_t pinned_reserved() const { return pinned_reserved_; }
   // Space available for a new snapshot without displacing any existing checkpoint.
   bool fits_without_eviction(uint64_t bytes) const {
     const uint64_t occupied = reserved_ - spare_.size() * piece_;
@@ -284,7 +286,7 @@ class SnapshotStore {
     bool cancel = false;
   };
   void enqueue(WriteBatch batch);
-  uint64_t budget_ = 0, piece_ = kPieceBytes, bytes_ = 0, reserved_ = 0, clock_ = 0;
+  uint64_t budget_ = 0, piece_ = kPieceBytes, bytes_ = 0, reserved_ = 0, pinned_reserved_ = 0, clock_ = 0;
   uint64_t mutation_epoch_ = 0, find_calls_ = 0;
   CkptValueStats stats_;
   std::vector<std::unique_ptr<Entry>> entries_;

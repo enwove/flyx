@@ -468,7 +468,8 @@ class Engine {
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
-  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr,
+                                          bool* oom = nullptr);
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
@@ -845,7 +846,7 @@ class Engine {
   // A temporary prefill plan of `width` rows in `order` (sub-passes of `sub_rows`), lowered only where the backend's
   // workspace quote for it fits the device's room now; false with *err otherwise.
   bool lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
-                               std::string* err);
+                               std::string* err, bool* oom = nullptr);
   mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;

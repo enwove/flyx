@@ -581,6 +581,9 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
   const auto& media = opts.media ? *opts.media : kEmptyMedia;
   reap();
   discard_failed_ranges();
+  if (restore &&
+      std::none_of(entries_.begin(), entries_.end(), [restore](const auto& x) { return x.get() == restore; }))
+    restore = nullptr;
   if (on_disk) *on_disk = false;
   if (disk_failed_.load() && (!budget_ || (disk_tip && !history))) return *why = kDiskFailed, false;
   if (staging_only && (!disk_enabled() || !disk_tip))
@@ -779,12 +782,12 @@ int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, con
     bounce.push_back(acquire_bounce(api, e.piece));
     if (!bounce.back().get()) {
       release_all();
-      return *err = "no host memory to read a snapshot back from disk", -1;
+      return *err = "no host memory to read a snapshot back from disk", FLYX_ERR_HOST_OOM;
     }
   }
   if (!head.get()) {
     release_all();
-    return *err = "no host memory to read a snapshot back from disk", -1;
+    return *err = "no host memory to read a snapshot back from disk", FLYX_ERR_HOST_OOM;
   }
   os::RandomAccessFile f;
   if (!f.open(e.file, e.bytes, err, os::RandomAccessFile::kReadExisting)) {
@@ -837,6 +840,7 @@ bool SnapshotStore::take(const flyx_backend_api* api, size_t n, std::vector<Host
       HostBuffer b(api, piece_);
       if (!b.get()) break;
       reserved_ += piece_;
+      if (b.backend_owned()) pinned_reserved_ += b.capacity();
       out->push_back(std::move(b));
     } else if (!reclaim_pieces(restore)) {
       break;
@@ -852,6 +856,7 @@ bool SnapshotStore::make_ready(const flyx_backend_api* api, size_t pieces) {
   HostBuffer b(api, piece_);
   if (!b.get()) return false;
   reserved_ += piece_;
+  if (b.backend_owned()) pinned_reserved_ += b.capacity();
   spare_.push_back(std::move(b));
   return true;
 }
@@ -861,7 +866,9 @@ void SnapshotStore::own_memory() {
   clear_bounce_pool();
   for (HostBuffer& b : spare_)
     if (b.backend_owned()) {
-      reserved_ -= b.capacity();
+      const uint64_t cap = b.capacity();
+      reserved_ -= cap;
+      pinned_reserved_ -= std::min(pinned_reserved_, cap);
       b.reset();
     }
   spare_.erase(std::remove_if(spare_.begin(), spare_.end(), [](const auto& b) { return !b.get(); }), spare_.end());
@@ -871,12 +878,15 @@ void SnapshotStore::own_memory() {
       if (!p.backend_owned()) continue;
       HostBuffer own(nullptr, piece_);
       if (!own.get()) {  // no memory of its own for it: the snapshot goes
+        for (const HostBuffer& rem : e->pieces)
+          if (rem.backend_owned()) pinned_reserved_ -= std::min(pinned_reserved_, rem.capacity());
         reserved_ -= uint64_t(e->pieces.size()) * piece_;
         e->pieces.clear();
         bytes_ -= e->bytes;
         e->bytes = 0;
         break;
       }
+      pinned_reserved_ -= std::min(pinned_reserved_, p.capacity());
       std::copy_n(p.get(), std::min(piece_, e->bytes - i * piece_), own.get());
       p = std::move(own);
       e->at[i] = p.get();
@@ -898,6 +908,7 @@ void SnapshotStore::clear() {
   while (!entries_.empty()) drop(entries_.size() - 1);
   spare_.clear();
   reserved_ = 0;
+  pinned_reserved_ = 0;
   clear_bounce_pool();
 }
 
@@ -911,6 +922,7 @@ uint64_t SnapshotStore::release_ram() {
     const uint64_t cap = b.capacity();
     freed += cap;
     reserved_ -= std::min(reserved_, cap);
+    if (b.backend_owned()) pinned_reserved_ -= std::min(pinned_reserved_, cap);
   }
   spare_.clear();
   freed += clear_bounce_pool();
@@ -1130,20 +1142,24 @@ bool SnapshotStore::reclaim_pieces(const Entry* restore) {
 }
 
 bool SnapshotStore::set_budget(uint64_t budget, const Entry* restore) {
-  // Move the protected entry first if it cannot coexist in RAM with the pending host lease.
-  if (restore && restore->pieces.size() > budget / piece_) {
+  // Validate restore against entries_ before dereferencing it, and move it first if it cannot coexist in RAM.
+  if (restore) {
     auto it = std::find_if(entries_.begin(), entries_.end(), [restore](const auto& e) { return e.get() == restore; });
     if (it == entries_.end()) return false;
     Entry* entry = it->get();
-    if (!entry->spill && !start_spill(entry, restore)) return false;
-    wait_spill(entry);
-    if (entry->file.empty()) return false;
+    if (entry->pieces.size() > budget / piece_) {
+      if (!entry->spill && !start_spill(entry, restore)) return false;
+      wait_spill(entry);
+      if (entry->file.empty()) return false;
+    }
   }
   while (reserved_ > budget) {
     if (spare_.empty()) {
       if (!reclaim_pieces(restore)) return false;
     } else {
-      reserved_ -= spare_.back().capacity();
+      const uint64_t cap = spare_.back().capacity();
+      reserved_ -= cap;
+      if (spare_.back().backend_owned()) pinned_reserved_ -= std::min(pinned_reserved_, cap);
       spare_.pop_back();
     }
   }

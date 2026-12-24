@@ -643,17 +643,23 @@ bool Generation::deliver(const flyx_round_result& r) {
   return !finish_;
 }
 
-bool Generation::take_checkpoints(const std::vector<CheckpointTake>& takes) {
+bool Generation::take_checkpoints(const std::vector<CheckpointTake>& takes, bool* oom) {
+  if (oom) *oom = false;
   bool ok = true;
   for (const CheckpointTake& t : takes) {
     if (t.inside >= 0 && (!api_->prefill_snapshot || api_->prefill_snapshot(s_->seq(), t.inside) != 0))
       continue;  // the backend holds it no more
-    if (!s_->take_checkpoint(req_.prompt, pos_, t.keep, t.anchor, t.share, media(), t.kind) && !t.optional) ok = false;
+    bool ckpt_oom = false;
+    if (!s_->take_checkpoint(req_.prompt, pos_, t.keep, t.anchor, t.share, media(), t.kind, &ckpt_oom) && !t.optional) {
+      ok = false;
+      if (oom && ckpt_oom) *oom = true;
+    }
   }
   return ok;
 }
 
-bool Generation::checkpoint_prompt_end() {
+bool Generation::checkpoint_prompt_end(bool* oom) {
+  if (oom) *oom = false;
   // A checkpoint at the end of the prompt (nothing in flight now): a retry
   // with an edited reply, or a client that rewrites the reply, starts here. The backend keeps the last multiple of
   // its alignment the prompt reaches; when the last pass crossed the kept cut, that is it.
@@ -661,12 +667,12 @@ bool Generation::checkpoint_prompt_end() {
   // KV pages and a restorable recurrent state. Short continuations keep their usual cheap checkpoint.
   if (ran_) {
     // The cuts' states first, then the prompt end's below, with its pre-head vector (backend_abi.h: checkpoint).
-    if (!take_checkpoints(ckpts_.crossed(*ran_))) return false;
+    if (!take_checkpoints(ckpts_.crossed(*ran_), oom)) return false;
   } else {  // the whole prompt was reused: the checkpoint it came from, where one holds its head too
     if (s_->touch_checkpoint(req_.prompt, n_, ckpts_.keep == n_, /*require_head=*/true, media())) return true;
     if (n_ % ckpts_.align != 0) return true;
   }
-  return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()));
+  return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()), oom);
 }
 
 bool Generation::finish_prefill() {
@@ -680,7 +686,8 @@ bool Generation::finish_prefill() {
       bool dec_oom = false;
       if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
     }
-    if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
+    bool ckpt_oom = false;
+    if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
     result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
     s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
@@ -1351,9 +1358,10 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     sched.epoch = live_epoch();
     unified_prefill_pass_shape_ = prep.shape;
     std::string low_err;
-    *pass_plan = e_->acquire_unified_prefill_plan(prep.shape, &low_err);
+    bool low_oom = false;
+    *pass_plan = e_->acquire_unified_prefill_plan(prep.shape, &low_err, &low_oom);
     if (!*pass_plan) {
-      return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, reset);
+      return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, reset, low_oom);
     }
     return true;
   };
