@@ -207,10 +207,10 @@ struct GdnSeq {
 };
 // The table a kernel of the launch takes by value: the sequences that have rows, in their order, and the layer's
 // dims.  816 bytes, so that a kernel's parameters stay within the 1 KB a round graph's kernel node is priced with
-// (backend.h: kGraphParamBytes).  What it holds: a gated delta net's sequences (the kernels are k_gdn_round's rule; a
-// Mamba-2 block's, d.ssm with its conv bias and skip weights, stay a launch each: gdn_round), a first row and replay
-// rows of 255 at most (a round's and its replay buffers': FLYX_MAX_WIDE_ROWS), a slot stride of 32 bits, a next_sel
-// of 8.
+// (backend.h: kGraphParamBytes).  What it holds: a gated delta net's sequences at one update a row (the kernels are
+// k_gdn_round's rule; a Mamba-2 block's, d.ssm with its conv bias and skip weights, and a gated delta product's,
+// d.updates over 1, stay a launch each: gdn_round), a first row and replay rows of 255 at most (a round's and its
+// replay buffers': FLYX_MAX_WIDE_ROWS), a slot stride of 32 bits, a next_sel of 8.
 struct GdnSeqs {
   struct Seq {
     const DevParams* P;

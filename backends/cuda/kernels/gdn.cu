@@ -2429,8 +2429,9 @@ bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const 
     if (count && std::memcmp(&q.bufs.d, &t.d, sizeof(GdnDims)) != 0)
       throw std::invalid_argument("gdn_round_seqs: the sequences' buffers are one layer's");
     const GdnBufs& b = q.bufs;
-    const bool held = !b.d.ssm && q.first <= UINT8_MAX && b.rows_cap >= 0 && b.rows_cap <= UINT8_MAX &&
-                      b.slot_stride <= UINT32_MAX && q.next_sel >= INT8_MIN && q.next_sel <= INT8_MAX;
+    const bool held = !b.d.ssm && b.d.updates == 1 && q.first <= UINT8_MAX && b.rows_cap >= 0 &&
+                      b.rows_cap <= UINT8_MAX && b.slot_stride <= UINT32_MAX && q.next_sel >= INT8_MIN &&
+                      q.next_sel <= INT8_MAX;
     if (!held || !gdn_round_fits(b.d, q.rows, q.S, s_stride, L, q8)) return false;
     end = q.first + q.rows;
     most = std::max(most, q.rows);

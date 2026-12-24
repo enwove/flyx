@@ -17,13 +17,14 @@
 // and attention are one launch of each kernel for all the round's sequences (gdn_round_seqs, attn_prep_seqs,
 // attention_seqs: the sequences in a table the kernel takes by value, each one's bytes those of a launch of its own)
 // where one launch takes them: a gated delta net of dims gdn_round takes, each sequence's rows the ones it takes of
-// one sequence (gdn_rounds_fit; a Mamba-2 block's fused round stays a launch a sequence: gdn_round_seqs' kernels are
-// the delta rule's), and sequences whose caches lie whole on the device, of one format and on the same kernels, each
-// on the warps and blocks of its own launch (attention_seqs_takes: a GPU's table may give a launch of FP8 caches'
-// rows its own).  Elsewhere, and on the generic regions, they are a launch a sequence.  The sequences that draft
-// EAGLE-4 chains in lockstep are one launch of each kernel too for what a draft step reads and writes of their own
-// state, and so are the round's sequences for what EAGLE-4's context does of theirs, where attention_seqs_takes says
-// one launch takes their drafter caches (eagle4_draft_step, eagle4_context_rows).
+// one sequence (gdn_rounds_fit; a Mamba-2 block's and a gated delta product's fused rounds stay a launch a sequence:
+// gdn_round_seqs' kernels are the delta rule's at one update a row), and sequences whose caches lie whole on the
+// device, of one format and on the same kernels, each on the warps and blocks of its own launch (attention_seqs_takes:
+// a GPU's table may give a launch of FP8 caches' rows its own).  Elsewhere, and on the generic regions, they are a
+// launch a sequence.  The sequences that draft EAGLE-4 chains in lockstep are one launch of each kernel too for what a
+// draft step reads and writes of their own state, and so are the round's sequences for what EAGLE-4's context does of
+// theirs, where attention_seqs_takes says one launch takes their drafter caches (eagle4_draft_step,
+// eagle4_context_rows).
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -124,7 +125,8 @@ void row_tokens(const BatchPass& bp) {
 
 // A gated delta net's round of every sequence's rows in one launch (gdn_round_seqs: each sequence's state, window
 // and rows of the out projection's staged input what gdn_round gives it for its rows alone), for a layer whose
-// sequences' rounds gdn_round takes (gdn_rounds_fit).  false: nothing launched (a Mamba-2 block).
+// sequences' rounds gdn_round takes (gdn_rounds_fit).  false: nothing launched (a Mamba-2 block, a gated delta
+// product).
 bool gdn_round_rows(const BatchPass& bp, const GdnBlock& g) {
   const RowView& v = bp.v;
   std::vector<GdnSeq> seqs;
@@ -134,6 +136,8 @@ bool gdn_round_rows(const BatchPass& bp, const GdnBlock& g) {
     const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
     GdnBufs replay = g.round_bufs(sb.replay);
     replay.d.sigmoid_output = g.gd.sigmoid_output;
+    replay.d.gate_first = g.gd.gate_first;
+    replay.d.norm_per_head = g.gd.norm_per_head;
     // (plain decoding writes the next window and state in the pass, as gdn_seq)
     seqs.push_back(GdnSeq{ps.s->P, sb.win, sb.S, replay, bp.first[i], ps.rows, ps.p->width == 0 ? kSlotNext : -1});
   }

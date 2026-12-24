@@ -453,10 +453,10 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
 void own_node(const Pass& ps, size_t k, cudaStream_t st);
 // What of a gated delta net reads or writes sequence i's own state in a round of several sequences, on its rows of
 // the round's in-projection (BatchPass::v), as a round of its own runs it, on L's stream: for run_batch's own block
-// (gdn_rows, where one launch does not take the round's sequences: a Mamba-2 block's fused round, and off the fused
-// round its convolution and recurrence, the sequences one after the other on the round's stream) and the
-// hyper-connection stack's (gdn_seqs: abreast).  (An attention's: attn_round_seq, for attn_rows, where one launch
-// does not take the round's sequences, and the stack's attn_seqs alike; a QSA layer's: qsa_round_seq, for
+// (gdn_rows, where one launch does not take the round's sequences: a Mamba-2 block's and a gated delta product's fused
+// rounds, and off the fused round its convolution and recurrence, the sequences one after the other on the round's
+// stream) and the hyper-connection stack's (gdn_seqs: abreast).  (An attention's: attn_round_seq, for attn_rows, where
+// one launch does not take the round's sequences, and the stack's attn_seqs alike; a QSA layer's: qsa_round_seq, for
 // attn_layer's own round and the stack's attn_seqs alike.)
 // gdn_rounds_fit: whether every sequence's rows take gdn_round (gdn_layer's test for a round of its own);
 // gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,

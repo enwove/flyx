@@ -4824,8 +4824,8 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
 // state, window and replay buffers, whole.  2 to 16 sequences of different rows (none; one, with a next slot as plain
 // decoding has it; up to gdn_round's most), each at a round slot and with replay rows of its own, one of them stopped;
 // more than 16 rows in all; rows no sequence has, which stay as they were; both forms of the kernel and both of its
-// row counts; the tables it refuses, a Mamba-2 block's among them; and its kernels' parameters, which a round graph's
-// kernel node holds (expect_graph_params).
+// row counts; the tables it refuses, a Mamba-2 block's and a gated delta product's among them; and its kernels'
+// parameters, which a round graph's kernel node holds (expect_graph_params).
 void test_gdn_seqs(const GdnDims d) {
   std::printf("gated delta net, several sequences in one launch (dk %d, dv %d, ck %d)\n", d.dk, d.dv, d.ck);
   seed("gated delta net of several sequences", d.nk, d.nv, d.dk, d.dv, d.ck, d.sigmoid_output);
@@ -5029,6 +5029,12 @@ void test_gdn_seqs(const GdnDims d) {
     for (GdnSeq& q : mamba) q.bufs.d.ssm = 1;
     const bool mamba_own = gdn_round_fits(mamba[0].bufs.d, 1, mamba[0].S, s_stride, RL);
     const bool mamba_refused = !launched(mamba, 2);
+    // A gated delta product's sequences (d.updates over 1): the kernels take one update a row, so nothing is
+    // launched either, also where gdn_round takes each of them in a launch of its own (k_gdp_round).
+    std::vector<GdnSeq> product = {entry(0, 0, 1), entry(1, 1, 1)};
+    for (GdnSeq& q : product) q.bufs.d.updates = 3;
+    const bool product_own = gdn_round_fits(product[0].bufs.d, 1, product[0].S, s_stride, RL);
+    const bool product_refused = !launched(product, 2);
     const auto y = down_bytes(dy[1], size_t(kMostRows) * vd * 4);
     bool untouched = std::all_of(y.begin(), y.end(), [](uint8_t b) { return b == 0xff; });
     const size_t state_bytes = FLYX_ROUND_SLOTS * s_stride * 4;
@@ -5038,7 +5044,10 @@ void test_gdn_seqs(const GdnDims d) {
     std::printf("  %-4s a Mamba-2 block's sequences%s%s: refused, nothing written\n",
                 mamba_refused && untouched ? "ok" : "FAIL", mamba_own ? ", each a launch of gdn_round's" : "",
                 cluster ? "" : ", no cluster");
-    g_fail += !(refused && untouched) + !(mamba_refused && untouched);
+    std::printf("  %-4s a gated delta product's sequences%s%s: refused, nothing written\n",
+                product_refused && untouched ? "ok" : "FAIL", product_own ? ", each a launch of gdn_round's" : "",
+                cluster ? "" : ", no cluster");
+    g_fail += !(refused && untouched) + !(mamba_refused && untouched) + !(product_refused && untouched);
     // The launch's kernels, of both row counts, as a round graph holds them.
     cudaStream_t cap;
     CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));

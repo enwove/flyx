@@ -127,6 +127,8 @@ void test_round_seqs() {
   test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});  // Qwen4 sigmoid output gate
   test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});             // a partial block of state rows
   test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});             // ck 2
+  // Heads of 64 values under a decay floor: at three updates k_gdp_round's dims, whose table gdn_round_seqs refuses.
+  test_gdn_seqs(GdnDims{4, 4, 128, 64, 4, 0, 0, 0, 1, -1.f});
   test_draft_pick_seqs_shapes();
   test_draft_step_seqs_shapes();
 }
