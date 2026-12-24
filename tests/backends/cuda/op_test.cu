@@ -260,6 +260,7 @@ void test_sampling_family() {
   test_select();
   test_logprobs_rows();
   test_selector_walk_pairs();
+  test_accept();
 }
 
 int report_result() {
@@ -332,6 +333,7 @@ void run_shard_blocks() {
   test_penalize();
   test_wide_rows_choice();
   test_logprobs_rows();
+  test_accept();
   test_layernorm();
   test_add_bias();
   test_vact();

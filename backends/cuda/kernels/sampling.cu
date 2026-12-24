@@ -1274,51 +1274,83 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
   return e;
 }
 
-// A sequence's accept of a chain round: k_accept's, and k_accept_seqs' for its sequence (the same code in both).
+// A sequence's accept of a chain round by one warp: k_accept's, and k_accept_seqs' for its sequence (the same code in
+// both).  ops::accepted_drafts' count from every draft's test at once (lane i drafts i and i + 32: a ballot, its first
+// miss), the entry new_entry's (zeroed, then its fields), and on lane 0 what goes in order: the reply's counts
+// (count_token), then the parameters.  The bytes of P, the ring and the reply are those one thread gives.
+constexpr int kAcceptThreads = 32;
 __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
                                              int width, flyx_round_result* ring, Reply reply,
                                              const float* draft_prob, const float* draft_margin) {
-  flyx_round_result* e = new_entry(P, ring);
-  if (P->stopped) {
-    P->noop = 1;
-    e->stopped = 1;
-    e->position = P->position;
+  const int lane = int(threadIdx.x);
+  const unsigned long long seq = P->seq_no + 1;
+  const int stopped = P->stopped, position = P->position, round = P->round;
+  flyx_round_result* e = ring + (seq % kRing);
+  uint32_t* words = reinterpret_cast<uint32_t*>(e);
+  for (int i = lane; i < int(sizeof(flyx_round_result) / sizeof(uint32_t)); i += kAcceptThreads) words[i] = 0;
+  __syncwarp();  // the zeros before the fields, and every lane's reads of P before lane 0 writes it
+  if (stopped) {
+    if (lane == 0) {
+      P->seq_no = seq;
+      P->noop = 1;
+      e->seq_no = seq;
+      e->stopped = 1;
+      e->position = position;
+    }
     return;
   }
-  P->noop = 0;
-  const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
+  const int n_stop = G->n_stop;
+  int n = width;
+  for (int base = 0; base < width; base += kAcceptThreads) {
+    const int i = base + lane;
+    bool miss = false;
+    if (i < width) {
+      const int c = choice[i];
+      miss = drafts[i] != c || ops::stop_token(G->stop, n_stop, c);
+    }
+    const unsigned misses = __ballot_sync(0xffffffffu, miss);
+    if (misses) {
+      n = base + __ffs(int(misses)) - 1;
+      break;
+    }
+  }
+  for (int i = lane; i <= n; i += kAcceptThreads) e->tokens[i] = choice[i];
+  for (int i = lane; i < width; i += kAcceptThreads) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
+  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
+  static_assert(FLYX_MAX_ROWS <= kAcceptThreads, "a lane a draft's confidence");
+  if (draft_prob && lane < nc) e->draft_prob[lane] = draft_prob[lane];
+  if (draft_margin && lane < nc) e->draft_margin[lane] = draft_margin[lane];
+  if (lane != 0) return;
+  e->seq_no = seq;
   e->n_tokens = n + 1;
   e->n_accepted = n;
-  for (int i = 0; i <= n; ++i) {
-    e->tokens[i] = choice[i];
-    count_token(G, reply, choice[i]);
-  }
   e->n_drafts = width;
-  for (int i = 0; i < width; ++i) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
-  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
-  if (draft_prob)
-    for (int i = 0; i < nc; ++i) e->draft_prob[i] = draft_prob[i];
-  if (draft_margin)
-    for (int i = 0; i < nc; ++i) e->draft_margin[i] = draft_margin[i];
+  for (int i = 0; i <= n; ++i) count_token(G, reply, choice[i]);
+  const int last = choice[n], at = position + n + 1;
+  const int ends = ops::reply_ends(last, at, G->limit, G->max_ctx, G->stop, n_stop);
+  P->seq_no = seq;
+  P->noop = 0;
   P->last_n = n;
-  P->last_slot = flyx_round_slot(P->round);
-  P->last_round = P->round;
-  P->start = P->position;
-  P->position += n + 1;
-  P->anchor = choice[n];
-  P->round += 1;
-  P->stopped = ops::reply_ends(choice[n], P->position, G->limit, G->max_ctx, G->stop, G->n_stop);
-  e->stopped = P->stopped;
-  e->position = P->position;
+  P->last_slot = flyx_round_slot(round);
+  P->last_round = round;
+  P->start = position;
+  P->position = at;
+  P->anchor = last;
+  P->round = round + 1;
+  P->stopped = ends;
+  e->stopped = ends;
+  e->position = at;
 }
 
+// block kAcceptThreads.
 __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                          flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
   pdl_trigger();
   accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
 }
 
-// grid: sequences; block 1.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta net).
+// grid: sequences; block kAcceptThreads.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta
+// net).
 __global__ void k_accept_seqs(const __grid_constant__ AcceptSeqs t) {
   pdl_trigger();
   const AcceptSeq& q = t.e[blockIdx.x];
@@ -1747,7 +1779,7 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
             const float* draft_margin) {
-  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+  k_accept<<<1, kAcceptThreads, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
 }
 
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
@@ -1756,7 +1788,7 @@ void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
     throw std::invalid_argument("accept_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
   AcceptSeqs t{};
   std::copy(seqs, seqs + n, t.e);
-  k_accept_seqs<<<n, 1, 0, st>>>(t);
+  k_accept_seqs<<<n, kAcceptThreads, 0, st>>>(t);
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,

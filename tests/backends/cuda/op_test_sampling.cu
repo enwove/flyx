@@ -2032,4 +2032,176 @@ void test_logprobs_rows() {
   g_fail += !ok;
 }
 
+namespace {
+// accept's rule one thread at a time, draft by draft (the reference for the bytes the warp's accept gives): the entry
+// zeroed, ops::accepted_drafts, the tokens and the reply's counts in order, the drafts, their confidence, then the
+// parameters.
+__device__ void count_one(const DevGen* G, Reply reply, int t) {
+  if (G->presence == 0.f && G->frequency == 0.f) return;
+  if (reply.count[t]++ == 0) reply.seen[(*reply.n_seen)++] = t;
+}
+
+std::vector<uint8_t> bytes_of(const void* p, size_t n) {
+  std::vector<uint8_t> b(n);
+  if (n) CK(cuda_copy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  return b;
+}
+
+__global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
+                                    flyx_round_result* ring, Reply reply, const float* draft_prob,
+                                    const float* draft_margin) {
+  const unsigned long long seq = ++P->seq_no;
+  flyx_round_result* e = ring + (seq % kRing);
+  memset(e, 0, sizeof(*e));
+  e->seq_no = seq;
+  if (P->stopped) {
+    P->noop = 1;
+    e->stopped = 1;
+    e->position = P->position;
+    return;
+  }
+  P->noop = 0;
+  const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
+  e->n_tokens = n + 1;
+  e->n_accepted = n;
+  for (int i = 0; i <= n; ++i) {
+    e->tokens[i] = choice[i];
+    count_one(G, reply, choice[i]);
+  }
+  e->n_drafts = width;
+  for (int i = 0; i < width; ++i) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
+  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
+  if (draft_prob)
+    for (int i = 0; i < nc; ++i) e->draft_prob[i] = draft_prob[i];
+  if (draft_margin)
+    for (int i = 0; i < nc; ++i) e->draft_margin[i] = draft_margin[i];
+  P->last_n = n;
+  P->last_slot = flyx_round_slot(P->round);
+  P->last_round = P->round;
+  P->start = P->position;
+  P->position += n + 1;
+  P->anchor = choice[n];
+  P->round += 1;
+  P->stopped = ops::reply_ends(choice[n], P->position, G->limit, G->max_ctx, G->stop, G->n_stop);
+  e->stopped = P->stopped;
+  e->position = P->position;
+}
+}  // namespace
+
+// accept (a warp a round) against one thread taking the drafts in order, byte for byte: the parameters, every entry
+// of the ring, the reply's counts, its tokens seen and their number, round after round on the same state (the ring's
+// entries wrap).  Chain rounds of 0 to 63 drafts (1 to 64 rows: both halves of a lane's drafts), all, some and none
+// of them accepted, a stop token among the choices and as a row's past the drafts accepted, a reply that reaches its
+// limit, one that reaches the context's end, a sequence that had stopped, with and without penalties and the drafts'
+// confidence.  And each round against ops::accepted_drafts and ops::reply_ends on the host.
+void test_accept() {
+  std::printf("accept (a warp a round)\n");
+  constexpr int kVocab = 97, kStopA = 90, kStopB = 91, kRounds = 12;
+  const int widths[] = {0, 1, 2, 3, 5, 7, 8, 15, 16, 31, 32, 33, 47, 63};
+  bool same = true, model = true;
+  int cases = 0;
+  for (int w0 : widths)
+    for (int variant = 0; variant < 6; ++variant) {
+      seed("accept", w0, variant);
+      DevGen g{};
+      g.n_stop = 2;
+      g.stop[0] = kStopA;
+      g.stop[1] = kStopB;
+      g.presence = variant & 1 ? 0.5f : 0.f;
+      g.frequency = variant == 2 ? 0.25f : 0.f;
+      g.max_ctx = variant == 5 ? 260 + w0 : 1 << 20;  // the context's end within the rounds
+      g.limit = variant == 4 ? 140 + 3 * w0 : 0;      // the reply's limit within the rounds
+      DevParams p{};
+      p.position = 100;
+      p.anchor = 3;
+      p.round = 2 + variant;
+      p.last_slot = flyx_round_slot(p.round - 1);
+      p.last_round = p.round - 1;
+      p.seq_no = 5ull + unsigned(variant);
+      p.stopped = variant == 3;  // stopped before the first round: every round does nothing
+      std::vector<uint8_t> ring0(sizeof(flyx_round_result) * kRing);
+      for (size_t b = 0; b < ring0.size(); ++b) ring0[b] = static_cast<uint8_t>(b * 37 + 11);
+      std::vector<int> count(kVocab, 0), seen(kVocab, -1), n_seen{1};
+      count[88] = 1;
+      seen[0] = 88;
+      const std::vector<float> conf = as_f32(randv(FLYX_MAX_ROWS, 1.0));
+      struct State {
+        DevParams* P;
+        DevGen* G;
+        int *drafts, *choice, *count, *seen, *n_seen;
+        flyx_round_result* ring;
+        float *prob, *margin;
+      } st[2];
+      for (State& d : st) {
+        d.P = up_plane(std::vector<DevParams>{p});
+        d.G = up_plane(std::vector<DevGen>{g});
+        d.drafts = dev<int>(FLYX_MAX_WIDE_ROWS);
+        d.choice = dev<int>(FLYX_MAX_WIDE_ROWS);
+        d.count = up_plane(count);
+        d.seen = up_plane(seen);
+        d.n_seen = up_plane(n_seen);
+        d.ring = dev<flyx_round_result>(kRing);
+        CK(cuda_copy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
+        d.prob = up_plane(conf);
+        d.margin = up_plane(conf);
+      }
+      for (int round = 0; round < kRounds; ++round) {
+        const int w = round == 0 ? w0 : (w0 + round * 7) % FLYX_MAX_WIDE_ROWS;
+        const int taken = round % 4 == 0 ? w : round % 4 == 1 ? 0 : int(rng() % unsigned(w + 1));
+        std::vector<int> choice(size_t(w) + 1), drafts(size_t(std::max(w, 1)));
+        for (int r = 0; r <= w; ++r) choice[size_t(r)] = int(rng() % 89);
+        if (round % 3 == 1 && w >= 3) choice[size_t(taken / 2)] = kStopA;  // a stop among the accepted drafts' rows
+        if (round % 3 == 2) choice[size_t(w)] = kStopB;                     // the last row's choice
+        for (int r = 0; r < w; ++r)
+          drafts[size_t(r)] = r < taken ? choice[size_t(r)] : (choice[size_t(r)] + 1 + int(rng() % 80)) % 89;
+        const bool with_conf = (round + variant) % 2 == 0;
+        DevParams before{};
+        CK(cuda_copy(&before, st[0].P, sizeof before, cudaMemcpyDeviceToHost));
+        for (int c : {0, 1}) {
+          const State& d = st[c];
+          CK(cuda_copy(d.drafts, drafts.data(), drafts.size() * sizeof(int), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d.choice, choice.data(), choice.size() * sizeof(int), cudaMemcpyHostToDevice));
+          const Reply rep{d.count, d.seen, d.n_seen};
+          if (c == 0)
+            accept(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, 0, with_conf ? d.prob : nullptr,
+                   with_conf ? d.margin : nullptr);
+          else
+            k_accept_one_thread<<<1, 1>>>(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, with_conf ? d.prob : nullptr,
+                                          with_conf ? d.margin : nullptr);
+        }
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> got[2];
+        for (int c : {0, 1}) {
+          const State& d = st[c];
+          for (const auto& part : {bytes_of(d.P, sizeof(DevParams)), bytes_of(d.ring, ring0.size()),
+                                   bytes_of(d.count, kVocab * sizeof(int)), bytes_of(d.seen, kVocab * sizeof(int)),
+                                   bytes_of(d.n_seen, sizeof(int))})
+            got[c].insert(got[c].end(), part.begin(), part.end());
+        }
+        same = same && got[0] == got[1];
+        DevParams after{};
+        CK(cuda_copy(&after, st[0].P, sizeof after, cudaMemcpyDeviceToHost));
+        if (before.stopped) {
+          model = model && after.noop == 1 && after.position == before.position;
+        } else {
+          const int a = ops::accepted_drafts(drafts.data(), choice.data(), w, g.stop, g.n_stop);
+          const int at = before.position + a + 1;
+          model = model && after.noop == 0 && after.last_n == a && after.position == at &&
+                  after.anchor == choice[size_t(a)] && after.round == before.round + 1 &&
+                  after.stopped == ops::reply_ends(choice[size_t(a)], at, g.limit, g.max_ctx, g.stop, g.n_stop);
+        }
+        ++cases;
+      }
+      for (const State& d : st)
+        for (void* q : std::initializer_list<void*>{d.P, d.G, d.drafts, d.choice, d.count, d.seen, d.n_seen, d.ring,
+                                                    d.prob, d.margin})
+          CK(cudaFree(q));
+    }
+  std::printf("  %-4s accept == one thread draft by draft, byte for byte (%d rounds of 1 to 64 rows)\n",
+              same ? "ok" : "FAIL", cases);
+  std::printf("  %-4s accept's parameters as ops::accepted_drafts and ops::reply_ends give them\n",
+              model ? "ok" : "FAIL");
+  g_fail += !same + !model;
+}
+
 }  // namespace flyx::optest

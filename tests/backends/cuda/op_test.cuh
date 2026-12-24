@@ -551,6 +551,7 @@ void test_select();
 void test_selector_walk_pairs();
 void test_stop_decide();
 void test_logprobs_rows();
+void test_accept();
 void test_dspine();
 void test_layernorm();
 void test_add_bias();
