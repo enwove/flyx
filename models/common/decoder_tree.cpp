@@ -398,7 +398,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       gn.dims.gdn_dk = g.dk;
       gn.dims.gdn_dv = g.dv;
       gn.dims.gdn_conv = g.conv;
-      gn.dims.gdn_updates = std::max(g.updates, 1);
       const bool split = g.qkv < 0;  // q, k and v apart (ABI 142; read only then)
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
@@ -513,7 +512,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                         -1);
       // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
       if (e.latent > 0) own += node_bytes(d, {e.latent_down, e.latent_up, e.latent_norm.w}, -1);
-      mn.dims.moe_latent = std::max(e.latent, 0);
       if (beside) shared += mlp_bytes(d, *beside, e.mlp);
       mn.dims.moe_router_bytes = double(own);
       mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;

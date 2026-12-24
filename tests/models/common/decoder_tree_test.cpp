@@ -1755,9 +1755,8 @@ int main() {
           "the head object: the tied head's norm and the READ before it (its weights: no norm, no side read)");
     const flyx_gdn_block& g0 = cd.blocks[size_t(nc.mixers[0])].gdn;
     check(cl[0].children[0].weights.at(0).bytes == sum({g0.norm.w, g0.q, g0.k, g0.v, g0.z, g0.b, g0.a, g0.out,
-                                                        g0.conv_w, g0.A_log, g0.dt_bias, g0.out_norm.w}) &&
-              cl[0].children[0].dims.gdn_updates == 3,
-          "a gated delta product: q, k and v apart in its dense bytes, its 3 delta steps in its dims");
+                                                        g0.conv_w, g0.A_log, g0.dt_bias, g0.out_norm.w}),
+          "a gated delta product: q, k and v apart in its dense bytes");
     const flyx_attn_block& a64 = cd.blocks[size_t(c.dsa64)].attn;
     const LayerDims& ad = cl[1].children[0].dims;
     check(cl[1].children[0].weights.at(0).bytes ==
@@ -1773,10 +1772,9 @@ int main() {
     const uint64_t router_part = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w});
     const uint64_t beside_part = sum({bm.norm.w, bm.up, bm.down});
     check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.moe_router_bytes == double(router_part) &&
-              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I &&
-              mx.dims.moe_latent == kLatent,
+              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I,
           "latent experts: the latent projections and the routed sum's norm with the router, the ungated MLP beside "
-          "them in the shared stage, the latent width in the dims");
+          "them in the shared stage");
     bool mxfp4 = mx.children.size() == size_t(kExperts);
     uint64_t banks = 0;
     for (const auto& x : mx.children) {
