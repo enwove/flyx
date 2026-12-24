@@ -426,7 +426,8 @@ class Generation {
   // The prompt's remainder as one pass on the bound decode layout, nothing solved or published: where the session holds
   // its workspace (seq_limits' bound_rows), the rules every pass is cut by leave it one pass (PrefillPassSplit), the
   // permanent prefill plan runs its rows and the planner keeps that layout for it
-  // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt.
+  // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
+  // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
   // What decides where the remaining prompt's passes end, besides their planned shape.
   plan::PrefillPassInputs prefill_pass_inputs() const;

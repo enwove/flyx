@@ -1358,6 +1358,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     recomputed = true;
   }
   if (!sched.split && unified_bound_prefill_pass(out, pass_plan)) return true;
+  if (failed_) return false;
   for (;;) {
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
@@ -1462,20 +1463,18 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
           plan::PrefillSplitStatus::ok ||
       split.passes() != 1)
     return false;
+  // The plan its rows run on, before the session joins the layout: one refused fails the request, as any pass's does.
+  std::string low_err;
+  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : e_->acquire_unified_prefill_plan(shape, &low_err);
+  if (!handle) return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, ran_.has_value());
   // A session the layout was not walked for joins it as the decode home of the round after the prompt.
   const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
   if (!unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
-  std::string low_err;
-  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : e_->acquire_unified_prefill_plan(shape, &low_err);
-  if (!handle) return false;
   plan::PrefillPassSchedule& sched = prefill_schedule_;
   sched.begin(std::move(split));
   const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
   sched.epoch = alloc ? alloc->epoch() : uint64_t(0);
-  if (!sched.next(out)) {
-    sched.clear();
-    return false;
-  }
+  sched.next(out);  // its one pass
   unified_prefill_pass_shape_ = shape;
   // No solve priced it: no sample (the bound layout's in-place reads are in its kernels).
   unified_prefill_predicted_pos_ = -1;
