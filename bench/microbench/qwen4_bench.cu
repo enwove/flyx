@@ -22,7 +22,9 @@
 //               the down GEMM itself left out (the same in both).  Rows > 16; bits against unfused.
 //   router      the 256-expert router over 2048 (bf16 weights, softmax, top 8, weights normalized): route_round
 //               (linear_f32 + moe_route, rows <= 16: a round's), route_pass (linear_f32_pass + moe_route),
-//               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most).
+//               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most),
+//               route_group (router_f32 + moe_route_counted: a round's, with its histogram and tasks) and route_counted
+//               (moe_route_counted alone).  Rows <= 16 for the last two.
 //
 // CSV on stdout: group,op,path,rows,us_median,us_mean,us_min,us_max,calls_a_sample,samples,tflops,gbps,model_ms,
 // speedup_vs_pass,fnv1a,bits.  A sample is enough calls back to back to last 0.3 ms (one at least), three calls first,
@@ -46,6 +48,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "bench/microbench/bench.cuh"
 
 using namespace flyx::cuda;
@@ -667,6 +670,64 @@ void bench_router(const Args& a) {
   }
 }
 
+// A round's routing as MoeRun::route launches it on a bf16 router of 256 experts (KernelOptions::pdl the GPU table's,
+// a graph's calls back to back): route_group, router_f32 (gemm_router's) then moe_route_counted, the experts'
+// histogram and at 2..16 rows the tasks of 4 rows the expert GEMMs read in the same launch; route_counted,
+// moe_route_counted alone on logits already written, each call waiting for the one before it (the routing's own
+// latency).  fnv1a: the experts and weights of a call on the first copy's logits.
+void bench_route_rounds(const Args& a) {
+  const std::vector<std::string> ops = {"route_group", "route_counted"};
+  if (!a.wants_group("router", ops)) return;
+  std::vector<int> rows;
+  for (int r : a.rows)
+    if (r <= FLYX_MAX_ROWS) rows.push_back(r);
+  if (rows.empty()) return;
+  const int most = rows.back();
+  Bench b(most, H);
+  std::vector<bf16*> w;
+  for (int c = 0, n = copies_for(size_t(kExperts) * H * 2); c < n; ++c)
+    w.push_back(b.mem.bf16s(size_t(kExperts) * H, 12u + c, -0.1f, 0.2f));
+  float* x = b.mem.floats(size_t(most) * H, 11u, -2.f, 4.f);
+  float* logits = b.mem.zeroed<float>(size_t(most) * kExperts);
+  int* idx = b.mem.zeroed<int>(size_t(most) * kTopK);
+  float* ew = b.mem.zeroed<float>(size_t(most) * kTopK);
+  auto* counts = b.mem.zeroed<uint32_t>(kExperts);
+  MoeScratch sc{};
+  sc.pairs = b.mem.zeroed<int>(size_t(most) * kTopK);
+  sc.tasks = b.mem.zeroed<MoeTask>(size_t(most) * kTopK);
+  sc.n_tasks = b.mem.zeroed<int>(kMoeTaskClasses);
+  CK(cudaDeviceSynchronize());
+  const Launch L = b.launch();
+  auto route = [&](int R) {
+    moe_route_counted(logits, nullptr, R, kExperts, kTopK, false, true, 0.f, 1.f, idx, ew, counts, L,
+                      R >= 2 ? &sc : nullptr, R >= 2 ? 4 : 0);
+  };
+  size_t at = 0;
+  for (const std::string& op : ops) {
+    if (!a.wants("router", op)) continue;
+    const bool alone = op == "route_counted";
+    bool warmed = false;
+    for (const int R : rows) {
+      auto call = [&] {
+        if (!alone) router_f32(x, H, RoundWeight{nullptr, w[at++ % w.size()]}, kExperts, H, logits, kExperts, R, L);
+        route(R);
+      };
+      if (!warmed) {
+        warm_clocks(call, b.st);
+        warmed = true;
+      }
+      Row r{"router", op, alone ? "moe_route_counted" : "router_f32+moe_route_counted", R};
+      router_f32(x, H, RoundWeight{nullptr, w[0]}, kExperts, H, logits, kExperts, R, L);
+      route(R);
+      r.fnv = device_fnv1a(ew, size_t(R) * kTopK, device_fnv1a(idx, size_t(R) * kTopK));
+      r.s = time_op(call, b.st, a.reps, true);
+      CK(cudaGetLastError());
+      r.model_ms = r.s.med * kMoeLayers / 1e3;
+      print(r);
+    }
+  }
+}
+
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
     std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
@@ -680,6 +741,8 @@ void list_ops() {
   std::printf("router     %-20s linear_f32 + moe_route, 256 experts over 2048 (<= 16 rows)\n", "route_round");
   std::printf("router     %-20s linear_f32_pass + moe_route\n", "route_pass");
   std::printf("router     %-20s bf16 gemm + moe_route (> 16 rows)\n", "route_gemm");
+  std::printf("router     %-20s router_f32 + moe_route_counted, histogram and tasks (<= 16 rows)\n", "route_group");
+  std::printf("router     %-20s moe_route_counted alone (<= 16 rows)\n", "route_counted");
 }
 
 }  // namespace
@@ -707,7 +770,7 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
   }
   const std::vector<std::string> known = {"q8_prefill", "hc_decode", "hc_prefill", "router", "hc_scatter_rmsnorm",
                                           "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block", "hc_up_mix", "hc_block",
-                                          "route_round", "route_pass", "route_gemm"};
+                                          "route_round", "route_pass", "route_gemm", "route_group", "route_counted"};
   for (const std::string& want : a.ops) {
     const bool shape = std::any_of(std::begin(kQ8Shapes), std::end(kQ8Shapes),
                                    [&](const Q8Shape& s) { return want == s.name; });
@@ -746,5 +809,6 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
   bench_hc_decode(hc);
   bench_hc_prefill(hcp);
   bench_router(rt);
+  bench_route_rounds(rt);
   return 0;
 }

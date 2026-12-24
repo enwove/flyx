@@ -4827,6 +4827,130 @@ void test_hc() {
         for (void* p : std::initializer_list<void*>{dl, ds, di0, di1, dw0, dw1, dc0, dc1})
           if (p) CK(cudaFree(p));
       }
+      // Every round width, 1 to 16 rows, on random logits (a NaN and an infinity in one row from 3 rows on) and on
+      // tie-heavy ones (each logit one of five values, the first four experts the largest in every row, row 0
+      // repeated from 4 rows on): softmax, and sigmoid with a bias, moe_route_counted grouped where it groups and a
+      // launch a row where it does not, against moe_route + moe_place_ids bit for bit; the histogram saturating (the
+      // first four experts' counts from UINT_MAX - 20 to UINT_MAX); the tasks and pairs those experts make; and the
+      // experts and weights of every finite row against ops::moe_route.
+      {
+        std::vector<uint32_t> h_sat(rc_e, 7u);
+        h_sat[0] = UINT_MAX;
+        h_sat[1] = UINT_MAX - 1u;
+        h_sat[2] = UINT_MAX - 3u;
+        h_sat[3] = UINT_MAX - 20u;
+        std::uniform_int_distribution<int> five(0, 4), three(0, 2);
+        for (const int tie : {0, 1})
+          for (const int sig : {0, 1})
+            for (int R = 1; R <= 16; ++R) {
+              seed("moe_route_rows", R, tie, sig);
+              const int M = R * rc_k;
+              Vec lg = randv(size_t(R) * rc_e, 1.0), bvec = sig ? randv(rc_e, 0.25) : Vec{};
+              std::vector<char> finite(size_t(R), 1);
+              if (tie) {
+                for (double& v : lg) v = 0.5 * (five(rng) - 2);
+                for (int r = 0; r < R; ++r)
+                  for (int e = 0; e < 4; ++e) lg[size_t(r) * rc_e + e] = 1.0;
+                for (int r = 1; r < R && R >= 4; r += 2)
+                  std::copy(lg.begin(), lg.begin() + rc_e, lg.begin() + size_t(r) * rc_e);
+                for (double& v : bvec) v = 0.25 * (three(rng) - 1);
+                for (int e = 0; e < 4 && sig; ++e) bvec[size_t(e)] = 0.25;
+              } else if (R >= 3) {
+                lg[size_t(2) * rc_e + 5] = std::numeric_limits<double>::quiet_NaN();
+                lg[size_t(2) * rc_e + 9] = -std::numeric_limits<double>::infinity();
+                finite[2] = 0;
+              }
+              auto* dl = up(lg);
+              auto* db = sig ? up(bvec) : nullptr;
+              auto* di0 = dev<int>(M);
+              auto* dw0 = dev<float>(M);
+              auto* dc0 = dev<uint32_t>(rc_e);
+              CK(cuda_copy(dc0, h_sat.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+              moe_route(dl, db, R, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di0, dw0, TL);
+              moe_place_ids(di0, M, rc_e, nullptr, dc0, nullptr, 0);
+              std::vector<int> i0(M);
+              std::vector<float> w0(M);
+              std::vector<uint32_t> c0(rc_e);
+              CK(cuda_copy(i0.data(), di0, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+              CK(cuda_copy(w0.data(), dw0, size_t(M) * sizeof(float), cudaMemcpyDeviceToHost));
+              CK(cuda_copy(c0.data(), dc0, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+              // ops::moe_route on the float32 logits the kernels read
+              bool ref_ok = true;
+              const std::vector<float> lg32 = as_f32(lg), b32 = as_f32(bvec);
+              const Vec br(b32.begin(), b32.end());
+              for (int r = 0; r < R; ++r) {
+                if (!finite[size_t(r)]) continue;
+                const Vec lr(lg32.begin() + size_t(r) * rc_e, lg32.begin() + size_t(r + 1) * rc_e);
+                std::vector<int32_t> want_i(rc_k);
+                Vec want_w(rc_k);
+                ops::moe_route(lr.data(), sig ? br.data() : nullptr, rc_e, rc_k, sig != 0, true, 1e-6, 1.0,
+                               want_i.data(), want_w.data());
+                for (int k = 0; k < rc_k; ++k) {
+                  const size_t p = size_t(r) * rc_k + k;
+                  ref_ok &= i0[p] == want_i[size_t(k)] && std::fabs(w0[p] - want_w[size_t(k)]) <= 1e-5;
+                }
+              }
+              for (const int grp : {0, 1}) {
+                if (grp && R < 2) continue;
+                auto* di1 = dev<int>(M);
+                auto* dw1 = dev<float>(M);
+                auto* dc1 = dev<uint32_t>(rc_e);
+                CK(cuda_copy(dc1, h_sat.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                MoeScratch gsc{};
+                gsc.pairs = dev<int>(M);
+                gsc.tasks = dev<MoeTask>(M);
+                gsc.n_tasks = dev<int>(1);
+                const bool grouped = moe_route_counted(dl, db, R, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di1, dw1, dc1,
+                                                       TL, grp ? &gsc : nullptr, grp ? 4 : 0);
+                std::vector<int> i1(M);
+                std::vector<uint32_t> c1(rc_e);
+                CK(cuda_copy(i1.data(), di1, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+                CK(cuda_copy(c1.data(), dc1, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                bool ok = ref_ok && grouped == (grp != 0) && i0 == i1 && same_f32_bits(dw0, dw1, size_t(M)) && c0 == c1;
+                // the histogram as the saturating sum of each expert's pairs
+                std::vector<int> per(rc_e, 0);
+                for (int id : i1)
+                  if (id >= 0 && id < rc_e) ++per[size_t(id)];
+                for (int e = 0; e < rc_e; ++e) {
+                  const uint64_t sum = uint64_t(h_sat[size_t(e)]) + uint64_t(per[size_t(e)]);
+                  ok &= c1[size_t(e)] == uint32_t(std::min<uint64_t>(sum, UINT_MAX));
+                }
+                if (grouped) {  // the tasks exactly as the experts' counts make them, each expert's pairs its own
+                  int nt = 0;
+                  CK(cuda_copy(&nt, gsc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+                  std::vector<MoeTask> want;
+                  int p = 0;
+                  for (int e = 0; e < rc_e; ++e) {
+                    for (int off = 0; off < per[size_t(e)]; off += 4)
+                      want.push_back(MoeTask{e, p + off, std::min(4, per[size_t(e)] - off)});
+                    p += per[size_t(e)];
+                  }
+                  ok &= nt == int(want.size());
+                  std::vector<MoeTask> tasks(want.size());
+                  std::vector<int> pairs(M);
+                  if (ok && nt > 0)
+                    CK(cuda_copy(tasks.data(), gsc.tasks, size_t(nt) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+                  CK(cuda_copy(pairs.data(), gsc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+                  for (size_t t = 0; ok && t < want.size(); ++t)
+                    ok &= tasks[t].expert == want[t].expert && tasks[t].p0 == want[t].p0 && tasks[t].nb == want[t].nb;
+                  std::vector<int> seen(M, 0);
+                  for (size_t t = 0; ok && t < want.size(); ++t)
+                    for (int j = 0; j < want[t].nb; ++j) {
+                      const int pid = pairs[size_t(want[t].p0 + j)];
+                      ok &= pid >= 0 && pid < M && i1[size_t(pid)] == want[t].expert && ++seen[size_t(pid)] == 1;
+                    }
+                }
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, %s, sig=%d, grp=%d) bit-exact, float64", R,
+                              tie ? "ties" : "random", sig, grp);
+                check_flag(ok, msg);
+                for (void* q : std::initializer_list<void*>{di1, dw1, dc1, gsc.pairs, gsc.tasks, gsc.n_tasks})
+                  CK(cudaFree(q));
+              }
+              for (void* q : std::initializer_list<void*>{dl, db, di0, dw0, dc0})
+                if (q) CK(cudaFree(q));
+            }
+      }
       for (void* p : std::initializer_list<void*>{d_lg, d_i0, d_i1, d_w0, d_w1, d_c0, d_c1}) CK(cudaFree(p));
     }
   }
