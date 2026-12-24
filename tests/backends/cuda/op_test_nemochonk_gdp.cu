@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's gated delta product (ABI 142 GDN updates) against ops/gdn/ref.h: its rounds (by the separate kernels and
+// NemoChonk's gated delta product (GDN updates) against ops/gdn/ref.h: its rounds (by the separate kernels and
 // by gdn_round's one), trees and folds, its gated norm, and its prefill on gdn_chunk's pseudo-rows.
 #include <cmath>
 

@@ -1967,7 +1967,7 @@ __global__ void __launch_bounds__(128 * MAX_PARTS)
 }
 
 
-// ---- a gated delta product's round (ABI 142) ----
+// ---- a gated delta product's round ----
 
 // The rows of k_gdp_round in shared memory, as gdn_lanes_row reads a stage's (GdnStage, v's rows the head's DV).
 template <int DK, int DV, int U, int RT>
@@ -2760,7 +2760,7 @@ void gdn_gated_norm_split_o16_row_i8(const bf16* o16, const bf16* z, int ld_z, c
   }
 }
 
-// ---- the gated delta product's gated norm (ABI 142) ----------------------------------------------------------------
+// ---- the gated delta product's gated norm ---------------------------------------------------------------------------
 namespace {
 // gdp_gated_norm: one warp a (row, value head) and no barrier, as k_gdn_gated_norm_o16: lane l holds values l + 32 u
 // (u < U = ceil(dv / 32)), each u's warp sum k_gdn_gated_norm's warp u's and block4_sum their block_sum's order.
@@ -2907,7 +2907,7 @@ void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, co
   launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, L.st, &L);
 }
 
-// ---- the gated delta product's prefill on gdn_chunk's pseudo-rows (ABI 142) ----------------------------------------
+// ---- the gated delta product's prefill on gdn_chunk's pseudo-rows ---------------------------------------------------
 namespace {
 // k_gdn_conv_prep at U updates a token, written as the pseudo-rows (token r's update j is row U r + j of `pseudo`).
 // grid (U nk + ceil(U vd / 128) + 1, ceil(rows / r_step)), block 128: block x < U nk takes key head x % nk of update

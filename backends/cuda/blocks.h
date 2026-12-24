@@ -47,7 +47,7 @@ struct Norm {
   float offset = 0.f, eps = 0.f;
 };
 
-// LayerNorm: y = (x - mean) / sqrt(var + eps) * w + b (a DSA indexer's, ABI 142).
+// LayerNorm: y = (x - mean) / sqrt(var + eps) * w + b (a DSA indexer's).
 struct LayerNormW {
   float *w = nullptr, *b = nullptr;
   float eps = 0.f;
@@ -108,7 +108,7 @@ struct HcBlock {
   Norm norm;
   Lin down, up, inject;
   Lin down_inject;  // optional stacked [down; inject] for FLYX_HC_MIX (bound in place of separate down and inject)
-  // ABI 142's static phases (NemoChonk's wide residual): a READ's weights [streams] (w_read; norm: its norm, null w
+  // The static phases (NemoChonk's wide residual): a READ's weights [streams] (w_read; norm: its norm, null w
   // where it has none) and, with has_side, its side read's (w_side, side_norm); a WRITE's weights [streams] (w_write)
   // and its retention's diagonal [streams] (r_diag, the only entries a WRITE reads).
   float *w_read = nullptr, *r_diag = nullptr, *w_side = nullptr, *w_write = nullptr;
@@ -162,7 +162,7 @@ struct AttnBlock {
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
   Norm index_q_norm, index_k_norm;
-  // ABI 142, DSA (index_mode FLYX_INDEX_DSA): index_in is index_q's alone, on index_q_in's LayerNorm (iq_norm) of the
+  // DSA (index_mode FLYX_INDEX_DSA): index_in is index_q's alone, on index_q_in's LayerNorm (iq_norm) of the
   // block's normed input; index_k's rows are w_in's last dsa_key (index_dim, its key LayerNorm ik_norm); index_w the
   // head weights, exact (round) on float32 inputs where it is a float matrix, else a GEMM's; keys of key_bits bits.
   int index_mode = FLYX_INDEX_QSA, key_bits = 16, dsa_key = 0;
@@ -228,7 +228,7 @@ struct MlpBlock {
   // none) on down's output before the add, and out_scale ([1] on the device, null: none) multiplying the residual
   // after it.
   int act = FLYX_MOE_SWIGLU;
-  // ABI 142 (NemoChonk): act FLYX_MOE_RELU2, gateless (as MoeBlock::gateless): w_gu holds up alone (inter rows) and
+  // NemoChonk's: act FLYX_MOE_RELU2, gateless (as MoeBlock::gateless): w_gu holds up alone (inter rows) and
   // the block is down(relu2(up(norm(x)))), act_limit relu2's limit (0: the plain square).
   float act_limit = 0.f;
   bool gateless() const { return act == FLYX_MOE_RELU2; }
@@ -278,7 +278,7 @@ struct HeadBlock {
 // layer predicts the token after.  Gather: [norm_emb(embed[token]) |
 // norm_hidden(hidden)] with (1 + w) norms -> fc -> the attention and MLP
 // blocks -> norm -> the head's draft logits.  Its context keeps the target's
-// final-normed hidden in the ring.  has_side (ABI 142, without
+// final-normed hidden in the ring.  has_side (without
 // hyper-connections): its MoE routes from side_norm of the layer's input (fc's
 // rows, before the attention), which a draft step writes to its rows' side.
 struct MtpBlock {
@@ -574,7 +574,7 @@ struct MoeBlock {
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f;
   MoeAct act;  // its bias: an expert's gate then up biases [E, 2 I] (either zeros where the block has none)
-  // ABI 142: the experts' input width, latent (> 0) where they read the latent rows, else hidden (expert_in); act.b is
+  // The experts' input width, latent (> 0) where they read the latent rows, else hidden (expert_in); act.b is
   // gateless experts' relu2 limit (launchers/moe.cuh moe_relu2_limit).
   int latent = 0;
   int expert_in() const { return latent > 0 ? latent : hidden; }
@@ -590,7 +590,7 @@ struct MoeBlock {
   Norm norm;
   Lin router;
   float* router_bias = nullptr;
-  // ABI 142 (NemoChonk's Flash): router_bias added to the logits for the selection, not to the gated scores; the
+  // NemoChonk's Flash: router_bias added to the logits for the selection, not to the gated scores; the
   // weights from the gated scores alone (moe_route's bias_on_logits).  Never beside router_logit_b (open's rule).
   bool router_bias_on_logits = false;
   ExpertMat gate_up, down;

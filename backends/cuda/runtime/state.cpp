@@ -329,7 +329,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
-      // ABI 142's READ and WRITE (and the EXPAND before them) read the streams and x alone, and a READ with has_side
+      // The static READ and WRITE (and the EXPAND before them) read the streams and x alone, and a READ with has_side
       // writes the side rows: no projection, activation or GEMM of theirs.
       const bool vectors = m->hc_static && (hc->phase == FLYX_HC_READ || hc->phase == FLYX_HC_WRITE ||
                                             hc->phase == FLYX_HC_EXPAND);
@@ -682,7 +682,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
-    // ABI 142: an HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
+    // An HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
     // bind_op carves again for every node)
     if (n.side) b->side = carry_floats(H);
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
@@ -726,7 +726,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     if (!m->hc_static) b->hc_norm = f(size_t(R) * n.hc_streams * H);  // READ and WRITE norm no stream
     b->hc_inject = f(size_t(R) * n.hc_streams);
   }
-  if (n.side) b->side = carry_floats(H);  // ABI 142: an HC READ's side rows
+  if (n.side) b->side = carry_floats(H);  // an HC READ's side rows
   if (n.lora) b->lora = f(size_t(R) * n.lora);
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   size_t part = 0;

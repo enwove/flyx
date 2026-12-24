@@ -677,7 +677,7 @@ AdapterOrder gdn_adapter_order(const flyx_gdn_block& b) {
   return o;
 }
 
-// A GDN block's dims: its heads, conv and gate, and the gated delta product's members (ABI 142).
+// A GDN block's dims: its heads, conv and gate, and the gated delta product's members.
 GdnDims gdn_block_dims(const flyx_gdn_block& b) {
   GdnDims gd{b.nk, b.nv, b.dk, b.dv, b.conv, b.head_order == FLYX_GDN_HEADS_TILED};
   gd.sigmoid_output = b.out_gate_act != 0;
@@ -1125,7 +1125,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   const bool gateless = b.act == FLYX_MOE_RELU2;
   const bool oai = b.act == FLYX_MOE_SWIGLU_OAI;
   f.act = MoeAct{b.act, oai ? b.act_alpha : b.situ_beta, oai ? b.act_limit : b.situ_linear_beta, nullptr};
-  if (gateless) f.act = MoeAct{b.act, 0.f, b.act_limit, nullptr};  // b: relu2's limit (ABI 142; 0: the plain square)
+  if (gateless) f.act = MoeAct{b.act, 0.f, b.act_limit, nullptr};  // b: relu2's limit (0: the plain square)
   f.latent = b.latent;
   f.body_only = b.body_only != 0;
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
@@ -1133,7 +1133,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   f.router_bias_on_logits = b.router_bias_on_logits != 0;  // open's rules: with router_bias and sigmoid gating alone
-  // ABI 142's latent experts (open's rules: RELU2's, with all three of latent_down, latent_up and latent_norm): their
+  // Latent experts (open's rules: RELU2's, with all three of latent_down, latent_up and latent_norm): their
   // input latent_down [latent, hidden] of the rows the router reads, their sum normed and projected back by
   // latent_up [hidden, latent]; gate_up their up [E, inter, latent] and down [E, latent, inter]
   // (MoeBlock::expert_in)
@@ -1283,7 +1283,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   // ABI 91: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
   // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
-  // else follows the experts).  Beside latent experts (ABI 142) the MLP alone, without those norms (open's rules: their
+  // else follows the experts).  Beside latent experts the MLP alone, without those norms (open's rules: their
   // MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their width, with or without its
   // norm after down, without a layer scalar, a per-layer stage or adapters; run as a body where both are bodies
   // (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and adapters again on the bound
@@ -1927,7 +1927,7 @@ HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq) {
       if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin_quant(b.inject, dq);
     }
     hc.up = L.lin_quant(b.up, dq);
-  } else if (hc.phase == FLYX_HC_READ) {  // ABI 142: what open's rules let it read (rank, down, up, inject never)
+  } else if (hc.phase == FLYX_HC_READ) {  // what open's rules let it read (rank, down, up, inject never)
     hc.w_read = L.vec(b.weights);
     if (b.norm.w >= 0) hc.norm = norm(L, b.norm);
     hc.has_side = b.has_side == 1;
@@ -2362,7 +2362,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
             hc.inject = shape_lin_quant(d, o, {b.hc.inject}, hc_dq);
             hc.down_inject = shape_lin_quant(d, o, {b.hc.down, b.hc.inject}, hc_dq);
           }
-        } else if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) {  // ABI 142: vectors alone
+        } else if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) {  // vectors alone
           m->hc_static = true;
           hc.has_side = hc.phase == FLYX_HC_READ && b.hc.has_side == 1;
           hc.write_read = hc_write_read_index(d, int(i));
@@ -3251,7 +3251,7 @@ std::vector<char> block_owned_weights(const flyx_model_desc& sd) {
         break;
       case FLYX_BLOCK_HC:
         mark_w(b.hc.norm.w); mark_w(b.hc.down); mark_w(b.hc.inject); mark_w(b.hc.up);
-        if (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE) {  // ABI 142: bound with their layer's body
+        if (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE) {  // bound with their layer's body
           mark_w(b.hc.weights); mark_w(b.hc.retain);
           if (b.hc.has_side) { mark_w(b.hc.side_weights); mark_w(b.hc.side_norm.w); }
         }

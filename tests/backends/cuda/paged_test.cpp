@@ -7085,8 +7085,8 @@ void test_paged_skeleton_materialize_and_parity() {
     EXPECT(api->cold_layer_caps && api->cold_layer_caps(ms, caps, 4, &n_caps) == 0 && n_caps == 1);
     const uint32_t want_bits = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
     EXPECT((caps[0] & want_bits) == want_bits);
-    // The same bound layer with squared-ReLU experts, on hidden rows (Nemotron-H's) or latent ones (ABI 142,
-    // NemoChonk's): no CPU bit (the CPU's dots take SwiGLU and SiTU), so the planner hands none of them to the CPU
+    // The same bound layer with squared-ReLU experts, on hidden rows (Nemotron-H's) or latent ones
+    // (NemoChonk's): no CPU bit (the CPU's dots take SwiGLU and SiTU), so the planner hands none of them to the CPU
     // (tests/core/plan/cold_layer_caps_test.cpp); its mapped reads stay.
     MoeBlock& moe = std::get<MoeBlock>(ms->blocks[1]);
     const auto gpu_only = [&] {

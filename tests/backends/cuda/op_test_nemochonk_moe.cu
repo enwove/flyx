@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's FFNs (ABI 142 FLYX_ACT_F32, router bias on the logits, squared ReLU, latent experts) against
+// NemoChonk's FFNs (FLYX_ACT_F32, router bias on the logits, squared ReLU, latent experts) against
 // ops/linear/ref.h, ops/norm/ref.h, ops/activation/ref.h and ops/moe/ref.h.
 #include <algorithm>
 #include <cmath>
@@ -171,7 +171,7 @@ void test_linear_f32_act() {
   cudaFree(row);
 }
 
-// moe_route with bias_on_logits (ABI 142's router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus
+// moe_route with bias_on_logits (router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus
 // the bias, the weights the gated scores', against ops::moe_route(..., bias_on_logits) on the float32 values the
 // device reads: Flash's routing (512 experts, top 10, sigmoid gating, p / sum p with no epsilon, times the scale) and
 // the tiny model's (24, top 6), and softmax gating (which open refuses beside it: the launcher's instances alone).
@@ -303,7 +303,7 @@ void test_moe_route_logit_bias() {
   }
 }
 
-// ---- the squared ReLU (ABI 142's FLYX_MOE_RELU2): an MLP's and the experts' ----
+// ---- the squared ReLU (FLYX_MOE_RELU2): an MLP's and the experts' ----
 
 namespace {
 
@@ -1757,7 +1757,7 @@ void relu2_bf16_experts_case(int H, int I) {
 
 }  // namespace
 
-// RELU2 experts (ABI 142's gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes
+// RELU2 experts (gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes
 // for them, spelled out (cuda_op_test links no regions): the raw up GEMM (fuse_act false, N = I), relu2 after it
 // (moe_act_rows), the down GEMM and its weighted sum; NemoChonk's widths (the latent's 768 and the hidden's 3,072) on
 // MXFP4 up and down, Q2_K up with MXFP4 down, and Q8_0, all in 8 bits.  Against float64 (up and output 5e-5 on the
@@ -1798,7 +1798,7 @@ void test_pass_gather() {
 
 namespace {
 
-// A latent MoE layer of one shape (moe_layer's latent path, ABI 142's NemoChonk): its widths, routing and MLP.
+// A latent MoE layer of one shape (moe_layer's latent path, NemoChonk's): its widths, routing and MLP.
 struct LatentCase {
   int H, E, K, Lt, F, I;  // hidden; experts and top_k; the latent; an expert's inter; the MLP's inter
   bool on_logits;          // the router's bias on its logits (Flash's), else on its gated scores
@@ -2190,7 +2190,7 @@ void latent_case(const LatentCase& c) {
 
 }  // namespace
 
-// A latent MoE layer (ABI 142's latent experts, NemoChonk's: moe_layer's latent path) spelled out in its launchers
+// A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) spelled out in its launchers
 // (cuda_op_test links no regions): the router (FLYX_ACT_F32, sigmoid gating, the bias on the scores or the logits) and
 // latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts latent wide (MXFP4 up and down,
 // in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU MLP (Q8_0): both bodies (an HC

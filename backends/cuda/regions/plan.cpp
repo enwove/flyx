@@ -61,7 +61,7 @@ std::string node_name(const flyx_node& n, const Block* b) {
 
 // ---- which blocks the kernels take ----------------------------------------------------------
 namespace {
-// Whether an HC block's kernels read its rank (the MIX family's GEMMs): ABI 142's READ and WRITE never do, nor the
+// Whether an HC block's kernels read its rank (the MIX family's GEMMs): the static READ and WRITE never do, nor the
 // EXPAND of a model of them (statics: the model has a READ or WRITE), which copies x into the streams.
 bool hc_reads_rank(int phase, bool statics) {
   return phase != FLYX_HC_READ && phase != FLYX_HC_WRITE && !(phase == FLYX_HC_EXPAND && statics);
@@ -125,7 +125,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
     if (e->n_experts < 1 || e->top_k < 1 || e->top_k > e->n_experts || (e->post_conv && (e->conv < 2 || e->conv > 64)))
       return no("MoE dimensions outside what the CUDA kernels support");
-    if (e->mlp >= 0 && e->latent > 0) {  // ABI 142: beside latent experts, its output added after theirs (moe_layer)
+    if (e->mlp >= 0 && e->latent > 0) {  // beside latent experts, its output added after theirs (moe_layer)
       const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
       if (!sm || sm->hidden != e->hidden || sm->lora)
         return no("an MoE block's MLP beside its latent experts: an MLP of their width without adapters");

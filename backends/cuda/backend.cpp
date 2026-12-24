@@ -2367,7 +2367,7 @@ static int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
   return enter_pass_plan(m, plan, /*is_decode=*/true);
 }
 
-// ABI 142: what the decode rounds' expert cache moved and found (runtime/paged/expert_cache.h), once every round
+// What the decode rounds' expert cache moved and found (runtime/paged/expert_cache.h), once every round
 // launched is done.
 template <class Read>
 static int after_expert_rounds(flyx_bmodel* m, const char* op, Read&& read) {
@@ -2524,7 +2524,7 @@ const flyx_backend_api kApi = {
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
     seq_commit,           // ABI 137: runtime/runner.cpp
     checkpoint_drop,
-    expert_cache_moves,   // ABI 142
+    expert_cache_moves,
     expert_cache_stats,
     expert_cache_layers,
 };

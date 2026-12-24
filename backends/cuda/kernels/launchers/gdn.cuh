@@ -206,7 +206,7 @@ void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float*
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
 
-// ---- the gated delta product (gdn.cu; ABI 142) ----
+// ---- the gated delta product (gdn.cu) ----
 // The gated norm of a gated delta product's output: y = rmsnorm(o * act(z); w_h, eps) per value head h where
 // d.gate_first, else rmsnorm(o; w_h, eps) * act(z) (act silu, sigmoid where d.sigmoid_output); w [nv dv]
 // (d.norm_per_head) or [dv]; o rows ld_o apart, z rows ld_z apart, y [rows][nv dv].  dv <= 128.

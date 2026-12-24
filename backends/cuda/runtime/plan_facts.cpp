@@ -92,7 +92,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->host_read_measured = 0;  // no rate: the generic mapped read prices the dense layers
   }
   try {
-    // A prompt pass's experts read in place where its layer does not copy them (ABI 142): measured only where one
+    // A prompt pass's experts read in place where its layer does not copy them: measured only where one
     // layer's passes do not.
     out->pass_read_measured = expert_pass_read_rate(m) * 1e9;
   } catch (const CudaContextFatal& e) {

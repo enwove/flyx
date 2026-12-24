@@ -574,7 +574,7 @@ struct RowBufs {
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
-  // ABI 142 (NemoChonk), null (none carved) in a model without the blocks that use them.
+  // NemoChonk's blocks', null (none carved) in a model without the blocks that use them.
   // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
   // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
   // reads later in the same layer visit.  A carried row buffer, like x (a layer-major sub-pass's slice of the pass's,
@@ -651,7 +651,7 @@ struct RowNeeds {
   // the least gemm_blocks_decode_once_min_rows of any candidate matrix under the tuning table; INT_MAX where none
   // (no rule for this GPU, tuning=defaults, or no matrix of a decode-once block type).  Settled once at load.
   int decode_once_from = INT_MAX;
-  // ABI 142 (NemoChonk), false and 0 in a model without the blocks that use them: RowBufs::side (an HC READ with
+  // NemoChonk's blocks', false and 0 in a model without the blocks that use them: RowBufs::side (an HC READ with
   // has_side, or an MTP with has_side), RowBufs::latent_in and latent_out (the widest latent MoE's latent), and
   // RowBufs::gdp_pseudo and gdp_out (a GDN state with updates > 1).
   bool side = false;
@@ -1190,7 +1190,7 @@ struct flyx_bmodel : ModelAllocations {
   int head_block = -1;                 // the head they read
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
-  // ABI 142: the target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
+  // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
   // residual, set at bind): float32 streams in every pass (hc_wide16_pass), and no projection, norm or inject rows.
   bool hc_static = false;
 
@@ -2380,7 +2380,7 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
-  // ABI 142: a mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
+  // A mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
   // same step (a round's next node), which runs both in one launch (hc_write_read).  Any other node first writes it
   // (flush_pending_hc_write: hc_write).
   struct PendingHcWrite {
