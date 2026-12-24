@@ -53,8 +53,8 @@ golden_nemochonk_<f>.json, one for all three file sets (their weights decode to 
                "engine": {set: {"min_margin", "mtp_rounds"}}}}
 
 SELECTIONS: "index_gap_min" and "expert_gap_min", the least gap between the last chosen and the first left-out indexer
-score or router key (null: none chosen from more), "index_ties" and "expert_ties", the rows whose boundary fell
-between equal scores (in practice positions every indexer head's ReLU gives 0; the tie rule decides them).
+score or router key (null: none chosen from more; a boundary between equal scores, in practice positions every
+indexer head's ReLU gives 0, which the tie rule decides, is no gap).
 
 PASSES: {"chunked" or "rowwise": {rows a pass: [passes][vocab]}}, the last row's logits of each of the prompt's passes.
 
@@ -67,7 +67,8 @@ rounds beside, K/V in binary16, a prompt pass's gated delta product on bf16 prod
 without gdn_chunk runs it) and, in a pass of more than 16 rows, the inputs of its linears and its attention.  An
 entry's: its prompt in passes of PASS_ROWS rows.  "alone": ALONE tokens each at position 0 of a sequence of its own,
 from a plain round and from a pass.  "long_passes": prompts of LONG_LENGTHS tokens in passes of LONG_PASS_ROWS rows,
-kept where float32's own roundings (Nudged) leave the logits of their passes of more than 16 rows within LONG_NEAR.
+kept where float32's own roundings (Nudged) leave the logits of their passes of more than 16 rows within LONG_NEAR on
+the F32 and BF16 sets (the MXFP4 set's 8-bit inputs step further than that whatever the prompt, and are not held to it).
 A set of 8-bit inputs steps where one crosses from an 8-bit value to the next, and what is computed after a step
 differs; a token alone is short enough for most of them to meet none.
 
@@ -184,9 +185,8 @@ FLAVOURS = {
                      ssm_a=((0.02, 0.1), (0.3, 1.0), (2.0, 6.0), (300.0, 1000.0)), router_bias=1.0, seed=6),
 }
 
-F32, F16, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16,
-                               gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.BF16,
-                               gguf.GGMLQuantizationType.MXFP4)
+F32, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.Q8_0,
+                          gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.MXFP4)
 FILE_TYPE = {"F32": 0, "BF16": 32, "MXFP4": 38}  # general.file_type: all F32, mostly BF16, MXFP4 experts
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -697,12 +697,12 @@ class CudaDecoding(CudaCopy):
 
 def gaps(trace: nc.Trace) -> dict:
     """How far the selections were from going otherwise: the least gap between the last chosen and the first left-out
-    score (indexer rows past top_k) or router key, and the rows whose boundary fell between equal scores (every head's
-    ReLU zero: the tie rule, the lower positions, decides them)."""
+    score (indexer rows past top_k) or router key; a boundary between equal scores (every head's ReLU zero: the tie
+    rule, the lower positions, decides them) is none."""
     index = [gap for *_, gap in trace.index]
     experts = [gap for *_, gap in trace.experts]
-    return {"index_gap_min": min((g for g in index if g > 0), default=None), "index_ties": index.count(0.0),
-            "expert_gap_min": min((g for g in experts if g > 0), default=None), "expert_ties": experts.count(0.0)}
+    return {"index_gap_min": min((g for g in index if g > 0), default=None),
+            "expert_gap_min": min((g for g in experts if g > 0), default=None)}
 
 
 def decimals(rows) -> list:
