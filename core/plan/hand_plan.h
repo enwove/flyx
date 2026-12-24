@@ -9,10 +9,11 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/key_set.h"
+#include "core/plan/pinned_cap.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -111,7 +112,7 @@ bool hand_plan_rules_from_walk(const interfaces::ResourceManifest& manifest, con
 // Force objects whose stable identity keys appear in `pinned_keys` onto pinned host memory (`host_pageable[id] = 0`)
 // because another phase the session publishes reads them in place (Keep::host_read needs pinned, GPU-accessible RAM).
 void apply_pinned_object_keys(const interfaces::ResourceManifest& manifest,
-                              const std::unordered_set<uint64_t>& pinned_keys, WalkPlan* wp);
+                              const KeySet& pinned_keys, WalkPlan* wp);
 
 // The manifest request for the plan's shape over `base` (phase prefill; context, speculation and the KV/expert
 // variables stay base's, as the engine that runs the request set them).
@@ -127,6 +128,12 @@ struct PrefillBudgets {
   uint64_t pinned_bytes = 0;           // live pinned host limit (non-weight pinned + pinned weights + staging ring)
   uint64_t ram_bytes = 0;              // available private host RAM (pinned peak + private pageable weights)
   uint64_t carried_prefill_bytes = 0;  // carried prefill row buffers reserved inside stream_arena [0, carried)
+
+  // pinned_bytes as a limit, the one reading every planner check takes: 0 caps nothing (the backend names no limit on
+  // page-locked host memory, as host_pinned does where neither a WDDM budget nor a commit limit applies; the RAM
+  // budget still holds the copies), and a limit with no room left is 1 (compute_prefill_budgets).  A limit derived
+  // from it is a PinnedCap, so taking bytes off it leaves a limit of 0, never no limit.
+  PinnedCap pinned_cap() const { return pinned_bytes != 0 ? PinnedCap::of(pinned_bytes) : PinnedCap::none(); }
 };
 
 // Runtime state inputs to compute_prefill_budgets (the single source of truth shared by load fit and solver).
@@ -154,6 +161,7 @@ struct PrefillBudgetInputs {
   uint64_t ram_available_bytes = 0;           // os::system_memory().available (MEMORYSTATUSEX.ullAvailPhys)
   uint64_t legacy_freed_host_bytes = 0;       // legacy host caches (pinned + pageable) freed on migration
   uint64_t live_paged_host_bytes = 0;         // current PagedRuntime host pool + HostSlab pinned + pageable weights
+  uint64_t ram_keep_bytes = 0;                // kept free of the RAM budget: --ram-reserve, else host_keep()
 };
 
 // Device reserve used by both paged prefill planning/budgeting and Engine::lower_temporary_prefill: when the backend
@@ -164,6 +172,15 @@ uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64
 
 // Computes real load-time device, pinned, and private host RAM budgets from live backend/OS observations.
 PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& inputs);
+
+// The pinned bytes a published plan keeps mapped past its own pinned peak: what the session's largest published pinned
+// peak (a long prompt's host copies and stage ring) needs past `own_pinned_peak`, as far as it fits the plan's pinned
+// budget (the backend's pinned cap, its map count included) and, beside the plan's own pinned peak and private pageable
+// bytes, its RAM budget (a budget of 0 is unchecked).  Holding that room costs the plan nothing: its own tiers were
+// solved within the same budget and come first.  Giving it back costs the next such pass the page locking and mapping
+// of every granule again and this one their unmapping, so whatever fits is kept.
+uint64_t kept_pinned_bytes(uint64_t own_pinned_peak, uint64_t own_private_pageable, uint64_t session_pinned_peak,
+                           const PrefillBudgets& budgets);
 
 // Steady device budget to keep after a publish: a known post-publish budget replaces the frozen one, including
 // 1 (compute_prefill_budgets' known no-room value); only 0 (unknown) keeps the frozen budget.

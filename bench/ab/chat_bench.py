@@ -1,154 +1,184 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Prompt sets through an OpenAI-compatible /v1/chat/completions server (`flyx serve`, SGLang, ...) at a concurrency
-and a temperature: the same requests for every engine.  Standard library only.
+"""One OpenAI-compatible chat server (flyx serve, llama-server, SGLang, vLLM) timed as a chat client sees it: one
+request at a time, streamed, greedy, the same body for every engine.
 
-    python -I bench/ab/chat_bench.py --url http://127.0.0.1:8080 [--conc N] [--temp T] [--top-p P] [--seed S]
-        [--warm 1] [--warm-first N] [--tag TAG] [--max-new 256] [--json OUT.json] SET.jsonl ...
+    python -I bench/ab/chat_bench.py URL decode PROMPTS.jsonl --limit L --tokens N [--model M] [--texts OUT.jsonl]
+    python -I bench/ab/chat_bench.py URL prefill FILE [--head BYTES | --parts K] [--label NAME] [--model M]
+    python -I bench/ab/chat_bench.py URL turns PROMPTS.jsonl --limit L --tokens N [--model M] [--texts OUT.jsonl]
 
-A set is JSON lines with a "question" each, sent as one user message, thinking off (chat_template_kwargs
-enable_thinking false), presence and frequency penalties 0, streamed; request i of a set has seed --seed + i.
-Per request: new tokens (the server's usage), time to the first content, decode time (first content to the end of the
-stream).  Per set and over all: decode tok/s (tokens after the first over the decode times, the per-request speed)
-and the throughput (every new token over the wall time of the timed pass).  --warm 1 runs every request once untimed
-first (--warm-first N: a set's first N only).  --tag TAG starts every timed question with "[run TAG] " and every warm
-one with "[warm TAG] ", so that no request shares a prefix with another beyond the chat template's (a server's prefix
-cache would otherwise serve the timed pass's prompts from the warm pass).
+decode: each of the set's first L questions (`{"question"}` lines) as one user message, N tokens, `ignore_eos`.
+Decode tok/s = (completion tokens - 1) / (last streamed chunk - first), summed over the prompts; TTFT = first chunk -
+request.  prefill: FILE (or its first BYTES bytes, or K copies of it each headed "Part i of the record.") as one user
+message: after a warm-up, three requests of 1 token without streaming, timed end to end (the best is the prefill
+rate, the token included), then three streamed requests of 8 tokens (the best time to the first chunk).  Each request
+starts with its own first line, so no engine can reuse a cached prefix of an earlier one.  turns: each question, then
+two short follow-ups in the same conversation (N tokens a turn); the follow-ups' TTFT.
+
+Every request asks for greedy decoding (temperature 0, top_k 1, seed 1) and NemoChonk's thinking off
+(`reasoning_effort` low, as the OpenAI field and as a chat-template argument; a server ignores what it does not
+know).  decode and prefill send `cache_prompt` false; turns leave it at the server's default, so that a follow-up can
+reuse its conversation on every engine.  Every line prints prompt_tokens, so two engines' templates can be compared.
+Standard library only.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
-import queue
-import sys
-import threading
+import os
 import time
 import urllib.request
 
+FOLLOW_UPS = ["Thanks. Say that again in one short sentence.", "And now in five words."]
 
-def chat_one(url, model, question, max_new, temp, top_p, top_k, seed):
-    body = {"model": model, "messages": [{"role": "user", "content": question}], "max_tokens": max_new,
-            "temperature": temp, "top_p": top_p, "presence_penalty": 0, "frequency_penalty": 0, "stream": True,
-            "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False},
-            "seed": seed}
-    if top_k > 0:
-        body["top_k"] = top_k
-    req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+
+def body(messages, max_tokens, model, stream, cache_prompt):
+    b = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "top_k": 1,
+         "ignore_eos": True, "seed": 1, "reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "low"}}
+    if stream:
+        b.update(stream=True, stream_options={"include_usage": True})
+    if cache_prompt is not None:
+        b["cache_prompt"] = cache_prompt
+    return b
+
+
+def post(url, b):
+    return urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(b).encode(),
+                                  headers={"Content-Type": "application/json"})
+
+
+def streamed(url, messages, max_tokens, model, cache_prompt=False):
+    """(completion tokens, prompt tokens, time to the first chunk, first to last chunk, text) of one request."""
     t0 = time.perf_counter()
-    first = None
-    usage = {}
+    first = last = usage = None
     text = []
-    with urllib.request.urlopen(req, timeout=1200) as r:
+    with urllib.request.urlopen(post(url, body(messages, max_tokens, model, True, cache_prompt)), timeout=3600) as r:
         for raw in r:
-            line = raw.strip()
-            if not line.startswith(b"data:"):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
                 continue
-            payload = line[5:].strip()
-            if payload == b"[DONE]":
-                break
-            j = json.loads(payload)
-            usage = j.get("usage") or usage
-            ch = j.get("choices") or []
-            if ch and (ch[0].get("delta") or {}).get("content"):
-                text.append(ch[0]["delta"]["content"])
-                if first is None:
-                    first = time.perf_counter()
-    end = time.perf_counter()
-    return {"new": usage.get("completion_tokens", 0), "prompt_tokens": usage.get("prompt_tokens", 0),
-            "ttft": (first or end) - t0, "decode_s": end - (first or end), "text": "".join(text), "t0": t0,
-            "end": end}
+            ev = json.loads(line[5:])
+            if ev.get("usage"):
+                usage = ev["usage"]
+            for c in ev.get("choices") or []:
+                d = c.get("delta") or {}
+                piece = d.get("content") or d.get("reasoning_content") or d.get("reasoning")
+                if piece:
+                    now = time.perf_counter()
+                    first = now if first is None else first
+                    last = now
+                    text.append(piece)
+    toks = usage["completion_tokens"] if usage else 0
+    ptoks = usage["prompt_tokens"] if usage else 0
+    return toks, ptoks, (first - t0) if first else 0.0, (last - first) if first else 0.0, "".join(text)
 
 
-def run_batch(fn, jobs, conc):
-    """jobs: (key, args); every job through fn on `conc` threads.  Returns ({key: result}, wall seconds, errors)."""
-    q: queue.Queue = queue.Queue()
-    for j in jobs:
-        q.put(j)
-    out, errs = {}, []
-
-    def worker():
-        while True:
-            try:
-                key, args = q.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                out[key] = fn(*args)
-            except Exception as e:  # noqa: BLE001
-                errs.append(f"{key}: {e}")
-
+def whole(url, messages, max_tokens, model):
+    """One request without streaming, timed end to end: (seconds, prompt tokens)."""
     t0 = time.perf_counter()
-    ts = [threading.Thread(target=worker) for _ in range(conc)]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join()
-    wall = time.perf_counter() - t0
-    for e in errs[:5]:
-        print("error", e, file=sys.stderr)
-    return out, wall, len(errs)
+    with urllib.request.urlopen(post(url, body(messages, max_tokens, model, False, False)), timeout=3600) as r:
+        out = json.loads(r.read())
+    return time.perf_counter() - t0, out.get("usage", {}).get("prompt_tokens", 0)
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("sets", nargs="+")
-    ap.add_argument("--url", default="http://127.0.0.1:8080")
-    ap.add_argument("--model-name", default="m", help="the requests' model field")
-    ap.add_argument("--conc", type=int, default=1)
-    ap.add_argument("--temp", type=float, default=0.0)
-    ap.add_argument("--top-p", type=float, default=1.0)
-    ap.add_argument("--top-k", type=int, default=0)
-    ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--warm", type=int, default=1)
-    ap.add_argument("--max-new", type=int, default=256)
-    ap.add_argument("--warm-first", type=int, default=0, help="warm with a set's first N requests only (0: all)")
-    ap.add_argument("--tag", default="", help="timed questions start '[run TAG] ', warm ones '[warm TAG] '")
-    ap.add_argument("--json")
-    a = ap.parse_args(argv)
+def texts_file(path):
+    """Where every reply's text goes, a JSON line each (nowhere without a path)."""
+    return open(path, "w", encoding="utf-8") if path else contextlib.nullcontext()
 
-    sets = [(path, [json.loads(line)["question"] for line in open(path, encoding="utf-8") if line.strip()])
-            for path in a.sets]
-    jobs = [((si, qi), (q, a.seed + qi)) for si, (_, qs) in enumerate(sets) for qi, q in enumerate(qs)]
 
-    def tagged(js, word):
-        return [(k, (f"[{word} {a.tag}] " + q, seed)) for k, (q, seed) in js] if a.tag else js
+def questions(path, limit):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line)["question"] for line in f if line.strip()][:limit]
 
-    def fn(question, seed):
-        return chat_one(a.url, a.model_name, question, a.max_new, a.temp, a.top_p, a.top_k, seed)
 
-    if a.warm:
-        run_batch(fn, tagged([j for j in jobs if not a.warm_first or j[0][1] < a.warm_first], "warm"), a.conc)
-    jobs = tagged(jobs, "run")
-    res, wall, nerr = run_batch(fn, jobs, a.conc)
+def decode(a):
+    streamed(a.url, [{"role": "user", "content": "hi"}], 8, a.model)
+    with texts_file(a.texts) as texts:
+        tok = sec = 0.0
+        rates = []
+        qs = questions(a.prompts, a.limit)
+        for i, q in enumerate(qs):
+            t, p, ttft, dec, text = streamed(a.url, [{"role": "user", "content": q}], a.tokens, a.model)
+            rate = (t - 1) / dec if dec else 0.0
+            rates.append(rate)
+            print(f"[{i}] prompt_tokens {p}, {t} tok, ttft {ttft * 1000:.0f} ms, decode {dec:.2f} s = "
+                  f"{rate:.1f} tok/s | {text[:60]!r}", flush=True)
+            tok += t - 1
+            sec += dec
+            if texts:
+                texts.write(json.dumps({"i": i, "prompt_tokens": p, "tokens": t, "text": text}) + "\n")
+    rates.sort()
+    print(f"decode: {tok / sec:.1f} tok/s (p50 {rates[len(rates) // 2]:.1f}, {len(qs)} prompts, {a.tokens} tokens)")
 
-    def summary(keys):
-        rows = [res[k] for k in keys if k in res]
-        tok = sum(r["new"] - 1 for r in rows if r["new"] > 0)
-        dec = sum(r["decode_s"] for r in rows)
-        return {"n": len(rows), "tokens": sum(r["new"] for r in rows), "decode_tok_s": tok / dec if dec else 0,
-                "ttft_ms": 1000 * sum(r["ttft"] for r in rows) / max(1, len(rows)),
-                "prompt_tokens": sum(r["prompt_tokens"] for r in rows)}
 
-    report = {"url": a.url, "conc": a.conc, "temp": a.temp, "top_p": a.top_p, "top_k": a.top_k, "seed": a.seed,
-              "errors": nerr, "wall_s": wall, "sets": {}}
-    for si, (path, _) in enumerate(sets):
-        name = path.rsplit("/", 1)[-1].removesuffix(".jsonl")
-        report["sets"][name] = summary([k for k, _ in jobs if k[0] == si])
-    keys = [k for k, _ in jobs]
-    report["all"] = summary(keys)
-    report["all"]["throughput_tok_s"] = sum(res[k]["new"] for k in keys if k in res) / wall
-    for name, s in report["sets"].items():
-        print(f"{name:12s} {s['decode_tok_s']:7.1f} tok/s  ttft {s['ttft_ms']:6.1f} ms")
-    s = report["all"]
-    print(f"{'all':12s} {s['decode_tok_s']:7.1f} tok/s  throughput {s['throughput_tok_s']:7.1f} tok/s  "
-          f"wall {wall:.1f}s  errors {nerr}")
-    if a.json:
-        report["replies"] = [{"key": list(k), **{x: y for x, y in res[k].items() if x not in ("t0", "end")}}
-                             for k, _ in jobs if k in res]
-        with open(a.json, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=1)
-    return 0
+def prefill(a):
+    with open(a.file, encoding="utf-8", newline="") as f:
+        msg = f.read()
+    if a.head:
+        msg = msg.encode("utf-8")[:a.head].decode("utf-8", "ignore")
+    if a.parts:
+        msg = "\n\n".join(f"Part {i} of the record.\n\n{msg}" for i in range(1, a.parts + 1))
+    name = a.label or os.path.basename(a.file)
+    whole(a.url, [{"role": "user", "content": "hi"}], 2, a.model)
+    best = None
+    for i in range(3):
+        sec, p = whole(a.url, [{"role": "user", "content": f"Run {i} of {name}.\n{msg}"}], 1, a.model)
+        print(f"prefill run {i}: prompt_tokens {p}, {sec * 1000:.0f} ms = {p / sec:.0f} tok/s", flush=True)
+        best = sec if best is None else min(best, sec)
+    sbest = None
+    for i in range(3):
+        _, _, ttft, _, _ = streamed(a.url, [{"role": "user", "content": f"Stream run {i} of {name}.\n{msg}"}], 8,
+                                    a.model)
+        print(f"prefill stream run {i}: ttft {ttft * 1000:.0f} ms", flush=True)
+        sbest = ttft if sbest is None else min(sbest, ttft)
+    print(f"prefill: prompt_tokens {p}, best {best * 1000:.0f} ms = {p / best:.0f} tok/s (1 output token included); "
+          f"streamed ttft best {sbest * 1000:.0f} ms")
+
+
+def turns(a):
+    streamed(a.url, [{"role": "user", "content": "hi"}], 8, a.model, cache_prompt=None)
+    with texts_file(a.texts) as texts:
+        later = []
+        for i, q in enumerate(questions(a.prompts, a.limit)):
+            msgs = [{"role": "user", "content": q}]
+            for turn in range(len(FOLLOW_UPS) + 1):
+                t, p, ttft, _, text = streamed(a.url, msgs, a.tokens, a.model, cache_prompt=None)
+                print(f"[{i}.{turn}] prompt_tokens {p}, {t} tok, ttft {ttft * 1000:.0f} ms | {text[:50]!r}", flush=True)
+                if turn > 0:
+                    later.append(ttft * 1000)
+                if texts:
+                    line = {"i": i, "turn": turn, "prompt_tokens": p, "tokens": t, "text": text}
+                    texts.write(json.dumps(line) + "\n")
+                if turn < len(FOLLOW_UPS):
+                    msgs = msgs + [{"role": "assistant", "content": text},
+                                   {"role": "user", "content": FOLLOW_UPS[turn]}]
+    later.sort()
+    print(f"ttft turns 2-3: mean {sum(later) / len(later):.0f} ms, p50 {later[len(later) // 2]:.0f} ms, "
+          f"min {later[0]:.0f}, max {later[-1]:.0f} ({len(later)} turns)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("url", help="the server, e.g. http://127.0.0.1:8080")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    for mode in ("decode", "turns"):
+        p = sub.add_parser(mode)
+        p.add_argument("prompts", help='a set of {"question"} lines, e.g. bench/prompts/chat_short.jsonl')
+        p.add_argument("--limit", type=int, required=True, help="the set's first L questions")
+        p.add_argument("--tokens", type=int, required=True, help="tokens a reply (a turn)")
+        p.add_argument("--texts", help="every reply's text, a JSON line each")
+    p = sub.add_parser("prefill")
+    p.add_argument("file", help="the prompt, e.g. bench/prompts/prompt_6k.txt")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--head", type=int, help="only the file's first BYTES bytes")
+    g.add_argument("--parts", type=int, help="K copies of the file, each headed 'Part i of the record.'")
+    p.add_argument("--label", help="the name each request's first line gives the prompt (default: the file's)")
+    for p in sub.choices.values():
+        p.add_argument("--model", default="default", help="the model name to send (a server of one model ignores it)")
+    a = ap.parse_args()
+    a.url = a.url.rstrip("/")
+    {"decode": decode, "prefill": prefill, "turns": turns}[a.mode](a)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

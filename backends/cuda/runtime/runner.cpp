@@ -4,6 +4,7 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
@@ -681,6 +682,7 @@ void reset_state(flyx_seq* s, int anchor) {
   // history before it captured are captured again (restart_gen).  A session still at 0 with no failed call has run no
   // round since its last restart, so the graphs it holds (prewarm_round_graph's) were captured with no history.
   if (s->position > 0 || s->state_unknown()) ++s->restart_gen;
+  if (s->state_unknown()) s->failed_restart_gen = s->restart_gen;
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
@@ -934,9 +936,16 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // (fixed with the plan), or the shared buffers' (another session's plan may lay them out again, under prefill_mu),
     // read under the lock where it is free.  A pass that would wait for the lock begins its reads as one batch before
     // it waits, so that they run beside the wait.
-    std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
-    if (!p->owned_prefill_alloc) (void)lock.try_lock();
-    const bool layout_known = p->owned_prefill_alloc || lock.owns_lock();
+    // A bound plan's pass runs in its sequence's own row buffers where it keeps them (flyx_seq::bound_bufs), no wider
+    // than the sequence keeps room for on its bound decode layout.
+    const bool seq_bufs = p->bound && s->bound_bufs_bytes > 0;
+    if (p->bound && n > s->own.bound_pass_rows)
+      return fail("prefill: a pass of " + std::to_string(n) + " rows on the bound decode layout, past the " +
+                  std::to_string(s->own.bound_pass_rows) + " its sequence keeps room for");
+    const bool own_bufs = p->owned_prefill_alloc || seq_bufs;
+    std::unique_lock lock(m->prefill_mu, std::defer_lock);
+    if (!own_bufs) (void)lock.try_lock();
+    const bool layout_known = own_bufs || lock.owns_lock();
     std::vector<int> boundaries;
     if (layout_known && layer_major_rows_of(p) > 0 && n > layer_major_rows_of(p))
       boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
@@ -946,10 +955,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (!lock.owns_lock()) lock.lock();
     if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
-    if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
-        (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
+    if ((!own_bufs && n > s->pass_cap) || (own_bufs && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
       return fail("prefill chunk size out of range for the session's cache rings");
-    if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
+    if (p->pass_by_pass && !own_bufs && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
       return fail("prefill: the shared buffers are laid out for smaller sub-passes");
     s->kept_state = true;  // the pass writes the slots from here on, whatever becomes of it
     const int64_t prefill_end = int64_t(s->position) + int64_t(n);
@@ -965,7 +973,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       }
       paged::ensure_active_paged_kv(m, s, prefill_end, s->st, /*lock_prefill=*/false);
     }
-    RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
+    RowBufs* bufs = seq_bufs ? &s->bound_bufs : p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
     if (p->owned_prefill_in_pool) {
       if (!m->paged || !m->paged->owns_carried_prefill_in_arena(p->max_rows, p->owned_layer_major.sub_rows)) {
@@ -977,7 +985,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         m->paged->wait_evict_fences_for_range(s->st, at, at + p->owned_prefill_pool_bytes);
         CK(cudaMemsetAsync(p->owned_prefill_alloc, 0, p->owned_prefill_pool_bytes, s->st));
       }
-    } else if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    } else if (!own_bufs && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }
@@ -1111,6 +1119,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
           s->qsa_join();
         }
       } qsa_join{s};
+      paged::ExpertCacheTurn turn(m, s->st);
       forward(ps);
     }
     if (s->route_error) {
@@ -1280,6 +1289,7 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
     }
   };
 
+  int merge_rows = patches;  // the rows a merge block reads: the patches, then the rows the merge before it left
   for (const Block* blk : p->block) {
     if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
       x_floats = std::max(x_floats, size_t(N) * size_t(st->hidden));
@@ -1324,7 +1334,8 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
       note_lin(vf->w_fc2);
     } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
       const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
+      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (merge_rows / grp) : merge_rows;
+      merge_rows = out_r;
       const bool spatial =
           vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
       const int merged = spatial ? vm->in_hidden * grp : vm->in_hidden;
@@ -1463,7 +1474,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     // destruction runs strictly in order on both normal return and exceptions:
     //   1. join disk IO thread -> 2. sync & destroy CUDA streams -> 3. destroy CUDA events ->
     //   4. free disk_chunks / meta_host / disk_vec_buf / fallback / device guards -> 5. release prefill_mu.
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
 
     constexpr size_t kDiskChunkBytes = size_t(8) << 20;  // 8 MiB per host ring slot -> <= 16 MiB total pinned ring
     unsigned char* host_ring = nullptr;
@@ -1992,9 +2003,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         };
         head_norm(va->q_norm, 0);
         head_norm(va->k_norm, pw);
-        if (va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH)
-          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st,
-                         va->rope_mode == FLYX_VROPE_PAIRWISE_WH);
+        if (va->rope_mode != FLYX_VROPE_NONE)
+          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st, va->rope_mode);
         const float scale = 1.f / std::sqrt(float(va->hd));
         if (va->window > 0) {  // by window: the rows gathered into b2, attended into h, put back in their order in b2
           vision_permute_rows(b1, 3 * pw, d_win_order, cur_rows, 3 * pw, b2, 3 * pw, false, sg.st);
@@ -2148,7 +2158,7 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
     const int class_rows = stem.cls_token.present() ? 1 : 0;
     size_t workspace = 0;
     {
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       if (m->prefill_vmm_ptr || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
     const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
@@ -2393,7 +2403,7 @@ namespace {
 std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   std::vector<std::tuple<uint64_t, int, int, flyx_plan*>> order;  // rounds, kind, width
   {
-    std::lock_guard<std::mutex> lock(s->m->graph_mu);
+    const auto lock = lock_round_graphs(s->m);
     for (const auto& [plan, g] : s->m->round_graphs) {
       if (plan->adaptive() && !adaptive_graph::can_stop(s, plan)) continue;
       const int kind = plan->adaptive() ? 3 : plan->drafted_tree ? 2 : !plan->has_draft ? 1 : 0;
@@ -2458,7 +2468,8 @@ bool prewarm_round_graph(flyx_seq* s) {
       if (!instantiate(c, &exec)) continue;
       if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
       s->graph.emplace(r.key,
-                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen});
+                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen,
+                                            m->layout_gen.load(std::memory_order_relaxed)});
       s->graph_held += size.bytes;
       note_graph(s, size);
       say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
@@ -2555,7 +2566,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         // Under prefill_mu, as launch() maps them and seq_free's drain gives holds back: launch_serial_batch reaches
         // here with no other mapping, and the holds are the model's (PagedRuntime), not this sequence's.  No caller
         // holds prefill_mu here (launch released its own; the batch takes it later, after the expert page lock).
-        std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+        std::lock_guard plock(s->m->prefill_mu);
         paged::ensure_direct_kv_mapped(s->m, s, s->st, est_round_end);
       } else if (s->m->paged->plan_phase() == 1u) {
         paged::ensure_active_paged_kv(s->m, s, est_round_end, s->st, /*lock_prefill=*/true);
@@ -2568,7 +2579,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (!s->qsa_layers.empty()) {
       s->qsa_round_dirty = true;
       if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        std::lock_guard<std::mutex> prefill_lock(s->m->prefill_mu);
+        std::lock_guard prefill_lock(s->m->prefill_mu);
         release_qsa_stage(s->m);
       }
     }
@@ -2600,12 +2611,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
-    // since its capture (restart_gen) captures it again too, as a relayout of paged weights or K/V does.  The old
-    // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
-    // one's until they end.
+    // since its capture, with a publish since (graph_restarted), captures it again too, as a relayout of paged weights
+    // or K/V does.  The old graph goes once its launches are done: destroyed in flight, what it holds would stay the
+    // driver's beside the new one's until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
-         it->second.gather_gen != ggen || it->second.restart_gen != s->restart_gen ||
+         it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
          (it->second.expert_base_epoch &&
           it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)))) {
       if (it->second.used > s->read_no) sync_stream(s);
@@ -2657,7 +2668,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         } else if (instantiate(c, &exec)) {
           it = s->graph
                    .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
-                                                      s->restart_gen})
+                                                      s->restart_gen,
+                                                      s->m->layout_gen.load(std::memory_order_relaxed)})
                    .first;
           s->graph_held += size.bytes;
           note_graph(s, size);
@@ -2677,13 +2689,16 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
     }
-    if (it != s->graph.end()) {
-      CK(cudaGraphLaunch(it->second.exec, s->st));
-      it->second.used = s->seq_no + 1;
-      ++s->graph_stats.from_graph;
-    } else {
-      record();
-      ++s->graph_stats.without_graph;
+    {
+      paged::ExpertCacheTurn turn(s->m, s->st);
+      if (it != s->graph.end()) {
+        CK(cudaGraphLaunch(it->second.exec, s->st));
+        it->second.used = s->seq_no + 1;
+        ++s->graph_stats.from_graph;
+      } else {
+        record();
+        ++s->graph_stats.without_graph;
+      }
     }
     own_entry(s, 'R', ps.rows);
     if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
@@ -2716,7 +2731,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   const int64_t active_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(round_rows);
   if (s->m->paged && (s->m->paged->plan_phase() == 2u || s->m->paged->plan_phase() == 3u)) {
     try {
-      std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+      std::lock_guard plock(s->m->prefill_mu);
       paged::ensure_direct_kv_mapped(s->m, s, s->st, active_end);
     } catch (const std::exception& e) {
       return fail_exception(e, "launch: ");
@@ -2758,7 +2773,7 @@ namespace {
 // their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
 // model keeps no count of.
 int target_class(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end()) return 0;
   if (!it->second.target) {
@@ -2948,7 +2963,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i)
         if (!seqs[i]->qsa_layers.empty()) seqs[i]->qsa_round_dirty = true;
       if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        std::lock_guard<std::mutex> prefill_lock(m->prefill_mu);
+        std::lock_guard prefill_lock(m->prefill_mu);
         release_qsa_stage(m);
       }
     }
@@ -3025,14 +3040,20 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       drafted = run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    // A plain MoE model's rounds share one launch with experts off the device (batch_takes): on a layer with a live
+    // expert cache, what the round launches on the batch's stream follows the last other stream's turn, as a round
+    // alone does (submit_round), in turns of the round's own (paged::ExpertCacheTurn): its sequences' drafting and
+    // tokens ahead of the rows here, then the rows and what follows them.  The round graphs' books (graph_mu, before
+    // the cache's mutex in the lock order) and the capture, which launches nothing, are kept between the two.
     if (rows_only) {
+      paged::ExpertCacheTurn cache_turn(m, B.st);
       out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
       drafted = run_batch(bp, kBatchBefore);
     }
     const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it != B.graphs.end()) {
-      // A member restarted since its capture (restart_gen), or paged weights or K/V moved
+      // A member restarted since its capture with a publish since (graph_restarted), or paged weights or K/V moved
       // (gather_gen / expert_base_epoch):
       // drop and capture again, as submit_round does for solo rounds.  (A graph of rows alone: one made of other
       // kernels than these rows' too, BatchRounds::seq_kernels; its members are its holders.)
@@ -3040,7 +3061,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                    (it->second.expert_base_epoch &&
                     it->second.expert_base_epoch != m->expert_base_epoch.load(std::memory_order_relaxed)) ||
                    (rows_only && it->second.kernels != B.seq_kernels);
-      for (int i = 0; i < holders && !stale; ++i) stale = it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
+      for (int i = 0; i < holders && !stale; ++i)
+        stale = graph_restarted(seqs[ord[i]], it->second.restart_gen[i], it->second.layout_gen);
       if (stale) {
         bool synced = false;
         drop_batch_graph(B, it, &synced);
@@ -3084,6 +3106,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           cg.used = uint64_t(B.launched);
           cg.share = share;
           for (int i = 0; i < holders; ++i) cg.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          cg.layout_gen = m->layout_gen.load(std::memory_order_relaxed);
           cg.gather_gen = ggen;
           cg.expert_base_epoch = direct_expert_epoch;
           cg.drafted = drafted;
@@ -3100,21 +3123,24 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
       }
     }
-    if (it != B.graphs.end()) {
-      it->second.used = uint64_t(B.launched);
-      for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-      batch_fault(kBatchFaultRows);
-      CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
-    } else {
-      out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
-      batch_fault(kBatchFaultRows);
-      record();
-    }
-    out = true;
-    if (rows_only) {
-      run_batch(bp, kBatchAfter);
-      batch_fault(kBatchFaultOwn);
-      for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
+    {
+      paged::ExpertCacheTurn cache_turn(m, B.st);
+      if (it != B.graphs.end()) {
+        it->second.used = uint64_t(B.launched);
+        for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+        batch_fault(kBatchFaultRows);
+        CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
+      } else {
+        out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
+        batch_fault(kBatchFaultRows);
+        record();
+      }
+      out = true;
+      if (rows_only) {
+        run_batch(bp, kBatchAfter);
+        batch_fault(kBatchFaultOwn);
+        for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
+      }
     }
     if (it != B.graphs.end()) ++B.graphed;
     if (stack && stack->one_launch && !one_launch) ++B.by_sequence;
@@ -3315,7 +3341,7 @@ void shrink_to_kept(flyx_seq* s, int prev_pos) {
   sync_stream(s);
   if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
   if (shrink_paged) {
-    std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+    std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
     paged::trim_paged_kv_tail(s->m, s, keep_hi);
   }
 }
@@ -3336,7 +3362,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       reset_state(s, anchor);
       shrink_seq_demand_buffers(s, 0);
       if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
-        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
         paged::trim_paged_kv_tail(s->m, s, 0);
       }
       return int(pos == 0);
@@ -3552,6 +3578,15 @@ int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   out->max_rows = s->max_pass_rows;
   out->max_snap_lag = s->snap_lag();
   out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
+  // A prompt pass reads the bound decode layout's weights where its rounds do, and stages the pageable experts its rows
+  // route to into the group tables as they do (MoeRun::paged_experts): none where they run experts or dense layers on
+  // the CPU, stream dense layers through the decode dense ring (rounds alone), or keep pageable experts in a layer
+  // whose prompt GEMMs do not all read the tables (paged_pass_reads_tables).
+  std::shared_lock residency(s->m->residency_mu);
+  const flyx_bmodel* m = s->m;
+  const bool passes_read = !m->paged_any_cpu_decode && !m->paged_any_cpu_dense_decode &&
+                           !m->paged_streamed_dense_decode && !m->paged_pageable_pass_unread;
+  out->bound_rows = passes_read ? std::max(s->own.bound_pass_rows, 0) : 0;
   return 0;
 }
 
@@ -3694,6 +3729,7 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
         mix(uint64_t(g.ck));
         mix(uint64_t(g.C()));
         if (g.ssm) mix(0x53534d32ull);  // Mamba-2's state and window
+        if (g.updates > 1) mix(uint64_t(g.updates));  // a gated delta product's window: q | u keys | u values
         break;
       }
       case StatePart::sconv: {
@@ -4279,7 +4315,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       }
       if ((h.pos == 0 || prev_pos - h.pos >= 4096) && s->m->paged && s->m->paged->has_plan() &&
           !s->m->paged->executor().in_pass()) {
-        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
         paged::trim_paged_kv_tail(s->m, s, h.pos);
       }
     }

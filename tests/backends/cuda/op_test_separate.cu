@@ -368,6 +368,133 @@ void separate_nvfp4_exact_case(int R, int I) {
   }
 }
 
+// A round's cold experts copied on a side stream, then the down GEMM over the copies, a dependent launch right after
+// the wait for them, launched and from a captured graph as in a gathered round: every round gives the bits of the same
+// GEMM over the experts in place.  Each round first overwrites the copies' buffer, so the GEMM must read the copies
+// only after its wait for them: a read ahead of it gives stale bytes in a few rounds of many (expert_cache_cuda's
+// rounds with the cache off show it more often than this case).
+void copied_bank_after_its_copies_case(int dtype) {
+  constexpr int E = 16, K = 256, N = 1024, top_k = 8, kRepeats = 100;
+  const BlockLayout bl = blocks_layout(dtype);
+  seed("copied_bank_after_its_copies", dtype);
+  ExpertMat whole{};
+  whole.n_experts = E;
+  whole.N = N;
+  whole.blk = up_blocks(dtype, random_blocks(block_type(dtype), size_t(E) * N * (K / bl.values)), E * N);
+  whole.blk.q8 = true;
+  const size_t data = size_t(N) * (K / bl.values) * bl.stride;
+  const size_t scales = size_t(N) * (K / bl.values) * bl.scales * sizeof(uint16_t);
+  // One group of all the experts, in mapped host memory.
+  const size_t scales_at = checkpoint_align(E * data);
+  uint8_t* host = nullptr;
+  CK(cudaHostAlloc(&host, scales_at + E * scales, cudaHostAllocMapped));
+  CK(cudaMemcpy(host, whole.blk.data, E * data, cudaMemcpyDeviceToHost));
+  if (scales) CK(cudaMemcpy(host + scales_at, whole.blk.scales, E * scales, cudaMemcpyDeviceToHost));
+  void* mapped = nullptr;
+  CK(cudaHostGetDevicePointer(&mapped, host, 0));
+  const uint8_t** base = dev<const uint8_t*>(1);
+  CK(cudaMemcpy(base, &mapped, sizeof(mapped), cudaMemcpyHostToDevice));
+
+  std::vector<int> ids(static_cast<size_t>(top_k)), copied_ids(ids), slots(ids);
+  for (int p = 0; p < top_k; ++p) ids[size_t(p)] = (3 * p + 1) % E, copied_ids[size_t(p)] = E + p, slots[size_t(p)] = p;
+  auto on_device = [](const std::vector<int>& v) {
+    int* d = dev<int>(v.size());
+    CK(cudaMemcpy(d, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
+    return d;
+  };
+  int *d_ids = on_device(ids), *d_copied = on_device(copied_ids), *d_slots = on_device(slots);
+  const size_t copy_scales_at = checkpoint_align(top_k * data), copy_bytes = copy_scales_at + top_k * scales;
+  uint8_t* copies = dev<uint8_t>(copy_bytes);
+  ExpertMat bank = whole;
+  bank.n_experts = top_k;
+  bank.blk.rows = top_k * N;
+  bank.blk.data = copies;
+  if (scales) bank.blk.scales = reinterpret_cast<const uint16_t*>(copies + copy_scales_at);
+  GroupedGatherPlanes planes;
+  planes.group_experts = E;
+  auto plane = [&](size_t from, size_t to, size_t stride) {
+    const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
+    planes.plane[planes.count++] = {base, from, copies + to, stride, blocks};
+    planes.blocks += blocks;
+  };
+  plane(0, 0, data);
+  if (scales) plane(scales_at, copy_scales_at, scales);
+
+  MoeScratch sc{};
+  sc.chunk_rows = 1;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(top_k);
+  sc.tasks = dev<MoeTask>(64);
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(top_k) * K;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  sc.down_buf = dev<float>(size_t(top_k) * N);
+  float *act = up(randv(size_t(top_k) * K, 0.25)), *w = up(randv(size_t(top_k), 0.5)), *out = dev<float>(N);
+  moe_stage_q8(act, K, K, top_k, sc, false, 0);
+  CK(cudaDeviceSynchronize());
+
+  KernelOptions dependent = opts(TL);
+  dependent.pdl = true;
+  Launch L = TL;
+  L.round_rows = true;
+  L.opt = &dependent;
+  CK(cudaStreamCreateWithFlags(&L.st, cudaStreamNonBlocking));
+  cudaStream_t side = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr;
+  CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+  CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+  auto gemm = [&](const ExpertMat& mat, const int* eidx, BankRange range) {
+    moe_bank_down(act, K, mat, eidx, w, 1, top_k, N, K, out, N, false, &sc, L, nullptr, 0, {range, true}, nullptr,
+                  /*q8_ready=*/true);
+  };
+  gemm(whole, d_ids, BankRange{});
+  CK(cudaStreamSynchronize(L.st));
+  const Vec want = down(sc.down_buf, size_t(top_k) * N);
+  auto round = [&] {
+    CK(cudaMemsetAsync(copies, 0x5a, copy_bytes, L.st));
+    CK(cudaEventRecord(fork, L.st));
+    CK(cudaStreamWaitEvent(side, fork, 0));
+    gather_copy_grouped(planes, d_ids, d_slots, top_k, side);
+    CK(cudaEventRecord(join, side));
+    gemm(whole, d_copied, BankRange{0, E});  // (the resident experts' GEMM beside the copies: no pair is its)
+    CK(cudaStreamWaitEvent(L.st, join, 0));
+    gemm(bank, d_copied, BankRange{E, top_k});
+  };
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  CK(cudaStreamBeginCapture(L.st, cudaStreamCaptureModeThreadLocal));
+  round();
+  CK(cudaStreamEndCapture(L.st, &graph));
+  CK(cudaGraphInstantiate(&exec, graph, 0));
+  CK(cudaGraphDestroy(graph));
+  int eager = 0, replayed = 0;
+  for (int rep = 0; rep < kRepeats; ++rep)
+    for (const bool captured : {false, true}) {
+      CK(cudaMemsetAsync(sc.down_buf, 0x7f, size_t(top_k) * N * sizeof(float), L.st));
+      if (captured) CK(cudaGraphLaunch(exec, L.st));
+      else round();
+      CK(cudaStreamSynchronize(L.st));
+      (captured ? replayed : eager) += down(sc.down_buf, size_t(top_k) * N) != want;
+    }
+  std::printf("  %-4s %s: a GEMM right after its experts' copies, %d rounds: %d launched, %d replayed ones differ\n",
+              eager || replayed ? "FAIL" : "ok", block_type(dtype).name, kRepeats, eager, replayed);
+  g_fail += eager || replayed;
+  CK(cudaGraphExecDestroy(exec));
+  CK(cudaEventDestroy(join));
+  CK(cudaEventDestroy(fork));
+  CK(cudaStreamDestroy(side));
+  CK(cudaStreamDestroy(L.st));
+  CK(cudaFreeHost(host));
+  for (void* p : std::initializer_list<void*>{const_cast<uint8_t*>(whole.blk.data), const_cast<uint16_t*>(whole.blk.scales),
+                                              base, d_ids, d_copied, d_slots, copies, sc.pairs, sc.tasks, sc.n_tasks,
+                                              sc.q8_a, sc.q8_d, sc.q8_s, sc.down_buf, act, w, out})
+    if (p) CK(cudaFree(p));
+}
+
 // A paged layer of separately stored experts (paged_gather.h): groups of 3 experts (the last one of 2), each
 // group's object holding its experts' gate, up and down planes; group 0 in VRAM, groups 1 and 2 in mapped pinned host
 // memory, read in place through the group table by the direct round and copied into the gather scratch by the
@@ -1294,6 +1421,7 @@ void test_moe_separate_gate_up() {
   separate_paged_gather_case(FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, true);
   separate_paged_gather_case(FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0);
   separate_paged_gather_case(FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_Q4_K);
+  copied_bank_after_its_copies_case(FLYX_DT_GGML_Q8_0);
 }
 
 }  // namespace flyx::optest

@@ -15,7 +15,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include "core/exec/committed_sessions.h"
@@ -38,6 +37,8 @@
 #include "core/plan/plans.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/key_set.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/step_work.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -111,6 +112,10 @@ struct EngineOptions {
   int verbose = 0;
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
+  // The widest prompt pass every session keeps room for on its bound decode layout, so that a prompt no wider runs
+  // there with nothing published (flyx_seq_layout::bound_pass_rows): -1 the load prices it
+  // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
+  int bound_pass_rows = -1;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
   // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: resolved from interfaces::Model::default_kv_format()
@@ -198,6 +203,9 @@ struct EngineOptions {
   // FLYX_DECODE_STREAM=all: every dense layer streamed in decode, whatever fits (the tests' way to run streamed rounds
   // on models the device holds whole).
   bool decode_stream_all = false;
+  // FLYX_DECODE_EXPERTS: the most experts of a layer a decode layout keeps on the device (-1: what the budget holds).
+  // It measures a smaller card's decode on a larger one, and lets the tests read cold experts on models that fit.
+  int decode_experts = -1;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
@@ -439,6 +447,9 @@ class Engine {
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
+  // The plan of prompt passes on a session's bound decode layout wider than the load's own, up to the rows every
+  // session keeps room for (Plans::bound); null: none.
+  flyx_plan* bound_prefill_plan() const { return plans_.bound; }
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
@@ -475,9 +486,13 @@ class Engine {
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
-  bool ingest_router_hits(bool is_decode, bool mid_decode = false);
+  // A prompt's routes (is_decode false) also measure the share of experts its `prompt_rows` rows touched.
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int prompt_rows = 0);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
+  // The planner's caches of decode layouts and the one kept for a heat past its own (KeptDecodeRent), as tests read
+  // them between requests.
+  const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate
@@ -671,6 +686,13 @@ class Engine {
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
+  // A session's layout at `ctx` tokens: its K/V reads (kv_config_) and the room it keeps for prompt passes on its bound
+  // decode layout (kept_bound_pass_rows_).
+  flyx_seq_layout context_layout(int ctx) const {
+    flyx_seq_layout layout = kv_config_.layout(ctx);
+    layout.bound_pass_rows = kept_bound_pass_rows_;
+    return layout;
+  }
   // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.
   bool take_context(int ctx, std::string* err);
   // Keep the context where `check` passes it.  Short of memory, --ctx N refuses the load and --ctx max takes the
@@ -682,6 +704,20 @@ class Engine {
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
                                        const SessionChange& change = {});
+  // The widest prompt pass every session keeps room for on its bound decode layout, from the load's decode layout
+  // `decode` (solved with none kept) and its rates: each width from two rounds' rows doubled up to one pass of the
+  // load, its sessions' bytes (seq_size), the decode layout solved with that much less device memory, never with less
+  // than the full-context sessions the load holds without it need (plan::BoundPassSessionPromise), and what a prompt of
+  // that width saves on it (plan::bound_pass_saving_ms, its own layout's publishes at the time solving it takes before
+  // any has run, the median of three: plan::publish_from_solves_ms, with the granules that layout maps past the decode
+  // layout's: plan::own_layout_vmm_ms); the widest whose prompt pays for its room over a conversation's decoded tokens,
+  // a token priced at the round decoding runs (plan::decoded_token_price, plan::choose_bound_pass_rows,
+  // DecodeLayoutAmortization::bound_pass_tokens).  0: none.  Under resource_plan_mu().
+  int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
+                             int64_t post_ctx);
+  // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded
+  // layout and its bills), the plan of passes wider than the shared buffers lowered.  False: refused, nothing kept.
+  bool keep_bound_pass_rows(int rows, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
@@ -692,22 +728,26 @@ class Engine {
   bool load_backend(std::string* err);
   // The round prices of the lowered plans (prices_), timed on a host backend (spec::time_rounds).
   bool time_load_rounds(std::string* err);
-  // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass);
+  // The same for CUDA from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, no calibration pass), the
+  // layers of the published layout's expert cache priced as plan::price_decode_round prices them (cache_layers);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
   void seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest);
   // A decode layout's round prices at a context of `context` tokens (seed_unified_round_costs'): plans_.rounds' in
-  // order, then each lookup width's.
+  // order, then each lookup width's.  `cache_layers`: the layers whose rounds bring the experts they miss to the device
+  // (plan::DecodeRoundModel::cache_layers).
   struct LayoutRoundPrices {
     std::vector<double> ms, lookup_ms;
   };
   LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                        const interfaces::ResourceManifest& manifest, int context) const;
+                                        const interfaces::ResourceManifest& manifest, int context,
+                                        const std::vector<int>& cache_layers) const;
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
   void install_round_prices(const LayoutRoundPrices& p);
   // The tokens a millisecond the best of plans_' rounds gives at round prices `ms`: plain decoding's one token, a
   // drafter's chain SpecController::layout_tokens (a tree is rated as none).
   double layout_rate(const std::vector<double>& ms) const;
   void refresh_cold_layer_caps();
+  void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
   // sequence must leave the device.
@@ -751,10 +791,12 @@ class Engine {
   // at load and by choose_draft_layout under resource_plan_mu(), read by any work batch), whether the two layouts
   // differ (else the share stays 1) and each one's round prices and move to the other (plan::layout_move_ms), [0] in
   // host memory and [1] held, what the load's decode solve took (a move solves the other layout), the rental between
-  // them and the decoded tokens it last weighed.
+  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as,
+  // priced again beside the one entered once that one is published (seed_unified_round_costs).
   struct DraftLayout {
     LayoutRoundPrices prices;
     double move_ms = 0.0;
+    plan::UnifiedPlan plan;  // (the layout not entered's)
   };
   std::atomic<double> draft_share_{1.0};
   bool draft_layouts_apart_ = false;
@@ -767,6 +809,10 @@ class Engine {
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   exec::PlacementOptions placement_;        // the backend options the planner follows
+  // RuntimeStateSnapshot::expert_cache: the backend's flyx_expert_cache_stats::enabled, and once the experts are packed,
+  // whether it names a layer (expert_cache_layers_).
+  bool expert_cache_ = false;
+  std::vector<plan::RuntimeStateSnapshot::ExpertCacheLayer> expert_cache_layers_;
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
@@ -774,6 +820,9 @@ class Engine {
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
+  // The widest prompt pass a sequence's workspace holds on the bound decode layout, as seq_limits last reported it
+  // (pass_limits): the decode plans' pageable expert stage covers its routed groups (WorkBatch::bound_pass_rows).
+  mutable std::atomic<int> bound_pass_rows_{0};
   mutable std::atomic<uint64_t> decode_state_epoch_{1};
   exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
   mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()
@@ -785,6 +834,9 @@ class Engine {
   mutable vision::VisionCache vision_cache_;
   // Resolved once after model defaults, before backend open (kv_read_config.h).
   exec::KvReadConfig kv_config_;
+  // The rows every session keeps room for prompt passes on its bound decode layout (flyx_seq_layout::bound_pass_rows):
+  // the options' from the load's start, a priced width once kept (keep_bound_pass_rows); every context keeps it.
+  int kept_bound_pass_rows_ = 0;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
@@ -824,9 +876,9 @@ class Engine {
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
-  std::unordered_set<uint64_t> session_pinned_keys_;
-  std::unordered_set<uint64_t> decode_off_gpu_keys_;
-  std::unordered_set<uint64_t> session_resident_keys_;
+  plan::KeySet session_pinned_keys_;
+  plan::KeySet decode_off_gpu_keys_;
+  plan::KeySet session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
@@ -839,6 +891,8 @@ class Engine {
   std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
   plan::SpeedFeedbackQueue speed_feedback_;
   plan::ExpertHeatTable expert_heat_;
+  exec::PublishOverhead publish_overhead_;  // every request's loop learns a swap's price from the ones before it
+  plan::PromptTouchTable prompt_touch_;  // what prompt manifests bill their passes' expert reads at
   std::map<int, int> phys_to_first_visit_;
   std::map<int, int> phys_expert_count_;
   plan::RouterHits read_router_hits(bool commit);

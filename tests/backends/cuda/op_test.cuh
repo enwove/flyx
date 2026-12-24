@@ -35,6 +35,47 @@ bool windows_hosts_gpu();
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).
 inline std::mt19937 rng;
+
+// cuda_op_test --bits FILE: every buffer a test copies back from the device, which is how every output reaches the
+// check, is hashed (FNV-1a 64) into FILE as "<seed key> #<n> <hash>", n counting the copies since the test's seed().
+// A change that must leave existing kernels' bits alone (a template's new parameter, a launcher's new mode) shows it
+// with equal files from the tree before and after, on one GPU and build configuration (tools/compare_bits.py).
+inline FILE* g_bits = nullptr;
+inline std::string g_bits_key = "(before the first seed)";
+inline int g_bits_copies = 0;
+inline void record_bits(const void* p, size_t bytes) {
+  if (!g_bits) return;
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const unsigned char*>(p)[i]) * 1099511628211ull;
+  std::fprintf(g_bits, "%s #%d %016llx\n", g_bits_key.c_str(), g_bits_copies++, static_cast<unsigned long long>(h));
+}
+// The copy's destination is host memory (cudaMemcpyDefault names no direction).
+inline bool to_host(void* dst, cudaMemcpyKind kind) {
+  if (kind == cudaMemcpyDeviceToHost) return true;
+  if (kind != cudaMemcpyDefault) return false;
+  cudaPointerAttributes a{};
+  if (cudaPointerGetAttributes(&a, dst) != cudaSuccess) {
+    cudaGetLastError();  // an unregistered host pointer, on older runtimes
+    return true;
+  }
+  return a.type == cudaMemoryTypeHost || a.type == cudaMemoryTypeUnregistered;
+}
+inline cudaError_t copy_recorded(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+  const cudaError_t e = cudaMemcpy(dst, src, bytes, kind);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) record_bits(dst, bytes);
+  return e;
+}
+inline cudaError_t copy_async_recorded(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind,
+                                       cudaStream_t stream = 0) {
+  const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, stream);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) {
+    const cudaError_t s = cudaStreamSynchronize(stream);  // the bytes are there once the copy is
+    if (s != cudaSuccess) return s;
+    record_bits(dst, bytes);
+  }
+  return e;
+}
+
 template <class... A>
 inline void seed(const char* test, A... params) {
   std::string key = test;
@@ -43,7 +84,18 @@ inline void seed(const char* test, A... params) {
   uint32_t h = 2166136261u;
   for (const unsigned char c : key) h = (h ^ c) * 16777619u;
   rng.seed(h);
+  g_bits_key = key;
+  g_bits_copies = 0;
 }
+
+}  // namespace flyx::optest
+
+// Every device-to-host copy in the tests goes through the recording copies (--bits), the tests' own calls included:
+// defined after the wrappers, whose own calls are the runtime's.
+#define cudaMemcpy(...) ::flyx::optest::copy_recorded(__VA_ARGS__)
+#define cudaMemcpyAsync(...) ::flyx::optest::copy_async_recorded(__VA_ARGS__)
+
+namespace flyx::optest {
 
 #define CK(x)                                                                          \
   do {                                                                                 \
@@ -532,6 +584,8 @@ void test_moe_lora();
 void test_grouped_conv();
 void test_fp4();
 void sweep_hybrid_split();
+void test_expert_cache();
+void sweep_expert_cache();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_dense_cpu_mlp_exact();  // op_test_hybrid.cu
 void test_penalize();
@@ -581,5 +635,33 @@ void test_gpt_oss();
 void test_gemma4();
 void test_nemotron_h();
 void test_prefill_shapes();  // op_test_prefill_shapes.cu
+
+// ABI 142 (NemoChonk), shard nemochonk: one section a family, its tests in its own file, each unit adding inside its
+// section alone.
+// ---- ABI 142: HC READ/WRITE (op_test_nemochonk_wr.cu) ----
+void test_hc_read_write();
+// ---- ABI 142: GDP (op_test_nemochonk_gdp.cu) ----
+void test_gdp_recur();
+void test_gdp_round();
+void test_gdp_tree_fold();
+void test_gdp_gated_norm();
+void test_gdp_gated_norm_fours();
+void test_gdp_prefill();
+void test_gdp_chunk_extreme();
+// ---- ABI 142: DSA (op_test_nemochonk_dsa.cu) ----
+void test_attention_mqa256();
+void test_dsa_index();
+void test_dsa_select();
+void test_dsa_attention();
+void test_dsa_context();
+// ---- ABI 142: RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
+void test_linear_f32_act();
+void test_moe_route_logit_bias();
+void test_relu2();
+void test_mlp_relu2();
+void test_relu2_experts();
+void test_pass_gather();
+void test_moe_latent();
+// ---- end of ABI 142 ----
 
 }  // namespace flyx::optest

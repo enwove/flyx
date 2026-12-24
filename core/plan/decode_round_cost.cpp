@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/interfaces/op_sizing.h"
 #include "core/plan/pageable_stage.h"
@@ -19,16 +21,126 @@ using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::StepKind;
 
-struct LayerExperts {
-  int total = 0;            // routed experts the layer's groups hold
-  double prior_sum = 0.0;   // the model's routing prior over them (0: none)
-};
-
 bool is_dense(ObjectKind k) {
   return k == ObjectKind::dense_weights || k == ObjectKind::embed_weights || k == ObjectKind::head_weights;
 }
 
+// The manifest's routed-expert groups as the rounds route to them: a group's share of its layer's routes, and whether
+// a live expert cache serves its layer.
+class RoutedShares {
+ public:
+  explicit RoutedShares(const DecodeRoundModel& model) : model_(model), shares_(*model.manifest, model.heat) {}
+  int total(int layer) const { return shares_.total(layer); }
+  double share(const ResourceObject& o) const { return shares_.share(o); }
+  // A layer whose rounds bring the experts they route to onto the device (cache_layers), with neither heat nor a prior
+  // to say which: its routed experts read from device memory.
+  bool cache_serves(const ResourceObject& o) const {
+    const int p = o.owner.index;
+    return model_.cache_layers && !(model_.heat && model_.heat->has_signal(p)) && !shares_.has_prior(p) &&
+           std::find(model_.cache_layers->begin(), model_.cache_layers->end(), p) != model_.cache_layers->end();
+  }
+
+ private:
+  const DecodeRoundModel& model_;
+  ExpertGroupShares shares_;
+};
+
+// One MoE call's reads of its layer's routed experts, group by group, by where the placement keeps each.
+struct RoutedReads {
+  double hot_b = 0.0;           // from device memory: held, served by the expert cache, or staged first
+  double pinned_b = 0.0;        // read in place from pinned host memory
+  double pinned_experts = 0.0;  // ... the experts those are
+  double staged_ms = 0.0;       // pageable groups: each copied whole, with its staging launch, in a call that hits it
+  double cpu_b = 0.0;           // run on the CPU (ObjectLocation::host_compute)
+  double cpu_experts = 0.0;
+  double cpu_share = 0.0;
+  int cpu_layer = -1;
+  double share_sum = 0.0;
+};
+
+// What a group adds to a call of `rows` rows, each routing to top_k of the layer's experts: a group whose share of the
+// routes is s is touched by a row with p = top_k s / experts and by the call with 1 - (1 - p)^rows, so only its
+// distinct touched bytes (returned) are read.  `cold`: those are off the device.
+double add_routed_group(RoutedReads& rr, const DecodeRoundModel& model, const RoutedShares& shares,
+                        const ResourceObject& o, double full_b, int rows, int top_k, bool* cold) {
+  const size_t id = size_t(o.id);
+  const WalkPlan* wp = model.walk;
+  const Keep keep = wp && id < wp->keep.size() ? wp->keep[id] : Keep::resident;
+  const bool on_cpu =
+      model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
+  const int ec = std::max<int>(int(o.expert_count), 1);
+  const double sh = std::clamp(shares.share(o), 0.0, 1.0);
+  const double p_row = std::clamp(double(top_k) * sh / double(ec), 0.0, 1.0);
+  const double q = 1.0 - std::pow(1.0 - p_row, double(rows));
+  const double distinct = full_b * q;
+  rr.share_sum += sh;
+  *cold = false;
+  if (shares.cache_serves(o)) {
+    rr.hot_b += distinct;
+  } else if (on_cpu) {
+    rr.cpu_b += distinct;
+    rr.cpu_experts += double(ec) * q;
+    rr.cpu_share += sh;
+    rr.cpu_layer = o.owner.index;
+    *cold = true;
+  } else if (keep == Keep::host_read && wp && pageable_host_read(*wp, id)) {
+    // A pageable group is copied whole once per call it is hit, then read from HBM with the hot ones.
+    const double hit = 1.0 - std::pow(1.0 - sh, double(rows) * double(top_k));
+    const double copy_ms = model.speeds->pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
+    rr.staged_ms += hit * (copy_ms + kExpertPageableLaunchMs);
+    rr.hot_b += distinct;
+    *cold = true;
+  } else if (keep == Keep::host_read) {
+    rr.pinned_b += distinct;
+    rr.pinned_experts += double(ec) * q;
+    *cold = true;
+  } else {
+    rr.hot_b += distinct;
+  }
+  return distinct;
+}
+
 }  // namespace
+
+ExpertGroupShares::ExpertGroupShares(const interfaces::ResourceManifest& manifest, const ExpertHeatTable* heat)
+    : heat_(heat) {
+  for (const ResourceObject& o : manifest.objects) {
+    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
+    Layer& l = layers_[o.owner.index];
+    l.total += o.expert_count > 0 ? int(o.expert_count) : 1;
+    if (o.prior_heat > 0.0) l.prior_sum += o.prior_heat;
+  }
+}
+
+int ExpertGroupShares::total(int layer) const {
+  const auto it = layers_.find(layer);
+  return it != layers_.end() ? it->second.total : 0;
+}
+
+bool ExpertGroupShares::has_prior(int layer) const {
+  const auto it = layers_.find(layer);
+  return it != layers_.end() && it->second.prior_sum > 0.0;
+}
+
+double ExpertGroupShares::share(const ResourceObject& o) const {
+  const int p = o.owner.index;
+  const auto it = layers_.find(p);
+  const int tot = it != layers_.end() ? std::max(it->second.total, 1) : 1;
+  const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+  if (heat_ && heat_->has_signal(p)) return heat_->heat_share(p, int(o.expert_first), cnt, tot);
+  if (it != layers_.end() && it->second.prior_sum > 0.0) return std::max(0.0, o.prior_heat) / it->second.prior_sum;
+  return double(cnt) / double(tot);
+}
+
+int tree_routed_top_k(const interfaces::ModuleNode* tree, int physical_layer) {
+  if (!tree || physical_layer < 0) return 0;
+  // A MoE node's children are its experts: no other MoE below it.
+  if (tree->kind == interfaces::ModuleKind::moe)
+    return tree->physical_layer == physical_layer ? std::max(tree->dims.top_k, 0) : 0;
+  for (const interfaces::ModuleNode& child : tree->children)
+    if (const int k = tree_routed_top_k(&child, physical_layer); k > 0) return k;
+  return 0;
+}
 
 DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx) {
   DecodeRoundPrice out;
@@ -39,24 +151,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   const int r = std::max(rows, 1);
   const int64_t c = std::max<int64_t>(ctx, 1);
 
-  std::unordered_map<int, LayerExperts> layers;
-  for (const ResourceObject& o : m.objects) {
-    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) continue;
-    LayerExperts& le = layers[o.owner.index];
-    le.total += o.expert_count > 0 ? int(o.expert_count) : 1;
-    if (o.prior_heat > 0.0) le.prior_sum += o.prior_heat;
-  }
-  // A group's share of its layer's routes: measured heat, else the model's prior, else its experts' count (the
-  // planner's share_of).
-  const auto share_of = [&](const ResourceObject& o) -> double {
-    const int p = o.owner.index;
-    const auto it = layers.find(p);
-    const int tot = it != layers.end() ? std::max(it->second.total, 1) : 1;
-    const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
-    if (model.heat && model.heat->has_signal(p)) return model.heat->heat_share(p, int(o.expert_first), cnt, tot);
-    if (it != layers.end() && it->second.prior_sum > 0.0) return std::max(0.0, o.prior_heat) / it->second.prior_sum;
-    return double(cnt) / double(tot);
-  };
+  const RoutedShares shares(model);
   const auto keep_of = [&](size_t id) { return wp && id < wp->keep.size() ? wp->keep[id] : Keep::resident; };
   const auto on_cpu = [&](size_t id) {
     return model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
@@ -93,9 +188,8 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
 
     // Routed experts: the estimate counts the uniform touch share of every group; the round reads each group's
     // distinct touched bytes by its share, wherever the group lives.
-    double moe_uses = 0.0, hot_b = 0.0, cold_cpu_b = 0.0, cold_cpu_experts = 0.0, pinned_b = 0.0;
-    double share_sum = 0.0, cold_cpu_share = 0.0, staged_ms = 0.0;
-    int cpu_layer = -1;
+    double moe_uses = 0.0;
+    RoutedReads rr;
     double dense_host_b = 0.0, kv_uses = 0.0, kv_host_pinned = 0.0, kv_host_pageable = 0.0;
     std::vector<const ResourceObject*> dense_off;  // streamed, or its MLP on the CPU
     double dense_layer_b = 0.0;                    // the step's dense layer weights, wherever they live
@@ -106,34 +200,12 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       const Keep keep = keep_of(id);
       if (o.kind == ObjectKind::dense_weights) dense_layer_b += double(o.bytes);
       if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
-        const double full_b = double(u.bytes > 0 ? u.bytes : o.bytes);
         moe_uses += double(u.bytes);
-        const int ec = std::max<int>(int(o.expert_count), 1);
-        const double sh = std::clamp(share_of(o), 0.0, 1.0);
-        const double p_row = std::clamp(double(top_k) * sh / double(ec), 0.0, 1.0);
-        const double q = 1.0 - std::pow(1.0 - p_row, double(r));
-        const double distinct = full_b * q;
-        share_sum += sh;
+        bool cold = false;
+        const double distinct =
+            add_routed_group(rr, model, shares, o, double(u.bytes > 0 ? u.bytes : o.bytes), r, top_k, &cold);
         out.expert_bytes += distinct;
-        if (on_cpu(id)) {
-          cold_cpu_b += distinct;
-          cold_cpu_experts += double(ec) * q;
-          cold_cpu_share += sh;
-          cpu_layer = o.owner.index;
-          out.cold_expert_bytes += distinct;
-        } else if (keep == Keep::host_read && wp && pageable_host_read(*wp, id)) {
-          // A pageable group is copied whole once per round it is hit, then read from HBM with the hot ones.
-          const double hit = 1.0 - std::pow(1.0 - sh, double(r) * double(top_k));
-          const double copy_ms = sp.pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
-          staged_ms += hit * (copy_ms + kExpertPageableLaunchMs);
-          hot_b += distinct;
-          out.cold_expert_bytes += distinct;
-        } else if (keep == Keep::host_read) {
-          pinned_b += distinct;
-          out.cold_expert_bytes += distinct;
-        } else {
-          hot_b += distinct;
-        }
+        if (cold) out.cold_expert_bytes += distinct;
       } else if (o.kind == ObjectKind::dense_weights && (keep == Keep::streamed || (on_cpu(id) && cpu_fit(o)))) {
         dense_off.push_back(&o);
       } else if (is_dense(o.kind) && keep == Keep::host_read) {
@@ -160,24 +232,24 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     }
     w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - kv_pinned_b - kv_pageable_b);
 
-    double step_ms = staged_ms, extra_ms = staged_ms;
+    double step_ms = rr.staged_ms, extra_ms = rr.staged_ms;
     if (w.moe_n_experts > 0 && moe_uses > 0.0) {
       const double uniform =
           moe_uses * interfaces::op_sizing::expected_expert_touch_share(r, w.moe_top_k, w.moe_n_experts);
-      w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - uniform) + hot_b;
+      w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - uniform) + rr.hot_b;
     }
     w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - dense_host_b);
-    if (cold_cpu_b > 0.0 && cold_cpu_experts > 0.0) {
-      const double cold_frac = share_sum > 0.0 ? std::clamp(cold_cpu_share / share_sum, 0.0, 1.0) : 0.0;
+    if (rr.cpu_b > 0.0 && rr.cpu_experts > 0.0) {
+      const double cold_frac = rr.share_sum > 0.0 ? std::clamp(rr.cpu_share / rr.share_sum, 0.0, 1.0) : 0.0;
       const double cold_routes = double(r) * double(top_k) * cold_frac;
       const double cold_flops = cold_routes * fpr;
       const double hot_gpu_ms =
-          std::max(hot_b / hbm_rate, double(r) * double(top_k) * (1.0 - cold_frac) * fpr / gemm_rate);
+          std::max(rr.hot_b / hbm_rate, double(r) * double(top_k) * (1.0 - cold_frac) * fpr / gemm_rate);
       flyx_cold_split policy{};
-      if (wp && cpu_layer >= 0 && size_t(cpu_layer) < wp->cold_splits.size())
-        policy = wp->cold_splits[size_t(cpu_layer)];
-      if (!policy.gpu_read_ns) policy = sp.cold_split_costs(cold_cpu_b / cold_cpu_experts, fpr, w.moe_hidden);
-      const double mixed = HardwareSpeeds::expected_split_ms(policy, r, top_k, cold_cpu_experts, cold_routes, hot_gpu_ms);
+      if (wp && rr.cpu_layer >= 0 && size_t(rr.cpu_layer) < wp->cold_splits.size())
+        policy = wp->cold_splits[size_t(rr.cpu_layer)];
+      if (!policy.gpu_read_ns) policy = sp.cold_split_costs(rr.cpu_b / rr.cpu_experts, fpr, w.moe_hidden);
+      const double mixed = HardwareSpeeds::expected_split_ms(policy, r, top_k, rr.cpu_experts, cold_routes, hot_gpu_ms);
       // The split's expected time already holds the hot GPU experts beside the CPU branch: only what it adds past
       // them is the cold experts' (the planner's split_extra_ms); without a split policy the roofline takes them.
       if (std::isfinite(mixed)) {
@@ -185,7 +257,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         step_ms += add;
         extra_ms += add;
       } else {
-        w.cold_weight_bytes += cold_cpu_b;
+        w.cold_weight_bytes += rr.cpu_b;
       }
       w.cold_flops += cold_flops;
       w.compute_flops = std::max(w.attn_flops, w.compute_flops - cold_flops);
@@ -220,9 +292,9 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       step_ms += add;
       extra_ms += add;
     }
-    if (pinned_b > 0.0) {
-      const double experts = w.moe_expert_bytes_one > 0.0 ? pinned_b / w.moe_expert_bytes_one : 1.0;
-      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, pinned_b, /*cold_flops=*/0.0, experts,
+    if (rr.pinned_b > 0.0) {
+      const double experts = w.moe_expert_bytes_one > 0.0 ? rr.pinned_b / w.moe_expert_bytes_one : 1.0;
+      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0, experts,
                                                   /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
       const double add = std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
       step_ms += add;
@@ -237,7 +309,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     total += step_ms;
     gpu_only += step_ms - extra_ms;
     piece.serial_ms = step_ms;
-    piece.holds_link = dense_host_b + pinned_b > 0.0;
+    piece.holds_link = dense_host_b + rr.pinned_b > 0.0;
     ring.push_back(piece);
   }
   if (off_gpu)
@@ -255,8 +327,61 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
   const WalkPlan* wp = model.walk;
   const double hbm_rate = sp.gpu_hbm_bytes_per_ms;
   const double mapped_rate = DenseRates::of(sp).mapped_bytes_per_ms;
+  std::unordered_set<int> target_layers;  // the layers a layer step reads
+  for (const interfaces::ResourceStep& st : m.steps)
+    if (st.kind == StepKind::layer) target_layers.insert(st.physical_layer);
+  const auto own_expert = [&](const ResourceObject& o) {
+    return o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer &&
+           !target_layers.count(o.owner.index);
+  };
+
+  // A drafter's own routed experts, layer by layer: what one draft step reads of the groups its draft round reads.
+  std::map<int, std::vector<const interfaces::StepUse*>> own;
+  int step_rows = 1;
+  for (const interfaces::ResourceStep& st : m.steps) {
+    if (st.kind != StepKind::drafter_round) continue;
+    step_rows = std::max(st.rows, 1);
+    for (const auto& u : st.uses)
+      if (u.object >= 0 && size_t(u.object) < m.objects.size() && own_expert(m.objects[size_t(u.object)]))
+        own[m.objects[size_t(u.object)].owner.index].push_back(&u);
+  }
+  const RoutedShares shares(model);
+  for (const auto& [layer, uses] : own) {
+    int top_k = tree_routed_top_k(model.tree, layer);
+    if (top_k <= 0) {  // the top_k whose touch at the step's rows is what the round's in-place reads state
+      double full = 0.0, read = 0.0;
+      for (const interfaces::StepUse* u : uses) {
+        full += double(u->bytes);
+        read += double(u->read_in_place_bytes > 0 ? u->read_in_place_bytes : u->bytes);
+      }
+      const int experts = std::max(shares.total(layer), 1);
+      const double touched = full > 0.0 ? std::clamp(read / full, 0.0, 1.0) : 1.0;
+      const double per_row = 1.0 - std::pow(1.0 - touched, 1.0 / double(step_rows));
+      top_k = std::clamp(int(std::llround(double(experts) * per_row)), 1, experts);
+    }
+    RoutedReads rr;
+    for (const interfaces::StepUse* u : uses) {
+      const ResourceObject& o = m.objects[size_t(u->object)];
+      bool cold = false;
+      (void)add_routed_group(rr, model, shares, o, double(u->bytes > 0 ? u->bytes : o.bytes), step_rows, top_k, &cold);
+      out.bytes += double(o.bytes);
+    }
+    // The CPU runs no drafter's experts: any it was given are read in place as pinned ones.
+    double ms = rr.hot_b / hbm_rate + rr.staged_ms;
+    const double in_place_b = rr.pinned_b + rr.cpu_b;
+    if (in_place_b > 0.0) {
+      const ColdMoeCost gc = sp.price_cold_moe_ms(step_rows, /*hot_gpu_ms=*/0.0, in_place_b, /*cold_flops=*/0.0,
+                                                  std::max(rr.pinned_experts + rr.cpu_experts, 1.0),
+                                                  /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
+      ms += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
+    }
+    out.experts_ms += ms;
+  }
+
   for (const ResourceObject& o : m.objects) {
-    if (o.kind != ObjectKind::drafter_weights || o.bytes == 0) continue;
+    if (o.bytes == 0) continue;
+    out.own_experts = out.own_experts || own_expert(o);
+    if (o.kind != ObjectKind::drafter_weights) continue;
     const size_t id = size_t(o.id);
     uint64_t read = o.bytes;
     for (const interfaces::ResourceStep& st : m.steps) {

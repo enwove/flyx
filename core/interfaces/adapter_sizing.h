@@ -88,6 +88,7 @@ inline std::vector<uint64_t> block_pieces(const flyx_model_desc& d, int block) {
     }
     case FLYX_BLOCK_GDN: {
       const auto& x = b.gdn;
+      // One delta step: the backends refuse adapters beside a gated delta product (updates > 1, abi_checks.h).
       const int v = x.nv * x.dv, C = 2 * x.nk * x.dk + v;
       const int in[5] = {x.hidden, x.hidden, x.hidden, x.hidden, v}, out[5] = {C, v, x.nv, x.nv, x.hidden};
       return linear_pieces(d, x.lora, 5, in, out);

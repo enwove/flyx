@@ -35,18 +35,6 @@ std::unordered_map<int, flyx_res_vmm_cost>& vmm_cost_cache() {
   return cache;
 }
 
-// Object `tid`'s holds become `pieces`, in the fixed holds and the resident set alike.
-void replace_object_holds(std::vector<StepPiece>& fixed, std::vector<StepPiece>& resident, int tid,
-                          const std::vector<StepPiece>& pieces) {
-  auto of_tid = [tid](const StepPiece& p) { return p.object == tid; };
-  fixed.erase(std::remove_if(fixed.begin(), fixed.end(), of_tid), fixed.end());
-  resident.erase(std::remove_if(resident.begin(), resident.end(), of_tid), resident.end());
-  for (const StepPiece& p : pieces) {
-    fixed.push_back(p);
-    resident.push_back(p);
-  }
-}
-
 }  // namespace
 
 PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::BytesCallback on_dev_bytes,
@@ -190,7 +178,8 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
   const auto& host_reads = incoming ? incoming->host_read_tids : host_read_tids_;
   const size_t n = table_.size();
   std::vector<int> priority(n, 0);
-  for (const auto& sp : resident_holds_) priority[size_t(sp.object)] = 1;
+  for (const auto* holds : {&fixed_resident_holds_, &pool_resident_holds_})
+    for (const auto& sp : *holds) priority[size_t(sp.object)] = 1;
   if (incoming)
     for (const auto& sp : incoming->resident) priority[size_t(sp.object)] = 1;
   auto mark = [&](const auto& pulls, int step) {
@@ -267,7 +256,7 @@ void PagedRuntime::retire_resident_holds() noexcept {
     }
   }
   fixed_resident_holds_.clear();
-  resident_holds_.clear();
+  pool_resident_holds_.clear();
   resident_bytes_by_tid_.clear();
   clear_pool_valid_contents();
 }
@@ -282,15 +271,39 @@ void PagedRuntime::set_resident_bytes_index(int tid, size_t bytes) {
   resident_bytes_by_tid_[idx] = bytes;
 }
 
-void PagedRuntime::rebuild_resident_bytes_index() {
-  resident_bytes_by_tid_.assign(table_.size(), 0);
-  for (const auto& piece : resident_holds_) {
-    if (piece.object >= 0 && piece.bytes > 0) {
-      const size_t idx = size_t(piece.object);
-      if (idx >= resident_bytes_by_tid_.size()) resident_bytes_by_tid_.resize(idx + 1, 0);
-      resident_bytes_by_tid_[idx] += piece.bytes;
-    }
+void PagedRuntime::add_resident_bytes_index(const std::vector<StepPiece>& holds) {
+  for (const auto& piece : holds) {
+    set_resident_bytes_index(piece.object, resident_bytes_for_object(piece.object) + piece.bytes);
   }
+}
+
+void PagedRuntime::set_resident_holds(std::vector<StepPiece> fixed, std::vector<StepPiece> pool) {
+  fixed_resident_holds_ = std::move(fixed);
+  pool_resident_holds_ = std::move(pool);
+  resident_bytes_by_tid_.assign(table_.size(), 0);
+  add_resident_bytes_index(fixed_resident_holds_);
+  add_resident_bytes_index(pool_resident_holds_);
+}
+
+void PagedRuntime::set_fixed_resident_holds(std::vector<StepPiece> fixed) {
+  for (const auto& piece : fixed_resident_holds_) set_resident_bytes_index(piece.object, 0);
+  fixed_resident_holds_ = std::move(fixed);
+  add_resident_bytes_index(fixed_resident_holds_);
+}
+
+void PagedRuntime::replace_fixed_holds(int tid, const std::vector<StepPiece>& pieces) {
+  auto of_tid = [tid](const StepPiece& p) { return p.object == tid; };
+  auto& holds = fixed_resident_holds_;
+  holds.erase(std::remove_if(holds.begin(), holds.end(), of_tid), holds.end());
+  holds.insert(holds.end(), pieces.begin(), pieces.end());
+  set_resident_bytes_index(tid, 0);
+  add_resident_bytes_index(pieces);
+}
+
+std::vector<StepPiece> PagedRuntime::resident_pieces() const {
+  std::vector<StepPiece> out = fixed_resident_holds_;
+  out.insert(out.end(), pool_resident_holds_.begin(), pool_resident_holds_.end());
+  return out;
 }
 
 void PagedRuntime::probe_vmm_cost() {
@@ -394,18 +407,16 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
                            " is already pinned at a smaller size");
   }
   table_.acquire_device_range(tid, 0, bytes, &load_vmm_stats_);
-  const StepPiece sp{tid, 0, bytes, 0};
-  resident_holds_.push_back(sp);
   set_resident_bytes_index(tid, bytes);
-  fixed_resident_holds_.push_back(sp);
+  fixed_resident_holds_.push_back({tid, 0, bytes, 0});
 }
 
 void PagedRuntime::unpin_resident_object(int tid) {
   note_backing_change();
-  resident_holds_.erase(
-      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
+  pool_resident_holds_.erase(
+      std::remove_if(pool_resident_holds_.begin(), pool_resident_holds_.end(),
                      [tid](const StepPiece& p) { return p.object == tid; }),
-      resident_holds_.end());
+      pool_resident_holds_.end());
   set_resident_bytes_index(tid, 0);
   if (table_.get(tid).is_pool_resident()) {
     table_.unbind_resident_pool_range(tid);
@@ -469,8 +480,7 @@ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
   std::vector<StepPiece> merged;
   for_each_granule_run(0, held.size(), gran, rec.va_bytes, [&](size_t g) { return held[g] != 0; },
                        [&](size_t lo, size_t len) { merged.push_back({tid, 0, len, lo}); });
-  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, merged);
-  rebuild_resident_bytes_index();
+  replace_fixed_holds(tid, merged);
   note_backing_change();
   return true;
 }
@@ -501,8 +511,7 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   std::vector<StepPiece> kept;
   for_each_granule_run(0, n_gran, gran, rec.va_bytes, [&](size_t g) { return old_g[g] && keep_g[g]; },
                        [&](size_t lo, size_t len) { kept.push_back({tid, 0, len, lo}); });
-  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, kept);
-  rebuild_resident_bytes_index();
+  replace_fixed_holds(tid, kept);
   if (rec.kind == ObjectClass::kv_draft) {
     kv_draft_epoch_[tid] = next_kv_draft_epoch_++;
   }
@@ -567,7 +576,7 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
     throw;
   }
   for (const PoolSlot& slot : slots) {
-    resident_holds_.push_back({slot.tid, 0, slot.bytes, 0});
+    pool_resident_holds_.push_back({slot.tid, 0, slot.bytes, 0});
     set_resident_bytes_index(slot.tid, slot.bytes);
     decode_pool_layout_[slot.tid] = slot;
     decode_pool_end_bytes_ = std::max(decode_pool_end_bytes_, slot.offset + slot.bytes);
@@ -620,12 +629,14 @@ bool PagedRuntime::is_high_zone_vram_valid(int tid, size_t bytes) const {
 }
 
 void PagedRuntime::clear_pool_valid_contents() noexcept {
+  unsettle();
   pool_valid_contents_.clear();
   pool_valid_spans_.clear();
 }
 
 std::unordered_map<int, PagedRuntime::PoolSlot>::iterator PagedRuntime::erase_pool_valid_it(
     std::unordered_map<int, PoolSlot>::iterator it) noexcept {
+  unsettle();
   const auto sit = pool_valid_spans_.find(it->second.offset);
   if (sit != pool_valid_spans_.end() && sit->second.tid == it->first) {
     pool_valid_spans_.erase(sit);
@@ -645,6 +656,7 @@ void PagedRuntime::mark_pool_contents_valid(int tid, size_t offset, size_t bytes
     clear_pool_valid_contents();
     pool_valid_va_base_ = cur_va;
   }
+  unsettle();
   // Physical pool invariant: writing `tid` into [offset, offset + bytes) invalidates `tid`'s prior slot (if any)
   // AND any other previously valid object whose pool span overlaps [offset, offset + bytes).
   erase_pool_valid_tid(tid);
@@ -760,8 +772,8 @@ void PagedRuntime::attach_session(uint64_t id) {
     idle_sessions_.pop_back();
   }
   try {
-    const size_t n = table_.size();
-    for (int i = 0; size_t(i) < n; ++i) {
+    const std::vector<int> templates = table_.non_weight_objects();  // a copy: the loop adds objects
+    for (int i : templates) {
       const auto& base = table_.get(i);
       if (!is_kv_or_state_kind(base.kind) || session_of_.count(i)) continue;
       const auto key = interfaces::scoped_object_key(interfaces::ObjectKind(base.kind),
@@ -814,22 +826,19 @@ void PagedRuntime::other_session_bytes(uint64_t id, uint64_t& device, uint64_t& 
 void PagedRuntime::detach_session(uint64_t id) {
   auto it = sessions_.find(id);
   if (it == sessions_.end()) return;
-  const auto forget = [&](auto& holds) {
-    holds.erase(std::remove_if(holds.begin(), holds.end(), [&](const auto& sp) {
-      const auto owner = session_of_.find(sp.object);
-      return owner != session_of_.end() && owner->second == id;
-    }), holds.end());
-  };
-  forget(fixed_resident_holds_);
-  forget(resident_holds_);
-  forget(decode_resident_specs_);
-  rebuild_resident_bytes_index();
+  // A session owns K/V and state objects: fixed-VA holds, never pool slots.
+  fixed_resident_holds_.erase(std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
+                                             [&](const StepPiece& sp) {
+                                               const auto owner = session_of_.find(sp.object);
+                                               return owner != session_of_.end() && owner->second == id;
+                                             }),
+                              fixed_resident_holds_.end());
   for (const auto& [base, tid] : it->second) {
     table_.rest_device(tid);  // the session that takes this set wants the same granules at the same addresses
     table_.release_host_backing(tid, &load_vmm_stats_);
     table_.clear_host_valid(tid);
+    set_resident_bytes_index(tid, 0);
     host_read_tids_.erase(tid);
-    decode_resident_tids_.erase(tid);
     kv_draft_epoch_.erase(tid);
     table_.set_key(tid, 0);
     session_of_[tid] = 0;
@@ -874,11 +883,15 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
   drain_evictions();
   note_backing_change();
   preserve_and_release_direct_holds(*this, preserve_resident_kv);
+  decode_device_keep_ = kNoDecodeDeviceTrim;  // an earlier decode publish's, which its bind never reached
   if (!plan) {
     clear_active_plan(*this);
     return;
   }
+  last_load_diag_.weights_stayed = false;
   try {
+    if (apply_plan_around_weights(*plan, preserve_resident_kv, phase0_pool_ceiling, live_pinned_ceiling)) return;
+    unsettle();
     TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
     PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
     sw.execute();
@@ -892,6 +905,96 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
     }
     throw;
   }
+}
+
+bool PagedRuntime::apply_plan_around_weights(const PlanInput& plan, bool preserve_resident_kv,
+                                             size_t phase0_pool_ceiling, size_t live_pinned_ceiling) {
+  StayingWeights stay;
+  if (!weights_settled() || !settled_weights_.match(plan, table_, &stay)) return false;
+  PlanInput rest = plan;
+  rest.objects = stay.objects.data();
+  rest.n_objects = uint32_t(stay.objects.size());
+  rest.resident = stay.slots.data();
+  rest.n_resident = uint32_t(stay.slots.size());
+  rest.out_object_host_tier = nullptr;
+  TranslatedPlan tp = translate_plan(*this, rest, phase0_pool_ceiling, &stay);
+  if (tp.arena_mapped_target < decode_pool_end_bytes_) return false;
+  PhaseSwitch sw(*this, rest, tp, preserve_resident_kv, live_pinned_ceiling);
+  sw.execute();
+  last_load_diag_.device = tp.device;
+  last_load_diag_.weights_stayed = true;
+  fill_live_host_tier(plan.objects, plan.n_objects, plan.out_object_host_tier);
+  return true;
+}
+
+bool PagedRuntime::weights_settled() const noexcept {
+  return settled_ && settled_changes_ == table_.weight_changes() &&
+         table_.stream_arena_mapped_bytes() >= decode_pool_end_bytes_;
+}
+
+bool PagedRuntime::plan_keeps_weights(const flyx_res_pass_plan& plan, uint32_t phase) const {
+  StayingWeights stay;
+  return weights_settled() && settled_weights_.match(pass_to_input(plan, phase, "plan_keeps_weights"), table_, &stay);
+}
+
+void PagedRuntime::settle_weights(const flyx_res_pass_plan& plan) {
+  if (weights_settled()) return;
+  unsettle();
+  if (!has_plan_ || plan_phase_ != 1u || !shared_phase_pool_enabled_ || !table_.stream_arena_ptr() ||
+      uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_ || has_pending_evictions() ||
+      !evict_pending_tids_.empty() || !first_pack_candidates_.empty() || !last_promoted_tids_.empty() ||
+      !decode_streamed_tids_.empty() || !plan.objects || plan.n_objects != manifest_to_table_.size()) {
+    return;
+  }
+  auto is_weight = [&](int tid) { return is_weight_object_class(table_.get(tid).kind); };
+  if (std::any_of(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
+                  [&](const StepPiece& p) { return is_weight(p.object); }) ||
+      std::any_of(host_read_tids_.begin(), host_read_tids_.end(), is_weight)) {
+    return;
+  }
+  std::vector<SettledWeights::Weight> weights;
+  weights.reserve(pool_resident_holds_.size());
+  size_t pool_end = 0;
+  for (uint32_t i = 0; i < plan.n_objects; ++i) {
+    const flyx_res_object& fo = plan.objects[i];
+    if (fo.id != int32_t(i)) return;
+    const int tid = manifest_to_table_[i];
+    if (tid < 0) return;
+    const ObjectRecord& rec = table_.get(tid);
+    if (!is_weight_object_class(rec.kind)) continue;
+    const auto slot = decode_pool_layout_.find(tid);
+    // Resident at its slot of the decode layout, every byte valid there; no host copy still to release or to demote.
+    if (int32_t(rec.kind) != fo.kind || fo.resident == 0 || fo.keep != FLYX_RES_KEEP_RESIDENT || fo.bytes == 0 ||
+        (active_classes_mask_ & object_class_bit(rec.kind)) == 0 || !rec.is_pool_resident() ||
+        rec.mapped_bytes != 0 || rec.is_arena_bound() || rec.logical_bytes != fo.bytes ||
+        rec.resident_pool_bytes != fo.bytes || slot == decode_pool_layout_.end() ||
+        slot->second.offset != rec.resident_pool_offset || slot->second.bytes != fo.bytes ||
+        !is_pool_contents_valid(tid, size_t(fo.bytes)) || (rec.release_host_on_move && rec.has_host_backing()) ||
+        (rec.host_tier == HostTier::pinned && rec.planned_host_tier == HostTier::pageable)) {
+      return;
+    }
+    SettledWeights::Weight w;
+    w.key = fo.key ? fo.key : fallback_object_key(fo);
+    w.bytes = fo.bytes;
+    w.va_bytes = rec.va_bytes;
+    w.pool_offset = rec.resident_pool_offset;
+    w.tid = tid;
+    w.kind = fo.kind;
+    w.compute_target = fo.compute_target;
+    w.live_host_tier = live_host_tier(rec);
+    w.keeps_host_copy = is_dual_copy_host(tid);
+    pool_end = std::max(pool_end, rec.resident_pool_offset + rec.resident_pool_bytes);
+    weights.push_back(w);
+  }
+  // Every weight object of the table, and nothing else, has a slot.
+  const size_t n = weights.size();
+  if (n == 0 || n != table_.size() - table_.non_weight_objects().size() || n != pool_resident_holds_.size() ||
+      n != decode_pool_layout_.size() || n != pool_valid_contents_.size() || pool_end != decode_pool_end_bytes_) {
+    return;
+  }
+  settled_weights_.set(std::move(weights));
+  settled_changes_ = table_.weight_changes();
+  settled_ = true;
 }
 
 PagedRuntime::ActiveEvictSegment* PagedRuntime::find_active_evict_seg(EvictSegmentRef ref) const noexcept {
@@ -1165,23 +1268,26 @@ void PagedRuntime::record_promoted_slots(const std::vector<PromotedArenaSlot>& s
   }
 }
 
+uint8_t PagedRuntime::live_host_tier(const ObjectRecord& rec) noexcept {
+  if (!rec.has_host_backing()) return kLiveHostNone;
+  return rec.host_tier == HostTier::pageable ? kLiveHostPageable : kLiveHostPinned;
+}
+
 void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const {
   if (!out_tier || !objects || n_objects == 0) return;
+  const bool settled = weights_settled();
+  size_t cursor = 0;
   for (uint32_t i = 0; i < n_objects; ++i) {
     const flyx_res_object& fo = objects[i];
     const uint64_t key = fo.key ? fo.key : fallback_object_key(fo);
+    if (settled) {
+      if (const SettledWeights::Weight* w = settled_weights_.find(key, table_, &cursor)) {
+        out_tier[i] = w->live_host_tier;
+        continue;
+      }
+    }
     const int tid = table_.find_by_key(key);
-    if (tid < 0) {
-      out_tier[i] = 2u;
-      continue;
-    }
-    const ObjectRecord& rec = table_.get(tid);
-    if (!rec.has_host_backing()) {
-      out_tier[i] = 2u;
-    } else {
-      const bool is_pg = (rec.host_tier == HostTier::pageable);
-      out_tier[i] = is_pg ? 1u : 0u;
-    }
+    out_tier[i] = tid < 0 ? kLiveHostNone : live_host_tier(table_.get(tid));
   }
 }
 

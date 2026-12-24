@@ -137,8 +137,11 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
 // exactly those rows.
 void kv_window(const KvRef& src, const KvRef& dst, int nkv, int hd, int window, const DevParams* P, DevParams* P_out,
                int pos_add, cudaStream_t st);
-// *P_out = *P with the position pos_add on: a kernel that reads P->position + row then reads a draft step's row.
-void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t st);
+// *P_out = *P with the position pos_add past P's (P->position, or a round's start with kPosStart): a kernel that reads
+// P->position + row then reads a draft step's row, or an MTP context's.  skip_if_noop: after a round that did nothing
+// (P->noop) a position at which every row's is negative, where qsa_write_index writes no DSA key.
+void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t st, int pos_sel = kPosPosition,
+               bool skip_if_noop = false);
 
 // Attention of rows queries (q [rows, nh, hd]) against cached keys.
 //   causal:  row r sees keys [0, base + r]           (base = P->position + pos_add)

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -355,6 +356,19 @@ uint64_t hash_base_key(bool enable_thinking, const ojson& kwargs, const std::vec
   return h;
 }
 
+// Whether two results of one run of tool messages (parallel calls') hold images: what a template may write in another
+// order than the messages' (NemoChonk's writes a run in the order of the calls it answers).
+bool image_results_in_one_run(std::span<const ChatMessage> msgs) {
+  int with_images = 0;
+  for (const auto& m : msgs) {
+    if (m.role != "tool") with_images = 0;
+    else if (std::any_of(m.parts.begin(), m.parts.end(), [](const auto& p) { return p.kind == ContentPart::kImage; }))
+      ++with_images;
+    if (with_images > 1) return true;
+  }
+  return false;
+}
+
 // The template's own words for an error (raise_exception's message) without the
 // engine's source excerpt.
 std::string short_error(const std::string& what) {
@@ -618,12 +632,53 @@ struct ChatTemplate::Impl {
       if (!out->literal.empty() && out->literal.back().end == b) out->literal.back().end = out->text.size();
       else out->literal.push_back({b, out->text.size()});
     }
-    // Non-native Jinja path: preserve ordered images with sentinel offsets; request preparation
-    // resolves them against the vision adapter's literal placeholder token IDs.
+    // Non-native Jinja path: the images in the messages' order (order_images: the template's, where that may differ),
+    // with sentinel offsets; request preparation resolves them against the vision adapter's literal placeholder token
+    // IDs, the k-th placeholder the k-th image.
     for (size_t i = 0; i < count; ++i)
       for (const auto& p : msgs[i].parts)
         if (p.kind == ContentPart::kImage && p.image)
           out->images.push_back({std::string::npos, std::string::npos, p.image});
+  }
+
+  // The images of `out` (the conversation as the engine rendered it) in the order the template writes them.  Its
+  // placeholders all read alike, so a second rendering tells: there a text part stands before each image, its number
+  // between marks that nothing in the prompt spells.  The images stay in it, for a template may order a run's results
+  // by whether one holds any (Qwen4's sorts text alone).  false with *err where that does not show every image once (a
+  // template that leaves a result's text out): an image is never given to another result by a guess.
+  bool order_images(const Conversation& c, RenderedChat* out, std::string* err) const {
+    std::string mark = "flyx-image-";
+    while (out->text.find(mark) != std::string::npos) mark += '-';
+    std::vector<ChatMessage> msgs(c.msgs.begin(), c.msgs.end());
+    size_t n = 0;
+    for (auto& m : msgs) {
+      std::vector<ContentPart> parts;
+      for (auto& p : m.parts) {
+        if (p.kind == ContentPart::kImage && p.image)
+          parts.push_back(ContentPart::make_text(mark + std::to_string(n++) + "-"));
+        parts.push_back(std::move(p));
+      }
+      m.parts = std::move(parts);
+    }
+    RenderedChat marked;
+    std::string ignored;
+    std::vector<RenderedImage> written;
+    std::vector<bool> seen(n, false);
+    bool once = render({msgs, c.tools, c.opt, c.now}, msgs.size(), c.opt.add_generation_prompt, &marked, &ignored);
+    const std::string& text = marked.text;
+    for (size_t at = 0; once && (at = text.find(mark, at)) != std::string::npos;) {
+      at += mark.size();
+      size_t k = n;
+      std::from_chars(text.data() + at, text.data() + text.size(), k);
+      once = k < n && !seen[k];
+      if (once) seen[k] = true, written.push_back(out->images[k]);
+    }
+    if (!once || written.size() != n)
+      return *err = "it does not write each image and text of the tool results once, so which result an image belongs "
+                    "to is not known",
+             false;
+    out->images = std::move(written);
+    return true;
   }
 
   // Where recent conversations ended (their text up to the generation
@@ -1062,7 +1117,8 @@ bool ChatTemplate::render(const std::vector<ChatMessage>& msgs, const std::vecto
                   impl_->chat->format() + ")",
            false;
   const Impl::Conversation conv{msgs, tools, opt, std::time(nullptr)};
-  if (!impl_->render(conv, msgs.size(), opt.add_generation_prompt, out, err)) {
+  if (!impl_->render(conv, msgs.size(), opt.add_generation_prompt, out, err) ||
+      (!impl_->native && image_results_in_one_run(conv.msgs) && !impl_->order_images(conv, out, err))) {
     *err = "chat template: " + *err;
     return false;
   }

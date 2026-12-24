@@ -447,6 +447,49 @@ void test_pinned_tier_shrinks_stage_ring() {
   verify_json_roundtrip_and_fit(m, res, in.budgets, "stage_ring_shrink");
 }
 
+// The previous prompt's ring (1024 B, everything staged) is held: the solver keeps it and places the pinned weights
+// around it, rather than pinning the embed to shrink the ring to 512 B (which a backend at its pinned ceiling can only
+// do by freeing the ring and page-locking a new one, every prompt).  The kept ring is not priced as an allocation.
+void test_held_stage_ring_is_kept() {
+  ResourceManifest m;
+  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 512);
+  int w[4];
+  for (int i = 0; i < 4; ++i) w[i] = add_obj(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 256);
+  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10, {{emb, 0, 512, Access::read}}));
+  for (int i = 0; i < 4; ++i)
+    m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
+
+  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::layer_by_layer, 16};
+  in.budgets.device_bytes = floor_wr.arena_peak_bytes;
+  in.budgets.pinned_bytes = 1100;
+  in.budgets.ram_bytes = 4096;
+  in.speeds.step_compute_ms = {10.0, 20.0, 20.0, 20.0, 20.0};
+  in.speeds.pcie_h2d_bytes_per_ms = 50.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 50.0;
+  in.speeds.stage_bytes_per_ms = 25.0;
+  in.speeds.host_pin_alloc_bytes_per_ms = 1.0;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
+  in.price_move_in = true;
+
+  const auto fresh = plan::solve_prefill_residency(in);
+  check(fresh.ok && fresh.walk_result.stage_ring_bytes == 512 && fresh.timing.move_in.stage_ring_alloc_bytes == 512,
+        "with no ring held the embed is pinned and a 512 B ring is page-locked: " + fresh.error);
+
+  in.stage_ring_floor_bytes = 1024;
+  const auto kept = plan::solve_prefill_residency(in);
+  check(kept.ok, "a held ring leaves a plan: " + kept.error);
+  check(kept.walk_result.stage_ring_bytes == 1024 && kept.walk_result.stage_ring_floor_bytes == 1024,
+        "the held ring is kept");
+  check(kept.walk_plan.host_pageable[size_t(emb)] == 1 && kept.pinned_peak_bytes <= in.budgets.pinned_bytes,
+        "the pinned weights fit around the kept ring (the embed stays pageable)");
+  check(kept.timing.move_in.stage_ring_alloc_bytes == 0, "the kept ring is not priced as a new allocation");
+}
+
 void test_tight_ram_solved_by_gpu_residency() {
   // 4 layers of 200 B each (800 B model). RAM budget = 500 B -> streaming all 4 layers (800 B host) does NOT fit RAM!
   // With ample VRAM and moves_off_device_in_other_phase = 0, keeping >= 2 layers resident cuts host RAM to <= 400 B.
@@ -884,6 +927,69 @@ void test_row_result_hold_decision() {
   check(mixed.walk_plan.hold_between_uses[3] == 1 && mixed.walk_plan.hold_between_uses[4] == 0,
         "solver chooses higher-reuse h0 to hold when only one fits");
   verify_json_roundtrip_and_fit(m3, mixed, in3.budgets, "row_result_mixed_hold");
+}
+
+// A drafter part the prompt never reads stays off the device for the pass: its pinned host copy is in the pinned peak
+// the solve prices and reports, and a pinned budget short of it moves it to pageable memory rather than overrun.
+void test_unread_weight_counts_its_host_copy() {
+  ResourceManifest m;
+  const int w0 = add_obj(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
+  const int w1 = add_obj(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 256);
+  const int dr = add_obj(m, "drafter layer", ObjectKind::drafter_weights, OwnerKind::model, 0, 512);
+  m.steps.push_back(make_step("l0", StepKind::layer, 0, 0, 16, 10, {{w0, 0, 256, Access::read}}));
+  m.steps.push_back(make_step("l1", StepKind::layer, 1, 1, 16, 10, {{w1, 0, 256, Access::read}}));
+
+  plan::WalkOptions fw_opt;
+  fw_opt.held_granule_bytes = 1;
+  const plan::WalkResult floor_wr = plan::walk(m, plan::floor_plan(m), fw_opt);
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::pass_by_pass, 0, 0};
+  in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
+  in.budgets.pinned_bytes = 4096;
+  in.speeds.step_compute_ms = {1.0, 1.0};
+  in.speeds.pcie_h2d_bytes_per_ms = 256.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 256.0;
+  in.speeds.stage_bytes_per_ms = 128.0;
+  in.held_granule_bytes = 1;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.fixed_host_pageable = {0, 0, 0};  // every host copy pinned
+
+  const ResidencySolverResult res = plan::solve_prefill_residency(in);
+  check(res.ok, "a prompt with an unread drafter part solves (" + res.error + ")");
+  if (res.ok) {
+    check(res.walk_plan.keep[size_t(dr)] == Keep::streamed, "the unread drafter part stays off the device");
+    uint64_t pulled_pinned = 0;  // the read weights' pinned copies the solve streams
+    for (int id : {w0, w1})
+      if (res.walk_plan.keep[size_t(id)] == Keep::streamed) pulled_pinned += 256;
+    check(res.pinned_peak_bytes == res.walk_result.host_peak_bytes && res.pinned_peak_bytes == 512 + pulled_pinned,
+          "its pinned host copy is in the solve's pinned peak beside the pulled weights'");
+  }
+
+  // A pinned budget short of the drafter part's copy alone: nothing gains from the part being pinned and nothing stages
+  // it, so it goes to pageable memory and the pulled weights keep their places, with no ring.  Live tiers
+  // (fixed_host_pageable) and tiers the solve picks alike; live tiers move only in the analytical search (the exact
+  // small-domain enumeration keeps them as they are).
+  in.certify_small_domain = false;
+  auto pageable = [](const ResidencySolverResult& r, int id) {
+    return (size_t(id) < r.walk_plan.host_pageable.size() && r.walk_plan.host_pageable[size_t(id)] != 0) ||
+           (size_t(id) < r.walk_plan.host_tier.size() && r.walk_plan.host_tier[size_t(id)] == FLYX_RES_HOST_PAGEABLE);
+  };
+  in.budgets.pinned_bytes = 256;
+  for (const bool live_tiers : {true, false}) {
+    in.fixed_host_pageable = live_tiers ? std::vector<uint8_t>{0, 0, 0} : std::vector<uint8_t>{};
+    const std::string how = live_tiers ? " (live tiers)" : " (solved tiers)";
+    const ResidencySolverResult tight = plan::solve_prefill_residency(in);
+    check(tight.ok, "a pinned budget short of the unread drafter part's copy still solves" + how + ": " + tight.error);
+    if (!tight.ok) continue;
+    check(tight.walk_plan.keep[size_t(dr)] == Keep::streamed && pageable(tight, dr),
+          "the unread drafter part's host copy goes to pageable memory" + how);
+    check(!pageable(tight, w0) && !pageable(tight, w1), "the pulled weights stay on the device or pinned" + how);
+    check(tight.pinned_peak_bytes <= 256 && tight.walk_result.stage_ring_bytes == 0,
+          "the pinned peak fits the budget and the unread part needs no ring" + how);
+    check(tight.walk_result.private_pageable_bytes >= 512, "its pageable copy counts in the private pageable bytes" + how);
+  }
 }
 
 void test_pinned_in_other_phase_constraint() {
@@ -1591,12 +1697,14 @@ int main(int argc, char** argv) {
   test_exact_solver_and_json_roundtrip();
   test_r1_decode_and_fixed_tier_are_not_exchangeable();
   test_pinned_tier_shrinks_stage_ring();
+  test_held_stage_ring_is_kept();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
   test_slice_boundary();
   test_long_prompt_slices();
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
+  test_unread_weight_counts_its_host_copy();
   test_pinned_in_other_phase_constraint();
   test_decode_transition_ttft_formula(false);
   test_decode_transition_ttft_formula(true);

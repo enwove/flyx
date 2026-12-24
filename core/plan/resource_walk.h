@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -163,7 +164,17 @@ struct WalkOptions {
   // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
   // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
   uint64_t carried_prefill_bytes = 0;
+  // The pinned stage ring the passes before this one used (0: none).  The walk sizes its ring with
+  // kept_stage_ring_bytes, so a pass whose need that ring holds keeps it instead of page-locking a new one.
+  uint64_t stage_ring_floor_bytes = 0;
 };
+
+// The pinned stage ring a pass takes, given its own need and the ring the passes before it used (`held`, 0: none).
+// Page-locking a ring of gigabytes takes seconds, and each prompt's need moves by a few percent, so a held ring that
+// covers the need is kept while it is at most twice the need.  A new ring next to a held one gets an eighth of the
+// need as slack, so the next prompt's slightly larger need fits too.  The walk counts the returned size in the pinned
+// peak, so the planner prices the slack and places the pinned weights around it.
+uint64_t kept_stage_ring_bytes(uint64_t need, uint64_t held);
 
 struct WalkResult {
   std::vector<StepWalk> steps;
@@ -174,6 +185,7 @@ struct WalkResult {
   std::vector<Piece> resident_spans;
   double stage_ms_total = 0.0;
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
+  uint64_t stage_ring_floor_bytes = 0;  // WalkOptions::stage_ring_floor_bytes the ring was sized with
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
   uint64_t private_pageable_bytes = 0;  // pageable host bytes backed by private allocations (not file mapping; checked vs RAM)
   uint64_t host_pageable_peak_bytes = 0; // simultaneous peak live pageable-host bytes across all steps (3-tier accounting)
@@ -216,6 +228,11 @@ inline uint64_t walk_pool_need(const WalkResult& w) {
   return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
 }
 
+// The pinned stage ring a walk page-locks: none when it keeps the ring the passes before it used.
+inline uint64_t walk_stage_ring_alloc_bytes(const WalkResult& w) {
+  return w.stage_ring_bytes == w.stage_ring_floor_bytes ? 0 : w.stage_ring_bytes;
+}
+
 // The VRAM a walk holds: its held peak, else its arena peak.
 inline uint64_t walk_held_vram(const WalkResult& w) {
   return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
@@ -231,10 +248,31 @@ WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& pl
 // rule walk() (WalkOptions::exclude_decode_lent_rows) and the backend's publish simulation share.
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
+// C strings kept one after another in one buffer: a plan names every object of its manifest, ~10^4 on a model with many
+// experts.  emplace_back moves them; get pointers once the list is complete.
+class NameList {
+ public:
+  void reserve(size_t names, size_t bytes) {
+    begin_.reserve(names);
+    text_.reserve(bytes);
+  }
+  void emplace_back(std::string_view name) {
+    begin_.push_back(uint32_t(text_.size()));
+    text_.insert(text_.end(), name.begin(), name.end());
+    text_.push_back('\0');
+  }
+  size_t size() const { return begin_.size(); }
+  const char* operator[](size_t i) const { return text_.data() + begin_[i]; }
+
+ private:
+  std::vector<uint32_t> begin_;
+  std::vector<char> text_;
+};
+
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
 struct FlatResourcePlan {
-  std::vector<std::string> names;
+  NameList names;
   std::vector<flyx_res_object> objects;
   std::vector<flyx_res_step> steps;
   std::vector<flyx_res_piece> pull_before_first;
@@ -314,7 +352,7 @@ struct FlatResourcePlan {
   }
 
   void rebind_pointers() {
-    for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i].c_str();
+    for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i];
     header.objects = objects.empty() ? nullptr : objects.data();
     header.n_objects = uint32_t(objects.size());
     header.steps = steps.empty() ? nullptr : steps.data();

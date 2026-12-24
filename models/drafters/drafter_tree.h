@@ -29,9 +29,13 @@ void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWor
 // weights.
 //
 // An MTP layer (FLYX_BLOCK_MTP) is two parts:
-//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc), optional hc_attn mix, attention, and
-//     any dedicated embed/head read by its context (plain MTP with its own head);
-//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block, and any dedicated head read by draft only.
+//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc and, ABI 142 has_side, side_norm),
+//     optional hc_attn mix, attention (a DSA indexer's weights with it), and any dedicated embed/head read by its
+//     context (plain MTP with its own head);
+//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block (an MoE's latent projections, ABI 142, and the
+//     MLP block beside its experts, has_mlp, a block of the part), and any dedicated head read by draft only.  An
+//     MoE's routed experts (mtp_routed_experts) are not the part's: they are an expert layer of their own
+//     (paged_drafter_node).
 // Target's shared embedding and head stay in the target's embed_weights / head_weights objects.
 struct DrafterWeightPart {
   std::string name;
@@ -61,13 +65,29 @@ struct DrafterWeightPart {
 // without hyper-connections, dense MLP or MoE, shared or dedicated embed/head).
 std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b);
 
+// The models' choice for the MoE block `moe` of an MTP layer, which DrafterRegistry::attach records in the MTP block
+// (flyx_mtp_block::expert_layer): whether its routed experts are an expert layer of their own, the physical layer past
+// the target's (paged_drafter_node), and not in the MTP's layer part.  So they are where every bank is 3-D MXFP4 blocks
+// with no scale planes beside them.  Grouped as a target layer's experts, they are placed by the manifest's expert
+// groups, which hold the bytes the file holds; that suits any backend only where the drafter's round reads the experts
+// in those bytes, and MXFP4 experts are as few bits as any expert type: no backend holds a drafter's copy of them in
+// other bits (a draft-only requantization has nothing smaller to make of them).  Experts of any other type stay in the
+// layer part, which a backend binds as it binds the drafter's other weights, in its draft bits.
+bool mtp_experts_apart(const flyx_model_desc& d, int moe);
+
+// Whether the routed experts of the MTP block `b` of `d` are an expert layer of their own: its expert_layer, on a
+// well-formed MTP layer whose FFN is an MoE of routed experts.
+bool mtp_routed_experts(const flyx_model_desc& d, int b);
+
 // The parts of all drafters of `d`, in binding order: drafter blocks in description order, each header first and then
 // its layers in order.  `bytes(w)` sizes one description weight as the model packs it.
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d, const std::function<uint64_t(int)>& bytes);
 
 // The node of all drafters of `d` in *node, one weight block per drafter_weight_parts part (part = its index); false
 // where `d` has none.  vocab_out: the target head's rows; embed_dtype: the drafter weights' format unless `ws` takes
-// 8-bit inputs.  The node's id is taken from `tb` either way, so the nodes after it keep their ids.
+// 8-bit inputs.  The node's id is taken from `tb` either way, so the nodes after it keep their ids.  An MTP's routed
+// experts (mtp_routed_experts) are a ModuleKind::moe child of the node whose expert leaves sit at physical layer
+// tb.layers() (taken before the node: one past the target's layers, which `tb` has made by then), as a target layer's.
 bool paged_drafter_node(const flyx_model_desc& d, const interfaces::op_sizing::GenericWorkspaceDims& ws, int vocab_out,
                         flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, interfaces::ModuleNode* node);
 

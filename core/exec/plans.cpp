@@ -16,6 +16,7 @@ void free_plans(const flyx_backend_api* api, Plans* plans) {
   for (auto* p : plans->adaptive)
     if (p) api->plan_free(p);
   if (plans->prefill) api->plan_free(plans->prefill);
+  if (plans->bound) api->plan_free(plans->bound);
   if (plans->vision) api->plan_free(plans->vision);
   plans->clear_handles();
 }
@@ -27,6 +28,16 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   pp.temporary = temporary ? 1 : 0;
   pp.cold_path = FLYX_PROGRAM_COLD_AUTO;
   pp.order = FLYX_PROGRAM_ORDER_AUTO;
+  return api->lower(bm, &pp, out);
+}
+
+int lower_bound_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
+                        flyx_plan** out) {
+  auto pre = model.prefill_program();
+  flyx_program pp{FLYX_PHASE_PREFILL, 0, rows, static_cast<int32_t>(pre.size()), pre.data()};
+  pp.cold_path = FLYX_PROGRAM_COLD_AUTO;
+  pp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  pp.bound = 1;
   return api->lower(bm, &pp, out);
 }
 

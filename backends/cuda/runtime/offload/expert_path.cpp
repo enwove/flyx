@@ -137,6 +137,18 @@ bool open_record(const std::string& text, std::string_view magic, unsigned versi
   return split_line_tokens(lines[1], tok, 2) && tok[0] == "key" && parse_hex_u64(tok[1], &file_key) &&
          file_key == key;
 }
+
+// The blocks that are an MTP layer's MoE: draft-only experts, which plain decoding never runs.
+std::vector<char> draft_moe_blocks(const flyx_model_desc& d) {
+  std::vector<char> draft(size_t(d.n_blocks), 0);
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP && b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+        d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE)
+      draft[size_t(b.mtp.mlp)] = 1;
+  }
+  return draft;
+}
 }  // namespace
 
 const char* expert_path_name(ExpertPath path) {
@@ -147,19 +159,21 @@ const char* expert_path_name(ExpertPath path) {
   }
 }
 
+std::string cpu_path_refusal(const flyx_model_desc& d) {
+  if (d.n_blocks <= 0 || !d.blocks) return "";
+  const std::vector<char> draft_moe = draft_moe_blocks(d);
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)] || d.blocks[i].moe.latent <= 0) continue;
+    return "moe block " + std::to_string(i) + ": its experts have no CPU path (latent experts)";
+  }
+  return "";
+}
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
   bool nvfp4 = false;
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
   // Draft-only MTP MoE blocks (e.g. Q8_0 or requantized Q4_K) must not alter target NVFP4 decode arithmetic:
   // plain decoding has no MTP block, so Gate 4 requires target rounds to resolve from target MoE blocks alone.
-  std::vector<char> draft_moe(size_t(d.n_blocks), 0);
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP && b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-        d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE) {
-      draft_moe[size_t(b.mtp.mlp)] = 1;
-    }
-  }
+  const std::vector<char> draft_moe = draft_moe_blocks(d);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;

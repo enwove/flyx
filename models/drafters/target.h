@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "flyx/backend_abi.h"
+
 namespace flyx::models::drafters {
 
 // Target model dimensions and block handles shared by all speculative drafters.
@@ -44,6 +46,10 @@ struct MtpLayerBlocks {
   int hc_attn = -1;  // >= 0 when MtpHooks::has_hc
   int hc_ffn = -1;   // >= 0 when MtpHooks::has_hc
   int hc_head = -1;  // >= 0 when MtpHooks::has_hc
+  // Without hyper-connections: the side rows its MoE routes from (routed_from_side), side_norm(x0), x0 the layer's
+  // rows after its fc (flyx_mtp_block::has_side, NemoChonk Nano's MTP).
+  bool has_side = false;
+  flyx_norm side_norm{-1, 0, 0.0, 0.0};
 };
 
 // Optional architecture callbacks for targets that can host an embedded or sidecar-GGUF MTP layer.

@@ -11,9 +11,11 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/kv_slot_policy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -54,7 +56,7 @@ size_t demand_bytes(const flyx_seq::DemandBufEntry& d, int64_t end) {
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out) {
   if (!m || !out || end < 0) return -1;
   *out = {};
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   if (m->paged)
     m->paged->other_session_bytes(session_id, out->other_device, out->other_pinned, out->other_pageable);
   std::lock_guard<std::mutex> sequences(m->active_seqs_mu);
@@ -146,6 +148,10 @@ void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
         consider_lin(e->shared_gu, e->hidden);
         consider_lin(e->shared_down, e->shared_inter);
       }
+      if (e->latent > 0) {  // latent experts' projections in and out (MoeRun's route and latent_tail)
+        consider_lin(e->latent_down, e->hidden);
+        consider_lin(e->latent_up, e->latent);
+      }
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       consider_mat(h->wb, h->hidden);
     }
@@ -190,9 +196,19 @@ int decode_once_first_width(const flyx_bmodel* m) {
   return from == INT_MAX ? INT_MAX : std::max(from, FLYX_MAX_ROWS + 1);
 }
 
+// The MLP beside the experts of an MTP layer's MoE (MoeBlock::mlp), which that MoE runs on the same rows in the
+// MTP's draft step: a block of the layer (loader/bind.cpp mtp_beside_mlp).  -1 where the layer's FFN is an MLP, or an
+// MoE without one.
+int mtp_beside_mlp(const flyx_bmodel* m, const MtpBlock& t) {
+  const auto* e = t.mlp >= 0 && size_t(t.mlp) < m->blocks.size() ? std::get_if<MoeBlock>(&m->blocks[size_t(t.mlp)])
+                                                                  : nullptr;
+  return e ? e->mlp : -1;
+}
+
 // The blocks a drafter binds (loader/bind.cpp drafter_blocks' Pass 2, read from the bound blocks): an MTP layer's
-// own block, attention, MLP or MoE and hyper-connection mixes; a kv-shared MTP block and its layers; DFlash2's,
-// DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads are the target's.
+// own block, attention, MLP or MoE (and the MLP beside its experts) and hyper-connection mixes; a kv-shared MTP block
+// and its layers; DFlash2's, DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads
+// are the target's.
 std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
   std::vector<char> out(m->blocks.size(), 0);
   auto mark = [&](int j) {
@@ -201,7 +217,7 @@ std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     const Block& blk = m->blocks[i];
     if (const auto* t = std::get_if<MtpBlock>(&blk)) {
-      for (int j : {int(i), t->attn, t->mlp}) mark(j);
+      for (int j : {int(i), t->attn, t->mlp, mtp_beside_mlp(m, *t)}) mark(j);
       if (t->has_hc)
         for (int j : {t->hc_attn, t->hc_ffn, t->hc_head}) mark(j);
     } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -313,16 +329,25 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
-      n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
-      n.act = std::max(n.act, hc->rank + hc->streams);
-      ks({hc->streams * hc->hidden, hc->rank});
-      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
+      // ABI 142's READ and WRITE (and the EXPAND before them) read the streams and x alone, and a READ with has_side
+      // writes the side rows: no projection, activation or GEMM of theirs.
+      const bool vectors = m->hc_static && (hc->phase == FLYX_HC_READ || hc->phase == FLYX_HC_WRITE ||
+                                            hc->phase == FLYX_HC_EXPAND);
+      n.side |= hc->phase == FLYX_HC_READ && hc->has_side;
+      if (!vectors) {
+        n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
+        n.act = std::max(n.act, hc->rank + hc->streams);
+        ks({hc->streams * hc->hidden, hc->rank});
+        n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
+      }
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
         n.index_group = n.index_group ? std::min(n.index_group, a->group) : a->group;
         n.index_keep = std::max(n.index_keep, a->budget / a->group);
-        n.q8 |= a->index_in.q8_inputs();
+        n.q8 |= a->index_in.q8_inputs() || a->index_w.q8_inputs();
+        // DSA: its query input's LayerNorm rows in act (attn_layer's dsa_inputs)
+        if (a->index_mode == FLYX_INDEX_DSA) n.act = std::max(n.act, a->hidden);
       }
       n.proj = std::max(n.proj, a->n_in());
       n.act = std::max(n.act, a->nh * a->hd);
@@ -337,6 +362,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.proj = std::max(n.proj, g->n_in());
       n.act = std::max(n.act, g->v_width());
       n.gdn_o = std::max(n.gdn_o, g->v_width());
+      if (g->gd.updates > 1) n.gdp = true;
       n.lora = std::max(n.lora, 4 * g->lora.rank);  // qkv|z|b|a's
       lora_part(4, g->lora.rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
@@ -347,7 +373,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (q->w_proj.q8_inputs()) n.q8 = true;
       ks({q->table.hidden});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
-      n.proj = std::max(n.proj, 2 * f->inter);
+      n.proj = std::max(n.proj, f->gateless() ? f->inter : 2 * f->inter);  // a squared-ReLU MLP's up alone
       n.act = std::max(n.act, f->inter);
       if (f->per_layer >= 0) {
         if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
@@ -408,7 +434,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
           return (described || w.packed()) && w.blk.q8 && moe_mmq_type(w.blk.dtype);
         };
         if (mmq(e->gate_up) || mmq(e->up))
-          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->expert_in()));
         if (mmq(e->down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
@@ -419,13 +445,18 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max(n.lora, 2 * e->lora.rank);  // gate|up's; down's weighted first product after
       lora_part(2, e->lora.rank, e->hidden, e->hidden);
       n.lora_moe |= bool(e->lora);
-      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank});
+      if (e->latent > 0) {  // latent_down's rows and the routed sum (RowBufs::latent_in, latent_out); latent_up's K
+        n.latent = std::max(n.latent, e->latent);
+        n.q8 |= e->latent_down.q8_inputs() || e->latent_up.q8_inputs();
+      }
+      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank, e->latent});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       if (h->wb.data && h->wb.q8) n.q8 = true;
       n.lora = std::max(n.lora, h->lora.rank);
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;
+      n.side |= t->has_side;  // its draft steps' side rows, in the session's own (RowBufs::side)
       if (t->fc.q8_inputs()) n.q8 = true;
       ks({2 * m->hidden});
     } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -484,8 +515,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
   for (const Block& b : m->blocks)
     if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+      for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
+        if (j >= 0) mtp_parts[size_t(j)] = true;
     }
   auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
   auto loop_fp4 = [&](const LoopWeights& lw) {
@@ -499,7 +530,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.fp4_lin = n.fp4_lin || lin_fp4(g->w_in) || lin_fp4(g->w_out);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
       if (!mtp_parts[i]) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in);
+      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in) || lin_fp4(a->index_w);
     } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
       if (!mtp_parts[i]) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
       n.fp4_lin = n.fp4_lin || lin_fp4(f->w_gu) || lin_fp4(f->w_down) || lin_fp4(f->w_pl_gate) || lin_fp4(f->w_pl_proj);
@@ -513,7 +544,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (!mtp_parts[i]) n.fp4 = false;
       const bool sh_fp4 = lin_fp4(e->shared_gu) || lin_fp4(e->shared_down);
       n.moe_shared_fp4 = n.moe_shared_fp4 || sh_fp4;
-      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || sh_fp4 || loop_fp4(e->loop_ctrl);
+      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || lin_fp4(e->latent_down) || lin_fp4(e->latent_up) || sh_fp4 ||
+                  loop_fp4(e->loop_ctrl);
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&b)) {
       n.fp4_lin = n.fp4_lin || lin_fp4(q->w_proj);
     } else if (const auto* p = std::get_if<PleBlock>(&b)) {
@@ -557,7 +589,6 @@ int max_drafts(const Block& drafter) {
   return drafter_paradigm(drafter) == DrafterParadigm::kStep ? FLYX_MAX_ROWS - 1 : 0;  // a step a draft
 }
 
-namespace {
 // The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
 // as the most any expert kernel stages at once (exact layout in prefill_workspace_layout.h::compute_moe_stage_layout).
 void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, const flyx_bmodel* m, int R) {
@@ -577,6 +608,7 @@ void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, 
   sc.max_experts = m->need.moe_experts;
   sc.max_top_k = m->need.moe_topk;
 }
+namespace {
 // Whether a prompt pass of R rows stages its NVFP4 experts' inputs as bf16 rows of the whole pass: moe_nvfp4=1, or 2
 // where moe_w4a4 does not run (any GPU but sm_120a, or a build without its FP4 tensor cores).  On sm_120a mode 2 stages
 // FP4 planes beside 256-row chunks instead, and mode 0 the chunks alone.
@@ -602,10 +634,10 @@ MoeStageSpec moe_stage_spec(const flyx_bmodel* m, int R, bool prefill) {
   s.moe_mmq_inputs = n.moe_mmq_inputs;
   return s;
 }
+}  // namespace
 MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   return compute_moe_stage_layout(moe_stage_spec(m, R, prefill), R, prefill);
 }
-}  // namespace
 
 // Row buffers for R rows; `prefill`: ONLY the carried buffers that survive across layers (Class 5). All per-step
 // temporary buffers for prefill live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
@@ -651,6 +683,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
+    // ABI 142: an HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
+    // bind_op carves again for every node)
+    if (n.side) b->side = carry_floats(H);
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
     return;
@@ -689,9 +724,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.index_proj) b->index_proj = f(size_t(R) * n.index_proj);
   if (n.hc_streams) {
     b->hc_wide = f(size_t(R) * n.hc_streams * H);
-    b->hc_norm = f(size_t(R) * n.hc_streams * H);
+    if (!m->hc_static) b->hc_norm = f(size_t(R) * n.hc_streams * H);  // READ and WRITE norm no stream
     b->hc_inject = f(size_t(R) * n.hc_streams);
   }
+  if (n.side) b->side = carry_floats(H);  // ABI 142: an HC READ's side rows
   if (n.lora) b->lora = f(size_t(R) * n.lora);
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   size_t part = 0;
@@ -767,6 +803,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
     bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
   }
+  if (n.latent > 0) {  // a latent MoE's latent_down rows and routed sum (moe_layer)
+    b->latent_in = f(size_t(R) * n.latent);
+    b->latent_out = f(size_t(R) * n.latent);
+  }
   b->h = f(size_t(R) * H);
   b->proj = f(size_t(R) * n.proj);
   b->act = f(size_t(R) * n.act);
@@ -810,9 +850,9 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
-    if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
-        b.kind == FLYX_BLOCK_EAGLE4)
-      return "an MTP or EAGLE-4 drafter";
+    // An MTP layer's context runs on every sub-pass in turn, as on consecutive passes: its ring takes the row before a
+    // sub-pass from the one before it.
+    if (b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_EAGLE4) return "a kv-shared MTP or EAGLE-4 drafter";
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
@@ -845,6 +885,7 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
   if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
   if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
+  if (b.side) v.side = b.side + off * H;
   if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }
@@ -990,6 +1031,16 @@ size_t prefill_part_floats(const flyx_bmodel* m, int R, int enclosing_rows) {
   return part;
 }
 
+// Whether a gated delta product's prefill passes spread a token set into gdn_chunk's pseudo-rows (gdn_layer):
+// fusion=0, where gdn_chunk takes them.  The fused pass writes the pseudo-rows from the in-projection's rows, and
+// without the chunked prefill the recurrence reads the token set at slot a's start.
+bool gdp_spreads(const flyx_bmodel* m) {
+  if (!m->need.gdp || m->opt.fusion) return false;
+  for (const GdnDims& gd : m->states.gdn)
+    if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) return true;
+  return false;
+}
+
 static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
 static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses must match op_sizing");
 static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
@@ -1027,7 +1078,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.ple_embed = n.ple_embed;
   spec.ple_input = n.ple_input;
   spec.ple_heads = n.ple_heads;
-  spec.hc_streams = n.hc_streams;
+  spec.hc_streams = m->hc_static ? 0 : n.hc_streams;  // hc_norm: READ and WRITE norm no stream
   spec.index_proj = n.index_proj;
   spec.max_bank = n.max_bank;
   spec.max_loop_rank = n.max_loop_rank;
@@ -1039,6 +1090,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.moe_experts = n.moe_experts;
   spec.moe_topk = n.moe_topk;
   spec.moe_inter = n.moe_inter;
+  spec.moe_latent = n.latent;
   spec.rows = R;
   spec.kind = kind;
   spec.is_global = is_global;
@@ -1058,8 +1110,20 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   }
   if (kind == WorkspaceOpKind::generic && !m->states.gdn.empty()) {
     const int Rg = std::max(R, gdn_chunk_rows());
-    for (const GdnDims& gd : m->states.gdn)
-      spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, GdnBufs::prefill(Rg, gd).floats());
+    const bool spread = gdp_spreads(m);
+    for (const GdnDims& gd : m->states.gdn) {
+      const size_t set = GdnBufs::prefill(Rg, gd).floats();
+      spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, set);
+      if (spread) spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
+      if (gd.updates > 1) {
+        // a gated delta product's pseudo set and outputs; their sum is core's term (op_sizing::gdn_prefill_floats)
+        const GdnBufs pseudo = GdnBufs::pseudo(Rg, gd);
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, pseudo.floats());
+        spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
+        spec.gdn_pre_floats = std::max(
+            spec.gdn_pre_floats, size_t(ws_sizing::gdn_prefill_floats(R, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates)));
+      }
+    }
   }
   if (kind == WorkspaceOpKind::drafter_context) {
     if (const int at = m->drafters.dflash_block(); at >= 0) {
@@ -1146,12 +1210,25 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   if (lay.attn_state.valid()) b->attn_state = lay.attn_state.ptr<float>(base);
   if (lay.split_state.valid()) b->split_state = lay.split_state.ptr<float>(base);
   if (lay.bind_gdn_pre && !m->states.gdn.empty()) {
-    b->pre = GdnBufs::prefill(std::max(spec.rows, gdn_chunk_rows()), m->states.gdn[0]);
+    const int Rg = std::max(spec.rows, gdn_chunk_rows());
+    b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
     b->pre.base = lay.act.ptr<float>(base);
+    b->gdp_pseudo = {};
+    b->gdp_out = nullptr;
+    for (const GdnDims& gd : m->states.gdn) {
+      if (gd.updates > 1 && lay.gdp_pseudo.valid()) {  // a gated delta product's pseudo set and outputs (gdn_layer)
+        b->gdp_pseudo = GdnBufs::pseudo(Rg, gd);
+        b->gdp_pseudo.base = lay.gdp_pseudo.ptr<float>(base);
+        b->gdp_out = lay.gdp_out.ptr<float>(base);
+        break;
+      }
+    }
   }
   if (lay.moe_idx.valid()) b->moe_idx = lay.moe_idx.ptr<int>(base);
   if (lay.bind_lora_ids_clear || lay.lora_ids.valid()) b->lora_ids = lay.lora_ids.ptr<int>(base);
   if (lay.moe_w.valid()) b->moe_w = lay.moe_w.ptr<float>(base);
+  if (lay.latent_in.valid()) b->latent_in = lay.latent_in.ptr<float>(base);
+  if (lay.latent_out.valid()) b->latent_out = lay.latent_out.ptr<float>(base);
   if (lay.bind_moe_stage) {
     b->moe_gu = lay.moe_gu.ptr<float>(base);
     b->moe_act = lay.moe_act.ptr<float>(base);
@@ -1187,8 +1264,8 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::rel_attn, r->window == 0,
                                                     r->loop_rank > 0, 0, nullptr, nullptr));
-    } else if (const auto* f = std::get_if<MoeBlock>(&blk);
-               f && m->need.rel_q > 0 && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
+    } else if (const auto* f = std::get_if<MoeBlock>(&blk); f && m->need.rel_q > 0 && f->mlp < 0 &&
+                                                              f->shared_inter == 0 && !f->router_in && f->latent == 0) {
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::moe, false,
                                                     f->loop_rank > 0, f->n_experts, nullptr, nullptr));
@@ -1237,6 +1314,21 @@ bool has_paged_drafter_context(const flyx_bmodel* m) {
 
 }  // namespace
 
+size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R) {
+  if (R <= 0) return 0;
+  size_t peak = prefill_max_workspace_bytes(m, R, 0);
+  if (has_paged_drafter_context(m))
+    peak = std::max(peak, carve_prefill_workspace(m, R, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr,
+                                                  nullptr));
+  return std::max(peak, carve_prefill_workspace(m, 1, 0, WorkspaceOpKind::head, true, m->need.max_loop_rank > 0,
+                                                m->need.moe_experts, nullptr, nullptr));
+}
+
+int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows) {
+  if (!m->paged || asked <= 0 || max_pass_rows <= 0) return 0;
+  return std::min(asked, max_pass_rows);
+}
+
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes) try {
   if (!m || !out_bytes) return fail("prefill_workspace_minimum: null argument");
@@ -1244,7 +1336,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Four of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // Five of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
   // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
   // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
   // (carve_prefill_workspace, the function the pass carves by), never an estimate.
@@ -1270,17 +1362,22 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
   //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
+  // * A gated delta product's fusion=0 passes (gdp_spreads): gdn_conv and gdn_prep's token set beside the pseudo set
+  //   it is spread into, where the models' sizing quotes the fused pass's (the pseudo set and its outputs).  It lands
+  //   in the generic carve, so a layer step names its widest carve, and the embedding's and the head's steps their HC
+  //   generic carve.
   // -1 (any step) names the largest of its kinds' floors.
   PrefillStepFloorPolicy policy;
   policy.split_attention = m->opt.kernels.attention == kAttnSplit;
   policy.load_q8 = m->need.load_q8;
   policy.decode_once_from = m->need.decode_once_from;
   policy.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, rows);
-  policy.has_hc_expand_step = hc_phase_in_step(m, FLYX_HC_EXPAND);
+  policy.has_hc_expand_step = !m->hc_static && hc_phase_in_step(m, FLYX_HC_EXPAND);  // a static one carves nothing
   policy.has_hc_collapse_step = hc_phase_in_step(m, FLYX_HC_COLLAPSE);
   policy.has_paged_drafter_context = has_paged_drafter_context(m);
   policy.has_generic_drafter_context =
       paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
+  policy.gdp_token_set = gdp_spreads(m);
   *out_bytes = compute_prefill_workspace_minimum(
       rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
       [&] {
@@ -1333,6 +1430,7 @@ void paged::ensure_runtime(flyx_bmodel* m) {
   }
   m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
                                          std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
+  m->paged->set_pinned_ceiling([m] { return compute_live_pinned_ceiling(m); });
 }
 
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink) {
@@ -1601,8 +1699,8 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
   bool any_packed = false;
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<AttnBlock>(&blk);
-    if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
-        size_t(a->kv) >= m->states.kv.size())
+    if (!a || a->index_state < 0 || a->index_mode == FLYX_INDEX_DSA || a->group <= 0 || a->budget <= 0 ||
+        a->kv < 0 || size_t(a->kv) >= m->states.kv.size())
       continue;
     const KvSpec& k = m->states.kv[size_t(a->kv)];
     if (!k.sparse) continue;
@@ -1760,7 +1858,7 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
 // from one VMM slab when the driver supports VMM so tiered strata pools can
 // share the same physical memory during decode.
 int ensure_prefill_rows(flyx_bmodel* m, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   const bool want_lm = layer_major_for_rows(m, rows).sub_rows > 0;
@@ -1817,7 +1915,7 @@ void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
 // as the shared buffers are (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces
 // kPiecesFloor.
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   const audit::Scope audit_scope("workspace", "loan prefill buffers");
   void* base = nullptr;
   size_t total = 0, held = 0;
@@ -1872,7 +1970,7 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
   if (!p || !p->owned_prefill_alloc) return;
   if (p->owned_prefill_in_pool) {
     if (m) {
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
     }
     p->owned_prefill_alloc = nullptr;
@@ -1883,7 +1981,7 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
     return;
   }
   if (m) {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
     if (p->owned_prefill_pieces)
       p->owned_prefill_pieces.reset();
@@ -1956,7 +2054,8 @@ using QsaShape = paged::QsaGroupKeep;
 QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->index_state >= 0 && a->group > 0)
-      return paged::qsa_group_keep(a->group, a->budget);
+      // a DSA layer's K/V stays on the device: no QsaCache (its selection reads a position anywhere)
+      return a->index_mode == FLYX_INDEX_DSA ? QsaShape{} : paged::qsa_group_keep(a->group, a->budget);
   return {};
 }
 
@@ -2191,7 +2290,9 @@ bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* 
   if (!layout || !m) return false;
   if (layout->n_device_positions < 0 || layout->n_copy_host < 0) return false;
   if (!paged::paged_kv_mode_known(layout->paged_kv)) return false;  // ABI 113: no such FLYX_PAGED_KV_*
+  if (layout->bound_pass_rows < 0) return false;
   s->paged_kv_mode = layout->paged_kv;
+  s->own.bound_pass_rows = layout->bound_pass_rows;  // build_seq clamps it to the passes the sequence takes
   const int t_kv = target_kv_count(m);
   s->device_positions_per_cache.clear();
   if (layout->n_device_positions > 0) {
@@ -2496,7 +2597,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   std::shared_lock residency(m->residency_mu);
   out->weights = m->bytes;
   {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     out->workspace = m->prefill_bytes + m->owned_prefill_bytes.load(std::memory_order_relaxed) +
                      m->qsa_stage_held.load(std::memory_order_acquire) +
                      m->prefill_embeds_cap * sizeof(float) +
@@ -2718,8 +2819,9 @@ namespace {
 // The MTP layer's part of the state table's cache i past 8 of option mtp_window's windows (a whole cache of fewer is
 // small, and its every position read exactly anyway): its draft steps read its last `window` positions exactly and
 // the others through a copy of mtp_copy bits where strata attention is compiled for its heads (`copy`), else its first
-// `sink` positions only, at most what the window leaves of the context.  `on` false: no such part (another cache, or a
-// shorter context).
+// `sink` positions only, at most what the window leaves of the context.  `on` false: no such part (another cache, a
+// shorter context, or a layer with a DSA indexer, whose rows read the few positions its selection picks anywhere in the
+// context: the whole cache).
 struct MtpPart {
   bool on = false, copy = false;
   int window = 0, sink = 0;
@@ -2729,7 +2831,7 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   MtpPart p;
   if (!m->drafters.has(DrafterKind::kMtp) || ko.mtp_window <= 0 || (long long)s->cap <= 8ll * ko.mtp_window) return p;
   const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
-  if (int(i) != a.kv) return p;
+  if (int(i) != a.kv || a.dsa()) return p;
   p.on = true;
   p.copy = ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
   p.window = ko.mtp_window;
@@ -2862,10 +2964,8 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     switch (part) {
       case StatePart::gdn: {
         const GdnDims& gd = m->states.gdn[i];
-        const size_t values = size_mul(gd.nv, gd.dv);
-        add(size_mul(size_mul(values, gd.dk), sizeof(float)));
-        const size_t channels = size_add(size_mul(2, size_mul(gd.nk, gd.dk)), values);
-        add(size_mul(size_mul(gd.ck - 1, channels), sizeof(float)));
+        add(size_mul(size_mul(size_mul(gd.nv, gd.dv), gd.dk), sizeof(float)));
+        add(size_mul(size_mul(gd.ck - 1, gd.C()), sizeof(float)));  // the window, gd.updates steps a row wide
         break;
       }
       case StatePart::sconv: {
@@ -3193,7 +3293,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     IndexBuf ib;
     ib.dim = ix.dim;
     ib.group = std::max(1, ix.group);
-    ib.prec = index_prec;
+    ib.prec = ix.prec >= 0 ? ix.prec : index_prec;  // a DSA indexer's keys at their bits
     ib.max_groups = s->cap / ib.group + 1;
     // The raw ring: the rows of the rounds a rewind reaches back across, a pass's rows, and the incomplete group
     // before them (rewind_floor: no rewind past what it holds).
@@ -3221,7 +3321,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (m->need.index_group) {
     const int stride = s->cap / m->need.index_group + 1;
     s->index_tile = qsa_static_score_tile(stride);
-    s->index_scores_bytes = size_t(s->index_tile) * size_t(stride) * sizeof(float);
+    s->index_scores_bytes =  // tile x stride floats (op_sizing.h)
+        size_t(ws_sizing::index_score_floats(s->index_tile, s->cap, m->need.index_group)) * sizeof(float);
     s->index_selected_cap = std::max(s->index_tile, std::min(kIndexTileMax, s->cap));
     s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)
@@ -4082,6 +4183,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
+      s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
+      CK(create_event_flags(&s->pass_counted, cudaEventDisableTiming));
     }
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
@@ -4178,7 +4281,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //   2. QSA indexer: index_scores + index_select_scratch (live only in qsa_score_and_select)
   //   3. attention: qsa_spill + own.part (live together inside qsa_selected_attention; own.part stays outside the pool
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
-  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
+  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds and prompt passes:
+  //      the larger of the rounds' copies and the passes' ring, paged_pass_gather_bytes)
   //   5. NVFP4 split-K TMA partial sums: own.scratch.fp4_parts (live only during a single main-stream gemm_fp4_tma
   //      launch; side_scratch clears it). Aliases cz+ci (always disjoint from logits) at 0 extra VRAM whenever
   //      cz+ci >= fp4_parts_b and MoE gather cannot overlap an NVFP4 shared expert (gather_b == 0 || !n.moe_shared_fp4);
@@ -4190,7 +4294,40 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
-  const size_t gather_b = align256(s->own.gather_buf_bytes);
+  // A prompt pass on the bound decode layout (seq_limits' bound_rows), as wide as the layout asks and one pass of the
+  // sequence takes: its pass ring covers it too.
+  s->own.bound_pass_rows = bound_pass_rows(m, s->own.bound_pass_rows, s->max_pass_rows);
+  if (s->own.pass_ring_bytes < 0)
+    s->own.pass_ring_bytes =
+        int64_t(paged_pass_gather_bytes(m, std::max({s->pass_cap, s->rows_cap, s->own.bound_pass_rows})));
+  m->pass_ring_bytes.store(uint64_t(s->own.pass_ring_bytes), std::memory_order_relaxed);
+  const size_t pass_ring_b = size_t(s->own.pass_ring_bytes);
+  if (pass_ring_b > 0) s->pass_count_host = s->pinned_alloc<int>(1);
+  // Its workspace is carved here, beside everything a pass reads (PagedPassScope's own_ws_), and where the pass is
+  // wider than the shared prefill buffers (pass_cap) its row buffers too, laid out as a temporary plan's of one pass
+  // (with the pass rings max_pass_rows counts on): nothing is mapped for either, and the sequence's bytes count both.
+  if (s->own.bound_pass_rows > 0) {
+    s->own.bound_ws_bytes = align256(prefill_pass_workspace_bytes(m, s->own.bound_pass_rows));
+    s->own.bound_ws = s->alloc<uint8_t>(s->own.bound_ws_bytes);
+    if (s->own.bound_pass_rows > s->pass_cap) {
+      LayerMajor one_pass;
+      one_pass.pass_rings = true;
+      s->bound_bufs_bytes = prefill_carried_bytes(m, s->own.bound_pass_rows, one_pass, nullptr);
+      uint8_t* const base = s->alloc<uint8_t>(s->bound_bufs_bytes);
+      size_t off = 0;
+      carve_prefill(m, s->own.bound_pass_rows, &one_pass, &s->bound_bufs, [&](size_t bytes) {
+        void* q = bytes ? base + off : nullptr;
+        off += align256(bytes);
+        return q;
+      });
+    }
+  }
+  if (!s->dry && s->own.bound_pass_rows > 0) {  // a session's room (not seq_size's quote, nor a scratch sequence)
+    m->bound_ws_bytes.store(s->own.bound_ws_bytes, std::memory_order_relaxed);
+    m->bound_bufs_bytes.store(s->bound_bufs_bytes, std::memory_order_relaxed);
+    m->bound_pass_rows.store(s->own.bound_pass_rows, std::memory_order_relaxed);
+  }
+  const size_t gather_b = align256(std::max(s->own.gather_buf_bytes, pass_ring_b));
   const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
   const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));
   const size_t head_b = logits_b + head_tail_b;
@@ -4266,6 +4403,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
   if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
+  s->pass_gathered_bytes = pass_ring_b > 0 ? gather_b : 0;
   auto floats = [s](size_t count) { return s->alloc<float>(count); };
   BlockDrafterScratch& blk = s->drafter.block;
   if (d) {
@@ -4455,7 +4593,7 @@ void seq_free(flyx_seq* s) {
   }
   if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
-    std::lock_guard<std::mutex> plock(bm->prefill_mu);
+    std::lock_guard plock(bm->prefill_mu);
     {
       std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
       auto& v = bm->active_seqs;
@@ -4465,7 +4603,8 @@ void seq_free(flyx_seq* s) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
         for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
-                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->ple_prefetch.side()})
+                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->pass_lane.stream(),
+                                s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
@@ -4476,6 +4615,7 @@ void seq_free(flyx_seq* s) {
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->cpu_execution) detach_cpu_session(m, s);
+  if (m) paged::leave_expert_cache(m, s->st);
   delete s;
 }
 

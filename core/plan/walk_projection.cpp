@@ -18,7 +18,7 @@ using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
-bool has(const std::unordered_set<uint64_t>* s, uint64_t k) { return s && s->count(k) != 0; }
+bool has(const KeySet* s, uint64_t k) { return s && s->count(k) != 0; }
 
 // The plan left this object's host tier to the session (no explicit tier for it).
 bool tier_open(const WalkPlan& wp, size_t id) {
@@ -283,6 +283,7 @@ WalkOptions pass_walk_options(const PassWalkContract& c) {
   o.exclude_decode_lent_rows = c.phase == 1;
   o.pack_resident_weights_in_pool = true;
   o.carried_prefill_bytes = c.phase == 0 ? c.carried_prefill_bytes : 0;
+  o.stage_ring_floor_bytes = c.phase == 0 ? c.stage_ring_floor_bytes : 0;
   return o;
 }
 

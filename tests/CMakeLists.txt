@@ -3,15 +3,21 @@
 #   core/tokenizer/      tokenizer vs HuggingFace on recorded cases; its BPE vs the rule on vocabularies made there
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
+#   ops/activation/      NemoChonk's squared ReLU vs values worked out apart
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
+#   ops/moe/             the router's bias on its logits vs selections written out, and the bias on its scores
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
+#   ops/hc/              a wide residual's static read and write (HC READ and WRITE) vs rows computed by hand
+#   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
 #                        from a GGUF drafter file, drafter files that are refused
+#   models/vision/       Mistral's image preprocessing against OpenCV's resize and mistral_common; Pixtral's tower
+#                        from an mmproj's header
 #   core/exec/           telemetry (what the server reports to monitors), the request pipeline, a reply's text,
 #                        the scheduler (requests taking turns), the C API
 #   core/render/         chat templates vs transformers
@@ -23,16 +29,19 @@
 #                        the positions it still holds for rewinds, restores and snapshots); the rings checkpoints
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
-#                        load; a session's allocation failed back to its caller
+#                        load; a session's allocation failed back to its caller; a wide residual's rules at open and
+#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one against
+#                        their composition written out (latent_moe_test.cpp, built with the backend's source)
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
-#                        models and their golden outputs), and a real model vs transformers
+#                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
+#                        tower on the backends and vs transformers (pixtral_mmproj.py writes its mmproj)
 #   apps/flyx-server/    the stored responses and the HTTP API (run against a live server)
 #   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model),
 #                        flyx monitor's frame (a stand-in server)
 #   apps/common/         numbers given on the command line, the drafters fetched beside a model
 #   bench/ab/            two builds' records of one prompt set compared answer for answer, round for round
 #                        (same_runs.py)
-#   python/reference/    the Python reference vs transformers
+#   python/reference/    the Python reference vs transformers; NemoChonk's (no transformers model) against itself
 #   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; a
 #                        V-LoRA's export and what is refused of it; a V-LoRA file's tensors are its sources'
 #                        (check_lora_convert.py)
@@ -223,6 +232,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(harmony_format_test models/formats/harmony_test.cpp)
 flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
 flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
+flyx_add_unit_test(mistral_format_test models/formats/mistral_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
 flyx_add_unit_test(jinja_local_changes_test third_party/jinja/local_changes_test.cpp NO_PCH flyx_jinja)
@@ -251,6 +261,9 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
+# A gated delta product's prefill scratch, workspace and round work at three updates a token (no model, no GPU).
+flyx_add_unit_test(gdn_sizing_test core/plan/gdn_sizing_test.cpp)
+flyx_register_test(gdn_sizing gdn_sizing_test)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_checkpoints_test core/exec/prefill_checkpoints_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
@@ -259,8 +272,10 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
+flyx_add_unit_test(key_set_test core/plan/key_set_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
+flyx_add_unit_test(bound_pass_stage_test core/plan/bound_pass_stage_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
@@ -277,6 +292,7 @@ flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
 flyx_add_unit_test(step_position_test models/common/step_position_test.cpp)
 flyx_add_unit_test(shared_blocks_test models/common/shared_blocks_test.cpp)
 flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
+flyx_add_unit_test(prompt_touch_test core/plan/prompt_touch_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
 flyx_add_unit_test(unified_execution_loop_test core/exec/unified_execution_loop_test.cpp)
@@ -299,11 +315,22 @@ flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_widt
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
+# ABI 142's struct sizes, and a block built zeroed of each extended kind meaning its kind without ABI 142's fields
+# (include/flyx/backend_abi.h).
+flyx_add_unit_test(abi_defaults_test include/flyx/abi_defaults_test.cpp)
+add_test(NAME abi_defaults COMMAND abi_defaults_test)
+flyx_add_unit_test(relu2_test ops/activation/relu2_test.cpp)
+add_test(NAME relu2 COMMAND relu2_test)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
 flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
 add_test(NAME dtype_quantize COMMAND quantize_test)
+flyx_add_unit_test(route_logit_test ops/moe/route_logit_test.cpp)
+add_test(NAME route_logit COMMAND route_logit_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+# DeepSeek's lightning indexer (DSA, ABI 142) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
+flyx_add_unit_test(dsa_ops_test ops/qsa/dsa_test.cpp)
+add_test(NAME dsa_ops COMMAND dsa_ops_test)
 flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
 add_test(NAME ple_hash COMMAND ple_hash_test)
 flyx_add_unit_test(rope_interleaved_test ops/rope/interleaved_test.cpp)
@@ -312,6 +339,12 @@ flyx_add_unit_test(kv_nvfp4_test ops/attention/kv_nvfp4_test.cpp)
 add_test(NAME kv_nvfp4 COMMAND kv_nvfp4_test)
 flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
 add_test(NAME draft_tree COMMAND draft_tree_test)
+# A wide residual's static read and write (ops/hc/ref.h, ABI 142 HC READ and WRITE).
+flyx_add_unit_test(hc_ops_test ops/hc/hc_test.cpp)
+add_test(NAME hc_ops COMMAND hc_ops_test)
+# The gated delta product's float64 reference (ABI 142): u steps a token, its pseudo-rows, the floor, the gated norm.
+flyx_add_unit_test(gdn_product_test ops/gdn/product_test.cpp)
+add_test(NAME gdn_product COMMAND gdn_product_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -321,10 +354,25 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
+# The reference's gated delta product (ABI 142) through the backend ABI against its formulas: passes, rounds, folds.
+flyx_add_unit_test(cpu_ref_gdp_test backends/cpu_ref/gdp_test.cpp)
+add_dependencies(cpu_ref_gdp_test flyx-cpu_ref)
+add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
+# DSA (ABI 142) on the reference: an attention block's selected positions, prefilled, as backend_abi.h says.
+flyx_add_unit_test(cpu_ref_dsa_test backends/cpu_ref/dsa_test.cpp)
+add_dependencies(cpu_ref_dsa_test flyx-cpu_ref)
+add_test(NAME cpu_ref_dsa COMMAND cpu_ref_dsa_test)
+# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts run block by block, side rows by hand.
+flyx_add_unit_test(cpu_ref_latent_moe_test backends/cpu_ref/latent_moe_test.cpp)
+add_test(NAME cpu_ref_latent_moe COMMAND cpu_ref_latent_moe_test)
 # ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)
 add_test(NAME cpu_ref_seq_geometry COMMAND cpu_ref_seq_geometry_test)
+# ABI 142's HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
+flyx_add_unit_test(cpu_ref_wide_residual_test backends/cpu_ref/wide_residual_test.cpp)
+add_dependencies(cpu_ref_wide_residual_test flyx-cpu_ref)
+add_test(NAME cpu_ref_wide_residual COMMAND cpu_ref_wide_residual_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
 set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)
@@ -332,6 +380,28 @@ add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/te
 set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
+# The tiny NemoChonk (Mistral 5) flavours in llama.cpp's GGUF layout (F32 with the MTP layer inside, BF16 and
+# ggml-org's MXFP4 with an mtp-*.gguf beside, a Pixtral mmproj each) and their goldens from the float64 reference (the
+# image's rows from transformers).
+set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
+add_test(NAME make_nemochonk
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
+# TIMEOUT: minutes of numpy on every core, half an hour on a busy machine.
+set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny TIMEOUT 3600)
+# NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
+# backend here, CUDA's cases as their arguments say.
+flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
+add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
+add_test(NAME nemochonk_cpu_ref COMMAND nemochonk_e2e_test ${nemochonk_assets})
+set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+# NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
+flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
+add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
+set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+# NemoChonk's tree and manifests on the fixture's file sets: every weight in one object, by its name (pure CPU).
+flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
+add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
+set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
@@ -367,16 +437,27 @@ flyx_register_test(core_ledger core_ledger_test)
 flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
 target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
 flyx_register_test(commit_room commit_room_test)
+flyx_add_unit_test(map_room_test backends/cuda/map_room_test.cpp)
+target_sources(map_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/map_room.cpp)
+flyx_register_test(map_room map_room_test)
+flyx_add_unit_test(ddr_envelope_test backends/cuda/ddr_envelope_test.cpp)
+flyx_register_test(ddr_envelope ddr_envelope_test)
 flyx_add_unit_test(tune_files_test bench/tune_files_test.cpp)
 target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune_files.cpp)
 flyx_register_test(tune_files tune_files_test)
 flyx_add_unit_test(scratch_cover_test bench/scratch_cover_test.cpp)
 flyx_register_test(scratch_cover scratch_cover_test)
+# llama.cpp's KL base file (bench/quality/llama_kld_base.h) on files the test writes in its layout: the header, the
+# tokens, every record within half a code, one position's comparison, and the files refused rather than misread.
+flyx_add_unit_test(llama_kld_base_test bench/quality/llama_kld_base_test.cpp)
+target_sources(llama_kld_base_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/quality/llama_kld_base.cpp)
+flyx_register_test(llama_kld_base llama_kld_base_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
 flyx_register_test(expert_destination expert_destination_test)
 flyx_add_unit_test(step_spans_test backends/cuda/regions/step_spans_test.cpp)
+target_sources(step_spans_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/loader/weight_layout.cpp)
 flyx_register_test(step_spans step_spans_test)
 flyx_add_unit_test(step_preflight_test backends/cuda/runtime/paged/step_preflight_test.cpp)
 flyx_register_test(step_preflight step_preflight_test)
@@ -433,11 +514,18 @@ flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
+flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
+flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
 if(TARGET flyx-cuda)
   add_dependencies(vision_test flyx-cuda)
+endif()
+flyx_add_unit_test(pixtral_vision_test e2e/pixtral_vision_test.cpp)
+add_dependencies(pixtral_vision_test flyx-cpu_ref)
+if(TARGET flyx-cuda)
+  add_dependencies(pixtral_vision_test flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
 if(MSVC)
@@ -552,6 +640,8 @@ add_test(NAME gguf_qwen2_none COMMAND tokenizer_test ${ASSETS}/qwen2_none.gguf $
 # from its tokenizer.json through python/convert (tokenizer_export) in a .flyx file.
 add_test(NAME gguf_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.gguf ${ASSETS}/gemma4_tok.json)
 add_test(NAME flyx_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.flyx ${ASSETS}/gemma4_tok.json)
+# Mistral's Tekken kind (tiktoken's BPE, tokenizer.ggml.pre tekken-num3, <s> before a raw prompt), against tiktoken.
+add_test(NAME gguf_tekken_tok COMMAND tokenizer_test ${ASSETS}/tekken_tok.gguf ${ASSETS}/tekken_tok.json)
 # The tiny models from their GGUF files: the golden outputs, drafting, sampling, reuse.
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
 # The tiny Nemotron-H (Mamba-2, attention and gateless experts) against transformers, lookup's rounds, sessions.
@@ -565,7 +655,7 @@ flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
 set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none
-                     gguf_gemma4_tok flyx_gemma4_tok gguf_cpu_ref gguf_nemotron_h_cpu_ref
+                     gguf_gemma4_tok flyx_gemma4_tok gguf_tekken_tok gguf_cpu_ref gguf_nemotron_h_cpu_ref
                      PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
 flyx_add_py_test(dspine_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/dspine_test.py ARGS ${ASSETS} FIXTURES assets)
@@ -573,6 +663,9 @@ flyx_add_py_test(eagle4_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/eag
 flyx_add_py_test(draft_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/draft_test.py ARGS ${ASSETS} FIXTURES assets)
 flyx_add_py_test(reference_vs_transformers ${CMAKE_SOURCE_DIR}/tests/python/reference/check_vs_hf.py
                  ARGS ${ASSETS}/hf_target ${ASSETS}/tiny.flyx FIXTURES assets)
+# NemoChonk's float64 reference against itself: the GDP's delta rules as one product, prompts cut anywhere, the MTP's
+# recursion, greedy with MTP drafts as plain (no model file).
+flyx_add_py_test(nemochonk_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/nemochonk_test.py)
 add_test(NAME tokenizer COMMAND tokenizer_test ${ASSETS}/tiny.flyx ${ASSETS}/tokenizer_cases.json)
 # MiniCPM5's pre-tokenizer (numbers in groups of three first), on the tiny Llama's tokenizer, against tokenizers.
 add_test(NAME tokenizer_minicpm5
@@ -637,7 +730,8 @@ flyx_add_py_test(model_timestamps ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/m
                  FIXTURES assets)
 
 add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.json
-                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates ${ASSETS}/gemma4_tok.gguf)
+                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates ${ASSETS}/gemma4_tok.gguf
+                                     ${ASSETS}/tekken_tok.gguf)
 # The tokenizer's BPE against the rule a pass per merge, and the .flyx reader on wrong files: on files the tests
 # write themselves (no model, no Python).
 add_test(NAME bpe_merges COMMAND merge_test ${CMAKE_BINARY_DIR})
@@ -674,11 +768,15 @@ add_test(NAME chat_harmony COMMAND harmony_format_test)
 add_test(NAME chat_muse_glimmer COMMAND muse_glimmer_format_test)
 # Gemma 4's replies read back, and the chat of its own template: its thinking marks, its reply tokens and grammar.
 add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/core/render/templates/gemma4.jinja)
+# Mistral's (NemoChonk's) replies read back at every split of their text, and the chat of a template in its prompt's
+# shape: its thinking marks, its reply tokens and grammar, thinking off as its least effort.
+add_test(NAME chat_mistral COMMAND mistral_format_test)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
                                   ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja)
-# Reply grammars (tool_choice, response_format) in both call languages and in Gemma 4's, on the tiny model's tokenizer.
-add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
+# Reply grammars (tool_choice, response_format) in both call languages, in Gemma 4's and in Mistral's, on the tiny
+# model's tokenizer; Mistral's marks also as the control tokens of the Tekken fixture.
+add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx ${ASSETS}/tekken_tok.gguf)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
 flyx_register_test(jinja_local_changes jinja_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
@@ -748,9 +846,14 @@ add_test(NAME unified_planner COMMAND unified_planner_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
+# The object key containers against the standard ones: changes, copies that share, order-free hashes (pure CPU).
+add_test(NAME key_set COMMAND key_set_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
+# A prompt pass on the bound decode layout over pageable expert groups: the routed ones staged, or the prompt's own
+# layout, priced (core/plan/bound_pass_stage.h).
+add_test(NAME bound_pass_stage COMMAND bound_pass_stage_test)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME residency_identity COMMAND residency_identity_test)
 add_test(NAME step_position_pricing COMMAND step_position_pricing_test)
@@ -762,6 +865,8 @@ add_test(NAME step_position COMMAND step_position_test)
 # What architectures share to build their descriptions, on tables made in the test (no file).
 add_test(NAME shared_blocks COMMAND shared_blocks_test)
 add_test(NAME cold_layer_caps COMMAND cold_layer_caps_test)
+# The measured share of experts a prompt pass touches, and the prompt manifests billed at it (pure CPU).
+add_test(NAME prompt_touch COMMAND prompt_touch_test)
 # A tied head's whole-table read keeps the embedding's table on the card in the decode layout (pure CPU).
 add_test(NAME tied_head_decode COMMAND tied_head_decode_test)
 add_test(NAME unified_execution_loop COMMAND unified_execution_loop_test)
@@ -806,8 +911,23 @@ set_tests_properties(request PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 add_test(NAME bench_per_request_width COMMAND bench_per_request_width_test ${ASSETS}/tiny.flyx)
 set_tests_properties(bench_per_request_width PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME ref_sums COMMAND sums_test)
+# Mistral's image preprocessing (Pixtral's towers): the size rule, a budget's long edge, an image's tokens and
+# patches, and the area resize's bits against OpenCV's (models/vision/check_mistral_image.py checks more).
+add_test(NAME mistral_image COMMAND mistral_image_test)
+# Mistral 3's Pixtral tower from NemoChonk's mmproj headers (llama.cpp's Q8_0 Nano and Flash, unsloth's BF16): its
+# program, and the files it refuses with the reason.
+add_test(NAME pixtral_models COMMAND pixtral_models_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
+# Mistral 3's Pixtral tower on the backends (a tiny one after the tiny VLM's text model): its images' tokens (one
+# over a token budget) and embeddings, cpu_ref and CUDA alike (exact, q8, nvfp4, a Q8_0 file; fusion=0; CUDA's float32
+# row GEMMs, gemm=rows, and its tensor cores), two images in one encode, a prompt holding two images decoded with and
+# without MTP; and the tower of a tiny mmproj written as llama.cpp's converter writes NemoChonk's, against
+# transformers' PixtralVisionModel and Mistral3MultiModalProjector.
+add_test(NAME pixtral_vision COMMAND pixtral_vision_test)
+set_tests_properties(pixtral_vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:pixtral_vision_test>")
+flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.py
+                 ARGS $<TARGET_FILE:pixtral_vision_test> ${CMAKE_BINARY_DIR}/pixtral_oracle)
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
@@ -860,6 +980,17 @@ flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_t
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
 flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
+# kld --ref-llama-cpp on the tiny model (cpu_ref): kld --save's distributions written in llama.cpp's KL base layout give
+# back the 16-bit codes' rounding alone (each chunk read from the bos at llama.cpp's positions); a first token not
+# special or records a position late do not; another vocabulary, a file cut short and the flags its file replaces
+# refused.
+flyx_add_py_test(kld_llama_cpp ${CMAKE_SOURCE_DIR}/tests/bench/quality/kld_llama_cpp_test.py
+                 ARGS $<TARGET_FILE:kld> ${ASSETS}/tiny.flyx FIXTURES assets)
+# tests/e2e/check_nemochonk.py's vision step on the tiny Qwen4Exp VLM (cpu_ref): kld run as the step runs it
+# (llama-server's context) takes a 1024-token image whole, and kld's line an image shows it shrunk at kld's default
+# context.
+flyx_add_py_test(check_nemochonk_vision ${CMAKE_SOURCE_DIR}/tests/e2e/check_nemochonk_vision_test.py
+                 ARGS $<TARGET_FILE:kld> ${qwen4exp_assets} FIXTURES qwen4exp_models)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
@@ -874,6 +1005,8 @@ flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
 flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)
+# tools/compare_bits.py, which compares two `cuda_op_test --bits` runs, on files the test writes.
+flyx_add_py_test(compare_bits ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_bits_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)
@@ -1020,8 +1153,9 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
-# chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf).
-set_property(TEST chat APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
+# chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
+# Tekken fixture (tekken_tok.gguf).
+set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
@@ -1098,6 +1232,17 @@ if(TARGET flyx-cuda)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_alloc_obj>)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # cpu_ref_gdp's gated delta product through the CUDA backend against the same formulas (its weights bf16 values).
+  add_dependencies(cpu_ref_gdp_test flyx-cuda)
+  flyx_register_test(cuda_gdp cpu_ref_gdp_test cuda)
+  # cpu_ref_dsa's DSA attention through the CUDA backend against the same text (its weights bf16 values).
+  add_dependencies(cpu_ref_dsa_test flyx-cuda)
+  flyx_register_test(cuda_dsa cpu_ref_dsa_test cuda)
+  # NemoChonk's FFN regions (moe_layer's latent experts with the squared-ReLU MLP beside them, a body or normed each;
+  # relu2_body) through the CUDA backend against cpu_ref on the same description, fused and fusion=0.
+  flyx_add_unit_test(cuda_latent_moe_layer_test backends/cuda/regions/latent_moe_layer_test.cpp)
+  add_dependencies(cuda_latent_moe_layer_test flyx-cpu_ref flyx-cuda)
+  flyx_register_test(cuda_latent_moe_layer cuda_latent_moe_layer_test)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_unified_load PROPERTIES FIXTURES_REQUIRED assets)
@@ -1285,6 +1430,34 @@ if(TARGET flyx-cuda)
   # Rounds of several sequences on a stack of hyper-connections (regions/batch_hc.cpp): fused and generic layers.
   add_test(NAME qwen4exp_cuda_shared COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda shared)
   set_tests_properties(qwen4exp_cuda_shared PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  # The decode expert cache: MoE models with most of their experts in host memory, against the same with none there.
+  flyx_add_unit_test(expert_cache_test e2e/expert_cache_test.cpp)
+  add_dependencies(expert_cache_test flyx-cuda)
+  add_test(NAME expert_cache_cuda COMMAND expert_cache_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
+  set_tests_properties(expert_cache_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
+                       LABELS "gpu;golden")
+  # Prompt passes that copy their cold experts to the device: the tokens of pass_gather=0, and the ring only where a
+  # pass copies.
+  flyx_add_unit_test(pass_gather_test e2e/pass_gather_test.cpp)
+  add_dependencies(pass_gather_test flyx-cuda)
+  add_test(NAME pass_gather_cuda COMMAND pass_gather_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
+  set_tests_properties(pass_gather_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
+                       LABELS gpu)
+  # A short prompt in a session whose decode layout is bound runs on it: nothing published, the tokens of its own layout.
+  flyx_add_unit_test(bound_pass_test e2e/bound_pass_test.cpp)
+  add_dependencies(bound_pass_test flyx-cuda)
+  add_test(NAME bound_pass_cuda COMMAND bound_pass_test ${qwen4exp_assets} ${nemochonk_assets})
+  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models" LABELS gpu)
+  # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
+  # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
+  # groups giving the resident ones' bits.
+  add_dependencies(nemochonk_e2e_test flyx-cuda)
+  add_test(NAME nemochonk_cuda COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda)
+  set_tests_properties(nemochonk_cuda PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
+  add_test(NAME nemochonk_cuda_unfused COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda unfused)
+  set_tests_properties(nemochonk_cuda_unfused PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
+  add_test(NAME nemochonk_cuda_offload COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda offload)
+  set_tests_properties(nemochonk_cuda_offload PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
   flyx_add_golden_test(golden_cuda_qwen3_gguf ARGS cuda qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_qwen3_gguf_lora ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
@@ -1314,16 +1487,20 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
-                 backends/cuda/op_test_host.cpp)
+                 backends/cuda/op_test_host.cpp
+                 backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
+                 backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
+                 backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   endif()
-  # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp)
-  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_core)
+  # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp).  flyx_cuda_host and the backend's
+  # objects: the stage lane a gathered prompt pass copies on (runtime/stage_lane.cpp, op_test_nemochonk_moe.cu).
+  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_cuda_host flyx_core)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
+  foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid nemochonk)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
   # The run's long families (test_inkling2_rounds and test_round_seqs in op_test.cu), which no part has: not smoke
@@ -1472,7 +1649,7 @@ if(TARGET flyx-cuda)
   set_tests_properties(step4_startup_cuda PROPERTIES FIXTURES_REQUIRED "gguf_assets;qwen4exp_models")
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
-  set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
+  set_property(TEST ${flyx_gpu_tests} residual_decision vision pixtral_vision pixtral_oracle APPEND PROPERTY LABELS gpu)
   flyx_register_test(cuda_prefill_quote cuda_loader_test prefill-quote)
   add_executable(tuning_workspace_test backends/cuda/tuning_workspace_test.cpp)
   target_include_directories(tuning_workspace_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
@@ -1499,7 +1676,7 @@ endforeach()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# golden_cuda_pdl (24 to 30 s) and the six cuda_ops_<shard> / inkling2_cuda_{core,strata} suites: the others a few
+# golden_cuda_pdl (24 to 30 s) and the seven cuda_ops_<shard> / inkling2_cuda_{core,strata} suites: the others a few
 # seconds each, so that they run beside those (the gguf_cuda runs, as long as them or longer, would set quick's time
 # instead).  The second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU
 # every kernel but the long families' against float64 (gate 1, sharded into cuda_ops_<shard>), the tiny Qwen3.5 (MTP,
@@ -1518,9 +1695,10 @@ if(TARGET flyx-cuda)
                APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
+                    cuda_ops_nemochonk
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
-                    cuda_loader cuda_speed_copies elastic_load_cuda vision residual_decision
+                    cuda_loader cuda_speed_copies elastic_load_cuda vision pixtral_vision residual_decision
                     APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

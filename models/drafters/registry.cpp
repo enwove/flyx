@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "models/drafters/drafter_tree.h"
 #include "models/gguf.h"
 
 namespace flyx::models::drafters {
@@ -23,6 +24,18 @@ auto in_companion(int i, F fn) {
   } catch (const std::exception& e) {
     throw std::runtime_error(companion_label(i) + e.what());
   }
+}
+
+// MTP block blk's expert_layer: the models' choice for its MoE (drafter_tree.h mtp_experts_apart).
+int mark_expert_layer(Tables& T, int blk) {
+  flyx_model_desc d{};
+  d.n_weights = int32_t(T.weights.size());
+  d.weights = T.weights.data();
+  d.n_blocks = int32_t(T.blocks.size());
+  d.blocks = T.blocks.data();
+  flyx_mtp_block& m = T.at(blk).mtp;
+  m.expert_layer = mtp_experts_apart(d, m.mlp) ? 1 : 0;
+  return blk;
 }
 
 }  // namespace
@@ -167,7 +180,7 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
   explicit_post_norm_ = target.has_post_norm_tap;
   hc_taps_ = target.hc_taps;
   if (kind == Drafter::kMtp && mtp && mtp->build) {  // a step a draft, as MTP's
-    const int blk = mtp->build(mtp_companion_);
+    const int blk = mark_expert_layer(T, mtp->build(mtp_companion_));
     context_blocks_.push_back(blk);
     *reach = {FLYX_MAX_ROWS - 1, false};
     return blk;
@@ -197,8 +210,12 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
     m.hc_attn = mtp->has_hc ? lb.hc_attn : -1;
     m.hc_ffn = mtp->has_hc ? lb.hc_ffn : -1;
     m.hc_head = mtp->has_hc ? lb.hc_head : -1;
+    if (lb.has_side) {  // else has_side stays 0 and side_norm unread: an MoE there routes from its normed input
+      m.has_side = 1;
+      m.side_norm = lb.side_norm;
+    }
     m.ring = draft_ring_state(T, ring_width);
-    const int blk = T.block(b);
+    const int blk = mark_expert_layer(T, T.block(b));
     context_blocks_.push_back(blk);
     *reach = {FLYX_MAX_ROWS - 1, false};
     return blk;

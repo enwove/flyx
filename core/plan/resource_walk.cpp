@@ -7,6 +7,7 @@
 #include "core/plan/walk_index.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -148,6 +149,15 @@ uint64_t compute_stage_ring_bytes(const ResourceManifest& m, const WalkResult& r
 }
 
 }  // namespace
+
+uint64_t kept_stage_ring_bytes(uint64_t need, uint64_t held) {
+  if (need == 0 || held == 0) return need;
+  if (held >= need && held / 2 <= need) return held;
+  constexpr uint64_t kAlign = 256;  // compute_stage_ring_bytes' piece alignment
+  const uint64_t slack = need / 8;
+  if (need > std::numeric_limits<uint64_t>::max() - slack - kAlign) return need;
+  return (need + slack + kAlign - 1) / kAlign * kAlign;
+}
 
 WalkPlan floor_plan(const ResourceManifest& m) {
   WalkPlan p;
@@ -307,6 +317,10 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
           r.resident_spans.push_back({o.id, 0, iv.second - iv.first, iv.first});
         }
       }
+    } else if (plan.keep[id] == Keep::streamed && is_weight_object_kind(o.kind)) {
+      // A weight the pass keeps off the device lives in its host copy for the whole pass, whether a step pulls it or
+      // none does (a drafter part a prompt never reads, moved off the device for the prompt's arena).
+      needs_host[id] = 1;
     }
   }
   std::vector<std::vector<Interval>> host_touched_intervals(m.objects.size());
@@ -921,7 +935,9 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
     // floored at (pull_ahead + 1) slots of the largest staged piece (the depth capped at the step count), counted in
     // the pinned peak under staging.
-    r.stage_ring_bytes = compute_stage_ring_bytes(m, r, plan.pull_ahead, max_stage_piece_bytes);
+    r.stage_ring_bytes = kept_stage_ring_bytes(compute_stage_ring_bytes(m, r, plan.pull_ahead, max_stage_piece_bytes),
+                                               options.stage_ring_floor_bytes);
+    r.stage_ring_floor_bytes = options.stage_ring_floor_bytes;
     if (r.stage_ring_bytes > 0 && n > 0) {
       host_diff[0][size_t(ObjectKind::staging)] += int64_t(r.stage_ring_bytes);
       host_diff[n][size_t(ObjectKind::staging)] -= int64_t(r.stage_ring_bytes);
@@ -1258,9 +1274,10 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   };
 
   FlatResourcePlan out;
-  out.names.reserve(manifest.objects.size());
   out.objects.reserve(manifest.objects.size());
-  for (const auto& o : manifest.objects) out.names.push_back(o.name);
+  size_t name_bytes = 0;
+  for (const auto& o : manifest.objects) name_bytes += o.name.size() + 1;
+  out.names.reserve(manifest.objects.size(), name_bytes);
   for (size_t i = 0; i < manifest.objects.size(); ++i) {
     const auto& o = manifest.objects[i];
     const uint64_t key = unscoped_object_key_of(o);
@@ -1301,7 +1318,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
-    fo.name = out.names[i].c_str();
+    out.names.emplace_back(o.name);
     fo.expert_first = o.expert_first;
     fo.expert_count = o.expert_count;
     out.objects.push_back(fo);

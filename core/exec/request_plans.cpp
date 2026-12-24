@@ -119,6 +119,7 @@ flyx_seq_limits Engine::pass_limits(Session& s, int prompt_end) const {
   flyx_seq_limits lim{INT32_MAX, INT32_MAX, 0};
   if (api_ && api_->seq_limits && s.seq() && api_->seq_limits(s.seq(), prompt_end, &lim) != 0)
     lim = {s.pass_rows(), s.pass_rows(), 0};  // the passes the session was built to take
+  bound_pass_rows_.store(std::max(lim.bound_rows, 0), std::memory_order_relaxed);
   return lim;
 }
 

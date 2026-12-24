@@ -2,9 +2,13 @@
 // Minimal synthetic float32 model builder shared by cpu_ref backend tests.
 #pragma once
 
+#include <bit>
 #include <cstdint>
+#include <limits>
+#include <string>
 #include <vector>
 
+#include "core/interfaces/abi_checks.h"
 #include "include/flyx/backend_abi.h"
 
 namespace flyx::test::cpu_ref {
@@ -84,5 +88,630 @@ struct OneBlock {
   OneBlock(const OneBlock&) = delete;  // desc points into it
   OneBlock& operator=(const OneBlock&) = delete;
 };
+
+// A zeroed block of each kind backend ABI 142 extends (HC, GDN, attention, MLP, MoE, MTP), in one description with
+// what they need (an embedding and a head, the MTP layer's attention and MLP, the K/V, GDN and ring states): what
+// both backends open (tests/backends/cpu_ref/open_test.cpp; CUDA's rules in tests/backends/cuda/loader_test.cpp).
+// Opened, never run.
+struct ExtendedKinds : OneBlock {
+  enum { kEmbed, kHc, kGdn, kAttn, kMlp, kMoe, kMtpAttn, kMtpMlp, kHead, kMtp, kBlocks };
+  enum { kKv, kGdnState, kMtpKv, kRing, kStates };
+  static constexpr int kVocab = 16, kExperts = 4, kNk = 1, kNv = 2, kDk = 32, kDv = 32, kConv = 4;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+
+  flyx_block mlp_block() {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = b.mlp;
+    f.hidden = kHidden;
+    f.inter = kInter;
+    f.norm = norm();
+    f.gate = tensor(kInter, kHidden);
+    f.up = tensor(kInter, kHidden);
+    f.down = tensor(kHidden, kInter);
+    return b;
+  }
+
+  ExtendedKinds() {
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed.hidden = kHidden;
+    blocks[kEmbed].embed.vocab = kVocab;
+    blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
+    blocks[kHc].kind = FLYX_BLOCK_HC;
+    blocks[kHc].hc.phase = FLYX_HC_EXPAND;
+    blocks[kHc].hc.hidden = kHidden;
+    blocks[kHc].hc.streams = 2;
+    blocks[kGdn].kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = blocks[kGdn].gdn;
+    g.hidden = kHidden, g.nk = kNk, g.nv = kNv, g.dk = kDk, g.dv = kDv, g.conv = kConv;
+    const int C = 2 * kNk * kDk + kNv * kDv, V = kNv * kDv;
+    g.norm = norm();
+    g.out_norm = flyx_norm{tensor(kDv), 0, 0.0, 1e-6};
+    g.qkv = tensor(C, kHidden), g.z = tensor(V, kHidden), g.b = tensor(kNv, kHidden), g.a = tensor(kNv, kHidden);
+    g.out = tensor(kHidden, V), g.conv_w = tensor(C, kConv), g.A_log = tensor(kNv), g.dt_bias = tensor(kNv);
+    g.state = kGdnState;
+    blocks[kAttn] = make_attn();
+    blocks[kAttn].attn.kv = kKv;
+    blocks[kMlp] = mlp_block();
+    blocks[kMoe].kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& e = blocks[kMoe].moe;
+    e.hidden = kHidden;
+    e.inter = kInter;
+    e.n_experts = kExperts;
+    e.top_k = 2;
+    e.norm = norm();
+    e.router = tensor(kExperts, kHidden);
+    e.router_bias = e.post_conv = e.res_query = e.gate = e.up = -1;
+    e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
+    e.gate_up = tensor(kExperts * 2 * kInter, kHidden);
+    e.down = tensor(kExperts * kHidden, kInter);
+    blocks[kMtpAttn] = make_attn();
+    blocks[kMtpAttn].attn.kv = kMtpKv;
+    blocks[kMtpMlp] = mlp_block();
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head.hidden = kHidden;
+    blocks[kHead].head.vocab = kVocab;
+    blocks[kHead].head.norm = norm();
+    blocks[kHead].head.w = tensor(kVocab, kHidden);
+    blocks[kMtp].kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& t = blocks[kMtp].mtp;
+    t.embed = kEmbed, t.head = kHead, t.attn = kMtpAttn, t.mlp = kMtpMlp;
+    t.norm_emb = norm(), t.norm_hidden = norm(), t.norm = norm();
+    t.fc = tensor(kHidden, 2 * kHidden);
+    t.ring = kRing;
+    t.hc_attn = t.hc_ffn = t.hc_head = -1;
+    states.resize(kStates);
+    states[kKv] = kv_state();
+    states[kGdnState].kind = FLYX_STATE_GDN;
+    states[kGdnState].layers = 1;
+    states[kGdnState].nk = kNk, states[kGdnState].nv = kNv, states[kGdnState].dk = kDk, states[kGdnState].dv = kDv;
+    states[kGdnState].conv = kConv;
+    states[kMtpKv] = kv_state(/*draft=*/true);
+    states[kRing].kind = FLYX_STATE_RING;
+    states[kRing].width = kHidden;
+    done();
+    desc.vocab = kVocab;
+    desc.n_blocks = kBlocks;
+    desc.blocks = blocks.data();
+  }
+};
+
+// An MTP layer's MoE without hyper-connections and its side rows (ABI 142, backend_abi.h flyx_mtp_block) on
+// ExtendedKinds: what opens (refusal empty), and each rule broken alone, refused in core/interfaces/abi_checks.h's
+// words.
+struct MtpCase {
+  const char* what;
+  void (*set)(ExtendedKinds&);
+  std::string refusal;
+};
+
+inline const std::vector<MtpCase>& mtp_cases() {
+  namespace rules = flyx::interfaces::abi_checks;
+  using M = ExtendedKinds;
+  static constexpr auto over_moe = [](M& m) { m.blocks[M::kMtp].mtp.mlp = M::kMoe; };
+  // its MoE routed from side_norm of the layer's rows after fc (any norm's weight: the output norm's)
+  static constexpr auto side_rows = [](M& m) {
+    over_moe(m);
+    m.blocks[M::kMoe].moe.routed_from_side = 1;
+    flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
+    t.has_side = 1;
+    t.side_norm = t.norm;
+  };
+  const auto mtp = [](const char* reason) { return rules::block_refusal(FLYX_BLOCK_MTP, M::kMtp, reason); };
+  static const std::vector<MtpCase> cases = {
+      {"an MTP layer over an MoE without hyper-connections", over_moe, ""},
+      {"an MTP layer whose MoE routes from its side rows", side_rows, ""},
+      {"an MTP layer's MLP as a body (body_only)", [](M& m) { m.blocks[M::kMtpMlp].mlp.body_only = 1; },
+       mtp(rules::kMtpFfn)},
+      {"an MTP layer's MoE as a body (body_only)",
+       [](M& m) {
+         over_moe(m);
+         m.blocks[M::kMoe].moe.body_only = 1;
+       },
+       mtp(rules::kMtpFfn)},
+      {"an MTP layer without hyper-connections or its output norm", [](M& m) { m.blocks[M::kMtp].mtp.norm.w = -1; },
+       mtp(rules::kMtpFfn)},
+      {"an MTP layer's MoE without its own norm",
+       [](M& m) {
+         over_moe(m);
+         m.blocks[M::kMoe].moe.norm.w = -1;
+       },
+       mtp(rules::kMtpMoeNorm)},
+      {"an MTP layer's has_side 2",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_side = 2;
+       },
+       mtp(rules::kMtpHasSide)},
+      {"an MTP layer's side rows without their norm",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.side_norm.w = -1;
+       },
+       mtp(rules::kMtpSideNorm)},
+      {"an MTP layer's side rows beside hyper-connections",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_hc = 1;
+       },
+       mtp(rules::kMtpSideHc)},
+      {"an MTP layer's side rows over an MLP",
+       [](M& m) {
+         flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
+         t.has_side = 1;
+         t.side_norm = t.norm;
+       },
+       mtp(rules::kMtpSideReader)},
+      {"an MTP layer's side rows that its MoE does not route from",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMoe].moe.routed_from_side = 0;
+       },
+       mtp(rules::kMtpSideReader)},
+      {"an MTP layer's MoE routed from side rows the layer does not write",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_side = 0;
+       },
+       rules::block_refusal(FLYX_BLOCK_MOE, M::kMoe, rules::kRoutedFromSide)},
+  };
+  return cases;
+}
+
+// A wide residual of ABI 142's HC READ and WRITE in the order NemoChonk's description has it: the embedding, EXPAND to
+// three streams, then for each of two plain SwiGLU MLP bodies its READ (normed: plain, then zero-centred), the body
+// and its WRITE (a float32 retention, then a bf16 one), and the head's READ (no norm) before the head.  The reference
+// opens it (open_test.cpp) and runs it (wide_residual_test.cpp).
+struct WideResidual : OneBlock {
+  enum { kEmbed, kExpand, kRead1, kBody1, kWrite1, kRead2, kBody2, kWrite2, kReadHead, kHead, kBlocks };
+  static constexpr int kVocab = 16, kStreams = 3;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+  std::vector<uint16_t> retain16;  // kWrite2's retention as bf16 (retention_bf16)
+
+  flyx_block hc(int phase) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_HC;
+    flyx_hc_block& h = b.hc;
+    h.phase = phase;
+    h.hidden = kHidden;
+    h.streams = kStreams;
+    h.norm = h.side_norm = flyx_norm{-1, 0, 0.0, 0.0};
+    h.weights = h.retain = h.side_weights = -1;
+    return b;
+  }
+  flyx_block read(bool normed) {
+    flyx_block b = hc(FLYX_HC_READ);
+    b.hc.weights = tensor(kStreams);
+    if (normed) b.hc.norm = norm();
+    return b;
+  }
+  flyx_block write() {
+    flyx_block b = hc(FLYX_HC_WRITE);
+    b.hc.weights = tensor(kStreams);
+    b.hc.retain = tensor(kStreams, kStreams);
+    return b;
+  }
+  flyx_block body() {  // its input is the READ's, its output what the WRITE adds: no norm, no residual add
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = b.mlp;
+    f.hidden = kHidden;
+    f.inter = kInter;
+    f.norm = flyx_norm{-1, 0, 0.0, 0.0};
+    f.gate = tensor(kInter, kHidden);
+    f.up = tensor(kInter, kHidden);
+    f.down = tensor(kHidden, kInter);
+    f.body_only = 1;
+    return b;
+  }
+
+  // Holds kWrite2's retention as bf16, each float32 value rounded to the nearest (ties to even); a test that sets the
+  // values calls it again.
+  void retention_bf16() {
+    const int w = blocks[kWrite2].hc.retain;
+    const std::vector<float>& f = data[size_t(w)];
+    retain16.resize(f.size());
+    for (size_t i = 0; i < f.size(); ++i) {
+      const uint32_t u = std::bit_cast<uint32_t>(f[i]);
+      retain16[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    flyx_tensor_view& v = views[size_t(w)];
+    v.dtype = FLYX_DT_BF16;
+    v.data = retain16.data();
+    v.nbytes = retain16.size() * sizeof(uint16_t);
+  }
+
+  WideResidual() {
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed.hidden = kHidden;
+    blocks[kEmbed].embed.vocab = kVocab;
+    blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
+    blocks[kExpand] = hc(FLYX_HC_EXPAND);
+    blocks[kRead1] = read(true);
+    blocks[kBody1] = body();
+    blocks[kWrite1] = write();
+    blocks[kRead2] = read(true);
+    blocks[kRead2].hc.norm.offset = 1.0;
+    blocks[kBody2] = body();
+    blocks[kWrite2] = write();
+    blocks[kReadHead] = read(false);
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head.hidden = kHidden;
+    blocks[kHead].head.vocab = kVocab;
+    blocks[kHead].head.norm = norm();
+    blocks[kHead].head.w = tensor(kVocab, kHidden);
+    done();
+    desc.vocab = kVocab;
+    desc.n_blocks = kBlocks;
+    desc.blocks = blocks.data();
+    retention_bf16();
+  }
+};
+
+// One rule of HC READ and WRITE (backend_abi.h flyx_hc_block) broken alone on WideResidual, and the refusal a backend
+// that runs them gives it (core/interfaces/abi_checks.h's reason, as block_refusal gives it); "" where the rules leave
+// the change alone (a field its phase never reads) and the backend opens the model.
+struct HcRuleCase {
+  const char* what;
+  void (*set)(WideResidual&);
+  const char* refusal;
+};
+
+inline const std::vector<HcRuleCase>& hc_rule_cases() {
+  using M = WideResidual;
+  static const std::vector<HcRuleCase> cases = {
+      {"a READ in the EXPAND's place", [](M& m) { m.blocks[M::kExpand] = m.blocks[M::kRead1]; },
+       "hc block 1: the target's first HC block is not EXPAND"},
+      {"a READ of 4 streams after an EXPAND of 3", [](M& m) { m.blocks[M::kRead2].hc.streams = 4; },
+       "hc block 5: HC blocks of one target with different streams"},
+      {"a MIX among READs and WRITEs", [](M& m) { m.blocks[M::kRead2].hc.phase = FLYX_HC_MIX; },
+       "hc block 5: HC READ/WRITE beside MIX/SCATTER"},
+      {"a SCATTER among READs and WRITEs", [](M& m) { m.blocks[M::kWrite2].hc.phase = FLYX_HC_SCATTER; },
+       "hc block 7: HC READ/WRITE beside MIX/SCATTER"},
+      {"a READ without its weights", [](M& m) { m.blocks[M::kRead1].hc.weights = -1; },
+       "hc block 2: HC READ without its weights"},
+      {"a READ's weights past the description's", [](M& m) { m.blocks[M::kRead1].hc.weights = m.desc.n_weights; },
+       "hc block 2: HC READ without its weights"},
+      {"a READ's has_side 2", [](M& m) { m.blocks[M::kRead1].hc.has_side = 2; },
+       "hc block 2: HC READ's has_side not 0 or 1"},
+      {"a side read without its weights",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ's side read without its side_weights or side_norm"},
+      {"a side read without its norm",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.weights;
+       },
+       "hc block 2: HC READ's side read without its side_weights or side_norm"},
+      {"a READ's weights [streams, streams]",
+       [](M& m) { m.blocks[M::kRead1].hc.weights = m.blocks[M::kWrite1].hc.retain; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a READ's weights [hidden]", [](M& m) { m.blocks[M::kRead1].hc.weights = m.blocks[M::kRead1].hc.norm.w; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a READ's weights in F16",
+       [](M& m) { m.views[size_t(m.blocks[M::kRead1].hc.weights)].dtype = FLYX_DT_F16; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a side read's weights [hidden]",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.norm.w;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE without its weights", [](M& m) { m.blocks[M::kWrite1].hc.weights = -1; },
+       "hc block 4: HC WRITE without its weights or retain"},
+      {"a WRITE without its retention", [](M& m) { m.blocks[M::kWrite1].hc.retain = -1; },
+       "hc block 4: HC WRITE without its weights or retain"},
+      {"a WRITE's weights [streams, streams]",
+       [](M& m) { m.blocks[M::kWrite1].hc.weights = m.blocks[M::kWrite1].hc.retain; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE's retention [streams]", [](M& m) { m.blocks[M::kWrite1].hc.retain = m.blocks[M::kWrite1].hc.weights; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE's retention in F16",
+       [](M& m) { m.views[size_t(m.blocks[M::kWrite1].hc.retain)].dtype = FLYX_DT_F16; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE right after a WRITE, not its body", [](M& m) { m.blocks[M::kRead2] = m.blocks[M::kWrite1]; },
+       "hc block 5: HC WRITE not right after its mixer or FFN"},
+      {"a side read that no MoE of its layer reads",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.weights;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ's side rows not read, within its weight layer, by exactly one MoE with routed_from_side "
+       "(no other side writer between them)"},
+      {"a READ's and a WRITE's fields on the EXPAND, which reads none",
+       [](M& m) {
+         flyx_hc_block& e = m.blocks[M::kExpand].hc;
+         const flyx_hc_block& r = m.blocks[M::kRead1].hc;
+         e.weights = e.side_weights = r.weights;
+         e.retain = m.blocks[M::kWrite1].hc.retain;
+         e.has_side = 1;
+         e.side_norm = r.norm;
+       },
+       ""},
+      {"side fields on a READ without has_side, which reads neither",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.side_weights = h.weights;
+         h.side_norm = h.norm;
+       },
+       ""},
+      {"a READ's rank, down, up and inject, which it never reads",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.rank = 4;
+         h.down = h.up = h.inject = 0;
+       },
+       ""},
+      {"a WRITE's norm, which it never reads", [](M& m) { m.blocks[M::kWrite1].hc.norm = m.blocks[M::kRead1].hc.norm; },
+       ""},
+      // beside READ and WRITE, a block that reads what the dynamic hyper-connections keep per row
+      {"a COLLAPSE before the head among READs and WRITEs",
+       [](M& m) { m.blocks[M::kReadHead].hc.phase = FLYX_HC_COLLAPSE; },
+       "hc block 8: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"a PLE block in a READ's place among READs and WRITEs",
+       [](M& m) {
+         m.blocks[M::kRead2] = flyx_block{};
+         m.blocks[M::kRead2].kind = FLYX_BLOCK_PLE;
+       },
+       "block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"an MTP layer with hyper-connections in a READ's place",
+       [](M& m) {
+         flyx_block& b = m.blocks[M::kRead2];
+         b = flyx_block{};
+         b.kind = FLYX_BLOCK_MTP;
+         b.mtp.has_hc = 1;
+         b.mtp.embed = b.mtp.head = b.mtp.attn = b.mtp.mlp = b.mtp.hc_attn = b.mtp.hc_ffn = b.mtp.hc_head = -1;
+       },
+       "mtp block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      // a drafter's blocks, which the target's rules (kHcFamilies among them) leave out: its MIX beside the target's
+      // READ and WRITE, and its READ and WRITE (an MTP layer's attention and MLP here) beside a target of MIXes alone
+      {"an MTP layer's MIX beside the target's READs and WRITEs",
+       [](M& m) {
+         m.blocks.push_back(m.hc(FLYX_HC_MIX));
+         flyx_block t{};
+         t.kind = FLYX_BLOCK_MTP;
+         t.mtp.has_hc = 1;
+         t.mtp.embed = t.mtp.head = t.mtp.attn = t.mtp.mlp = -1;
+         t.mtp.hc_attn = t.mtp.hc_ffn = t.mtp.hc_head = M::kBlocks;
+         m.blocks.push_back(t);
+         m.desc.blocks = m.blocks.data();
+         m.desc.n_blocks = int(m.blocks.size());
+       },
+       "hc block 10: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"a drafter's READ and WRITE beside a target of MIXes",
+       [](M& m) {
+         m.blocks[M::kRead2] = m.hc(FLYX_HC_MIX);
+         m.blocks[M::kWrite2] = m.hc(FLYX_HC_MIX);
+         m.blocks[M::kReadHead] = m.hc(FLYX_HC_COLLAPSE);
+         flyx_block t{};
+         t.kind = FLYX_BLOCK_MTP;
+         t.mtp.embed = t.mtp.head = t.mtp.hc_attn = t.mtp.hc_ffn = t.mtp.hc_head = -1;
+         t.mtp.attn = M::kRead1;
+         t.mtp.mlp = M::kWrite1;
+         m.blocks.push_back(t);
+         m.desc.blocks = m.blocks.data();
+         m.desc.n_blocks = int(m.blocks.size());
+       },
+       "hc block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+  };
+  return cases;
+}
+
+// Two gated delta product blocks (ABI 142), each on a GDN state of its own: NemoChonk's mixer in small (updates u, two
+// key and two value heads of 32 over 64, q, k and v apart, the decay floor -20, the gate before a norm per value head),
+// with an adapter's weights made for the adapters' case.  What both backends open (updates 0, 1 or 3), and the model
+// each rule's case breaks (gdp_rule_cases).  Opened, never run.
+struct GatedDeltaProduct : OneBlock {
+  static constexpr int kHeads = 2, kDk = 32, kDv = 32, kConv = 4;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(2);
+  flyx_lora z_adapter{};
+
+  explicit GatedDeltaProduct(int updates = 3) {
+    const int u = updates > 1 ? updates : 1, K = kHeads * kDk, V = kHeads * kDv;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = b.gdn;
+    g.hidden = kHidden, g.nk = g.nv = kHeads, g.dk = kDk, g.dv = kDv, g.conv = kConv;
+    g.norm = norm();
+    g.out_norm = flyx_norm{tensor(V), 0, 0.0, 1e-6};
+    g.qkv = -1;
+    g.q = tensor(K, kHidden), g.k = tensor(u * K, kHidden), g.v = tensor(u * V, kHidden);
+    g.z = tensor(V, kHidden), g.b = tensor(u * kHeads, kHidden), g.a = tensor(kHeads, kHidden);
+    g.out = tensor(kHidden, V), g.conv_w = tensor(K + u * (K + V), kConv);
+    g.A_log = tensor(kHeads), g.dt_bias = tensor(kHeads);
+    g.updates = updates, g.decay_min = -20.0, g.gate_first = 1, g.out_norm_heads = 1;
+    z_adapter = adapter(kHidden, V);
+    for (int i = 0; i < 2; ++i) {
+      blocks[size_t(i)] = b;
+      blocks[size_t(i)].gdn.state = i;
+      flyx_state s{};
+      s.kind = FLYX_STATE_GDN;
+      s.layers = 1;
+      s.nk = s.nv = kHeads, s.dk = kDk, s.dv = kDv, s.conv = kConv;
+      s.updates = updates;
+      states.push_back(s);
+    }
+    done();
+    desc.n_blocks = int(blocks.size());
+    desc.blocks = blocks.data();
+  }
+};
+
+// One rule of the gated delta product (ABI 142, backend_abi.h's flyx_gdn_block and flyx_state) broken alone on
+// GatedDeltaProduct (u 3), and the refusal both backends give it (core/interfaces/abi_checks.h).
+struct GdpRuleCase {
+  const char* what;
+  void (*set)(GatedDeltaProduct&);
+  const char* refusal;
+};
+
+inline const std::vector<GdpRuleCase>& gdp_rule_cases() {
+  using M = GatedDeltaProduct;
+  static const std::vector<GdpRuleCase> cases = {
+      {"a block's updates below 0", [](M& m) { m.blocks[0].gdn.updates = -1; }, "gdn block 0: updates below 0"},
+      {"a GDN state's updates below 0", [](M& m) { m.states[0].updates = -1; }, "gdn state 0: updates below 0"},
+      {"updates 3 beside one key head for two value heads",
+       [](M& m) {
+         m.blocks[0].gdn.nk = 1;
+         m.states[0].nk = 1;
+       },
+       "gdn block 0: updates > 1 beside nk != nv"},
+      {"updates 3 beside an adapter", [](M& m) { m.blocks[0].gdn.lora[FLYX_GDN_LIN_Z] = m.z_adapter; },
+       "gdn block 0: updates > 1 beside adapters"},
+      {"updates 3 beside a sigmoid output gate", [](M& m) { m.blocks[0].gdn.out_gate_act = 1; },
+       "gdn block 0: updates > 1 beside a sigmoid output gate (out_gate_act 1)"},
+      {"updates 3 on a state of one update", [](M& m) { m.states[0].updates = 1; },
+       "gdn block 0: updates differ from its state's"},
+      {"updates 1 on a state of 3", [](M& m) { m.blocks[1].gdn.updates = 1; },
+       "gdn block 1: updates differ from its state's"},
+      {"qkv -1 without q", [](M& m) { m.blocks[0].gdn.q = -1; }, "gdn block 0: qkv -1 without each of q, k and v"},
+      {"qkv -1 without k", [](M& m) { m.blocks[0].gdn.k = -1; }, "gdn block 0: qkv -1 without each of q, k and v"},
+      {"qkv -1 without v", [](M& m) { m.blocks[1].gdn.v = -1; }, "gdn block 1: qkv -1 without each of q, k and v"},
+      {"a decay floor above 0", [](M& m) { m.blocks[0].gdn.decay_min = 0.5; },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"a decay floor of NaN", [](M& m) { m.blocks[0].gdn.decay_min = std::numeric_limits<double>::quiet_NaN(); },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"a decay floor of -infinity",
+       [](M& m) { m.blocks[0].gdn.decay_min = -std::numeric_limits<double>::infinity(); },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"two blocks on one state with floors apart",
+       [](M& m) {
+         m.blocks[1].gdn.state = 0;
+         m.blocks[1].gdn.decay_min = -10.0;
+       },
+       "gdn block 1: decay_min differs from another block's on its state"},
+      {"gate_first 2", [](M& m) { m.blocks[0].gdn.gate_first = 2; },
+       "gdn block 0: gate_first or out_norm_heads not 0 or 1"},
+      {"out_norm_heads -1", [](M& m) { m.blocks[0].gdn.out_norm_heads = -1; },
+       "gdn block 0: gate_first or out_norm_heads not 0 or 1"},
+      {"Mamba-2's rule on updates 3",
+       [](M& m) {
+         m.blocks[0].gdn.rule = FLYX_GDN_RULE_SSM;
+         m.states[0].gdn_rule = FLYX_GDN_RULE_SSM;
+       },
+       "gdn block 0: Mamba-2 (FLYX_GDN_RULE_SSM) beside updates > 1, q, k and v apart, decay_min, gate_first or "
+       "out_norm_heads"},
+  };
+  return cases;
+}
+
+// An attention block with DeepSeek's lightning indexer (ABI 142 index_mode DSA) as NemoChonk's has it, at these tests'
+// sizes (MQA without rotary, 2 index heads of 16, a budget of 4 positions), between an embedding and a head, with its
+// K/V and INDEXER states; and spare tensors of the shapes its rule cases (dsa_cases) and runs set.
+struct DsaModel : OneBlock {
+  enum { kEmbed, kAttn, kHead, kBlocks };
+  enum { kKv, kIndexer, kStates };
+  static constexpr int kVocab = 16, kIndexHeads = 2, kIndexDim = 16, kBudget = 4;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+  int head_norm = -1, index_norm = -1, sinks = -1, o_bias = -1;  // [kHead], [kIndexDim], [n_heads], [kHidden]
+  flyx_lora q_adapter{};
+
+  DsaModel() {
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed.hidden = kHidden;
+    blocks[kEmbed].embed.vocab = kVocab;
+    blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
+    blocks[kAttn] = make_attn();
+    flyx_attn_block& a = blocks[kAttn].attn;
+    a.rot_dim = 0;
+    a.kv = kKv;
+    a.has_indexer = 1;
+    a.index_q = tensor(kIndexHeads * kIndexDim, kHidden);
+    a.index_k = tensor(kIndexDim, kHidden);
+    a.index_heads = kIndexHeads;
+    a.index_kv_heads = 1;
+    a.index_dim = kIndexDim;
+    a.group_size = 1;
+    a.token_budget = kBudget;
+    a.index_state = kIndexer;
+    a.index_q_norm = a.index_k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.index_mode = FLYX_INDEX_DSA;
+    a.index_w = tensor(kIndexHeads, kHidden);
+    a.index_key_bits = 16;
+    a.index_q_in = flyx_vnorm{FLYX_NORM_LAYER, tensor(kHidden), tensor(kHidden), 0, 0.0, 1e-6};
+    a.index_k_out = flyx_vnorm{FLYX_NORM_LAYER, tensor(kIndexDim), tensor(kIndexDim), 0, 0.0, 1e-6};
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head.hidden = kHidden;
+    blocks[kHead].head.vocab = kVocab;
+    blocks[kHead].head.norm = norm();
+    blocks[kHead].head.w = tensor(kVocab, kHidden);
+    head_norm = tensor(kHead);
+    index_norm = tensor(kIndexDim);
+    sinks = tensor(2);
+    q_adapter = adapter(kHidden, 2 * kHead);
+    o_bias = tensor(kHidden);
+    states.resize(kStates);
+    states[kKv] = kv_state();
+    states[kIndexer].kind = FLYX_STATE_INDEXER;
+    states[kIndexer].layers = 1;
+    states[kIndexer].n_kv = 1;
+    states[kIndexer].head_dim = kIndexDim;
+    done();
+    desc.vocab = kVocab;
+    desc.n_blocks = kBlocks;
+    desc.blocks = blocks.data();
+  }
+  flyx_attn_block& attn() { return blocks[kAttn].attn; }
+};
+
+// One of ABI 142's DSA rules (backend_abi.h flyx_attn_block) broken alone on DsaModel, and the reason a backend that
+// runs DSA refuses it with (core/interfaces/abi_checks.h, after "attn block 1: "); null where the model opens.
+struct DsaCase {
+  const char* what;
+  void (*set)(DsaModel&);
+  const char* reason;
+};
+
+inline const std::vector<DsaCase>& dsa_cases() {
+  namespace rules = flyx::interfaces::abi_checks;
+  using M = DsaModel;
+  static const std::vector<DsaCase> cases = {
+      {"NemoChonk's DSA attention", [](M&) {}, nullptr},
+      {"its index keys kept in float32", [](M& m) { m.attn().index_key_bits = 32; }, nullptr},
+      {"DSA beside an output bias", [](M& m) { m.attn().o_b = m.o_bias; }, nullptr},
+      {"an index mode past DSA", [](M& m) { m.attn().index_mode = 2; }, rules::kIndexMode},
+      {"DSA without an indexer", [](M& m) { m.attn().has_indexer = 0; }, rules::kDsaIndexer},
+      {"DSA without head weights", [](M& m) { m.attn().index_w = -1; }, rules::kDsaIndexW},
+      {"DSA keys of 8 bits", [](M& m) { m.attn().index_key_bits = 8; }, rules::kDsaKeyBits},
+      {"DSA keys of no width (0)", [](M& m) { m.attn().index_key_bits = 0; }, rules::kDsaKeyBits},
+      {"DSA's query input an RMSNorm", [](M& m) { m.attn().index_q_in.kind = FLYX_NORM_RMS; }, rules::kDsaNorms},
+      {"DSA's query input without its bias", [](M& m) { m.attn().index_q_in.b = -1; }, rules::kDsaNorms},
+      {"DSA's key norm without its weight", [](M& m) { m.attn().index_k_out.w = -1; }, rules::kDsaNorms},
+      {"DSA over groups of 2 positions", [](M& m) { m.attn().group_size = 2; }, rules::kDsaGroup},
+      {"DSA of 2 index K/V heads", [](M& m) { m.attn().index_kv_heads = 2; }, rules::kDsaIndexKvHeads},
+      {"DSA beside rotary dims", [](M& m) { m.attn().rot_dim = kHead; }, rules::kDsaRotary},
+      {"DSA beside interleaved rotary", [](M& m) { m.attn().rope_kind = FLYX_ROPE_INTERLEAVED; }, rules::kDsaRotary},
+      {"DSA beside YaRN", [](M& m) { m.attn().yarn.factor = 2.0; }, rules::kDsaRotary},
+      {"DSA beside 3D rotary", [](M& m) { m.attn().mrope_section[0] = 8; }, rules::kDsaRotary},
+      {"DSA beside a q norm", [](M& m) { m.attn().q_norm.w = m.head_norm; }, rules::kDsaQkNorm},
+      {"DSA beside a k norm", [](M& m) { m.attn().k_norm.w = m.head_norm; }, rules::kDsaQkNorm},
+      {"DSA beside sinks", [](M& m) { m.attn().sinks = m.sinks; }, rules::kDsaSinks},
+      {"DSA beside a window", [](M& m) { m.attn().window = 4; }, rules::kDsaWindow},
+      {"DSA beside another block's K/V",
+       [](M& m) {
+         m.attn().kv_shared = 1;
+         m.attn().k = m.attn().v = -1;
+       },
+       rules::kDsaKvShared},
+      {"DSA beside an adapter on q", [](M& m) { m.attn().lora[FLYX_LIN_Q] = m.q_adapter; }, rules::kDsaAdapters},
+      {"DSA beside an index query norm", [](M& m) { m.attn().index_q_norm.w = m.index_norm; }, rules::kDsaIndexNorms},
+      {"DSA beside an index key norm", [](M& m) { m.attn().index_k_norm.w = m.index_norm; }, rules::kDsaIndexNorms},
+  };
+  return cases;
+}
 
 }  // namespace flyx::test::cpu_ref

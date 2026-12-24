@@ -131,7 +131,9 @@ typedef struct {
 } flyx_norm;
 
 typedef enum {
-  FLYX_HC_EXPAND, FLYX_HC_MIX, FLYX_HC_SCATTER, FLYX_HC_COLLAPSE
+  FLYX_HC_EXPAND, FLYX_HC_MIX, FLYX_HC_SCATTER, FLYX_HC_COLLAPSE,
+  FLYX_HC_READ,   /* a static read of the streams (NemoChonk's wide residual) */
+  FLYX_HC_WRITE   /* a static write into the streams */
 } flyx_hc_phase;
 
 typedef struct {
@@ -158,6 +160,13 @@ typedef struct {
   double ext_factor;     /* extrapolation blend scale (default 1.0; 0.0 = pure linear interpolation) */
 } flyx_rope_yarn;
 
+/* What an attention block's indexer scores and keeps (flyx_attn_block::index_mode). */
+typedef enum {
+  FLYX_INDEX_QSA = 0,  /* groups of group_size raw rotary keys, their scores summed over the heads' relu products
+                          (Qwen4Exp's) */
+  FLYX_INDEX_DSA = 1   /* a token's key, scores sum_h w_h relu(q_h . k): DeepSeek's lightning indexer (NemoChonk) */
+} flyx_index_mode;
+
 /* Where a DFlash2 selector applies logit softcapping when softcap > 0 (ABI 46). */
 typedef enum {
   FLYX_DFLASH2_SOFTCAP_BEFORE = 0,  /* cap * tanh(unary / cap) + edge */
@@ -172,12 +181,24 @@ typedef enum {
   FLYX_VACT_QUICK_GELU = 4   /* x * sigmoid(1.702 * x) */
 } flyx_vact_kind;
 
-/* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
- * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
+typedef enum {
+  FLYX_VROPE_NONE = 0,
+  FLYX_VROPE_AXIAL_2D = 1,   /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
+  FLYX_VROPE_PAIRWISE_WH = 2, /* adjacent pairs, width then height, one-based patch coordinates */
+  FLYX_VROPE_PAIRWISE_HW_INTERLEAVED = 3 /* adjacent pairs, zero-based patch coordinates, the two axes on interleaved
+                                          * frequencies: pair i < head_dim / 4 turns by the row at
+                                          * theta^(-4 i / head_dim), pair head_dim / 4 + j by the column at
+                                          * theta^(-(4 j + 2) / head_dim) (Pixtral) */
+} flyx_vrope_kind;
+
+/* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH;
+ * RELU2, flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
  * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
  * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 138, Nemotron-H): relu(up)^2, an expert with no
  * gate: gate_up is its one matrix before down, [E, I, H] (gate and up -1; no separate_gate_up, biases or adapters),
- * and its shared expert has no gate either (shared_gate -1).  ops/activation/ref.h. */
+ * and its shared expert has no gate either (shared_gate -1).  act_limit > 0 limits both (NemoChonk):
+ * (act_limit tanh(max(up, 0) / act_limit))^2; 0: relu(up)^2 (the backends refuse one below 0 or not finite).
+ * ops/activation/ref.h relu2. */
 typedef enum {
   FLYX_MOE_SWIGLU = 0,
   FLYX_MOE_SITU = 1,

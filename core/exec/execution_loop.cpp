@@ -57,12 +57,14 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   areq.include_lent_in_arena = state.include_lent_in_arena;
   areq.build_manifest = std::move(build);
   areq.budget_for_shape = ctx.budget_for_shape;
+  areq.expert_cache = state.expert_cache;
   // Decode (phase 1) skips budget_for_shape on the steady path, so forward the steady decode ceiling to trim any
   // transient phase-0 pool growth back to steady budget. Prefill (phase 0) queries budget_for_shape for its exact
   // winning pass shape instead of using the full-prompt pass-by-pass snapshot budget.
   if (plan && plan->phase == 1 && state.budgets.device_bytes > 0) {
     areq.device_budget_ceiling_bytes = state.budgets.device_bytes;
   }
+  if (plan && plan->phase == 1) areq.decode_budgets = state.decode_budgets;
   return areq;
 }
 
@@ -79,6 +81,10 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.pageable_weights_only = src.pageable_weights_only;
   dst.decode_streamed_weights = src.decode_streamed_weights;
   dst.decode_stream_all = src.decode_stream_all;
+  dst.expert_cache = src.expert_cache;
+  dst.expert_cache_layers = src.expert_cache_layers;  // (a few entries: the decode layout key's)
+  dst.decode_experts = src.decode_experts;
+  dst.decode_sessions = src.decode_sessions;
   return dst;
 }
 
@@ -99,6 +105,7 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
   req->reusable_tree_manifest = ctx.reusable_tree_manifest;
+  req->manifest_revision = ctx.prompt_touch ? ctx.prompt_touch->version() : 0;
   req->estimate_step_work = ctx.estimate_step_work;
   req->budget_for_shape = ctx.budget_for_shape;
   req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
@@ -159,8 +166,7 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   steady_decode_ = {};
   decode_round_counter_ = 0;
   decode_drain_due_ = false;
-  publish_overhead_ms_ = 0.0;
-  observed_swaps_ = 0;
+  own_publish_overhead_ = {};
 }
 
 bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) const {
@@ -256,6 +262,86 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
   return allocated;
 }
 
+plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& work) {
+  sync_session(work, &bound_model_.session);
+  plan::PlanRequest preq;
+  preq.work = work;
+  preq.bound_model = &bound_model_;
+  preq.speeds = ctx_.speeds;
+  preq.expert_heat = ctx_.expert_heat;
+  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
+  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
+  preq.manifest_revision = ctx_.prompt_touch ? ctx_.prompt_touch->version() : 0;
+  preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
+  // A prompt on the bound layout over pageable expert groups is priced on its routes against the publishes it saves.
+  preq.estimate_step_work = ctx_.estimate_step_work;
+  preq.publish_overhead_ms = publish_overhead().ms;
+  if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
+  ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
+  return preq;
+}
+
+bool UnifiedExecutionLoop::decode_layout_published(const plan::WorkBatch& work) const {
+  return bound() && !work.is_decode_round && ctx_.allocator->active_phase() == 1;
+}
+
+bool UnifiedExecutionLoop::decode_layout_bound(const plan::WorkBatch& work) const {
+  return decode_layout_published(work) && ctx_.allocator->has_active_decode_session(work.session_id);
+}
+
+bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, const plan::WorkBatch* first_round) {
+  prompt_join_ms_ = -1.0;
+  if (!decode_layout_published(work)) return false;
+  plan::PlanRequest preq = bound_request(work);
+  if (decode_layout_bound(work) && ctx_.planner->bound_decode(preq)) return true;
+  if (!first_round || !first_round->is_decode_round || first_round->session_id != work.session_id) return false;
+  // The walk follows the host-tier facts the allocator binds a decode plan with; the layouts the published one serves
+  // name the weights it holds.
+  ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/true);
+  ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
+  ctx_.allocator->active_decode_layout_hashes(&preq.state.bound_layout_hashes);
+  preq.build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
+  const auto joined = ctx_.planner->join_bound_decode(preq);
+  if (!joined) return false;
+  const double t0 = os::now_ms();
+  sync_session(*first_round, &bound_model_.session);
+  plan::RuntimeStateSnapshot state;
+  if (ctx_.snapshot_state) state = ctx_.snapshot_state(*first_round);
+  const PreparedExecution allocated =
+      ctx_.allocator->prepare(allocate_request(ctx_, &bound_model_, joined.get(), *first_round, state,
+                                               manifest_builder(ctx_, bound_model_.session.kv_geometry)));
+  steady_decode_.valid = false;
+  if (!allocated.ok || !ctx_.allocator->has_active_decode_session(work.session_id)) return false;
+  ++steps_planned_;
+  if (!allocated.already_active) {
+    ++bound_layout_joins_;
+    prompt_join_ms_ = std::max(0.0, os::now_ms() - t0);
+  }
+  return true;
+}
+
+std::optional<PreparedExecution> UnifiedExecutionLoop::try_bound_decode_launch(const plan::WorkBatch& work) {
+  if (!bound() || !work.is_decode_round || ctx_.allocator->active_phase() != 1 ||
+      !ctx_.allocator->has_active_decode_session(work.session_id))
+    return std::nullopt;
+  drain_feedback(/*decode_round=*/true);
+  const plan::PlanRequest preq = bound_request(work);
+  const auto kept = ctx_.planner->bound_decode(preq);
+  if (!kept) return std::nullopt;
+  PreparedExecution allocated;
+  if (!ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, kept.get(), work, preq.state, {}),
+                                         &allocated))
+    return std::nullopt;
+  ++steps_planned_;
+  ++borrowed_decode_launches_;
+  if (allocated.already_active) ++steady_fast_path_hits_;
+  // The rounds after it ask for the layout of the heat and prices as the prompt left them (active_decode): this one.
+  ctx_.planner->keep_decode_layout(preq, ctx_.allocator->active_decode_resident_hash(work.session_id), kept,
+                                   publish_overhead().ms);
+  record_steady_decode(work, preq.state);
+  return allocated;
+}
+
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
                                                 const plan::PrefillPassLimitsReader& read_limits,
                                                 PrefillPreview* preview) {
@@ -315,7 +401,9 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       snapshot_taken = true;
     }
     ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-    if (auto active = ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id))) {
+    const auto active =
+        ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id));
+    if (active) {
       PreparedExecution fast_exec;
       if (ctx_.allocator->try_active_decode(
               allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
@@ -332,6 +420,10 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
         snapshot_taken = true;
         ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
       }
+    }
+    // The bound layout does not serve this round.  One solved before the rounds since replaced its experts names others
+    // than the device holds: it is solved anew.
+    if (active && !learn_expert_moves()) {
       const plan::BuildManifestForRequestFn build_manifest =
           manifest_builder(ctx_, bound_model_.session.kv_geometry);
       ++steps_planned_;
@@ -356,6 +448,12 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
     snapshot_taken = true;
   }
+  // A decode layout is first solved from the bound layout's own facts, as without the cache: where it is the bound
+  // one, the round runs on it and what the rounds exchanged stays the backend's to tell (each ask waits for every round
+  // in flight).  Only a layout to publish learns the exchanges first, and is solved from what the device holds.
+  const bool moves_later = !preview && work.is_decode_round && ctx_.allocator->expert_cache_live() &&
+                           ctx_.allocator->active_phase() == 1;
+  if (!preview && !moves_later) (void)learn_expert_moves();
   const plan::RuntimeStateSnapshot& state = preq.state;
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
   complete_plan_request(ctx_, &preq);
@@ -384,6 +482,22 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   out.plan = ctx_.planner->plan(preq);
   out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
   ++steps_planned_;
+  if (moves_later && out.plan.ok) {
+    PreparedExecution bound;
+    if (ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, {}),
+                                          &bound)) {
+      out.allocated = std::move(bound);
+      if (out.plan.cache_hit) ++steady_fast_path_hits_;
+      record_steady_decode(work, state);
+      out.ok = true;
+      return out;
+    }
+    if (learn_expert_moves()) {
+      ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/false);
+      out.plan = ctx_.planner->plan(preq);
+      out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
+    }
+  }
   if (!out.plan.ok) {
     out.failure = PrepareFailure::rejected;
     out.error = out.plan.error;
@@ -435,8 +549,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
   // The first swap also needs a solve. Until a swap has run, use the last decode solve
   // without charging it for the unrelated prefill-to-decode migration.
-  if (work.is_decode_round && !out.allocated.already_active && observed_swaps_ == 0)
-    publish_overhead_ms_ = out.plan_ms;
+  if (work.is_decode_round && !out.allocated.already_active && publish_overhead().observed_swaps == 0)
+    publish_overhead().ms = out.plan_ms;
   if (out.plan.cache_hit && out.allocated.already_active) {
     ++steady_fast_path_hits_;
   }
@@ -447,6 +561,23 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
   out.ok = true;
   return out;
+}
+
+bool UnifiedExecutionLoop::learn_expert_moves() {
+  const flyx_backend_api* api = ctx_.api;
+  // (Under a prompt pass's plan no round ran on a cache since its publish, which learnt the moves before.)
+  if (!api || !api->expert_cache_moves || !ctx_.bmodel || !ctx_.allocator->expert_cache_live() ||
+      ctx_.allocator->active_phase() == 0)
+    return false;
+  std::vector<flyx_expert_move> moves(kExpertMovesRead);
+  bool any = false;
+  for (int more = 1; more > 0;) {
+    uint32_t n = 0;
+    more = api->expert_cache_moves(ctx_.bmodel, moves.data(), uint32_t(moves.size()), &n);
+    if (more < 0 || (n == 0 && more > 0)) break;  // (what the device holds stays the backend's to say: names only)
+    any |= ctx_.allocator->exchange_residents(moves.data(), n);
+  }
+  return any;
 }
 
 size_t UnifiedExecutionLoop::drain_feedback(bool decode_round) {
@@ -494,7 +625,8 @@ void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedS
   // Only the residual is reusable. The next exchange has its own byte counts and transfer rates.
   const double extra = step.plan_ms + step.allocate_ms - transfer_ms;
   if (!std::isfinite(extra)) return;
-  publish_overhead_ms_ += (extra - publish_overhead_ms_) / ++observed_swaps_;
+  PublishOverhead& po = publish_overhead();
+  po.ms += (extra - po.ms) / ++po.observed_swaps;
 }
 
 plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
@@ -520,7 +652,12 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   if (!bound() || !ctx_.speeds || !ctx_.expert_heat || ctx_.allocator->active_phase() != 1 ||
       ctx_.allocator->active_layers().empty()) return {};
   const auto held_out = current.since(prefix);
-  if (held_out.empty()) return {};
+  // A layer with a live expert cache: its rounds bring in the experts they route to.
+  const std::vector<int>& cache_layers = ctx_.allocator->expert_cache_live_layers();
+  if (std::all_of(held_out.begin(), held_out.end(), [&](const auto& hits) {
+        return std::find(cache_layers.begin(), cache_layers.end(), hits.first) != cache_layers.end();
+      }))
+    return {};
   plan::ExpertHeatTable preview_heat = *ctx_.expert_heat;
   const auto version = preview_heat.version();
   for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
@@ -540,7 +677,17 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
                                              ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead_ms_, prefix.validated_ms);
+                                             remaining_rounds_cap, publish_overhead().ms, prefix.validated_ms,
+                                             cache_layers);
+}
+
+bool UnifiedExecutionLoop::expert_cache_takes_every_miss() const {
+  if (!bound() || ctx_.allocator->active_phase() != 1 || !ctx_.allocator->expert_cache_live()) return false;
+  const std::vector<int>& live = ctx_.allocator->expert_cache_live_layers();
+  const std::vector<plan::LayerResidency2D>& layers = ctx_.allocator->active_layers();
+  return !layers.empty() && std::all_of(layers.begin(), layers.end(), [&](const plan::LayerResidency2D& l) {
+    return l.resident_experts >= l.total_experts || std::find(live.begin(), live.end(), l.physical_layer) != live.end();
+  });
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {

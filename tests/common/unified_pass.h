@@ -27,8 +27,10 @@ namespace flyx::test {
 // engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.  `chunk`: the
 // pass width a request asks for (GenerateRequest::prefill_chunk_override), -1 the engine's
 // --prefill-chunk: a pass wider than the session's own passes (and so than the rings its rows_cap sized) that way.
+// `published`: where given, the step the planner solved and the allocator published (its plan's placement and the
+// shape bound).
 inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where,
-                                       int chunk = -1) {
+                                       int chunk = -1, exec::PreparedStep* published = nullptr) {
   const std::string pass = where + ", pass of " + std::to_string(n) + " rows at " + std::to_string(at);
   auto require = [&](bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(pass + ": " + what);
@@ -67,6 +69,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
   std::string err;
   flyx_plan* lowered = engine.acquire_unified_prefill_plan(shape, &err);
   require(lowered != nullptr, "the prefill plan for the bound shape: " + err);
+  if (published) *published = prep;
   return lowered;
 }
 

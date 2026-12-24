@@ -166,7 +166,8 @@ inline std::string program(const flyx_program* p) {
   std::ostringstream o;
   o << "prog{phase=" << p->phase << " width=" << p->width << " max_rows=" << p->max_rows << " nodes=" << p->n_nodes
     << ":" << nodes.hex() << " cps=" << array(p->checkpoints, p->n_checkpoints) << " stop=" << p->stop_mode
-    << " temp=" << p->temporary << " cold=" << p->cold_path << " order=" << p->order << " sub=" << p->sub_rows << "}";
+    << " temp=" << p->temporary << " cold=" << p->cold_path << " order=" << p->order << " sub=" << p->sub_rows
+    << " bound=" << p->bound << "}";
   return o.str();
 }
 
@@ -199,7 +200,7 @@ inline std::string layout(const flyx_seq_layout* l) {
     << l->method_arg << " copy=" << l->copy_host << " strata=" << l->strata_from
     << " dev_per=" << array(l->device_positions_per_cache, l->n_device_positions)
     << " copy_per=" << array(l->copy_host_per_cache, l->n_copy_host) << " paged=" << l->paged_kv
-    << " " << session(l->session_id) << " demand=" << l->demand_end << "}";
+    << " " << session(l->session_id) << " demand=" << l->demand_end << " bound_pass=" << l->bound_pass_rows << "}";
   return o.str();
 }
 
@@ -704,6 +705,21 @@ inline void checkpoint_drop(flyx_seq* s, int32_t slot) {
   push("checkpoint_drop", handle("seq", s) + " slot=" + std::to_string(slot));
   real().checkpoint_drop(s, slot);
 }
+inline int expert_cache_moves(flyx_bmodel* m, flyx_expert_move* moves, uint32_t capacity, uint32_t* n) {
+  const int r = real().expert_cache_moves(m, moves, capacity, n);
+  push("expert_cache_moves", handle("bm", m) + rc(r));
+  return r;
+}
+inline int expert_cache_stats(flyx_bmodel* m, flyx_expert_cache_stats* out) {
+  const int r = real().expert_cache_stats(m, out);
+  push("expert_cache_stats", handle("bm", m) + rc(r));
+  return r;
+}
+inline int expert_cache_layers(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n) {
+  const int r = real().expert_cache_layers(m, layers, capacity, n);
+  push("expert_cache_layers", handle("bm", m) + rc(r));
+  return r;
+}
 inline int32_t batch_rows(flyx_bmodel* m) {
   const std::string a = handle("bm", m);
   const int32_t r = real().batch_rows(m);
@@ -796,6 +812,9 @@ class AbiRecorder {
     FLYX_ABI_RECORD(prefetch_inputs);
     FLYX_ABI_RECORD(seq_commit);
     FLYX_ABI_RECORD(checkpoint_drop);
+    FLYX_ABI_RECORD(expert_cache_moves);
+    FLYX_ABI_RECORD(expert_cache_stats);
+    FLYX_ABI_RECORD(expert_cache_layers);
     FLYX_ABI_RECORD(batch_rows);
 #undef FLYX_ABI_RECORD
   }

@@ -19,7 +19,7 @@ HF_DIR is the target model's Hugging Face tokenizer (tokenizer.json, tokenizer_c
 every prompt is the longest text that ends at a line end and whose chat-templated tokens (one user message, a
 generation prompt, enable_thinking false) are at most --tokens; the text of the tokenizer's added tokens is broken
 with a space wherever it occurs, so that the sources' own special-token literals are read as text.  The output is one
-{"question": ...} object a line (`chat_bench.py`, `flyx bench --prompts`).
+{"question": ...} object a line (`chat_bench.py`, `chat_bench_concurrent.py`, `flyx bench --prompts`).
 """
 from __future__ import annotations
 

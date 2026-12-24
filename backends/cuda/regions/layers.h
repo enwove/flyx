@@ -57,10 +57,10 @@ void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int 
 void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
                     float* part, const Launch& L, bool split_q8 = false);
-// A QSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append as
-// attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8 bits
-// for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own round
-// and batch_hc.cpp's attn_seqs alike.
+// A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
+// as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
+// bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
+// round and batch_hc.cpp's attn_seqs alike.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
@@ -172,6 +172,9 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
+// A mixer's HC WRITE left for its layer's FFN READ (ResState::pending_hc_write), written into the streams (hc_write);
+// nothing where none is pending.
+void flush_pending_hc_write(const Pass& ps);
 // A pending MoE sum left for the HC SCATTER / MIX after it (ResState::pending_moe for prefill down16, or
 // ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.
 void flush_pending_moe_sum(const Pass& ps);
@@ -185,10 +188,10 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a
 // later one lands (a sublayer's pending ShortConv, a deferred scatter of the hyper-connections, a MoE layer's deferred
-// sum of its routed experts' outputs and its shared expert's) or is dropped (the rows a mix staged for its body)
-// unless node i is the one that takes it, and cur is told the block of node `next`, the one that runs after node i
-// and reads what it leaves (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn), or of none (kNoNode,
-// regions/step_spans.h).
+// sum of its routed experts' outputs and its shared expert's, a mixer's deferred WRITE) or is dropped (the rows a mix
+// staged for its body) unless node i is the one that takes it, and cur is told the block of node `next`, the one that
+// runs after node i and reads what it leaves (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn), or
+// of none (kNoNode, regions/step_spans.h).
 void before_node(Pass& cur, size_t i, size_t next);
 // The node after node i of ps's plan, up to `end`, that runs next on ps's rows: a block's (FLYX_NODE_RUN) that the pass
 // does not skip; else kNoNode.

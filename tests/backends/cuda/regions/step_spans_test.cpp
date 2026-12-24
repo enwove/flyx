@@ -1,15 +1,27 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The prefill steps of a program's nodes (backends/cuda/regions/step_spans.h): every node of a weight layer runs while
 // a step bound for that layer is open, whatever the program puts between the layer's blocks (an HC SCATTER, a tap, an
-// HC MIX before the FFN; a PLE its layer holds; a lead -- a PLE no layer holds, a COLLAPSE -- right before a step's
-// first node, an HC EXPAND after the embedding), checked by walking the nodes the way PagedPassScope binds a step's
-// weights; the layers are LayerRing's weight_layers() (a PLE in its mixer's layer); a COLLAPSE left outside the head's
-// step is named (leads_outside_steps); programs no step order takes are refused.  No GPU.
+// HC MIX before the FFN; a PLE its layer holds; a static wide residual's READ before a body and WRITE after it; a lead
+// -- a PLE no layer holds, a COLLAPSE, the head's READ -- right before a step's first node (the head's, or the
+// contexts' that read the head's weights), an HC EXPAND after the embedding), checked by walking the nodes the way
+// PagedPassScope binds a step's weights; the layers are the load's weight_layers() (a PLE in its mixer's layer; a READ
+// and WRITE in their body's), checked against weight_layers() itself on NemoChonk's description, with open's rules of
+// READ and WRITE that the layers rest on, and the step work's visits on it (core/plan/step_work.cpp); a COLLAPSE or
+// head's READ left outside the head's step is named (leads_outside_steps); programs no step order takes are refused.
+// No GPU.
 #include "backends/cuda/regions/step_spans.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <deque>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include "backends/cuda/loader/weight_layout.h"
+#include "core/interfaces/abi_checks.h"
+#include "core/plan/step_work.h"
 #include "tests/common/check.h"
 
 using flyx::test::check;
@@ -909,6 +921,534 @@ void layer_major_hc_scatter_lookahead() {
   }
 }
 
+// ---- a static wide residual: an HC READ before each body, an HC WRITE after it (NemoChonk) --------------------------
+
+// NemoChonk's trunk (models/nemochonk): embed, HC EXPAND; per GGUF block its READ, mixer and WRITE and, where it has an
+// FFN, the FFN's READ, body and WRITE (an MoE's shared expert, the MLP beside its experts, after that WRITE and never
+// run); the head's READ, the MTP drafter's context, the head; the MTP drafter's blocks after them.  The blocks M- (a
+// gated delta product and a dense MLP), *E (an attention and an MoE), ME (a gated delta product and an MoE) and M (a
+// gated delta product alone), each as plan.cpp's classification gives it: a READ before a body an HC MIX's part, a
+// WRITE hc_tail, the head's READ none (its node a head lead).
+struct Nemo {
+  Program p;
+  std::vector<char> has_ffn;
+  std::vector<int> read_a_b, mixer_b, write_a_b, read_f_b, ffn_b, write_f_b, shared_b;  // blocks, -1 where none
+  std::vector<size_t> read_a, mixer, write_a, read_f, ffn, write_f;                    // nodes, kNoNode where none
+  int read_head_b = -1, mtp_attn_b = -1, mtp_ffn_b = -1;
+  size_t embed = 0, expand = 0, read_head = 0, head = 0, ctx = kNoNode;
+  size_t last_write(size_t l) const { return has_ffn[l] ? write_f[l] : write_a[l]; }
+};
+
+Nemo nemochonk(bool mtp_context) {
+  Nemo q;
+  Program& p = q.p;
+  const int embed_b = p.free_block(), expand_b = p.free_block();
+  for (const std::string kind : {"M-", "*E", "ME", "M"}) {
+    const bool ffn = kind.size() == 2, moe = ffn && kind[1] == 'E';
+    q.has_ffn.push_back(ffn);
+    q.read_a_b.push_back(p.block(LayerPart::hc_mix));
+    q.mixer_b.push_back(p.block(LayerPart::mixer));
+    q.write_a_b.push_back(p.block(LayerPart::hc_tail));
+    q.read_f_b.push_back(ffn ? p.block(LayerPart::hc_mix) : -1);
+    q.ffn_b.push_back(ffn ? p.block(LayerPart::ffn) : -1);
+    q.write_f_b.push_back(ffn ? p.block(LayerPart::hc_tail) : -1);
+    q.shared_b.push_back(moe ? p.block(LayerPart::ffn, /*target=*/false) : -1);  // never RUN: no target block
+    if (moe) p.blocks[size_t(q.ffn_b.back())].beside = q.shared_b.back();
+  }
+  q.read_head_b = p.block(LayerPart::none);
+  const int head_b = p.free_block();
+  q.mtp_attn_b = p.block(LayerPart::mixer, /*target=*/false);
+  q.mtp_ffn_b = p.block(LayerPart::ffn, /*target=*/false);
+  const int mtp_shared_b = p.block(LayerPart::ffn, /*target=*/false);
+  p.blocks[size_t(q.mtp_ffn_b)].beside = mtp_shared_b;
+  const int mtp_b = p.block(LayerPart::none, /*target=*/false);
+  q.embed = p.node(NodeKind::embed, embed_b);
+  q.expand = p.node(NodeKind::hc_expand, expand_b);
+  for (size_t l = 0; l < q.has_ffn.size(); ++l) {
+    q.read_a.push_back(p.run(q.read_a_b[l]));
+    q.mixer.push_back(p.run(q.mixer_b[l]));
+    q.write_a.push_back(p.run(q.write_a_b[l]));
+    q.read_f.push_back(q.has_ffn[l] ? p.run(q.read_f_b[l]) : kNoNode);
+    q.ffn.push_back(q.has_ffn[l] ? p.run(q.ffn_b[l]) : kNoNode);
+    q.write_f.push_back(q.has_ffn[l] ? p.run(q.write_f_b[l]) : kNoNode);
+  }
+  q.read_head = p.node(NodeKind::head_lead, q.read_head_b);  // program_nodes: an HC READ no layer holds
+  if (mtp_context) q.ctx = p.node(NodeKind::drafter_context, mtp_b);
+  q.head = p.node(NodeKind::head, head_b);
+  return q;
+}
+
+void nemochonk_shaped_layers() {
+  for (bool mtp_context : {false, true}) {
+    const Nemo q = nemochonk(mtp_context);
+    WeightLayers wl = block_weight_layers(q.p.blocks);
+    wl.context_reads_head = mtp_context;  // program_weight_layers: the MTP borrows the target's head, its norm with it
+    check(wl.blocks.size() == 4, "nemochonk: one weight layer a GGUF block");
+    for (size_t l = 0; l < q.has_ffn.size() && l < wl.blocks.size(); ++l) {
+      auto owned = [&](int b, LayerPart half, LayerMember member) {
+        const LayerOwner o = wl.owner[size_t(b)];
+        return o.layer == int(l) && o.half == half && o.member == member;
+      };
+      check(owned(q.read_a_b[l], LayerPart::mixer, LayerMember::hc_mix), "nemochonk: the mixer's READ leads its half");
+      check(owned(q.mixer_b[l], LayerPart::mixer, LayerMember::anchor), "nemochonk: the mixer anchors its half");
+      check(owned(q.write_a_b[l], LayerPart::mixer, LayerMember::tail), "nemochonk: the mixer's WRITE, its half's tail");
+      std::vector<int> blocks = {q.read_a_b[l], q.mixer_b[l], q.write_a_b[l]};
+      if (q.has_ffn[l]) {
+        check(owned(q.read_f_b[l], LayerPart::ffn, LayerMember::hc_mix), "nemochonk: the FFN's READ leads its half");
+        check(owned(q.ffn_b[l], LayerPart::ffn, LayerMember::anchor), "nemochonk: the FFN anchors its half");
+        check(owned(q.write_f_b[l], LayerPart::ffn, LayerMember::tail), "nemochonk: the FFN's WRITE, its half's tail");
+        blocks.push_back(q.read_f_b[l]);
+        blocks.push_back(q.ffn_b[l]);
+        if (q.shared_b[l] >= 0) {
+          check(owned(q.shared_b[l], LayerPart::ffn, LayerMember::beside),
+                "nemochonk: the shared expert (the MLP beside the experts) is the MoE's");
+          blocks.push_back(q.shared_b[l]);
+        }
+        blocks.push_back(q.write_f_b[l]);
+      }
+      check(wl.blocks[l] == blocks, "nemochonk: a layer's blocks in weight_layers()' order (the beside MLP with its MoE)");
+      check(wl.has_mixer[l] && wl.has_ffn[l] == q.has_ffn[l], "nemochonk: M-, *E and ME hold both halves, M one");
+    }
+    check(wl.owner[size_t(q.read_head_b)].layer < 0, "nemochonk: the head's READ is no dense layer's");
+    check(wl.owner[size_t(q.mtp_attn_b)].layer < 0 && wl.owner[size_t(q.mtp_ffn_b)].layer < 0,
+          "nemochonk: the MTP drafter's blocks are in no layer");
+
+    const StepPlan plan = plan_steps(q.p.nodes, wl);
+    check(plan.error.empty(), "nemochonk: the trunk takes a step order");
+    std::vector<std::pair<int, int>> want = {{FLYX_RES_STEP_EMBED, -1}, {FLYX_RES_STEP_LAYER, 0},
+                                             {FLYX_RES_STEP_LAYER, 1},  {FLYX_RES_STEP_LAYER, 2},
+                                             {FLYX_RES_STEP_LAYER, 3}};
+    if (mtp_context) want.push_back({FLYX_RES_STEP_DRAFTER_CONTEXT, -1});
+    want.push_back({FLYX_RES_STEP_HEAD, -1});
+    check(identities(plan) == want, "nemochonk: embed, a visit a GGUF block, (the MTP's context,) the head");
+    if (identities(plan) != want) continue;
+    for (size_t l = 0; l < 4; ++l) {
+      const StepSpan& sp = plan.spans[1 + l];
+      check(sp.layer == int(l) && sp.begin == q.read_a[l] && sp.end == q.last_write(l) + 1,
+            "nemochonk: a visit's step from its mixer's READ through its last WRITE");
+      check(sp.anchor == q.mixer[l] && sp.last_member == q.last_write(l),
+            "nemochonk: the mixer anchors a visit, its last WRITE is the visit's last node of its own");
+      check(sp.ffn_begin == q.read_f[l],
+            "nemochonk: the FFN half begins at its READ (a leaf plan's second step), the mixer's WRITE in the first");
+      for (size_t w : {q.write_a[l], q.write_f[l]}) {
+        if (w == kNoNode) continue;
+        check(plan.span_of[w] == int(1 + l), "nemochonk: a WRITE runs in its body's visit");
+        for (const StepSpan& other : plan.spans) check(other.begin != w, "nemochonk: no step opens at a WRITE");
+      }
+    }
+    const Binding bound = walk(q.p, wl, plan);
+    check(bound.unbound == 0 && bound.nested == 0 && bound.steps == int(plan.spans.size()),
+          "nemochonk: every READ, body and WRITE runs in the step bound for its layer, none nested");
+    check(plan.spans[0].begin == q.embed && plan.spans[0].end == q.expand + 1, "nemochonk: EXPAND ends the embed step");
+    check(plan.spans[5].begin == q.read_head && plan.span_of[q.read_head] == 5,
+          "nemochonk: the step after the trunk opens at the head's READ (a head lead: the head object's weights)");
+    check(leads_outside_steps(q.p.nodes, plan, NodeKind::head_lead).empty(), "nemochonk: no head lead outside a step");
+    if (mtp_context) {
+      check(plan.spans[5].end == q.ctx + 1 && plan.spans[5].last_member == q.ctx,
+            "nemochonk: the MTP's context, which reads the head's norm, in the step the head's READ leads");
+      check(plan.spans[6].begin == q.head && plan.spans[6].end == q.head + 1, "nemochonk: the head, its own step");
+      // An MTP with a head of its own reads none of the head object in its context: the READ is no lead of that step,
+      // and named outside every step (plan.cpp refuses the pass).
+      WeightLayers own = wl;
+      own.context_reads_head = false;
+      const StepPlan apart = plan_steps(q.p.nodes, own);
+      check(apart.error.empty() && apart.spans.size() == 7 && apart.spans[5].begin == q.ctx &&
+                leads_outside_steps(q.p.nodes, apart, NodeKind::head_lead) == std::vector<size_t>{q.read_head},
+            "nemochonk: a context that reads none of the head's weights leaves the head's READ outside every step");
+    } else {
+      check(plan.spans[5].end == q.head + 1, "nemochonk: the head's step ends at the head");
+    }
+    for (size_t i = 0; i < q.p.nodes.size(); ++i) check(plan.span_of[i] >= 0, "nemochonk: every node in a step");
+  }
+
+  // Layer-major (plan.cpp forward_layer_major; it refuses NemoChonk's MTP, so no context): each span over the
+  // sub-passes in turn.  The head's span holds the head's READ and the last row's head alone, so both run on the last
+  // sub-pass alone (span_skips_collapse_before_last, as model_tree_builder.cpp's head step of the last slice).
+  {
+    const Nemo q = nemochonk(false);
+    const WeightLayers wl = block_weight_layers(q.p.blocks);
+    const StepPlan plan = plan_steps(q.p.nodes, wl);
+    const size_t n = q.p.nodes.size();
+    const int subs = 3;
+    auto runs = [&](size_t k, int j) { return !((k == q.read_head || k == q.head) && j + 1 != subs); };
+    // The steps the pass opens (layer_major_prefill_steps: a span's on each sub-pass one of its nodes runs on), each
+    // with the first and last of its nodes run there.
+    using Step = std::tuple<int, int, int, size_t, size_t>;  // kind, visit, slice, first node, last node
+    std::vector<Step> steps, want;
+    for (const StepSpan& sp : plan.spans)
+      for (int j = 0; j < subs; ++j) {
+        size_t first = kNoNode, last = kNoNode;
+        for (size_t i = sp.begin; i < sp.end; ++i)
+          if (runs(i, j)) {
+            if (first == kNoNode) first = i;
+            last = i;
+          }
+        if (first != kNoNode) steps.emplace_back(sp.kind, sp.visit, j, first, last);
+      }
+    for (int j = 0; j < subs; ++j) want.emplace_back(FLYX_RES_STEP_EMBED, -1, j, q.embed, q.expand);
+    for (size_t l = 0; l < 4; ++l)
+      for (int j = 0; j < subs; ++j) want.emplace_back(FLYX_RES_STEP_LAYER, int(l), j, q.read_a[l], q.last_write(l));
+    want.emplace_back(FLYX_RES_STEP_HEAD, -1, subs - 1, q.read_head, q.head);
+    check(plan.error.empty() && steps == want,
+          "nemochonk layer-major: each visit's step on every sub-pass from its READ through its last WRITE, the head's "
+          "on the last alone from the head's READ");
+    for (int j = 0; j < subs; ++j) {
+      auto runs_j = [&](size_t k) { return runs(k, j); };
+      auto takes = [](size_t) { return true; };
+      for (size_t l = 0; l < 4; ++l) {
+        // The mixer's WRITE sees the FFN's READ next in its step on every sub-pass, as pass by pass (the fused WRITE
+        // and READ); a visit's last WRITE leaves nothing pending past its step (no SCATTER: it runs unfused there).
+        if (q.has_ffn[l]) {
+          const LayerMajorLookahead mid =
+              layer_major_lookahead(q.write_a[l], n, plan.span_of, true, false, false, runs_j, takes);
+          check(mid.kind == LayerMajorLookaheadKind::same_span && mid.next_node == q.read_f[l],
+                "nemochonk layer-major: the mixer's WRITE, then the FFN's READ in the same step");
+        }
+        const LayerMajorLookahead end =
+            layer_major_lookahead(q.last_write(l), n, plan.span_of, true, false, false, runs_j, takes);
+        check(end.kind == LayerMajorLookaheadKind::none, "nemochonk layer-major: no lookahead past a visit's WRITE");
+      }
+    }
+  }
+
+  // A loop over the same READ, body and WRITE blocks: each pass over them a visit of its own, opened at the mixer's
+  // READ; a WRITE, which runs after its body has, never opens one.
+  {
+    Program h;
+    const int ra = h.block(LayerPart::hc_mix), a = h.block(LayerPart::mixer), wa = h.block(LayerPart::hc_tail);
+    const int rf = h.block(LayerPart::hc_mix), f = h.block(LayerPart::ffn), wf = h.block(LayerPart::hc_tail);
+    for (int pass = 0; pass < 2; ++pass)
+      for (int b : {ra, a, wa, rf, f, wf}) h.run(b);
+    const WeightLayers hw = block_weight_layers(h.blocks);
+    const StepPlan hp = plan_steps(h.nodes, hw);
+    check(hp.error.empty() && hp.spans.size() == 2 && hp.spans[0].begin == 0 && hp.spans[0].end == 6 &&
+              hp.spans[1].begin == 6 && hp.spans[1].end == 12 && hp.spans[1].visit == 1,
+          "nemochonk repeat: two visits, each from its READ through its WRITE");
+    check(walk(h, hw, hp).unbound == 0, "nemochonk repeat: both visits bound");
+  }
+}
+
+// NemoChonk's description as weight_layers() reads it, in models/nemochonk/'s order (a WRITE right after its body):
+// embed, HC EXPAND, the blocks M-, *E, ME, M (each its READ, mixer, WRITE and, with an FFN, the FFN's READ, body and
+// WRITE; an MoE's shared MLP after them; the READ of a block with experts with side rows, its MoE routed from them),
+// the head's READ (no norm), the head, then the MTP drafter (its attention, its MoE and the MLP beside it, the MTP
+// block); and its prefill program (every target block but the beside MLPs, the head on the last row, the MTP's
+// context).  Each READ and WRITE weight is a tensor of 2^k bytes of its own (k >= 10), so a sum of them names the set;
+// the fields READ and WRITE do not read (a READ's side read without has_side, its retention; a WRITE's norm) name one
+// weight of 1 byte; the bodies and the head read none (weight 0, every zeroed field's, has no tensor).
+struct NemoDesc {
+  std::vector<flyx_block> blocks;
+  std::vector<char> draft;
+  std::deque<flyx_tensor_view> views;  // the weights' tensors (a deque: their addresses stay put)
+  std::vector<flyx_weight> weights = std::vector<flyx_weight>(1);
+  std::vector<flyx_node> program;
+  int unread = -1;
+  uint64_t next_bytes = uint64_t(1) << 10;
+  int embed = -1, expand = -1, read_head = -1, head = -1, mtp_attn = -1, mtp_moe = -1, mtp_shared = -1, mtp = -1;
+  std::vector<int> read_a, mixer, write_a, read_f, ffn, write_f, shared;  // -1 where none
+
+  NemoDesc() = default;
+  NemoDesc(NemoDesc&&) = default;
+  NemoDesc(const NemoDesc&) = delete;
+
+  int tensor(uint64_t bytes) {
+    flyx_tensor_view& v = views.emplace_back();
+    v.nbytes = bytes;
+    flyx_weight w{};
+    w.t = &v;
+    weights.push_back(w);
+    return int(weights.size()) - 1;
+  }
+  int counted() {
+    const int w = tensor(next_bytes);
+    next_bytes <<= 1;
+    return w;
+  }
+  // An HC weight of the shape open's rules take (core/interfaces/abi_checks.h): [streams] F32, or [streams, streams]
+  // F32 for a retention.
+  int hc_weight(int ndim) {
+    const int w = counted();
+    flyx_tensor_view& v = views.back();
+    v.dtype = FLYX_DT_F32;
+    v.ndim = ndim;
+    v.shape[0] = v.shape[1] = 3;
+    return w;
+  }
+  int add(int32_t kind) {
+    flyx_block b{};
+    b.kind = kind;
+    blocks.push_back(b);
+    draft.push_back(0);
+    return int(blocks.size()) - 1;
+  }
+  int hc(int32_t phase) {
+    const int i = add(FLYX_BLOCK_HC);
+    blocks[size_t(i)].hc.phase = phase;
+    blocks[size_t(i)].hc.streams = 3;
+    return i;
+  }
+  int read(bool norm, bool side) {
+    const int i = hc(FLYX_HC_READ);
+    flyx_hc_block& h = blocks[size_t(i)].hc;
+    h.weights = hc_weight(1);
+    h.norm.w = norm ? counted() : -1;
+    h.has_side = side;
+    h.side_weights = side ? hc_weight(1) : unread;
+    h.side_norm.w = side ? counted() : unread;
+    h.retain = unread;
+    return i;
+  }
+  int write() {
+    const int i = hc(FLYX_HC_WRITE);
+    flyx_hc_block& h = blocks[size_t(i)].hc;
+    h.weights = hc_weight(1);
+    h.retain = hc_weight(2);
+    h.norm.w = h.side_weights = h.side_norm.w = unread;
+    return i;
+  }
+  double nbytes(int w) const {
+    return w > 0 && w < int(weights.size()) && weights[size_t(w)].t ? double(weights[size_t(w)].t->nbytes) : 0.0;
+  }
+  // A block's READ or WRITE weights as a layer holds them (decoder_tree.cpp's dense bytes, step_work.cpp's visits): a
+  // READ's weights, norm and, with has_side, side read; a WRITE's weights and retention.
+  double hc_bytes(int b) const {
+    const flyx_block& blk = blocks[size_t(b)];
+    if (blk.kind != FLYX_BLOCK_HC) return 0.0;
+    const flyx_hc_block& h = blk.hc;
+    if (h.phase == FLYX_HC_READ)
+      return nbytes(h.weights) + nbytes(h.norm.w) + (h.has_side ? nbytes(h.side_weights) + nbytes(h.side_norm.w) : 0.0);
+    if (h.phase == FLYX_HC_WRITE) return nbytes(h.weights) + nbytes(h.retain);
+    return 0.0;
+  }
+  flyx_model_desc desc() const {
+    flyx_model_desc d{};
+    d.hidden = 8;
+    d.vocab = 16;
+    d.n_weights = int32_t(weights.size());
+    d.n_blocks = int32_t(blocks.size());
+    d.weights = weights.data();
+    d.blocks = blocks.data();
+    return d;
+  }
+};
+
+NemoDesc nemo_desc() {
+  NemoDesc n;
+  n.unread = n.tensor(1);
+  n.embed = n.add(FLYX_BLOCK_EMBED);
+  n.expand = n.hc(FLYX_HC_EXPAND);
+  for (const std::string kind : {"M-", "*E", "ME", "M"}) {
+    const bool ffn = kind.size() == 2, moe = ffn && kind[1] == 'E';
+    n.read_a.push_back(n.read(/*norm=*/true, /*side=*/moe));
+    n.mixer.push_back(n.add(kind[0] == '*' ? FLYX_BLOCK_ATTN : FLYX_BLOCK_GDN));
+    n.write_a.push_back(n.write());
+    n.read_f.push_back(ffn ? n.read(/*norm=*/true, /*side=*/false) : -1);
+    n.ffn.push_back(ffn ? n.add(moe ? FLYX_BLOCK_MOE : FLYX_BLOCK_MLP) : -1);
+    n.write_f.push_back(ffn ? n.write() : -1);
+    n.shared.push_back(moe ? n.add(FLYX_BLOCK_MLP) : -1);
+    if (moe) {
+      flyx_moe_block& m = n.blocks[size_t(n.ffn.back())].moe;
+      m.has_mlp = 1;
+      m.mlp = n.shared.back();
+      m.routed_from_side = 1;
+    }
+  }
+  n.read_head = n.read(/*norm=*/false, /*side=*/false);
+  n.head = n.add(FLYX_BLOCK_HEAD);
+  n.blocks[size_t(n.head)].head.hidden = 8;
+  n.blocks[size_t(n.head)].head.vocab = 16;
+  n.mtp_attn = n.add(FLYX_BLOCK_ATTN);
+  n.mtp_moe = n.add(FLYX_BLOCK_MOE);
+  n.mtp_shared = n.add(FLYX_BLOCK_MLP);
+  n.mtp = n.add(FLYX_BLOCK_MTP);
+  flyx_moe_block& mm = n.blocks[size_t(n.mtp_moe)].moe;
+  mm.has_mlp = 1;
+  mm.mlp = n.mtp_shared;
+  mm.routed_from_side = 1;  // the MTP block's own side rows
+  flyx_mtp_block& t = n.blocks[size_t(n.mtp)].mtp;
+  t.attn = n.mtp_attn;
+  t.mlp = n.mtp_moe;
+  t.embed = n.embed;
+  t.head = n.head;
+  for (int d : {n.mtp_attn, n.mtp_moe, n.mtp}) n.draft[size_t(d)] = 1;  // as bind's drafter_blocks() marks them
+  auto run = [&](int b, int32_t last_row = 0) {
+    if (b >= 0) n.program.push_back({FLYX_NODE_RUN, b, last_row, 0});
+  };
+  run(n.embed);
+  run(n.expand);
+  for (size_t l = 0; l < n.read_a.size(); ++l)
+    for (int b : {n.read_a[l], n.mixer[l], n.write_a[l], n.read_f[l], n.ffn[l], n.write_f[l]}) run(b);
+  run(n.read_head);
+  run(n.head, 1);
+  n.program.push_back({FLYX_NODE_CONTEXT, n.mtp, 0, 0});
+  return n;
+}
+
+// plan.cpp's classification of the blocks a program runs (program_weight_layers): a target block is one the program
+// runs and no drafter's; a READ before a body has an HC MIX's part, the head's READ (its next target block the head)
+// none, a WRITE hc_tail.
+std::vector<LayerBlock> classify(const NemoDesc& n) {
+  const size_t nb = n.blocks.size();
+  std::vector<char> runs(nb, 0);
+  for (const flyx_node& nd : n.program)
+    if (nd.kind == FLYX_NODE_RUN) runs[size_t(nd.block)] = 1;
+  std::vector<LayerBlock> lb(nb);
+  for (size_t i = 0; i < nb; ++i) {
+    const flyx_block& b = n.blocks[i];
+    LayerBlock& o = lb[i];
+    o.target = runs[i] && !n.draft[i];
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
+      o.part = LayerPart::mixer;
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      o.part = LayerPart::ffn;
+    } else if (b.kind == FLYX_BLOCK_MOE) {
+      o.part = LayerPart::ffn;
+      o.beside = b.moe.has_mlp ? b.moe.mlp : -1;
+    } else if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_READ)) {
+      o.part = LayerPart::hc_mix;
+    } else if (b.kind == FLYX_BLOCK_HC && b.hc.phase == FLYX_HC_WRITE) {
+      o.part = LayerPart::hc_tail;
+    } else if (b.kind == FLYX_BLOCK_PLE) {
+      o.part = LayerPart::lead;
+    }
+  }
+  for (size_t i = 0; i < nb; ++i) {
+    if (n.blocks[i].kind != FLYX_BLOCK_HC || n.blocks[i].hc.phase != FLYX_HC_READ || !lb[i].target) continue;
+    size_t next = i + 1;
+    while (next < nb && !lb[next].target) ++next;
+    if (next < nb && n.blocks[next].kind == FLYX_BLOCK_HEAD) lb[i].part = LayerPart::none;
+  }
+  return lb;
+}
+
+// weight_layers() on NemoChonk's description: the layers block_weight_layers() gives over plan.cpp's classification,
+// the head's READ with the head.  The layers rest on open's rules of READ and WRITE (core/interfaces/abi_checks.h
+// hc_read_write_refusal), which take NemoChonk's description and refuse, in their words, a WRITE not right after its
+// body and a READ's side rows no single MoE of its layer reads.
+void nemochonk_weight_layers() {
+  namespace checks = flyx::interfaces::abi_checks;
+  auto open_refusal = [](const NemoDesc& n) { return checks::hc_read_write_refusal(n.desc()); };
+  {
+    const NemoDesc n = nemo_desc();
+    check(open_refusal(n).empty(), "open's rules take NemoChonk's description");
+    const std::vector<WeightLayer> layers = weight_layers(n.desc(), n.draft);
+    check(layers.size() == 6, "weight_layers: the embedding's, a dense layer a GGUF block, the head's");
+    if (layers.size() == 6) {
+      check(layers.front().kind == WeightLayerKind::embed && layers.front().blocks == std::vector<int>{n.embed},
+            "weight_layers: the embedding's layer (EXPAND has no weights)");
+      check(layers.back().kind == WeightLayerKind::head && layers.back().blocks == std::vector<int>{n.read_head, n.head},
+            "weight_layers: the head's READ with the head");
+      const WeightLayers mirror = block_weight_layers(classify(n));
+      check(mirror.blocks.size() == 4, "weight_layers: block_weight_layers() gives as many layers");
+      for (size_t l = 0; l < 4 && l < mirror.blocks.size(); ++l)
+        check(layers[1 + l].kind == WeightLayerKind::dense_layer && layers[1 + l].blocks == mirror.blocks[l],
+              "weight_layers: each dense layer as block_weight_layers() gives it over plan.cpp's classification");
+      check(layers[2].blocks == std::vector<int>{n.read_a[1], n.mixer[1], n.write_a[1], n.read_f[1], n.ffn[1],
+                                                 n.shared[1], n.write_f[1]},
+            "weight_layers: *E's READ, attention, WRITE, READ, MoE with its shared MLP, WRITE");
+    }
+  }
+  auto write_refused = [](int i) { return checks::block_refusal(FLYX_BLOCK_HC, i, checks::kHcWriteAfterBody); };
+  auto side_refused = [](int i) { return checks::block_refusal(FLYX_BLOCK_HC, i, checks::kHcSideReader); };
+  auto give_side = [](NemoDesc& c, int read) {  // *E's side read on another READ
+    flyx_hc_block& h = c.blocks[size_t(read)].hc;
+    h.has_side = 1;
+    h.side_weights = c.blocks[size_t(c.read_a[1])].hc.side_weights;
+    h.side_norm = c.blocks[size_t(c.read_a[1])].hc.side_norm;
+  };
+  {
+    NemoDesc c = nemo_desc();  // M-'s mixer a second READ: its WRITE right after a READ
+    c.blocks[size_t(c.mixer[0])] = c.blocks[size_t(c.read_a[0])];
+    check(open_refusal(c) == write_refused(c.write_a[0]), "open's rules: a WRITE right after a READ is refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // *E's FFN WRITE after the MLP beside its experts
+    std::swap(c.blocks[size_t(c.write_f[1])], c.blocks[size_t(c.shared[1])]);
+    c.blocks[size_t(c.ffn[1])].moe.mlp = c.write_f[1];
+    check(open_refusal(c) == write_refused(c.shared[1]),
+          "open's rules: a WRITE after the MoE's beside MLP (not right after its body) is refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // ME's MoE not routed from the side rows its READ writes
+    c.blocks[size_t(c.ffn[2])].moe.routed_from_side = 0;
+    check(open_refusal(c) == side_refused(c.read_a[2]), "open's rules: side rows no MoE reads are refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // *E's FFN READ a second side writer, between its mixer's READ and the MoE
+    give_side(c, c.read_f[1]);
+    check(open_refusal(c) == side_refused(c.read_a[1]),
+          "open's rules: side rows another side writer comes after before the MoE are refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // side rows on M-'s READ, none on *E's: *E's MoE is the next layer's
+    give_side(c, c.read_a[0]);
+    c.blocks[size_t(c.read_a[1])].hc.has_side = 0;
+    check(open_refusal(c) == side_refused(c.read_a[0]),
+          "open's rules: side rows only the next layer's MoE would read are refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // side rows on M's READ: no MoE before the head
+    give_side(c, c.read_a[3]);
+    check(open_refusal(c) == side_refused(c.read_a[3]), "open's rules: side rows of a layer with no MoE refused");
+  }
+  {
+    NemoDesc c = nemo_desc();  // side rows on the head's READ
+    give_side(c, c.read_head);
+    check(open_refusal(c) == side_refused(c.read_head), "open's rules: side rows on the head's READ refused");
+  }
+  {
+    // A dynamic wide residual (qwen4exp's): PLE, HC MIX, attention, SCATTER, HC MIX, MoE, SCATTER; output_hc's
+    // COLLAPSE; the head.  The PLE and both MIXes with their layer's bodies, the COLLAPSE with the head.
+    NemoDesc c;
+    const int e = c.add(FLYX_BLOCK_EMBED);
+    c.hc(FLYX_HC_EXPAND);
+    const int ple = c.add(FLYX_BLOCK_PLE), mix_a = c.hc(FLYX_HC_MIX), a = c.add(FLYX_BLOCK_ATTN);
+    const int scatter_a = c.hc(FLYX_HC_SCATTER), mix_f = c.hc(FLYX_HC_MIX), f = c.add(FLYX_BLOCK_MOE);
+    const int scatter_f = c.hc(FLYX_HC_SCATTER), collapse = c.hc(FLYX_HC_COLLAPSE), h = c.add(FLYX_BLOCK_HEAD);
+    const std::vector<WeightLayer> layers = weight_layers(c.desc(), c.draft);
+    check(layers.size() == 3 && layers[0].blocks == std::vector<int>{e} &&
+              layers[1].blocks == std::vector<int>{ple, mix_a, a, mix_f, f} &&
+              layers[2].blocks == std::vector<int>{collapse, h},
+          "weight_layers: qwen4exp's layers (PLE and the MIXes with their bodies, COLLAPSE with the head)");
+    for (int s : {scatter_a, scatter_f})
+      for (const WeightLayer& l : layers)
+        check(std::find(l.blocks.begin(), l.blocks.end(), s) == l.blocks.end(), "weight_layers: a SCATTER in none");
+  }
+}
+
+// core/plan/step_work.cpp's visits over NemoChonk's description: a visit a weight layer, holding the layer's READ and
+// WRITE weights (a READ's norm and, with side rows, its side read; a WRITE's retention, never the fields they do not
+// read), and the head's READ in the head's bytes.
+void nemochonk_visit_work() {
+  const NemoDesc n = nemo_desc();
+  const flyx_model_desc d = n.desc();
+  const std::vector<WeightLayer> layers = weight_layers(d, n.draft);
+  const auto work = flyx::plan::ExactStepWorkModel::from_desc(d, n.program);
+  check(work && work->visit_count() == 4, "step work: a visit a GGUF block");
+  if (!work || work->visit_count() != 4 || layers.size() != 6) return;
+  for (size_t l = 0; l < 4; ++l) {
+    double held = 0.0;
+    for (int b : layers[1 + l].blocks) held += n.hc_bytes(b);
+    check(held > 0.0 && work->visits()[l].dense_weight_bytes == held,
+          "step work: a visit's dense bytes are its weight layer's READ and WRITE weights");
+  }
+  // a pass of one row holds the head's weights and one embedding row (2 bytes a hidden value)
+  check(work->prefill_pass_work(1, 0, 1).held_bytes - 2.0 * d.hidden == n.hc_bytes(n.read_head),
+        "step work: the head's READ weights are the head's");
+  // The dense layer's MLP: a product a matrix, RELU2's up and down alone (gate -1).
+  for (const int gate : {0, -1}) {
+    NemoDesc m = nemo_desc();
+    flyx_mlp_block& f = m.blocks[size_t(m.ffn[0])].mlp;
+    f.hidden = 8;
+    f.inter = 32;
+    f.gate = gate;
+    const auto priced = flyx::plan::ExactStepWorkModel::from_desc(m.desc(), m.program);
+    check(priced && priced->visit_count() == 4 &&
+              priced->visits()[0].dense_flops_per_row == 2.0 * (gate < 0 ? 2.0 : 3.0) * 8.0 * 32.0,
+          std::string("step work: ") + (gate < 0 ? "a squared-ReLU MLP is two products" : "a gated MLP is three products"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -927,5 +1467,8 @@ int main() {
   tails();
   refused();
   layer_major_hc_scatter_lookahead();
+  nemochonk_shaped_layers();
+  nemochonk_weight_layers();
+  nemochonk_visit_work();
   return flyx::test::finish("step_spans_test");
 }

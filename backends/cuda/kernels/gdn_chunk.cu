@@ -1190,7 +1190,8 @@ bool gdn_chunk_device() {
 }
 bool gdn_chunk_takes(const GdnDims& d) {
   if (d.ssm) return ssm_takes(d) && (d.dk == 64 || d.dk == 128) && d.dv >= kBV && d.dv % kBV == 0;
-  return d.dk == kDK && d.dv % kTakesDv == 0 && d.nk >= 1 && d.nv % d.nk == 0 && gdn_chunk_device();
+  return d.updates <= 1 && d.dk == kDK && d.dv % kTakesDv == 0 && d.nk >= 1 && d.nv % d.nk == 0 &&
+         gdn_chunk_device();
 }
 int gdn_chunk_rows() { return 2 * kChunk; }
 

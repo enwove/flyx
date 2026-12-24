@@ -101,8 +101,18 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
-// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  A NaN stays one.
-__device__ __forceinline__ float relu2(float v) { return v < 0.f ? 0.f : __fmul_rn(v, v); }
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0 (an act_limit, ABI 142):
+// (limit tanh(max(v, 0) / limit))^2, float32 tanhf then the square; a v <= 0 gives the +0 its product would, without
+// the quotient of a 0, which takes the division's slow path (half of the values are such).  A NaN stays one, as
+// ops::relu2's std::max keeps it (fmaxf would make it 0).
+__device__ __forceinline__ float relu2(float v, float limit = 0.f) {
+  if (limit > 0.f) {
+    const bool off = v <= 0.f;
+    const float t = limit * tanhf((off ? limit : v) / limit);
+    return off ? 0.f : __fmul_rn(t, t);
+  }
+  return v < 0.f ? 0.f : __fmul_rn(v, v);
+}
 // A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
 // (moe_situ=exact) and the act is SiLU, else glu_act(act, g) u.  The NVFP4 gate|up GEMMs' fused epilogue
 // (gemm_fp4_glu, gemm_decode.cu and gemm_decode_nvfp4_tma.cu) takes this one expression on the same g and u, so its
@@ -394,6 +404,19 @@ __device__ __forceinline__ int q8_of_rcp(float v, float r, bool& ok) {
   const int n = __float2int_rn(q);
   ok = ok && fabsf(q - float(n)) < 0.499969482421875f;  // 1/2 - 2^-15
   return n;
+}
+// q8_of of N values of one group from its scale dg (q8_scale_of): from one reciprocal, the quotients only where a value
+// is too near a half-integer for it.
+template <int N>
+__device__ __forceinline__ void q8_of_group(const float (&v)[N], float dg, int (&p)[N]) {
+  const float r = __frcp_rn(dg);
+  bool ok = true;
+#pragma unroll
+  for (int e = 0; e < N; ++e) p[e] = q8_of_rcp(v[e], r, ok);
+  if (!ok) {
+#pragma unroll
+    for (int e = 0; e < N; ++e) p[e] = q8_of(v[e], dg);
+  }
 }
 // A group of 32 values in MXFP8 (ops/dtype/ref.h round_mxfp8), as the expert GEMMs read them: s = the exponent field
 // of their largest magnitude m less 8, within [1, 254] (mxfp8_exp_of), and a value's nearest e4m3 of
