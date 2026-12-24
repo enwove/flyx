@@ -204,12 +204,13 @@ __device__ __forceinline__ GdnConvOut gdn_conv_out(const GdnBufs& bufs, float* B
   }
 }
 
-// beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias), floored at g_min where that is < 0 (GdnDims::g_min).
+// beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias), floored at g_min where that is < 0 (GdnDims::g_min);
+// a NaN g stays NaN, as the reference's std::max keeps it (ops/gdn/ref.h gdn_decay).
 __device__ __forceinline__ void gdn_gates(float b, float a, float A_log, float dt_bias, float g_min, float* beta,
                                           float* g) {
   *beta = sigm(b);
   const float gv = -__expf(A_log) * softplus(a + dt_bias);
-  *g = g_min < 0.f ? fmaxf(gv, g_min) : gv;
+  *g = g_min < 0.f && gv < g_min ? g_min : gv;
 }
 
 // grid (ceil(C / 256), ceil(rows / kConvRows)): one thread per channel and
