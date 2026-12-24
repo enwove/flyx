@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -621,11 +622,18 @@ class Engine {
   bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
   bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
   plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
-  // Before the weights are read, where `decode` (solved for `held_request`, the drafters' draft parts held) and the
-  // layout with them in host memory differ (the device cannot hold the model and its drafters): prices both, makes
-  // `decode` the one whose best round gives more tokens a millisecond by the acceptance a session starts from (and
-  // draft_share_ its share), and returns the other, kept reachable for choose_draft_layout.  None where they do not.
-  plan::UnifiedPlan choose_load_draft_layout(const plan::PlanRequest& held_request, plan::UnifiedPlan* decode);
+  // Where the layout with the drafters' draft parts held gives up for them weights the layout with them in host memory
+  // keeps on the device (the device cannot hold the model and its drafters; `decode` is solved for `request`, one or
+  // the other by its draft_share): prices both, makes `decode` the one whose best round gives more tokens a millisecond
+  // by the acceptance a session starts from (and draft_share_ its share), and returns the other, kept reachable for
+  // choose_draft_layout.  Where it gives up none (plan::holds_all_of), `decode` is the held one and none is returned.
+  plan::UnifiedPlan choose_load_draft_layout(const plan::PlanRequest& request, plan::UnifiedPlan* decode);
+  // The drafts a decode layout's round verifies on average (WorkBatch::round_width), what it is solved for: the
+  // drafters' rounds' where it holds their weights, none where it leaves them in host memory (draft_share 0), read by
+  // the rounds that draft alone, which run where the acceptance pays for that read: plain decoding's layout.
+  int layout_round_width(double draft_share) const {
+    return int(std::lround(draft_share * double(decode_shape_.round_width)));
+  }
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);

@@ -6,6 +6,8 @@
 //     naming no object, a range past its object, a slice the object lacks), against a digest of their results
 //     recorded before these fast paths (kWalkDigest; doubles rounded to float so a platform's last-bit differences
 //     never count);
+//   - holds_all_of over hand-made layouts: rounds of other rows alike, a weight held where the other reads it in place,
+//     run otherwise off the device, its host copy or the cold experts' split otherwise;
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
@@ -1019,6 +1021,55 @@ void test_dflash2_host_codebooks_placement() {
   }
 }
 
+// plan::holds_all_of: a decode layout solved for rounds of other rows that keeps and runs every weight alike holds all
+// of the other, and so does one that holds on the device a weight the other reads in place; a weight both leave off the
+// device run otherwise, a host copy beside the device's in another tier, or the cold experts split otherwise, and
+// neither does.
+void test_holds_all_of() {
+  const auto plan_of = [](uint64_t row_bytes) {
+    auto m = std::make_shared<ResourceManifest>();
+    for (int layer = 0; layer < 2; ++layer) {
+      interfaces::ResourceObject w;
+      w.kind = ObjectKind::dense_weights;
+      w.owner = {interfaces::OwnerKind::layer, layer};
+      w.bytes = 1ull << 20;
+      m->add_object(w);
+    }
+    interfaces::ResourceObject rows;
+    rows.kind = ObjectKind::row_result;
+    rows.owner = {interfaces::OwnerKind::region, 0};
+    rows.bytes = row_bytes;
+    m->add_object(rows);
+    UnifiedPlan p;
+    const size_t n = m->objects.size();
+    p.manifest = std::move(m);
+    p.walk_plan.keep.assign(n, Keep::resident);
+    p.walk_plan.compute_target.assign(n, uint8_t(FLYX_RES_COMPUTE_GPU));
+    p.walk_plan.host_tier.assign(n, int8_t(0));
+    return p;
+  };
+  const UnifiedPlan one_row = plan_of(8192);
+  check(holds_all_of(one_row, plan_of(16 * 8192)) && holds_all_of(plan_of(16 * 8192), one_row),
+        "rounds of 16 rows, the weights alike: each holds all of the other");
+  UnifiedPlan read = plan_of(16 * 8192);
+  read.walk_plan.keep[1] = Keep::host_read;
+  read.walk_plan.compute_target[1] = uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ);
+  check(holds_all_of(one_row, read), "a layer held where the other reads it from host memory: it holds all of that one");
+  check(!holds_all_of(read, one_row), "the one that reads it from host memory does not hold all of the other");
+  UnifiedPlan on_cpu = read;
+  on_cpu.walk_plan.compute_target[1] = uint8_t(FLYX_RES_COMPUTE_CPU);
+  check(!holds_all_of(read, on_cpu) && !holds_all_of(on_cpu, read),
+        "that layer run on the CPU in one and read over the link in the other: neither");
+  UnifiedPlan tiered = plan_of(8192);
+  tiered.walk_plan.host_tier[0] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  check(!holds_all_of(one_row, tiered) && !holds_all_of(tiered, one_row),
+        "a host copy kept beside the device's, in pageable memory: neither");
+  UnifiedPlan split = plan_of(8192);
+  split.walk_plan.cold_splits.push_back(flyx_cold_split{});
+  split.walk_plan.cold_splits.back().cpu_read_ns = 40;
+  check(!holds_all_of(one_row, split) && !holds_all_of(split, one_row), "the cold experts split otherwise: neither");
+}
+
 // A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part
 // every round, its draft parts the rounds that draft, a block drafter once a round.  The model of 2 GiB of experts
 // beside 1.2 GiB of dense weights and a block drafter of 576 MiB on 3 GiB: every round drafting keeps the drafter on
@@ -1458,6 +1509,7 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_dflash2_host_codebooks_placement();
+  test_holds_all_of();
   test_drafter_weights_by_draft_share();
   test_default_trees_need_every_weight_on_device();
   test_shared_pool_repack_beats_stay_home();

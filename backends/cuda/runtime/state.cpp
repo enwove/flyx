@@ -3379,6 +3379,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
     const size_t plane_row = kv_row_bytes(k);
+    // A drafter's cache takes its draft tree's nodes past the round's rows (EAGLE-4's, at P->position - 1 + node:
+    // eagle4_draft_tree): its demand planes map tree_slots() slots past a round's end, as s->cap keeps them past the
+    // context.
+    const int tree_pad = k.draft ? m->drafters.tree_slots() : 0;
     b.fmt = k.fmt;
     b.row = plane_row;
     // Class 2 (paged K/V): a target visit's planes are ObjectTable objects (bind_kv.h); the cache's
@@ -3514,9 +3518,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const bool linear_demand =
           (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa);
       if (linear_demand) {
-        b.k = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/0, /*zero_on_grow=*/false,
+        b.k = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/tree_pad, /*zero_on_grow=*/false,
                                "linear kv K");
-        b.v = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/0, /*zero_on_grow=*/false,
+        b.v = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/tree_pad, /*zero_on_grow=*/false,
                                "linear kv V");
       } else {
         const size_t plane_bytes = size_mul(size_mul(size_t(k.layers), size_t(positions)), plane_row);
@@ -3550,9 +3554,11 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa);
       if (linear_demand) {
         b.ks = static_cast<float*>(alloc_demand_dev(size_t(k.nkv) * sizeof(float), positions, /*group=*/1,
-                                                    /*pad_slots=*/0, /*zero_on_grow=*/false, "linear kv K scales"));
+                                                    /*pad_slots=*/tree_pad, /*zero_on_grow=*/false,
+                                                    "linear kv K scales"));
         b.vs = static_cast<float*>(alloc_demand_dev(size_t(k.nkv) * sizeof(float), positions, /*group=*/1,
-                                                    /*pad_slots=*/0, /*zero_on_grow=*/false, "linear kv V scales"));
+                                                    /*pad_slots=*/tree_pad, /*zero_on_grow=*/false,
+                                                    "linear kv V scales"));
       } else {
         b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
         b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);

@@ -91,16 +91,21 @@ Its context part is then read by the rounds that draft and once in `context_kept
 (`WorkBatch::context_kept_rows`): a plain or a lookup round reads none of the drafter's weights.
 
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
-differ: with the draft parts held (share 1), the model's layers or experts give up the room, and every round, a plain
-one too, reads them from host memory; with the draft parts in host memory (share 0), plain rounds run at the full
-model's speed and a drafted round reads its drafter's parts in place. Which is faster depends on the text: a chat
-reply accepts a few drafts a round, code continued or a passage copied accepts many. Each layout is rated by its best
-round's tokens a millisecond (`Engine::layout_rate`): its rounds priced on that placement (`plan::price_drafter_reads`
-beside `plan::price_decode_round`), the tokens a chain gives by the acceptance the engine's sessions saw
-(`SpecController::layout_tokens`). The load decodes in the better of the two by the guess a session starts from, and
-keeps the other one reachable: every weight either layout leaves off the device gets its host copy, pinned where
-either reads it in place. In the host-memory layout the sessions still try their drafters
-(`SpecController::kRetryShare`), so their acceptance keeps being measured.
+differ: with the draft parts held (share 1), solved for the drafters' rounds, the model's layers or experts give up the
+room, and every round, a plain one too, reads them from host memory; with the draft parts in host memory (share 0),
+solved for plain decoding's rounds of one row (`Engine::layout_round_width`), plain rounds run as plain decoding's do (a
+dense layer left off the device on the CPU where one row runs faster there than read over the link) and a drafted round
+reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
+(`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
+and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
+passage copied accepts many. Each layout is rated by its best round's tokens a millisecond (`Engine::layout_rate`): its
+rounds priced on that placement (`plan::price_drafter_reads` beside `plan::price_decode_round`), the tokens a chain
+gives by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). The load weighs the two where it
+decides where the weights go and again once they lie there (the backend says which dense layers its CPU runs only of
+weights it holds: `refresh_cold_layer_caps`), decodes in the better by the guess a session starts from, and keeps the
+other one reachable: every weight either layout leaves off the device gets its host copy, pinned where either reads it
+in place. In the host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their
+acceptance keeps being measured.
 
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
@@ -229,11 +234,13 @@ compute stream's marks of its slot's last reader and of the last round's end (`P
 sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
 arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
 256-byte strides of the largest object it carries in pool granules, is inside `held_peak_bytes`, so the device budget
-holds it. The residents that make the ring's room are never the drafter's weights, which every draft step reads and a
-single-copy load keeps on the device alone; a dense layer giving its room up runs its MLP on the CPU where the plan
-runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot hold a weight the ring does not
-carry (the head, the embed) once no dense copy is left pinned, that weight goes resident and resident dense layers
-stream from pageable memory for its room; the bind never has to pin a read-in-place weight past the budget.
+holds it. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
+layout that seldom drafts read it in place for less than a layer's MLP costs on the CPU, and a move off the device
+copies a weight a single-copy load held back to host memory, as it does any weight. A dense layer giving its room up
+runs its MLP on the CPU where the plan runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot
+hold a weight the ring does not carry (the head, the embed) once no dense copy is left pinned, that weight goes resident
+and resident dense layers stream from pageable memory for its room; the bind never has to pin a read-in-place weight
+past the budget.
 
 Every layer whose MLP the CPU computes rides the ring. Packing records where its gate|up and down blocks lie in the
 object (`DenseObject::cpu_lo`, `cpu_hi`: nothing else a pointer reaches among them); the ring copies the bytes before

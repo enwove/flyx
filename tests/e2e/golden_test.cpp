@@ -2922,6 +2922,29 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   }
   check(prompts == 8 && trunks == prompts, "  sampled with penalties: a tree's first 7 drafts are its chain's (" +
                                              std::to_string(trunks) + " of " + std::to_string(prompts) + " prompts)");
+  // A tree's nodes take K/V slots of the drafter's cache past the round's rows (P->position - 1 + node: 35 past the
+  // round's start for a tree of 15 drafts, 10 steps of 4 nodes), and a cache larger than the 2 MiB the driver maps
+  // at least is mapped as its positions come. The tiny drafter's row is 128 bytes, 16,384 of them such a unit: a
+  // round that starts 34 slots before the second unit has its 16 rows and the 16 of the round launched behind it in
+  // the first unit, its last two nodes in the second. Every round a tree: plain decoding's tokens.
+  const int ctx = 20480, unit_slots = 16384;
+  auto long_trees = make(model, backend, true, g_block, KvFormat::binary16, "", false, ctx, -1, true);
+  auto long_plain = make(model, backend, false, "", KvFormat::binary16, "", false, ctx);
+  size_t tree = long_trees->widths().size();
+  for (size_t i = 0; i < long_trees->widths().size(); ++i)
+    if (long_trees->round_trees()[i]) tree = i;
+  std::vector<int32_t> long_prompt;
+  for (int i = 0; i < unit_slots - 34; ++i) long_prompt.push_back(prompt[size_t(i) % prompt.size()]);
+  auto long_tokens = [&](Engine* e, bool trees_only) {
+    Session s(e);
+    init_checked(s);
+    if (trees_only) s.rounds().cycle({tree});
+    return gen(s, long_prompt, 8).tokens;
+  };
+  const auto long_want = long_tokens(long_plain.get(), false);
+  check(tree < long_trees->widths().size() && long_want.size() == 8 &&
+            long_tokens(long_trees.get(), true) == long_want,
+        "  a tree whose nodes cross into the next unit of the drafter's K/V memory: plain decoding's tokens");
 }
 
 // A block drafter's context step on the taps its rounds keep (CUDA: flyx_seq::KeptTaps, backend option kept_taps=0

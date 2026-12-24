@@ -11,6 +11,8 @@
 //     its copy fits beside one;
 //   - the output head, read in place at the measured dense rate, outvalues on the device the layers whose MLPs the CPU
 //     runs (an 8 GB card's plain decode keeps it resident);
+//   - a drafter's parts the rounds of a layout do not read (draft share 0) leave the device for the CPU layers' ring
+//     before a layer does;
 //   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
 //     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
 //     up the layers its arena needs to leave the decode's slots in place;
@@ -802,6 +804,68 @@ void test_head_resident_beside_cpu_layers() {
   }
 }
 
+// Muse-30B Q4_K with a block drafter on a 16 GB card, in the layout of rounds that do not draft (draft share 0, the
+// context step waiting for kept taps): the drafter's parts are worth little there, so where the placement filled the
+// room left beside the layers with its context part and the CPU layers' ring then needs room, that part leaves the
+// device before a layer does.  Over a sweep of budgets, a layout holding a drafter part never leaves out a layer that
+// the part's room, with what lies unused, would hold.
+void test_unread_drafter_weights_give_the_ring_room() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(21.8, 20.7, 71.8, 1395.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 19.7e6;
+  DenseRig rig(muse, sp);
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = muse.hidden;
+  const auto add_part = [&](int part, const char* name, uint64_t bytes, bool context) {
+    interfaces::WeightBlock w;
+    w.name = name;
+    w.kind = ObjectKind::drafter_weights;
+    w.part = part;
+    w.bytes = bytes;
+    w.read_by_context = context;
+    w.context_may_wait = context;
+    drafter.weights.push_back(std::move(w));
+  };
+  add_part(0, "drafter shared weights", 157 * kMiB, true);
+  for (int l = 0; l < 4; ++l) add_part(1 + l, "drafter layer", 273 * kMiB, false);
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  rig.req.work.speculation = true;
+  rig.req.work.draft_share = 0.0;
+  rig.req.work.draft_steps = 1;
+  rig.req.work.context_kept_rows = 64;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+
+  int cpu_layouts = 0, part_held = 0;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    const UnifiedPlan p = rig.solve();
+    const std::string what = "Muse-30B + drafter, draft share 0, " + std::to_string(device >> 20) + " MiB";
+    check(p.ok, what + ": the layout solves: " + p.error);
+    if (!p.ok) continue;
+    uint64_t parts_held = 0, layer_off = 0;
+    for (const auto& o : p.manifest->objects) {
+      const Keep k = p.walk_plan.keep[size_t(o.id)];
+      if (o.kind == ObjectKind::drafter_weights && k == Keep::resident) parts_held += o.bytes;
+      if (o.kind == ObjectKind::dense_weights && k != Keep::resident) layer_off = std::max(layer_off, o.bytes);
+    }
+    cpu_layouts += census(p).cpu > 0;
+    part_held += parts_held > 0;
+    check(parts_held == 0 || layer_off == 0 || p.held_peak_bytes - parts_held + layer_off > device,
+          what + ": no layer stays off the device that the drafter's unread parts' room would hold (held " +
+              std::to_string(p.held_peak_bytes >> 20) + " MiB, parts " + std::to_string(parts_held >> 20) + " MiB)");
+  }
+  check(cpu_layouts > 0 && part_held > 0, "Muse-30B + drafter, draft share 0: the sweep meets CPU layers and a held "
+                                          "drafter part (" + std::to_string(cpu_layouts) + ", " +
+                                          std::to_string(part_held) + " budgets)");
+}
+
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
 // dense layers the decode reads in place (whose MLPs the CPU runs there): the GEMM would read them from host memory.  A
 // pass of a round's rows reads them in place, as the decode's GEMV does.  Either pass gives up, beside those, the dense
@@ -1216,6 +1280,7 @@ int main() {
   test_pageable_and_streaming();
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
+  test_unread_drafter_weights_give_the_ring_room();
   test_short_prompt_streams_cpu_layers();
   test_decode_8g16g();
   test_decode_8g32g();
