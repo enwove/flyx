@@ -1072,7 +1072,7 @@ class HeaderReader {
   bool read(void* out, size_t n) {
     char* o = static_cast<char*>(out);
     while (n > 0) {
-      if (at_ == len_ && !fill()) return false;
+      if (at_ == len_ && !fill()) return short_by(n);
       const size_t k = std::min(n, len_ - at_);
       std::memcpy(o, data_ + at_, k);
       o += k, n -= k, at_ += k, done_ += k;
@@ -1083,7 +1083,7 @@ class HeaderReader {
     const uint64_t here = std::min<uint64_t>(n, len_ - at_);
     at_ += size_t(here), n -= here, done_ += here;
     if (n == 0) return true;
-    if (!f_) return false;
+    if (!f_) return short_by(n);
     constexpr uint64_t kMaxStep = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
     if (n > kMaxStep) return false;
     f_->seekg(static_cast<std::streamoff>(n), std::ios::cur);
@@ -1092,12 +1092,19 @@ class HeaderReader {
   }
   // The bytes read or skipped so far: where the reader is in the file.
   uint64_t consumed() const { return done_; }
+  // Where the read or skip that ran past the end of the bytes in memory would have ended (0: none did): the file's
+  // first bytes it needs at least.
+  uint64_t wanted() const { return wanted_; }
   template <class T>
   bool get(T* v) {
     return read(v, sizeof(T));
   }
 
  private:
+  bool short_by(uint64_t n) {
+    if (!f_) wanted_ = done_ + n;
+    return false;
+  }
   bool fill() {
     if (!f_ || !(*f_)) return false;
     f_->read(buf_.data(), std::streamsize(buf_.size()));
@@ -1110,7 +1117,7 @@ class HeaderReader {
   std::vector<char> buf_;
   const char* data_ = nullptr;
   size_t at_ = 0, len_ = 0;
-  uint64_t done_ = 0;
+  uint64_t done_ = 0, wanted_ = 0;
 };
 
 }  // namespace
@@ -1168,7 +1175,8 @@ std::string hub_repo_of_url(const std::string& url) {
              : id;
 }
 
-GgufPeek read_gguf_peek(modelfile::HeaderReader& r) {
+// *metadata_end, where valid: the bytes from the file's start to its key/value metadata's end.
+GgufPeek read_gguf_peek(modelfile::HeaderReader& r, uint64_t* metadata_end = nullptr) {
   GgufPeek out;
   char magic[4];
   uint32_t version = 0;
@@ -1249,6 +1257,7 @@ GgufPeek read_gguf_peek(modelfile::HeaderReader& r) {
       alignment = uint64_t(v);
   }
   out.valid = true;
+  if (metadata_end) *metadata_end = r.consumed();
   out.tensors = tensors;
   // The tensor infos (name, dimensions, type, offset), where the header holds them all: the first one's name, and
   // where the data starts (past them, at the alignment).
@@ -1280,6 +1289,12 @@ GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
 GgufPeek gguf_peek_prefix(std::string prefix) {
   modelfile::HeaderReader r(std::string_view(prefix.data(), prefix.size()));
   return read_gguf_peek(r);
+}
+
+uint64_t gguf_metadata_bytes(std::string_view prefix) {
+  modelfile::HeaderReader r(prefix);
+  uint64_t end = 0;
+  return read_gguf_peek(r, &end).valid ? end : r.wanted();
 }
 
 }  // namespace flyx

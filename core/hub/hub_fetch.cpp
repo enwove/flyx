@@ -778,19 +778,57 @@ bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text
   return true;
 }
 
-std::string gguf_prefix(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path) {
-  if (r.from_cache || offline() || !f.size) return {};
+namespace {
+// An uncached GGUF's first bytes, read without the file: the first request's, and the most of its metadata read, which
+// holds a tokenizer's tables (a Qwen3.5 GGUF's metadata takes 10.4 MiB, gpt-oss's 12.4).
+constexpr uint64_t kGgufHeadBytes = uint64_t(64) << 10, kGgufMetadataMostBytes = uint64_t(16) << 20;
+
+// f's Hub address for a read of its bytes without fetching it, where the Hub may be asked for them (online, a listing
+// from the Hub, a place in the cache the policy allows): false where not.
+bool head_request(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path, os::HttpGet* g) {
   fs::path local;
-  os::HttpGet g;
-  std::string prefix, ignored;
-  if (!file_of(r, f, &local, &g, &ignored) || (allow_path && !allow_path(from_path(local)))) return {};
-  const size_t bytes = size_t(std::min<uint64_t>(f.size, 64 << 10));
-  g.ranged = true;
-  g.last = bytes - 1;
+  std::string ignored;
+  return !r.from_cache && !offline() && f.size && file_of(r, f, &local, g, &ignored) &&
+         (!allow_path || allow_path(from_path(local)));
+}
+
+// Bytes first .. last of a file of `size` bytes by one ranged request (or the whole file, where that is all of it),
+// appended to *out: false where they did not come.
+bool append_range(os::HttpGet g, uint64_t size, uint64_t first, uint64_t last, std::string* out) {
+  g.ranged = true, g.first = first, g.last = last;
+  const uint64_t n = last - first + 1;
+  std::string got, ignored;
   int status = 0;
-  if (!os::http_get_text(g, &prefix, &status, &ignored, bytes) || prefix.size() != bytes ||
-      (status != 206 && !(status == 200 && bytes == f.size))) return {};
+  if (!os::http_get_text(g, &got, &status, &ignored, size_t(n)) || got.size() != n ||
+      (status != 206 && !(status == 200 && first == 0 && n == size)))
+    return false;
+  *out += got;
+  return true;
+}
+}  // namespace
+
+std::string gguf_prefix(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path) {
+  os::HttpGet g;
+  std::string prefix;
+  if (!head_request(r, f, allow_path, &g) ||
+      !append_range(g, f.size, 0, std::min(f.size, kGgufHeadBytes) - 1, &prefix))
+    return {};
   return prefix;
+}
+
+std::string gguf_metadata(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path) {
+  os::HttpGet g;
+  std::string head;
+  if (!head_request(r, f, allow_path, &g) || !append_range(g, f.size, 0, std::min(f.size, kGgufHeadBytes) - 1, &head))
+    return {};
+  const uint64_t reach = gguf_metadata_bytes(head);
+  if (reach <= head.size()) return head;  // all of the metadata, or no GGUF header (its peek says which)
+  // The rest, up to the cap, in one more request: where the metadata ends is known only once its last value is read.
+  const uint64_t last = std::min(f.size, kGgufMetadataMostBytes) - 1;
+  if (reach - 1 > last || !append_range(g, f.size, head.size(), last, &head) ||
+      gguf_metadata_bytes(head) > head.size())
+    return {};
+  return head;
 }
 
 bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, std::string* err,

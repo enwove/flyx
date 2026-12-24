@@ -133,6 +133,7 @@ const PATTERNS = [
   ["vision_projector_gb_not", /^(.+) is a vision projector \(([\d.]+) GB\), not a standalone model: attach it to a compatible VLM\.$/],
   ["lora_adapter_gb_not", /^(.+) is a LoRA adapter \(([\d.]+) GB\), not a model: it runs beside the model it was trained for\.$/],
   ["images_attached", /^\[(\d+) images attached\]$/],
+  ["reading_which_drafter", /^Reading which drafter (.+) is \.\.\.$/],
 ];
 
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);

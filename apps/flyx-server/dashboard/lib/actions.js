@@ -8,6 +8,15 @@ import { live, poll } from "./telemetry.js";
 const running = () => { const st = (live.last && live.last.state) || {}; return (st.running || 0) + (st.queued || 0); };
 const served = () => live.last && live.last.model && live.last.model.id;
 
+// The dashboard's loads and unloads, in the order they are asked (past their confirm): a load that waits before it
+// posts (the Model page's, for a drafter's kind) is dropped by the next one asked, or by its page giving it up, so
+// that no load lands after one asked later.  `drop`: how the load asked now is dropped, while it waits.
+let dropWaiting = () => {};
+export function dropWaitingLoad(drop = () => {}) {
+  dropWaiting();
+  dropWaiting = drop;
+}
+
 // Unload the model; an error comes back as a message for the page to show, else null.
 export async function unloadServed() {
   const name = served(), n = running();
@@ -15,6 +24,7 @@ export async function unloadServed() {
   if (n) lines.unshift(n + " running or waiting request(s) are stopped.");
   lines.push("flyx serve still remembers it: started again without a model, it loads it.");
   if (!await confirmBox("Unload " + name + "?", lines, "Unload", true)) return null;
+  dropWaitingLoad();
   const r = await call("POST", "/v1/unload");
   poll();
   return r.ok ? null : r.status ? "Unloading failed: HTTP " + r.status : "Unloading failed.";
@@ -23,6 +33,7 @@ export async function unloadServed() {
 // Load `want` ({model, ctx, drafters, ...}), after a confirmation when `title` is given.
 export async function loadWant(want, title, lines, ok) {
   if (title && !await confirmBox(title, lines, ok)) return;
+  dropWaitingLoad();
   const r = await call("POST", "/v1/load", want);
   if (!r.ok) await confirmBox("The model did not start loading", [r.error], "OK");
   poll();
