@@ -254,9 +254,9 @@ class HardwareSpeeds final {
   // rates: calibration never changes them.  Empty (no hook, nothing bound yet, cpu_ref) or 0 at a layer: neither a
   // forced nor an automatic choice puts that layer's cold experts on the CPU.
   std::vector<uint32_t> cold_layer_caps;
-  // ABI 142 (flyx_plan_facts::pass_read_measured): a prompt pass's expert GEMM reading cold experts in place, where the
-  // layer's passes do not copy them to the device (no FLYX_COLD_CAP_PASS_GATHER); 0: unmeasured, and such reads are
-  // priced at mapped_read_bytes_per_ms as the copies of a pass that does.
+  // The rate of a prompt pass's expert GEMM reading cold experts in place (flyx_plan_facts::pass_read_measured), where
+  // the layer's passes do not copy them to the device (no FLYX_COLD_CAP_PASS_GATHER); 0: unmeasured, and such reads
+  // are priced at mapped_read_bytes_per_ms as the copies of a pass that does.
   double pass_host_read_bytes_per_ms = 0.0;
   // A forced choice (the user's) may hand `physical_layer`'s cold experts to the CPU: the CPU can run them there.
   bool cold_cpu_executable(int physical_layer) const;

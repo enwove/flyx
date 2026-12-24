@@ -169,7 +169,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
         }
-        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // ABI 142: the lightning indexer's weights and work
+        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // the lightning indexer's weights and work
           cur->dense_weight_bytes += weight_entry_bytes(d, a.index_q) + weight_entry_bytes(d, a.index_k) +
                                      weight_entry_bytes(d, a.index_w) + weight_entry_bytes(d, a.index_q_in.w) +
                                      weight_entry_bytes(d, a.index_q_in.b) + weight_entry_bytes(d, a.index_k_out.w) +
@@ -207,7 +207,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_GDN: {
         cur = &start_visit(bi);
         const auto& g = blk.gdn;
-        // q, k and v projected apart (qkv -1, ABI 142) or together
+        // q, k and v projected apart (qkv -1) or together
         const double qkv = g.qkv >= 0 ? weight_entry_bytes(d, g.qkv)
                                       : weight_entry_bytes(d, g.q) + weight_entry_bytes(d, g.k) +
                                             weight_entry_bytes(d, g.v);
@@ -233,7 +233,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
                          weight_entry_bytes(d, f.norm.w) +
                          (f.has_post_norm ? weight_entry_bytes(d, f.post_norm.w) : 0.0);
         cur->dense_weight_bytes += w;
-        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1, ABI 142)
+        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1)
         cur->dense_flops_per_row += 2.0 * (f.gate >= 0 ? 3.0 : 2.0) * double(f.hidden) * double(f.inter);
         cur->dense_launches += 3;
         break;
@@ -252,7 +252,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         const double router_w = weight_entry_bytes(d, f.router) + weight_entry_bytes(d, f.norm.w);
         const int ne = std::max(f.n_experts, 1);
         const int tk = std::max(f.top_k, 1);
-        // ABI 142's latent experts read and write their latent width, and are RELU2's: up and down, two products a route
+        // latent experts read and write their latent width, and are RELU2's: up and down, two products a route
         const double expert_width = f.latent > 0 ? double(f.latent) : double(f.hidden);
         const double expert_mats = f.latent > 0 ? 2.0 : 3.0;
         cur->has_moe = true;
