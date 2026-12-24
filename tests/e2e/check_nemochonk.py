@@ -21,9 +21,13 @@ kl         KL against llama.cpp: for each --texts file, llama-perplexity -m MODE
            (--llama-chunks, default 2: 510 positions a text) --kl-divergence-base WORK/kl/<text>.kld -cmoe
            --no-op-offload, then one kld MODEL --ref-llama-cpp ... over them all.  Bars: mean KL D(llama.cpp || flyx)
            <= 0.01, p99 <= 0.1, the same top-1 >= 97%.  Each text at least 2 x 512 tokens long.
-chunked    passes of 16 rows against the default's: kld MODEL --text (the --texts) --start S --tokens N --save (the
-           default prefill), then the same with --prefill-chunk 16 --ref.  The gated delta product's chunks keep one
-           grid of pseudo-rows whatever the pass, so the bits are the default's: mean KL 0, the same top-1 100%.
+chunked    prefill in passes of 64 rows against the default's: kld MODEL --text (the --texts) --start S --tokens N
+           --save (the default prefill, its automatic passes), then the same with --prefill-chunk 64 --save; every
+           compared position's log-probabilities the default's bit for bit (numerics.md, class K: among passes of more
+           than 16 rows, a row's result depends neither on where its pass ends nor, where the pass starts at a multiple
+           of the prefill alignment, 32 with the chunked recurrence, on where it starts; a pass of 16 rows or fewer
+           computes as a round does, with a round's kernels and other bits).  Where positions differ, their mean KL
+           D(default || 64 rows) and the same top-1 are recorded.  S a multiple of 64.
 mtp        the MTP: flyx bench MODEL --drafter-file MTP --prompts SET --limit P -n 256 --json on chat_short and
            code_short, greedy and seeded (--temperature 0.7 --top-p 0.95 --seed 7); plain (--no-spec), then MTP chains
            (--no-draft-trees) and MTP trees (--draft-trees): every prompt's tokens must be plain decoding's; tokens a
@@ -83,6 +87,9 @@ STEPS = ("kl", "chunked", "mtp", "precision", "speed", "vision", "flash", "scans
 LLAMA_EXACT = ["-cmoe", "--no-op-offload"]
 GGML_MXFP4, MXFP4_BLOCK_BYTES = 39, 17  # a block: one E8M0 scale, then 32 four-bit values
 SEEDED = ["--temperature", "0.7", "--top-p", "0.95", "--seed", "7"]
+# The chunked step's passes: more than 16 rows (a prompt pass's kernels) and a multiple of the chunked recurrence's
+# alignment (32), so that the default's bits are guaranteed (numerics.md, class K)
+CHUNKED_ROWS = 64
 # kld's totals line: positions, mean KL, p90, p99, the same top-1
 KLD_ALL = re.compile(r"^all\s+(\d+) positions\s+KL mean\s+(-?[\d.]+)\s+p90\s+(-?[\d.]+)\s+p99\s+(-?[\d.]+)\s+"
                      r"same top-1\s+([\d.]+)%", re.M)
@@ -201,16 +208,29 @@ def kl_against_llama(r: Runner, a, t: Table, step: str, model: Path):
 
 def chunked(r: Runner, a, t: Table):
     step = "chunked"
+    what = f"--prefill-chunk {CHUNKED_ROWS} against the default"
     if not a.texts:
-        return t.not_run(step, "passes of 16 rows against the default's", "no --texts")
-    ref = r.dir(step) / "default.bin"
+        return t.not_run(step, what, "no --texts")
+    if a.kld_start < CHUNKED_ROWS or a.kld_start % CHUNKED_ROWS:
+        raise StepFailed(f"--kld-start {a.kld_start}: the chunked step prefills a multiple of {CHUNKED_ROWS} tokens")
     texts = [x for text in a.texts for x in ("--text", text)]
     common = [exe(a.bin, "kld"), a.model, *texts, "--start", a.kld_start, "--tokens", a.kld_tokens]
-    r.run(step, "save", [*common, "--save", ref])
-    s = kld_totals(r.run(step, "ref", [*common, "--prefill-chunk", "16", "--ref", ref]))
-    what = f"--prefill-chunk 16 against the default, {s['n']} positions"
-    t.held(step, f"the same top-1, {what}", f"{s['top1']:.2f}%", "100%", s["top1"] >= 100)
-    t.held(step, "mean KL", f"{s['mean']:.6f}", "0 (the same bits)", s["mean"] == 0)
+    default, chunks = r.dir(step) / "default.bin", r.dir(step) / f"chunk{CHUNKED_ROWS}.bin"
+    r.run(step, "default", [*common, "--save", default])
+    r.run(step, f"chunk{CHUNKED_ROWS}", [*common, "--prefill-chunk", CHUNKED_ROWS, "--save", chunks])
+    (want_tokens, want), (got_tokens, got) = read_kld_save(default), read_kld_save(chunks)
+    if not np.array_equal(want_tokens, got_tokens) or want.shape != got.shape:
+        raise StepFailed(f"{default.name} and {chunks.name} hold other tokens or positions")
+    want, got = want.reshape(-1, want.shape[-1]), got.reshape(-1, got.shape[-1])
+    same = (want.view(np.uint32) == got.view(np.uint32)).all(axis=-1)
+    t.held(step, f"{what}: positions whose log-probabilities are the default's bit for bit", f"{same.sum()} of "
+           f"{len(same)}", "all", bool(same.all()))
+    if not same.all():
+        p, q = want[~same].astype(np.float64), got[~same].astype(np.float64)
+        kl = (np.exp(p) * (p - q)).sum(axis=-1)
+        top = (p.argmax(axis=-1) == q.argmax(axis=-1)).mean()
+        t.record(step, "those positions: mean KL D(default || chunked), the same top-1", f"{kl.mean():.3g}, "
+                 f"{100 * top:.2f}%")
 
 
 # -- mtp: the MTP's output is plain decoding's
@@ -609,7 +629,7 @@ def main():
     ap.add_argument("--llama-chunks", type=int, default=2, help="llama-perplexity's chunks a text (default 2)")
     ap.add_argument("--llama-src", type=Path, help="llama.cpp's source at the tested commit, for the precision step")
     ap.add_argument("--kld-start", type=int, default=384,
-                    help="the chunked step's prefilled tokens (default %(default)s)")
+                    help=f"the chunked step's prefilled tokens, a multiple of {CHUNKED_ROWS} (default %(default)s)")
     ap.add_argument("--kld-tokens", type=int, default=128,
                     help="the chunked step's compared positions (default %(default)s)")
     ap.add_argument("--mtp-prompts", type=int, default=10, help="the mtp step's prompts a set (default %(default)s)")

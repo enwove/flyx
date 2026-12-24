@@ -37,9 +37,9 @@ build of a commit with `src/models/nemochonk.cpp`): logits within 1e-3 of the re
 NeMo Automodel's NemoChonk in float32 on the CPU with the fixture's tensors: the trunk's logits, the MTP's over the
 goldens' entries and its draft rounds within 1e-4. Both also compare which positions each indexer keeps and which
 experts each router picks with the reference's; the rows after a tie broken the other way are printed and not held.
-`check_nemochonk.py` runs the published files' checks: KL against llama.cpp (`kld --ref-llama-cpp`), chunked prefill
-against the recurrence, the MTP's output against plain decoding, index-key and K/V precision, speed, vision against
-llama.cpp's top 20 log-probabilities, and scans of the files (its steps `kl`, `chunked`, `mtp`, `precision`,
+`check_nemochonk.py` runs the published files' checks: KL against llama.cpp (`kld --ref-llama-cpp`), prefill in
+passes of 64 rows against the default's passes (bit for bit), the MTP's output against plain decoding, index-key and
+K/V precision, speed, vision against llama.cpp's top 20 log-probabilities, and scans of the files (its steps `kl`, `chunked`, `mtp`, `precision`,
 `speed`, `vision`, `scans` by default, `flash` for NemoChonk Flash, `compare` against another build's speed, chosen
 with `--steps`). Its docstring gives each step's commands and bars; it prints one table.
 
