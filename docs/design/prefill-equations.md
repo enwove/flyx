@@ -49,6 +49,13 @@ reads of cold weights, a drafter's context), and the better quote wins. A refuse
 or differently ordered pass. A short request below the minimum wide width first reuses the
 decode layout if the complete plan fits.
 
+A pass's arena is placed in the decode pool as it is bound (`RuntimeStateSnapshot::decode_pool`, the holes its updates
+left included), and every candidate is priced there as its manifest names it (`plan::bound_pool_on`), the
+projection `PlanAllocator::prepare` places the arena by: a fresh layout of the decode plan can show room past the
+pool's end that the bound pool lacks.  Where the arena finds no range the kept slots leave, the plan gives up the layers
+that open one, which the pass streams or reads in place and the decode after it copies in again, before the arena moves
+the slots it keeps, which repacks the pool and copies every weight it moves twice.
+
 ## What is reused
 
 A short prefill may use the published decode placement if its layout hash, resident keys,

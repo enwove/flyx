@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -935,6 +936,90 @@ void test_short_prompt_streams_cpu_layers() {
   }
 }
 
+// The decode pool as it is bound, not as a fresh layout would lay it: an update that gave up a layer left a hole above
+// the head, and the layers above it sit a layer higher, so the room past the pool's end is a layer shorter.  A prompt on
+// the decode layout gives up the layers its arena needs in that pool, so that PlanAllocator places the arena with the
+// decode's other slots in place (prefill_arena_keeps_slots over bound_pool_on's slots, its rule) rather than repacking
+// every weight twice; on a pool bound as a fresh layout lays it, the plan is the one the planner makes with none bound.
+void test_short_prompt_arena_in_bound_pool() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  DenseRig rig(muse, sp);
+  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+  const UnifiedPlan home = rig.solve();
+  check(home.ok, "Muse-30B Q4_K 8GB: the decode layout solves: " + home.error);
+  if (!home.ok) return;
+  PoolLayoutRequest lreq;
+  for (const auto& o : home.manifest->objects)
+    if (home.walk_plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_object_kind(o.kind))
+      lreq.objects.push_back(o.id);
+  const PoolLayout laid = build_pool_layout(*home.manifest, lreq);
+  auto laid_bound = std::make_shared<BoundPool>(), holed = std::make_shared<BoundPool>();
+  uint64_t hole_at = UINT64_MAX;
+  for (const PoolSlotLayout& sl : laid.slots)
+    if (home.manifest->objects[size_t(sl.object_id)].kind == ObjectKind::dense_weights)
+      hole_at = std::min(hole_at, sl.offset);
+  check(hole_at != UINT64_MAX, "the decode pool holds dense layers");
+  const uint64_t hole = muse.layer_bytes;
+  for (const PoolSlotLayout& sl : laid.slots) {
+    const uint64_t key = object_key_of(home.manifest->objects[size_t(sl.object_id)]);
+    laid_bound->slots.push_back({key, sl.offset, sl.bytes, sl.object_id, sl.dual_copy});
+    holed->slots.push_back({key, sl.offset + (sl.offset >= hole_at ? hole : 0), sl.bytes, sl.object_id, sl.dual_copy});
+  }
+  laid_bound->end_bytes = laid.end_bytes;
+  holed->end_bytes = laid.end_bytes + hole;
+  laid_bound->seal();
+  holed->seal();
+  const auto dense_resident = [](const UnifiedPlan& p) {
+    int n = 0;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == Keep::resident) ++n;
+    return n;
+  };
+  // PlanAllocator's rule: the arena lies in the pool as bound with every other slot the pass keeps in place.
+  const auto keeps_slots = [&](const UnifiedPlan& p, const BoundPool& bound) {
+    std::vector<uint8_t> kept(p.manifest->objects.size(), 0);
+    for (const auto& o : p.manifest->objects) kept[size_t(o.id)] = p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+    // The pool may end as high as the pass's arena and weights with what the device budget leaves past its need.
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    uint64_t ceiling = p.walk_result.stream_arena_bytes + (budget - std::min(budget, need));
+    for (const auto& o : p.manifest->objects)
+      if (p.walk_plan.keep[size_t(o.id)] == Keep::resident && is_weight_object_kind(o.kind)) ceiling += o.bytes;
+    PoolLayout known, taken;
+    bound_pool_on(*p.manifest, bound, &known, &taken);
+    return need <= budget && prefill_arena_keeps_slots(taken, kept, p.walk_result.stream_arena_bytes, ceiling);
+  };
+  int laid_plans_repack = 0;
+  for (const int rows : {176, FLYX_MAX_ROWS}) {
+    PlanRequest pf = rig.req;
+    pf.work.rows = rows;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    const UnifiedPlan none = UnifiedPlanner().plan(pf);
+    pf.state.decode_pool = laid_bound;
+    const UnifiedPlan as_laid = UnifiedPlanner().plan(pf);
+    pf.state.decode_pool = holed;
+    const UnifiedPlan p = UnifiedPlanner().plan(pf);
+    const std::string what = std::to_string(rows) + "-row prompt on a decode pool with a hole";
+    check(none.ok && as_laid.ok && p.ok && p.phase == 0 && p.manifest, what + ": prefill plans: " + p.error);
+    if (!none.ok || !as_laid.ok || !p.ok || !p.manifest) continue;
+    std::printf("%s: dense resident %d (bound as laid %d, none bound %d)\n", what.c_str(), dense_resident(p),
+                dense_resident(as_laid), dense_resident(none));
+    check(as_laid.walk_plan.keep == none.walk_plan.keep,
+          what + ": a pool bound as a fresh layout lays it plans as none bound");
+    check(keeps_slots(p, *holed), what + ": its arena leaves the decode's other slots in place in the pool as bound");
+    laid_plans_repack += !keeps_slots(as_laid, *holed);
+  }
+  check(laid_plans_repack > 0, "a plan made for the pool a fresh layout lays would move slots of the pool as bound");
+}
+
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
@@ -1301,6 +1386,7 @@ int main() {
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
   test_short_prompt_streams_cpu_layers();
+  test_short_prompt_arena_in_bound_pool();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();
