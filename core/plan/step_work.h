@@ -55,11 +55,6 @@ struct LayerStepGeometry {
   double moe_flops_per_route = 0.0;  // 2 * matrices (3; latent experts' 2) * width (hidden; latent) * moe_inter
   double moe_router_and_shared_bytes = 0.0;
   double moe_router_and_shared_flops_per_row = 0.0;
-
-  // ABI 142 (NemoChonk): the GDN mixer's delta steps a token (1: one) and the MoE's latent width (0: its experts read
-  // hidden).
-  int gdn_updates = 1;
-  int moe_latent = 0;
 };
 
 // One prefill pass's work, split the way calibration holds or fits each part (ExecutionMetrics).

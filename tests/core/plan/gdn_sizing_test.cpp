@@ -171,7 +171,6 @@ void test_step_work() {
         const int u = std::max(updates, 1);
         const double channels = double(flyx_gdn_channels(&m.block.gdn));
         check(channels == 32.0 + u * (32.0 + 16.0), "the convolution's channels at u updates");
-        check(v.gdn_updates == u, "the visit's delta steps a token");
         check(v.dense_weight_bytes == m.read_bytes(), "q, k and v apart or together, every weight the round reads");
         check(v.dense_flops_per_row == 2.0 * 64.0 * (channels + 2.0 * 16.0), "the projections' flops at u updates");
         // the fused round takes one update with the norm before the gate and one norm weight alone
