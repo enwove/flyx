@@ -844,7 +844,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   else
     selector_walk(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
                   s->drafts, st, b.softcap, b.softcap_mode, s->G, sel_prob ? s->draft_prob : nullptr,
-                  sel_prob ? s->draft_margin : nullptr);
+                  sel_prob ? s->draft_margin : nullptr, s->walk_table(b));
 }
 
 namespace {

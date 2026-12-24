@@ -9700,6 +9700,63 @@ static void test_high_zone_decode_only_weight_survives_prefill_bind() {
   rt.clear();
 }
 
+// DFlash2's selector codebooks tell their block where they are (DFlashBlock::sel_host, bind_paged_weights): a decode
+// plan that reads them in place from host memory (host_read) binds the block to their host copy and its walks to the
+// step kernel (flyx_seq::walk_table: no table), whose reads are the planner's price of them (a pred row and the
+// candidates' succ rows a draft step); one that keeps them resident binds the device copy and gives the walks the
+// session's table; and back.
+static void test_dflash2_codebooks_bind_tells_their_place() {
+  if (!flyx::cuda::vmm_supported()) return;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const uint64_t key = 0xDF2C0ull;
+  auto decode_plan = [&](bool resident) {
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "drafter 0 DFlash2 selector codebooks", FLYX_RES_OBJ_DRAFTER_WEIGHTS, key, g,
+                    resident ? 1 : 0, /*persistent=*/0, /*max_bytes=*/0,
+                    resident ? FLYX_RES_KEEP_RESIDENT : FLYX_RES_KEEP_HOST_READ);
+    flat.objects.back().host_tier = uint8_t(FLYX_RES_HOST_PINNED);
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1u);
+    return flat;
+  };
+  const auto on_host = decode_plan(false), on_device = decode_plan(true);
+  publish_flat(rt, on_host);
+  const int tid = rt.find_object_by_key(key);
+  EXPECT(tid >= 0);
+  if (tid < 0) return;
+  rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+  std::memset(rt.objects().get(tid).host_ptr(), 0x5C, g);
+  rt.objects().add_host_valid_range(tid, 0, g);
+  bm.blocks.emplace_back(DFlashBlock{});
+  uint8_t* bound = nullptr;
+  PagedDenseTestBinding codebooks;
+  codebooks.tid = tid;
+  codebooks.kind = int(ObjectClass::drafter_weights);
+  codebooks.packed_bytes = g;
+  codebooks.target_ptr = &bound;
+  codebooks.dflash2_block = 0;
+  install_paged_weight_bindings_for_test(&bm, {codebooks}, {});
+  const DFlashBlock& b = std::get<DFlashBlock>(bm.blocks[0]);
+  flyx_seq seq;
+  float table = 0.f;
+  seq.walk_pairs = &table;
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && bound == rt.objects().get(tid).host_ptr());
+  EXPECT(b.sel_host && seq.walk_table(b) == nullptr);
+  publish_flat(rt, on_device);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_resident_object(tid) && bound != rt.objects().get(tid).host_ptr());
+  EXPECT(!b.sel_host && seq.walk_table(b) == &table);
+  publish_flat(rt, on_host);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && b.sel_host && seq.walk_table(b) == nullptr);
+  seq.walk_pairs = nullptr;
+  rt.clear();
+}
+
 void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -12590,6 +12647,7 @@ int main() {
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",
       test_high_zone_decode_only_weight_survives_prefill_bind);
+  run("test_dflash2_codebooks_bind_tells_their_place", test_dflash2_codebooks_bind_tells_their_place);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);

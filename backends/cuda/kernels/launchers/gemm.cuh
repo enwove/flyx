@@ -268,6 +268,11 @@ int gemm_tuning_round_sandwich_q8(int tuning);
 // rows a block.  For the GPUs the table names (take_table_counts).
 int gemm_tuning_hc_down_slices(int tuning);
 int gemm_tuning_hc_up_rows4(int tuning);
+// Whether a DFlash2 session holds its selector walk's table of scores on the GPUs tuning table `tuning` names (the
+// table's own selector_pairs, which no table inherits: KernelOptions::selector_pairs, selector_walk's pairs); false
+// without a table or where it says none: the walk a step at a time.  It is for the GPUs the table names
+// (take_table_counts).
+bool gemm_tuning_selector_pairs(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

@@ -107,6 +107,10 @@ struct KernelOptions {
   bool mtp_ring = true;       // ... which a ring of slots holds (false: a slot a position, for tests)
   bool dflash_ring = true;    // a sliding-window DFlash2 context cache as a ring of slots (false: flat, for tests)
   bool kept_taps = true;      // a round keeps its taps for its block drafter's context step (false: runs it; tests)
+  bool selector_pairs = false; // a DFlash2 session with a selector holds its walk's table of scores
+                              // (flyx_seq::walk_pairs), so a walk over codebooks on the device scores every
+                              // step's pairs at once (selector_walk's pairs); the backend: the GPU's own table's
+                              // (gemm_tuning_selector_pairs).  Same bits
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   int flash_sums = 0;         // what a prompt pass's attention over an FP8 or NVFP4 cache at head dims 128 and 256

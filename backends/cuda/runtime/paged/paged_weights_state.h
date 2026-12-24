@@ -56,6 +56,8 @@ struct DenseObject {
   bool currently_resident = false;
   bool currently_cpu_mlp = false;
   bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
+  bool dflash2_codebooks = false;    // DFlash2's selector codebooks (blocks: its DFlash2 block), whose bind tells
+                                     // the block where they are (DFlashBlock::sel_host)
 };
 
 struct ExpertGroupEntry {

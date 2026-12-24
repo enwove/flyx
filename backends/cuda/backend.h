@@ -1735,6 +1735,10 @@ struct flyx_seq {
   float *logits = nullptr, *argv = nullptr, *unary = nullptr, *hid = nullptr;
   float* topv = nullptr;  // topk_rows' slices' candidates: top_rows x kTopkParts x 16
   int* topi = nullptr;
+  float* walk_pairs = nullptr;  // the DFlash2 selector walk's table (selector_walk's pairs; null: none)
+  // The table a walk of drafter block b takes: none where b's codebooks are in host memory (DFlashBlock::sel_host),
+  // whose rows the walk a step at a time reads once a step, as the planner prices them.
+  float* walk_table(const flyx::cuda::DFlashBlock& b) const { return b.sel_host ? nullptr : walk_pairs; }
   int top_rows = 0;
   float* cz = nullptr;  // sampling scratch: head rows x vocab
   int* ci = nullptr;

@@ -534,6 +534,107 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
+// k_selector_pairs' blocks a step past the first, its shared memory where it stages rows (in the default 48 KB), and
+// k_selector_take's for the largest table (kWalkPairMax candidates, FLYX_MAX_ROWS steps) and its candidates.
+constexpr int kWalkPairGroups = 4;
+constexpr size_t kWalkPairStaged = 40 * 1024;
+constexpr size_t kWalkTakeBytes = walk_pair_floats(kWalkPairMax) * sizeof(float) +
+                                  size_t(FLYX_MAX_ROWS) * kWalkPairMax * sizeof(int);
+
+// The selector's score of every candidate of a step after every candidate of the step before (after the anchor at step
+// 0), k_selector_walk's for the one it takes, bit for bit: the same products summed by the same lanes in the same
+// order (lane l: i = l, l + 32, ...; then warp_sum), dflash2_score, the coupling.  rank > 0.  grid (width, groups),
+// block 32 k (warp c: candidate c): block (s, g) the candidates p in [g per, (g + 1) per) of step s - 1, into row
+// 1 + (s - 1) k + p of pairs ([walk_pair_rows][k]; step 0: row 0, the anchor's).  stage: the block's pred rows, the
+// step's succ rows and its hidden row in shared memory first, each read once by the block.
+__global__ void k_selector_pairs(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
+                                 int rank, const bf16* pred, const bf16* succ, float softcap, int softcap_mode,
+                                 const DevGen* G, float* pairs, int per, int stage) {
+  pdl_trigger();
+  if (P->oracle_len > 0) return;  // the oracle's tokens: k_selector_take's
+  const int s = blockIdx.x, p0 = s ? int(blockIdx.y) * per : 0, p1 = s ? min(k, p0 + per) : (blockIdx.y ? 0 : 1);
+  if (p0 >= p1) return;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = warp;
+  const float T = G ? G->temperature : 0.f;
+  extern __shared__ __align__(16) unsigned char pair_smem[];
+  float* s_hs = reinterpret_cast<float*>(pair_smem);
+  bf16* s_sc = reinterpret_cast<bf16*>(s_hs + rank);
+  bf16* s_pr = s_sc + size_t(k) * rank;
+  const float* hs = hid + size_t(s) * rank;
+  if (stage) {
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) s_hs[i] = hs[i];
+    for (int j = warp; j < k; j += blockDim.x >> 5) {
+      const bf16* row = succ + size_t(cand[s * k + j]) * rank;
+      for (int i = lane; i < rank; i += 32) s_sc[size_t(j) * rank + i] = row[i];
+    }
+    for (int p = p0 + warp; p < p1; p += blockDim.x >> 5) {
+      const bf16* row = pred + size_t(s ? cand[(s - 1) * k + p] : P->anchor) * rank;
+      for (int i = lane; i < rank; i += 32) s_pr[size_t(p - p0) * rank + i] = row[i];
+    }
+    __syncthreads();
+    hs = s_hs;
+  }
+  const int cid = cand[s * k + c];
+  const bf16* sc = stage ? s_sc + size_t(c) * rank : succ + size_t(cid) * rank;
+  const float u = unary[s * k + c];
+  for (int p = p0; p < p1; ++p) {
+    const bf16* pr =
+        stage ? s_pr + size_t(p - p0) * rank : pred + size_t(s ? cand[(s - 1) * k + p] : P->anchor) * rank;
+    float e = 0.f;
+    for (int i = lane; i < rank; i += 32) e += __bfloat162float(pr[i]) * hs[i] * __bfloat162float(sc[i]);
+    e = warp_sum(e);
+    if (lane == 0) {
+      const float v = dflash2_score(u, e, softcap, softcap_mode);
+      pairs[(s ? 1 + size_t(s - 1) * k + p : 0) * k + c] =
+          T > 0.f ? ops::coupled_draft_score(v, T, G->seed, int64_t(P->position) + 1 + s, cid) : v;
+    }
+  }
+}
+
+// The walk over k_selector_pairs' scores: the table and the candidates in shared memory, then thread 0 takes each
+// step's best, its probability and margin as k_selector_walk's thread 0 does, from the row of the one it took before.
+__global__ void k_selector_take(const DevParams* P, const int* cand, int k, const float* pairs, int width,
+                                const int* oracle, int* drafts, float* prob_out, float* margin_out) {
+  pdl_trigger();
+  if (P->oracle_len > 0) {
+    if (threadIdx.x < width) {
+      const int pos = P->position + 1 + threadIdx.x;
+      drafts[threadIdx.x] = pos < P->oracle_len ? oracle[pos] : 0;
+      if (threadIdx.x < FLYX_MAX_ROWS) {
+        if (prob_out) prob_out[threadIdx.x] = 0.f;
+        if (margin_out) margin_out[threadIdx.x] = 0.f;
+      }
+    }
+    return;
+  }
+  extern __shared__ __align__(16) unsigned char take_smem[];
+  const int n = int(walk_pair_rows(width, k)) * k;
+  float* tab = reinterpret_cast<float*>(take_smem);
+  int* s_cand = reinterpret_cast<int*>(tab + n);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) tab[i] = pairs[i];
+  for (int i = threadIdx.x; i < width * k; i += blockDim.x) s_cand[i] = cand[i];
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const float* score = tab;
+  for (int s = 0; s < width; ++s) {
+    int best = 0;
+    for (int c = 1; c < k; ++c)
+      if (score[c] > score[best]) best = c;
+    drafts[s] = s_cand[s * k + best];
+    if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
+      const float s1 = score[best];
+      float zsum = 0.f, s2 = -INFINITY;
+      for (int c = 0; c < k; ++c) {
+        zsum += expf(score[c] - s1);
+        if (c != best && score[c] > s2) s2 = score[c];
+      }
+      if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
+      if (margin_out) margin_out[s] = (k > 1 && isfinite(s2)) ? fmaxf(0.f, s1 - s2) : 12.f;
+    }
+    if (s + 1 < width) score = tab + (1 + size_t(s) * k + best) * k;
+  }
+}
+
 // ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
 // device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
 // the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
@@ -1151,9 +1252,24 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
 
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
-                   float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out) {
+                   float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out,
+                   float* pairs) {
   if (k < 1 || k > kWalkMax || width < 1 || width > FLYX_MAX_WIDE_ROWS)
     throw std::runtime_error("selector_walk: candidates or width out of range");
+  if (pairs && rank > 0 && k <= kWalkPairMax && width <= FLYX_MAX_ROWS) {
+    // Every step's scores at once, a block a step (kWalkPairGroups of them past step 0: the candidates before split
+    // among them), then the walk over them: k_selector_walk's drafts, probabilities and margins.
+    const int per = (k + kWalkPairGroups - 1) / kWalkPairGroups;
+    const size_t staged = size_t(rank) * sizeof(float) + size_t(k + per) * rank * sizeof(bf16);
+    const bool stage = staged <= kWalkPairStaged;
+    k_selector_pairs<<<dim3(width, kWalkPairGroups), 32 * k, stage ? staged : 0, st>>>(
+        P, cand, unary, k, hid, rank, pred, succ, softcap, softcap_mode, G, pairs, per, int(stage));
+    static const bool room = set_dynamic_smem(k_selector_take, kWalkTakeBytes);
+    if (!room) throw std::runtime_error("selector_walk: no room for the walk's table");
+    k_selector_take<<<1, 256, walk_pair_rows(width, k) * k * sizeof(float) + size_t(width) * k * sizeof(int), st>>>(
+        P, cand, k, pairs, width, oracle, drafts, prob_out, margin_out);
+    return;
+  }
   const size_t smem = (rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr) ? size_t(rank) * sizeof(bf16) : 0;
   k_selector_walk<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
                                                          drafts, softcap, softcap_mode, G, prob_out, margin_out);

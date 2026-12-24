@@ -559,6 +559,17 @@ if text:
     check(ahead == ["1", "0", "1", "0", "0"],
           "side_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", ahead)
 
+# Whether a DFlash2 session holds its selector walk's table of scores, by GPU: a table's own switch, else none (0:
+# the walk a step at a time): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nselector_pairs = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nselector_pairs = true\n',
+                      "d": 'sku = "d"\nselector_pairs = false\n'})
+check(text is not None, "tables that say selector_pairs generate", err)
+if text:
+    pairs = entries(text, "kSelectorPairs")[0].split(", ")
+    check(pairs == ["1", "0", "1", "0"],
+          "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1305,6 +1316,7 @@ refusals = {
     "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
+    "selector_pairs that is a count": ('selector_pairs = 1\n', "selector_pairs takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "round_sandwich_q8 that is no count": ('round_sandwich_q8 = true\n', "round_sandwich_q8 takes a count"),
     "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),

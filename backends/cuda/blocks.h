@@ -434,6 +434,8 @@ struct DFlashBlock {
   int first_layer = -1, n_layers = 0;         // blocks (DFlashLayer)
   Lin fc, ctx, sel_hid;                       // ctx: every layer's context k | v stacked
   bf16 *sel_pred = nullptr, *sel_succ = nullptr;
+  bool sel_host = false;                      // sel_pred and sel_succ in host memory, read in place (a plan's
+                                              // host_read; bind_paged_weights says)
   Norm hidden_norm, norm, k_norms;            // k_norms: every layer's, stacked
   int kv = -1;                                // context K/V, one cache per layer
   // ABI 49: the block's first row that drafts (1, or 0: the anchor's too); without a selector gate (sel_hid none),

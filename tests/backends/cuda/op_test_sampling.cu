@@ -1335,6 +1335,121 @@ void test_select() {
   test_selector_tree_calibrated();
 }
 
+// selector_walk over its table (pairs: every step's scores at once, then the walk over them) against the walk a step at
+// a time (no table), byte for byte: the drafts, probabilities and margins at every width a round has, candidate counts
+// 1 to kWalkPairMax, ranks 1 to 2048 (rows read in place, not staged), greedy and sampled, both softcaps, no
+// probabilities asked (the batched rounds'), ties (a hidden row of zeros and one unary value: the first candidate),
+// the oracle's tokens, and codebooks in host memory.  Rank 0 (no selector: no score depends on the step before)
+// takes the step kernel with a table given, the table untouched.
+void test_selector_walk_pairs() {
+  std::printf("selector walk over its table of scores (selector_walk's pairs)\n");
+  seed("selector walk pairs");
+  const int V = 3000, rows = FLYX_MAX_ROWS;
+  DevParams hp{};
+  hp.position = 41;
+  hp.anchor = 2711;
+  DevParams* P = dev<DevParams>(1);
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  DevParams ho = hp;  // the oracle's: its tokens from position 42
+  ho.oracle_len = 50;
+  DevParams* Po = dev<DevParams>(1);
+  CK(cuda_copy(Po, &ho, sizeof(ho), cudaMemcpyHostToDevice));
+  std::vector<int> oracle(64);
+  for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
+  int* d_oracle = dev<int>(64);
+  CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
+  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+  float* pairs = dev<float>(walk_pair_floats(kWalkPairMax));
+  int *d_one = dev<int>(rows), *d_two = dev<int>(rows);
+  float *p_one = dev<float>(rows), *p_two = dev<float>(rows), *m_one = dev<float>(rows), *m_two = dev<float>(rows);
+  auto bytes = [](const void* d, size_t n) {
+    std::vector<unsigned char> h(n);
+    CK(cuda_copy(h.data(), d, n, cudaMemcpyDeviceToHost));
+    return h;
+  };
+  bool same = true, untouched = true;
+  int runs = 0;
+  struct Shape {
+    int k, rank;
+    bool tie, host;
+  };
+  for (const Shape& sh : {Shape{16, 256, false, false}, Shape{16, 256, false, true}, Shape{1, 256, false, false},
+                          Shape{2, 37, false, false}, Shape{5, 0, false, false}, Shape{16, 64, true, false},
+                          Shape{16, 2048, false, false}, Shape{17, 64, false, false}, Shape{32, 256, false, false},
+                          Shape{32, 1, false, false}}) {
+    const int k = sh.k, rank = sh.rank, rk = std::max(rank, 1);
+    std::vector<int> cand(size_t(rows) * k);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(size_t(rows) * k, 2.0), hid = randv(size_t(rows) * rk, 0.5);
+    if (sh.tie) {
+      std::fill(unary.begin(), unary.end(), 1.25);
+      std::fill(hid.begin(), hid.end(), 0.0);
+    }
+    Vec pred = randv(size_t(V) * rk, 0.3), succ = randv(size_t(V) * rk, 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    int* d_cand = dev<int>(cand.size());
+    CK(cuda_copy(d_cand, cand.data(), cand.size() * sizeof(int), cudaMemcpyHostToDevice));
+    float *d_unary = up(unary), *d_hid = rank ? up(hid) : nullptr;
+    bf16 *d_pred = rank ? up_bf16(pred) : nullptr, *d_succ = rank ? up_bf16(succ) : nullptr;
+    bf16 *h_pred = nullptr, *h_succ = nullptr;
+    if (sh.host) {
+      h_pred = host_mapped(d_pred, size_t(V) * rank);
+      h_succ = host_mapped(d_succ, size_t(V) * rank);
+    }
+    if (rank == 0) CK(cudaMemset(pairs, 0xff, walk_pair_floats(kWalkPairMax) * sizeof(float)));
+    for (int width = 1; width <= rows; ++width)
+      for (int sampled : {0, 1})
+        for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                        std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                        std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
+          for (int probs : {1, 0})
+            for (int with_oracle : {0, 1}) {
+              if (with_oracle && (sampled || cap > 0.f || !probs)) continue;
+              const DevParams* p = with_oracle ? Po : P;
+              const DevGen* g = sampled ? G : nullptr;
+              CK(cudaMemset(d_one, 0xff, rows * sizeof(int)));
+              CK(cudaMemset(d_two, 0xff, rows * sizeof(int)));
+              CK(cudaMemset(p_one, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(p_two, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(m_one, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(m_two, 0xff, rows * sizeof(float)));
+              selector_walk(p, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, d_oracle, d_one, 0, cap, mode,
+                            g, probs ? p_one : nullptr, probs ? m_one : nullptr);
+              selector_walk(p, d_cand, d_unary, k, d_hid, rank, sh.host ? h_pred : d_pred,
+                            sh.host ? h_succ : d_succ, width, d_oracle, d_two, 0, cap, mode, g,
+                            probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
+              const bool ok = bytes(d_one, rows * sizeof(int)) == bytes(d_two, rows * sizeof(int)) &&
+                              bytes(p_one, rows * sizeof(float)) == bytes(p_two, rows * sizeof(float)) &&
+                              bytes(m_one, rows * sizeof(float)) == bytes(m_two, rows * sizeof(float));
+              if (!ok && same)
+                std::printf("  first difference: k %d rank %d width %d sampled %d softcap %.0f mode %d probs %d "
+                            "oracle %d%s\n",
+                            k, rank, width, sampled, double(cap), mode, probs, with_oracle, sh.host ? " host" : "");
+              same = same && ok;
+              ++runs;
+            }
+    if (rank == 0) {
+      const auto tab = bytes(pairs, walk_pair_floats(kWalkPairMax) * sizeof(float));
+      untouched = untouched && std::all_of(tab.begin(), tab.end(), [](unsigned char b) { return b == 0xff; });
+    }
+    if (sh.host) {
+      CK(cudaFreeHost(h_pred));
+      CK(cudaFreeHost(h_succ));
+    }
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ})
+      if (x) CK(cudaFree(x));
+  }
+  std::printf("  %-4s the walk over its table == the walk a step at a time, byte for byte (%d walks)\n",
+              same ? "ok" : "FAIL", runs);
+  g_fail += !same;
+  std::printf("  %-4s rank 0 (no selector): the step kernel with a table given, the table untouched\n",
+              untouched ? "ok" : "FAIL");
+  g_fail += !untouched;
+  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, G, pairs, d_one, d_two, p_one, p_two, m_one, m_two})
+    CK(cudaFree(x));
+}
+
 namespace {
 // stop_decide_block's choice taken by one thread, a draft and a bucket after another (no conditional handles): the
 // order of every product and sum the block kernel keeps, whose bits it must give.

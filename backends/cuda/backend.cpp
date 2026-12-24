@@ -1383,6 +1383,7 @@ void take_table_counts(BackendOptions* r) {
   r->kernels.round_sandwich_q8 = gemm_tuning_round_sandwich_q8(own);
   r->kernels.hc_down_slices = gemm_tuning_hc_down_slices(own);
   r->kernels.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
+  r->kernels.selector_pairs = gemm_tuning_selector_pairs(own);
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
   if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);

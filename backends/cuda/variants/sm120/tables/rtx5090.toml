@@ -114,6 +114,17 @@ hc_up_rows4 = 8
 # / 7.88 (the median of the JSON's rounds of each width); RTX 5090 32 GB, driver 595.112.13, 575 W.  The RTX 5090's
 # own switch: no table inherits it and a GPU that runs this table as its architecture's does not take it.
 side_ahead = true
+# A DFlash2 session with a selector holds its walk's table of scores (flyx_seq::walk_pairs): a walk over codebooks on
+# the device scores every step's candidates after each of the step before's at once (k_selector_pairs), then walks the
+# table (k_selector_take): the drafts, probabilities and margins of the walk a step at a time (k_selector_walk), bit
+# for bit.  Qwen4-35B-A3B NVFP4 with its DFlash2 Q8_0 drafter (rank 256, 16 candidates) after a coding prompt of
+# 259,922 tokens (`flyx bench MODEL --drafter-file DRAFTER --ctx 262144 -n 512 --auto default` under `nsys
+# --cuda-graph-trace=node`, the median of the time each kernel adds to a round): a walk of 7 drafts 12.0 us against
+# 22.4 a step at a time, of 15 drafts 17.8 against 41.9 (RTX 5090 32 GB, driver 595.112.13, 575 W), the same replies.
+# Where the codebooks are in host memory the walk keeps the step kernel, which reads a step's rows once.  The RTX
+# 5090's own switch: no table inherits it, and a GPU that runs this table as its architecture's walks a step at a
+# time.
+selector_pairs = true
 
 # Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
 # KV head's group.  The entries are `cuda_bench tune rel_flash`'s: of a head a block and a KV head's three query heads

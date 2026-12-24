@@ -148,6 +148,12 @@ router; backend.h create_side, regions/layers.cpp MoeRun::shared_from_read): a
 table's own, which no table inherits and no GPU that runs the table as its
 architecture's takes, else off (the side stream at the default priority, and
 the shared expert after the routing); it changes no bit.
+And whether a DFlash2 session with a selector holds its walk's table of scores,
+so that a walk over codebooks on the device scores every step's candidates at
+once (selector_walk's pairs in kernels/draft.cu), ``selector_pairs = true``: a
+table's own switch, which no table inherits and no GPU that runs the table as
+its architecture's takes (a GPU without it walks a step at a time); it changes
+no bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -302,7 +308,8 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # keys from which a prompt pass takes them on a kernel of their own (0: never); the rows from which a round's
 # Hyper-Connection down projection takes its K in slices over clusters of blocks (0: never) and the rows up to which
 # its up projection takes 4 rows a block from 5 (0: 8 rows a block); whether a round's side stream goes ahead of the
-# stream it forks from (side_ahead = true: 1; 0: no).
+# stream it forks from (side_ahead = true: 1; 0: no); whether a DFlash2 session holds its selector walk's table of
+# scores (selector_pairs = true: 1; 0: the walk a step at a time).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -316,11 +323,12 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"),
               ("hc_down_slices", "kHcDownSlices", 16, "rows"),
               ("hc_up_rows4", "kHcUpRows4", 16, "rows"),
-              ("side_ahead", "kSideAhead", 1, "switch"))
+              ("side_ahead", "kSideAhead", 1, "switch"),
+              ("selector_pairs", "kSelectorPairs", 1, "switch"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
 # The counts a table gives as switches, true or false: the count a table's true stands for.
-SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1}
+SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1}
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -1329,7 +1337,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "kernel of their own (0: never); the widest 8-bit row a one-row round's sandwich norm is one launch "
                "of (0: a prompt pass's width); the rows from which a round's Hyper-Connection down projection takes "
                "its K in slices (0: never) and the rows up to which its up projection takes 4 rows a block from 5 "
-               "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no).")
+               "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no); "
+               "whether a DFlash2 session holds its selector walk's table of scores (0: the walk a step at a time).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1618,7 +1627,7 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
         for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
-            if key in SKU_SWITCHES:  # blocks_round_wide: the split kernel's launch, else 16 rows a launch
+            if key in SKU_SWITCHES:  # a switch: what true counts, else none
                 if n is not None and not isinstance(n, bool):
                     raise SystemExit(f"{path}: {key} takes true or false, not {n!r}")
                 n = SKU_SWITCHES[key] if n else None

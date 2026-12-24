@@ -4444,6 +4444,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cand = s->alloc<int>(size_t(B) * d->sel_topk);
     s->unary = s->alloc<float>(size_t(B) * d->sel_topk);
     s->hid = s->alloc<float>(size_t(B) * d->sel_rank);
+    // The selector walk's table of scores (selector_walk's pairs), where the GPU's own table names it.
+    if (!d->dspine && d->selector() && m->opt.kernels.selector_pairs && walk_pair_floats(d->sel_topk) > 0)
+      s->walk_pairs = floats(walk_pair_floats(d->sel_topk));
     blk.dflash.alloc(*d, size_t(B), floats);
     s->ld_ckv = n.ckv;
     if (m->kept_tap_rows > 0)
