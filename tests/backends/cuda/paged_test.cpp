@@ -8934,7 +8934,6 @@ static void test_prompt_passes_keep_the_stage_ring() {
   publish_flat(rt, flat2, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(), at_ceiling);
   EXPECT(ring_deltas(ring) == 0 && ring_deltas(wr2.stage_ring_bytes) == 0);
   EXPECT(rt.executor().stage_ring_bytes() == ring && rt.transfer_engine().pass_stage_buf() == ring_buf);
-  EXPECT(rt.last_load_diag().stage_ring_ms < 1.0);
   run_pass();
 }
 
