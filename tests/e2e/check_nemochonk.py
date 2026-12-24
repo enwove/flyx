@@ -514,7 +514,6 @@ def vision(r: Runner, a, t: Table):
         t.held(step, f"top-20 KL D(llama.cpp || flyx), {positions} positions of {len(images)} images",
                f"{mean:.5f}", "<= 0.02", mean <= 0.02)
         t.held(step, "the same top-1", f"{100 * same / positions:.2f}%", ">= 95%", same >= 0.95 * positions)
-    t.not_run(step, "[IMG_BREAK] from the mmproj's float32 row", "this build reads the text table's row only")
 
 
 # -- flash: NemoChonk Flash
