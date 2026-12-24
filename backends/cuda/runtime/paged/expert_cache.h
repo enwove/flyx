@@ -67,7 +67,7 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
 bool expert_cache_slot_holds(const PagedWeightsState& st, size_t li, int e);
 // The live layers' images to the device on the critical lane (the caller synchronizes it).  True if any was written.
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
-// No layer is live: a plan that is no decode plan is being bound, or was dropped.
+// No layer is live: where a plan's bind starts (a decode plan's then seeds its layers), and where it throws.
 void retire_expert_cache(PagedWeightsState& st) noexcept;
 
 // Brings the object table, the layers' group ids and the table mirrors to what the slots hold.  Every stream that ran
