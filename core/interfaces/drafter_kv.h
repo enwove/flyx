@@ -6,6 +6,8 @@
 // target's), so the planes a manifest declares for a cache are the ones the backend binds it to.
 #pragma once
 
+#include <algorithm>
+
 #include "flyx/backend_abi.h"
 
 namespace flyx::interfaces {
@@ -23,5 +25,9 @@ inline int drafter_kv_ordinal(const flyx_model_desc& d, int state) {
 // The part of drafter cache `ordinal`'s K (side 0) or V (side 1) plane: unique among every drafter cache's planes,
 // whichever owner holds them, as a plan file tells objects no layer or visit owns apart by part alone.
 inline int drafter_kv_part(int ordinal, int side) { return 2 * ordinal + side; }
+
+// The rows past a round's own that a drafter's block writes into its caches (the backend's round end, runner.cpp), in a
+// session whose widest round is `wide_rows` rows: what a drafter cache's planes hold past the round's positions.
+inline int drafter_kv_lead_rows(int wide_rows) { return std::max(FLYX_MAX_ROWS, wide_rows); }
 
 }  // namespace flyx::interfaces

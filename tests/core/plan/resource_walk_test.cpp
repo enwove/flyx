@@ -561,7 +561,7 @@ void reload_pull_never_crosses_previous_run() {
   for (int pa : {2, 3}) {  // pull_ahead == gap and > gap both cross the previous run's last step (0)
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -582,7 +582,7 @@ void reload_pull_never_crosses_previous_run() {
   {  // pull_ahead 1 < gap 2: the re-pull at step 1 is after the write-back at step 0, so runs stay separate
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -601,7 +601,7 @@ void reload_pull_never_crosses_previous_run() {
   for (int sa : {0, 2}) {
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -689,7 +689,7 @@ void reload_pull_never_crosses_previous_run() {
   {  // Three recurrent runs at steps 0, 2, 4 with pull_ahead 3: both re-pulls cross, so all merge into one
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -738,7 +738,7 @@ void reload_pull_never_crosses_previous_run() {
      // pull and release keep their schedule; an unrelated object's pull is likewise untouched by the merge.
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 1024, 2, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     const int w = add(m, "other", ObjectKind::dense_weights, OwnerKind::layer, 7, 256);
     m.steps.push_back(step("s0", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}}));
     m.steps.push_back(step("s1", 0, {{o, 1, 512, Access::read, 0, 0, 512, 0}}));
@@ -861,7 +861,7 @@ void reload_pull_never_crosses_previous_run() {
      // [256,768) back once after step 4.
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 768, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 256;
+    m.objects[size_t(o)].prior_host_valid = {{0, 256}};
     m.steps.push_back(step("s0", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 512, 512}}));
@@ -890,7 +890,7 @@ void deep_depths_stay_defined() {
   const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 200);
   const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 3, 200);
   const int st = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-  m.objects[size_t(st)].prior_host_valid_bytes = 512;
+  m.objects[size_t(st)].prior_host_valid = {{0, 512}};
   const StepUse rw{st, 0, 512, Access::read_write, 512, 0, 0, 0};
   m.steps.push_back(step("s0", 0, {{w0, 0, 200, Access::read}, rw}));
   m.steps.push_back(step("s1", 0, {}));
@@ -1945,7 +1945,7 @@ int main() {
     // slots and writes slots 0..43. Neither plane's untouched middle is a write.
     ResourceManifest m;
     const int kv = add(m, "ring", ObjectKind::kv_exact, OwnerKind::visit, 0, 9216, 1, true);
-    m.objects[size_t(kv)].prior_host_valid_bytes = 9216;
+    m.objects[size_t(kv)].prior_host_valid = {{0, 9216}};
     m.steps.push_back(step("wrap", 0,
                            {{kv, 0, 448, Access::read, 0, 0, 7744, 0},
                             {kv, 0, 2816, Access::read_write, 2816, 0, 0, 0},

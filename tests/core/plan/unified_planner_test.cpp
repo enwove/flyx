@@ -578,7 +578,10 @@ RandomCase random_case(Rng& rng) {
     o.slices = o.kind == ObjectKind::row_result ? 1 + int(rng.below(3)) : 1;
     o.expert_first = uint32_t(i);
     o.expert_count = o.kind == ObjectKind::expert_group ? 1 : 0;
-    if (o.kind == ObjectKind::kv_exact && rng.pct(30)) o.prior_host_valid_bytes = rng.below(o.bytes + 1);
+    if (o.kind == ObjectKind::kv_exact && rng.pct(30)) {
+      const uint64_t valid = rng.below(o.bytes + 1);
+      if (valid > 0) o.prior_host_valid = {{0, valid}};
+    }
     m.add_object(o);
   }
   const int n_steps = 2 + int(rng.below(24));

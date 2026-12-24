@@ -171,7 +171,7 @@ WalkPlan floor_plan(const ResourceManifest& m) {
         p.keep[i] = Keep::lent;  // mover scratch exists only on device while active
         break;
       default:
-        p.keep[i] = Keep::streamed;
+        p.keep[i] = always_resident(m.objects[i].kind, m.objects[i].owner.kind) ? Keep::resident : Keep::streamed;
         break;
     }
   }
@@ -500,7 +500,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
           for (const Interval& rd : read_ivs) {
             const uint64_t b = std::max(v.first, rd.first), e = std::min(v.second, rd.second);
             if (b < e) {
-              if (is_first_run && o.prior_host_valid_bytes > 0) {
+              if (is_first_run && !o.prior_host_valid.empty()) {
                 add_minus_written(candidate, b, e, write_ivs);
               } else {
                 merge_into(candidate, b, e);
@@ -582,9 +582,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     std::vector<Run> runs;
     {
       std::vector<Interval> host_before_first;
-      if (o.prior_host_valid_bytes > 0) {
-        host_before_first.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
-      }
+      for (const auto& [b, e] : o.prior_host_valid) merge_into(host_before_first, b, std::min(e, o.bytes));
       std::vector<Interval> top_before;  // host-valid before the top (last decided) run
       std::vector<Interval> host_after;  // host-valid after the top run (write-back at its last step)
       std::vector<std::vector<Interval>> chain_added;  // per run from chain_base up: its host_after minus its before
@@ -722,9 +720,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     // mapped so per-granule refcounts balance at granule boundaries between a pull and an allocate interval.
     int prev_wb_step = -1;  // last step at which an earlier run of this piece enqueued a write-back
     std::vector<Interval> host_valid;
-    if (o.prior_host_valid_bytes > 0) {
-      host_valid.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
-    }
+    for (const auto& [b, e] : o.prior_host_valid) merge_into(host_valid, b, std::min(e, o.bytes));
     for (size_t k = 0; k < runs.size(); ++k) {
       const Run& run = runs[k];
       const uint64_t bytes = run_bytes[k];
@@ -741,9 +737,9 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
             for (const Interval& rd : run_read_ivs[k]) {
               const uint64_t b = std::max(v.first, rd.first), e = std::min(v.second, rd.second);
               if (b < e) {
-                if (k == 0 && o.prior_host_valid_bytes > 0) {
-                  // Scalar prior_host_valid_bytes spans up to the scale tail; exclude newly written ranges in run 0
-                  // so continuation passes pull only prior positions, never overwriting new positions from host.
+                if (k == 0 && !o.prior_host_valid.empty()) {
+                  // Run 0's writes replace what they cover of the rows valid before the pass (a ring's wrapped
+                  // slots): it pulls only the rest, never a row the pass writes.
                   add_minus_written(candidate, b, e, run_write_ivs[k]);
                 } else {
                   merge_into(candidate, b, e);
@@ -1661,6 +1657,10 @@ bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
   using interfaces::OwnerKind;
   return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) && owner != OwnerKind::visit &&
          owner != OwnerKind::drafter;
+}
+
+bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
+  return kind == interfaces::ObjectKind::kv_exact && owner == interfaces::OwnerKind::drafter;
 }
 
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {

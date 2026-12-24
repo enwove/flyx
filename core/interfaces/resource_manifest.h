@@ -104,9 +104,10 @@ struct ResourceObject {
   uint32_t expert_count = 0;
   // Model-declared routing prior weight summed over [expert_first, expert_first + expert_count) (0 = uniform/unknown).
   double prior_heat = 0.0;
-  // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
-  // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
-  uint64_t prior_host_valid_bytes = 0;
+  // Byte ranges [begin, end) already valid in host memory before step 0 of this manifest: persistent K/V and recurrent
+  // state written back by earlier chunks or decode turns before a continuation prefill pass, each plane's and each
+  // stacked layer's rows before the pass apart, so a pass pulls those rows alone.
+  std::vector<std::pair<uint64_t, uint64_t>> prior_host_valid;
   // Fixed objects stay out of the paging walk. A session state's bytes are its minimum
   // footprint in the backend quote. A model store names the source once across all sessions.
   bool fixed = false;

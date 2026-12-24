@@ -1539,6 +1539,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
           locs[id] = ObjectLocation::lent;
         }
+      } else if (always_resident(o.kind, o.owner.kind)) {
+        wp.keep[id] = Keep::resident;
+        locs[id] = ObjectLocation::resident;
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state ||
                  o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap ||
                  o.kind == ObjectKind::staging || o.kind == ObjectKind::kv_draft) {
@@ -4275,6 +4278,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             base_swp.host_pageable[id] = 1;
             if (base_swp.keep[id] == Keep::streamed) base_any_pg = true;
           }
+        } else if (always_resident(o.kind, o.owner.kind)) {
+          base_swp.keep[id] = Keep::resident;
+          base_swp.ownership[id] = OwnershipPolicy::single_copy;
         } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
           const auto placement = home ? decode_placement_key(o, home->manifest_req.session_id) : k;
           if (decode_plan.resident_keys.count(placement) != 0) {

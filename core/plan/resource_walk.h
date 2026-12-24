@@ -251,6 +251,11 @@ WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& pl
 // (backends/cuda/runtime/paged/object_table.h held_by_sequence).
 bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
+// True for a drafter cache's paged planes (kv_exact owned by OwnerKind::drafter): every drafted round reads and writes
+// them at the addresses its graphs hold, and the slots commit only the rows in use, so every plan the planner makes
+// keeps them on the card (floor_plan, every decode layout, a prompt's).
+bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
+
 // True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
 // row_result, feature_tap, and the state the session holds (held_by_session).  The one rule walk()
 // (WalkOptions::exclude_decode_lent_rows), the backend's publish simulation and its plan translation share.

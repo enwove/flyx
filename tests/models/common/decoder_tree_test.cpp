@@ -3,9 +3,9 @@
 //  * layers in the order the caller gives (not the blocks'), each mixer by its kind, then its MLP; the embedding first,
 //    the paged drafter before the head; ids in visiting order, the drafter's taken whether or not one is there;
 //  * weights as a backend packs them (each tensor 256-aligned, a norm as float32, two pads), an adapter's added;
-//  * K/V: a global attention layer's exact and 2-bit draft, a window layer's exact alone (binary16), a drafter
-//    layer's exact without FP8 at its window; none of the paged runtime's drafts where the model's sessions keep
-//    their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
+//  * K/V: a global attention layer's exact and 2-bit draft, a window layer's exact alone (binary16), a drafter's
+//    exact (DFlash2's layers stacked in one state) without FP8 at its window; none of the paged runtime's drafts where
+//    the model's sessions keep their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
 //  * routed experts (gpt-oss's: separate gate and up, biases): the layer's own weights and one expert group a
 //    expert, their bytes the banks'; the workspace widened by the routed pairs;
 //  * Gemma 4's layers: attention with a norm after o and v from k's projection, an MLP with a norm after down and the
@@ -35,6 +35,9 @@
 //    target cache read), none in the load's weight view; a QSA indexer refused; latent squared-ReLU experts (gate -1,
 //    MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention, its side norm, latent experts and
 //    the MLP beside them) as two drafter parts.
+//  * a drafter cache the session keeps is no piece of a prompt's plan; one it binds to the paged slots is the
+//    drafter's K and V planes, a use a layer in each step, its rows before a prompt valid layer by layer, and the
+//    floor plan, a round's layout and a prompt's plan keep it on the card.
 #include <algorithm>
 #include <deque>
 #include <initializer_list>
@@ -46,10 +49,13 @@
 #include <vector>
 
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
+#include "core/plan/hardware_speeds.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/unified_planner.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
@@ -97,6 +103,13 @@ struct Desc {
     flyx_state s{};
     s.kind = kind, s.draft = draft ? 1 : 0, s.layers = 1;
     states.push_back(s);
+    return int(states.size()) - 1;
+  }
+  // A drafter's K/V cache of `layers` stacked caches (the state models/drafters' draft_kv_state states).
+  int draft_kv(int layers, int window) {
+    flyx_state st{};
+    st.kind = FLYX_STATE_KV, st.draft = 1, st.layers = layers, st.n_kv = kKv, st.head_dim = kHd, st.window = window;
+    states.push_back(st);
     return int(states.size()) - 1;
   }
   flyx_model_desc view() const {
@@ -222,7 +235,7 @@ void make(Model* m, int lora_rank, bool drafter) {
   x.sel_rank = 4, x.draft_from = 1, x.embed = embed, x.head = head, x.window = 64;
   x.hidden_norm = d.norm(H), x.norm = d.norm(H), x.fc = d.w({H, 4 * H});
   x.sel_pred = x.sel_succ = x.sel_hid = -1;
-  x.first_layer = int(d.blocks.size()) + 1, x.layers = 2;
+  x.first_layer = int(d.blocks.size()) + 1, x.layers = 2, x.kv = d.draft_kv(x.layers, x.window);
   d.add(df);
   for (int i = 0; i < x.layers; ++i) {
     flyx_block l{};
@@ -255,7 +268,7 @@ void add_dspark(Model* m) {
     flyx_block l{};
     l.kind = FLYX_BLOCK_DSPARK_LAYER;
     flyx_dspark_layer_block& y = l.dspark_layer;
-    y.window = i == 0 ? 0 : 128, y.kv = -1;
+    y.window = i == 0 ? 0 : 128, y.kv = d.draft_kv(1, y.window);
     y.norm = d.norm(H), y.post_norm = d.norm(H), y.q_norm = kNoNorm, y.k_norm = kNoNorm;
     y.k_ctx_norm = d.norm(kHd), y.ctx_norm = d.norm(H);
     y.q = d.w({kHeads * kHd, H}), y.k = d.w({kKv * kHd, H}), y.v = d.w({kKv * kHd, H}), y.o = d.w({H, kHeads * kHd});
@@ -473,7 +486,7 @@ uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(r
 
 // The drafter K/V a session keeps in its own memory is no piece of a prompt's plan, streamed or lent: the walk pulls,
 // writes back and packs in the arena nothing of it, so the plan is the one of its manifest without those uses.
-void check_session_drafter_kv_unplanned(const ResourceManifest& m, int caches, const std::string& drafter) {
+void check_session_drafter_kv_unplanned(const ResourceManifest& m, int planes, const std::string& drafter) {
   const auto held = [&](int id) {
     const ResourceObject& o = m.objects[size_t(id)];
     return plan::held_by_session(o.kind, o.owner.kind);
@@ -500,7 +513,7 @@ void check_session_drafter_kv_unplanned(const ResourceManifest& m, int caches, c
       count(sw.write_back);
     }
     const std::string as = keep == plan::Keep::streamed ? "streamed" : "lent";
-    check(n_held == caches && r.valid && rb.valid && moved == 0 && r.stream_arena_bytes == rb.stream_arena_bytes &&
+    check(n_held == planes && r.valid && rb.valid && moved == 0 && r.stream_arena_bytes == rb.stream_arena_bytes &&
               r.h2d_total == rb.h2d_total && r.d2h_total == rb.d2h_total && r.held_peak_bytes == rb.held_peak_bytes,
           drafter + ": the session's drafter K/V " + as + " in a prompt's plan: " + std::to_string(moved) +
               " bytes of pieces, arena " + std::to_string(r.stream_arena_bytes) + " (" +
@@ -509,6 +522,142 @@ void check_session_drafter_kv_unplanned(const ResourceManifest& m, int caches, c
               std::to_string(rb.d2h_total) + "), held " + std::to_string(r.held_peak_bytes) + " (" +
               std::to_string(rb.held_peak_bytes) + ")");
   }
+}
+
+// A drafter cache the session binds to the paged slots (its draft_home paged): the drafter's own K and V planes, each
+// the cache's two layers stacked, a use of each layer's rows in every step that reads them, and the rows before a
+// prompt valid in host memory layer by layer; the walk commits each layer's rows in use alone, and the planner keeps
+// the planes on the card in a round's layout and a prompt's plan.
+void check_paged_drafter_kv() {
+  Model m;
+  make(&m, 0, true);
+  // DFlash2 over the full context: a linear cache, one the slots hold (a window's is a ring the session keeps).
+  for (auto& b : m.d.blocks)
+    if (b.kind == FLYX_BLOCK_DFLASH2) {
+      b.dflash2.window = 0;
+      m.d.states[size_t(b.dflash2.kv)].window = 0;
+    }
+  const ModuleNode t = tree(m);
+  constexpr int64_t kCap = 16384;
+  constexpr uint64_t kRow = uint64_t(kKv) * kHd * 2;  // a slot of one plane, binary16
+  constexpr uint64_t kLayerBytes = uint64_t(kCap) * kRow;
+  auto g = std::make_shared<SessionKvGeometry>();
+  g->kv_cap = kCap, g->rows_cap = 4096, g->wide_rows = 32;
+  g->cache_home = {KvHome::paged, KvHome::paged};
+  g->draft_home = {KvHome::paged};
+  const int64_t lead = std::max(FLYX_MAX_ROWS, g->wide_rows);
+  ManifestGenOptions opts;
+  opts.drafter_context_before_head = true;
+  const auto build = [&](ManifestRequest r) {
+    r.kv_geometry = g;
+    return models::common::generate_tree_manifest(t, r, opts).manifest;
+  };
+  const auto planes = [](const ResourceManifest& rm) {
+    std::vector<int> ids;
+    for (const auto& o : rm.objects)
+      if (plan::always_resident(o.kind, o.owner.kind)) ids.push_back(o.id);
+    return ids;
+  };
+  // Every step of `kind`: one use a layer of each plane, the layer's slots [0, end) read and the step's own rows (and
+  // the lead rows a round's block writes past them) written.
+  const auto layer_uses = [&](const ResourceManifest& rm, StepKind kind, int64_t lead_rows) {
+    int steps = 0;
+    bool ok = true;
+    for (const auto& st : rm.steps) {
+      if (st.kind != kind) continue;
+      ++steps;
+      const uint64_t end = uint64_t(std::min<int64_t>(kCap, st.pos_begin + st.rows + lead_rows)) * kRow;
+      const uint64_t written = std::min<uint64_t>(end, uint64_t(st.rows + lead_rows) * kRow);
+      std::set<std::pair<int, uint64_t>> seen;
+      for (const auto& u : st.uses) {
+        if (rm.objects[size_t(u.object)].owner.kind != OwnerKind::drafter) continue;
+        ok = ok && u.offset % kLayerBytes == 0 && u.offset / kLayerBytes < 2 && u.bytes == end &&
+             u.access == Access::read_write && u.write_bytes == written && u.write_offset == u.offset + end - written &&
+             seen.insert({u.object, u.offset}).second;
+      }
+      ok = ok && seen.size() == 4;
+    }
+    return ok && steps > 0;
+  };
+
+  ManifestRequest round;
+  round.phase = ManifestPhase::decode, round.round_rows = 8, round.context = 4000, round.speculation = true;
+  const ResourceManifest dm = build(round);
+  const std::vector<int> dp = planes(dm);
+  bool shaped = dm.refusal.empty() && dp.size() == 2;
+  for (size_t side = 0; shaped && side < dp.size(); ++side) {
+    const ResourceObject& o = dm.objects[size_t(dp[side])];
+    shaped = o.name == std::string("drafter K/V 0 ") + (side == 0 ? "K" : "V") && o.owner.index == 0 &&
+             o.part == interfaces::drafter_kv_part(0, int(side)) && o.bytes == 2 * kLayerBytes && o.persistent &&
+             !plan::held_by_session(o.kind, o.owner.kind);
+  }
+  check(shaped, "a paged drafter cache: the drafter's K and V planes, part 2 x ordinal + side, both layers stacked");
+  check(layer_uses(dm, StepKind::drafter_round, lead),
+        "a round: each layer's slots up to its block's last row, its rows and the block written");
+
+  // Kept resident, each plane commits its two layers' rows in use, never the slots between them.
+  plan::WalkPlan wp = plan::floor_plan(dm);
+  bool floor_resident = true;
+  for (const int id : dp) floor_resident = floor_resident && wp.keep[size_t(id)] == plan::Keep::resident;
+  check(floor_resident, "the floor plan keeps a drafter cache's paged planes on the card");
+  const plan::WalkResult wr = plan::walk(dm, wp);
+  uint64_t read = 0;  // the most rows of a layer any step reads
+  for (const auto& st : dm.steps)
+    for (const auto& u : st.uses)
+      if (dm.objects[size_t(u.object)].owner.kind == OwnerKind::drafter) read = std::max(read, u.bytes);
+  std::set<std::pair<int, uint64_t>> spans;
+  bool span_ok = wr.valid && read > 0 && read < kLayerBytes;
+  for (const auto& p : wr.resident_spans) {
+    if (dm.objects[size_t(p.object)].owner.kind != OwnerKind::drafter) continue;
+    span_ok = span_ok && p.bytes == read && p.offset % kLayerBytes == 0;
+    spans.insert({p.object, p.offset});
+  }
+  check(span_ok && spans.size() == 4, "resident: one span a layer of each plane, the rows the steps read");
+
+  ManifestRequest prompt;
+  prompt.rows = 5000, prompt.pass_rows = 4096, prompt.pos_begin = 6000, prompt.context = 11000;
+  prompt.speculation = true;
+  const ResourceManifest pm = build(prompt);
+  const std::vector<int> pp = planes(pm);
+  bool prior = pm.refusal.empty() && pp.size() == 2;
+  for (const int id : pp)
+    prior = prior && pm.objects[size_t(id)].prior_host_valid ==
+                         std::vector<std::pair<uint64_t, uint64_t>>{{0, 6000 * kRow},
+                                                                    {kLayerBytes, kLayerBytes + 6000 * kRow}};
+  check(prior, "a prompt after 6000 rows: each layer's first 6000 rows of each plane valid in host memory");
+  check(layer_uses(pm, StepKind::drafter_context, 0), "a prompt's context steps: each layer's rows up to their last");
+
+  // The planner: a round's layout and a prompt's plan both keep the planes on the card.
+  const plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
+  SessionBinding sb;
+  sb.context_cap = kCap - 2 * FLYX_MAX_ROWS, sb.speculation = true, sb.kv_geometry = g;  // kv_cap: a round past it
+  const BoundModelTree bm{&t, sb};
+  auto request = [&](int rows, int64_t pos, bool decode) {
+    plan::PlanRequest r;
+    r.bound_model = &bm;
+    r.speeds = &speeds;
+    r.build_manifest = build;
+    r.work.rows = rows, r.work.pos_begin = pos, r.work.max_ctx = sb.context_cap, r.work.is_decode_round = decode;
+    r.work.speculation = true;
+    r.state.budgets = plan::PrefillBudgets{8ull << 30, 8ull << 30, 16ull << 30};
+    r.state.active_classes_mask = ~0u;
+    return r;
+  };
+  const auto kept = [&](const plan::UnifiedPlan& p) {
+    if (!p.ok || !p.manifest) return false;
+    const std::vector<int> ids = planes(*p.manifest);
+    bool ok = ids.size() == 2;
+    for (const int id : ids) ok = ok && p.walk_plan.keep[size_t(id)] == plan::Keep::resident;
+    return ok;
+  };
+  plan::UnifiedPlanner planner;
+  const plan::UnifiedPlan dl = planner.solve_decode_layout(request(8, 4000, true), 4008, false);
+  bool located = kept(dl);
+  for (const int id : dl.manifest ? planes(*dl.manifest) : std::vector<int>{})
+    located = located && dl.object_locations.at(size_t(id)) == ObjectLocation::resident;
+  check(located, "a round's layout keeps a drafter cache's paged planes resident");
+  check(kept(planner.plan(request(5000, 6000, false))),
+        "a prompt's plan keeps a drafter cache's paged planes resident");
 }
 
 void preorder(const ModuleNode& n, std::vector<const ModuleNode*>* out) {
@@ -581,9 +730,10 @@ int main() {
             std::get<KvCache>(windowed[0].data).window == 128,
         "a window layer: exact K/V at its window alone");
   const auto& dstates = td.children[2].states;
-  check(dstates.size() == 2 && dstates[1].name == "drafter K/V 1" && !std::get<KvCache>(dstates[1].data).allow_scaled &&
-            std::get<KvCache>(dstates[1].data).window == 64,
-        "a K/V for each drafter layer, binary16 at the drafter's window");
+  check(dstates.size() == 1 && dstates[0].name == "drafter K/V 0" && dstates[0].part == 0 &&
+            std::get<KvCache>(dstates[0].data).layers == 2 && !std::get<KvCache>(dstates[0].data).allow_scaled &&
+            std::get<KvCache>(dstates[0].data).window == 64,
+        "the drafter's one K/V state, its two layers stacked, binary16 at the drafter's window");
 
   // Workspaces.
   const ModuleNode& leaf = layers[0].children[0];
@@ -919,7 +1069,7 @@ int main() {
       if (!all_three) break;
     }
     check(all_three, "DSpark's context steps read all three parts");
-    check_session_drafter_kv_unplanned(m, 2, "DSpark (a full and a 128-row window layer)");
+    check_session_drafter_kv_unplanned(m, 4, "DSpark (a full and a 128-row window layer)");
 
     Model both;
     make(&both, 0, true);
@@ -934,8 +1084,8 @@ int main() {
               bd.blocks[size_t(bp[3].header_block)].kind == FLYX_BLOCK_DSPARK && bp[3].layer == -1,
           "DFlash2 then DSpark in block order: six parts, each drafter's shared weights before its layers");
     const ModuleNode tb2 = tree(both);
-    check(tb2.children[2].weights.size() == 6 && tb2.children[2].states.size() == 4,
-          "one node: six weight parts and a K/V for each of the four drafter layers");
+    check(tb2.children[2].weights.size() == 6 && tb2.children[2].states.size() == 3,
+          "one node: six weight parts, DFlash2's K/V of its two layers and one for each DSpark layer");
   }
 
   // An MTP layer between hyper-connections: two drafter parts, sized here from the description apart from
@@ -1225,7 +1375,7 @@ int main() {
               bp[4].layer == 0,
           "DFlash2 then the MTP layer in block order: five parts");
     const ModuleNode tb = tree(both);
-    check(tb.children[2].weights.size() == 5 && tb.children[2].states.size() == 2 &&
+    check(tb.children[2].weights.size() == 5 && tb.children[2].states.size() == 1 &&
               tb.children[2].weights[3].read_by_context && !tb.children[2].weights[4].read_by_context,
           "one node: five parts, the K/V of DFlash2's two layers alone");
   }
@@ -2197,5 +2347,6 @@ int main() {
     threw = true;
   }
   check(threw, "a mixer that is neither attention nor GDN is refused");
+  check_paged_drafter_kv();
   return flyx::test::finish("decoder_tree_test");
 }
