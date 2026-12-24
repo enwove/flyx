@@ -13,6 +13,7 @@
 
 #include "tests/backends/cuda/op_test.cuh"
 
+#include "backends/cuda/blocks.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/regions/paged_gather.h"
@@ -72,12 +73,13 @@ void expect_device_bits(const std::string& what, const float* got, const float* 
   }
 }
 
-// What gemm() runs on a FLYX_ACT_F32 weight (regions/linear.cpp, Lin::f32_inputs; cuda_op_test links no regions, so
-// its branch is spelled out here): linear_f32 in rounds and passes of up to FLYX_MAX_ROWS rows, linear_f32_pass in
-// longer passes, both on the float32 rows as they are.
+// gemm() (regions/linear.cpp) on a FLYX_ACT_F32 weight (Lin::f32_inputs) of w's values: linear_f32 in rounds and in
+// passes of up to 16 rows, linear_f32_pass in longer passes, both on the float32 rows as they are.
 void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int rows) {
-  if (rows <= FLYX_MAX_ROWS) linear_f32(x, K, w, N, K, y, N, rows, false, 0);
-  else linear_f32_pass(x, K, w, N, K, y, N, rows, false, 0);
+  Lin lin;
+  lin.round = w;
+  lin.f32_inputs = true;
+  region_gemm(x, K, lin, N, K, y, N, rows, false, TL);
 }
 
 }  // namespace
@@ -562,13 +564,12 @@ void test_relu2() {
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
 
-// The squared-ReLU MLP (regions/layers.cpp relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's widths (3,072
-// wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits, its region spelled out (cuda_op_test links no
-// regions: linear.cpp's gemm on one matrix of blocks is gemm_blocks, its gemm_presplit gemm_blocks_staged_runs).  F:
-// fusion=0's rmsnorm, gemm, relu2, gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit
-// give the same bits, in 1, 4, 16, 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage
-// on the GPU's input to it rounded as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's
-// values about the limit and past it.  R: a row alone the bits it has among 16, either way.
+// The squared-ReLU MLP (regions/layers.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
+// widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
+// gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
+// 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage on the GPU's input to it rounded
+// as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's values about the limit and past
+// it.  R: a row alone the bits it has among 16, either way.
 void test_mlp_relu2() {
   std::printf("mlp_relu2\n");
   constexpr int H = 3072, I = 4096, kRows = 300;
@@ -594,20 +595,22 @@ void test_mlp_relu2() {
   float* pa = poisoned(size_t(kRows) * I);
   float* pb = poisoned(size_t(kRows) * I);
   float* act = poisoned(size_t(kRows) * I);
-  auto unfused = [&](const float* x0, int rows, float* xo, float* proj) {
+  MlpBlock mlp;
+  mlp.hidden = H;
+  mlp.inter = I;
+  mlp.norm = Norm{dwn, 0.f, kEps};
+  mlp.w_gu.blk = {w_up};
+  mlp.w_down.blk = {w_dn};
+  mlp.act = FLYX_MOE_RELU2;
+  mlp.act_limit = kLimit;
+  // x0's rows into xo, the MLP on them (its up projection into proj, the norm's rows into h and relu2's into act where
+  // fusion=0 writes them)
+  auto run = [&](bool fused, const float* x0, int rows, float* xo, float* proj) {
     CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    rmsnorm(xo, H, dwn, 0.f, kEps, h, H, rows, H, 0);
-    gemm_blocks(h, H, w_up, H, proj, I, rows, false, TL);
-    swiglu(proj, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
-    gemm_blocks(act, I, w_dn, I, xo, H, rows, true, TL);
+    region_mlp_body(xo, mlp, rows, h, proj, I, act, I, TL, fused);
   };
-  auto fused = [&](const float* x0, int rows, float* xo, float* proj) {
-    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    rmsnorm_split(xo, H, dwn, 0.f, kEps, rows, H, TL, true);
-    gemm_blocks_staged_runs(&w_up, 1, H, proj, I, rows, false, TL);
-    swiglu_split(proj, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
-    gemm_blocks_staged_runs(&w_dn, 1, I, xo, H, rows, true, TL);
-  };
+  auto unfused = [&](const float* x0, int rows, float* xo, float* proj) { run(false, x0, rows, xo, proj); };
+  auto fused = [&](const float* x0, int rows, float* xo, float* proj) { run(true, x0, rows, xo, proj); };
   for (const int rows : {1, 4, 16, 17, kRows}) {
     const std::string tag = " rows " + std::to_string(rows);
     for (float* p : {xa, xb, h, pa, pb, act}) poison(p, size_t(kRows) * (p == xa || p == xb || p == h ? H : I));
@@ -1761,8 +1764,8 @@ void relu2_bf16_experts_case(int H, int I) {
 
 }  // namespace
 
-// RELU2 experts (gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes
-// for them, spelled out (cuda_op_test links no regions): the raw up GEMM (fuse_act false, N = I), relu2 after it
+// RELU2 experts (gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes for them, in
+// the launchers it calls (moe_layer runs on a whole Pass): the raw up GEMM (fuse_act false, N = I), relu2 after it
 // (moe_act_rows), the down GEMM and its weighted sum; NemoChonk's widths (the latent's 768 and the hidden's 3,072) on
 // MXFP4 up and down, Q2_K up with MXFP4 down, and Q8_0, all in 8 bits.  Against float64 (up and output 5e-5 on the
 // 8-bit rows the GEMMs take, relu2 1e-6 of each value; up's values about the limit and past it) in 16 and 40 rows;
@@ -1958,9 +1961,18 @@ void latent_case(const LatentCase& c) {
       moe_bank_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, {BankRange{}, false},
                     nullptr, false, &dn_gt);
   };
-  // moe_layer's latent path on rows r0 .. r0 + R of x, spelled out (cuda_op_test links no regions: gemm on one matrix
-  // of blocks is gemm_blocks, its gemm_presplit gemm_blocks_staged_runs, the FLYX_ACT_F32 router's gemm
-  // act_f32_linear): x's rows after it, its stages into st where given
+  // The MLP beside the experts (regions/layers.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
+  MlpBlock mlp_block;
+  mlp_block.hidden = H;
+  mlp_block.inter = I;
+  mlp_block.body_only = c.bodies;
+  if (!c.bodies) mlp_block.norm = Norm{d_wm, 0.f, kEps};
+  mlp_block.w_gu.blk = {mup.w};
+  mlp_block.w_down.blk = {mdown.w};
+  mlp_block.act = FLYX_MOE_RELU2;
+  mlp_block.act_limit = kLimit;
+  // moe_layer's latent path on rows r0 .. r0 + R of x, in the launchers it calls (moe_layer runs on a whole Pass: a
+  // bound model and a sequence's rows) and the MLP's region: x's rows after it, its stages into st where given
   auto layer = [&](int R, int r0, const LatentRun& run, LatentStages* st) {
     const int M = R * K;
     for (float* p : {xo, h, post, mh}) poison(p, size_t(kRows) * H);
@@ -1971,31 +1983,15 @@ void latent_case(const LatentCase& c) {
     poison(w, pairs);
     CK(cudaMemcpy(xo, d_x + size_t(r0) * H, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
     const bool fused = run.fused;
-    // the MLP beside the experts (relu2_body): normed rows into post_raw first, or a body's x = mlp(x) after
-    // latent_down; fused, the staged rows where it stages them (a body's down: can_stage_lin's rounds)
-    auto mlp = [&](float* out, bool body) {
-      if (body) {
-        gemm_blocks(xo, H, mup.w, H, proj, I, R, false, TL);
-      } else if (fused) {
-        rmsnorm_split(xo, H, d_wm, 0.f, kEps, R, H, TL, true);
-        gemm_blocks_staged_runs(&mup.w, 1, H, proj, I, R, false, TL);
-      } else {
-        rmsnorm(xo, H, d_wm, 0.f, kEps, mh, H, R, H, 0);
-        gemm_blocks(mh, H, mup.w, H, proj, I, R, false, TL);
-      }
-      if (fused && I % 64 == 0 && (!body || R <= FLYX_MAX_ROWS)) {
-        swiglu_split(proj, I, I, R, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
-        gemm_blocks_staged_runs(&mdown.w, 1, I, out, H, R, false, TL);
-      } else {
-        swiglu(proj, I, I, mact, I, R, 0, FLYX_MOE_RELU2, false, kLimit);
-        gemm_blocks(mact, I, mdown.w, I, out, H, R, false, TL);
-      }
+    // the MLP: normed rows into post_raw first (its branch), or a body's x = mlp(x) after latent_down
+    auto mlp = [&](float* branch) {
+      region_mlp_body(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
       if (st) {
-        st->mlp = down(out, size_t(R) * H);
+        st->mlp = down(branch ? branch : xo, size_t(R) * H);
         st->mlp_act = down(mact, size_t(R) * I);
       }
     };
-    if (!c.bodies) mlp(post, false);
+    if (!c.bodies) mlp(post);
     if (!c.bodies && !c.from_side) rmsnorm(xo, H, d_wn, 0.f, kEps, h, H, R, H, 0);
     const float* r_rows = c.from_side ? d_side + size_t(r0) * H : c.bodies ? xo : h;
     if (st) st->r_in = down(r_rows, size_t(R) * H);
@@ -2015,7 +2011,7 @@ void latent_case(const LatentCase& c) {
     }
     gemm_blocks(r_rows, H, ldown.w, H, lin, Lt, R, false, TL);  // latent_down
     if (st) st->lin = down(lin, size_t(R) * Lt);
-    if (c.bodies) mlp(xo, true);
+    if (c.bodies) mlp(nullptr);
     experts(R, run);
     if (st) {
       st->up = down(raw, size_t(M) * F);
@@ -2194,22 +2190,22 @@ void latent_case(const LatentCase& c) {
 
 }  // namespace
 
-// A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) spelled out in its launchers
-// (cuda_op_test links no regions): the router (FLYX_ACT_F32, sigmoid gating, the bias on the scores or the logits) and
-// latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts latent wide (MXFP4 up and down,
-// in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU MLP (Q8_0): both bodies (an HC
-// layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into post_raw, latent_up onto it,
-// add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over 3,072; the experts' F cut to 256
-// and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6 latent 96, over 256), each both
-// ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8 RELU2 into a round's down GEMM) =
-// fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64 (fusion=0's stages, each on the
-// device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5, the routing on the device's
-// logits (the same experts, weights 1e-5), latent_down, up, the experts' sum, the MLP and the output 5e-5, relu2 1e-6
-// of each value, latent_norm 1e-5; up's values about the limit and past it.  R: a row alone the bits it has among 16.
-// add_rows' sum x + (mlp + routed) rounded once.  The tables (no per-expert addresses baked on the host): the grouped
-// dp4a GEMMs take every round and moe_grouped_blocks_takes (MXFP4 too) every pass; paged groups (Experts::paged: half
-// in device memory, half read in place from mapped host memory) through them, rounds of 1, 4 and 16 and the pass of 64,
-// and gathered rounds (Experts::gathered) of 1 and 4 rows, the resident experts' bits.
+// A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) in the launchers moe_layer calls
+// (it runs on a whole Pass) and the MLP's region (mlp_body): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
+// scores or the logits) and latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts
+// latent wide (MXFP4 up and down, in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU
+// MLP (Q8_0): both bodies (an HC layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into
+// post_raw, latent_up onto it, add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over
+// 3,072; the experts' F cut to 256 and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6
+// latent 96, over 256), each both ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8
+// RELU2 into a round's down GEMM) = fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64
+// (fusion=0's stages, each on the device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5,
+// the routing on the device's logits (the same experts, weights 1e-5), latent_down, up, the experts' sum, the MLP and
+// the output 5e-5, relu2 1e-6 of each value, latent_norm 1e-5; up's values about the limit and past it.  R: a row alone
+// the bits it has among 16. add_rows' sum x + (mlp + routed) rounded once.  The tables (no per-expert addresses baked
+// on the host): the grouped dp4a GEMMs take every round and moe_grouped_blocks_takes (MXFP4 too) every pass; paged
+// groups (Experts::paged: half in device memory, half read in place from mapped host memory) through them, rounds of 1,
+// 4 and 16 and the pass of 64, and gathered rounds (Experts::gathered) of 1 and 4 rows, the resident experts' bits.
 void test_moe_latent() {
   std::printf("moe_latent\n");
   // NemoChonk's: Flash's bias on the logits beside HC bodies on side rows, and the other way about

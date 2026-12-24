@@ -20,6 +20,11 @@
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
 
+namespace flyx::cuda {
+struct Lin;       // backends/cuda/blocks.h
+struct MlpBlock;
+}  // namespace flyx::cuda
+
 namespace flyx::optest {
 
 using namespace flyx;
@@ -229,6 +234,14 @@ inline void expect(const std::string& what, const Vec& got, const Vec& want, dou
 
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
+
+// The backend's regions as it runs them, from a host translation unit (op_test_regions.cpp: the region headers include
+// core headers, which no CUDA translation unit includes): gemm on a weight of any format (regions/linear.cpp) and an
+// MLP block (regions/layers.cpp mlp_body; branch: down's rows into it, not added to x, as beside experts).
+void region_gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                 const Launch& L);
+void region_mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
+                     const Launch& L, bool fused, float* branch = nullptr);
 
 // GGML block weights (op_test_blocks.cu): a type and where a file block of it keeps its binary16 scales; n random
 // blocks of it as a file stores them; the file's blocks on the device as the kernels read them.
