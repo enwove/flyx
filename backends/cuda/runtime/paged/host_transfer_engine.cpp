@@ -18,17 +18,6 @@
 #endif
 
 namespace flyx::cuda::paged {
-namespace {
-std::atomic<size_t> g_stripes_beside_dma{0};
-}  // namespace
-
-void HostTransferEngine::set_stripes_beside_dma(size_t stripes) noexcept {
-  g_stripes_beside_dma.store(stripes, std::memory_order_relaxed);
-}
-
-size_t HostTransferEngine::stripes_beside_dma() noexcept {
-  return g_stripes_beside_dma.load(std::memory_order_relaxed);
-}
 
 HostTransferEngine::HostTransferEngine(BytesCallback on_pinned_bytes, bool use_write_combined)
     : on_pinned_bytes_(std::move(on_pinned_bytes)), use_write_combined_(use_write_combined) {

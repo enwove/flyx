@@ -2008,6 +2008,13 @@ static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
   return true;
 }
 
+// The CPU threads the model's staging copies take beside the GPU's DMA: its DDR envelope's, once plan_facts measured it
+// (0 before), for the placement or the passes that follow.
+static void stage_beside_dma(flyx_bmodel* m) {
+  std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+  m->paged->transfer_engine().set_stripes_beside_dma(size_t(threads_beside_gpu_reads(m->ddr)));
+}
+
 static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!m) return fail("reserve_resources: null model");
   if (!layout) return fail("reserve_resources: null layout");
@@ -2066,6 +2073,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     } pack_reads{m};
     m->file_reads = layout->file_reads;
     paged::ensure_runtime(m);
+    stage_beside_dma(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 2u) {
       drain_model_weight_streams(m);
     }
@@ -2115,6 +2123,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // published, or left unknown where it fails (reserve_resources)
   try {
     paged::ensure_runtime(m);
+    stage_beside_dma(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
     // A prefill plan may stream the block drafter's weights its context step reads, which have no device pages
     // outside that plan's steps: the rows every sequence kept (flyx_seq::KeptTaps) settle first, on the decode
