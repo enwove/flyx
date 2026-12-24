@@ -1132,8 +1132,11 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::active_decode(const PlanReque
   ++decode_layout_cache_hits_;
   it->second.last_use = ++decode_layout_clock_;
   last_decode_ = it->second.plan;
-  if (kept_.layout_hash == last_decode_->layout_hash) ++kept_.rounds;  // a round pays the kept layout's rent
   return last_decode_;
+}
+
+void UnifiedPlanner::count_kept_round(const UnifiedPlan& launched) {
+  if (kept_.layout_hash != 0 && kept_.layout_hash == launched.layout_hash) ++kept_.rounds;
 }
 
 std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanRequest& req) const {

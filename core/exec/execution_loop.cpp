@@ -254,6 +254,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
           allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &allocated)) {
     return std::nullopt;
   }
+  ctx_.planner->count_kept_round(*active);
   ++steps_planned_;
   ++borrowed_decode_launches_;
   if (allocated.already_active) ++steady_fast_path_hits_;
@@ -406,6 +407,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       PreparedExecution fast_exec;
       if (ctx_.allocator->try_active_decode(
               allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
+        ctx_.planner->count_kept_round(*active);
         ++steps_planned_;
         ++borrowed_decode_launches_;
         if (fast_exec.already_active) ++steady_fast_path_hits_;
@@ -433,8 +435,12 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       out.ok = out.allocated.ok;
       out.error = out.allocated.error;
       out.failure = out.allocated.failure;
-      if (out.ok) record_steady_decode(work, preq.state);
-      else steady_decode_.valid = false;
+      if (out.ok) {
+        ctx_.planner->count_kept_round(*active);
+        record_steady_decode(work, preq.state);
+      } else {
+        steady_decode_.valid = false;
+      }
       return out;
     }
   }
