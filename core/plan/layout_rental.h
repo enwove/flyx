@@ -1,0 +1,104 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// When decoding leaves its decode layout for another, and what decides which one it should be.
+//
+// Two decode layouts can each be the better one by what decoding does, which changes while it runs: where the drafters'
+// weights the device cannot hold beside the model's are (held on the device or read from host memory by the rounds
+// that draft, WorkBatch::draft_share), by the text (chat accepts a few drafts a round, code continued or a document
+// copied many); and the sessions the layout is priced for decoding together (RuntimeStateSnapshot::decode_sessions),
+// by the requests that come (a lone user's rounds share nothing, several users' rounds of a layout that reads weights in
+// place share one read of them).  A move copies weights and recaptures every round's graph.  So it is a rental
+// decision: decoding stays in the current layout until what it lost against the other reaches what the move costs.
+// Weighed after every token, that spends at most twice what the better of never moving and moving at once would have,
+// however long the other layout leads; weighed where the engine can move (a lone session's decode home,
+// Engine::weigh_decode_layouts), each weighing can add past that bound what the tokens decoded since the one before
+// lost.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace flyx::plan {
+
+class LayoutRental {
+ public:
+  // `tokens` decoded in the current layout since the last call, at `current` tokens a millisecond against the other
+  // layout's `other`, a move to which costs `move_ms`: whether to move now (the loss then starts over).  A call where
+  // the other layout does not lead, or either rate is unknown (not above 0), forgets the loss.
+  bool leave(double tokens, double current, double other, double move_ms) {
+    if (!(current > 0.0) || !(other > current)) {
+      lost_ms_ = 0.0;
+      return false;
+    }
+    lost_ms_ += tokens * (1.0 / current - 1.0 / other);
+    if (lost_ms_ < move_ms) return false;
+    lost_ms_ = 0.0;
+    return true;
+  }
+  // The current layout is the one to decode in: what was lost against the other is forgotten.
+  void forget() { lost_ms_ = 0.0; }
+  double lost_ms() const { return lost_ms_; }
+
+ private:
+  double lost_ms_ = 0.0;
+};
+
+// The sessions decoding together: the wall time while any decodes, each stretch weighed by the sessions then in their
+// rounds (the scheduler's, before each step it gives them).  Their rounds share a launch where the layout batches them,
+// and run one after another where it does not, so this is what a layout's rounds are priced for.
+class DecodeConcurrency {
+ public:
+  // From `now_ms` on, `decoding` sessions are in their rounds (0: none).
+  void note(double now_ms, int decoding) {
+    if (decoding_ > 0 && now_ms > at_ms_) {
+      ms_ += now_ms - at_ms_;
+      session_ms_ += (now_ms - at_ms_) * double(decoding_);
+    }
+    at_ms_ = now_ms;
+    decoding_ = decoding;
+  }
+  // The sessions that decoded together since the last call, the nearest whole number to their time-weighted mean, and
+  // the count starts over; 0 where none decoded.
+  int take() {
+    const int sessions = ms_ > 0.0 ? std::max(1, int(std::lround(session_ms_ / ms_))) : 0;
+    ms_ = session_ms_ = 0.0;
+    return sessions;
+  }
+
+ private:
+  double at_ms_ = 0.0;
+  int decoding_ = 0;
+  double ms_ = 0.0, session_ms_ = 0.0;
+};
+
+// The tokens decoded since the layouts were last weighed, and the lookup rounds among the rounds that made them (by
+// lookup width) with the tokens those gave.  A layout's rate is for what decoding does: a summary copied from its
+// document is mostly lookup rounds of many tokens, which a layout that keeps more of the target on the device runs
+// faster than one that holds the drafter's weights.
+struct DecodedMix {
+  double tokens = 0.0, lookup_tokens = 0.0;
+  std::vector<double> lookup_rounds;
+
+  void add(const DecodedMix& o) {
+    tokens += o.tokens;
+    lookup_tokens += o.lookup_tokens;
+    if (lookup_rounds.size() < o.lookup_rounds.size()) lookup_rounds.resize(o.lookup_rounds.size(), 0.0);
+    for (size_t k = 0; k < o.lookup_rounds.size(); ++k) lookup_rounds[k] += o.lookup_rounds[k];
+  }
+};
+
+// The tokens a millisecond a layout decodes `mix` at: its lookup rounds at the layout's `lookup_ms` (by lookup width),
+// the rest of its tokens at `chain` tokens a millisecond (the layout's best round of a drafter's chain or plain
+// decoding).  Prices of `sessions` sessions' rounds together (a round of each) price each session's at their share.
+// No tokens: `chain` alone.
+inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& lookup_ms, int sessions) {
+  if (chain <= 0.0) return 0.0;
+  if (mix.tokens <= 0.0) return chain;
+  double ms = 0.0;
+  for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
+    ms += mix.lookup_rounds[k] * lookup_ms[k] / double(std::max(sessions, 1));
+  ms += std::max(0.0, mix.tokens - mix.lookup_tokens) / chain;
+  return ms > 0.0 ? mix.tokens / ms : chain;
+}
+
+}  // namespace flyx::plan

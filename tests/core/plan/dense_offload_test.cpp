@@ -41,6 +41,7 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
+#include "flyx/backend_types.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 
@@ -1002,6 +1003,24 @@ void test_multi_session_keeps_batched_host_read() {
   const DenseChoice s2_pg = choose_dense_paths(pg_req, fast_dma);
   check(s2_pg.any_streamed && s2_pg.path[1] == DensePath::streamed && std::isfinite(s2_pg.round_ms),
         "multi-session pricing: pageable overflow still streams at S=2");
+
+  // A launch holds FLYX_MAX_ROWS rows: two sessions' rounds of 8 rows share one sweep, of FLYX_MAX_ROWS rows (a block
+  // drafter's verify) none, whatever the sessions decoding together.
+  DenseChoiceRequest half = req;
+  half.rows = FLYX_MAX_ROWS / 2;
+  half.decode_sessions = 1;
+  const bool half_alone_streams = choose_dense_paths(half, fast_dma).any_streamed;
+  half.decode_sessions = 2;
+  check(half_alone_streams && !choose_dense_paths(half, fast_dma).any_streamed,
+        "multi-session pricing: two sessions' rounds of half a launch share one host_read sweep");
+  DenseChoiceRequest wide = req;
+  wide.rows = FLYX_MAX_ROWS;
+  wide.decode_sessions = 1;
+  const DenseChoice wide_alone = choose_dense_paths(wide, fast_dma);
+  wide.decode_sessions = 8;
+  const DenseChoice wide_eight = choose_dense_paths(wide, fast_dma);
+  check(wide_alone.any_streamed && wide_eight.path == wide_alone.path && wide_eight.round_ms == wide_alone.round_ms,
+        "multi-session pricing: rounds as wide as a launch share no sweep, priced as one session's");
 
   // force_streamed (FLYX_DECODE_STREAM=all) still streams all objects at S=2 for tests.
   DenseChoiceRequest forced_req = req;

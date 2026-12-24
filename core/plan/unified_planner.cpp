@@ -1024,6 +1024,12 @@ bool holds_every_layer(const UnifiedPlan& plan) {
   return true;
 }
 
+bool rounds_share_launch(const UnifiedPlan& plan) {
+  if (!plan.ok || !plan.host_compute_keys.empty() || plan.walk_result.pageable_stage_bytes > 0) return false;
+  return std::none_of(plan.walk_plan.keep.begin(), plan.walk_plan.keep.end(),
+                      [](Keep k) { return k == Keep::streamed; });
+}
+
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
   return asked || !decode_layout || holds_every_weight(*decode_layout);
 }

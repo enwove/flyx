@@ -39,7 +39,9 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 Generation::~Generation() {
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  e_->note_decoded(emitted_);
+  decoded_.tokens = double(emitted_);
+  decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
+  e_->note_decoded(decoded_);
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -1380,6 +1382,9 @@ bool Generation::round(bool wait, bool* busy) {
     if (was.lookup) {
       ++result_.lookup_rounds;
       result_.lookup_accepted += r.n_accepted;
+      if (decoded_.lookup_rounds.size() <= was.index) decoded_.lookup_rounds.resize(was.index + 1, 0.0);
+      ++decoded_.lookup_rounds[was.index];
+      decoded_.lookup_tokens += r.n_tokens;
     } else {
       if (was.drafter >= 0) {
         if (result_.drafter_rounds.size() <= size_t(was.drafter)) result_.drafter_rounds.resize(size_t(was.drafter) + 1);
@@ -1566,11 +1571,14 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  // Alone on the engine, the session may move the drafters' weights to their other decode layout
-  // (Engine::choose_draft_layout); the work below is then solved for it.
-  if (e_->generations() <= 1) e_->choose_draft_layout();
+  // Alone on the engine, the session may move to another decode layout (Engine::weigh_decode_layouts: the one for the
+  // sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never taken
+  // from the bound layout's, which the bound launch knows by its rounds' width alone.
+  const bool moved =
+      e_->generations() <= 1 &&
+      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); });
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  if (std::exchange(unified_prefill_on_bound_, false)) {
+  if (std::exchange(unified_prefill_on_bound_, false) && !moved) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;

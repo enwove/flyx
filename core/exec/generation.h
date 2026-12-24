@@ -387,6 +387,7 @@ class Generation {
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
+  plan::DecodedMix decoded_;       // the lookup rounds and their tokens, emitted_ at the end (Engine::note_decoded)
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};
   bool score_first_ready_ = false;

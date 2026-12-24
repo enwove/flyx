@@ -107,9 +107,10 @@ double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces);
 struct DenseChoiceRequest {
   std::vector<DenseOffloadObject> objects;
   int rows = 1;
-  // Concurrent decode sessions the scheduler may batch over a single host_read sweep.  When > 1 and every overflow
-  // object fits in pinned host memory, eager streamed decode disables batching (paying S rounds and S weight copies
-  // per batch) while batched host_read shares one PCIe weight read across S * R rows.
+  // The sessions decoding together (RuntimeStateSnapshot::decode_sessions).  As many of them as a launch of
+  // FLYX_MAX_ROWS rows holds at `rows` rows each share one host_read sweep; when that is more than one and every
+  // overflow object fits in pinned host memory, eager streamed decode disables batching (paying a round and a weight
+  // copy per session) while batched host_read shares one PCIe weight read across their rows.
   int decode_sessions = 1;
   // The round's serial time without the objects' own terms (its GPU work, other in-place reads): each object's
   // serial_before_ms of it lies before that object, the rest after the last.

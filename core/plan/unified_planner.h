@@ -191,8 +191,9 @@ struct RuntimeStateSnapshot {
   std::vector<ExpertCacheLayer> expert_cache_layers;
   // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
   int decode_experts = -1;
-  // Concurrent decode sessions the scheduler may batch over a single host_read sweep (1: single-session CLI/bench;
-  // >= 2: multi-session server, priced by core/plan/dense_offload.h).
+  // The sessions decoding together that decode layouts are priced for (Engine::weigh_decode_layouts: one from the load,
+  // the count measured since once the layout for it pays for its move), whose rounds share a host_read sweep as far as
+  // a launch holds their rows (core/plan/dense_offload.h).
   int decode_sessions = 1;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
@@ -308,6 +309,11 @@ bool holds_every_weight(const UnifiedPlan& plan);
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
 // Whether every layer's weights and the head are on the device: no room would make its rounds read less over the link.
 bool holds_every_layer(const UnifiedPlan& plan);
+// Whether the rounds of several sessions in decode layout `plan` share one launch, the weights read once for all of
+// them: none of its rounds streams a weight through the decode dense ring, computes on the CPU (a dense MLP, cold
+// experts) or stages experts from pageable memory, each of which runs a session's round on its own, one after another
+// (the CUDA backend's launch_batch).  A plan not solved shares none.
+bool rounds_share_launch(const UnifiedPlan& plan);
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;

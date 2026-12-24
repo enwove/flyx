@@ -116,25 +116,29 @@ dense layer left off the device on the CPU where one row runs faster there than 
 reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
 (`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
-passage copied accepts many. Each layout is rated by its best round's tokens a millisecond (`Engine::layout_rate`): its
-rounds priced on that placement (`plan::price_drafter_reads` beside `plan::price_decode_round`), the tokens a chain
-gives by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). Before the load publishes either,
-each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
+passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
+(`Engine::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
+`plan::price_decode_round`), the lookup rounds the sessions ran at its lookup prices, and the other tokens at its best
+round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). Before the
+load publishes either, each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
 (`UnifiedPlan::expert_cache_layers`); once it publishes one, both are priced again on the layers whose caches went live,
-so what the two differ by is where the drafter's weights are. The load weighs the two where it decides where the weights
-go and again once they lie there (the backend says which dense layers its CPU runs only of weights it holds:
-`refresh_cold_layer_caps`), decodes in the better by the guess a session starts from, and keeps the other one reachable:
-every weight either layout leaves off the device gets its host copy, pinned where either reads it in place. In the
-host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps
-being measured.
+so what the two differ by is where the drafter's weights are. A summary
+copied from its document is mostly lookup rounds of many drafts, which the layout that keeps more of the target on the
+device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
+57 ms with the drafter's weights in host memory, 98 ms with them held); a chat reply is drafted by the drafter, which
+the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
+there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
+in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
+off the device gets its host copy, pinned where either reads it in place. In the host-memory layout the sessions
+still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps being measured.
 
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
 other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
-ended), the engine adds the time the tokens decoded since it last looked lost in the current layout against the other
-(`plan::DraftLayoutRental`), moves once that loss reaches the move's cost, and forgets the loss when the current
-layout leads again. Like renting skis before buying: weighed after every token, this would spend at most twice what
-the better of never moving and moving at once would have spent, however long the other layout leads; weighed only
+ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
+against the other (`plan::LayoutRental`), moves once that loss reaches the move's cost, and forgets the loss when the
+current layout leads again. Like renting skis before buying: weighed after every token, this would spend at most twice
+what the better of never moving and moving at once would have spent, however long the other layout leads; weighed only
 where a move can happen, each weighing can add past that bound what the tokens since the one before lost. A move
 installs the new layout's round prices, so the chooser and the scheduler's batches start from that layout's costs.
 
@@ -590,6 +594,18 @@ every overflow copy puts the rest in pageable memory, and a pageable dense copy 
 pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
 layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
 sequence at a time; the ring copies the object's own packed bytes, so the tokens are those of any other placement.
+
+Several sessions' rounds in a layout that reads its overflow weights in place share a launch
+(`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of
+them; a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own.
+So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
+each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
+block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The engine solves its layouts for one
+session from the load, a lone user's, and measures the sessions decoding together as the scheduler runs them
+(`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do). Where they differ,
+at a lone session's decode home it prices the current layout and the one solved for the measured count, both for
+that many sessions (`Engine::price_layout_rounds`), and moves once decoding in the current one has lost what the move
+costs (`plan::LayoutRental`, as for the drafters' layouts), weighing the drafters' two layouts again for the new count.
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged

@@ -656,6 +656,12 @@ plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
   return tail;
 }
 
+plan::PlanRequest UnifiedExecutionLoop::plan_request(const plan::WorkBatch& work) const {
+  plan::PlanRequest r = make_plan_request(ctx_, &bound_model_, work);
+  r.state = snapshot_runtime_state(ctx_, work);
+  return r;
+}
+
 plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
     const plan::WorkBatch& work, const DecodeRoutes& prefix, const DecodeRoutes& current,
     double remaining_rounds_cap) const {

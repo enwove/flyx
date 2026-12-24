@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 
+#include "flyx/backend_types.h"
+
 namespace flyx::plan {
 
 namespace {
@@ -148,11 +150,13 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     const double gl = (streams || cpu) ? graph_loss_ms : 0.0;
     return dense_ring_round_ms(pieces) + room + gl;
   };
-  const int S = std::max(req.decode_sessions, 1);
-  // When S > 1 concurrent sessions share a pinned host_read sweep (batching S * R rows over one PCIe weight read),
-  // eager streamed or CPU-offloaded decode disables batching and executes S rounds serially.  A pinned off-GPU
-  // candidate must therefore beat the per-session amortized batched host_read baseline (when any object is pageable,
-  // host_read is infeasible and streaming always runs).
+  // The sessions one launch holds at R rows each, of those decoding together: a round of a session as wide as a launch
+  // (a block drafter's verify) shares its sweep with none.
+  const int S = std::min(std::max(req.decode_sessions, 1), std::max(1, FLYX_MAX_ROWS / std::max(req.rows, 1)));
+  // When S > 1 sessions share a pinned host_read sweep (batching S * R rows over one PCIe weight read), eager streamed
+  // or CPU-offloaded decode disables batching and executes S rounds serially.  A pinned off-GPU candidate must
+  // therefore beat the per-session amortized batched host_read baseline (when any object is pageable, host_read is
+  // infeasible and streaming always runs).
   double batched_hr_total = kInf;
   if (!any_pageable && S > 1) {
     const int batch_rows =
