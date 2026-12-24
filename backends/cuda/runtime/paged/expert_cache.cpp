@@ -93,13 +93,11 @@ int64_t most_slots(const flyx_bmodel* m, const ExpertCacheState& c, const Expert
   return std::min<int64_t>(INT32_MAX, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
 }
 
-int fixed_percent(const flyx_bmodel* m) { return std::clamp(m->opt.expert_cache_static, 0, 100); }
-
 // The slots the options leave a layer with `residents` experts on the device, `candidates` of them with a host copy
 // they keep: expert_cache_static's part of the residents, the hottest, keeps its place, within most_slots.
 int64_t slots_left(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, int64_t residents,
                    int64_t candidates) {
-  return std::min(std::max<int64_t>(0, candidates - residents * fixed_percent(m) / 100), most_slots(m, c, l));
+  return std::min(std::max<int64_t>(0, candidates - residents * m->opt.expert_cache_static / 100), most_slots(m, c, l));
 }
 
 // Whether the options leave a layer top-k slots at the most residents it can have (all of its experts but one).
@@ -355,7 +353,8 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
     const ExpertCacheLayer& l = c.layers[li];
     const ExpertLayer& el = st.expert_layers[li];
     if (!l.tables.head || !layer_takes_cache(m, el) || !slots_can_serve(m, c, l, el)) continue;
-    if (*n < capacity) out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), fixed_percent(m), l.live ? 1 : 0};
+    if (*n < capacity)
+      out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), m->opt.expert_cache_static, l.live ? 1 : 0};
     ++*n;
   }
 }
