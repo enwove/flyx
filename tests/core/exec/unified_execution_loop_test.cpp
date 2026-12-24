@@ -5105,9 +5105,11 @@ void test_bound_prompt_wider_than_a_round_over_host_dense_solves() {
 
 // A decode layout kept for prompts' heat (keep_decode_layout) is rented: every round on it pays what it costs more than
 // the layout of the heat as it now is, and once the rounds paid what moving costs, the next prompt solves its own
-// layout and the decode layout of the heat after it (a ski rental across prompts).  With the decode expert cache the
-// rounds bring their experts in, and the layout is kept.
+// layout and the decode layout of the heat after it (a ski rental across prompts).  With the decode expert cache on,
+// the layers the layout gives it pay none (unified_planner_test's test_heat_gap_skips_expert_cache_layers); this
+// rig's layout gives it no layer (none goes live), so the rent is the cache off's.
 void test_kept_decode_layout_rent() {
+  double rent_without_cache = 0.0;
   for (const bool cache : {false, true}) {
     auto model = make_synthetic_model();
     HardwareSpeeds speeds = make_test_speeds();
@@ -5178,12 +5180,11 @@ void test_kept_decode_layout_rent() {
     const auto home = loop.try_bound_decode_launch(work(40, 1, true));
     flyx::test::check(home && home->ok && home->already_active, what + "and its decode home keeps it");
     const KeptDecodeRent first = planner.kept_decode_rent();
-    if (cache) {
-      flyx::test::check(first.rate_ms == 0.0, what + "no rent");
-      for (int i = 0; i < 5000; ++i) (void)loop.prepare_decode_launch(work(41, 1, true));
-      flyx::test::check(loop.prompt_on_bound_decode(work(0, 40, false)), what + "the layout keeps taking prompts");
-      continue;
-    }
+    if (cache)
+      flyx::test::check(allocator.expert_cache_live_layers().empty() && first.rate_ms == rent_without_cache,
+                        what + "no layer the cache's: the cache off's rent (" + std::to_string(first.rate_ms) + " ms)");
+    else
+      rent_without_cache = first.rate_ms;
     flyx::test::check(first.rate_ms > 0.0 && first.swap_ms > 0.0 && first.rounds == 0,
                       what + "a round on the kept layout pays rent (" + std::to_string(first.rate_ms) + " ms of " +
                           std::to_string(first.swap_ms) + ")");

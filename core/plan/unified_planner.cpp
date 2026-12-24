@@ -1222,8 +1222,7 @@ void UnifiedPlanner::keep_decode_layout(const PlanRequest& req, uint64_t previou
   kept_.paid_ms = kept_.owed_ms();
   kept_.rounds = 0;
   kept_.rate_ms = kept_.swap_ms = 0.0;
-  // A live expert cache brings in the experts the rounds route to: the layout's own choice costs them little more.
-  if (!req.state.expert_cache && req.expert_heat && req.speeds && req.speeds->valid()) {
+  if (req.expert_heat && req.speeds && req.speeds->valid()) {
     const RebalanceEval gap =
         heat_layout_gap(*bound, *req.expert_heat, *req.speeds, req.state.fixed_host_pageable_keys,
                         std::max<int64_t>(req.work.post_ctx(), 1), req.estimate_step_work, publish_overhead_ms);
@@ -5856,7 +5855,8 @@ RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& he
     l.resident_expert_ids.assign(order.begin(), order.begin() + std::ptrdiff_t(keep));
   }
   return evaluate_mid_decode_rebalance(plan.layers, ranked, shares, speeds, pageable_keys, active_ctx,
-                                       estimate_step_work, 0.0, 0.0, publish_overhead_ms, 0.0);
+                                       estimate_step_work, 0.0, 0.0, publish_overhead_ms, 0.0,
+                                       plan.expert_cache_layers);
 }
 
 }  // namespace flyx::plan

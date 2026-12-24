@@ -444,7 +444,8 @@ RebalanceEval evaluate_mid_decode_rebalance(
 
 // Decode layout `plan` against the layout of the same expert counts a layer whose experts are those `heat` ranks first,
 // priced on the heat's own shares (evaluate_mid_decode_rebalance): saving_per_round_ms is what a round on `plan` costs
-// more, swap_cost_ms what moving to that layout costs.
+// more, swap_cost_ms what moving to that layout costs.  The layers `plan` gives the expert cache
+// (UnifiedPlan::expert_cache_layers) are not priced: their rounds bring in the experts they route to.
 RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
                               const KeySet& pageable_keys, int64_t active_ctx,
                               const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms);

@@ -2053,6 +2053,51 @@ void test_decode_layout_for_session() {
         "join walk: refused for a layout with a decode dense ring");
 }
 
+// heat_layout_gap prices a decode layout against the layout of the heat as it now is on the layers the layout does not
+// give the expert cache (UnifiedPlan::expert_cache_layers): with the heat moved to the experts it leaves in host memory
+// a round on it costs more, and the same layout giving each such layer to the cache costs nothing more, the rounds
+// bringing in the experts they route to.
+void test_heat_gap_skips_expert_cache_layers() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  ExpertHeatTable heat;
+  rig.req.expert_heat = &heat;
+  rig.req.state.budgets.device_bytes = 1 * kGiB;  // about half the experts
+  rig.req.work.is_decode_round = true;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 1;
+  UnifiedPlanner planner;
+  const UnifiedPlan d = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(d.ok, "heat gap and the expert cache: plan ok: " + d.error);
+  if (!d.ok) return;
+  std::vector<int> off;  // the layers whose experts the layout leaves some of in host memory
+  for (const LayerResidency2D& l : d.layers) {
+    if (l.physical_layer < 0 || l.total_experts <= 0 || l.resident_experts >= l.total_experts ||
+        std::find(off.begin(), off.end(), l.physical_layer) != off.end())
+      continue;
+    off.push_back(l.physical_layer);
+    std::vector<uint64_t> hits(size_t(l.total_experts), 400);
+    for (int e : l.resident_expert_ids) hits[size_t(e)] = 1;
+    (void)heat.observe_prompt(l.physical_layer, hits);
+  }
+  std::sort(off.begin(), off.end());
+  check(!off.empty(), "heat gap and the expert cache: the layout leaves experts in host memory");
+  const int64_t ctx = rig.req.work.post_ctx();
+  const RebalanceEval priced = heat_layout_gap(d, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
+  check(priced.saving_per_round_ms > 0.0, "heat gap and the expert cache: without it a round costs more (" +
+                                              std::to_string(priced.saving_per_round_ms) + " ms)");
+  UnifiedPlan cached = d;
+  cached.expert_cache_layers = off;
+  const RebalanceEval free = heat_layout_gap(cached, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
+  check(free.saving_per_round_ms == 0.0, "heat gap and the expert cache: every such layer the cache's, nothing more (" +
+                                             std::to_string(free.saving_per_round_ms) + " ms)");
+}
+
 void test_settled_decode_layout_guards() {
   using Kv = SettledCase::Kv;
   {
@@ -2907,6 +2952,7 @@ int main(int argc, char** argv) {
   test_drafter_experts_in_the_fallback();
   test_default_trees_need_every_weight_on_device();
   test_settled_decode_layout();
+  test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
   test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();

@@ -304,23 +304,24 @@ more to go and the cache off), keep a stale layout no longer than one move's wor
 still moves experts within a reply where its own price says the move pays: the move's copies at the measured rates,
 plus what the publishes of the moves before it cost past their copies (`exec::PublishOverhead`, the engine's, so a
 reply's first move is priced on the replies before it: a publish that unmaps and maps granules costs seconds on a
-large model where its copies cost a fraction of one). With the decode expert cache on the rent is 0, the rounds
-bringing in the experts they route to. A longer prompt or a position past the layout's K/V bucket solves and publishes
-its own layout (a session the layout was not walked for joins it, below). So does a prompt on a decode layout that
-leaves a weight where a pass would not read it as the rounds do: experts or dense layers the CPU computes, dense layers
-streamed through the decode dense ring, which serves rounds alone. A prompt's own layout streams such weights through
-its arena. The planner checks the bound layout's placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under
-such a layout. The planner's check is the rule a short prompt's own layout is solved by (`stay_home_weight_keep`): a
-prompt takes the bound layout only where every weight is where its own layout would put it, so a dense layer the
-rounds read in place from host memory turns away a pass wider than a round (`FLYX_MAX_ROWS` rows), which would read it
-once per tile of rows where its own layout streams it. Cold experts the rounds read in place the pass reads in place
-too: for a pass wider than a round the planner also prices a layout that streams them through the arena (their copies
-beside the compute) and takes it where it is cheaper, a choice a pass on the bound layout does not make. It prices the
-in-place read as the backend states each layer's passes read their cold experts (`cold_layer_caps`, above): once a
-pass, as a copy where the layer gathers and at the measured pass rate where it does not. Only a layer the backend
-states nothing for is taken to read each touched expert once per tile of rows. A pass on the bound layout then reads
-every weight as the solved layout that reads cold experts in place would, keeps the experts that layout might trim for
-its workspace, and saves the solve and both publishes: it is never slower than that layout.
+large model where its copies cost a fraction of one). The layers the layout gives the decode expert cache pay no rent
+(their rounds bring in the experts they route to), in the rent and in the layout's own choice alike. A longer prompt
+or a position past the layout's K/V bucket solves and publishes its own layout (a session the layout was not walked
+for joins it, below). So does a prompt on a decode layout that leaves a weight where a pass would not read it as the
+rounds do: experts or dense layers the CPU computes, dense layers streamed through the decode dense ring, which serves
+rounds alone. A prompt's own layout streams such weights through its arena. The planner checks the bound layout's
+placements, and CUDA's `seq_limits` reports a `bound_rows` of 0 under such a layout. The planner's check is the rule a
+short prompt's own layout is solved by (`stay_home_weight_keep`): a prompt takes the bound layout only where every
+weight is where its own layout would put it, so a dense layer the rounds read in place from host memory turns away a
+pass wider than a round (`FLYX_MAX_ROWS` rows), which would read it once per tile of rows where its own layout streams
+it. Cold experts the rounds read in place the pass reads in place too: for a pass wider than a round the planner also
+prices a layout that streams them through the arena (their copies beside the compute) and takes it where it is
+cheaper, a choice a pass on the bound layout does not make. It prices the in-place read as the backend states each
+layer's passes read their cold experts (`cold_layer_caps`, above): once a pass, as a copy where the layer gathers and
+at the measured pass rate where it does not. Only a layer the backend states nothing for is taken to read each touched
+expert once per tile of rows. A pass on the bound layout then reads every weight as the solved layout that reads cold
+experts in place would, keeps the experts that layout might trim for its workspace, and saves the solve and both
+publishes: it is never slower than that layout.
 
 Experts the decode layout keeps in pageable host memory have a placeholder in their group tables between rounds, and
 a pass on the layout stages them as the rounds do (`paged::stage_pageable_decode_experts`, from `MoeRun`): the
