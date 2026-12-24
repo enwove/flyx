@@ -568,7 +568,7 @@ void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
   const GdpLayer L = gdp_layer(d, rows, false);
   const int vd = L.vd;
   GdpDev g = gdp_dev(L, rows, 1);
-  const size_t ss = g.ss, ws = g.ws, s_floats = size_t(d.nv) * d.dv * d.dk, w_floats = size_t(d.ck - 1) * d.C();
+  const size_t ss = g.ss, ws = g.ws;
   DevParams* P = params(0, 1);
   float* dall = dev<float>(size_t(rows) * vd);
   float *dpost = dev<float>(size_t(m2) * vd), *dpre = dev<float>(size_t(m1) * vd);
@@ -579,13 +579,13 @@ void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
   CK(cuda_copy(g.S + 2 * ss, as_f32(L.S0).data(), ss * sizeof(float), cudaMemcpyHostToDevice));
   CK(cuda_copy(g.W + 2 * ws, as_f32(L.W0).data(), ws * sizeof(float), cudaMemcpyHostToDevice));
   gdp_pass(L, g, g.proj, m1, kSlotExplicit + 2, kSlotExplicit + 2, g.bf, kSlotExplicit + 0, P, dpre);
-  float *ckS = dev<float>(s_floats), *ckW = dev<float>(w_floats);
-  CK(cuda_copy(ckS, g.S + 2 * ss, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
-  CK(cuda_copy(ckW, g.W + 2 * ws, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  float *ckS = dev<float>(ss), *ckW = dev<float>(ws);
+  CK(cuda_copy(ckS, g.S + 2 * ss, ss * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(ckW, g.W + 2 * ws, ws * sizeof(float), cudaMemcpyDeviceToDevice));
   CK(cudaMemset(g.S, 0xff, ss * sizeof(float)));
   CK(cudaMemset(g.W, 0xff, ws * sizeof(float)));
-  CK(cuda_copy(g.S, ckS, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
-  CK(cuda_copy(g.W, ckW, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(g.S, ckS, ss * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(g.W, ckW, ws * sizeof(float), cudaMemcpyDeviceToDevice));
   const float* next = g.proj + size_t(m1) * L.ld;
   gdp_pass(L, g, next, m2, kSlotExplicit + 0, -1, g.bf, kSlotExplicit + 1, P, dpost);
   gdn_recur(g.S, ss, kSlotExplicit + 0, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, nullptr, m2, nullptr, kSkipNever,
