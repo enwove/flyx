@@ -5,7 +5,7 @@
 //     residual's start, each block's mixer (a gated delta product or DSA attention) between its READ and WRITE (the
 //     READ with the experts' side read where the block has experts), its dense FFN or experts between their own, the
 //     head's READ and the head; the same on every file set (F32 with the MTP inside, BF16 and MXFP4 with a sidecar);
-//   - the update count from the gated delta products' shapes (3), decay_min on Flash alone (-20), the router's bias
+//   - 3 updates in every gated delta product, decay_min on Flash alone (-20), the router's bias
 //     on the logits on Flash alone, the MTP's side rows (its own ffn_pre_exp_norm) on Nano alone;
 //   - the inputs each weight takes, llama.cpp's: float32 (FLYX_ACT_F32) for every router and every DSA indexer's head
 //     weights (index_w), the trunk's and the MTP's, on every file set; 8-bit (FLYX_ACT_Q8) for every matrix in GGML
@@ -264,7 +264,7 @@ void test_refusals(const std::string& dir) {
   refused("router_bias_space other", open(bad + "nemochonk-nano-MXFP4-bias-space.gguf"),
           "nemochonk: router_bias_space 'other': score or logit");
   refused("two updates a token", open(bad + "nemochonk-nano-MXFP4-u2.gguf"),
-          "nemochonk: blk.0: a gated delta product of 2 updates (1 and 3 are built)");
+          "nemochonk: blk.0: a gated delta product of 2 updates (3 a token)");
   // The sidecars', beside the good model the copies are made against.
   const Opened good = open(model);
   check(good.model && std::string(good.model->drafter()) == "none", "the model alone opens: " + good.error);

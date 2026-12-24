@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "models/nemochonk/config.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -70,7 +69,7 @@ double positive(const GgufMeta& m, const char* key) {
 
 // The delta steps a token gated delta product b takes, from its projections' rows: k's u nk dk, v's u nv dv, beta's
 // u nv (update-major, as llama.cpp's GGUF stores them).
-int updates_of(const ModelFile& file, const NemoConfig& c, int b) {
+int64_t updates_of(const ModelFile& file, const NemoConfig& c, int b) {
   const std::string p = block_prefix(b);
   auto rows = [&](const char* name) -> int64_t {
     const flyx_tensor_view* t = file.tensor(p + name);
@@ -86,7 +85,7 @@ int updates_of(const ModelFile& file, const NemoConfig& c, int b) {
   require(v == u * heads * kSsmValue && beta == u * heads,
           p + "attn_v.weight and ssm_beta.weight: " + str(v) + " and " + str(beta) + " rows, not attn_k.weight's " +
               str(u) + " updates");
-  return int(std::min<int64_t>(u, kMaxWidth));
+  return u;
 }
 
 // A wide-residual retention (hc_*_mix): only its diagonal is a write's (the streams kept apart), so a file whose other
@@ -222,21 +221,13 @@ NemoConfig read_config(const ModelFile& file) {
           "hyper_connection.count " + str(int64_t(c.streams)) + ": 1 to " + str(int64_t(kMaxStreams)) + " streams");
   c.trained_ctx = m.count_or("context_length", 0, 0);
 
-  // What the tensors hold: the update count (the first gated delta product's, every one's), diagonal retentions,
-  // decays that shrink.
-  int first_gdp = -1;
+  // What the tensors hold: kUpdates updates in every gated delta product, diagonal retentions, decays that shrink.
   for (int b = 0; b < c.layers; ++b) {
     const std::string p = block_prefix(b);
     if (!c.attention(b)) {
-      const int u = updates_of(file, c, b);
-      if (first_gdp < 0) {
-        require(u == 1 || u == 3, "blk." + std::to_string(b) + ": a gated delta product of " + str(int64_t(u)) +
-                                      " updates (1 and 3 are built)");
-        first_gdp = b;
-        c.updates = u;
-      }
-      require(u == c.updates, "blk." + std::to_string(b) + ": a gated delta product of " + str(int64_t(u)) +
-                                  " updates, blk." + std::to_string(first_gdp) + "'s " + str(int64_t(c.updates)));
+      const int64_t u = updates_of(file, c, b);
+      require(u == kUpdates, "blk." + std::to_string(b) + ": a gated delta product of " + str(u) + " updates (" +
+                                 str(int64_t(kUpdates)) + " a token)");
       check_decay(file, p + "ssm_a.weight", c.ssm_heads);
     }
     check_retention(file, p + "hc_attn_mix.weight", c.streams);

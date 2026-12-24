@@ -157,7 +157,7 @@ int NemoChonk::write_block(const std::string& weights, const std::string& retain
 // The gated delta product (a body: its READ normed the rows): q, k and v apart, k's and v's rows u updates of the heads
 // each (update-major), the gate before the per-head norm, the decay floored at decay_min.
 int NemoChonk::gdp_block(const std::string& p) {
-  const int D = c_.hidden, H = c_.ssm_heads, u = c_.updates;
+  const int D = c_.hidden, H = c_.ssm_heads, u = kUpdates;
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;

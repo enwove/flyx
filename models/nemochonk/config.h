@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk (Mistral 5: Nano and Flash) as llama.cpp's GGUF layout describes it (general.architecture "nemochonk"):
-// its keys and per-block arrays read and checked into a NemoConfig, the gated delta product's update count read from
-// its tensors' shapes, and the file-level checks of the float64 reference (python/reference/flyx_ref/nemochonk.py,
+// its keys and per-block arrays read and checked into a NemoConfig, the gated delta products' update count checked on
+// their tensors' shapes, and the file-level checks of the float64 reference (python/reference/flyx_ref/nemochonk.py,
 // config_from_kv and its model's constructor) with the engine's own limits.  Every refusal reads "nemochonk: ...",
 // naming the key or tensor.
 #pragma once
@@ -23,6 +23,10 @@ inline void require(bool ok, const std::string& what) {
 // The squared ReLU's limit in every FFN, act(s) = (16 tanh(max(s, 0) / 16))^2.  No key carries it: llama.cpp's
 // nemochonk graph hard-codes it, as the float64 reference does (ACT_CLAMP).
 inline constexpr float kNemoReluLimit = 16.0f;
+
+// The delta-rule updates a gated delta product makes a token.  No key carries it either: llama.cpp's graph fixes it, as
+// the float64 reference does (UPDATES); the tensors' shapes must hold that many.
+inline constexpr int kUpdates = 3;
 
 // The shapes this build runs: attention heads (K and V) of 256 over one K/V head, indexer keys of 128, gated delta
 // product keys of 128 and values of 64, a convolution of 4 taps, at most 512 experts (the router's top-k kernel), 1 to
@@ -46,7 +50,6 @@ struct NemoConfig {
   int index_heads = 0, index_budget = 0;
   double ln_eps = 0, rms_eps = 0;
   int ssm_heads = 0;     // ssm.group_count = ssm.time_step_rank: one key head a value head
-  int updates = 0;       // delta steps a token, from the gated delta products' shapes (0: the file has none)
   double decay_min = 0;  // a floor on the log-decay where below 0 (Flash's -20); 0: none
   int streams = 0;       // the wide residual's
   int trained_ctx = 0;
@@ -59,8 +62,8 @@ struct NemoConfig {
 // "blk.<b>."
 std::string block_prefix(int b);
 
-// The model file's configuration: every key checked, the block kinds, the update count from the first gated delta
-// product's shapes (checked on every one), each wide-residual retention diagonal and each decay rate at most 0.
+// The model file's configuration: every key checked, the block kinds, kUpdates updates in every gated delta product's
+// shapes, each wide-residual retention diagonal and each decay rate at most 0.
 NemoConfig read_config(const ModelFile& file);
 
 // An MTP sidecar (companion i, which the drafter registry took for this model's: its embedding_length, one MTP block,
