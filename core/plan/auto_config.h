@@ -9,15 +9,18 @@
 //      decode layout and quotes it (SetupQuote: the context it holds, what a round costs there, whether anything is
 //      left off the GPU);
 //   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context or
-//      faster rounds) and stops at one that is the best so far, holds the whole context with its block drafters and
-//      leaves nothing off the GPU but the embedding table; else it takes the best of all quoted.  A block drafter
-//      nobody named stays where it costs the model nothing on the GPU (the same caches are quoted without it), or
-//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without.
-//      Beside it, the model's MTP layer stays only where the rounds of the two, as measured, give more tokens a second
-//      than the block drafter's alone (the same caches are quoted without it): it costs every prompt its context pass
-//      and the prompt passes the room of its bytes, which no quote of a round sees.  Where the two's records give at
-//      most 5% more tokens a round than the block drafter's alone, the setup with both is not opened: a round with the
-//      MTP layer costs no less, so no quote makes it pay;
+//      faster rounds) and stops at one that is the best so far and holds the whole context with nothing off the GPU but
+//      the embedding table, with its block drafters, or without them where they held it too and their rounds were
+//      weighed or where no setup keeps them; else it takes the best of all quoted.  A block drafter nobody named stays
+//      where the model drafts nothing without it and it costs the model nothing on the GPU (the same caches are quoted
+//      without it), or where the rounds of both, as measured on the model (draft_records), give more tokens a second
+//      with it.  Beside the model's MTP layer a setup that holds everything with it is weighed by those rounds too, and
+//      where they were not measured no setup keeps it: none with it is opened, and the search runs as the load without
+//      it would.  Beside it, the model's MTP layer stays only where the rounds of the two, as measured, give more
+//      tokens a second than the block drafter's alone (the same caches are quoted without it): it costs every prompt
+//      its context pass and the prompt passes the room of its bytes, which no quote of a round sees.  Where the two's
+//      records give at most 5% more tokens a round than the block drafter's alone, the setup with both is not opened:
+//      a round with the MTP layer costs no less, so no quote makes it pay;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
 //      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
@@ -105,11 +108,17 @@ double draft_tokens(const ModelShape& model, std::string_view drafters,
                     std::span<const DraftRecord> records = draft_records());
 
 // The tokens a round gives with the block drafters offered, and without them (draft_tokens): with 0, the rounds of one
-// of the two were not measured on the model, and the drafters stay only where they cost it nothing.  alone: the block
-// drafters' without the model's MTP layer beside them (0: not measured, or no MTP layer: it stays).
+// of the two were not measured on the model; without 1, the model's without them were not, or it drafts nothing
+// without them.  mtp_layer: without them the model drafts with its MTP layer, its rounds measured or not.  alone: the
+// block drafters' without the MTP layer beside them (0: not measured, or no MTP layer: it stays).
 struct DraftTokens {
   double with = 0, without = 1, alone = 0;
+  bool mtp_layer = false;
 };
+// The DraftTokens of a load offered its block drafters `blocks`: `drafters`, all it drafts with beside them
+// (Model::drafter, "mtp+dflash2"); `others`, what it drafts with without them ("mtp", "": nothing).
+DraftTokens offered_draft_tokens(const ModelShape& model, std::string_view drafters, std::string_view others,
+                                 std::string_view blocks, std::span<const DraftRecord> records = draft_records());
 
 struct PrecisionVerdict {
   bool allowed = false;
@@ -159,7 +168,8 @@ struct SetupOption {
   LoadSetup setup;
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
   bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
-  // its block drafters stay where they cost the model nothing (drafters_cost), or where their measured rounds pay
+  // its block drafters stay where the model drafts nothing without them and they cost it nothing (drafters_cost), or
+  // where the measured rounds of both pay for them
   bool drafters_offered = false;
   std::string why;                // the measurement a lossier setup rests on; "" for the first
 };
@@ -205,7 +215,7 @@ class SetupSearch {
   int opened() const { return opened_; }
   bool chosen() const { return state_ == State::kChosen; }
   const std::string& refusal() const { return refusal_; }  // why nothing loads: the first setup's own reason
-  // The setup taken and why, a line for the log; "" where no setup but the first was tried.
+  // The setup taken and why, a line for the log; "" where no setup but the first was tried and nothing was left out.
   std::string reason() const;
 
  private:
@@ -220,18 +230,24 @@ class SetupSearch {
   double tokens(const Tried& t) const;       // a round's, as measured with the setup's drafters
   double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
   bool more_to_try() const;
+  // The quote holds the whole context with nothing off the GPU but the embedding table.
+  bool holds_all(const SetupQuote& q) const { return q.all_on_gpu && q.ctx >= ctx_; }
   // The setup next() gave holds the block drafters and the MTP layer, and the same caches without the MTP layer come
   // next (its twin).
   bool twin_next() const;
   // The rounds with the MTP layer give more tokens than the block drafters' alone by kFasterRound.  Where they do not,
   // no quote makes them pay (a round with it costs no less, and its context is no longer): its setups are not opened.
   bool mtp_layer_may_pay() const;
+  // A setup may keep the block drafters: the model drafts nothing without them, or the rounds of both were measured.
+  // Beside the model's MTP layer, where either was not measured, none keeps them: their setups are not opened.
+  bool block_drafters_may_stay() const;
   // Of the twins quoted, the one kept: the one with the MTP layer where it beats the one without (a longer context, or
   // rounds that give more tokens a second), else the one without.
   Tried choose_twin(const Tried& with, Tried without) const;
   // What came of a setup quoted (or of the twin kept): take()'s answer.
   bool settle(Tried tried);
-  // Quoted: `tried`, or the setup with the block drafters (drafted_) where they cost the same caches nothing.
+  // Quoted: `tried`, or the setup with the block drafters (drafted_) where they stay: the model drafts nothing without
+  // them and they cost the same caches nothing, or the measured rounds of both pay for them.
   void enter(Tried tried);
   // The same caches without the block drafters are not quoted: the setup with them stands.
   void keep_drafted();
@@ -243,8 +259,9 @@ class SetupSearch {
   size_t at_ = 0;  // the option next() gives, options_.size() at the end
   std::vector<Tried> quoted_;
   size_t best_ = 0;  // of quoted_
-  // A setup whose block drafters leave something off the GPU, until the same caches are quoted without them; beside
-  // draft trees nobody asked for, first with them in chains, taken where those leave nothing.
+  // A setup whose block drafters leave something off the GPU, or stand beside the model's MTP layer, until the same
+  // caches are quoted without them; beside draft trees nobody asked for that leave something off the GPU, first with
+  // them in chains, taken where those leave nothing.
   std::optional<Tried> drafted_;
   // A setup with the MTP layer beside the block drafters, until its twin without it is quoted.
   std::optional<Tried> twin_;

@@ -282,8 +282,9 @@ function draftingOf(w) {
   // The single custom-file control also selects its kind. Keep configurations it cannot express as a separate choice.
   const custom = w.speculative !== false && files.length === 1 && own === own.trim() && (!mode || kFileDrafterKinds.includes(mode));
   const savedDraft = !custom && (mode || files.length) ? { drafter: mode, drafters: files } : null;
-  // A file loaded without a kind ran in the default mode, beside the model's own MTP layer: draftAuto keeps it so
-  // (the kind a typed file's lookup fills in would run the file alone, a change nobody made).
+  // A file loaded without a kind ran in the default mode, which keeps it or leaves it out as --auto decides (on CUDA,
+  // beside an MTP layer whose rounds were not measured, it is left out unopened): draftAuto keeps that mode at a
+  // reload, where the kind its lookup gives would run the file alone, a change nobody made.
   return { draftSource: savedDraft ? "saved" : custom ? "custom" : "default", savedDraft, drafter: own, drafterKind: custom ? mode : "",
            draftAuto: custom && !mode };
 }

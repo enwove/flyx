@@ -1,11 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: which K/V formats a
 // level allows, the order they are tried in, which one a machine's quotes take, where block drafters nobody named
-// stay, and where the MTP layer beside them does, the engine's model for each setup; the records kept under the
-// architecture a file opens as.
+// stay, and where the MTP layer beside them does, the engine's model for each setup and the rounds its drafters are
+// weighed by; the records kept under the architecture a file opens as.
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/interfaces/model.h"
@@ -306,15 +308,17 @@ void test_search() {
   }
 }
 
-// Block drafters nobody named stay where they cost the model nothing on the GPU, against the same caches without them,
-// or where their rounds, measured on the model, give more tokens a second.
+// Block drafters nobody named stay where the model drafts nothing without them and they cost it nothing on the GPU,
+// against the same caches without them, or where the rounds of both, measured on the model, give more tokens a second
+// with them; beside the model's MTP layer a setup that holds everything with them is weighed so too.
 void test_block_drafters() {
   const std::vector<DraftRecord> rounds = {
       {kModel, "dflash2", 3.6, "code"}, {kModel, "dflash2", 2.9, "prose"}, {kKin, "dflash2", 5, "code"}};
   check(draft_tokens(kModel, "dflash2", rounds) == 2.9 && draft_tokens(kModel, "mtp+dflash2", rounds) == 0 &&
             draft_tokens(kOther, "dflash2", rounds) == 0 && draft_tokens(kModel, "", rounds) == 1,
         "a round's tokens: the least measured on the model with those drafters, a token without one");
-  const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false};
+  const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false}, copy{kCopy},
+      copy_mtp{kCopy, false, false};
   SetupFacts f = facts();
   f.kv_given = true;
   f.block_drafters_offered = true;
@@ -324,6 +328,13 @@ void test_block_drafters() {
     check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
               s.opened() == 1 && s.reason().empty(),
           "all on the GPU beside them: kept, one open");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx,
+                  offered_draft_tokens({"muse-glimmer", 6656}, "dflash2", "", "dflash2"));
+    check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.opened() == 1 && s.reason().empty(),
+          "Muse Glimmer's rounds measured, no MTP layer: all on the GPU beside DFlash2, kept at one open");
   }
   {
     SetupSearch s = search(f);
@@ -397,10 +408,124 @@ void test_block_drafters() {
           "a lossier setup that holds them, its rounds slower in tokens a second: not taken");
   }
   {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {1.2, 1});
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8 &&
+              s.opened() == 3 && s.chosen(),
+          "no MTP layer, costing the model nothing: kept, though their rounds give fewer tokens a second");
+  }
+  // Beside the model's MTP layer, the rounds they would draft in are no plain decoding's: theirs and the MTP layer's,
+  // both measured, decide, even where they cost the model nothing or hold everything.  Where either was not measured,
+  // no setup keeps them, and none with them is opened (test_unmeasured_beside_mtp_layer).
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {0, 1, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8_mtp &&
+              s.opened() == 1 && s.chosen() &&
+              s.reason() == "FP8 K/V, no block drafter (262144 tokens, 8.0 ms a round at the start, 30.0 at the end), "
+                            "block drafters left out beside the MTP layer, not opened: the MTP layer's own rounds not "
+                            "measured on the model",
+          "beside an MTP layer whose rounds were not measured: left out unopened, the line saying so after one open");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {0, 3.79, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.opened() == 1 && s.chosen() &&
+              s.reason().find("block drafters left out beside the MTP layer, not opened: the rounds with them not "
+                              "measured on the model") != std::string::npos,
+          "beside the MTP layer's measured rounds, the rounds with them not measured: left out unopened");
+  }
+  {
+    SetupSearch faster(load_setups(f, kVerified), f.ctx, {3.84, 3.79, 0, true});
+    check(walk(faster, {{fp8, quote(kFull, 4, 4, true)}, {fp8_mtp, quote(kFull, 5, 5, true)}}) == fp8 &&
+              faster.opened() == 3 && faster.chosen() &&
+              faster.reason().find("block drafters kept: they cost the model nothing, 3.84 tokens a round in 4.0 ms "
+                                   "against 3.79 in 5.0") != std::string::npos,
+          "all on the GPU beside the MTP layer, both rounds measured and theirs faster: kept, opened again");
+    SetupSearch slower(load_setups(f, kVerified), f.ctx, {3.84, 3.79, 0, true});
+    check(walk(slower, {{fp8, quote(kFull, 6, 6, true)}, {fp8_mtp, quote(kFull, 5, 5, true)}}) == fp8_mtp &&
+              slower.opened() == 2 && slower.chosen() &&
+              slower.reason().find("block drafters left out: they cost the model nothing, 3.84 tokens a round in "
+                                   "6.0 ms against 3.79 in 5.0") != std::string::npos,
+          "all on the GPU beside the MTP layer, both rounds measured and theirs slower: left out");
+  }
+  SetupFacts lossier = facts();
+  lossier.block_drafters_offered = true;
+  {
+    // Weighed where they held everything and the same caches without them hold it too: a lossier setup holds them no
+    // better, and none is opened.
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 6, 6, true)}, {fp8_mtp, quote(kFull, 5, 5, true)},
+                   {nvfp4, quote(kFull, 4, 4, true)}, {nvfp4_mtp, quote(kFull, 3, 3, true)}}) == fp8_mtp &&
+              s.opened() == 2 && s.chosen(),
+          "left out beside the MTP layer where everything held with them and without: the search stops");
+  }
+  {
+    // Left out for room beside a measured MTP layer, the same caches without them holding everything: the search goes
+    // on (it stops there only where no setup keeps them), and a lossier setup that holds them is weighed by its rounds.
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 4, 4, true)}, {nvfp4_mtp, quote(kFull, 5, 5, true)}}) == nvfp4 &&
+              s.opened() == 5 && s.chosen() &&
+              s.reason().find("block drafters kept: they cost the model nothing, 3.84 tokens a round in 4.0 ms against "
+                              "3.79 in 5.0") != std::string::npos,
+          "short of room with them beside a measured MTP layer: a lossier setup holds them, their rounds pay there");
+  }
+  {
+    // The same caches without them do not load: with them they stand, and holding everything as the best so far they
+    // end the search as a setup weighed so would, though a lossier one would pay.
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
+    bool lossier_opened = false;
+    check(walk(s, {{fp8, quote(kFull, 6, 6, true)}, {nvfp4, quote(kFull, 4, 4, true)},
+                   {nvfp4_mtp, quote(kFull, 5, 5, true)}},
+               [&](const LoadSetup& setup) { lossier_opened = lossier_opened || setup.kv == kNvfp4; }) == fp8 &&
+              s.opened() == 3 && s.chosen() && !lossier_opened &&
+              s.reason().find("FP8 K/V, no block drafter left out: FP8 K/V, no block drafter does not fit") !=
+                  std::string::npos,
+          "beside the MTP layer, the caches without them not loading and with them holding everything: kept, the "
+          "search stops, NVFP4 never opened");
+  }
+  {
+    // Where no setup with them waits (weighed before), one without them that does not load ends nothing: the search
+    // goes on past it.
+    SetupSearch s(load_setups(lossier, kBoth), lossier.ctx);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {copy, quote(kFull, 6, 6, true)}}) == copy &&
+              s.opened() == 5 && s.chosen(),
+          "the lossier caches without them not loading, nothing with them waiting: the next setup holds them");
+  }
+  {
+    // FP8's caches without them do not load, and FP8 with them, standing, leaves K/V off the GPU: it ends nothing, and
+    // the search goes on to a lossier setup that holds them (beside a measured MTP layer, weighed by their rounds).
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)}, {nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 &&
+              s.opened() == 3 && s.chosen(),
+          "FP8 without them not loading, with them K/V off the GPU: no end there, NVFP4 with them taken");
+    SetupSearch beside(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
+    check(walk(beside, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)}, {nvfp4, quote(kFull, 10, 14, true)},
+                        {nvfp4_mtp, quote(kFull, 9, 13, true)}}) == nvfp4_mtp &&
+              beside.opened() == 4 && beside.chosen(),
+          "the same beside a measured MTP layer: the search goes on, and NVFP4's rounds leave them out");
+  }
+  {
+    // NVFP4's caches without them do not load, and NVFP4 with them, standing, holds everything but is not the best so
+    // far (FP8 without them is faster): it ends nothing, and the copy is quoted, its setup without them taken.
+    SetupSearch s(load_setups(lossier, kBoth), lossier.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {fp8_mtp, quote(kFull, 6, 6, false)},
+                   {nvfp4, quote(kFull, 8, 8, true)}, {copy, quote(kFull, 3, 3, true)},
+                   {copy_mtp, quote(kFull, 2, 2, true)}}) == copy_mtp &&
+              s.opened() == 6 && s.chosen(),
+          "NVFP4 without them not loading, with them holding everything but slower than the best: the search goes on "
+          "to the copy");
+  }
+  {
     SetupSearch s = search(f);
     check(*s.next() == fp8, "with them first");
     s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels for the drafter");
     check(*s.next() == fp8_mtp && s.take(quote(kFull, 8, 9, true)), "a format refused with them: tried without");
+    check(s.reason() == "FP8 K/V, no block drafter (262144 tokens, 8.0 ms a round at the start, 9.0 at the end); FP8 "
+                        "K/V left out: no FP8 kernels for the drafter",
+          "no MTP layer: the line says they were refused, not left out unopened");
   }
   // Draft trees nobody asked for beside them, which leave something off the GPU where the context ends: the same
   // caches with them in chains are quoted next.
@@ -431,6 +556,132 @@ void test_block_drafters() {
               s.reason().find("block drafters left out: with them 500 MiB more") != std::string::npos,
           "chains with them that do not load: the trees weighed against the caches without them");
   }
+  {
+    SetupSearch s(load_setups(with_trees, kVerified), with_trees.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{trees, quote(kFull, 4, 4, true)}, {fp8, quote(kFull, 4, 4, true)},
+                   {fp8_mtp, quote(kFull, 5, 5, true)}}) == trees &&
+              s.opened() == 3 && s.chosen(),
+          "trees with them holding everything beside the MTP layer: weighed against the caches without them, their "
+          "chains not opened");
+  }
+  {
+    SetupSearch s(load_setups(with_trees, kVerified), with_trees.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{trees, trees_off_at_end}, {fp8, quote(kFull, 4, 4, true)}, {fp8_mtp, quote(kFull, 5, 5, true)}}) ==
+                  fp8 &&
+              s.opened() == 4 && s.chosen() &&
+              s.reason().find("block drafters kept: they cost the model nothing, 3.84 tokens a round in 4.0 ms against "
+                              "3.79 in 5.0") != std::string::npos &&
+              s.reason().find("draft trees left out: with them 500 MiB more read over the link a round where the "
+                              "context ends") != std::string::npos,
+          "trees with them leaving something off the GPU beside the MTP layer: their chains, holding everything, "
+          "weighed against the caches without them and kept, opened again");
+  }
+}
+
+// Beside an MTP layer whose rounds with the block drafters or without them were not measured, no setup keeps them: none
+// with them is opened, and the search takes the setup, after as many opens, that the same load takes without them,
+// the line saying once why they were left out.
+void test_unmeasured_beside_mtp_layer() {
+  const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false},
+      copy_mtp{kCopy, false, false}, trees{kFp8, true};
+  using Machine = std::vector<std::pair<LoadSetup, SetupQuote>>;
+  SetupQuote split = quote(kFull, 10, 37, false);
+  split.kv_on_gpu = 57344;
+  struct Case {
+    std::string what;
+    Machine machine;                 // the setups with the block drafters and without them
+    std::optional<LoadSetup> taken;  // none: nothing loads
+    int opens = 0;
+    const std::vector<PrecisionRecord>* records = &kVerified;
+    bool trees = false;  // trees by default beside them (EAGLE-4's beside a gated delta net); the MTP layer's, none
+  };
+  const std::vector<Case> cases = {
+      {"with them 600 MiB more read at the end, without them all on the GPU, NVFP4 holding everything faster",
+       {{fp8, quote(kFull, 10, 14, false, 0, 600 * kMiB)}, {fp8_mtp, quote(kFull, 10, 12, true)},
+        {nvfp4, quote(kFull, 9, 10, true)}, {nvfp4_mtp, quote(kFull, 9, 10, true)}},
+       fp8_mtp, 1},
+      {"all on the GPU with them and without, NVFP4 faster",
+       {{fp8, quote(kFull, 6, 6, true)}, {fp8_mtp, quote(kFull, 5, 5, true)}, {nvfp4, quote(kFull, 4, 4, true)},
+        {nvfp4_mtp, quote(kFull, 3, 3, true)}},
+       fp8_mtp, 1},
+      {"K/V off the GPU without them, NVFP4 keeping it there",
+       {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 10, 40, false)}, {nvfp4, quote(kFull, 10, 13, true)},
+        {nvfp4_mtp, quote(kFull, 10, 14, true)}},
+       nvfp4_mtp, 2},
+      {"K/V off the GPU in either format, NVFP4 not 5% faster",
+       {{fp8_mtp, quote(kFull, 10, 40, false)}, {nvfp4_mtp, quote(kFull, 10, 39, false)}}, fp8_mtp, 3},
+      {"the caches without them do not load in FP8",
+       {{fp8, quote(kFull, 6, 6, true)}, {nvfp4_mtp, quote(kFull, 10, 14, true)}}, nvfp4_mtp, 2},
+      {"none of the caches without them loads", {{fp8, quote(kFull, 6, 6, true)}, {nvfp4, quote(kFull, 4, 4, true)}},
+       std::nullopt, 2},
+      {"the copy the fastest without them",
+       {{fp8_mtp, quote(kFull, 10, 160, false)}, {copy_mtp, split}, {nvfp4_mtp, quote(kFull, 10, 80, false)}},
+       copy_mtp, 3, &kBoth},
+      {"draft trees by default beside them, holding everything",
+       {{trees, quote(kFull, 4, 4, true)}, {fp8, quote(kFull, 5, 5, true)}, {fp8_mtp, quote(kFull, 6, 7, true)},
+        {nvfp4_mtp, quote(kFull, 3, 3, true)}},
+       fp8_mtp, 1, &kVerified, true},
+  };
+  for (const Case& c : cases)
+    for (const DraftTokens& tokens : {DraftTokens{0, 1, 0, true}, DraftTokens{0, 3.79, 0, true}}) {
+      SetupFacts offered = facts(), plain = facts();
+      offered.block_drafters_offered = true;
+      offered.draft_trees = c.trees;
+      SetupSearch with(load_setups(offered, *c.records), offered.ctx, tokens);
+      SetupSearch without(load_setups(plain, *c.records), plain.ctx);
+      // The load without them quotes each setup as this one quotes the same caches without them: the same model.
+      Machine own;
+      for (const auto& [setup, q] : c.machine)
+        if (!setup.block_drafters) own.push_back({{setup.kv, setup.draft_trees}, q});
+      bool drafted = false;
+      const LoadSetup a = walk(with, c.machine, [&](const LoadSetup& s) { drafted = drafted || s.block_drafters; });
+      LoadSetup b = walk(without, own);
+      b.block_drafters = false;
+      const std::string note = std::string("block drafters left out beside the MTP layer, not opened: ") +
+                               (tokens.without == 1 ? "the MTP layer's own rounds" : "the rounds with them") +
+                               " not measured on the model";
+      const std::string line = with.reason();
+      const size_t at = line.find(note);
+      const bool once = at != std::string::npos && line.find(note, at + 1) == std::string::npos;
+      check(!drafted && with.chosen() == c.taken.has_value() && without.chosen() == c.taken.has_value() &&
+                (!c.taken || (a == *c.taken && b == *c.taken && once)) && with.opened() == c.opens &&
+                without.opened() == c.opens,
+            c.what + " (the MTP layer's rounds " + (tokens.without == 1 ? "not measured" : "measured") +
+                "): none with them opened, the setup and the opens of the load without them" +
+                (c.taken ? ", the line saying once why" : ""));
+    }
+  // FP8 and NVFP4 K/V refused by the backend for their format (--backend-opt attention=head): binary16's fallback with
+  // the block drafters is not opened either, and the load goes as the load without them goes, binary16 holding
+  // everything or leaving K/V off the GPU, both lines ending on the same format left out.
+  const LoadSetup wide{{KvFormat::binary16, false}}, wide_mtp{{KvFormat::binary16, false}, false, false};
+  const std::string head_only = "the option attention=head reads binary16 K/V caches only (--kv 16)";
+  for (const bool holds : {true, false}) {
+    // Opens every setup next() gives: binary16 K/V quoted, any other format refused; the setup taken.
+    const auto walk_binary16 = [&](SetupSearch& search, bool* drafted) {
+      const SetupQuote q = holds ? quote(kFull, 12, 14, true) : quote(kFull, 12, 40, false);
+      while (const LoadSetup* s = search.next()) {
+        const LoadSetup setup = *s;
+        if (drafted) *drafted = *drafted || setup.block_drafters;
+        if (setup.kv.format != KvFormat::binary16) search.refuse(SetupSearch::Refusal::kFormat, head_only);
+        else if (search.take(q)) return setup;
+      }
+      return LoadSetup{};
+    };
+    SetupFacts offered = facts();
+    offered.block_drafters_offered = true;
+    SetupSearch with(load_setups(offered, kBoth), offered.ctx, {0, 1, 0, true});
+    SetupSearch without(load_setups(facts(), kBoth), kFull);
+    bool drafted = false;
+    const LoadSetup taken = walk_binary16(with, &drafted), own = walk_binary16(without, nullptr);
+    const std::string left_out = std::string(holds ? "; FP8" : "; NVFP4") + " K/V left out: " + head_only;
+    check(!drafted && with.chosen() && taken == wide_mtp && own == wide && with.opened() == (holds ? 2 : 4) &&
+              without.opened() == with.opened() && with.reason().ends_with(left_out) &&
+              without.reason().ends_with(left_out),
+          std::string("FP8 and NVFP4 refused by their format, binary16 ") +
+              (holds ? "holding everything" : "leaving K/V off the GPU") +
+              ": none with them opened, binary16 taken after the opens of the load without them, the same format "
+              "left out");
+  }
 }
 
 // Beside the block drafters, the MTP layer stays where the rounds of the two, measured on the model, give more tokens a
@@ -442,37 +693,58 @@ void test_mtp_layer() {
   f.kv_given = true;
   f.block_drafters_offered = true;
   f.mtp_layer_offered = true;
-  const DraftTokens tokens{4.2, 3.8, 3.9};
+  const DraftTokens tokens{4.2, 3.8, 3.9, true};
   const auto search = [&](DraftTokens t) { return SetupSearch(load_setups(f, kVerified), f.ctx, t); };
+  // Holding everything, the setup kept of the two is weighed against the MTP layer alone too (test_block_drafters):
+  // here its rounds pay against those.
   {
     SetupSearch s = search(tokens);
     check(walk(s, {{every, quote(kFull, 5.6, 5.8, false, 1880 * kMiB)}, {alone, quote(kFull, 4.4, 4.4, true)},
-                   {mtp, quote(kFull, 4.2, 4.2, true)}}) == alone &&
-              s.opened() == 2 && s.chosen() &&
+                   {mtp, quote(kFull, 5, 5, true)}}) == alone &&
+              s.opened() == 4 && s.chosen() &&
               s.reason().find("FP8 K/V, no MTP layer (262144 tokens, 4.4 ms a round at the start, 4.4 at the end), MTP "
                               "layer left out beside the block drafters: with it 4.20 tokens a round in 5.7 ms against "
-                              "3.90 in 4.4") != std::string::npos,
-          "the MTP layer pushes weights off the GPU and its rounds do not pay: left out, two opens");
+                              "3.90 in 4.4, block drafters kept: they cost the model nothing, 3.90 tokens a round in "
+                              "4.4 ms against 3.80 in 5.0") != std::string::npos,
+          "the MTP layer pushes weights off the GPU and its rounds do not pay: left out");
   }
   {
-    SetupSearch s = search({4.6, 3.8, 3.9});
-    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}, {alone, quote(kFull, 4.4, 4.4, true)}}) == every &&
-              s.opened() == 3 && s.chosen() &&
+    SetupSearch s = search({4.6, 3.8, 3.9, true});
+    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}, {alone, quote(kFull, 4.4, 4.4, true)},
+                   {mtp, quote(kFull, 5, 5, true)}}) == every &&
+              s.opened() == 4 && s.chosen() &&
               s.reason().find("MTP layer kept beside the block drafters: 4.60 tokens a round in 4.8 ms against 3.90 in "
                               "4.4") != std::string::npos,
           "rounds with the MTP layer that pay for it: kept, opened again");
   }
   {
     SetupSearch s = search(tokens);
-    check(walk(s, {{every, quote(kFull, 4.7, 4.7, true)}, {alone, quote(kFull, 4.4, 4.4, true)}}) == alone,
+    check(walk(s, {{every, quote(kFull, 4.7, 4.7, true)}, {alone, quote(kFull, 4.4, 4.4, true)},
+                   {mtp, quote(kFull, 5, 5, true)}}) == alone,
           "as many tokens a second: the fewer drafters");
   }
   {
     SetupSearch s = search(tokens);
-    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}}) == every && s.chosen() && s.opened() == 3 &&
+    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}, {mtp, quote(kFull, 5.5, 5.5, true)}}) == every &&
+              s.chosen() && s.opened() == 4 &&
               s.reason().find("FP8 K/V, no MTP layer left out: FP8 K/V, no MTP layer does not fit") !=
                   std::string::npos,
           "the model without the MTP layer does not open: it stays");
+  }
+  {
+    // Neither the caches without the MTP layer nor those without the block drafters load: the setup with both stands,
+    // and holding everything as the best so far it ends the search, though a lossier one would pay.
+    SetupFacts lossier = f;
+    lossier.kv_given = false;
+    const LoadSetup every4{kNvfp4}, alone4{kNvfp4, false, true, false}, mtp4{kNvfp4, false, false};
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, tokens);
+    bool lossier_opened = false;
+    check(walk(s, {{every, quote(kFull, 4.8, 4.8, true)}, {every4, quote(kFull, 3, 3, true)},
+                   {alone4, quote(kFull, 3, 3, true)}, {mtp4, quote(kFull, 3, 3, true)}},
+               [&](const LoadSetup& setup) { lossier_opened = lossier_opened || setup.kv == kNvfp4; }) == every &&
+              s.opened() == 4 && s.chosen() && !lossier_opened,
+          "the models without the MTP layer and without the block drafters do not open: every drafter stays, the "
+          "search stops");
   }
   {
     SetupSearch s = search(tokens);
@@ -501,11 +773,11 @@ void test_mtp_layer() {
           "a format refused with the block drafters: refused without the MTP layer too");
   }
   {
-    SetupSearch s = search({4, 3.8, 3.9});
+    SetupSearch s = search({4, 3.8, 3.9, true});
     check(*s.next() == alone, "records of the two within 5% of the block drafters' alone: their twin first");
   }
   {
-    SetupSearch s = search({4, 3.8, 3.9});
+    SetupSearch s = search({4, 3.8, 3.9, true});
     check(walk(s, {{every, quote(kFull, 4.4, 4.4, true)}, {alone, quote(kFull, 4.4, 4.4, false, 1880 * kMiB)},
                    {mtp, quote(kFull, 5.5, 5.5, false, 1880 * kMiB)}}) == alone &&
               s.opened() == 3 && s.chosen() &&
@@ -515,11 +787,29 @@ void test_mtp_layer() {
           "rounds of the two that cannot pay: never opened, three opens as without the MTP layer");
   }
   {
+    // Qwen4-35B-A3B's records: the two never opened, the block drafters alone stay beside the MTP layer only for more
+    // than 5% more tokens a second than the MTP layer's alone, where their context is not shorter by more than 5%.
+    const DraftTokens qwen4{3.99, 3.79, 3.84, true};
+    SetupSearch near = search(qwen4);
+    check(walk(near, {{alone, quote(kFull, 4.4, 4.4, true)}, {mtp, quote(kFull, 4.5, 4.5, true)}}) == mtp &&
+              near.opened() == 2 && near.chosen() &&
+              near.reason().find("block drafters left out: they cost the model nothing, 3.84 tokens a round in 4.4 ms "
+                                 "against 3.79 in 4.5") != std::string::npos,
+          "the block drafters alone 3.6% more tokens a second than the MTP layer alone: left out");
+    SetupSearch shorter = search(qwen4);
+    check(walk(shorter, {{alone, quote(255000, 4, 4, true)}, {mtp, quote(kFull, 4.5, 4.5, true)}}) == alone &&
+              shorter.opened() == 3 && shorter.chosen() &&
+              shorter.reason().find("FP8 K/V, no MTP layer (255000 tokens") != std::string::npos &&
+              shorter.reason().find("block drafters kept: they cost the model nothing, 3.84 tokens a round in 4.0 ms "
+                                    "against 3.79 in 4.5") != std::string::npos,
+          "the block drafters alone holding a context 2.7% shorter, their rounds paying: kept, opened again");
+  }
+  {
     // The engine's models through that walk (SetupModels): each setup opened swaps in the model with its drafters, the
     // others wait in their places, and the load ends holding the block drafters alone (it logs the MTP layer left out).
     using Models = SetupModels<std::unique_ptr<std::string>>;
     const auto model = [](const char* drafters) { return std::make_unique<std::string>(drafters); };
-    SetupSearch s = search({4, 3.8, 3.9});
+    SetupSearch s = search({4, 3.8, 3.9, true});
     auto held = model("mtp+dflash2");
     Models models(model("mtp"), model("dflash2"));
     std::string opened;
@@ -545,6 +835,33 @@ void test_mtp_layer() {
   }
 }
 
+// A load's rounds from the records: the MTP layer's kept wherever they were measured, and whether the model drafts with
+// it without the block drafters, its rounds measured or not.
+void test_offered_draft_tokens() {
+  const ModelShape qwen4{"qwen4exp", 2048}, muse{"muse-glimmer", 6656}, qwen38{"qwen35", 5120};
+  const auto same = [](DraftTokens t, double with, double without, double alone, bool mtp_layer) {
+    return t.with == with && t.without == without && t.alone == alone && t.mtp_layer == mtp_layer;
+  };
+  check(same(offered_draft_tokens(qwen4, "mtp+dflash2", "mtp", "dflash2"), 3.99, 3.79, 3.84, true),
+        "Qwen4-35B-A3B with DFlash2: the rounds of the two, of the MTP layer alone and of DFlash2 alone");
+  check(same(offered_draft_tokens(qwen4, "mtp+dspark", "mtp", "dspark"), 0, 3.79, 0, true),
+        "Qwen4-35B-A3B with a drafter not measured on it: the MTP layer's rounds all the same");
+  check(same(offered_draft_tokens(muse, "dflash2", "", "dflash2"), 3.28, 1, 0, false),
+        "Muse Glimmer with DFlash2: no MTP layer, a token a round without it");
+  check(same(offered_draft_tokens(qwen38, "mtp+dflash2", "mtp", "dflash2"), 0, 1, 0, true),
+        "Qwen3.8 with DFlash2: an MTP layer whose rounds were not measured drafts all the same");
+  const std::vector<DraftRecord> with_both = {{kModel, "mtp+dflash2", 4.2, "code"}};
+  check(same(offered_draft_tokens(kModel, "mtp+dflash2", "mtp", "dflash2", with_both), 0, 1, 0, true),
+        "the rounds with them measured, the MTP layer's not: nothing to weigh them against");
+  const std::vector<DraftRecord> each_alone = {{kModel, "mtp", 3.79, "code"}, {kModel, "dflash2", 3.84, "code"}};
+  check(same(offered_draft_tokens(kModel, "mtp+dflash2", "mtp", "dflash2", each_alone), 0, 3.79, 0, true),
+        "each alone measured, not the two together: the MTP layer's rounds, and not the block drafters' alone (no "
+        "setup with them is weighed)");
+  const std::vector<DraftRecord> blocks_alone = {{kModel, "dflash2", 3.0, "code"}};
+  check(same(offered_draft_tokens(kModel, "mtp+dflash2", "mtp", "dflash2", blocks_alone), 0, 1, 0, true),
+        "the block drafters' alone measured, the MTP layer's not: not taken");
+}
+
 // The records are kept under the architecture a file opens as, the name the engine looks them up by: Qwen4-35B-A3B's
 // rounds hold for its GGUF, whose general.architecture llama.cpp's converter writes as qwen4moe.
 void test_record_names() {
@@ -567,7 +884,9 @@ int main() {
   test_setups();
   test_search();
   test_block_drafters();
+  test_unmeasured_beside_mtp_layer();
   test_mtp_layer();
+  test_offered_draft_tokens();
   test_record_names();
   return flyx::test::finish("auto_config_test");
 }

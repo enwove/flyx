@@ -38,8 +38,9 @@ struct ModelOptions {
   // the file says (finer), other weights as the file has it; with "nvfp4/bf16" NVFP4 ones, which the backend refuses.
   bool fp4_inputs = true;
   bool vision = true;       // false: skip loading any vision encoder / mmproj companion (--no-vision)
-  // false: none named (drafter ""), the model drafts without its block drafters (DFlash2, DSpark ...: --auto leaves
-  // them out where they cost the model room on the GPU), with its MTP layer where it has one
+  // false: none named (drafter ""), the model drafts without its block drafters (DFlash2, DSpark ...: --auto on CUDA
+  // keeps them only where they cost the model no room on the GPU and it has no MTP layer, or where their measured
+  // rounds pay for them; a host backend keeps them all), with its MTP layer where it has one
   bool block_drafters = true;
 };
 

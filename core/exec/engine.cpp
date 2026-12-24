@@ -1177,9 +1177,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     }
   }
   // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
-  // they cost the model nothing on the GPU, or where their rounds as measured on the model (plan::draft_records) give
-  // more tokens a second, against the model without them, which drafts with its MTP layer alone where it has one.
-  // other_model: the model without them.
+  // the model drafts nothing without them and they cost it nothing on the GPU, or where the rounds of both, as measured
+  // on the model (plan::draft_records), give more tokens a second with them (plan::SetupSearch).  other_model: the
+  // model without them, which drafts with its MTP layer alone where it has one.
   const auto block_drafters_of = [](const interfaces::Model& m) {
     std::string names;
     for (int d = 0; d < m.drafters(); ++d)
@@ -1214,23 +1214,20 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
                                            model_->draft_trees_by_default() && !strata);
   facts.block_drafters_offered = other_model != nullptr;
-  plan::DraftTokens draft_tokens;  // both measured, or neither counts
+  plan::DraftTokens draft_tokens;
   std::unique_ptr<interfaces::Model> alone_model;  // the block drafters without the MTP layer beside them
   if (other_model) {
-    const double with = plan::draft_tokens(facts.model, model_->drafter());
-    const double without = plan::draft_tokens(facts.model, other_model->drafters() > 0 ? other_model->drafter() : "");
-    if (with > 0 && without > 0) draft_tokens = {with, without};
+    const std::string blocks = block_drafters_of(*model_);
+    draft_tokens = plan::offered_draft_tokens(facts.model, model_->drafter(),
+                                              other_model->drafters() > 0 ? other_model->drafter() : "", blocks);
     // Beside an MTP layer, the block drafters alone where their rounds were measured too: the model opened as
     // --drafter names them.
-    const std::string blocks = block_drafters_of(*model_);
-    if (draft_tokens.with > 0 && other_model->drafters() > 0 && plan::draft_tokens(facts.model, blocks) > 0) {
+    if (draft_tokens.alone > 0) {
       interfaces::ModelOptions alone = mo;
       alone.drafter = blocks;
       std::string why;
-      if (auto m = interfaces::open_model(file_, alone, &why); m && m->model_tree()) {
-        draft_tokens.alone = plan::draft_tokens(facts.model, m->drafter());
-        alone_model = std::move(m);
-      }
+      if (auto m = interfaces::open_model(file_, alone, &why); m && m->model_tree()) alone_model = std::move(m);
+      else draft_tokens.alone = 0;
     }
   }
   facts.mtp_layer_offered = alone_model != nullptr;
@@ -1319,7 +1316,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
               "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
   if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
-    log::info("flyx: drafter %s left out: it costs the model room on the GPU (naming it with --drafter keeps it)",
+    log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
               block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
   if (loaded && setup_models.in() == plan::SetupDrafters::kNoMtpLayer)
     log::info("flyx: MTP layer left out beside drafter %s: its rounds do not pay for the room it costs the model on the "
