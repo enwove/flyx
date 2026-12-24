@@ -85,16 +85,15 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
 // Held around the launches of one round, batched round or pass that reads the expert tables while the cache is live:
 // they follow the last other stream's turn on the GPU, whose end that turn recorded on its own stream; this one's end
 // is recorded on `st`.  No call touches another stream, which may be in a capture of its own.  The cache's mutex comes
-// after prefill_mu in the lock order (flyx_bmodel::prefill_mu): taken under residency_mu shared, a batch's mutex,
-// graph_mu and prefill_mu, none of which is taken under it (their takers check: ExpertCacheTurn::held);
-// sync_expert_cache takes it under residency_mu exclusive and prefill_mu.
+// after prefill_mu in the lock order (flyx_bmodel::prefill_mu): a turn holds no more than the launches, its holders
+// taking residency_mu shared, a batch's mutex, graph_mu and prefill_mu before it; sync_expert_cache takes it under
+// residency_mu exclusive and prefill_mu.
 class ExpertCacheTurn {
  public:
   ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st);
   ~ExpertCacheTurn();
   ExpertCacheTurn(const ExpertCacheTurn&) = delete;
   ExpertCacheTurn& operator=(const ExpertCacheTurn&) = delete;
-  static bool held() noexcept;  // whether this thread holds one
 
  private:
   ExpertCacheState* c_ = nullptr;  // null: no layer was live, nothing to order

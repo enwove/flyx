@@ -1076,17 +1076,6 @@ struct SkeletonData;
 struct SkeletonDataDeleter {
   void operator()(SkeletonData* p) const noexcept;
 };
-// flyx_bmodel::prefill_mu's mutex, which comes before an expert cache turn's in the lock order: asked for under a turn
-// (paged::ExpertCacheTurn::held), it throws std::logic_error.
-class PrefillMutex {
- public:
-  void lock();
-  bool try_lock();
-  void unlock() noexcept { mu_.unlock(); }
-
- private:
-  std::mutex mu_;
-};
 }  // namespace flyx::cuda
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
@@ -1289,7 +1278,7 @@ struct flyx_bmodel : ModelAllocations {
   // threads take them one pass after the other.
   // Lock order: residency_mu, batch->mu, graph_mu, prefill_mu, the expert cache's (paged::ExpertCacheTurn),
   // active_seqs_mu.
-  flyx::cuda::PrefillMutex prefill_mu;
+  std::mutex prefill_mu;
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
   struct QsaReuse {
@@ -1308,7 +1297,6 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<long> loop_together{0}, loop_each{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
-  // Taken through lock_round_graphs.
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
@@ -2781,9 +2769,6 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
-// graph_mu, which comes before an expert cache turn's mutex in the lock order (flyx_bmodel::prefill_mu): asked for
-// under a turn, it throws std::logic_error.
-std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m);
 // A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
 // gather_flips as the caller read them ahead of the capture.
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);

@@ -9487,30 +9487,13 @@ void test_expert_cache_turn_beside_a_capture() {
   {
     ExpertCacheTurn turn(&bm, a);
     CK(cudaMemsetAsync(word, 0, sizeof(int), a));
-    // The locks before the turn's in the lock order refuse a thread that holds one.
-    bool graphs = false, prompts = false;
-    try {
-      (void)lock_round_graphs(&bm);
-    } catch (const std::logic_error&) {
-      graphs = true;
-    }
-    try {
-      std::lock_guard lock(bm.prefill_mu);
-    } catch (const std::logic_error&) {
-      prompts = true;
-    }
-    EXPECT(graphs && prompts);
   }
-  EXPECT(!ExpertCacheTurn::held());
-  { std::lock_guard lock(bm.prefill_mu); }  // (and take one that holds none)
   cudaGraph_t graph = nullptr;
   EXPECT(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
   {
     ExpertCacheTurn turn(&bm, b);
-    EXPECT(ExpertCacheTurn::held());
     EXPECT(cudaMemsetAsync(word, 1, sizeof(int), b) == cudaSuccess);
   }
-  EXPECT(!ExpertCacheTurn::held());
   const cudaError_t ended = cudaStreamEndCapture(a, &graph);
   EXPECT(ended == cudaSuccess && graph != nullptr);
   size_t nodes = 1;

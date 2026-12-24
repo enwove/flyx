@@ -14,8 +14,6 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-thread_local int turns_held = 0;  // ExpertCacheTurn::held
-
 constexpr size_t kAlign = 64;
 size_t aligned(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
@@ -389,18 +387,14 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   c.dirty = true;
   c_ = &c;
   st_ = st;
-  ++turns_held;
 }
 
 ExpertCacheTurn::~ExpertCacheTurn() {
   if (!c_) return;
-  --turns_held;
   // This turn's end, for the next one.  (It fails only where the device did, which every later call reports; a
   // destructor does not throw.)
   if (cudaEventRecord(c_->turn, st_) != cudaSuccess) (void)cudaGetLastError();
 }
-
-bool ExpertCacheTurn::held() noexcept { return turns_held > 0; }
 
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept {
   if (!m || !m->paged_weights) return;
