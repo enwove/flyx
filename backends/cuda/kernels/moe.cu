@@ -158,15 +158,20 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
   }
 }
 
-// counts[e] += n, saturating at UINT_MAX (the same result as n saturating increments).
-__device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
-  unsigned old = atomicAdd(count, 0u);
+// *count += n, saturating at UINT_MAX (the same result as n saturating increments), from `old`, what *count held when
+// last read: one exchange where nothing changed it since.
+__device__ __forceinline__ void saturating_add_from(uint32_t* count, uint32_t n, unsigned old) {
   while (old != UINT_MAX) {
     const unsigned next = old > UINT_MAX - n ? UINT_MAX : old + n;
     const unsigned prior = atomicCAS(count, old, next);
     if (prior == old) break;
     old = prior;
   }
+}
+
+// counts[e] += n, saturating at UINT_MAX (the same result as n saturating increments).
+__device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
+  saturating_add_from(count, n, atomicAdd(count, 0u));
 }
 
 // Fast 1-pass routing for E <= 512 (1..16 warps, 1 thread per expert): exact register bitonic sort per warp
@@ -311,19 +316,67 @@ __global__ void __launch_bounds__(512)
   }
 }
 
+// A routing score's key: the larger score the larger key, scores score_better finds equal one key (-0's that of +0).
+// Never a NaN's: the routers' scores are fmaxf(score, -inf), which maps a NaN to -inf.
+__device__ __forceinline__ unsigned score_key(float v) {
+  const unsigned b = __float_as_uint(v) == 0x80000000u ? 0u : __float_as_uint(v);
+  return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Entries A and B in score_better's order of the scores the keys stand for: the larger key first, of equal keys the
+// lower id.
+template <int A, int B>
+__device__ __forceinline__ void order_best_first(unsigned (&key)[8], int (&id)[8], float (&v)[8]) {
+  if (key[B] > key[A] || (key[B] == key[A] && id[B] < id[A])) {
+    const unsigned k = key[A];
+    key[A] = key[B];
+    key[B] = k;
+    const int i = id[A];
+    id[A] = id[B];
+    id[B] = i;
+    const float x = v[A];
+    v[A] = v[B];
+    v[B] = x;
+  }
+}
+
+// A lane's eight entries best first (order_best_first's order), Batcher's odd-even merge network of 19 exchanges.
+__device__ __forceinline__ void sort8_best_first(unsigned (&key)[8], int (&id)[8], float (&v)[8]) {
+  order_best_first<0, 1>(key, id, v);
+  order_best_first<2, 3>(key, id, v);
+  order_best_first<4, 5>(key, id, v);
+  order_best_first<6, 7>(key, id, v);
+  order_best_first<0, 2>(key, id, v);
+  order_best_first<1, 3>(key, id, v);
+  order_best_first<4, 6>(key, id, v);
+  order_best_first<5, 7>(key, id, v);
+  order_best_first<1, 2>(key, id, v);
+  order_best_first<5, 6>(key, id, v);
+  order_best_first<0, 4>(key, id, v);
+  order_best_first<1, 5>(key, id, v);
+  order_best_first<2, 6>(key, id, v);
+  order_best_first<3, 7>(key, id, v);
+  order_best_first<2, 4>(key, id, v);
+  order_best_first<3, 5>(key, id, v);
+  order_best_first<1, 2>(key, id, v);
+  order_best_first<3, 4>(key, id, v);
+  order_best_first<5, 6>(key, id, v);
+}
+
 // Single-warp top-k routing for 1 <= E <= 256, 1 <= top_k <= 16 (8 experts per lane in registers, zero __syncthreads):
 // matches k_moe_route's 128-thread strided accumulation and 4-warp block_sum order `(w0 + w2) + (w1 + w3)` bit-for-bit.
 // When GROUP is true, also records each pair's expert into shared memory (s_eidx, cnt) for fused task grouping.
+// route_counts (or null): each pair's expert's count one up, saturating, from seen[e], what the count held when read.
 template <bool GROUP>
 __device__ __forceinline__ void route_warp256(const float* logits, const float* __restrict__ bias, int r, int E,
                                               int top_k, int gating_sigmoid, int norm_weights, float norm_eps,
                                               float route_scale, int* __restrict__ idx_out, float* __restrict__ w_out,
-                                              uint32_t* __restrict__ route_counts, int* cnt, int* s_eidx,
-                                              const float* __restrict__ expert_scale) {
+                                              uint32_t* __restrict__ route_counts, const unsigned* seen, int* cnt,
+                                              int* s_eidx, const float* __restrict__ expert_scale) {
   constexpr int kNone = 0x7fffffff;
   const int lane = threadIdx.x & 31;
   const float* lr = logits + size_t(r) * E;
-  float raw[8], prob[8], sel[8];
+  float raw[8], prob[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const int e = lane + 32 * j;
@@ -351,46 +404,38 @@ __device__ __forceinline__ void route_warp256(const float* logits, const float* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) prob[j] = (lane + 32 * j < E) ? (ex[j] * inv_z) : 0.f;
   }
-  unsigned avail = 0u;
+  // The top_k best in score_better's order: each lane's experts sorted best first once, then for each rank the best of
+  // the lanes' first ones, the largest score_key and among its equals the lowest id (two warp reductions), whose lane
+  // moves on to its next.  An expert past E keys 0, below every expert's score (-inf's key is 0x007fffff), so the
+  // top_k <= E best are experts.
+  unsigned key[8];
+  int id[8];
+  float pr[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const int e = lane + 32 * j;
-    if (e < E) {
-      sel[j] = fmaxf(prob[j] + (bias ? bias[e] : 0.f), -INFINITY);
-      avail |= (1u << j);
-    } else {
-      sel[j] = -INFINITY;
-    }
+    key[j] = e < E ? score_key(fmaxf(prob[j] + (bias ? bias[e] : 0.f), -INFINITY)) : 0u;
+    id[j] = e;
+    pr[j] = prob[j];
   }
+  sort8_best_first(key, id, pr);
   float sum_w = 0.f, my_w = 0.f;
   int my_i = 0;
   for (int k = 0; k < top_k; ++k) {
-    float bv = -INFINITY, bp = 0.f;
-    int bid = kNone, bj = -1;
+    const unsigned best = __reduce_max_sync(0xffffffffu, key[0]);
+    const int wid = int(__reduce_min_sync(0xffffffffu, key[0] == best ? unsigned(id[0]) : unsigned(kNone)));
+    const int from = wid & 31;  // expert e is lane e % 32's
+    const float wp = __shfl_sync(0xffffffffu, pr[0], from);
+    if (lane == from) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int e = lane + 32 * j;
-      if ((avail & (1u << j)) && score_better(sel[j], e, bv, bid)) {
-        bv = sel[j];
-        bid = e;
-        bp = prob[j];
-        bj = j;
+      for (int j = 0; j < 7; ++j) {
+        key[j] = key[j + 1];
+        id[j] = id[j + 1];
+        pr[j] = pr[j + 1];
       }
+      key[7] = 0u;
+      id[7] = kNone;
     }
-    float wv = bv, wp = bp;
-    int wid = bid;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
-      const int oid = __shfl_xor_sync(0xffffffffu, wid, o);
-      const float op = __shfl_xor_sync(0xffffffffu, wp, o);
-      if (score_better(ov, oid, wv, wid)) {
-        wv = ov;
-        wid = oid;
-        wp = op;
-      }
-    }
-    if (bid == wid && bj >= 0) avail &= ~(1u << bj);
     sum_w += wp;
     if (lane == k) {
       my_i = wid;
@@ -402,7 +447,7 @@ __device__ __forceinline__ void route_warp256(const float* logits, const float* 
     const int pid = r * top_k + lane;
     idx_out[pid] = my_i;
     w_out[pid] = routed_weight(my_w, norm, expert_scale, my_i);
-    if (route_counts && unsigned(my_i) < unsigned(E)) saturating_add(route_counts + my_i, 1u);
+    if (route_counts && unsigned(my_i) < unsigned(E)) saturating_add_from(route_counts + my_i, 1u, seen[my_i]);
     if constexpr (GROUP) {
       s_eidx[pid] = my_i;
       atomicAdd(&cnt[my_i], 1);
@@ -415,10 +460,14 @@ __global__ void __launch_bounds__(32)
                         int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
                         float* __restrict__ w_out, uint32_t* __restrict__ route_counts,
                         const float* __restrict__ expert_scale) {
+  __shared__ unsigned seen[256];  // the experts' counts, read while the router runs
   pdl_trigger();
+  if (route_counts)
+    for (int e = threadIdx.x; e < E; e += 32) seen[e] = __ldcg(route_counts + e);
+  __syncwarp();
   pdl_wait();
   route_warp256<false>(logits, bias, int(blockIdx.x), E, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale,
-                       idx_out, w_out, route_counts, nullptr, nullptr, expert_scale);
+                       idx_out, w_out, route_counts, seen, nullptr, nullptr, expert_scale);
 }
 
 // k_moe_route's choice for one row of E <= 32 experts, lane e holding expert e's logit (every lane of the warp calls
@@ -1235,9 +1284,11 @@ __global__ void __launch_bounds__(kGroupThreads)
 }
 
 // Single-CTA fused top-k routing + saturating histogram + compacted task grouping for decode rounds
-// (2 <= rows <= 16, 1 <= E <= 256, 1 <= top_k <= 16).  Zeros shared cnt[] ahead of pdl_wait() to overlap with
-// the router GEMM, routes all `rows` warps concurrently in registers, and emits tasks + pairs without a global
-// round-trip on idx_out.
+// (2 <= rows <= 16, 1 <= E <= 256, 1 <= top_k <= 16).  Zeros shared cnt[] and reads the experts' counts ahead of
+// pdl_wait() to overlap with the router GEMM, routes all `rows` warps concurrently in registers, then adds each
+// expert's pairs to its count at once (the same count as that many saturating increments) in one exchange from the
+// count it read, another only where a launch beside it changed the count since, and emits tasks + pairs while the
+// exchange is in flight, without a global round-trip on idx_out.
 template <int Threads>
 __global__ void __launch_bounds__(Threads)
     k_moe_route_group_256(const float* logits, const float* __restrict__ bias, int rows, int E, int top_k,
@@ -1250,20 +1301,26 @@ __global__ void __launch_bounds__(Threads)
   __shared__ int s_eidx[256];
   const int tid = threadIdx.x, warp = tid >> 5;
   for (int e = tid; e < E; e += Threads) cnt[e] = 0;
+  uint32_t* const count = route_counts && tid < E ? route_counts + tid : nullptr;  // thread e's: expert e's
+  const unsigned seen = count ? __ldcg(count) : 0u;
   __syncthreads();
   pdl_wait();
   pdl_trigger();
   if (warp < rows) {
     route_warp256<true>(logits, bias, warp, E, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out,
-                        w_out, route_counts, cnt, s_eidx, expert_scale);
+                        w_out, nullptr, nullptr, cnt, s_eidx, expert_scale);
   }
   __syncthreads();
+  const unsigned took = count ? unsigned(cnt[tid]) : 0u;
+  unsigned prior = seen;
+  if (took && seen != UINT_MAX) prior = atomicCAS(count, seen, seen > UINT_MAX - took ? UINT_MAX : seen + took);
   emit_moe_tasks<Threads>(cnt, cur, E, bm, tasks, n_tasks);
   const int M = rows * top_k;
   for (int i = tid; i < M; i += Threads) {
     const int e = s_eidx[i];
     pairs[atomicAdd(&cur[e], 1)] = i;
   }
+  if (took && prior != seen) saturating_add_from(count, took, prior);
 }
 
 // The same grouping by a plan of more than one class (MoeTaskPlan: gpt-oss's bf16 expert passes): each expert's tiles
