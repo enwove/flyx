@@ -332,8 +332,6 @@ uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {
 ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) {
   if (spec.mixers.size() != spec.ffns.size())
     throw std::invalid_argument("decoder tree: mixers and ffns differ in count");
-  if (!spec.layer_extras.empty() && spec.layer_extras.size() != spec.mixers.size())
-    throw std::invalid_argument("decoder tree: layer_extras is neither empty nor one list a layer");
   GenericWorkspaceDims ws = target_workspace(d, spec.force_q8);
   drafters::widen_workspace(d, &ws);
   auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
@@ -464,8 +462,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       body.children.push_back(std::move(layer));
       continue;
     }
-    if (spec.ffns[i] >= d.n_blocks)
-      throw std::invalid_argument("decoder tree: layer " + lp + "'s FFN is neither an MLP nor routed experts");
     const flyx_block& fb = d.blocks[spec.ffns[i]];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;

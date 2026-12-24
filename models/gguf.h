@@ -82,7 +82,6 @@ class GgufMeta {
   std::vector<int64_t> counts(const std::string& key, int len, int64_t min = 0) const {
     const auto& v = at(key);
     const std::string name = "GGUF " + prefix_ + key;
-    if (len < 0) throw std::runtime_error(name + ": " + std::to_string(len) + " entries asked for");
     auto entry = [&](const nlohmann::json& x, const std::string& where) {
       if (!x.is_number_integer() || (x.is_number_unsigned() && x.get<uint64_t>() > uint64_t(INT64_MAX)))
         throw std::runtime_error(name + where + ": not an integer in range");

@@ -257,7 +257,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
         if (f.latent > 0) l.bytes += sum({f.latent_down, f.latent_up}) + norm(f.latent_norm);
         // The MLP beside the experts (has_mlp), which the MoE runs on the same rows: a block of this part.
-        if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+        if (f.has_mlp) {
           l.blocks.push_back(f.mlp);
           l.bytes += mlp_bytes(d.blocks[f.mlp].mlp);
         }

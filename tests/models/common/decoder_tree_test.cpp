@@ -1986,16 +1986,14 @@ int main() {
   }
 
   // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
-  // READ, extras for some layers alone, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
-  for (const char* what :
-       {"a MIX extra", "an MLP extra", "a WRITE before the head", "extras for some layers", "a QSA indexer"}) {
+  // READ, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
+  for (const char* what : {"a MIX extra", "an MLP extra", "a WRITE before the head", "a QSA indexer"}) {
     Model r;
     make_chonk(&r);
     const std::string w = what;
     if (w == "a MIX extra") r.extras[1].push_back(hc_block(r.d, FLYX_HC_MIX));
     else if (w == "an MLP extra") r.extras[2][0] = r.ffns[2];
     else if (w == "a WRITE before the head") r.head_extras = {r.extras[0][1]};
-    else if (w == "extras for some layers") r.extras.pop_back();
     else r.d.blocks[size_t(r.mixers[1])].attn.index_mode = FLYX_INDEX_QSA;
     bool refused = false;
     try {

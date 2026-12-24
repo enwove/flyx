@@ -71,9 +71,8 @@ struct DecoderTreeSpec {
 // 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
 interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
 
-// Throws std::invalid_argument where mixers and ffns differ in length, layer_extras is neither empty nor one list a
-// layer, or a block is of another kind than its place takes (an extra that is no wide residual's READ or WRITE, a head
-// extra that is no READ).
+// Throws std::invalid_argument where mixers and ffns differ in length, or a block is of another kind than its place
+// takes (an extra that is no wide residual's READ or WRITE, a head extra that is no READ).
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
 
 // A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its

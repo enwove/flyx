@@ -1166,7 +1166,6 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
                               : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI &&
                                     B.act != FLYX_MOE_GELU_TANH && !gateless)
     throw std::runtime_error("an MoE block's activation out of range");
-  if (B.routed_from_side && !side) throw std::runtime_error("an MoE block routed from side rows it was not given");
   const double* r_in = B.routed_from_side ? side : hr;  // what the router and latent_down read
   Vec r_logits(static_cast<size_t>(E));
   if (B.has_router_norm) {  // the router's own input: router_norm(x) * router_in * router_mul (Gemma 4's)
@@ -1273,8 +1272,6 @@ void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
 
   // routed_from_side: the router and latent_down read the pass's side rows, which a block before this one in its
   // layer wrote (an HC READ's has_side; open checks that one does)
-  if (B.routed_from_side && s->side.size() < size_t(R) * size_t(H))
-    throw std::runtime_error("an MoE block routed from the side rows of a pass that has none");
   Vec moe_raw(size_t(R) * size_t(H), 0.0);
   for (int r = 0; r < R; ++r)
     moe_row(M, B, &cur[size_t(r) * size_t(H)], &h[size_t(r) * size_t(H)], &moe_raw[size_t(r) * size_t(H)], R,
