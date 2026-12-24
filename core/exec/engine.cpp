@@ -262,6 +262,8 @@ void Engine::close_model() {
   {
     std::lock_guard<std::mutex> lock(decoded_mu_);
     decoded_ = {};
+    generation_tokens_ = 0.0;
+    generations_decoded_ = 0;
   }
   active_resource_phase_ = -1;
   load_kv_geometry_.clear();
@@ -826,6 +828,13 @@ double Engine::draft_layout_rate(const DraftLayout& d, const plan::DecodedMix& m
 void Engine::note_decoded(const plan::DecodedMix& mix) const {
   std::lock_guard<std::mutex> lock(decoded_mu_);
   decoded_.add(mix);
+  generation_tokens_ += mix.tokens;
+  ++generations_decoded_;
+}
+
+double Engine::tokens_per_generation() const {
+  std::lock_guard<std::mutex> lock(decoded_mu_);
+  return generations_decoded_ > 0 ? generation_tokens_ / double(generations_decoded_) : 0.0;
 }
 
 void Engine::note_decoding(double now_ms, int decoding) {
@@ -833,13 +842,14 @@ void Engine::note_decoding(double now_ms, int decoding) {
   concurrency_.note(now_ms, decoding);
 }
 
-bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request) {
+bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget) {
   plan::DecodedMix mix;
   {
     std::lock_guard<std::mutex> lock(decoded_mu_);
     std::swap(mix, decoded_);
   }
   if (mix.tokens <= 0.0) return false;  // nothing decoded since the last weighing
+  const double ahead = std::min(tokens_per_generation(), double(std::max(budget, 0)));
   int together = 0;
   {
     std::lock_guard<std::mutex> lock(concurrency_mu_);
@@ -848,14 +858,15 @@ bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& requ
   // The sessions first: a move there weighs the drafters' layouts again for them.  None measured (no scheduler counts
   // them: the C API's generations): the layouts stay solved for one.
   if (together > 0 && together != decode_sessions_.load()) {
-    if (weigh_decode_sessions(request(), together, mix)) return true;
+    if (weigh_decode_sessions(request(), together, mix, ahead)) return true;
   } else {
     sessions_rental_.forget();  // the current layout is the one for them
   }
-  return weigh_draft_layout(mix);
+  return weigh_draft_layout(mix, ahead);
 }
 
-bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix) {
+bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
+                                   double ahead) {
   const int current = decode_sessions_.load();
   plan::PlanRequest here = request, there = request;
   here.state.decode_sessions = current;
@@ -870,12 +881,12 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
   const double rate = layout_rate(price_layout_rounds(from, *from.manifest, 64, cache_layers, together), mix, together);
   const double other = layout_rate(price_layout_rounds(to, *to.manifest, 64, cache_layers, together), mix, together);
   const double move_ms = plan::layout_move_ms(from, to, hardware_speeds_, dense_cpu_fits_) + layout_solve_ms_;
-  const bool move = sessions_rental_.leave(mix.tokens, rate, other, move_ms);
+  const bool move = sessions_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
     log::info("flyx: %d session%s decoding together: the layout for %d %.1f tokens/s, for %d %.1f tokens/s: lost %.1f "
-              "of a %.1f ms move%s",
+              "of a %.1f ms move, %.0f tokens ahead%s",
               together, together == 1 ? "" : "s", current, 1000.0 * rate, together, 1000.0 * other,
-              move ? move_ms : sessions_rental_.lost_ms(), move_ms, move ? ": moving" : "");
+              move ? move_ms : sessions_rental_.lost_ms(), move_ms, ahead, move ? ": moving" : "");
   if (!move) return false;
   decode_sessions_ = together;
   bump_decode_state_epoch();
@@ -891,17 +902,18 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
   return true;
 }
 
-bool Engine::weigh_draft_layout(const plan::DecodedMix& mix) {
+bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, double ahead) {
   if (!draft_layouts_apart_) return false;
   const int here = draft_share_ > 0.0 ? 1 : 0, there = 1 - here;
   const double rate = draft_layout_rate(draft_layouts_[here], mix);
   const double other = draft_layout_rate(draft_layouts_[there], mix);
   const double move_ms = draft_layouts_[here].move_ms + layout_solve_ms_;
-  const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms);
+  const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
-    log::info("flyx: drafter weights %s (%.1f tokens/s), else %s (%.1f tokens/s): lost %.1f of a %.1f ms move%s",
+    log::info("flyx: drafter weights %s (%.1f tokens/s), else %s (%.1f tokens/s): lost %.1f of a %.1f ms move, %.0f "
+              "tokens ahead%s",
               here ? "held" : "in host memory", 1000.0 * rate, here ? "in host memory" : "held", 1000.0 * other,
-              move ? move_ms : draft_rental_.lost_ms(), move_ms, move ? ": moving" : "");
+              move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead, move ? ": moving" : "");
   if (!move) return false;
   draft_share_ = double(there);
   install_round_prices(draft_layouts_[there].prices);

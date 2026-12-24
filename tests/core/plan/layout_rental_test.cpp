@@ -4,6 +4,8 @@
 //   * no move while the current layout leads or ties;
 //   * a move once the time lost against the other layout reaches the move's cost, not before; the loss starts over
 //     after it;
+//   * the tokens expected before the next call count with the loss: a move before them where they would lose the rest
+//     of the move's cost, never counted as lost where it stays;
 //   * a call where the other layout no longer leads forgets the loss, as does one with a rate not above 0 (unknown);
 //     an endless rate of the other loses a finite time a token.
 //   plan::DecodeConcurrency, the sessions decoding together:
@@ -46,6 +48,21 @@ void moves_when_the_loss_pays_for_it() {
         "half the move's cost lost: stay (" + std::to_string(r.lost_ms()) + " ms)");
   check(r.leave(1000.0, current, other, move) && r.lost_ms() == 0.0,
         "the move's cost lost: move, the loss starts over");
+}
+
+void counts_the_tokens_ahead() {
+  // 0.05 ms lost a token, a 100 ms move: 1,000 tokens decoded lose half of it.
+  LayoutRental r;
+  check(!r.leave(1000.0, 10.0, 20.0, 100.0, 999.0) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
+        "999 tokens ahead lose less than the rest of the move: stay, only the tokens decoded lost");
+  check(!r.leave(0.0, 10.0, 20.0, 100.0, -1000.0) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
+        "tokens ahead below none count as none");
+  check(r.leave(0.0, 10.0, 20.0, 100.0, 1000.0) && r.lost_ms() == 0.0,
+        "1,000 tokens ahead lose the rest: move before them, the loss starts over");
+  LayoutRental fresh;
+  check(fresh.leave(4.0, 10.0, 20.0, 100.0, 2000.0),
+        "a short generation decoded, a long one ahead that alone loses the move: move before it");
+  check(!LayoutRental{}.leave(4.0, 20.0, 10.0, 100.0, 1e9), "the current layout leads: tokens ahead move nothing");
 }
 
 void forgets_when_the_other_stops_leading() {
@@ -139,6 +156,7 @@ int main() {
   flyx::test::print_passes = true;
   stays_while_current_leads();
   moves_when_the_loss_pays_for_it();
+  counts_the_tokens_ahead();
   forgets_when_the_other_stops_leading();
   unknown_rates_forget();
   concurrency_alone_and_none();

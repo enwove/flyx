@@ -136,11 +136,13 @@ A move to the other layout solves it, copies weights, maps device memory for the
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
 other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
 ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
-against the other (`plan::LayoutRental`), moves once that loss reaches the move's cost, and forgets the loss when the
-current layout leads again. Like renting skis before buying: weighed after every token, this would spend at most twice
-what the better of never moving and moving at once would have spent, however long the other layout leads; weighed only
-where a move can happen, each weighing can add past that bound what the tokens since the one before lost. A move
-installs the new layout's round prices, so the chooser and the scheduler's batches start from that layout's costs.
+against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
+(`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
+and forgets the loss when the current layout leads again. Like renting skis before buying: weighed after every token,
+this would spend at most twice what the better of never moving and moving at once would have spent, however long the
+other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
+so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
+prices, so the chooser and the scheduler's batches start from that layout's costs.
 
 ## Per-request plans
 

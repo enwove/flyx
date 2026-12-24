@@ -341,6 +341,8 @@ class Engine {
   int generations() const { return generations_.load(); }
   // A generation decoded `mix`: what weigh_decode_layouts weighs the layouts by.  Any thread.
   void note_decoded(const plan::DecodedMix& mix) const;
+  // The tokens a generation of this load decodes on average (note_decoded's); 0 before the first ends.
+  double tokens_per_generation() const;
   // From `now_ms` on, `decoding` of the running requests are in their rounds (the scheduler's, before each step it gives
   // them): the sessions decoding together (plan::DecodeConcurrency).  Any thread.
   void note_decoding(double now_ms, int decoding);
@@ -348,8 +350,9 @@ class Engine {
   // (Generation::ensure_decode_home) on what was decoded since the engine last weighed them (note_decoded: its tokens,
   // and its lookup rounds, priced at each layout's lookup prices; layout_rate); `request` builds the planner's request
   // of that decode home (its position, its session's binding, the runtime state), called only where there is something
-  // to weigh.  Each choice is a rental (plan::LayoutRental): decoding moves to the other layout once it has lost
-  // against it what the move costs, the rounds then priced as that layout's.
+  // to weigh; `budget` the tokens that generation may still decode.  Each choice is a rental (plan::LayoutRental):
+  // decoding moves to the other layout once what it lost against it, with what the generation would lose there
+  // (tokens_per_generation within `budget`), reaches what the move costs, the rounds then priced as that layout's.
   //  - The sessions every decode layout is solved and priced for (RuntimeStateSnapshot::decode_sessions): one from the
   //    load, a lone user's; the sessions that decoded together since the last weighing (plan::DecodeConcurrency) where
   //    the layout solved for them leads the current one, both priced for that many sessions (price_layout_rounds).
@@ -361,7 +364,7 @@ class Engine {
   //    (SpecController::layout_tokens), and keeps both layouts' weights reachable (a host copy of each weight either
   //    leaves off the device).
   // True: a layout changed.
-  bool weigh_decode_layouts(const std::function<plan::PlanRequest()>& request);
+  bool weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move of the drafters' or
   // the sessions' layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.
   uint64_t round_prices_epoch() const { return round_prices_epoch_.load(); }
@@ -661,9 +664,11 @@ class Engine {
   plan::UnifiedPlan choose_draft_layouts(const plan::PlanRequest& request, int64_t post_ctx, plan::UnifiedPlan* decode,
                                          const std::vector<int>* cache_layers);
   // weigh_decode_layouts' two rentals, on `mix` decoded since the last weighing (`together` the sessions that decoded
-  // together meanwhile, another count than decode_sessions_).  True: the layout moved.
-  bool weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix);
-  bool weigh_draft_layout(const plan::DecodedMix& mix);
+  // together meanwhile, another count than decode_sessions_) and `ahead` tokens to decode before the next.  True: the
+  // layout moved.
+  bool weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
+                             double ahead);
+  bool weigh_draft_layout(const plan::DecodedMix& mix, double ahead);
   // The drafts a decode layout's round verifies on average (WorkBatch::round_width), what it is solved for: the
   // drafters' rounds' where it holds their weights, none where it leaves them in host memory (draft_share 0), read by
   // the rounds that draft alone, which run where the acceptance pays for that read: plain decoding's layout.
@@ -857,6 +862,8 @@ class Engine {
   plan::LayoutRental sessions_rental_;
   mutable std::mutex decoded_mu_;
   mutable plan::DecodedMix decoded_;  // what the generations decoded since weigh_decode_layouts last weighed
+  mutable double generation_tokens_ = 0.0;  // the tokens the load's generations decoded, and how many generations
+  mutable int generations_decoded_ = 0;
   std::atomic<uint64_t> round_prices_epoch_{0};
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

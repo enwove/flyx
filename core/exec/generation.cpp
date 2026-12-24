@@ -1576,7 +1576,8 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   // from the bound layout's, which the bound launch knows by its rounds' width alone.
   const bool moved =
       e_->generations() <= 1 &&
-      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); });
+      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+                               std::max(0, max_new_ - emitted_));
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   if (std::exchange(unified_prefill_on_bound_, false) && !moved) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {

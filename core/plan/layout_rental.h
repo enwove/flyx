@@ -9,9 +9,9 @@
 // place share one read of them).  A move copies weights and recaptures every round's graph.  So it is a rental
 // decision: decoding stays in the current layout until what it lost against the other reaches what the move costs.
 // Weighed after every token, that spends at most twice what the better of never moving and moving at once would have,
-// however long the other layout leads; weighed where the engine can move (a lone session's decode home,
-// Engine::weigh_decode_layouts), each weighing can add past that bound what the tokens decoded since the one before
-// lost.
+// however long the other layout leads.  The engine weighs only where it can move (a lone session's decode home,
+// Engine::weigh_decode_layouts), and decodes the tokens until the next weighing in the layout it then keeps, so each
+// weighing counts with what was lost what those tokens would lose: within that bound as far as their count holds.
 #pragma once
 
 #include <algorithm>
@@ -23,15 +23,17 @@ namespace flyx::plan {
 class LayoutRental {
  public:
   // `tokens` decoded in the current layout since the last call, at `current` tokens a millisecond against the other
-  // layout's `other`, a move to which costs `move_ms`: whether to move now (the loss then starts over).  A call where
-  // the other layout does not lead, or either rate is unknown (not above 0), forgets the loss.
-  bool leave(double tokens, double current, double other, double move_ms) {
+  // layout's `other`, a move to which costs `move_ms`, and `ahead` tokens decoding expects before the next call:
+  // whether to move now, where what was lost and what those would lose reach the move's cost (the loss then starts
+  // over).  A call where the other layout does not lead, or either rate is unknown (not above 0), forgets the loss.
+  bool leave(double tokens, double current, double other, double move_ms, double ahead = 0.0) {
     if (!(current > 0.0) || !(other > current)) {
       lost_ms_ = 0.0;
       return false;
     }
-    lost_ms_ += tokens * (1.0 / current - 1.0 / other);
-    if (lost_ms_ < move_ms) return false;
+    const double per_token = 1.0 / current - 1.0 / other;
+    lost_ms_ += tokens * per_token;
+    if (lost_ms_ + std::max(0.0, ahead) * per_token < move_ms) return false;
     lost_ms_ = 0.0;
     return true;
   }
