@@ -9409,6 +9409,106 @@ void test_exchange_contents_between_decode_plans() {
   rt.clear();
 }
 
+// A decode layout that moves every slot of the pool keeps the weights it holds twice where they land: a chain of slots
+// each moved one place up, then pairs that trade places (through a free range of the pool), each copied on the device
+// and none from its host copy again.
+void test_decode_moves_keep_dual_copy_weights() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  constexpr int kWeights = 4;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+
+  ResourceManifest m;
+  int w[kWeights];
+  for (int i = 0; i < kWeights; ++i) {
+    ResourceObject o;
+    o.name = "w" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = g;
+    o.key = default_object_key(o.kind, o.owner, 0);
+    w[i] = m.add_object(o);
+  }
+  m.visits = 1;
+  for (int i = 0; i < kWeights; ++i) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.physical_layer = i;
+    st.rows = 1;
+    st.uses.push_back({w[i], 0, g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+
+  // Everything read in place first, for the host copies: each weight's bytes its own pattern.
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 1;
+  WalkPlan wp = floor_plan(m);
+  wp.keep.assign(m.objects.size(), Keep::host_read);
+  FlatResourcePlan load = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  load.header.stream_arena_bytes = 8 * g;
+  place_flat(rt, load);
+  auto tid_of = [&](int id) { return rt.find_object_by_key(m.objects[size_t(id)].key); };
+  std::vector<uint8_t> want[kWeights];
+  for (int i = 0; i < kWeights; ++i) {
+    const int t = tid_of(w[i]);
+    rt.objects().ensure_host_backing_range(t, 0, g, HostTier::pinned);
+    want[i].resize(g);
+    for (size_t b = 0; b < g; ++b) want[i][b] = uint8_t(size_t(i) * 41 + b * 5 + (b >> 9) * 11);
+    std::memcpy(rt.objects().get(t).host_ptr(), want[i].data(), g);
+    rt.objects().add_host_valid_range(t, 0, g);
+  }
+
+  // Decode plans holding every weight at the given slots, each keeping its host copy.
+  req.phase = ManifestPhase::decode;
+  auto decode_plan = [&](const std::array<int, kWeights>& at) {
+    WalkPlan d = floor_plan(m);
+    d.keep.assign(m.objects.size(), Keep::resident);
+    d.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    d.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    FlatResourcePlan f = flatten_resource_plan(m, walk(m, d), req, 0, nullptr, &d);
+    for (auto& s : f.resident_slots)
+      for (int i = 0; i < kWeights; ++i)
+        if (s.object == w[i]) s.pool_offset = size_t(at[size_t(i)]) * g;
+    f.rebind_pointers();
+    return f;
+  };
+  // Publishes a plan and fills the slots whose contents the publish left invalid from their host copies, as
+  // bind_paged_weights does: the bytes copied from host memory.
+  auto bind = [&](const FlatResourcePlan& f) {
+    publish_flat(rt, f);
+    size_t refilled = 0;
+    for (const auto& slot : f.resident_slots) {
+      const int t = tid_of(slot.object);
+      if (rt.is_pool_contents_valid(t, g)) continue;
+      load_resident(rt, t, static_cast<const uint8_t*>(rt.objects().get(t).host_ptr()), g, nullptr);
+      rt.lanes().sync(FenceStream::kH2DCritical);
+      rt.mark_pool_contents_valid(t, rt.objects().get(t).resident_pool_offset, g);
+      refilled += g;
+    }
+    return refilled;
+  };
+  auto all_held = [&](const std::array<int, kWeights>& at) {
+    for (int i = 0; i < kWeights; ++i) {
+      const int t = tid_of(w[i]);
+      std::vector<uint8_t> b(g);
+      CK(cudaMemcpy(b.data(), rt.resident_device_ptr(t), g, cudaMemcpyDeviceToHost));
+      if (b != want[i] || rt.objects().get(t).resident_pool_offset != size_t(at[size_t(i)]) * g) return false;
+    }
+    return true;
+  };
+
+  const std::array<int, kWeights> first = {0, 1, 2, 3}, up = {1, 2, 3, 4}, traded = {2, 1, 4, 3};
+  EXPECT(bind(decode_plan(first)) == kWeights * g && all_held(first));
+  EXPECT(bind(decode_plan(up)) == 0);
+  EXPECT(rt.last_load_diag().reloc_bytes == kWeights * g && all_held(up));
+  EXPECT(bind(decode_plan(traded)) == 0);
+  EXPECT(rt.last_load_diag().reloc_bytes == kWeights * g && all_held(traded));
+  rt.clear();
+}
+
 // Rounds of several sequences run on streams of their own, and while an expert cache is live each may move the experts
 // the next one reads: what a stream launches inside an ExpertCacheTurn runs after all that the last stream launched in
 // its own, also when that stream is given up since.  The first stream's work here is a host function that waits.
@@ -11857,6 +11957,7 @@ int main() {
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
+  run("test_decode_moves_keep_dual_copy_weights", test_decode_moves_keep_dual_copy_weights);
   run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
   run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
   run("test_expert_cache_beside_forks", test_expert_cache_beside_forks);

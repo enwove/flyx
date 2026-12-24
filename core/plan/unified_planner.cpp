@@ -4099,29 +4099,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const PoolLayout pf_pool = build_prefill_resident_slots(*home_m_shared, pf_req, cwr.stream_arena_bytes,
                                                             &home_pool_shared, soft_ceil, hard_ceil);
     if (!pf_pool.valid) return 0.0;
-    uint64_t moved_dual_bytes = 0, moved_single_bytes = 0;
+    uint64_t moved_bytes = 0;
     for (const PoolSlotLayout& s : pf_pool.slots) {
       if (s.object_id < 0 || size_t(s.object_id) >= home_slot_offset.size()) continue;
-      if (home_slot_offset[size_t(s.object_id)] == s.offset) continue;
-      const uint8_t src =
-          size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
-      const bool single_copy =
-          src == kMoveInDeviceOnly ||
-          (src != kMoveInDeviceCopy && size_t(s.object_id) < home_wp_shared.ownership.size() &&
-           home_wp_shared.ownership[size_t(s.object_id)] == OwnershipPolicy::single_copy);
-      if (single_copy) moved_single_bytes += s.bytes;
-      else moved_dual_bytes += s.bytes;
+      if (home_slot_offset[size_t(s.object_id)] != s.offset) moved_bytes += s.bytes;
     }
-    const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
+    // Each slot that moves is copied within the pool (read and write), on the way in and back (phase_switch).
     const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
-    // Matches phase_switch: when total relocated bytes stay within half the pool, dual-copy slots move D2D in HBM
-    // alongside single-copy slots; when a larger repack exceeds half the pool, dual-copy slots are dropped and
-    // repopulated via PCIe H2D on both phase=0 and phase=1, while single-copy slots move D2D (read + write) both ways.
-    const bool dual_moves_d2d =
-        (moved_single_bytes + moved_dual_bytes) <= (home_end / 2u);
-    const uint64_t d2d_bytes = moved_single_bytes + (dual_moves_d2d ? moved_dual_bytes : uint64_t{0});
-    const uint64_t h2d_bytes = dual_moves_d2d ? uint64_t{0} : moved_dual_bytes;
-    return 2.0 * (double(h2d_bytes) / h2d_rate + 2.0 * double(d2d_bytes) / hbm_rate);
+    return 2.0 * 2.0 * double(moved_bytes) / hbm_rate;
   };
 
   // Reuse the decode layout. Workspace can displace cold weights, but the resulting

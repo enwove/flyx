@@ -150,9 +150,10 @@ slots of the decode pool and maps its arena in a free range beside them where on
 own. Otherwise the allocator lays the pool out again around the arena and the added residents, moving the slots in their
 way (`build_prefill_resident_slots`). The planner prices that move against the pool the backend holds
 (`RuntimeStateSnapshot::decode_pool`: the allocator's slots, which earlier publishes and the decode expert cache's swaps
-leave in other places than a fresh layout of the decode plan would). A move of more than half the pool drops the weights
-held there twice and copies them from host memory again, on the way in and back (`pool_repack_round_trip_ms`). The
-default session starts with a base width of up to 256 rows, subject to context, backend limits and alignment.
+leave in other places than a fresh layout of the decode plan would). Each slot that moves is copied within the pool, on
+the way in and back (`pool_repack_round_trip_ms`); a weight held twice is copied from host memory again only where its
+destination stays taken and no free range can hold it meanwhile. The default session starts with a base width of up to
+256 rows, subject to context, backend limits and alignment.
 `--prefill-chunk` sets a pass width independently of the initial placement hint.
 
 ```sh
