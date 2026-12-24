@@ -857,7 +857,7 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   out.cache_hit = false;
   out.manifest = std::move(target);
   out.manifest_req = target_req;
-  out.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+  out.held_peak_bytes = walk_held_vram(wr);
   // Each object where `from` put the object of its key (every target object has one: none missing).
   out.object_locations.assign(m.objects.size(), interfaces::ObjectLocation::streamed);
   for (size_t t = 0; t < m.objects.size(); ++t) {
@@ -3624,7 +3624,6 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::session_manifest(const P
       return copy;
     }
   }
-  if (!req.build_manifest) return {};
   auto m = std::make_shared<ResourceManifest>(req.build_manifest(mr));
   if (m->refusal.empty() && !m->objects.empty()) {
     const auto is_canonical = [&](const ResourceObject& o) {
@@ -4149,8 +4148,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     if (home_m && home_wp.keep.size() == home_m->objects.size()) {
       for (const ResourceObject& ho : home_m->objects) {
         if (home_wp.keep[size_t(ho.id)] != Keep::resident || ho.bytes == 0 || !is_weight_kind(ho.kind)) continue;
-        if (!req.state.session_resident_keys.empty() && req.state.session_resident_keys.count(object_key_of(ho)) != 0)
-          continue;
+        if (req.state.session_resident_keys.count(object_key_of(ho)) != 0) continue;
         home_req.objects.push_back(ho.id);
         home_pool_bytes += (ho.bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
       }
