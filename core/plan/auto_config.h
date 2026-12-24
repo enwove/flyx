@@ -20,7 +20,8 @@
 //      tokens a second than the block drafter's alone (the same caches are quoted without it): it costs every prompt
 //      its context pass and the prompt passes the room of its bytes, which no quote of a round sees.  Where the two's
 //      records give at most 5% more tokens a round than the block drafter's alone, the setup with both is not opened:
-//      a round with the MTP layer costs no less, so no quote makes it pay;
+//      a round with the MTP layer costs no less, so no quote makes it pay.  Past a setup that holds everything without
+//      the block drafter, the lossier caches are opened for its room alone: one that leaves it out too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
 //      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
