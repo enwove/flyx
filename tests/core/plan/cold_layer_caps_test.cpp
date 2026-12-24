@@ -153,10 +153,10 @@ void test_pass_expert_read_rate() {
   }
   PrefillStepSpeeds steps;
   std::string err;
-  check(build_step_speeds_from_hardware(m, sp, {}, &steps, &err) &&
-            steps.pass_expert_read_bytes_per_ms.size() == m.steps.size(),
-        "the walk's speeds state one expert read rate a step");
-  for (size_t s = 0; s < m.steps.size(); ++s) {
+  const bool built = build_step_speeds_from_hardware(m, sp, {}, &steps, &err) &&
+                     steps.pass_expert_read_bytes_per_ms.size() == m.steps.size();
+  check(built, "the walk's speeds state one expert read rate a step: " + err);
+  for (size_t s = 0; built && s < m.steps.size(); ++s) {
     check(steps.pass_expert_read_bytes_per_ms[s] == sp.pass_expert_read_bytes_per_ms(m.steps[s]),
           "each step's expert reads at its own rate");
   }
