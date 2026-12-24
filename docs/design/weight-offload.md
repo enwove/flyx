@@ -518,21 +518,10 @@ of the routed experts on the device and decoded 56.6 tok/s; `expert_cache_prior=
 resident is a slot (`expert_cache_static=0`) and the prior has no weight (`expert_cache_prior=0`). A round copied 0.42,
 0.96 and 2.3 experts a layer on the three models.
 
-On an RTX 5090 32 GB (PCIe 4.0 x16, driver 595.112.13, Linux), Mistral 5 NemoChonk Nano MXFP4 decodes slower with
-the cache: 142.7 tok/s (270 of 512 experts a layer, 94.9% of the routed experts on the device) against 153.3 without
-it (155.8 with `--backend-opt graphs=0` added), medians of two interleaved runs of these commands on the first 4
-prompts of `bench/prompts/chat_short.jsonl`, 256 tokens each:
-
-```sh
-flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --no-spec --prompts bench/prompts/chat_short.jsonl \
-  --limit 4 -n 256 --ignore-eos --ctx 16384 --backend-opt expert_overlap=0
-FLYX_DECODE_EXPERTS=400 flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --no-spec \
-  --prompts bench/prompts/chat_short.jsonl --limit 4 -n 256 --ignore-eos --ctx 16384 --backend-opt expert_cache_mb=0
-```
-
-Without the cache the layout gives its hot layers up to 400 experts, where the cache gives every layer the same part.
-With `expert_overlap=0`, as measured here, a latent block's missing experts are copied in line, before its experts'
-first GEMM; by default the copies run beside the block's projections.
+The defaults rest on that table. The cache changes the split as well as the misses: without it the layout gives its
+hot layers more of their experts, with it every layer takes an equal share (**The plan**, above); `expert_cache_mb=0`
+turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
+its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
 `cuda_op_test --filter expert_cache_rate` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
