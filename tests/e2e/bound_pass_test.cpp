@@ -1,21 +1,22 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A short prompt in a session whose decode layout is bound runs its pass on that layout (Generation's
-// unified_bound_prefill_pass, UnifiedPlanner::bound_decode), end to end: MoE models whose decode layouts leave experts
-// in host memory, a session that answered a prompt and then gets others.  With EngineOptions::bound_pass_rows those
-// publish nothing (no prompt layout, no decode layout after it), their rounds replay the session's graphs, and every
-// token is the one a fresh session gives it, greedy and sampled, and the one of bound_pass_rows=0, where each prompt
-// publishes its own layout.  The session's bytes count the workspace it keeps, and the decode layout kept after each
-// such prompt (UnifiedPlanner::keep_decode_layout) serves the rounds that follow: none solves a decode layout.  A
+// unified_bound_prefill_pass, UnifiedPlanner::bound_decode_pass), end to end: MoE models whose decode layouts leave
+// experts in host memory, a session that answered a prompt and then gets others.  With EngineOptions::bound_pass_rows
+// those publish nothing (no prompt layout, no decode layout after it), their rounds replay the session's graphs, and
+// every token is the one a fresh session gives it, greedy and sampled, and the one of bound_pass_rows=0, where each
+// prompt publishes its own layout.  The session's bytes count the workspace it keeps, and the decode layout kept after
+// each such prompt (UnifiedPlanner::keep_decode_layout) serves the rounds that follow: none solves a decode layout.  A
 // decode layout that keeps experts in pageable host memory takes such a prompt too, its pass staging the ones its rows
 // route to as the rounds do, with the tokens of a prompt that publishes its own layout and streams every one of them.
 // A prompt of exactly the rows the sequence keeps room for (flyx_seq_limits' bound_rows) runs on the bound layout and
-// one of a row more does not; so does a prompt that extends the last (its pass from the reused prefix), with
-// the MTP sidecar drafting, and two sessions taking turns, each reply bound_pass_rows=0's.  A new session's first short
-// prompt joins the bound layout (UnifiedPlanner::join_bound_decode: one publish of its own objects, no weight moved),
-// a session of the load's capacity and one of what its request asks, with the tokens of a fresh load's first prompt.
-// A prompt wider than the load's own pass (no prefill_chunk given) runs there as one pass of the bound plan in its
+// one of a row more does not; so does a prompt that extends the last (its pass from the reused prefix), with the MTP
+// sidecar drafting, and two sessions taking turns, each reply bound_pass_rows=0's.  A new session's first short prompt
+// joins the bound layout (UnifiedPlanner::join_bound_decode: one publish of its own objects, no weight moved), a
+// session of the load's capacity and one of what its request asks, with the tokens of a fresh load's first prompt.  A
+// prompt wider than the load's own pass (no prefill_chunk given) runs there as one pass of the bound plan in its
 // sequence's own row buffers, in two sessions, with the tokens of a load whose prompts publish their own layouts in
 // passes of those rows.
+//
 //   bound_pass_test <qwen4exp dir> <nemochonk dir>
 #include <cstdint>
 #include <cstdio>

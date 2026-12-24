@@ -495,21 +495,24 @@ class UnifiedPlanner {
   // The decode layout last solved, where it is bound and serves `req` as it is: active (phase 1, its hash and K/V
   // mode), solved for the decode request of this work's position (a round's rows, the K/V bucket, the session's
   // geometry, the same session or canonical ones), its walk inside the live budgets.  A prompt's work also needs what
-  // a borrowed layout needs in plan(): no hand plan or chosen shapes, weights in memory, and fewer rows than the first
-  // wide kernel width (min_shape_rows, below which plan() keeps the decode layout) and the session's passes take; and
-  // every weight where a pass reads it as the rounds do (on the device or pinned in host memory, none streamed or
-  // computed on the CPU, which the prompt's own layout streams through its arena instead).  Expert groups in pageable
-  // memory the pass stages as the rounds do, the ones its rows route to, where that is priced below the prompt's own
-  // layout (bound_pass_stage.h) and the layout's pageable expert stage holds them.  A prompt pass run on the bound
-  // layout moves nothing; the heat is asked through the layout's rent (KeptDecodeRent): a layout kept until its rent
-  // reached one move takes no prompt.  Null where it does not serve `req`.
+  // the layout needs as a prompt's home (plan() borrows it) or to run its pass: no hand plan or chosen shapes, weights
+  // in memory, and fewer rows than the first wide kernel width (min_shape_rows, below which plan() keeps the decode
+  // layout) or than the session's passes on the layout take; the heat is asked through the layout's rent
+  // (KeptDecodeRent): a layout kept until its rent reached one move takes no prompt.  Null where it does not serve
+  // `req`.
   std::shared_ptr<const UnifiedPlan> bound_decode(const PlanRequest& req) const;
+  // bound_decode's layout where a prompt pass of `req` runs on it as it is, nothing solved and nothing moved: every
+  // weight where a pass reads it as the rounds do (on the device or pinned in host memory, none streamed or computed on
+  // the CPU, which the prompt's own layout streams through its arena instead).  Expert groups in pageable memory the
+  // pass stages as the rounds do, the ones its rows route to, where that is priced below the prompt's own layout
+  // (bound_pass_stage.h) and the layout's pageable expert stage holds them.  Null where it does not.
+  std::shared_ptr<const UnifiedPlan> bound_decode_pass(const PlanRequest& req) const;
   // A prompt of a session the bound decode layout was not walked for (a new session, or one whose own walk another
   // session's replaced) on that layout too: the layout walked again for the session's own objects with every weight
   // where it is (decode_layout_for_session), published for it where the session's bound walk is not that one already
   // (one publish, no weight moved; its objects are its own holds, made with its sequence and counted in its bytes).
-  // Served as bound_decode serves a prompt, with the publish priced on the bound side (bound_pass_stage.h) and the walk
-  // inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
+  // Served as bound_decode_pass serves a prompt, with the publish priced on the bound side (bound_pass_stage.h) and the
+  // walk inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
   std::shared_ptr<const UnifiedPlan> join_bound_decode(const PlanRequest& req);
   // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
   // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
@@ -518,8 +521,8 @@ class UnifiedPlanner {
   void keep_decode_layout(const PlanRequest& req, uint64_t previous_hash, std::shared_ptr<const UnifiedPlan> bound,
                           double publish_overhead_ms);
   const KeptDecodeRent& kept_decode_rent() const { return kept_; }
-  // The price of the last pass bound_decode took on a layout with pageable expert groups (bound_pass_stage.h), for the
-  // log; none (0 layers) where its layout had none.
+  // The price of the last pass bound_decode_pass took on a layout with pageable expert groups (bound_pass_stage.h), for
+  // the log; none (0 layers) where its layout had none.
   const BoundPassStagePrice& last_bound_pass_stage() const { return bound_stage_; }
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
@@ -553,8 +556,8 @@ class UnifiedPlanner {
   std::shared_ptr<const interfaces::ResourceManifest> session_manifest(const PlanRequest& req,
                                                                        const interfaces::ManifestRequest& mr,
                                                                        size_t slot, bool* kept, bool* canonical) const;
-  // bound_decode's checks of a prompt on decode layout `d` (its rows, the weights a pass reads, its pageable experts'
-  // price with `publishes` paid first); the price is kept for the log.
+  // bound_decode_pass's checks of a prompt pass on decode layout `d` (the weights it reads, its pageable experts' price
+  // with `publishes` paid first); the price is kept for the log.
   bool prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const;
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
   // A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the

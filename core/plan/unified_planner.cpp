@@ -721,6 +721,16 @@ bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot&
   return true;
 }
 
+// A prompt the bound decode layout may take, as its home or to run on: no hand plan or chosen shapes, its weights in
+// memory, within the session's prefill rows, and narrower than the shapes the planner solves unless its session keeps
+// room for it on the layout (WorkBatch::bound_pass_rows).
+bool prompt_may_take_layout(const PlanRequest& req) {
+  const int rows = std::max(req.work.rows, 1);
+  const bool shaped = rows >= req.state.min_shape_rows && rows > req.work.bound_pass_rows;
+  return !req.hand_plan_override && req.candidate_shapes.empty() && !shaped &&
+         (req.state.max_prefill_rows <= 0 || rows <= req.state.max_prefill_rows) && !req.state.weights_on_disk;
+}
+
 // A prompt pass of `rows` rows on decode layout `d` over the expert groups `d` keeps in pageable host memory
 // (bound_pass_stage.h): its routed groups' expected bytes from the heat's shares (the prior's or an even share without
 // one), each layer's top_k from the work estimate, the copies at the measured pageable rate, a layer's wait for its
@@ -1145,11 +1155,11 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
     return {};
   const auto& anchor = anchors_[size_t(last_decode_->kv_indexed)];
   if (anchor.tree != req.bound_model->tree || anchor.manifest != last_decode_->manifest) return {};
-  if (!req.work.is_decode_round) {
-    if (!prompt_reads_layout(*last_decode_, req, 0)) return {};
-    // The rounds paid as much for keeping it as moving to the heat's own layout costs: the prompt solves.
-    if (kept_.layout_hash == last_decode_->layout_hash && kept_.due()) return {};
-  }
+  // A prompt the layout takes, unless the rounds paid as much for keeping it as moving to the heat's own layout costs:
+  // then the prompt solves.
+  if (!req.work.is_decode_round &&
+      (!prompt_may_take_layout(req) || (kept_.layout_hash == last_decode_->layout_hash && kept_.due())))
+    return {};
   if (req.state.active_phase != 1 || req.state.active_layout_hash != last_decode_->layout_hash ||
       req.state.active_kv_indexed != last_decode_->kv_indexed ||
       (req.work.force_kv_indexed && *req.work.force_kv_indexed != last_decode_->kv_indexed))
@@ -1164,13 +1174,14 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
   return last_decode_;
 }
 
+std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode_pass(const PlanRequest& req) const {
+  auto bound = bound_decode(req);
+  if (!bound || !prompt_reads_layout(*bound, req, 0)) return {};
+  return bound;
+}
+
 bool UnifiedPlanner::prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const {
   const int rows = std::max(req.work.rows, 1);
-  // A prompt as wide as the shapes the planner solves takes the layout only where its session keeps room for it there.
-  const bool shaped = rows >= req.state.min_shape_rows && rows > req.work.bound_pass_rows;
-  if (req.hand_plan_override || !req.candidate_shapes.empty() || shaped ||
-      (req.state.max_prefill_rows > 0 && rows > req.state.max_prefill_rows) || req.state.weights_on_disk)
-    return false;
   bool stage_holds = false;
   const BoundPassStagePrice stage = bound_pass_pageable_price(d, req, rows, &stage_holds, publishes);
   if (!pass_reads_decode_weights(d, req.state, rows, stage.pays() && stage_holds)) return false;
@@ -1194,9 +1205,11 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::join_bound_decode(const PlanR
     return {};
   // The rounds paid as much for keeping it as moving to the heat's own layout costs: the prompt solves.  A prompt the
   // layout would not take publishing nothing walks nothing.
-  if ((kept_.layout_hash == from.layout_hash && kept_.due()) || !prompt_reads_layout(from, req, 0)) return {};
+  if ((kept_.layout_hash == from.layout_hash && kept_.due()) || !prompt_may_take_layout(req) ||
+      !prompt_reads_layout(from, req, 0))
+    return {};
   const ManifestRequest mr = bound_round_request(req, from.kv_indexed);
-  // The layout's own session: bound_decode's to serve.
+  // The layout's own session: bound_decode_pass's to serve.
   if (mr.session_id == from.manifest_req.session_id) return {};
   // The session's manifest: the layout's with its session objects renamed where only the session differs, else that
   // of its own geometry (another context, another K/V size), built.

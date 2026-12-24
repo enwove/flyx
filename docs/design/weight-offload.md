@@ -290,7 +290,7 @@ Below the first wide kernel width (`min_shape_rows`) the planner keeps the decod
 layout holds the decode layout's experts and adds only the pass's workspace. Publishing that layout, solving the
 decode layout again after the pass and publishing it back cost host time on every short prompt, and the publishes drop
 the session's round graphs. So a prompt of a session whose decode layout is bound runs on it as it is, nothing solved
-or published, where `UnifiedPlanner::bound_decode` says the bound layout serves it (the decode request of its
+or published, where `UnifiedPlanner::bound_decode_pass` says the bound layout serves it (the decode request of its
 position, the live budgets, the rows below `min_shape_rows` or within the room the session keeps for such passes, no
 hand plan), one pass takes the rest of the prompt and the session holds the room for that pass
 (`Generation::unified_bound_prefill_pass`). The pass runs the permanent prefill plan, or the bound plan where it is

@@ -151,7 +151,7 @@ class UnifiedExecutionLoop {
   // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
   std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
   // Whether a prompt of `work`'s rows (its whole remainder, one pass) runs on the bound decode layout as it is, with
-  // nothing solved (UnifiedPlanner::bound_decode): its pass then runs under the published plan.  With `first_round`
+  // nothing solved (UnifiedPlanner::bound_decode_pass): its pass then runs under the published plan.  With `first_round`
   // (the decode round after the prompt), a session the layout was not walked for joins it first
   // (UnifiedPlanner::join_bound_decode): the layout walked for its objects, every weight where it is, published as
   // that round's decode home where its walk is not bound already (prompt_join_ms, bound_layout_joins).
