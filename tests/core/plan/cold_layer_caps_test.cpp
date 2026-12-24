@@ -466,7 +466,8 @@ void test_registry_reads_caps_first() {
   mock.caps = {kAll, 0u, FLYX_COLD_CAP_CPU_GATE_UP};
   const auto sp = exec::probe_hardware(req);
   check(sp.cold_layer_caps == mock.caps, "the caps are the backend's, layer by layer");
-  check(sp.pass_host_read_bytes_per_ms == 3.0e6, "a prompt pass's in-place expert read rate is the backend's");
+  check(sp.pass_host_read_bytes_per_ms == 0.0,
+        "the probe takes no prompt pass's in-place expert read rate: the engine reads it once the experts are bound");
   check(!mock.order.empty() && mock.order.front() == "cold_layer_caps" &&
             std::find(mock.order.begin(), mock.order.end(), "plan_facts") != mock.order.end(),
         "the caps are read before any backend fact or probe");

@@ -530,7 +530,7 @@ void Engine::refresh_cold_layer_caps() {
         const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
         if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
       }
-      // The pass rate needs the bound experts: a load that probed before binding them had none.
+      // The pass rate needs the bound experts: read here, once they are bound, never by the load's probe.
       const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
       if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
         hardware_speeds_.pass_host_read_bytes_per_ms = pass;
