@@ -50,11 +50,10 @@ PixtralConfig read_pixtral_mmproj(const json& header, const std::vector<std::str
   c.heads = meta.count("vision.attention.head_count");
   c.patch_size = meta.count("vision.patch_size");
   c.merge_size = meta.count("vision.spatial_merge_size");
-  c.max_image_size = meta.has("vision.preproc_image_size") ? meta.count("vision.preproc_image_size")
-                                                           : meta.count("vision.image_size");
+  c.max_image_size = meta.count("vision.preproc_image_size");
   c.out_hidden = meta.count("vision.projection_dim");
-  c.eps = meta.real_or("vision.attention.layer_norm_epsilon", 1e-5);
-  c.theta = meta.real_or("rope.freq_base", 10000);
+  c.eps = meta.real("vision.attention.layer_norm_epsilon");
+  c.theta = meta.real("rope.freq_base");
   if (c.merge_size != 2)
     throw refused("a " + std::to_string(c.merge_size) + " x " + std::to_string(c.merge_size) +
                   " patch merger; Mistral 3's merges 2 x 2");

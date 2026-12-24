@@ -107,12 +107,12 @@ class GgufMeta {
     return v.get<double>();
   }
   // A positive number.
-  double real_or(const std::string& key, double fallback) const {
-    if (!has(key)) return fallback;
+  double real(const std::string& key) const {
     const auto& v = at(key);
     if (!v.is_number() || !(v.get<double>() > 0)) throw std::runtime_error("GGUF " + prefix_ + key + ": not a positive number");
     return v.get<double>();
   }
+  double real_or(const std::string& key, double fallback) const { return has(key) ? real(key) : fallback; }
   std::string text_or(const std::string& key, const std::string& fallback) const {
     return has(key) && at(key).is_string() ? at(key).get<std::string>() : fallback;
   }
