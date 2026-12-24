@@ -255,7 +255,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   return na;
 }
 
-// A squared-ReLU MLP (ABI 142, gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
+// A squared-ReLU MLP (gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
 // x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
 // added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
 // by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
@@ -264,8 +264,6 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
-  if (f.post_norm.w || f.out_scale || f.per_layer >= 0 || f.lora)
-    throw std::logic_error("cuda: a squared-ReLU MLP with a stage after down or adapters");
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
   if (f.body_only) {
@@ -296,10 +294,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
                    bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only = false) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
-  if (f.act == FLYX_MOE_RELU2) {  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
-    if (add16) throw std::logic_error("cuda: a bf16 residual's squared-ReLU MLP");
+  if (f.act == FLYX_MOE_RELU2)  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
     return relu2_body(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, branch, norm_staged, false);
-  }
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
     gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);

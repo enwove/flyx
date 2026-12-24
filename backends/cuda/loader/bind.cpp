@@ -792,8 +792,8 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
     f.pl_norm = norm(L, b.per_layer_norm);
   }
   // mlp_body's body path runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
-  // it too)
-  expect(!f.body_only || f.plain() || (relu2 && !f.post_norm.w && !f.out_scale && f.per_layer < 0),
+  // it too; RELU2's stages: relu2_mlp_rule)
+  expect(!f.body_only || f.plain() || relu2,
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
   expect(f.plain() || (!b.lora[0].rank && !b.lora[1].rank && !b.lora[2].rank),
          "adapters on an MLP block of another activation, a post-norm or an out scale");
