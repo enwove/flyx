@@ -758,6 +758,12 @@ struct KvBuf {
   void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), or e4m3 (fp8)
   float *ks = nullptr, *vs = nullptr;
   size_t layer_stride = 0;          // elements between stacked caches
+  int layers = 1;                   // stacked caches (a drafter's layers): KvSpec::layers
+  // Rows past a round's own that its drafter's block writes (draft_ref; runner.cpp round_end): the positions a round's
+  // planes must hold past its rows.  0 for a cache only the target's rows write.
+  int lead_rows = 0;
+  // Bytes between stacked caches: a stacked cache is binary16 (loader/bind.cpp), its layers layer_stride kv16 apart.
+  size_t layer_bytes() const { return layer_stride * sizeof(kv16); }
   // In tiers: positions [device_positions, cap) of k and v are page-locked host memory. vk and vv
   // are views of them, the same device memory before device_positions and past it a device staging the sequence's
   // caches share; stage() copies the host part there for the attention that reads the views next (null: one tier).

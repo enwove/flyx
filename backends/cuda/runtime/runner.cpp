@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
+#include "backends/cuda/runtime/paged/kv_plane_fit.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
@@ -4119,7 +4120,7 @@ struct SnapshotProbe {
 // whose pointers are not the objects' bases.
 bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
   if (!s->m->paged || b.paged_k_id < 0 || b.paged_v_id < 0 || b.pageable || b.qsa_host() || b.paged_kv_host_read ||
-      b.ks_host || b.vk || k.layers != 1)
+      b.ks_host || b.vk)
     return false;
   const paged::ObjectTable& objs = s->m->paged->objects();
   uint8_t* kb = objs.current_device_base_ptr(b.paged_k_id);
@@ -4526,17 +4527,18 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
           const KvBuf& b = s->kv[i];
           const KvSpec& k = s->m->states.kv[i];
           if (b.ring || !kv_routed(s, b, k)) continue;
-          const size_t data = size_t(h.begin) * b.row, sc = size_t(h.begin) * size_t(k.nkv) * sizeof(float);
-          const PagedSpan prefix[] = {{b.paged_k_id, 0, data},
-                                      {b.paged_v_id, 0, data},
-                                      {b.paged_k_id, b.paged_k_scale_off, k.scaled() ? sc : 0},
-                                      {b.paged_v_id, b.paged_v_scale_off, k.scaled() ? sc : 0}};
-          for (const PagedSpan& p : prefix)
-            if (p.bytes && paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
-              return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
-                          s->m->paged->objects().get(p.tid).name + "' range [" + std::to_string(p.offset) + ", " +
-                          std::to_string(p.offset + p.bytes) +
-                          "), which has neither device pages nor a committed host copy; load a whole snapshot");
+          const size_t scale_row = k.scaled() ? size_t(k.nkv) * sizeof(float) : 0;
+          std::vector<std::pair<size_t, size_t>> prefix;  // each stacked cache's, then the scales'
+          for (const auto& [tid, scale_off] : {std::pair{b.paged_k_id, b.paged_k_scale_off},
+                                               std::pair{b.paged_v_id, b.paged_v_scale_off}}) {
+            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix);
+            for (const auto& [offset, bytes] : prefix)
+              if (paged::paged_range_home(s->m, tid, offset, bytes) == paged::PagedHome::none)
+                return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
+                            s->m->paged->objects().get(tid).name + "' range [" + std::to_string(offset) + ", " +
+                            std::to_string(offset + bytes) +
+                            "), which has neither device pages nor a committed host copy; load a whole snapshot");
+          }
         }
       }
       // The host pages the routed writes need, before any of them: a refusal for want of host memory leaves every byte

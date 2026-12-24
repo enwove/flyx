@@ -3479,6 +3479,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
+    b.layers = k.layers;
+    if (k.draft) b.lead_rows = std::max(FLYX_MAX_ROWS, m->wide_rows);  // runner.cpp round_end
     const size_t plane_row = kv_row_bytes(k);
     // A drafter's cache takes its draft tree's nodes past the round's rows (EAGLE-4's, at P->position - 1 + node:
     // eagle4_draft_tree): its demand planes map tree_slots() slots past a round's end, as s->cap keeps them past the

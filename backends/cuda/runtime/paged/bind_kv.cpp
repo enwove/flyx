@@ -52,8 +52,9 @@ struct OwnPlanes {
 OwnPlanes own_planes(const KvBuf& kb) {
   OwnPlanes o;
   o.scaled = kb.paged_k_scale_off > 0;
-  o.ring = kb.ring > 0;
-  o.slots = size_t(std::max(o.ring ? kb.ring : kb.cap, 0));
+  // A stacked cache's layers start at multiples of its slots: like a ring's, its record must state exactly its own.
+  o.ring = kb.ring > 0 || kb.layers > 1;
+  o.slots = size_t(kb.layers) * size_t(std::max(kb.ring > 0 ? kb.ring : kb.cap, 0));
   o.srow = o.scaled ? size_t(std::max(kb.nkv, 0)) * sizeof(float) : 0;
   return o;
 }
@@ -671,16 +672,12 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
 
 namespace {
 
+// The first `active_slots` slots of one of kb's planes (kv_plane_fit.h kv_plane_spans: each stacked cache's, and the
+// scale plane's at scale_off).
 void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, size_t scale_off,
                             std::vector<std::pair<size_t, size_t>>& out) {
-  out.clear();
-  if (active_slots <= 0 || kb.row == 0) return;
-  const size_t slots = size_t(active_slots);
-  out.push_back({0, slots * kb.row});
-  const size_t srow = size_t(std::max(kb.nkv, 0)) * sizeof(float);
-  if (scale_off > 0 && srow > 0) {
-    out.push_back({scale_off, slots * srow});
-  }
+  kv_plane_spans(kb.layers, kb.layer_bytes(), size_t(std::max<int64_t>(active_slots, 0)), kb.row, scale_off,
+                 size_t(std::max(kb.nkv, 0)) * sizeof(float), out);
 }
 
 void append_draft_active_spans(const KvBuf& kb, int64_t active_slots, std::vector<std::pair<size_t, size_t>>& out) {
@@ -791,7 +788,8 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int
         return refuse(std::string("is laid out otherwise by the live plan: ") + e.what());
       }
       const int64_t active_slots =
-          kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end);
+          kb.ring > 0 ? int64_t(kb.ring)
+                      : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end + int64_t(kb.lead_rows));
       bool pageable_staged = false;
       if (kb.paged_draft_id >= 0 && active(kb.paged_draft_id)) {
         append_draft_active_spans(kb, std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end), spans);
@@ -878,7 +876,8 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
     const bool pageable_staged =
         draft_active && SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged;
     const int64_t active_slots =
-        kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end);
+        kb.ring > 0 ? int64_t(kb.ring)
+                    : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end + int64_t(kb.lead_rows));
     append_kv_active_spans(kb, active_slots, kb.paged_k_scale_off, spans);
     for (const auto& [off, len] : spans) ensure_span(kb.paged_k_id, off, len, pageable_staged);
     append_kv_active_spans(kb, active_slots, kb.paged_v_scale_off, spans);
@@ -1101,20 +1100,26 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   const int64_t want_end =
       std::min<int64_t>(std::max<int64_t>(s->cap, 1), active_end > 0 ? active_end : default_end);
   bool any = false;
+  std::vector<std::pair<size_t, size_t>> spans;
   for (const KvBuf& kb : s->kv) {
-    const int64_t positions = kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(s->cap, 1), want_end);
+    const int64_t positions =
+        kb.ring > 0 ? int64_t(kb.ring)
+                    : std::min<int64_t>(std::max<int64_t>(s->cap, 1), want_end + int64_t(kb.lead_rows));
     if (positions <= 0 || kb.row == 0) continue;
-    const size_t plane_need = size_t(positions) * kb.row;
-    const size_t scale_need = size_t(positions) * size_t(kb.nkv) * sizeof(float);
+    const size_t scale_row = size_t(kb.nkv) * sizeof(float);
+    // The data planes' spans (each stacked cache's) and the scales', each from where its pointer sits in its object.
     const struct {
       const void* ptr;
-      size_t need;
-    } planes[] = {{kb.k, plane_need}, {kb.v, plane_need}, {kb.ks, scale_need}, {kb.vs, scale_need}};
+      int layers;
+      size_t row;
+    } planes[] = {{kb.k, kb.layers, kb.row}, {kb.v, kb.layers, kb.row}, {kb.ks, 1, scale_row}, {kb.vs, 1, scale_row}};
     for (const auto& plane : planes) {
       size_t off = 0;
       const int tid = find_containing(table, plane.ptr, &off);
-      if (tid < 0 || plane.need == 0) continue;
-      rt.ensure_direct_span(tid, off, plane.need, stream, /*zero=*/false);
+      if (tid < 0) continue;
+      kv_plane_spans(plane.layers, kb.layer_bytes(), size_t(positions), plane.row, 0, 0, spans);
+      if (spans.empty()) continue;
+      for (const auto& [at, bytes] : spans) rt.ensure_direct_span(tid, off + at, bytes, stream, /*zero=*/false);
       any = true;
     }
   }
