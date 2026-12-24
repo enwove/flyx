@@ -149,6 +149,16 @@ scatter_ahead = true
 # 5090's own switch: no table inherits it, and a GPU that runs this table as its architecture's walks a step at a
 # time.
 selector_pairs = true
+# draft_select_cands' partitioned selector (k_draft_select_part: a row's 1,024 scanners in blocks of a warp over the
+# GPU) keeps 16 loads of a scanner's rough scores in flight (select_loads16); a scanner inserts them in the order of
+# their indices however many are in flight, so the pools and candidates are those of 2.  Qwen4-35B-A3B NVFP4 (its ple-
+# file) with its DFlash2 Q8_0 drafter after a coding prompt of 259,922 tokens (`nsys profile -t cuda,nvtx,osrt
+# --cuda-graph-trace=node --sample=none --cpuctxsw=none flyx bench MODEL --prompts PROMPT -n 512 --ignore-eos --no-think
+# --ctx 262144 --no-vision --drafter-file DRAFTER --shard PLE --auto aggressive`, with `--backend-opt select_loads16=0`
+# and without, the median over a run's rounds of 7 drafts of the time the kernel adds to the round): 9.8 us against 11.6
+# with 2 in flight (127 rounds and 125), the same reply; RTX 5090 32 GB, driver 595.112.13, 575 W.  The RTX 5090's own
+# switch: no table inherits it, and a GPU that runs this table as its architecture's keeps 2 in flight.
+select_loads16 = true
 # A target's Q8_0 head on 8-bit inputs is held as planes of its codes, which a drafted round's greedy choice screens
 # (kernels/head_planes.cu: head_screen_pick).  Qwen4-35B-A3B's head of 248320 x 2048 against the head as the file lays
 # it out (`cuda_bench screen`: us a round's head and choice in a graph; RTX 5090 32 GB, driver 595.112.13, 575 W, the

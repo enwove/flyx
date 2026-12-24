@@ -315,6 +315,7 @@ struct BackendOptions {
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
   bool side_ahead_given = false; // option side_ahead was given: the GPU table's side_ahead does not apply
   bool scatter_ahead_given = false;  // ... option scatter_ahead: nor its scatter_ahead
+  bool select_loads16_given = false;  // ... option select_loads16: nor its select_loads16
   bool head_screen_given = false;  // ... option head_screen: nor its head_screen
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width

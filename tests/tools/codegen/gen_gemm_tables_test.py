@@ -631,6 +631,17 @@ if text:
     check(pairs == ["1", "0", "1", "0"],
           "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
 
+# Whether the partitioned draft selector keeps 16 loads of a scanner's row in flight, by GPU: a table's own switch,
+# else 2 (0): no table inherits it, not even one of the architecture the table serves.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nselect_loads16 = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nselect_loads16 = true\n',
+                      "d": 'sku = "d"\nselect_loads16 = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say select_loads16 generate", err)
+if text:
+    loads = entries(text, "kSelectLoads16")[0].split(", ")
+    check(loads == ["1", "0", "1", "0", "0"],
+          "select_loads16: the table's own, none inherited, an inheriting table's own, a table's false, none", loads)
+
 # Whether a target's Q8_0 head is held as planes, by GPU: a table's own switch, else the file's layout (0): no table
 # inherits it, and a table's false is the file's layout too.
 text, err = generate({"a": 'sku = "a"\nhead_screen = true\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1413,6 +1424,7 @@ refusals = {
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
     "selector_pairs that is a count": ('selector_pairs = 1\n', "selector_pairs takes true or false"),
+    "select_loads16 that is a count": ('select_loads16 = 16\n', "select_loads16 takes true or false"),
     "head_screen that is a count": ('head_screen = 1\n', "head_screen takes true or false"),
     "scatter_ahead that is a count": ('scatter_ahead = 1\n', "scatter_ahead takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),

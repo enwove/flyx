@@ -6723,6 +6723,53 @@ void tuning_attn_far() {
           "a count of 1: every pass whose last row has a key beyond the bias extent");
 }
 
+// Whether draft_select_cands' partitioned selector keeps 16 loads of a scanner's row in flight
+// (KernelOptions::select_loads16) is a GPU's own table's switch (gemm_tuning_select_loads16, take_table_counts): the
+// RTX 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none, and
+// neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a table: there a scanner
+// keeps 2.  The option given stands on any GPU, a 0 against the table's too, and the options' line says what a load
+// runs.
+void tuning_select_loads16() {
+  require(!KernelOptions{}.select_loads16 && !resolved(nullptr, {}).select_loads16_given,
+          "the options' own: a scanner of the partitioned selector keeps 2 loads in flight");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_select_loads16(tuning) == (name == "rtx5090"),
+            ("table " + name + ": select_loads16 on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_select_loads16(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: no select_loads16").c_str());
+  }
+  require(!gemm_tuning_select_loads16(-1), "no table: no select_loads16");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  require(rtx5090.kernels.select_loads16 && taken("rtx5090", nullptr, 0).kernels.select_loads16 &&
+              !taken("rtx5090", nullptr, 120).kernels.select_loads16 && !unnamed.kernels.select_loads16 &&
+              !taken(nullptr, nullptr, 0).kernels.select_loads16,
+          "the RTX 5090: its table's select_loads16, as its own table alone");
+  for (const auto& [device, cc] :
+       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5080", 120},
+        std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
+        std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89}, std::pair{"NVIDIA GeForce RTX 3090", 86},
+        std::pair{"NVIDIA A100-PCIE-40GB", 80}})
+    require(!settled_on(device, cc).kernels.select_loads16,
+            (std::string(device) + ": a scanner of the partitioned selector keeps 2 loads in flight").c_str());
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "select_loads16=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "select_loads16=1");
+  require(off.select_loads16_given && !off.kernels.select_loads16 && on.select_loads16_given &&
+              on.kernels.select_loads16 && taken(nullptr, "select_loads16=1", 0).kernels.select_loads16,
+          "select_loads16 given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("select_loads16=1") != std::string::npos &&
+              describe(off).find("select_loads16=0") != std::string::npos &&
+              describe(on).find("select_loads16=1") != std::string::npos &&
+              describe(unnamed).find("select_loads16") == std::string::npos,
+          ("select_loads16 in the options' line: where a table or the option sets it (" + said + ")").c_str());
+}
+
 // Whether a DFlash2 session holds its selector walk's table of scores (KernelOptions::selector_pairs, the table
 // flyx_seq::walk_pairs) is a GPU's own table's switch (gemm_tuning_selector_pairs, take_table_counts): the RTX
 // 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the RTX 5090's (the RTX 5070's)
@@ -6762,9 +6809,9 @@ void tuning_selector_pairs() {
 // experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks, gdn_ahead_blocks,
 // mixer_ahead_blocks), the kernel's rule for the loop gate's outputs (loop_gate_two, loop_gate_four), no
 // [[rel_flash_block]] entry (the prompt-pass kernel's block is a KV head's group with 64 rows of each head, as on a
-// GPU without a table), the options' own launches of a wide round (blocks_round_wide, rel_round_wide_least), the
-// DFlash2 selector walk a step at a time (selector_pairs).  The RTX 5090 itself, by its name, takes each of them from
-// the same table.
+// GPU without a table), the options' own launches of a wide round (blocks_round_wide, rel_round_wide_least), a draft
+// selector's scanner 2 loads in flight (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs).
+// The RTX 5090 itself, by its name, takes each of them from the same table.
 void tuning_unlisted_device() {
   const int table = gemm_tuning_named("rtx5090");
   const KernelOptions own;  // the options' defaults
@@ -6793,6 +6840,9 @@ void tuning_unlisted_device() {
           "an unlisted GPU: no count for the loop gate's outputs");
   require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
           "the RTX 5090: its table's counts for the loop gate's outputs");
+  // the partitioned draft selector's loads in flight
+  require(named.kernels.select_loads16 && !unlisted.kernels.select_loads16,
+          "an unlisted GPU: a draft selector's scanner keeps 2 loads in flight; the RTX 5090: its table's 16");
   // the selector walk's table of scores
   require(named.kernels.selector_pairs && !unlisted.kernels.selector_pairs,
           "an unlisted GPU: the selector walk a step at a time; the RTX 5090: its table's selector_pairs");
@@ -7809,6 +7859,7 @@ int main(int argc, char** argv) {
     tuning_attn_far();
     tuning_head_screen();
     tuning_unlisted_device();
+    tuning_select_loads16();
     tuning_selector_pairs();
     tuning_table_counts();
     tuning_side_ahead();

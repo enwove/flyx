@@ -170,6 +170,11 @@ once (selector_walk's pairs in kernels/draft.cu), ``selector_pairs = true``: a
 table's own switch, which no table inherits and no GPU that runs the table as
 its architecture's takes (a GPU without it walks a step at a time); it changes
 no bit.
+And whether draft_select_cands' partitioned selector keeps 16 loads of a
+scanner's row in flight (k_draft_select_part in kernels/draft_head.cu),
+``select_loads16 = true``: a table's own switch, which no table inherits and no
+GPU that runs the table as its architecture's takes (a GPU without it keeps 2);
+it changes no bit.
 And whether a target's Q8_0 head on 8-bit inputs is held as planes of its codes,
 which a drafted round's greedy choice screens (kernels/head_planes.cu:
 head_screen_pick), ``head_screen = true``: a table's own, which no table
@@ -344,11 +349,12 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # Hyper-Connection down projection takes its K in slices over clusters of blocks (0: never) and the rows up to which
 # its up projection takes 4 rows a block from 5 (0: 8 rows a block); whether a round's side stream goes ahead of the
 # stream it forks from (side_ahead = true: 1; 0: no); whether a DFlash2 session holds its selector walk's table of
-# scores (selector_pairs = true: 1; 0: the walk a step at a time); whether a target's Q8_0 head is held as planes, a
-# drafted round's greedy choice screening it (head_screen = true: 1; 0: the file's layout); whether the 8-bit rounds'
-# NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight (moe_gu_units2 = true: 1; 0: one); whether a MoE
-# round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for their down
-# projection (scatter_ahead = true: 1; 0: after the wait).
+# scores (selector_pairs = true: 1; 0: the walk a step at a time); whether the partitioned draft selector keeps 16
+# loads of a scanner's row in flight (select_loads16 = true: 1; 0: 2); whether a target's Q8_0 head is held as
+# planes, a drafted round's greedy choice screening it (head_screen = true: 1; 0: the file's layout); whether the
+# 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight (moe_gu_units2 = true: 1; 0: one);
+# whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for
+# their down projection (scatter_ahead = true: 1; 0: after the wait).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -365,14 +371,15 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("hc_up_rows4", "kHcUpRows4", 16, "rows"),
               ("side_ahead", "kSideAhead", 1, "switch"),
               ("selector_pairs", "kSelectorPairs", 1, "switch"),
+              ("select_loads16", "kSelectLoads16", 1, "switch"),
               ("head_screen", "kHeadScreen", 1, "switch"),
               ("moe_gu_units2", "kMoeGuUnits2", 1, "switch"),
               ("scatter_ahead", "kScatterAhead", 1, "switch"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
 # The counts a table gives as switches, true or false: the count a table's true stands for.
-SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1, "head_screen": 1,
-                "moe_gu_units2": 1, "scatter_ahead": 1}
+SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1, "select_loads16": 1,
+                "head_screen": 1, "moe_gu_units2": 1, "scatter_ahead": 1}
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -1424,6 +1431,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "its K in slices (0: never) and the rows up to which its up projection takes 4 rows a block from 5 "
                "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no); "
                "whether a DFlash2 session holds its selector walk's table of scores (0: the walk a step at a time); "
+               "whether the partitioned draft selector keeps 16 loads of a scanner's row in flight (0: 2); "
                "whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (0: the "
                "file's layout); whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in "
                "flight (0: one); whether a MoE round's Hyper-Connection scatter reads its inputs but the routed "

@@ -979,6 +979,15 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("mtp_ring", &KernelOptions::mtp_ring),
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
       kernel_flag_opt("kept_taps", &KernelOptions::kept_taps),
+      {"select_loads16",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->select_loads16_given = true;
+         return parse_flag_val(key, val, &o->kernels.select_loads16, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.select_loads16 && !o.select_loads16_given) return "";
+         return o.kernels.select_loads16 ? "select_loads16=1" : "select_loads16=0";
+       }},
       kernel_flag_opt("fold_ahead", &KernelOptions::fold_ahead),
       kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
@@ -1405,6 +1414,7 @@ void take_table_counts(BackendOptions* r) {
   r->kernels.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
   r->kernels.moe_gu_units2 = gemm_tuning_moe_gu_units2(own);
   r->kernels.selector_pairs = gemm_tuning_selector_pairs(own);
+  if (!r->select_loads16_given) r->kernels.select_loads16 = gemm_tuning_select_loads16(own);
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
   if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);

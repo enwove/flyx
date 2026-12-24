@@ -265,6 +265,9 @@ bool gemm_tuning_side_ahead(int tuning) {
 bool gemm_tuning_selector_pairs(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount && tables::kSelectorPairs[tuning] != 0;
 }
+bool gemm_tuning_select_loads16(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSelectLoads16[tuning] != 0;
+}
 bool gemm_tuning_head_screen(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount && tables::kHeadScreen[tuning] != 0;
 }

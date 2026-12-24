@@ -706,6 +706,65 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       g_fail += !ok;
       for (void* p : std::initializer_list<void*>{room.q8, d_r, d_n}) CK(cudaFree(p));
     }
+    {  // the partitioned selector with 16 loads of a scanner's row in flight (KernelOptions::select_loads16) and with
+       // 2, at 1 to FLYX_MAX_ROWS rows: each row's pool (its keys and indices in the scratch) the same bytes, its
+       // candidates and count those of the one-block selector; rows of 248,320 scores (Qwen4-35B-A3B's head), and rows
+       // whose scan ends in single scores (151,935 of rows 151,936 apart) or reads them one at a time (151,935 apart)
+      seed("draft_select_cands loads in flight");
+      KernelOptions o2 = *TL.opt, o16 = *TL.opt;
+      o2.select_loads16 = false;
+      o16.select_loads16 = true;
+      const size_t pools = size_t(FLYX_MAX_ROWS) * kSelectPoolRowBytes;
+      Scratch room2{}, room16{}, none{};
+      room2.q8 = dev<int8_t>(pools);
+      room16.q8 = dev<int8_t>(pools);
+      room2.q8_round_cap = room16.q8_round_cap = pools;
+      Launch L2 = TL, L16 = TL, Ln = TL;
+      L2.opt = &o2;
+      L2.scratch = &room2;
+      L16.opt = &o16;
+      L16.scratch = &room16;
+      Ln.scratch = &none;
+      auto pool_bytes = [](const int8_t* p, int rows) {
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> v(size_t(rows) * kSelectPoolRowBytes);
+        CK(cuda_copy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
+        return v;
+      };
+      auto cands = [](const std::vector<float>& rows, int ld, int r) {  // a row's candidates in order, then the count
+        const int* c = reinterpret_cast<const int*>(rows.data() + size_t(r) * ld);
+        const int n = c[2 * kDraftCandCap];
+        std::vector<int> v(c, c + std::max(0, std::min(n, kDraftCandCap)));
+        std::sort(v.begin(), v.end());
+        v.push_back(n);
+        return v;
+      };
+      bool same_pools = true, same_cands = true;
+      for (const auto& [V, ld] : {std::pair{248320, 248320}, std::pair{151935, 151936}, std::pair{151935, 151935}}) {
+        const std::vector<float> scores = as_f32(randv(size_t(FLYX_MAX_ROWS) * ld, 3.0));
+        for (int R = 1; R <= FLYX_MAX_ROWS; ++R) {
+          const std::vector<float> rows(scores.begin(), scores.begin() + std::ptrdiff_t(R) * ld);
+          float *d2 = up_raw(rows), *d16 = up_raw(rows), *dn = up_raw(rows);
+          draft_select_cands(d2, ld, V, R, L2);
+          const auto pool2 = pool_bytes(room2.q8, R);
+          draft_select_cands(d16, ld, V, R, L16);
+          same_pools = same_pools && pool_bytes(room16.q8, R) == pool2;
+          draft_select_cands(dn, ld, V, R, Ln);
+          const auto r2 = down_raw(d2, rows.size()), r16 = down_raw(d16, rows.size()), rn = down_raw(dn, rows.size());
+          for (int r = 0; r < R; ++r) {
+            const auto c2 = cands(r2, ld, r);
+            same_cands = same_cands && c2.back() >= kDraftCands && c2 == cands(r16, ld, r) && c2 == cands(rn, ld, r);
+          }
+          for (void* p : std::initializer_list<void*>{d2, d16, dn}) CK(cudaFree(p));
+        }
+      }
+      std::printf("  %-4s %-48s\n", same_pools ? "ok" : "FAIL", "draft_select_cands: pools at 16 loads == at 2");
+      std::printf("  %-4s %-48s\n", same_cands ? "ok" : "FAIL", "draft_select_cands: their candidates == one block");
+      g_fail += !same_pools;
+      g_fail += !same_cands;
+      CK(cudaFree(room2.q8));
+      CK(cudaFree(room16.q8));
+    }
   }
 }
 
