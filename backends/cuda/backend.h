@@ -1904,7 +1904,7 @@ struct flyx_seq {
   // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;
   // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
-  // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.
+  // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports.
   uint64_t session_id = 0;
   int paged_kv_mode = FLYX_PAGED_KV_LIVE;
   // The PagedRuntime::backing_epoch and highest active position [0, paged_backed_pos) at which every paged plane a
@@ -2838,10 +2838,12 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
-// homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
+// homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order, then the
+// drafters' (ABI 147) in state order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);
-// ABI 113: seq_size's dry build of `layout`, and the target's caches' FLYX_KV_HOME_* in homes[0, min(n, n_kv_home)).
+// ABI 113: seq_size's dry build of `layout`, and its caches' FLYX_KV_HOME_* in homes[0, min(n, n_kv_home +
+// n_draft_kv_home)): the target's, then the drafters' (ABI 147).
 int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open

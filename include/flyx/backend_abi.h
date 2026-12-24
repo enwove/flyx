@@ -1460,7 +1460,8 @@ typedef struct {
   int32_t bound_pass_rows;
 } flyx_seq_layout;
 
-/* Where one of the target's K/V caches lives (flyx_backend_api::seq_kv_geometry); 0 is never written. */
+/* Where one of the K/V caches lives (flyx_backend_api::seq_kv_geometry): the target's, and the drafters' (FLYX_STATE_KV
+ * states with draft != 0); 0 is never written. */
 #define FLYX_KV_HOME_PAGED 1      /* the paged slots' objects: bound by the dry build; under FLYX_PAGED_KV_OWNER also a
                                    * cache the backend binds to them once they exist (before the resource plan made
                                    * them), which flyx_seq_size::paged 0 tells apart */
@@ -1515,8 +1516,12 @@ typedef struct {
   /* 1 when the dry build bound the paged slots' objects (any K/V plane, low-bit copy or recurrent window):
    * what a cache's FLYX_KV_HOME_PAGED cannot say under OWNER before the objects exist; 0 otherwise. */
   int32_t paged;
-  /* the target's K/V caches (flyx_seq_layout's per-cache order), the entries seq_kv_geometry's homes take. */
+  /* the target's K/V caches (flyx_seq_layout's per-cache order), the entries seq_kv_geometry's homes take first. */
   int32_t n_kv_home;
+  /* the drafters' K/V caches (FLYX_STATE_KV states with draft != 0, in state order), whose homes seq_kv_geometry gives
+   * after the target's: FLYX_KV_HOME_PAGED where the cache binds FLYX_RES_OWNER_DRAFTER planes, else ARENA; 0 where
+   * the backend keeps every drafter cache in the sequence's memory and gives them no homes. */
+  int32_t n_draft_kv_home;
   /* non-manifest VMM buffers at demand_end. device still quotes full capacity. */
   uint64_t demand_device;
   /* Slots actually allocated for a windowed block drafter, or 0 for flat storage or no such cache. */
@@ -1679,7 +1684,11 @@ typedef enum {
   FLYX_RES_OWNER_LAYER = 1,
   FLYX_RES_OWNER_VISIT = 2,
   FLYX_RES_OWNER_REGION = 3,
-  FLYX_RES_OWNER_MOVER = 4
+  FLYX_RES_OWNER_MOVER = 4,
+  /* a drafter's K/V cache in the paged slots: owner_index its place among the description's drafter caches (the
+   * FLYX_STATE_KV states with draft != 0, in state order), part 2 x owner_index its K plane and 2 x owner_index + 1 its
+   * V, each the cache's layers stacked, layer l's positions from l x positions x a position's bytes */
+  FLYX_RES_OWNER_DRAFTER = 5
 } flyx_res_owner_kind;
 
 typedef enum {
@@ -2191,9 +2200,10 @@ typedef struct flyx_backend_api {
    * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
    * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
-  /* optional.  seq_size for `layout` with the homes its dry build gives the target's K/V caches: *out as
-   * seq_size fills it (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in
-   * flyx_seq_layout's per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied
+  /* optional.  seq_size for `layout` with the homes its dry build gives the K/V caches: *out as seq_size fills it
+   * (paged_kv included), and for i < n a FLYX_KV_HOME_* in homes[i]: the target's cache i in flyx_seq_layout's per-cache
+   * order for i < out->n_kv_home, then the drafters' cache i - out->n_kv_home up to out->n_kv_home +
+   * out->n_draft_kv_home.  n = 0 (homes may be NULL): the counts alone.  Copied
    * into the caller's array: nothing returned points into the backend.  The dry build makes no sequence, claim or mapping
    * and does no device work.  *out's device bytes hold the round graphs' room as seq_size's do: where a round plan's
    * graph is to be sized, CUDA makes seq_size's counting sequence (seq_new_capture) for the call, in device and

@@ -2557,18 +2557,21 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
-  // ABI 113: the capacity the build gave it, whether it bound the slots' objects, and its target caches' homes.
+  // ABI 113: the capacity the build gave it, whether it bound the slots' objects, and its caches' homes: the target's,
+  // then the drafters' (ABI 147), each list in state order, which for the drafters' is their drafter ordinal.
   out->kv_cap = s.cap;
   out->rows_cap = s.rows_cap;
   out->wide_rows = m->wide_rows;
   out->draft_ring_slots = s.dring.slots();
   out->paged = s.binds_paged_slots() ? 1 : 0;
   out->n_kv_home = target_kv_count(m);
+  out->n_draft_kv_home = int32_t(m->states.kv.size()) - out->n_kv_home;
   if (homes) {
     homes->clear();
     if (s.kv_home.size() != m->states.kv.size()) return fail("seq_kv_geometry: a cache the build placed nowhere");
-    for (size_t i = 0; i < s.kv_home.size(); ++i)
-      if (!m->states.kv[i].draft) homes->push_back(s.kv_home[i]);
+    for (bool draft : {false, true})
+      for (size_t i = 0; i < s.kv_home.size(); ++i)
+        if (m->states.kv[i].draft == draft) homes->push_back(s.kv_home[i]);
   }
   qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;

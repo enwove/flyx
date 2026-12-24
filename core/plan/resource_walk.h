@@ -149,8 +149,8 @@ struct WalkOptions {
   bool include_lent_in_arena = false;
   // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
-  // A decode plan: objects lives_in_decode_seq_allocation() names (row_result, feature_tap, non-visit kv_exact and
-  // recurrent_state) sit in the sequence's unpaged allocation (already deducted via seq_size.unpaged_device; fixed
+  // A decode plan: objects lives_in_decode_seq_allocation() names (row_result, feature_tap, the state the session
+  // holds) sit in the sequence's unpaged allocation (already deducted via seq_size.unpaged_device; fixed
   // addresses for CUDA graphs, never mapped through ObjectTable), so held_peak_bytes leaves them out whatever their
   // Keep (resident spans and lent pieces alike), as PagedRuntime::load_plan does.
   bool exclude_decode_lent_rows = false;
@@ -244,9 +244,15 @@ inline uint64_t walk_held_vram(const WalkResult& w) {
 WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options = {});
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
+// True for state the session keeps in its own memory in every phase, never a plane of the paged slots: kv_exact or
+// recurrent_state owned neither by a target visit nor by a drafter's paged planes (OwnerKind::drafter) -- a drafter
+// cache the session holds itself (OwnerKind::model), its other state.  The backend states the same rule
+// (backends/cuda/runtime/paged/object_table.h held_by_sequence).
+bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
+
 // True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
-// row_result, feature_tap, and kv_exact / recurrent_state not owned by a visit (drafter K/V, session state).  The one
-// rule walk() (WalkOptions::exclude_decode_lent_rows) and the backend's publish simulation share.
+// row_result, feature_tap, and the state the session holds (held_by_session).  The one rule walk()
+// (WalkOptions::exclude_decode_lent_rows), the backend's publish simulation and its plan translation share.
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
 // C strings kept one after another in one buffer: a plan names every object of its manifest, ~10^4 on a model with many

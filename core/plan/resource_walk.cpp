@@ -1646,11 +1646,16 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   return out;
 }
 
+bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
+  using interfaces::ObjectKind;
+  using interfaces::OwnerKind;
+  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) && owner != OwnerKind::visit &&
+         owner != OwnerKind::drafter;
+}
+
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
   using interfaces::ObjectKind;
-  if (kind == ObjectKind::row_result || kind == ObjectKind::feature_tap) return true;
-  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) &&
-         owner != interfaces::OwnerKind::visit;
+  return kind == ObjectKind::row_result || kind == ObjectKind::feature_tap || held_by_session(kind, owner);
 }
 
 }  // namespace flyx::plan

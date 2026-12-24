@@ -130,9 +130,7 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
     for (const auto& p : in) {
       if (p.object < 0) continue;
       const ObjectRecord& rec = objs.get(p.object);
-      // bind_kv.cpp binds only target visit K/V planes (FLYX_RES_OWNER_VISIT); drafter K/V stays in the
-      // session's own arena and has no host backing in ObjectTable.
-      if (rec.kind == ObjectClass::kv_exact && rec.owner_kind != FLYX_RES_OWNER_VISIT) continue;
+      if (held_by_sequence(rec.kind, rec.owner_kind)) continue;  // in the sequence's own memory: nothing to map
       const bool visit_kv = seq != nullptr && rec.owner_kind == FLYX_RES_OWNER_VISIT &&
                             (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft);
       if (!paged_pass_keeps_visit_kv(visit_kv, p.object, bound_kv)) continue;

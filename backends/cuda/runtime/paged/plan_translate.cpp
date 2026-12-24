@@ -370,12 +370,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         throw std::invalid_argument("paged PagedRuntime::load_plan: streamed piece on '" + rec.name +
                                     "' has no arena_offset (per-pull VMM mapping is deleted; provide a StreamArenaPlan)");
       } else if (is_device_lifecycle) {
-        const bool decode_seq_obj =
-            (plan.phase == 1u) &&
-            (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap ||
-             ((rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) &&
-              rec.owner_kind != FLYX_RES_OWNER_VISIT));
-        if (!decode_seq_obj) has_unarena_step_pieces = true;
+        if (!(plan.phase == 1u && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind)))
+          has_unarena_step_pieces = true;
       }
     }
     return sp;
@@ -749,11 +745,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const StepPiece& sp : tp.fixed_resident) {
         if (sp.bytes == 0 || !is_active(sp.object)) continue;
         const auto& rec = rt.table_.get(sp.object);
-        if (plan.phase == 1u &&
-            (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap ||
-             ((rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) &&
-              rec.owner_kind != FLYX_RES_OWNER_VISIT)))
-          continue;
+        if (plan.phase == 1u && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind)) continue;
         const size_t g0 = sp.offset / gran;
         const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
         auto& bits = fg[sp.object];

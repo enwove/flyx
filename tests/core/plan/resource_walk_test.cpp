@@ -2069,6 +2069,13 @@ int main() {
               !plan::lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
           "the decode sequence allocation holds rows, taps and non-visit K/V and state only");
+    check(!plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              plan::held_by_session(ObjectKind::kv_exact, OwnerKind::model) &&
+              plan::held_by_session(ObjectKind::recurrent_state, OwnerKind::layer) &&
+              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::visit) &&
+              !plan::held_by_session(ObjectKind::row_result, OwnerKind::model),
+          "a drafter's paged K/V planes are the plan's, like a visit's; the session holds the rest of K/V and state");
   }
   {
     // stage_ring_bytes rides on WalkResult and is charged in the pinned host peak under staging.

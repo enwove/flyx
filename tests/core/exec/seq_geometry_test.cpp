@@ -57,6 +57,7 @@ struct Mock {
   int rc = 0;                         // what seq_kv_geometry returns
   std::string error;                  // its last_error
   std::vector<int32_t> owner_homes;   // each cache's home under OWNER or LIVE (OFF: every cache FLYX_KV_HOME_ARENA)
+  std::vector<int32_t> draft_homes;   // each drafter cache's, written after the target's (OFF: FLYX_KV_HOME_ARENA)
   int64_t kv_headroom = 32;           // kv_cap = max_ctx + kv_headroom
   int32_t rows_cap = INT32_MAX;
   int32_t wide_rows = 16;
@@ -85,11 +86,14 @@ int mock_seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq
   if (g.count_override > -1000) count = g.count_override;
   if (g.second_count >= 0 && g.calls > 1) count = g.second_count;
   out->n_kv_home = count;
+  out->n_draft_kv_home = int32_t(g.draft_homes.size());
   if (!g.write_homes) return 0;
-  for (int32_t i = 0; i < std::min(n, count); ++i) {
+  for (int32_t i = 0; i < std::min(n, count + out->n_draft_kv_home); ++i) {
     int32_t h = 0;
     if (layout->paged_kv == FLYX_PAGED_KV_OFF) {
       h = FLYX_KV_HOME_ARENA;
+    } else if (i >= count) {
+      h = g.draft_homes[size_t(i - count)];
     } else if (!g.owner_homes.empty()) {
       h = g.owner_homes[size_t(i) % g.owner_homes.size()];
     }
@@ -163,7 +167,8 @@ void test_home_conversion() {
   SessionKvGeometry out;
   out.kv_cap = 7;
   std::string err;
-  check(!session_kv_geometry_from(size, homes, 1, &out, &err) && contains(err, "counts 2 target caches, 1 homes"),
+  check(!session_kv_geometry_from(size, homes, 1, &out, &err) &&
+            contains(err, "counts 2 target and 0 drafter caches, 1 homes"),
         "conversion: a home count other than n_kv_home is refused");
   check(out.kv_cap == 7, "conversion: a refused answer writes nothing");
   check(session_kv_geometry_from(size, homes, 2, &out, &err) && out.kv_cap == 100 && out.rows_cap == 8 &&
@@ -198,6 +203,30 @@ void test_home_conversion() {
   check(!session_kv_geometry_from(off_size, homes, 2, &out, &err, PagedKvMode::off) &&
             contains(err, "is paged, contradicting the FLYX_PAGED_KV_OFF") && out.kv_cap == 7,
         "conversion, OFF: a paged home contradicts the quote, refused, nothing written");
+
+  // The drafters' homes follow the target's, each by its drafter ordinal, into a list of their own.
+  flyx_seq_size drafted = size;
+  drafted.n_draft_kv_home = 2;
+  const int32_t all_homes[4] = {FLYX_KV_HOME_PAGED, FLYX_KV_HOME_ARENA, FLYX_KV_HOME_ARENA, FLYX_KV_HOME_PAGED};
+  check(!session_kv_geometry_from(drafted, all_homes, 2, &out, &err) &&
+            contains(err, "counts 2 target and 2 drafter caches, 2 homes"),
+        "conversion: the drafters' homes must be read too");
+  check(session_kv_geometry_from(drafted, all_homes, 4, &out, &err) &&
+            out.cache_home == std::vector<KvHome>{KvHome::paged, KvHome::arena} &&
+            out.draft_home == std::vector<KvHome>{KvHome::arena, KvHome::paged},
+        "conversion: the target's homes, then the drafters' in a list of their own");
+  const int32_t bad_draft[4] = {FLYX_KV_HOME_PAGED, FLYX_KV_HOME_ARENA, 0, FLYX_KV_HOME_PAGED};
+  check(!session_kv_geometry_from(drafted, bad_draft, 4, &out, &err) &&
+            contains(err, "drafter cache 0 has home 0 (the build placed it nowhere)"),
+        "conversion: a drafter cache placed nowhere is refused, named as the drafters' own");
+  const int32_t off_draft[4] = {FLYX_KV_HOME_ARENA, FLYX_KV_HOME_ARENA, FLYX_KV_HOME_ARENA, FLYX_KV_HOME_PAGED};
+  check(!session_kv_geometry_from(drafted, off_draft, 4, &out, &err, PagedKvMode::off) &&
+            contains(err, "drafter cache 1 is paged, contradicting the FLYX_PAGED_KV_OFF"),
+        "conversion, OFF: a paged drafter home contradicts the quote too");
+  auto negative = drafted;
+  negative.n_draft_kv_home = -1;
+  check(!session_kv_geometry_from(negative, all_homes, 1, &out, &err) && contains(err, "negative cache count"),
+        "conversion: a negative drafter cache count is refused");
 }
 
 void test_separate_homes() {
@@ -227,6 +256,18 @@ void test_separate_homes() {
   check(off && off->paged_kv_mode == PagedKvMode::off && off->paged_kv_off(),
         "homes, OFF: the successful quote freezes the OFF fact into the geometry");
   check(geo->cache_home[0] == KvHome::paged, "homes: the OWNER geometry handed out is unchanged by the OFF query");
+  check(geo->draft_home.empty() && off->draft_home.empty(), "homes: no drafter cache, no drafter home");
+
+  g.draft_homes = {FLYX_KV_HOME_PAGED, FLYX_KV_HOME_ARENA};
+  std::shared_ptr<const SessionKvGeometry> drafted;
+  check(query_seq_geometry(&api, bm_a(), layout_of(4096, FLYX_PAGED_KV_OWNER), &size, &drafted, &err) &&
+            drafted && drafted->cache_home == geo->cache_home &&
+            drafted->draft_home == std::vector<KvHome>{KvHome::paged, KvHome::arena} && size.n_draft_kv_home == 2,
+        "homes, OWNER: the drafters' homes read after the target's, in their own list");
+  std::shared_ptr<const SessionKvGeometry> drafted_off;
+  check(query_seq_geometry(&api, bm_a(), layout_of(4096, FLYX_PAGED_KV_OFF), nullptr, &drafted_off, &err) &&
+            drafted_off && drafted_off->draft_home == std::vector<KvHome>(2, KvHome::arena),
+        "homes, OFF: every drafter cache in the session's own memory");
 
   flyx_seq_size only_size{};
   check(query_seq_geometry(&api, bm_a(), layout_of(2048, FLYX_PAGED_KV_LIVE), &only_size, nullptr, &err) &&
@@ -301,7 +342,7 @@ void test_errors() {
   // A model of more caches than the first ask holds is asked again; the same layout counting otherwise is refused.
   reset(std::vector<int32_t>(300, FLYX_KV_HOME_ARENA));
   g.second_count = 299;
-  refused_untouched(good, "unstable cache count", "counted 300, then 299 target caches");
+  refused_untouched(good, "unstable cache count", "counted 300 and 0, then 299 and 0 target and drafter caches");
   check(g.calls == 2, "unstable cache count: two dry builds");
 }
 
@@ -320,6 +361,17 @@ void test_many_caches() {
           tag + ": every home read");
     check(g.calls == (caches > 256 ? 2 : 1), tag + ": a second dry build only past the first ask's room");
   }
+  // The first ask's room holds the target's homes and the drafters' together.
+  reset(std::vector<int32_t>(250, FLYX_KV_HOME_ARENA));
+  g.draft_homes.assign(10, FLYX_KV_HOME_ARENA);
+  g.draft_homes.back() = FLYX_KV_HOME_PAGED;
+  const flyx_backend_api api = mock_api();
+  std::shared_ptr<const SessionKvGeometry> geo;
+  std::string err;
+  check(query_seq_geometry(&api, bm_a(), layout_of(1024, FLYX_PAGED_KV_OWNER), nullptr, &geo, &err) && geo &&
+            geo->cache_home.size() == 250 && geo->draft_home.size() == 10 && geo->draft_home.back() == KvHome::paged &&
+            g.calls == 2,
+        "250 target and 10 drafter caches: asked again with room for every home, each read");
 }
 
 void test_missing() {

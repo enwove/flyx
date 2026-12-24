@@ -31,7 +31,8 @@ using namespace flyx::cuda;
 struct Geometry {
   int rc = -1;
   flyx_seq_size size{};
-  std::vector<int32_t> homes;
+  std::vector<int32_t> homes;        // the target's caches'
+  std::vector<int32_t> draft_homes;  // the drafters' caches', after the target's in seq_kv_geometry's array
 };
 
 Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, flyx_seq_layout layout, int mode) {
@@ -39,8 +40,10 @@ Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, flyx_seq_layout l
   Geometry g;
   flyx_seq_size count{};
   if ((g.rc = api->seq_kv_geometry(m, &layout, &count, nullptr, 0)) != 0) return g;
-  g.homes.assign(size_t(count.n_kv_home), 0);
-  g.rc = api->seq_kv_geometry(m, &layout, &g.size, g.homes.data(), count.n_kv_home);
+  std::vector<int32_t> homes(size_t(count.n_kv_home) + size_t(count.n_draft_kv_home), 0);
+  g.rc = api->seq_kv_geometry(m, &layout, &g.size, homes.data(), int32_t(homes.size()));
+  g.homes.assign(homes.begin(), homes.begin() + count.n_kv_home);
+  g.draft_homes.assign(homes.begin() + count.n_kv_home, homes.end());
   return g;
 }
 
