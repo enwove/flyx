@@ -328,19 +328,20 @@ router's ids come back to the host, the groups the rows route to are copied into
 and the group table points at them; every GEMM of the layer, and the pass gather's copies of its pinned experts, read
 through that table after the copy. The planner takes the bound layout for such a prompt where that costs less than
 the prompt's own layout (`core/plan/bound_pass_stage.h`): the routed groups' expected bytes (a group is routed by one
-of the rows with probability `1 - (1 - top_k × share)^rows`, its share from the expert heat, the prior or an even
-share) at the pageable copy rate, plus a wait for each layer's router (two launches), against every pageable group
-streamed by the prompt's own layout and its two publishes at what a publish has cost past its copies
-(`exec::PublishOverhead`). It takes it only where the stage the layout was priced with holds the groups a pass of
-those rows can route to: the stage is priced for rounds of the widest of the round rows and the rows every session
-keeps room for (`WorkBatch::bound_pass_rows`, the width the load keeps: `Engine::keep_bound_pass_rows`, so every decode
-layout from the load's on is priced for such a pass), and the stage a bound pass grows to stays inside what the plan
-was admitted with. That stage is device memory the decode layout's resident experts, and the decode expert
-cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of `round_rows × top_k`, charged in the
-plan's device need (`walk_device_need`) like the rounds' own. A layer whose prompt GEMMs do not all read the group
-tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or adapters, a GEMM other than the prompt
-MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows` of 0 under a layout keeping pageable
-experts there, and a pass that reaches pageable experts any other way fails rather than read the placeholders.
+of the rows' pairs with probability `1 - (1 - share)^(rows × top_k)`, as a round's stage prices it, its share from the
+expert heat, the prior or an even share) at the pageable copy rate, plus a wait for each layer's router (two
+launches), against every pageable group streamed by the prompt's own layout and its two publishes at what a publish
+has cost past its copies (`exec::PublishOverhead`). It takes it only where the stage the layout was priced with holds
+the groups a pass of those rows can route to: the stage is priced for rounds of the widest of the round rows and the
+rows every session keeps room for (`WorkBatch::bound_pass_rows`, the width the load keeps:
+`Engine::keep_bound_pass_rows`, so every decode layout from the load's on is priced for such a pass), and the stage a
+bound pass grows to stays inside what the plan was admitted with. That stage is device memory the decode layout's
+resident experts, and the decode expert cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of
+`round_rows × top_k`, charged in the plan's device need (`walk_device_need`) like the rounds' own. A layer whose
+prompt GEMMs do not all read the group tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or
+adapters, a GEMM other than the prompt MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows`
+of 0 under a layout keeping pageable experts there, and a pass that reaches pageable experts any other way fails
+rather than read the placeholders.
 
 The room is the session's own: every sequence keeps it in its memory, counted in its bytes
 (`flyx_seq_layout::bound_pass_rows`, ABI 142), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
