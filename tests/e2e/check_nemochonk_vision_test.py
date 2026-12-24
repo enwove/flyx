@@ -97,7 +97,7 @@ def main():
                       f"{side} x {side} at the vision step's context: {taken} tokens of its own {whole} ({own}), "
                       f"in a prompt of {prompt}")
                 tokens, rows = check_nemochonk.read_kld_save(saved)
-                check(len(tokens) == TOKENS + 1 and rows.shape[0] == TOKENS,
+                check(tokens.shape == (1, TOKENS + 1) and rows.shape[:2] == (1, TOKENS),
                       f"{side} x {side}: the saved file holds {TOKENS} positions of the answer")
             default = cmd[:ctx] + cmd[ctx + 2:] if ctx is not None else cmd
             line = image_line(default, f"{side} x {side}, kld's default context")

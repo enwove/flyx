@@ -74,6 +74,9 @@ import urllib.request
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "bench" / "quality"))
+from kld_save import read_kld_save  # noqa: E402
+
 STEPS = ("kl", "chunked", "mtp", "precision", "speed", "vision", "flash", "scans", "compare")
 # llama.cpp's reference runs: the experts on the CPU, prompt batches included.  Its CUDA MXFP4 experts take 4-bit
 # activations, whose own KL against this path (0.038 on Nano) is past the kl step's bar.
@@ -377,20 +380,6 @@ def compare(r: Runner, a, t: Table):
 # -- vision: against llama.cpp's top 20
 
 
-def read_kld_save(path: Path) -> tuple[list[int], np.ndarray]:
-    """kld --save's file: 'FLYXKLD1', int32 vocab, texts, tokens a text, the tokens, then a float32 log-probability
-    row over the vocabulary a position (the distribution after the position's token)."""
-    raw = path.read_bytes()
-    if raw[:8] != b"FLYXKLD1":
-        raise StepFailed(f"{path} is not a kld --save file")
-    vocab, texts, length = np.frombuffer(raw, dtype=np.int32, count=3, offset=8)
-    if texts != 1:
-        raise StepFailed(f"{path}: {texts} texts, one expected")
-    tokens = np.frombuffer(raw, dtype=np.int32, count=length, offset=20).tolist()
-    rows = np.frombuffer(raw, dtype=np.float32, offset=20 + 4 * length).reshape(-1, vocab)
-    return tokens, rows
-
-
 def vision_kld_command(a, image: Path, answer: Path, tokens: int, saved: Path) -> list:
     """The vision step's kld run, at llama-server's context (VISION_CTX): kld's own default (2048) shrinks an image of
     more than 888 tokens, which llama.cpp takes whole."""
@@ -479,6 +468,9 @@ def vision(r: Runner, a, t: Table):
         if taken != own:  # flyx shrank it: another image than llama.cpp's
             continue
         tokens, rows = read_kld_save(saved)
+        if len(tokens) != 1:
+            raise StepFailed(f"{saved}: {len(tokens)} texts, one expected")
+        tokens, rows = tokens[0].tolist(), rows[0]
         if tokens != ids:
             t.held(step, f"{image.name}: flyx's tokens of llama.cpp's answer", "other tokens", "llama.cpp's",
                    False)
