@@ -60,9 +60,10 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
 // as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
 // bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
-// round and batch_hc.cpp's attn_seqs alike.
+// round and batch_hc.cpp's attn_seqs alike.  index_beside (QSA): attn_layer launched the index's stages on L.side's
+// stream (its selection in s->index_selected), joined here before the attention.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
-                   float* out, float* part, const Launch& L, bool may_stage_q8);
+                   float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);

@@ -154,6 +154,7 @@ inline void destroy_side(SideStream& s) {
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits;
 //                         NVFP4 weights on both sides, 1..16 rows: gemm_fp4_glu; the same bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
+//                         (and a QSA round's indexer after the attention's input projection, not beside it)
 //   side_ahead=0|1        a round's side stream at the device's default / greatest priority, with 1 its graphs'
 //                         kernels at their streams' priorities and a MoE round's shared expert on it from the layer's
 //                         input read on, beside the router (the same bits; default: the GPU's own table, side_ahead)

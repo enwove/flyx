@@ -2276,21 +2276,71 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
   }
 }
 
+// The tiles a round of a sequence's rows takes for its indexer's scores and for its attention.
+static QsaPassTiling round_tiling(const Pass& ps, const SparseIndex& ix) {
+  const flyx_seq* s = ps.s;
+  const int cap_stride = s->cap / s->m->need.index_group + 1;
+  return qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes, s->index_selected_cap, ix.group,
+                         s->position + ps.rows, false);
+}
+
+// Whether attn_layer runs a QSA round's indexer beside q|k|v's GEMM and the rotary (qsa_round_index_beside): a
+// sequence's fused round of up to 16 rows (no tree, K/V on the device) whose index_in GEMM reads rows staged in 8 bits,
+// all of them in one tile of scores and of the attention (indexed_attention's launches, in two streams).
+static bool qsa_index_beside(const Pass& ps, const AttnBlock& a, const Launch& L, bool fused) {
+  if (!fused || !ps.round || ps.batch || tree_of(ps) || ps.rows > FLYX_MAX_ROWS || a.index_state < 0 ||
+      ps.s->kv[size_t(a.kv)].qsa_host() || !a.index_in.q8_inputs() ||
+      (a.index_heads + 1) * a.index_dim > kSideColumns)
+    return false;
+  if (!(L.side && L.side->st && opts(L).side_stream && L.scratch && L.scratch->side_parts)) return false;
+  const QsaPassTiling tiling = round_tiling(ps, sparse_index(a, ps.pos_3d));
+  return tiling.score_tile >= ps.rows && tiling.attend_tile >= ps.rows;
+}
+
+// A QSA round's indexer on L.side's stream from the rows staged for the projections: index_in's GEMM (side_scratch:
+// split sums of its own), the rows' index keys (qsa_write_index), their groups' scores and the ones each keeps into
+// s->index_selected, which qsa_round_seq attends with after L.side->join.  indexed_attention's launches on the same
+// inputs: the same bits.
+static void qsa_round_index_beside(const Pass& ps, const AttnBlock& a, const Launch& L) {
+  flyx_seq* s = ps.s;
+  const int R = ps.rows, H = a.hidden, width = (a.index_heads + 1) * a.index_dim;
+  const SparseIndex ix = sparse_index(a, ps.pos_3d);
+  const QsaPassTiling tiling = round_tiling(ps, ix);
+  const IndexCache cache = s->index_bufs.at(a.index_state).ref();
+  const Scratch side_scr = side_scratch(*L.scratch);
+  Launch on = L;
+  on.st = L.side->st;
+  on.scratch = &side_scr;
+  on.side = nullptr;
+  CK(cudaEventRecord(L.side->fork, L.st));
+  CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+  gemm_presplit(a.index_in, width, H, ps.v.b.index_proj, width, R, false, on);
+  qsa_write_index(ix, ps.v.b.index_proj, cache, R, s->P, nullptr, on.st, &on);
+  qsa_score_and_select(ix, ps.v.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, s->index_selected, s->P,
+                       nullptr, on.st, false, s->index_select_scratch, &on);
+  CK(cudaEventRecord(L.side->join, on.st));
+}
+
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
-                   float* out, float* part, const Launch& L, bool may_stage_q8) {
+                   float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside) {
   flyx_seq* s = ps.s;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd, R = ps.rows;
   const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, L.st);
   const SparseIndex ix = sparse_index(a, ps.pos_3d, index_proj, proj, ld_proj);
   const int splits = part ? qsa_decode_splits(ix.keep, ix.group, kQsaDecodeSplits) : 1;
   const bool stage_q8 = may_stage_q8 && splits > 1;
-  const int cap_stride = s->cap / s->m->need.index_group + 1;
-  const QsaPassTiling tiling = qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes,
-                                               s->index_selected_cap, ix.group, s->position + R, false);
+  const float* gate = a.gate ? proj + nh * hd : nullptr;
+  if (index_beside) {
+    CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+    qsa_selected_attention(ix, s->index_selected, q, kb.ref(), nh, nkv, hd, gate, ld_proj, out, 0, R, s->P, nullptr,
+                           L.st, part, kQsaDecodeSplits, false, nullptr, {}, {}, qsa_decode_tc(L), &L, stage_q8, R);
+    return stage_q8;
+  }
+  const QsaPassTiling tiling = round_tiling(ps, ix);
   indexed_attention(ix, index_proj, s->index_bufs.at(a.index_state).ref(), s->index_scores, tiling.stride,
-                    s->index_selected, q, kb.ref(), nh, nkv, hd, a.gate ? proj + nh * hd : nullptr, ld_proj, out, R,
-                    s->P, nullptr, L.st, tiling.score_tile, part, kQsaDecodeSplits, false, s->index_select_scratch,
-                    nullptr, qsa_decode_tc(L), tiling.attend_tile, &L, stage_q8);
+                    s->index_selected, q, kb.ref(), nh, nkv, hd, gate, ld_proj, out, R, s->P, nullptr, L.st,
+                    tiling.score_tile, part, kQsaDecodeSplits, false, s->index_select_scratch, nullptr,
+                    qsa_decode_tc(L), tiling.attend_tile, &L, stage_q8);
   return stage_q8;
 }
 
@@ -2351,7 +2401,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // float32 rows, not the staged ones): the fused producer writes them beside its staged ones (rv.b.h), the attention
   // its output in float32 (rv.b.act), which the out projection's GEMM stages.
   const int ldu = s->m->need.lora;
-  bool index_proj_done = false;
+  bool index_proj_done = false, index_beside = false;
   if (a.body_only) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == a.w_in.q8_inputs() &&
                         can_stage_lin(a.w_in, H, R, L);
@@ -2364,13 +2414,19 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
     }
-    if (staged || staged_pass) gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-    else gemm(rv.b.x, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-    if (staged_ix) {
+    // A round's indexer from the staged rows on the side stream, q|k|v's GEMM beside it on L's alone (its narrow runs
+    // too, gemm_blocks_staged_runs: the side stream is the indexer's until qsa_round_seq joins it).
+    index_beside = staged_ix && qsa_index_beside(ps, a, L, fused);
+    if (index_beside) qsa_round_index_beside(ps, a, L);
+    Launch on_main = L;
+    if (index_beside) on_main.side = nullptr;
+    if (staged || staged_pass) gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, on_main);
+    else gemm(rv.b.x, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, on_main);
+    if (staged_ix && !index_beside) {
       const int width = (a.index_heads + 1) * a.index_dim;
       gemm_presplit(a.index_in, width, H, rv.b.index_proj, width, R, false, L);
-      index_proj_done = true;
     }
+    index_proj_done = staged_ix;
   } else if (x16) {
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
     if (norm_a4(a.w_in, H, R, L)) {  // q|k|v's GEMM alone reads the norm's rows: in NVFP4, as it reads them
@@ -2457,7 +2513,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const bool may_stage_q8 = fused && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 && hd <= 256 &&
                               can_stage_lin(a.w_out, nh * hd, R, L);
     if (qsa_round_seq(ps, a, rv.b.proj, rv.ld_proj, rv.b.index_proj, rv.b.qbuf, rv.b.act, rv.b.part, L,
-                      may_stage_q8))
+                      may_stage_q8, index_beside))
       gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
     else
       gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
