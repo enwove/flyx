@@ -293,9 +293,9 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       extra_ms += add;
     }
     if (rr.pinned_b > 0.0) {
-      const double experts = w.moe_expert_bytes_one > 0.0 ? rr.pinned_b / w.moe_expert_bytes_one : 1.0;
-      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0, experts,
-                                                  /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
+      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0,
+                                                  rr.pinned_experts, /*row_handoff_bytes=*/0,
+                                                  /*allow_cpu_compute=*/false);
       const double add = std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
       step_ms += add;
       extra_ms += add;

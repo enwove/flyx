@@ -835,7 +835,8 @@ uint64_t kept_pinned_bytes(uint64_t own_pinned_peak, uint64_t own_private_pageab
   if (session_pinned_peak <= own_pinned_peak) return 0;
   uint64_t kept = session_pinned_peak - own_pinned_peak;
   const auto room = [](uint64_t budget, uint64_t used) { return budget > used ? budget - used : uint64_t{0}; };
-  if (budgets.pinned_bytes > 0) kept = std::min(kept, room(budgets.pinned_bytes, own_pinned_peak));
+  if (const PinnedCap pin = budgets.pinned_cap(); pin.capped())
+    kept = std::min(kept, pin.less(own_pinned_peak).bytes());
   if (budgets.ram_bytes > 0) {
     const uint64_t own_ram = own_private_pageable > std::numeric_limits<uint64_t>::max() - own_pinned_peak
                                  ? std::numeric_limits<uint64_t>::max()

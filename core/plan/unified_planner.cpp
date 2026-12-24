@@ -4964,7 +4964,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         const double w_pin_after_sc = std::max(0.0, double(g_w_pinned_fixed) - v_keep);
         const double pinned_lb = w_pin_after_sc + stage_ring_lb;
         const double ram_lb = pinned_lb + double(g_w_pageable);
-        if (sb.pinned_cap().capped() && pinned_lb > double(sb.pinned_bytes)) pinned_ok = false;
+        if (sb.pinned_cap().capped() && pinned_lb > double(sb.pinned_cap().bytes())) pinned_ok = false;
         if (sb.ram_bytes > 0 && ram_lb > double(sb.ram_bytes)) ram_ok = false;
       }
 
@@ -4987,9 +4987,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             (w_pg_shape > 0.0) ? std::min(w_pg_shape, double(std::max(g_max_layer_pg, g_w_pair_max))) : 0.0;
       } else {
         const double w_host_need = req.state.single_copy_experts ? w_stream_unique : double(g_w_total);
-        const double w_pg_raw = (sb.pinned_cap().capped() && w_host_need > double(sb.pinned_bytes))
-                                    ? (w_host_need - double(sb.pinned_bytes))
-                                    : 0.0;
+        const PinnedCap pin = sb.pinned_cap();
+        const double w_pg_raw =
+            (pin.capped() && w_host_need > double(pin.bytes())) ? (w_host_need - double(pin.bytes())) : 0.0;
         const double ring_cap = double(g_w_pair_max);
         w_pg_shape = (w_pg_raw > 0.0) ? std::min(w_stream_unique, w_pg_raw + std::min(w_stream_unique, ring_cap)) : 0.0;
         stage_ring_est = (w_pg_shape > 0.0) ? std::min(w_pg_shape, ring_cap) : 0.0;
