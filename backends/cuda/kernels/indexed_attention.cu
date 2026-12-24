@@ -4122,9 +4122,6 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
                      cudaStream_t st, const Launch* L) {
   if (rows <= 0) return;
   if (ix.mode == FLYX_INDEX_DSA) {
-    if (ix.group != 1 || ix.kn == nullptr || ix.kb == nullptr || (ix.key_bits != 16 && ix.key_bits != 32))
-      throw std::invalid_argument(
-          "qsa_write_index: DSA needs group 1, the key norm's weight and bias, key_bits 16 or 32");
     const int raw_lo = cache.raw_ring > 0 ? std::max(0, rows - cache.raw_ring) : rows;
     const int blocks = std::min(ceil_div(rows, kDsaWriteWarps), 1024);
     auto run = [&](auto e_tag) {
@@ -4208,8 +4205,6 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
   if (ix.mode == FLYX_INDEX_DSA) {
     // DSA: the vector kernel every pass (prefill_tc does not apply), so a row's scores are the same bits in a
     // prompt pass, a round and alone.
-    if (ix.group != 1 || ix.w == nullptr || ix.ldw < ix.heads)
-      throw std::invalid_argument("qsa_score_groups: DSA needs group 1 and the rows' head weights (ldw >= heads)");
     if (ix.dim <= 32) launch_score_vec_prec<1, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 64) launch_score_vec_prec<2, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 128) launch_score_vec_prec<4, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
