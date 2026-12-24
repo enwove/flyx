@@ -5648,6 +5648,15 @@ void MoeRun::start_shared_side() {
   CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
   run_shared_body_on(on);
   CK(cudaEventRecord(L.side->join, on.st));
+  // In a capture the side stream lets go of the branch's last kernel once the join holds it (leave() waits on the
+  // join; every branch forked onto the side stream waits on its own fork first).  Kept, it would be a dependency of
+  // the next branch too, and with that second edge out the graph runs the HC block's scatter after the join on
+  // another stream than the routed experts' down projection: its programmatic dependency on that projection becomes
+  // a full one (the scatter starts only once the projection has ended).
+  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(on.st, &capturing));
+  if (capturing == cudaStreamCaptureStatusActive)
+    CK(cudaStreamUpdateCaptureDependencies(on.st, nullptr, nullptr, 0, cudaStreamSetCaptureDependencies));
   shared_side_active = true;
 }
 
