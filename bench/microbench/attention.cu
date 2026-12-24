@@ -210,7 +210,8 @@ void bench_attn_host(int argc, char** argv) {
 // heads of 256 dims at 260,000 positions, rounds of 1, 2, 4, 8 and 16 rows), random queries, keys, values and
 // scales.  us (the median of five timings of ten rounds) and GB/s of K and V, and the outputs' FNV-1a hash, so that
 // two builds compare their bits.  FLYX_BENCH_SPLITS=N: N splits instead; FLYX_BENCH_Q8=1: the queries in e4m3, on the
-// FP8 tensor cores where they sum in float32 (the backend option rows_attention_q=fp8).
+// FP8 tensor cores where they sum in float32 (the backend option rows_attention_q=fp8); FLYX_BENCH_KV=nvfp4: an NVFP4
+// cache instead (its queries binary16).
 void bench_attn_round(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 24, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
@@ -234,28 +235,39 @@ void bench_attn_round(int argc, char** argv) {
     g_bench_opts.rows_mma_q8 = true;
     g_bench_opts.fp8_mma = prop.major * 10 + prop.minor >= 90 && compiled_arch() >= 89;
   }
-  const size_t bytes = size_t(ctx) * nkv * hd;  // of K, and of V
-  const cudaStream_t st = 0;                    // time_ms's
+  flyx::kv_storage::KvFormat kv_fmt = flyx::kv_storage::KvFormat::fp8;
+  if (const char* e = std::getenv("FLYX_BENCH_KV")) {
+    const std::string v = e;
+    if (v == "nvfp4") kv_fmt = flyx::kv_storage::KvFormat::nvfp4;
+    else if (v != "fp8") {
+      std::fprintf(stderr, "FLYX_BENCH_KV: expected fp8 or nvfp4 (got %s)\n", e);
+      std::exit(2);
+    }
+  }
+  const bool nv = kv_fmt == flyx::kv_storage::KvFormat::nvfp4;
+  const size_t bytes = size_t(ctx) * size_t(flyx::kv_storage::row_bytes(nkv, hd, kv_fmt));  // of K, and of V
+  const cudaStream_t st = 0;                                                               // time_ms's
   Buffers mem;
   float* q = mem.floats(size_t(max_rows) * nh * hd, 3u, -2.f, 4.f);
   float* out = mem.alloc<float>(size_t(max_rows) * nh * hd);
   float* part = mem.alloc<float>(attention_partial_floats(max_rows, nh, hd, splits));
   float* ks = mem.floats(size_t(ctx) * nkv, 5u, 0.01f, 0.02f);
   float* vs = mem.floats(size_t(ctx) * nkv, 7u, 0.01f, 0.02f);
-  uint8_t* K = mem.bytes(bytes, 11u, 0x20, 0x40);  // positive e4m3 values (0.125 to 30): no NaN
+  uint8_t* K = mem.bytes(bytes, 11u, 0x20, 0x40);  // positive e4m3 values (0.125 to 30): no NaN (NVFP4's scales too)
   uint8_t* V = mem.bytes(bytes, 13u, 0x20, 0x40);
+  KvRef kv{K, V, ks, vs};
+  kv.fmt = kv_fmt;
   DevParams* P = mem.alloc<DevParams>(1);
   const double gb = 2.0 * bytes / 1e9;
-  std::printf("round attention over %d positions (FP8, %d over %d heads of %d, %d splits%s): us | GB/s of K and V "
+  std::printf("round attention over %d positions (%s, %d over %d heads of %d, %d splits%s): us | GB/s of K and V "
               "(%.2f GB) | outputs' hash\n",
-              ctx, nh, nkv, hd, splits, g_bench_opts.rows_mma_q8 ? ", q in e4m3" : "", gb);
+              ctx, nv ? "NVFP4" : "FP8", nh, nkv, hd, splits, g_bench_opts.rows_mma_q8 && !nv ? ", q in e4m3" : "", gb);
   for (int rows : row_list) {
     DevParams hp{};
     hp.position = ctx - rows;
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     auto run = [&] {
-      attention(q, KvRef{K, V, ks, vs}, nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
-                BL(st), 0);
+      attention(q, kv, nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits, BL(st), 0);
     };
     std::vector<double> us;
     for (int i = 0; i < 5; ++i) us.push_back(1e3 * time_ms(run, 10));
@@ -1026,7 +1038,7 @@ std::vector<Benchmark> attention_benchmarks() {
        kScratch, [](int c, char** v) { return bench_attn(c, v), 0; }},
       {"attnhost", "[NH NKV CTX]", "a round's attention over an FP8 cache in host memory", kScratch,
        [](int c, char** v) { return bench_attn_host(c, v), 0; }},
-      {"attnround", "[NH NKV CTX [ROWS,...]]", "a round's attention over an FP8 cache by rows, and its bits",
+      {"attnround", "[NH NKV CTX [ROWS,...]]", "a round's attention over an FP8 (or NVFP4) cache by rows, and its bits",
        kScratch, [](int c, char** v) { return bench_attn_round(c, v), 0; }},
       {"flash", "[NH NKV TOKENS CHUNK [HD [WINDOW [SUMS]]]]", "prefill attention of one long prompt, pass by pass",
        kScratch, [](int c, char** v) { return bench_flash(c, v, false), 0; }},
