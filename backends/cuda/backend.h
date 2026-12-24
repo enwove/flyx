@@ -271,6 +271,10 @@ struct BackendOptions {
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
+  // A target's Q8_0 head is held as planes and a drafted round's greedy choice screens its high plane
+  // (head_screen_pick), the same tokens (false: the head as the file lays it out, every logit computed).  The GPU's
+  // own tuning table's head_screen where the option is not given (take_table_counts).
+  bool head_screen = false;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool stage_dma = true;
@@ -299,6 +303,7 @@ struct BackendOptions {
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
   bool side_ahead_given = false; // option side_ahead was given: the GPU table's side_ahead does not apply
+  bool head_screen_given = false;  // ... option head_screen: nor its head_screen
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -752,7 +757,7 @@ struct GraphSize {
 // A session's room holds a graph of every round plan lowered (graph_keep: an adaptive plan's conditional graph only
 // where the session's rounds may stop on the device, and once it is counted never both it and its drafter's plans of
 // fixed widths up to its own; two of each where the CPU workers may run cold experts' whole pairs): what a round of
-// it takes whose head chooses either way (a greedy round's graph and a sampled one's hold one way: Pass::choose) on a
+// it takes whose head chooses either way (a narrow round's graph may hold its request's way alone: Pass::choose) on a
 // session whose K/V are all on the GPU and read exactly (its first graph, the load's, or one
 // captured on a session of kGraphCountCtx tokens; replaced by its next capture once a decode publish changes a paged
 // gather flag, PlanGraph::gather_flips), and what the session's other rounds of it take more, in kernel and copy
@@ -2594,8 +2599,12 @@ struct Pass {
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
   // The head's choice: both ways (each kernel returns early where G chooses the other), or a narrow round's
-  // request's alone (greedy or sampled: its graph's key says which).
+  // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
+  // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
+  // as planes (HeadBlock::screen) screens its logits where the request chooses greedily with no mask (screens(G)), else
+  // computes them for choose_rows, both in the round's one graph
+  bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
@@ -2872,11 +2881,12 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // Hyper-Connection down projection takes its K in slices and up to which its up projection takes 4 rows a block
 // (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four), the blocks that
 // ask L2 ahead (ahead_blocks: a relative attention group's input projections; gdn_ahead_blocks: a gated delta net's
-// output projection) and whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no
-// table).  A count is the measurement of the GPUs the table names, so each is read by own_table (resolve_tuning's
-// kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers for no table (the
-// options' defaults: round_wide 16): no far tile on tensor cores in a round, whose rows then have the float32 kernel's
-// bits on every such GPU.  open_model calls it ahead of settle_rows.
+// output projection), whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no
+// table) and whether a target's Q8_0 head is held as planes (head_screen).  A count is the measurement of the GPUs the
+// table names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its
+// architecture's takes the accessors' answers for no table (the options' defaults: round_wide 16, the head as the file
+// lays it out): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such
+// GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
@@ -3019,7 +3029,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
 // ABI 122: 1 where s runs adaptive plan p with its stopping on the device (its conditional graph), else 0.
 int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
-// A round of plan p on s whose head chooses either way (greedy and sampled rounds' graphs hold one of them), captured
+// A round of plan p on s whose head chooses either way (a narrow round's graph may hold one: Pass::choose), captured
 // as launch() would and not kept: its graph's size (graph_room).  An adaptive plan's: its conditional graph where s's
 // rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);

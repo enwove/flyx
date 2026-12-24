@@ -512,12 +512,21 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
   else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
 }
 
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
+// The head's scores of n rows staged for its packed blocks: the logits, or with pick each row's greedy token
+// (head_screen_pick: the logits left as upper bounds of them; with pick.G, the logits where the request does not
+// screen).
+static void blocks_head(const HeadBlock& h, const RowView& v, int n, const HeadPick* pick) {
+  if (pick) head_screen_pick(h.wb, h.hidden, h.vocab, n, v.logits, h.vocab, *pick, v.L);
+  else gemm_blocks_staged(h.wb, h.hidden, v.logits, h.vocab, n, false, v.L);
+}
+
+void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in, const HeadPick* pick) {
   const int H = h.hidden, V = h.vocab;
   const float* x = in ? in : v.b.h;
+  if (pick && (!h.screen || h.lora)) throw std::logic_error("cuda: a head screen on a head that has none");
   if (h.wb.data) {
     blocks_stage(x, H, H, n, v.L, h.wb.q8);
-    gemm_blocks_staged(h.wb, H, v.logits, V, n, false, v.L);
+    blocks_head(h, v, n, pick);
   } else if (h.wn.q) {  // the file's NVFP4 planes: a round's rows each the 1..16-row bits (gemm, linear.cpp)
     gemm(x, H, h.wn, V, H, v.logits, V, n, false, v.L);
   } else {
@@ -550,20 +559,20 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16, bool fused) {
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16, bool fused, const HeadPick* pick) {
   if (!h.norm.w && !x16) {
-    head_gemm(h, v, n, v.b.x + size_t(r0) * h.hidden);
+    head_gemm(h, v, n, v.b.x + size_t(r0) * h.hidden, pick);
     return;
   }
   if (fused && h.norm.w && !x16 && !h.lora && h.wb.data && h.wb.q8 &&
       n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && opts(v.L).act_group <= 32 && opts(v.L).act_fp4 == 0 &&
       v.L.scratch && size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
     rmsnorm_split(v.b.x + size_t(r0) * h.hidden, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
-    gemm_blocks_staged(h.wb, h.hidden, v.logits, h.vocab, n, false, v.L);
+    blocks_head(h, v, n, pick);
     return;
   }
   head_norm(h, v, r0, n, v.b.h, x16);
-  head_gemm(h, v, n, nullptr);
+  head_gemm(h, v, n, nullptr, pick);
 }
 
 // B rows of tokens (tok) embedded from E's table, then through its norm where it has one and the caller takes it
@@ -6614,6 +6623,20 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
         child_logits(lg, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
       }
     }
+    return;
+  }
+  // A round with drafts of a head held as planes (Pass::screen, HeadBlock::screen; kHeadScreenRows rows at most), one
+  // graph for every request: where the request chooses the largest logit with no mask (screens(G)), each row's choice
+  // from the screen of the high plane (head_screen_pick), choose_rows' tokens, the logits left as upper bounds of
+  // them (backend_abi.h: a round with a drafter may reuse them as scratch); else the logits and choose_rows' choice.
+  // Each kernel reads G and returns at once where the request does not take it.  The screen's scratch is
+  // choose_rows': cz (head_rows x V floats, kHeadScreenRows x head_screen_parts(V) of them the bounds), argv and argi
+  // (a value and a token a row per 4096 tokens).
+  if (ps.screen && h.screen && !last_only && !h.lora && n <= kHeadScreenRows) {
+    const HeadPick pick{s->cz, s->argv, s->argi, rv.b.choice, s->G};
+    head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion, &pick);
+    choose_rows(rv.logits, V, V, n, s->P, r0 + 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, st,
+                tree_of(ps), 0, ps.choose, true);
     return;
   }
   // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the

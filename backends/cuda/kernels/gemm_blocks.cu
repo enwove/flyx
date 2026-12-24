@@ -30,6 +30,7 @@
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/head_planes.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -571,6 +572,11 @@ void gemm_blocks_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8
 
 void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                         const float* bias) {
+  if (W.planes) {  // a head held as planes: the bits of every route below on its codes
+    head_planes_gemm(W, K, y, ldy, rows, accumulate, L);
+    if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
+    return;
+  }
   const BlockOps& ops = ops_of(W.dtype, "a GEMM");
   const int tuning = opts(L).tuning;
   if (L.glu && (rows > 16 || !W.q8 || bias)) {  // gemm_blocks_round_glu_takes said so
@@ -758,8 +764,9 @@ const int kBlocksConfigCount = FLYX_BLOCKS_SKINNY_COUNT;
 
 namespace {
 bool i8_row_f32_carve(const BlockMat& W, int K, int rows, const Launch& L, int8_t*& w_row, float*& w_rs) {
-  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || L.round_rows || !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) ||
-      !opts(L).q8_tma || opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
+  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || W.planes || L.round_rows ||
+      !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) || !opts(L).q8_tma || opts(L).act_group > 32 ||
+      opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
     return false;
   if (K < 64 || (K & 63) != 0 || K > 131008 || W.rows < 1 || !W.data || !W.scales ||
       (reinterpret_cast<uintptr_t>(W.data) & 15u) != 0)
@@ -824,11 +831,13 @@ void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, in
 }
 
 void embed_blocks(const int* tokens, const BlockMat& W, int H, float* x, int rows, cudaStream_t st) {
+  if (W.planes) return head_planes_embed(tokens, W, H, x, rows, st);
   ops_of(W.dtype, "an embedding").embed(tokens, W, H, x, rows, st);
 }
 
 void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
                  const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  if (W.planes) return head_planes_dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st, L);
   ops_of(W.dtype, "dots with rows of a table").dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st, L);
 }
 

@@ -2670,9 +2670,13 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
   r.ps.want_logprobs = g->want_logprobs != 0;
+  r.ps.screen = p->has_draft && !r.ps.pen && !r.ps.relaxed && !r.ps.want_logprobs && r.ps.rows <= kHeadScreenRows;
   // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
-  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.
-  if (r.ps.rows <= FLYX_MAX_ROWS) r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.  Where a target's Q8_0 head is
+  // held as planes (BackendOptions::head_screen), a round that screens it (Pass::screen) chooses either way too: its
+  // one graph serves greedy and sampled requests alike, as seq_commit takes it ahead.
+  if (r.ps.rows <= FLYX_MAX_ROWS && !(r.ps.screen && s->m->opt.head_screen))
+    r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
   // A drafted chain round under the plain rule, of gated delta nets gdn_fold_layers takes, leaves their fold to the
   // next round (gdn_fold_due).
   r.ps.fold_ahead = s->m->opt.kernels.fold_ahead && p->has_draft && p->width > 0 && !p->tree && !r.ps.relaxed &&
@@ -2911,7 +2915,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
     RoundPass r = round_pass(p, s, g);
-    s->last_choice = r.ps.choose;
+    s->last_choice = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
     const bool device_stops = r.device_stops;
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;

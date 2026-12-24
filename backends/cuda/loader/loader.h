@@ -209,10 +209,18 @@ class WeightLoader {
   BlockMat pack(int w, const RowOrder& order = {});
   // The same in host memory (host_alloc), for row gathers only: not shared through packs.
   BlockMat pack_host(int w) { return pack_run({w}, {}, true); }
-  // Neighbouring tensors of one block type and width as one matrix of all their rows.
-  BlockMat pack_run(const std::vector<int>& ws, const std::vector<RowOrder>& orders, bool host = false);
-  // One tensor's rows at data and scales (device memory, or host_alloc memory when host).
-  void pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host);
+  // A Q8_0 head (head_planes_fit) on the device held as planes (BlockMat::planes, head_planes.cuh), packed once;
+  // *finite: whether it is, and every scale it has is a finite number.  A weight another reader packed already stays
+  // as that reader has it; pack() of a weight held as planes throws (no other reader takes them).
+  BlockMat pack_planes(int w, bool* finite);
+  // Neighbouring tensors of one block type and width as one matrix of all their rows; planes_finite non-null: held
+  // as planes, and whether every scale is finite there.
+  BlockMat pack_run(const std::vector<int>& ws, const std::vector<RowOrder>& orders, bool host = false,
+                    bool* planes_finite = nullptr);
+  // One tensor's rows at data and scales (device memory, or host_alloc memory when host); planes_finite as pack_run's
+  // (left alone where every scale is finite, false where one is not).
+  void pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host,
+                 bool* planes_finite = nullptr);
 
   // A linear weight as stored: NVFP4 stays NVFP4 (with its scales), GGML blocks stay packed, anything else -> bf16.
   Lin lin(int w) { return lin_stack({w}); }
@@ -340,6 +348,7 @@ class WeightLoader {
   struct DenseCache {
     std::unordered_map<int, bf16*> mats;      // matrices uploaded once (a tied head is the embedding)
     std::unordered_map<int, BlockMat> packs;  // block weights packed once
+    std::unordered_map<int, bool> planes;     // of those, heads held as planes: whether every scale is finite
     std::unordered_map<int, float*> vecs;     // 1D/small float vectors uploaded once (shared across loop passes)
     std::unordered_map<int, RoundWeight> round_weights;
     std::map<std::vector<int>, Lin> lins;     // linears uploaded once (shared across loop passes)

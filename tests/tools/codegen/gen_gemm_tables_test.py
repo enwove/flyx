@@ -570,6 +570,17 @@ if text:
     check(pairs == ["1", "0", "1", "0"],
           "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
 
+# Whether a target's Q8_0 head is held as planes, by GPU: a table's own switch, else the file's layout (0): no table
+# inherits it, and a table's false is the file's layout too.
+text, err = generate({"a": 'sku = "a"\nhead_screen = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nhead_screen = false\n',
+                      "d": 'sku = "d"\ninherit = "b"\nhead_screen = true\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say head_screen generate", err)
+if text:
+    screen = entries(text, "kHeadScreen")[0].split(", ")
+    check(screen == ["1", "0", "0", "1", "0"],
+          "head_screen: the table's own, none inherited, an inheriting table's false, its own, none", screen)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1317,6 +1328,7 @@ refusals = {
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
     "selector_pairs that is a count": ('selector_pairs = 1\n', "selector_pairs takes true or false"),
+    "head_screen that is a count": ('head_screen = 1\n', "head_screen takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "round_sandwich_q8 that is no count": ('round_sandwich_q8 = true\n', "round_sandwich_q8 takes a count"),
     "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),

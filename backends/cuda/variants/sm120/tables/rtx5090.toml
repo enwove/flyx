@@ -125,6 +125,19 @@ side_ahead = true
 # 5090's own switch: no table inherits it, and a GPU that runs this table as its architecture's walks a step at a
 # time.
 selector_pairs = true
+# A target's Q8_0 head on 8-bit inputs is held as planes of its codes, which a drafted round's greedy choice screens
+# (kernels/head_planes.cu: head_screen_pick).  Qwen4-35B-A3B's head of 248320 x 2048 against the head as the file lays
+# it out (`cuda_bench screen`: us a round's head and choice in a graph; RTX 5090 32 GB, driver 595.112.13, 575 W, the
+# median of three runs): rounds of 1, 2, 4 and 8 rows 247 / 247 / 251 / 252 against 338 / 338 / 343 / 351 greedy and
+# 329 / 328 / 335 / 361 against 346 / 348 / 353 / 363 sampled, of 12 and 16 rows 361 / 384 against 354 / 371 greedy;
+# a wide round's GEMM of 24, 32, 48 and 64 rows 440 / 445 / 807 / 884 against 393 / 397 / 748 / 793.  End to end on
+# Qwen4-35B-A3B NVFP4 with its DFlash2 drafter (`flyx bench MODEL --drafter-file DRAFTER --prompts PROMPT -n 512
+# --ignore-eos --no-think --ctx 262144 --auto aggressive`, a coding prompt of 259,922 tokens; the table's switch and
+# head_screen=0 in turns, two runs of each): ms a drafted round of 2, 3, 4, 6 and 8 rows 4.38 / 4.99 / 5.25 / 5.98 /
+# 6.49 against 4.53 / 5.06 / 5.29 / 6.04 / 6.56 (the median of a run's rounds), of 16 rows 8.15 against 8.17, the
+# decode 680.5 tok/s against 674.5, the same tokens.  A table's own switch, which no table inherits and which the
+# sm_120 GPUs that run this table as their architecture's do not take (the head as the file lays it out there).
+head_screen = true
 
 # Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
 # KV head's group.  The entries are `cuda_bench tune rel_flash`'s: of a head a block and a KV head's three query heads

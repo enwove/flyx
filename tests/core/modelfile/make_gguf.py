@@ -14,6 +14,8 @@
   LoRA adapter for them as Hugging Face PEFT saves one (peft_quant/)
 * the tiny Qwen3.5 with its matrices quantized (tiny_q8.gguf: the block types
   of 32 weights, mixed, as its matrices are 64 and 128 wide)
+* the tiny Qwen3 with every matrix in Q8_0 (tiny_qwen3_q8.gguf: a head of its
+  own in Q8_0, which the CUDA backend holds as planes: head_screen)
 * a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
   tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
   own plain decoding)
@@ -746,6 +748,8 @@ def main(out):
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_bf16.gguf", storage="bf16")
     export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_gguf.gguf", pre="qwen35")
     export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_f16.gguf", storage="f16", pre="qwen35")
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_q8.gguf", pre="qwen35",
+           encode=lambda name: gguf.GGMLQuantizationType.Q8_0)
     # A real qwen2 split, with and without NFC, checked against tokenizers.
     from tokenizers import Regex, Tokenizer, normalizers, pre_tokenizers
     from flyx_convert.tokenizer_export import QWEN2_SPLIT

@@ -273,6 +273,11 @@ int gemm_tuning_hc_up_rows4(int tuning);
 // without a table or where it says none: the walk a step at a time.  It is for the GPUs the table names
 // (take_table_counts).
 bool gemm_tuning_selector_pairs(int tuning);
+// Whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (BackendOptions::
+// head_screen, head_planes.cuh), on the GPUs tuning table `tuning` names (the table's own head_screen, which no table
+// inherits); false without a table or where it says none: the head as the file lays it out.  It is for the GPUs the
+// table names (take_table_counts).
+bool gemm_tuning_head_screen(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

@@ -18,6 +18,7 @@
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
 //   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
 //   cuda_op_test --filter pass_gather               a prompt pass's cold experts copied in waves beside its GEMMs
+//   cuda_op_test --filter head_screen               a Q8_0 head held as planes and its greedy screen
 //   cuda_op_test --bits FILE [--shard S | --filter F]
 //                                                   also every copy back from the device hashed into FILE
 //                                                   (tools/compare_bits.py compares two runs)
@@ -295,6 +296,7 @@ void run_shard_gemm() {
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
+  test_head_screen();     // a Q8_0 head held as planes of its codes (HeadBlock::screen)
   test_quantize_q8_0();
   test_fp4();
   test_gemm_f32();
@@ -482,6 +484,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
+    if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -499,7 +502,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache]\n");
+                 "expert_cache|head_screen]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -526,7 +529,7 @@ int main(int argc, char** argv) {
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
                        filtered_test != test_inkling2_rounds &&
-                       filtered_test != test_nemotron_h;
+                       filtered_test != test_nemotron_h && filtered_test != test_head_screen;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);

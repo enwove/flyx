@@ -76,8 +76,11 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               int ld_pli = 0);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr);
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false);
+// pick (HeadBlock::screen, no adapter): each row's greedy token in place of the logits (head_screen_pick; with
+// pick->G, the logits where the request does not screen).
+void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr, const HeadPick* pick = nullptr);
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
+                 const HeadPick* pick = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.

@@ -61,7 +61,7 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
-    kernels/dspark.cu kernels/dspine.cu kernels/expert_cache.cu)
+    kernels/dspark.cu kernels/dspine.cu kernels/expert_cache.cu kernels/head_planes.cu)
 
 # The device code's flags: line tables unless left out, the fatbinary's compression (top-level CMakeLists.txt).
 set(FLYX_CUDA_DEVICE_FLAGS "")

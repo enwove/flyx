@@ -62,6 +62,9 @@ struct DevGen {
   int want_logprobs;     // 1 = compute logprobs_rows + gather_accepted_logprobs; 0 = off (ABI 145)
   int top_logprobs;      // 0..FLYX_MAX_TOP_LOGPROBS (read when want_logprobs != 0)
 };
+// Whether G's rows choose the largest logit with no mask: a drafted round's choice on a head held as planes is then
+// the screen's (head_screen_pick with HeadPick::G), else choose_rows' on the logits.
+__host__ __device__ inline bool screens(const DevGen* G) { return !(G->temperature > 0.f) && !G->mask; }
 
 // The reply so far as the penalties count it: how often each token was
 // chosen, and the tokens chosen at least once (so a pass touches those only).
@@ -160,6 +163,8 @@ struct BlockMat {
                                     // (FLYX_ACT_MXFP8_Q8)
   const uint8_t* e8 = nullptr;      // mxfp8, mxfp8_q8: the blocks' E8M0 exponents, rows of mxfp4_e8_pitch(K) bytes
                                     // (blocks_e8m0), which the MXFP8 kernels read (moe_mxfp4_mxfp8.cu)
+  bool planes = false;              // a Q8_0 head's payloads as high and low planes (head_planes.cuh): its kernels
+                                    // alone read them
 };
 // A wide round's rows (17 to FLYX_MAX_WIDE_ROWS, Launch::round_rows) with inputs in 8 bits: blocks_stage stages them
 // as a round's, one row after the other, where the scratch holds them (Scratch::q8_round_cap), and

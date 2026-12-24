@@ -615,6 +615,14 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("fusion", &BackendOptions::fusion),
       flag_opt("sampled_last", &BackendOptions::sampled_last),
+      {"head_screen",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->head_screen_given = true;
+         return parse_flag_val(key, val, &o->head_screen, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.head_screen || o.head_screen_given) ? (o.head_screen ? "head_screen=1" : "head_screen=0") : "";
+       }},
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
@@ -1389,6 +1397,7 @@ void take_table_counts(BackendOptions* r) {
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
   if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
   if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
+  if (!r->head_screen_given) r->head_screen = gemm_tuning_head_screen(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a

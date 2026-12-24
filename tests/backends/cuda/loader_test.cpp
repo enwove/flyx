@@ -6451,6 +6451,41 @@ void tuning_side_ahead() {
   }
 }
 
+// Whether a target's Q8_0 head is held as planes (option head_screen, head_planes.cuh) is a GPU's own table's
+// (gemm_tuning_head_screen, take_table_counts): the RTX 5090's, where its rounds were timed.  No other table names it,
+// so a GPU that runs the RTX 5090's table as its architecture's, the RTX PRO 6000 Blackwell and a GPU without a table
+// keep the head as the file lays it out; the option given stands on any GPU, a 0 against the table's too; and the
+// options' line says what a load runs.
+void tuning_head_screen() {
+  require(!BackendOptions{}.head_screen && !resolved(nullptr, {}).head_screen_given,
+          "the options' own: the head as the file lays it out");
+  require(gemm_tuning_head_screen(gemm_tuning_named("rtx5090")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000ws")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtx5070")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("h100sxm")) && !gemm_tuning_head_screen(-1),
+          "the tables' head_screen: the RTX 5090's alone");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+  require(rtx5090.kernels.tuning_arch == 0 && rtx5090.head_screen &&
+              unnamed.kernels.tuning == gemm_tuning_named("rtx5090") && unnamed.kernels.tuning_arch == 120 &&
+              !unnamed.head_screen && !pro.head_screen && !taken(nullptr, nullptr, 0).head_screen,
+          "a Q8_0 head held as planes on the RTX 5090, not on a GPU that runs its table as its architecture's, the RTX "
+          "PRO 6000 Blackwell or a GPU without a table");
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "head_screen=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "head_screen=1");
+  require(off.head_screen_given && !off.head_screen && on.head_screen_given && on.head_screen &&
+              taken(nullptr, "head_screen=1", 0).head_screen,
+          "head_screen given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("head_screen=1") != std::string::npos &&
+              describe(off).find("head_screen=0") != std::string::npos &&
+              describe(on).find("head_screen=1") != std::string::npos &&
+              describe(unnamed).find("head_screen") == std::string::npos,
+          ("head_screen in the options' line: where a table or the option sets it (" + said + ")").c_str());
+}
+
 // The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
 // take_table_counts): the tiles from which a round's row takes them on binary16 tensor cores (option attn_round_far:
 // other bits for such a row than the float32 kernel's, so off on every GPU whose own table names none) and the rows
@@ -7635,6 +7670,7 @@ int main(int argc, char** argv) {
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();
+    tuning_head_screen();
     tuning_unlisted_device();
     tuning_selector_pairs();
     tuning_table_counts();
