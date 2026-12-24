@@ -105,7 +105,7 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
   req->reusable_tree_manifest = ctx.reusable_tree_manifest;
-  req->manifest_revision = ctx.prompt_touch ? ctx.prompt_touch->version() : 0;
+  req->manifest_revision = ctx.prompt_touch->version();
   req->estimate_step_work = ctx.estimate_step_work;
   req->budget_for_shape = ctx.budget_for_shape;
   req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
@@ -166,7 +166,6 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   steady_decode_ = {};
   decode_round_counter_ = 0;
   decode_drain_due_ = false;
-  own_publish_overhead_ = {};
 }
 
 bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) const {
@@ -271,7 +270,7 @@ plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& wor
   preq.expert_heat = ctx_.expert_heat;
   preq.dense_cpu_fits = ctx_.dense_cpu_fits;
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
-  preq.manifest_revision = ctx_.prompt_touch ? ctx_.prompt_touch->version() : 0;
+  preq.manifest_revision = ctx_.prompt_touch->version();
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
   // A prompt on the bound layout over pageable expert groups is priced on its routes against the publishes it saves.
   preq.estimate_step_work = ctx_.estimate_step_work;

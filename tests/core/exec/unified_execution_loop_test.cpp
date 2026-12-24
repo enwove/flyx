@@ -249,9 +249,11 @@ void test_plan_request_from_loop_context() {
   ExpertHeatTable heat;
   HandPlan hand;
   std::vector<std::shared_ptr<const SessionKvGeometry>> built;
+  PromptTouchTable touch;
   LoopContext ctx;
   ctx.speeds = &sp;
   ctx.expert_heat = &heat;
+  ctx.prompt_touch = &touch;
   ctx.hand_plan_override = &hand;
   ctx.model_name = "synthetic";
   ctx.dense_cpu_fits.resize(3);
@@ -347,8 +349,12 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   MockBackendState mock_bm{};
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -2971,6 +2977,8 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   PlanAllocator allocator;
   MockBackendState backend{};
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  PublishOverhead request_overhead;
+  PromptTouchTable touch;
   LoopContext ctx;
   ctx.model = &model;
   ctx.allocator = &allocator;
@@ -2979,6 +2987,8 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   ctx.bmodel = reinterpret_cast<flyx_bmodel*>(&backend);
   ctx.speeds = &sp;
   ctx.expert_heat = &heat_prompt;
+  ctx.publish_overhead = &request_overhead;
+  ctx.prompt_touch = &touch;
   int builds = 0;
   ctx.build_manifest = [&](const ManifestRequest& mr) {
     ++builds;
@@ -3058,12 +3068,10 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   sample.plan_ms = sample.allocate_ms = 2.0;
   loop.observe_rebalance(4.0, sample);
   CHECK(std::abs(quote().swap_cost_ms - ev_go.swap_cost_ms - expensive / 2) < 1e-9);
-  loop.bind(ctx, {});
-  CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(backend.set_plan_calls == 1);
 
-  // The engine's overhead outlives a request: the next request's loop, bound anew, prices its first swap on what the
-  // swaps before it measured, until the engine clears its runtime.
+  // The overhead is the context's (the engine's), and outlives a request: the next request's loop, bound anew, prices
+  // its first swap on what the swaps before it measured, until the engine clears its runtime.
   PublishOverhead engine_overhead;
   ctx.publish_overhead = &engine_overhead;
   loop.bind(ctx, {});
@@ -4432,8 +4440,12 @@ void test_expert_moves_learnt_before_a_solve() {
   mock_api.expert_cache_layers = mock_expert_cache_layers;
   mock_bm.cache_layers = 1;
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -4588,8 +4600,12 @@ void test_prompt_on_bound_decode_keeps_layout() {
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
   uint64_t snapshot_calls = 0;
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -4675,8 +4691,12 @@ void test_wide_prompt_on_bound_decode_within_its_room() {
     PlanAllocator allocator;
     MockBackendState mock_bm{};
     flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+    PublishOverhead publish;
+    PromptTouchTable touch;
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;
@@ -4742,8 +4762,12 @@ void test_new_session_joins_bound_decode_layout() {
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
   uint64_t device_bytes = 1900ull << 20;
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -4863,8 +4887,12 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     PlanAllocator allocator;
     MockBackendState mock_bm{};
     flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+    PublishOverhead publish;
+    PromptTouchTable touch;
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;
@@ -4948,8 +4976,10 @@ void test_prompt_on_pageable_decode_layout_priced() {
     MockBackendState mock_bm{};
     flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
     PublishOverhead publish{c.publish_ms, 1};
+    PromptTouchTable touch;
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;
@@ -5024,8 +5054,12 @@ void test_bound_prompt_wider_than_a_round_over_host_dense_solves() {
   PlanAllocator allocator;
   MockBackendState mock_bm{};
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -5082,8 +5116,12 @@ void test_kept_decode_layout_rent() {
     PlanAllocator allocator;
     MockBackendState mock_bm{};
     flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+    PublishOverhead publish;
+    PromptTouchTable touch;
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;
@@ -5186,9 +5224,13 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
   uint64_t snapshot_calls = 0;
   uint64_t device_bytes = 1900ull << 20;
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   auto make_ctx = [&]() {
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;

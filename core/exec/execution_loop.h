@@ -61,9 +61,10 @@ struct LoopContext {
   plan::HardwareSpeeds* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
-  PublishOverhead* publish_overhead = nullptr;  // the engine's (null: the loop's own, reset when it binds)
-  // The measured share of experts a prompt pass touches, which build_manifest prices prompt manifests with (its
-  // version: PlanRequest::manifest_revision).
+  // Required: what a publish costs past its copies (the engine's, kept across requests), and the measured share of
+  // experts a prompt pass touches, which build_manifest prices prompt manifests with (its version:
+  // PlanRequest::manifest_revision).
+  PublishOverhead* publish_overhead = nullptr;
   const plan::PromptTouchTable* prompt_touch = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
@@ -259,13 +260,10 @@ class UnifiedExecutionLoop {
   interfaces::BoundModelTree bound_model_;
   SteadyDecodeCache steady_decode_;
   DecodeCadenceController decode_cadence_;
-  PublishOverhead own_publish_overhead_;
   double prompt_join_ms_ = -1.0;
   uint64_t bound_layout_joins_ = 0;
-  PublishOverhead& publish_overhead() { return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_; }
-  const PublishOverhead& publish_overhead() const {
-    return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_;
-  }
+  PublishOverhead& publish_overhead() { return *ctx_.publish_overhead; }
+  const PublishOverhead& publish_overhead() const { return *ctx_.publish_overhead; }
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   bool decode_drain_due_ = false;    // a sampled round was pushed, or the reply is over: the next drain takes it
