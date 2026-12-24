@@ -2535,6 +2535,22 @@ void dflash_file(const std::string& dir, const std::string& backend) {
       check(same_drafts, which + ": fused == generic (fusion=0) tokens and drafts");
       fused.reset();
       generic.reset();
+      // A round's context step on the rows kept beside its drafting (context_beside=1, kept_context_rows on the side
+      // stream) and ahead of it: the same tokens and drafts.
+      Load beside_load = drafted, ahead_load = drafted;
+      beside_load.options = "context_beside=1";
+      ahead_load.options = "context_beside=0";
+      auto beside = engine(dir + "/tiny_gguf.gguf", backend, beside_load);
+      auto ahead = engine(dir + "/tiny_gguf.gguf", backend, ahead_load);
+      std::vector<int32_t> tc, td;
+      const auto c = traced(*beside, p, 32, &tc), d = traced(*ahead, p, 32, &td);
+      bool same_beside = same_tokens(tc, want) && tc == td && c.size() == d.size();
+      for (size_t i = 1; same_beside && i < c.size(); ++i)
+        same_beside = c[i].n_drafts == d[i].n_drafts &&
+                      std::equal(c[i].drafts, c[i].drafts + c[i].n_drafts, d[i].drafts);
+      check(same_beside, which + ": the context step beside the drafting == ahead of it, tokens and drafts");
+      beside.reset();
+      ahead.reset();
       // Streaming GGML->NVFP4 conversion on Q8_0 and mixed Q4_0+Q8_0 stacks (where attn.v is shared across
       // layer w_qkv and context ctx): must never release shared WeightLoader::packs_ entries and must preserve output.
       Load fp4_load = drafted;

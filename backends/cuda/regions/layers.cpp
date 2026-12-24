@@ -605,7 +605,8 @@ struct NextDFlashNorm {
 // and the block (both ways; causal: each row its own and those before it) and the MLP, the token-conditioned
 // convolutions around both where the block has them.
 void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const KvRef& kvr, int B, bool causal,
-                 const Launch& L, bool fused, bool norm_ready = false, const NextDFlashNorm* next_norm = nullptr) {
+                 const Launch& L, bool fused, bool norm_ready = false, const NextDFlashNorm* next_norm = nullptr,
+                 cudaEvent_t context_join = nullptr) {
   auto& df = s->drafter.block.dflash;
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
   const int Tp = b.conv_taps, TG = b.conv() ? Tp * (H / b.conv_group) : 0, nqkv = (nh + 2 * nkv) * hd;
@@ -638,6 +639,7 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   }
   attn_prep(df.dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
             l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, df.dq, kvr, st);
+  if (context_join) CK(cudaStreamWaitEvent(st, context_join, 0));  // the context's K and V (kept_context_rows)
   const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
   const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   attention(df.dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
@@ -762,8 +764,14 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
 void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, bool tree, bool fused) {
   if (b.dspine) {
     if (tree) throw std::logic_error("cuda: DSpine drafts chains, not trees");  // lower refuses its tree rounds
+    // The block joins no step beside it: kept_context_rows runs a DSpine round's ahead.
+    if (s->kept_beside) throw std::logic_error("cuda: a DSpine round's context step runs ahead of its block");
     return dspine_block(s, b, width, L, fused);
   }
+  // The round's context step where it runs beside the drafting (kept_context_rows): joined ahead of the first
+  // attention, the first kernel that reads its K and V.
+  const cudaEvent_t context_join = s->kept_beside ? L.side->join : nullptr;
+  s->kept_beside = false;
   auto& df = s->drafter.block.dflash;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
@@ -811,7 +819,8 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
         final_norm_done = true;
       }
     }
-    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused, conv_fuse && j > 0, next_ptr);
+    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused, conv_fuse && j > 0, next_ptr,
+                j == 0 ? context_join : nullptr);
   }
   // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
   // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
@@ -6773,23 +6782,44 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
 }
 
 
-void kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave) {
+bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave, bool beside) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const KvBuf& kv = s->kv[size_t(b.kv)];
   const int H = b.hidden, F = b.n_taps * b.target_hidden, n = FLYX_MAX_ROWS;
-  cudaStream_t st = rv.L.st;
+  // Beside: a DFlash2 drafter's step on the pass's side stream, its two GEMMs' rows staged in 8 bits in the side's own
+  // room and their split sums its own (glu_inputs of side_scratch), while the drafting's first layer stages its rows
+  // in q8 and sums in round_parts; draft_block joins it ahead of that layer's attention.  Weights staged in the planes
+  // (bf16, NVFP4) would share the drafting's room, and no table's switch was timed on a DSpine drafter's rounds: their
+  // step runs ahead.
+  const Scratch side_scr = rv.L.scratch ? glu_inputs(side_scratch(*rv.L.scratch)) : Scratch{};
+  Launch L = rv.L;
+  L.st = rv.L.side ? rv.L.side->st : nullptr;
+  L.scratch = &side_scr;
+  L.side = nullptr;
+  beside = beside && !b.dspine && fused && L.st && opts(rv.L).side_stream && rv.L.scratch && rv.L.scratch->q8_glu &&
+           rv.L.scratch->side_parts && b.fc.packed() && b.ctx.packed() && can_stage_lin(b.fc, F, n, L) &&
+           can_stage_lin(b.ctx, H, n, L);
+  if (beside) {
+    CK(cudaEventRecord(rv.L.side->fork, rv.L.st));
+    CK(cudaStreamWaitEvent(L.st, rv.L.side->fork, 0));
+  } else {
+    L = rv.L;
+  }
+  cudaStream_t st = L.st;
   float* taps = rv.b.feats + b.feats_offset;
   // A chunk: the rows of positions P->position - back + [0, n), as a round of n rows runs its context step on them.
   for (int back = leave + ps.kept_chunks * n; back > leave; back -= n) {
     kept_taps_rows(s->kept_taps.taps, s->m->kept_tap_rows, F, s->P, back, n, taps, rv.ld_feats, st);
-    gemm(taps, rv.ld_feats, b.fc, H, F, rv.b.cx, H, n, false, rv.L);
-    norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, rv.L, fused);
+    gemm(taps, rv.ld_feats, b.fc, H, F, rv.b.cx, H, n, false, L);
+    norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
     shift_params(s->P, s->P_shift, -back, st);
     draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, s->P_shift,
                  kPosKept, false, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
   }
   kept_context_end(s->P, leave, st);
+  if (beside) CK(cudaEventRecord(rv.L.side->join, st));
+  return beside;
 }
 
 void compact_path(const Pass& ps) {

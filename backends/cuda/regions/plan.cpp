@@ -1325,7 +1325,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     fold_left(s, s->fold_side.st);
     CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
   }
-  if (ps.round && begin == 0) kept_context(ps);  // ahead of the round's drafts (an adaptive round's: draft_step_range)
+  // ahead of the round's drafts or beside them (an adaptive round's: draft_step_range)
+  if (ps.round && begin == 0) kept_context(ps, 0, opts(ps.v.L).context_beside);
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -1333,6 +1334,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
       fold_forked = false;
     }
+    if (i == target_at) kept_context_join(ps);  // its staging is the row buffers the target fills
     if (ps.audit && next != visits.end()) {
       if (i == next->end) {
         ps.audit->charge(s, next->kind, next->represents);
@@ -1446,6 +1448,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+  kept_context_join(ps);
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
   flush_pending_hc_write(cur);
@@ -1784,18 +1787,27 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
   forward_nodes(ps, split, ps.p->nodes.size(), copy_prefix, &state, true);
 }
 
-void kept_context(const Pass& ps, int leave) {
+void kept_context(const Pass& ps, int leave, bool beside) {
+  ps.s->kept_beside = false;
   if (ps.kept_chunks <= 0) return;
   const flyx_bmodel* m = ps.s->m;
   const int b = m->drafters.dflash_block();
   const Block& blk = m->blocks[size_t(b)];
   // The implementation a round's context node of the block runs (lower: resolve), whose bits it gives.
   const bool fused = !generic_impl(resolve(m, flyx_node{FLYX_NODE_CONTEXT, b, 0, 0}, &blk, FLYX_MAX_ROWS));
-  kept_context_rows(ps, std::get<DFlashBlock>(blk), fused, leave);
+  // Beside: draft_block waits on it before its first attention, the first of the round's nodes that reads what the
+  // step writes (kept_context_join else).
+  ps.s->kept_beside = kept_context_rows(ps, std::get<DFlashBlock>(blk), fused, leave, beside);
+}
+
+void kept_context_join(const Pass& ps) {
+  if (!ps.s->kept_beside) return;
+  CK(cudaStreamWaitEvent(ps.v.L.st, ps.v.L.side->join, 0));
+  ps.s->kept_beside = false;
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {
-  if (start == 0) kept_context(ps);
+  if (start == 0) kept_context(ps, 0, opts(ps.v.L).context_beside);
   for (size_t i = 0; i < ps.p->nodes.size(); ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_DRAFT || !ps.p->block[i]) continue;
     const bool fused = ps.p->impl[i] != &kGeneric;
@@ -1810,8 +1822,9 @@ void draft_step_range(const Pass& ps, int start, int end) {
     } else if (const auto* ds = std::get_if<DSparkBlock>(ps.p->block[i])) {
       dspark_draft(ps.s, *ds, end, ps.v.L, fused, start, ps.p->width);
     }
-    return;
+    break;
   }
+  kept_context_join(ps);
 }
 
 void run_node(const Pass& ps, const flyx_node& n, const Block* b) {

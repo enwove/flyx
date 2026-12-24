@@ -6803,6 +6803,53 @@ void tuning_selector_pairs() {
             (std::string(device) + ": the selector walk a step at a time").c_str());
 }
 
+// Whether a drafted round's context step on the rows kept runs beside its drafting (KernelOptions::context_beside,
+// kept_context) is a GPU's own table's switch (gemm_tuning_context_beside, take_table_counts): the RTX 5090's, the GPU
+// it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none, and neither does a GPU
+// that runs the RTX 5090's table as its architecture's nor one without a table: there the step runs ahead of the
+// drafting.  The option given stands on any GPU, a 0 against the table's too, and the options' line says what a load
+// runs.
+void tuning_context_beside() {
+  require(!KernelOptions{}.context_beside && !resolved(nullptr, {}).context_beside_given,
+          "the options' own: the context step ahead of the drafting");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_context_beside(tuning) == (name == "rtx5090"),
+            ("table " + name + ": context_beside on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_context_beside(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: no context_beside").c_str());
+  }
+  require(!gemm_tuning_context_beside(-1), "no table: no context_beside");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  require(rtx5090.kernels.context_beside && taken("rtx5090", nullptr, 0).kernels.context_beside &&
+              !taken("rtx5090", nullptr, 120).kernels.context_beside && !unnamed.kernels.context_beside &&
+              !taken(nullptr, nullptr, 0).kernels.context_beside,
+          "the RTX 5090: its table's context_beside, as its own table alone");
+  for (const auto& [device, cc] :
+       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5080", 120},
+        std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
+        std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89}, std::pair{"NVIDIA GeForce RTX 3090", 86},
+        std::pair{"NVIDIA A100-PCIE-40GB", 80}})
+    require(!settled_on(device, cc).kernels.context_beside,
+            (std::string(device) + ": the context step ahead of the drafting").c_str());
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "context_beside=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "context_beside=1");
+  require(off.context_beside_given && !off.kernels.context_beside && on.context_beside_given &&
+              on.kernels.context_beside && taken(nullptr, "context_beside=1", 0).kernels.context_beside,
+          "context_beside given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("context_beside=1") != std::string::npos &&
+              describe(off).find("context_beside=0") != std::string::npos &&
+              describe(on).find("context_beside=1") != std::string::npos &&
+              describe(unnamed).find("context_beside") == std::string::npos,
+          ("context_beside in the options' line: where a table or the option sets it (" + said + ")").c_str());
+}
+
 // A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
 // rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
 // cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
@@ -6810,8 +6857,9 @@ void tuning_selector_pairs() {
 // mixer_ahead_blocks), the kernel's rule for the loop gate's outputs (loop_gate_two, loop_gate_four), no
 // [[rel_flash_block]] entry (the prompt-pass kernel's block is a KV head's group with 64 rows of each head, as on a
 // GPU without a table), the options' own launches of a wide round (blocks_round_wide, rel_round_wide_least), a draft
-// selector's scanner 2 loads in flight (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs).
-// The RTX 5090 itself, by its name, takes each of them from the same table.
+// selector's scanner 2 loads in flight (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs),
+// the context step ahead of the drafting (context_beside).  The RTX 5090 itself, by its name, takes each of them from
+// the same table.
 void tuning_unlisted_device() {
   const int table = gemm_tuning_named("rtx5090");
   const KernelOptions own;  // the options' defaults
@@ -6846,6 +6894,9 @@ void tuning_unlisted_device() {
   // the selector walk's table of scores
   require(named.kernels.selector_pairs && !unlisted.kernels.selector_pairs,
           "an unlisted GPU: the selector walk a step at a time; the RTX 5090: its table's selector_pairs");
+  // the context step beside the drafting
+  require(named.kernels.context_beside && !unlisted.kernels.context_beside,
+          "an unlisted GPU: the context step ahead of the drafting; the RTX 5090: its table's context_beside");
   // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
   // launch_rel_flash asks it, of the table the GPU runs and of the launch's own: the table has the entry (0: a head
   // a block), an unlisted GPU does not take it (1: a pass of 4,096 rows on a sliding-window layer and on a
@@ -7861,6 +7912,7 @@ int main(int argc, char** argv) {
     tuning_unlisted_device();
     tuning_select_loads16();
     tuning_selector_pairs();
+    tuning_context_beside();
     tuning_table_counts();
     tuning_side_ahead();
     tuning_scatter_ahead();

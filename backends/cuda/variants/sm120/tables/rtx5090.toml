@@ -188,6 +188,17 @@ head_screen = true
 # width), within the runs' spread.  The RTX 5090's own switch: no table inherits it and a GPU that runs this table as
 # its architecture's keeps one unit a lane.
 moe_gu_units2 = true
+# A round drafting from a DFlash2 drafter runs its context step on the rows kept (kept_context: the context projection
+# of the taps kept, its norm, the drafter's K and V) on the side stream beside the drafter's first layer, joined ahead
+# of that layer's attention, the first kernel that reads what it writes (context_beside; a DSpine drafter's step stays
+# ahead of its block): the same kernels on the same rows, so the same bits.  Qwen4-35B-A3B NVFP4 (its ple- file) with
+# its DFlash2 Q8_0 drafter after a coding prompt of 259,922 tokens (`nsys profile -t cuda,nvtx,osrt
+# --cuda-graph-trace=node --sample=none --cpuctxsw=none flyx bench MODEL --prompts PROMPT -n 512 --ignore-eos --no-think
+# --ctx 262144 --no-vision --drafter-file DRAFTER --shard PLE --auto aggressive`, with `--backend-opt context_beside=0`
+# and without): a round of 7 drafts from its start to its target's first kernel 634.9 us against 642.0 (the medians of
+# 127 and 128 rounds), the same reply; RTX 5090 32 GB, driver 595.112.13, 575 W.  The RTX 5090's own switch: no table
+# inherits it, and a GPU that runs this table as its architecture's runs the step ahead of the drafting.
+context_beside = true
 
 # Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
 # KV head's group.  The entries are `cuda_bench tune rel_flash`'s: of a head a block and a KV head's three query heads

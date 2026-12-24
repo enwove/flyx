@@ -674,6 +674,17 @@ if text:
     check(scatter == ["1", "0", "1", "0", "0"],
           "scatter_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", scatter)
 
+# Whether a drafted round's context step runs beside its drafting, by GPU: a table's own switch, else ahead of it (0):
+# no table inherits it.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\ncontext_beside = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\ncontext_beside = true\n',
+                      "d": 'sku = "d"\ncontext_beside = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say context_beside generate", err)
+if text:
+    beside = entries(text, "kContextBeside")[0].split(", ")
+    check(beside == ["1", "0", "1", "0", "0"],
+          "context_beside: the table's own, none inherited, an inheriting table's own, a table's false, none", beside)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1433,6 +1444,7 @@ refusals = {
     "hc_down_slices that is no count": ('hc_down_slices = true\n', "hc_down_slices takes a count"),
     "hc_up_rows4 past a round's rows": ('hc_up_rows4 = 17\n', "hc_up_rows4 takes a count"),
     "side_ahead that is a count": ('side_ahead = 1\n', "side_ahead takes true or false"),
+    "context_beside that is a count": ('context_beside = 1\n', "context_beside takes true or false"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),

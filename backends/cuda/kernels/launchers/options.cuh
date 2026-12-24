@@ -116,6 +116,10 @@ struct KernelOptions {
                               // (gemm_tuning_select_loads16) unless option select_loads16 says.  Same bits
   bool fold_ahead = true;     // a drafted round leaves its gated delta nets' fold to the next round, which runs it
                               // beside its drafting (false: the round folds them; tests)
+  bool context_beside = false; // a DFlash2 drafter's round's context step on the rows kept (kept_context) on the
+                              // launch's side stream beside the drafter's first layer, joined at that layer's
+                              // attention (a DSpine drafter's: ahead of its block); the backend: the GPU's own
+                              // table's (gemm_tuning_context_beside) unless option context_beside says.  Same bits
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   int flash_sums = 0;         // what a prompt pass's attention over an FP8 or NVFP4 cache at head dims 128 and 256

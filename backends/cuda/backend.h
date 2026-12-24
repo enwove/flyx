@@ -317,6 +317,7 @@ struct BackendOptions {
   bool scatter_ahead_given = false;  // ... option scatter_ahead: nor its scatter_ahead
   bool select_loads16_given = false;  // ... option select_loads16: nor its select_loads16
   bool head_screen_given = false;  // ... option head_screen: nor its head_screen
+  bool context_beside_given = false;  // ... option context_beside: nor its context_beside
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -1722,6 +1723,9 @@ struct flyx_seq {
     // P->position (a rewind lowers both by the positions it drops; a settle or a restore sets it again).
     int span = 0;
   } kept_taps;
+  // The round's context step runs beside its drafting (kept_context, KernelOptions::context_beside), joined at
+  // L.side->join: set while its graph is captured, until the drafter's first attention waits on it.
+  bool kept_beside = false;
   int* oracle = nullptr;
   int oracle_cap = 0;
   // gen.drafts: written where the oracle is read, through a ring of pinned
@@ -2755,8 +2759,11 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
 void draft_step_range(const Pass& ps, int start, int end);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks), but
 // the last `leave` positions, in the pass's row buffers before its own rows fill them; settle_kept: every such row
-// but the last `leave`, out of a round.
-void kept_context(const Pass& ps, int leave = 0);
+// but the last `leave`, out of a round.  beside: a round's on its side stream (KernelOptions::context_beside;
+// flyx_seq::kept_beside), joined by the drafter's first attention or kept_context_join.
+void kept_context(const Pass& ps, int leave = 0, bool beside = false);
+// The round's context step joined on its stream where it runs beside the drafting and nothing has joined it yet.
+void kept_context_join(const Pass& ps);
 void settle_kept(flyx_seq* s, int leave = 0);
 // The gated delta nets' fold the last round left (P->fold_due: gdn_fold_due) on st: a drafted round's, beside its
 // drafting (Pass::fold_ahead).
@@ -2904,11 +2911,12 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // output projection; mixer_ahead_blocks: a gated delta net or attention block's input projection after a MoE block),
 // whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no table), whether a MoE
 // round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for their down
-// projection (scatter_ahead: off for no table) and whether a target's Q8_0 head is held as planes (head_screen).  A
-// count is the measurement of the GPUs the table names, so each is read by own_table (resolve_tuning's
-// kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers for no table (the
-// options' defaults: round_wide 16, the head as the file lays it out): no far tile on tensor cores in a round, whose
-// rows then have the float32 kernel's bits on every such GPU.  open_model calls it ahead of settle_rows.
+// projection (scatter_ahead: off for no table), whether a target's Q8_0 head is held as planes (head_screen) and
+// whether a drafted round's context step runs beside its drafting (context_beside).  A count is the measurement of the
+// GPUs the table names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table
+// as its architecture's takes the accessors' answers for no table (the options' defaults: round_wide 16, the head as
+// the file lays it out): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on
+// every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,

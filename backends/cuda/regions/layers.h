@@ -432,8 +432,10 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only);  // logits and th
 void draft_context(const Pass& ps, const DFlashBlock& b, bool fused = false);  // DFlash2 context K/V from the target taps
 // draft_context's step on the rows the sequence's rounds kept the taps of (flyx_seq::KeptTaps): Pass::kept_chunks
 // chunks of FLYX_MAX_ROWS rows back from P->position - leave, those below P->context_end left; the pass's row buffers
-// its staging (a round's, before its own rows fill them).
-void kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave);
+// its staging (a round's, before its own rows fill them).  beside: on the pass's side stream (forked from its stream,
+// the join recorded at L.side->join) where the side has the staging and the drafter is not DSpine's; whether it ran
+// there.
+bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave, bool beside = false);
 void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
 // A tree round's tree (null: a chain round's pass).
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }

@@ -297,6 +297,11 @@ bool gemm_tuning_moe_gu_units2(int tuning);
 // no table inherits: the schedule its rounds were timed with); false without a table or where it says none: after the
 // wait.  It is for the GPUs the table names (take_table_counts).
 bool gemm_tuning_scatter_ahead(int tuning);
+// Whether a DFlash2 drafter's round runs its context step on the rows kept on the side stream beside the drafter's
+// first layer (KernelOptions::context_beside, kept_context), on the GPUs tuning table `tuning` names (the table's own
+// context_beside, which no table inherits); false without a table or where it says none: ahead of the drafting.  It
+// is for the GPUs the table names (take_table_counts).
+bool gemm_tuning_context_beside(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

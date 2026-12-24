@@ -989,6 +989,15 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.select_loads16 ? "select_loads16=1" : "select_loads16=0";
        }},
       kernel_flag_opt("fold_ahead", &KernelOptions::fold_ahead),
+      {"context_beside",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->context_beside_given = true;
+         return parse_flag_val(key, val, &o->kernels.context_beside, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.context_beside && !o.context_beside_given) return "";
+         return o.kernels.context_beside ? "context_beside=1" : "context_beside=0";
+       }},
       kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
@@ -1422,6 +1431,7 @@ void take_table_counts(BackendOptions* r) {
   if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
   if (!r->mixer_ahead_blocks_given) r->kernels.mixer_ahead_blocks = gemm_tuning_mixer_ahead_blocks(own);
   if (!r->head_screen_given) r->head_screen = gemm_tuning_head_screen(own);
+  if (!r->context_beside_given) r->kernels.context_beside = gemm_tuning_context_beside(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a
