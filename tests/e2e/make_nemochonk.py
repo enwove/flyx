@@ -128,7 +128,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
-from fixture_common import byte_tokens, inputs_digest  # noqa: E402
+from fixture_common import byte_tokens, inputs_digest, quantized  # noqa: E402
 from tekken_tokenizer import BOS, EOS, PAD, SPECIALS, UNK  # noqa: E402
 from flyx_ref import nemochonk as nc  # noqa: E402
 import pixtral_mmproj as px  # noqa: E402
@@ -295,26 +295,6 @@ def q8_0_blocks(values):
     return blocks.reshape(*values.shape[:-1], -1)
 
 
-def mxfp4_blocks(values):
-    """MXFP4 blocks holding values exactly: a power-of-two scale that makes every value of the block an E2M1 one."""
-    v = values.reshape(-1, 32)
-    amax = np.abs(v).max(axis=1)
-    exponent = np.where(amax == 0, 127, -1)
-    for top in E2M1[:0:-1]:  # the block's largest magnitude as each code in turn
-        mantissa, power = np.frexp(amax / top)
-        fits = (mantissa == 0.5) & (amax > 0)
-        scaled = np.abs(v) / np.where(fits, amax / top, 1.0)[:, None]
-        fits &= np.isin(scaled, E2M1).all(axis=1)
-        exponent = np.where((exponent < 0) & fits, power + 126, exponent)
-    assert (exponent >= 0).all() and (exponent < 255).all(), "not on an MXFP4 grid"
-    scaled = v / np.ldexp(1.0, exponent - 127)[:, None]
-    codes = np.searchsorted(E2M1, np.abs(scaled)) + 8 * (scaled < 0)
-    blocks = np.empty((len(v), 17), np.uint8)
-    blocks[:, 0] = exponent
-    blocks[:, 1:] = codes[:, :16] | (codes[:, 16:] << 4)
-    return blocks.reshape(*values.shape[:-1], -1)
-
-
 def encoded(values, typ):
     """values as the writer takes a tensor of type typ: its array and raw type."""
     if typ == F32:
@@ -323,7 +303,11 @@ def encoded(values, typ):
         bits = values.astype(np.float32).view(np.uint32)
         assert not (bits & 0xFFFF).any(), "not on a BF16 grid"
         return (bits >> 16).astype(np.uint16).view(np.uint8).reshape(*values.shape[:-1], -1), BF16
-    return (q8_0_blocks(values) if typ == Q8_0 else mxfp4_blocks(values)), typ
+    if typ == MXFP4:  # gguf's encoder: each block's scale from its largest magnitude, exact on expert_grid's values
+        blocks, held = quantized(values, MXFP4)
+        assert np.array_equal(held, values), "not on an MXFP4 grid"
+        return blocks, MXFP4
+    return q8_0_blocks(values), Q8_0
 
 
 def tokenizer_keys():
