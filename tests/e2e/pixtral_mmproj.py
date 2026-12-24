@@ -9,9 +9,14 @@ and their images' embeddings with it.  torch and transformers are imported by tr
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import sys
 
 import gguf
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core" / "modelfile"))
+from fixture_common import quantized  # noqa: E402
 
 MEAN = (0.48145466, 0.4578275, 0.40821073)  # the CLIP values NemoChonk's files carry
 STD = (0.26862954, 0.26130258, 0.27577711)
@@ -37,10 +42,8 @@ class Tower:
 
 
 def bf16_values(a):
-    """float32 values rounded to the nearest bf16 (ties to even), still float32."""
-    bits = np.ascontiguousarray(a, np.float32).view(np.uint32).astype(np.uint64)
-    bits = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) << 16
-    return bits.astype(np.uint32).view(np.float32)
+    """float32 values rounded to the nearest bf16 (ties to even, gguf's BF16 encoder), still float32."""
+    return quantized(a, gguf.GGMLQuantizationType.BF16)[1]
 
 
 def normal(rng, shape, scale, mean=0.0):
