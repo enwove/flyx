@@ -1101,12 +1101,12 @@ flyx serve M --ctx C --drafter-file D                # flyx + MTP
 llama-server -m M -fa on -c C -np 1 --jinja -t T -ngl 99 [-ub 8192 -b 8192] [-md D --spec-type draft-mtp]  # Nano, RTX PRO 6000
 llama-server -m M -fa on -c C -np 1 --jinja -t T --fit on -lm dio [-md D --spec-type draft-mtp]             # Flash
 llama-server -m M -fa on -c C -np 1 --jinja -t T --moe-cache-fit [-md D --spec-type draft-mtp]              # Nano, RTX 5090
-# each server alone on the GPU (URL: its address, P: bench/prompts/)
-python -I bench/ab/chat_bench.py URL decode P/chat_short.jsonl --limit 10 --tokens 256   # code_short: --limit 8
-python -I bench/ab/chat_bench.py URL turns P/chat_short.jsonl --limit 5 --tokens 24
-python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --head 4029 --label prompt_1k.txt    # 1,003 tokens
-python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt                                      # 5,577
-python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label prompt_32k.txt     # 33,384
+# each server alone on the GPU (URL: its address, P: bench/prompts/); --reasoning-effort low: thinking off
+python -I bench/ab/chat_bench.py URL decode P/chat_short.jsonl --limit 10 --tokens 256 --reasoning-effort low  # code_short: --limit 8
+python -I bench/ab/chat_bench.py URL turns P/chat_short.jsonl --limit 5 --tokens 24 --reasoning-effort low
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --head 4029 --label prompt_1k.txt --reasoning-effort low  # 1,003 tokens
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --reasoning-effort low                                    # 5,577
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label prompt_32k.txt --reasoning-effort low   # 33,384
 ```
 
 ---
@@ -1131,5 +1131,5 @@ python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label p
 | `bench/ab/rounds_by_kind.py` | Such records' rounds by what they were (plain decoding's, a drafter's by the drafts it verified, a lookup round's): each kind's share and time from the gaps between the host's reads, a reply's first rounds (a fresh session's graph captures) left out, the steady rate, and several runs priced at the costs they share: `python -I bench/ab/rounds_by_kind.py RUN1.json RUN2.json [--skip N]`. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
 | `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3, 4 and 5). |
-| `bench/ab/chat_bench.py` | An OpenAI-compatible chat server (flyx, llama.cpp, SGLang, vLLM) as a chat client sees it, one request at a time, streamed, greedy, the same body for every engine: `decode` (a set's decode tok/s and TTFT), `prefill` (a prompt file, or its first bytes, or copies of it: the best of three end-to-end 1-token requests and of three streamed TTFTs, each request with its own first line) and `turns` (two follow-ups in each conversation: their TTFT) (section 7). |
+| `bench/ab/chat_bench.py` | An OpenAI-compatible chat server (flyx, llama.cpp, SGLang, vLLM) as a chat client sees it, one request at a time, streamed, greedy, the same body for every engine (`--reasoning-effort` sets the thinking where a template takes it): `decode` (a set's decode tok/s and median TTFT), `prefill` (a prompt file, or its first bytes, or copies of it: the best of three end-to-end 1-token requests and of three streamed TTFTs, each request with its own first line) and `turns` (two follow-ups in each conversation: their TTFT) (section 7). |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |
