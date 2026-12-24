@@ -106,10 +106,15 @@ void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, i
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
   if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  // Pure-register U=2 prefetch for DIRECT_R1 (R=1: 0 B dynamic SMEM, hides full DRAM/PCIe latency on K=2048);
-  // keep U=1 for R>1 so BT=1/2/4 multi-row occupancy and register budget stay identical to baseline.
-  launch_dp4a_q8_q8out<F, 2, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L, exact_situ,
-                                bank, W_up, gt, gt_up);
+  // A lane's units in flight: two at one row (pure registers, 0 B dynamic SMEM: K = 2048's DRAM or PCIe latency
+  // hidden); at 2 to 16 rows two where the GPU's own table says (KernelOptions::moe_gu_units2), else one, which keeps
+  // the BT = 1/2/4 tiles' registers.  A lane sums the same units in the same order either way: the same bits.
+  if (opts(L).moe_gu_units2)
+    launch_dp4a_q8_q8out<F, 2, 2>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
+                                  exact_situ, bank, W_up, gt, gt_up);
+  else
+    launch_dp4a_q8_q8out<F, 2, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
+                                  exact_situ, bank, W_up, gt, gt_up);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.

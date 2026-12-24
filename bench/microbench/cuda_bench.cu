@@ -155,6 +155,8 @@ bool set_options() {
   // A round's Hyper-Connection projections launch as the engine's here: by the GPU's own table's counts.
   g_bench_opts.hc_down_slices = gemm_tuning_hc_down_slices(own);
   g_bench_opts.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
+  // A round's routed gate|up on NVFP4 planes in 8 bits as the engine's: the GPU's own table's units a lane.
+  g_bench_opts.moe_gu_units2 = gemm_tuning_moe_gu_units2(own);
   return true;
 }
 

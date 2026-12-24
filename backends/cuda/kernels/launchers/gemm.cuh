@@ -281,6 +281,11 @@ bool gemm_tuning_selector_pairs(int tuning);
 // inherits); false without a table or where it says none: the head as the file lays it out.  It is for the GPUs the
 // table names (take_table_counts).
 bool gemm_tuning_head_screen(int tuning);
+// Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight
+// (KernelOptions::moe_gu_units2) on the GPUs tuning table `tuning` names (the table's own moe_gu_units2, which no
+// table inherits); false without a table or where it says none: one unit a lane.  It is for the GPUs the table names
+// (take_table_counts).
+bool gemm_tuning_moe_gu_units2(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

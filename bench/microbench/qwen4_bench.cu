@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Qwen4-35B-A3B NVFP4's dense hotspots outside the routed experts, each at its shape and called as the backend's
-// regions call it (regions/layers.cpp), over a sweep of row counts:
+// Qwen4-35B-A3B NVFP4's hotspots, the dense ones and a round's routed experts, each at its shape and called as the
+// backend's regions call it (regions/layers.cpp), over a sweep of row counts:
 //
-//   cuda_bench qwen4 [--ops a,b,...] [--rows r,r,...] [--reps N] [--list]
+//   cuda_bench qwen4 [--ops a,b,...] [--rows r,r,...] [--reps N] [--routes FILE] [--list]
 //
-// --ops takes groups (q8_prefill, hc_decode, hc_prefill, router) or the ops in them (--list); every op when left out.
+// --ops takes groups (q8_prefill, hc_decode, hc_prefill, router, experts) or the ops in them (--list); every op when
+// left out.
 //   q8_prefill  the seven Q8_0 dense projections of a prompt pass (inputs staged once in 8 bits, blocks_stage(..., true))
 //               on each kernel that can run them: blocks_q8 (k_gemm_blocks_q8 in the table's configuration, q8_tma
 //               off: the reference bits), q8_pass (gemm_q8_0_pass, called directly wherever K % 64 == 0, also under
@@ -25,6 +26,10 @@
 //               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most),
 //               route_group (router_f32 + moe_route_counted: a round's, with its histogram and tasks) and route_counted
 //               (moe_route_counted alone).  Rows <= 16 for the last two.
+//   experts     a round's routed experts (256 of 2048 x 512, 8 a token, on NVFP4 planes in 8 bits): gate_up, down and
+//               chain (the routing, then the two) over 64 calls at most, a sample one graph of them all, its time a
+//               call's (model_ms: 40 layers'); gate_up's lanes with one unit in flight and with two (units1, units2).
+//               Rows 2..16.
 //
 // CSV on stdout: group,op,path,rows,us_median,us_mean,us_min,us_max,calls_a_sample,samples,tflops,gbps,model_ms,
 // speedup_vs_pass,fnv1a,bits.  A sample is enough calls back to back to last 0.3 ms (one at least), three calls first,
@@ -44,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -143,6 +149,7 @@ struct Args {
   std::vector<std::string> ops;
   std::vector<int> rows;
   int reps = 10;
+  std::string routes;  // experts: the calls' experts (--routes)
   bool wants(const std::string& group, const std::string& op) const {
     return ops.empty() || std::find(ops.begin(), ops.end(), group) != ops.end() ||
            std::find(ops.begin(), ops.end(), op) != ops.end();
@@ -728,6 +735,228 @@ void bench_route_rounds(const Args& a) {
   }
 }
 
+// ---- experts ------------------------------------------------------------------------------------------------------
+
+// A round's routed experts as MoeRun::direct_experts runs them on Qwen4-35B-A3B NVFP4 (planes in 8 bits, q8 rounds,
+// moe_situ=exact, SwiGLU): gate_up, moe_bank_gate_up_q8out on the call's tasks of 4 rows (the activations in 8 bits
+// for down); down, moe_bank_down_grouped on them (a pair's row into down_buf, the HC scatter's sum deferred); chain,
+// moe_route_counted on logits that pick the call's experts, then the two, as a round launches them.  The calls'
+// experts: --routes FILE (a line a call: its rows, then each row's 8 experts; up to 64 calls of each row count), else
+// make_moe_routes' sets.  Each call has its own tasks (gate_up and down: routed before they are timed) and reads the
+// next of 4 copies of the experts, from DRAM as a layer's call does; the experts lie in one group (ExpertGroupTable),
+// as a paged model's are read.  gbps: the distinct experts' bytes of the projections timed over the median; fnv1a:
+// every call's activations in 8 bits, then (down, chain) every call's down rows.  The paths: gate_up's lanes with one
+// unit in flight at 2..16 rows (units1) and with two (units2, KernelOptions::moe_gu_units2), their samples in turn
+// (A B B A); bits: units2's against units1's.
+struct ExpertCopy {
+  ExpertMat gu, dn;
+  ExpertGroupTable gt_gu, gt_dn;
+};
+
+ExpertMat experts_in_group(Buffers& mem, int N, int K, uint32_t seed, ExpertGroupTable& gt) {
+  const size_t values = size_t(kExperts) * N * K, qb = values / 2, sb = values / 16;
+  uint8_t* base = mem.bytes(qb + sb + kExperts * sizeof(float), 101u + seed);
+  k_fill<<<1024, 256>>>(base + qb, sb, 103u + seed, 16, 32);
+  k_fill_f<<<64, 256>>>(reinterpret_cast<float*>(base + qb + sb), kExperts, 7u + seed, 0.5f, 0.5f);
+  ExpertMat W{};
+  W.n_experts = kExperts;
+  W.N = N;
+  W.q = base;
+  W.s = base + qb;
+  W.rs = reinterpret_cast<float*>(base + qb + sb);
+  gt = ExpertGroupTable{mem.copy(std::vector<const uint8_t*>{base}), 0, qb, qb + sb, kExperts, 1};
+  return W;
+}
+
+// The calls of `rows` rows: from the routes file, else make_moe_routes' sets.
+std::vector<std::vector<int>> expert_calls(const std::string& file, int rows) {
+  std::vector<std::vector<int>> calls;
+  if (!file.empty()) {
+    FILE* f = std::fopen(file.c_str(), "r");
+    if (!f) {
+      std::fprintf(stderr, "cuda_bench qwen4: cannot read %s\n", file.c_str());
+      std::exit(2);
+    }
+    int r = 0;
+    while (calls.size() < 64 && std::fscanf(f, "%d", &r) == 1) {
+      std::vector<int> e(size_t(r) * kTopK);
+      for (int& v : e)
+        if (std::fscanf(f, "%d", &v) != 1) v = 0;
+      if (r == rows) calls.push_back(std::move(e));
+    }
+    std::fclose(f);
+    return calls;
+  }
+  Buffers tmp;
+  int* d = tmp.alloc<int>(size_t(kMoeRouteSets) * rows * kTopK);
+  make_moe_routes(d, rows, kExperts, kTopK);
+  std::vector<int> all(size_t(kMoeRouteSets) * rows * kTopK);
+  CK(cudaMemcpy(all.data(), d, all.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < kMoeRouteSets; ++i)
+    calls.emplace_back(all.begin() + size_t(i) * rows * kTopK, all.begin() + size_t(i + 1) * rows * kTopK);
+  return calls;
+}
+
+void bench_experts(const Args& a) {
+  const std::vector<std::string> ops = {"gate_up", "down", "chain"};
+  if (!a.wants_group("experts", ops)) return;
+  constexpr int I = 512, kCopies = 4, kMaxPairs = FLYX_MAX_ROWS * kTopK;
+  Bench b(FLYX_MAX_ROWS, H);
+  b.opt.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+  b.opt.moe_situ = kSituExact;
+  std::vector<ExpertCopy> copies(kCopies);
+  for (int c = 0; c < kCopies; ++c) {
+    copies[size_t(c)].gu = experts_in_group(b.mem, 2 * I, H, 11u * c, copies[size_t(c)].gt_gu);
+    copies[size_t(c)].dn = experts_in_group(b.mem, H, I, 11u * c + 5u, copies[size_t(c)].gt_dn);
+  }
+  const size_t gu_bytes = size_t(2 * I) * (H / 2 + H / 16), dn_bytes = size_t(H) * (I / 2 + I / 16);
+  MoeScratch base{};
+  base.chunk_rows = FLYX_MAX_ROWS;
+  base.max_experts = kExperts;
+  base.max_top_k = kTopK;
+  base.stage_elems = size_t(FLYX_MAX_ROWS) * H;
+  base.q8_a = b.mem.zeroed<int8_t>(base.stage_elems);
+  base.q8_d = b.mem.zeroed<float>(base.stage_elems / 32);
+  base.q8_s = b.mem.zeroed<float>(base.stage_elems / 16);
+  base.down_buf = b.mem.zeroed<float>(size_t(kMaxPairs) * H);
+  float* x = b.mem.floats(size_t(FLYX_MAX_ROWS) * H, 11u, -2.f, 4.f);
+  auto* counts = b.mem.zeroed<uint32_t>(kExperts);
+  const MoeAct swiglu{FLYX_MOE_SWIGLU, 0.f, 0.f};
+  CK(cudaDeviceSynchronize());
+  const Launch L = b.launch();
+  moe_stage_q8(x, H, H, FLYX_MAX_ROWS, base, false, b.st);
+  struct Call {
+    MoeScratch sc, down_sc;
+    MoeQ8Out act;
+    float* logits;
+    int* idx;
+    float* ew;
+  };
+  for (const int R : a.rows) {
+    if (R < 2 || R > FLYX_MAX_ROWS) continue;
+    const std::vector<std::vector<int>> picks = expert_calls(a.routes, R);
+    if (picks.empty()) continue;
+    Buffers cm;
+    std::vector<Call> calls(picks.size());
+    double distinct = 0;
+    for (size_t i = 0; i < picks.size(); ++i) {
+      Call& c = calls[i];
+      std::vector<float> lg(size_t(R) * kExperts);
+      std::vector<char> used(kExperts, 0);
+      for (int r = 0; r < R; ++r)
+        for (int e = 0; e < kExperts; ++e) lg[size_t(r) * kExperts + size_t(e)] = -4.f - 0.001f * float(e);
+      for (int r = 0; r < R; ++r)
+        for (int k = 0; k < kTopK; ++k) {
+          const int e = picks[i][size_t(r) * kTopK + size_t(k)];
+          lg[size_t(r) * kExperts + size_t(e)] = 8.f - 0.25f * float(k);
+          used[size_t(e)] = 1;
+        }
+      distinct += double(std::count(used.begin(), used.end(), 1));
+      c.logits = cm.copy(lg);
+      c.idx = cm.zeroed<int>(size_t(R) * kTopK);
+      c.ew = cm.zeroed<float>(size_t(R) * kTopK);
+      c.sc = base;
+      c.sc.pairs = cm.zeroed<int>(kMaxPairs);
+      c.sc.tasks = cm.zeroed<MoeTask>(size_t(kMaxPairs) + kExperts);
+      c.sc.n_tasks = cm.zeroed<int>(kMoeTaskClasses);
+      c.act = moe_q8_out_in(cm.zeroed<float>(size_t(kMaxPairs) * I), R * kTopK, I, false);
+      c.down_sc = moe_down_scratch(c.sc, c.act, R * kTopK, I);
+    }
+    distinct /= double(calls.size());
+    auto route = [&](const Call& c) {
+      moe_route_counted(c.logits, nullptr, R, kExperts, kTopK, false, true, 0.f, 1.f, c.idx, c.ew, counts, L, &c.sc, 4);
+    };
+    auto gate_up = [&](const Call& c, const ExpertCopy& w) {
+      moe_bank_gate_up_q8out(nullptr, H, w.gu, c.idx, R, kTopK, I, H, swiglu, c.act, &c.sc, L, true, BankRange{},
+                             nullptr, &w.gt_gu, nullptr, 4);
+    };
+    auto down = [&](const Call& c, const ExpertCopy& w) {
+      moe_bank_down_grouped(nullptr, I, w.dn, w.gt_dn, c.idx, c.ew, R, kTopK, H, I, nullptr, H, false, &c.down_sc, L,
+                            nullptr, 4, {BankRange{}, true}, true);
+    };
+    for (const Call& c : calls) route(c);
+    const size_t pairs = size_t(R) * kTopK;
+    // every call's 8-bit activations, then each call's down rows, hashed in turn
+    auto outputs_fnv = [&](bool with_down) {
+      for (size_t i = 0; i < calls.size(); ++i) gate_up(calls[i], copies[i % kCopies]);
+      uint64_t h = 14695981039346656037ull;
+      for (const Call& c : calls)
+        h = device_fnv1a(c.act.q8_d, pairs * (I / 32), device_fnv1a(c.act.q8_a, pairs * I, h));
+      if (with_down)
+        for (size_t i = 0; i < calls.size(); ++i) {
+          down(calls[i], copies[i % kCopies]);
+          h = device_fnv1a(base.down_buf, pairs * H, h);
+        }
+      return h;
+    };
+    struct Path {
+      const char* name;
+      bool units2;
+      uint64_t fnv;
+      std::vector<double> us;
+    };
+    Path paths[] = {{"units1", false, 0, {}}, {"units2", true, 0, {}}};
+    for (const std::string& op : ops) {
+      if (!a.wants("experts", op)) continue;
+      // a sample: a replay of every call once, the calls in turn on the copies; a path's graph holds its units
+      std::unique_ptr<Graph> graphs[2];
+      for (int p = 0; p < 2; ++p) {
+        b.opt.moe_gu_units2 = paths[p].units2;
+        paths[p].fnv = outputs_fnv(op != "gate_up");
+        paths[p].us.clear();
+        graphs[p] = std::make_unique<Graph>(b.st, [&] {
+          for (size_t i = 0; i < calls.size(); ++i) {
+            const Call& c = calls[i];
+            const ExpertCopy& w = copies[i % kCopies];
+            if (op == "chain") route(c);
+            if (op != "down") gate_up(c, w);
+            if (op != "gate_up") down(c, w);
+          }
+        });
+      }
+      warm_clocks([&] { graphs[0]->launch(); graphs[1]->launch(); }, b.st);
+      // the paths' samples in turn, A B B A, so a drift of the clocks or the heat falls on both alike
+      cudaEvent_t e0, e1;
+      CK(cudaEventCreate(&e0));
+      CK(cudaEventCreate(&e1));
+      for (int i = 0; i < 2 * a.reps; ++i) {
+        const int at = (i ^ (i >> 1)) & 1;  // 0 1 1 0 0 1 1 0 ...
+        CK(cudaEventRecord(e0, b.st));
+        graphs[at]->launch();
+        CK(cudaEventRecord(e1, b.st));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        paths[at].us.push_back(double(ms) * 1e3 / double(calls.size()));
+      }
+      CK(cudaEventDestroy(e0));
+      CK(cudaEventDestroy(e1));
+      CK(cudaGetLastError());
+      for (Path& p : paths) {
+        std::vector<double>& v = p.us;
+        std::sort(v.begin(), v.end());
+        Row r{"experts", op, std::string(p.name), R};
+        r.s.med = v[v.size() / 2];
+        r.s.lo = v.front();
+        r.s.hi = v.back();
+        for (double x : v) r.s.mean += x / double(v.size());
+        r.s.calls = int(calls.size());
+        r.s.n = a.reps;
+        const double bytes =
+            distinct * double(op == "gate_up" ? gu_bytes : (op == "down" ? dn_bytes : gu_bytes + dn_bytes));
+        r.gbps = bytes / r.s.med / 1e3;
+        r.model_ms = r.s.med * kMoeLayers / 1e3;
+        r.fnv = p.fnv;
+        char note[96];
+        std::snprintf(note, sizeof(note), "%s distinct %.1f calls %zu",
+                      p.units2 ? (p.fnv == paths[0].fnv ? "same" : "DIFFERS") : "ref", distinct, calls.size());
+        r.bits = note;
+        print(r);
+      }
+    }
+  }
+}
+
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
     std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
@@ -743,6 +972,9 @@ void list_ops() {
   std::printf("router     %-20s bf16 gemm + moe_route (> 16 rows)\n", "route_gemm");
   std::printf("router     %-20s router_f32 + moe_route_counted, histogram and tasks (<= 16 rows)\n", "route_group");
   std::printf("router     %-20s moe_route_counted alone (<= 16 rows)\n", "route_counted");
+  std::printf("experts    %-20s moe_bank_gate_up_q8out on a call's tasks (2..16 rows; --routes FILE)\n", "gate_up");
+  std::printf("experts    %-20s moe_bank_down_grouped on gate_up's activations\n", "down");
+  std::printf("experts    %-20s moe_route_counted, gate_up and down as a round launches them\n", "chain");
 }
 
 }  // namespace
@@ -757,12 +989,13 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
       list_ops();
       return 0;
     }
-    if (!v || (k != "--ops" && k != "--rows" && k != "--reps")) {
-      std::fprintf(stderr, "usage: cuda_bench qwen4 [--ops a,b] [--rows r,r] [--reps N] [--list]\n");
+    if (!v || (k != "--ops" && k != "--rows" && k != "--reps" && k != "--routes")) {
+      std::fprintf(stderr, "usage: cuda_bench qwen4 [--ops a,b] [--rows r,r] [--reps N] [--routes FILE] [--list]\n");
       return 2;
     }
     ++i;
-    if (k == "--ops") a.ops = items(v);
+    if (k == "--routes") a.routes = v;
+    else if (k == "--ops") a.ops = items(v);
     else if (k == "--rows") {
       a.rows = ints(v);
       rows_given = true;
@@ -770,7 +1003,8 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
   }
   const std::vector<std::string> known = {"q8_prefill", "hc_decode", "hc_prefill", "router", "hc_scatter_rmsnorm",
                                           "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block", "hc_up_mix", "hc_block",
-                                          "route_round", "route_pass", "route_gemm", "route_group", "route_counted"};
+                                          "route_round", "route_pass", "route_gemm", "route_group", "route_counted",
+                                          "experts", "gate_up", "down", "chain"};
   for (const std::string& want : a.ops) {
     const bool shape = std::any_of(std::begin(kQ8Shapes), std::end(kQ8Shapes),
                                    [&](const Q8Shape& s) { return want == s.name; });
@@ -798,17 +1032,19 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
   }
   blocks_init();
   print_header();
-  Args q8 = a, hc = a, hcp = a, rt = a;
+  Args q8 = a, hc = a, hcp = a, rt = a, ex = a;
   if (!rows_given) {
     q8.rows = {256, 512, 1024, 2048, 4096, 8192, 16384};
     hc.rows = {1, 2, 4, 8, 16};
     hcp.rows = {1024, 4096, 8192};
     rt.rows = {1, 4, 8, 1024, 4096, 8192};
+    ex.rows = {2, 3, 4, 5, 6, 7, 8, 16};
   }
   bench_q8_prefill(q8);
   bench_hc_decode(hc);
   bench_hc_prefill(hcp);
   bench_router(rt);
   bench_route_rounds(rt);
+  bench_experts(ex);
   return 0;
 }

@@ -176,6 +176,11 @@ head_screen_pick), ``head_screen = true``: a table's own, which no table
 inherits and no GPU that runs the table as its architecture's takes (a GPU
 whose table says none keeps the head as the file lays it out); it changes no
 bit and no token.
+And whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a
+lane in flight, as at one row (kernels/moe_blocks_nvfp4.cu: nvfp4_q8_gu_q8out),
+``moe_gu_units2 = true``: a table's own switch, which no table inherits and no
+GPU that runs the table as its architecture's takes (a GPU without it keeps one
+unit a lane); it changes no bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -333,7 +338,8 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # its up projection takes 4 rows a block from 5 (0: 8 rows a block); whether a round's side stream goes ahead of the
 # stream it forks from (side_ahead = true: 1; 0: no); whether a DFlash2 session holds its selector walk's table of
 # scores (selector_pairs = true: 1; 0: the walk a step at a time); whether a target's Q8_0 head is held as planes, a
-# drafted round's greedy choice screening it (head_screen = true: 1; 0: the file's layout).
+# drafted round's greedy choice screening it (head_screen = true: 1; 0: the file's layout); whether the 8-bit rounds'
+# NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight (moe_gu_units2 = true: 1; 0: one).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -350,11 +356,13 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("hc_up_rows4", "kHcUpRows4", 16, "rows"),
               ("side_ahead", "kSideAhead", 1, "switch"),
               ("selector_pairs", "kSelectorPairs", 1, "switch"),
-              ("head_screen", "kHeadScreen", 1, "switch"))
+              ("head_screen", "kHeadScreen", 1, "switch"),
+              ("moe_gu_units2", "kMoeGuUnits2", 1, "switch"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
 # The counts a table gives as switches, true or false: the count a table's true stands for.
-SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1, "head_screen": 1}
+SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1, "head_screen": 1,
+                "moe_gu_units2": 1}
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -1407,7 +1415,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no); "
                "whether a DFlash2 session holds its selector walk's table of scores (0: the walk a step at a time); "
                "whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (0: the "
-               "file's layout).")
+               "file's layout); whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in "
+               "flight (0: one).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")

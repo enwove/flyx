@@ -642,6 +642,15 @@ if text:
     check(screen == ["1", "0", "0", "1", "0"],
           "head_screen: the table's own, none inherited, an inheriting table's false, its own, none", screen)
 
+# Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight, by GPU: a table's own
+# switch, else one unit a lane (0): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nmoe_gu_units2 = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\nmoe_gu_units2 = false\n'})
+check(text is not None, "tables that say moe_gu_units2 generate", err)
+if text:
+    units2 = entries(text, "kMoeGuUnits2")[0].split(", ")
+    check(units2 == ["1", "0", "0"], "moe_gu_units2: the table's own, none inherited, a table's false", units2)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',

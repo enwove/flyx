@@ -149,6 +149,22 @@ selector_pairs = true
 # decode 680.5 tok/s against 674.5, the same tokens.  A table's own switch, which no table inherits and which the
 # sm_120 GPUs that run this table as their architecture's do not take (the head as the file lays it out there).
 head_screen = true
+# A round's NVFP4 gate|up in 8 bits of 2 to 16 rows keeps two units a lane in flight, as one row does, not one
+# (moe_gu_units2; kernels/moe_blocks_nvfp4.cu: nvfp4_q8_gu_q8out): a lane sums the same units in the same order, so the
+# same bits.  Qwen4-35B-A3B's experts, 256 of 2048 x 512, 8 a token (`cuda_bench qwen4 --ops experts --rows
+# 2,3,4,5,6,7,8,12,16 --reps 40`: us a call over make_moe_routes' calls, the median, one unit and two in turn; the mean
+# of two runs): gate|up of 2, 3, 4, 5, 6, 7, 8, 12 and 16 rows 12.66 / 15.64 / 18.97 / 22.03 / 24.54 / 27.36 / 30.15 /
+# 41.25 / 52.25 against 12.96 / 15.90 / 18.78 / 22.13 / 24.28 / 28.20 / 30.61 / 41.50 / 52.70 with one unit; the
+# routing, gate|up and down of 2, 4, 6, 8 and 16 rows 20.38 / 29.35 / 37.96 / 46.77 / 80.58 against 20.89 / 29.34 /
+# 37.95 / 47.38 / 81.20; RTX 5090 32 GB, driver 595.112.13, 575 W.  End to end on Qwen4-35B-A3B NVFP4 (its ple- file,
+# the drafter MTP/dflash-Qwen4-35B-A3B-Q8_0) with docs/benchmarks.md's 256K coding request (`flyx bench MODEL
+# --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --json OUT --drafter-file DRAFTER
+# --shard PLE --auto aggressive`, a build without the switch and one with it in turns, A B B A): the same tokens,
+# decode 772.7 and 777.2 tok/s without, 774.8 and 783.7 with; a round of 2, 4, 8 and 16 rows 4.00 / 4.64 / 5.62 /
+# 7.43 ms without and 3.98 / 4.62 / 5.61 / 7.47 with (the mean of the runs' medians of the JSON's rounds of each
+# width), within the runs' spread.  The RTX 5090's own switch: no table inherits it and a GPU that runs this table as
+# its architecture's keeps one unit a lane.
+moe_gu_units2 = true
 
 # Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
 # KV head's group.  The entries are `cuda_bench tune rel_flash`'s: of a head a block and a KV head's three query heads

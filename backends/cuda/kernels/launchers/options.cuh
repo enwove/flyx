@@ -162,6 +162,9 @@ struct KernelOptions {
                               // inputs there: on at load for gateless experts alone (resolve_nvfp4_decode)
   int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
                               // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
+  bool moe_gu_units2 = false; // the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows (nvfp4_q8_gu_q8out): two units a
+                              // lane in flight, as at one row, not one.  The backend and cuda_bench: the GPU's own
+                              // table's (gemm_tuning_moe_gu_units2).  Same bits
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits

@@ -998,6 +998,13 @@ void tuning_ahead_blocks() {
               gemm_tuning_hc_up_rows4(own_table_of(rtx5090, 120)) == 0 && gemm_tuning_hc_down_slices(-1) == 0 &&
               gemm_tuning_hc_up_rows4(-1) == 0,
           "the tables' rows of a round's Hyper-Connection launches");
+  // Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight: the RTX 5090's own, else
+  // one (a GPU that runs its table as its architecture's too).
+  require(gemm_tuning_moe_gu_units2(rtx5090) && !gemm_tuning_moe_gu_units2(gemm_tuning_named("rtx5070")) &&
+              !gemm_tuning_moe_gu_units2(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_moe_gu_units2(gemm_tuning_named("h100sxm")) &&
+              !gemm_tuning_moe_gu_units2(own_table_of(rtx5090, 120)) && !gemm_tuning_moe_gu_units2(-1),
+          "the tables' units a lane of a round's routed gate|up");
   const int pro6000 = gemm_tuning_named("rtxpro6000");
   require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
               arch_cc == 0,
