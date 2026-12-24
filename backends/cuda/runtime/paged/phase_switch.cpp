@@ -1014,12 +1014,12 @@ void PhaseSwitch::reserve_and_evict() {
     if (!tp_.weights_stay) rt_.table_.clear_all_resident_pool_bindings();
     if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.arena_end == 0 &&
         tp_.prev_arena_mapped > 0) {
-      rt_.table_.shrink_stream_arena(0, &rt_.load_vmm_stats_);
+      rt_.table_.shrink_stream_arena(0);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     } else if (tp_.simulate_pools && tp_.arena_mapped_target > tp_.prev_arena_mapped) {
       rt_.table_.ensure_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
     } else if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped && !run_inplace_pool_ops) {
-      rt_.table_.shrink_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+      rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     }
     for (const auto& acq : to_acquire) {
@@ -1530,7 +1530,7 @@ void PhaseSwitch::reserve_and_evict() {
       }
       rt_.last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
       if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped) {
-        rt_.table_.shrink_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+        rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
         arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
       }
     }

@@ -290,9 +290,8 @@ void test_stream_arena_holds_its_tail() {
   EXPECT(st.map_calls == 6 && st.access_calls == 1 && table.stream_arena_mapped_bytes() == 6 * g);
 
   // A decode publish whose plans use 2 granules: no unmap, the pool counts the other 4 idle.
-  st = {};
-  table.shrink_stream_arena(2 * g, &st);
-  EXPECT(st.unmap_calls == 0 && table.stream_arena_mapped_bytes() == 2 * g && table.stream_arena_held_bytes() == 4 * g);
+  table.shrink_stream_arena(2 * g);
+  EXPECT(table.stream_arena_mapped_bytes() == 2 * g && table.stream_arena_held_bytes() == 4 * g);
   EXPECT(dev_pool.lent_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g && dev_pool.created_bytes() == 6 * g);
   EXPECT(dev_pool.usage().lent == 2 * g && dev_pool.usage().idle == 4 * g);
 
@@ -313,7 +312,7 @@ void test_stream_arena_holds_its_tail() {
   dev_pool.give_back(loan);
 
   // A trim gives the free handles back first, the held ones only past them.
-  table.shrink_stream_arena(3 * g, &st);
+  table.shrink_stream_arena(3 * g);
   EXPECT(table.stream_arena_held_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g);
   st = {};
   dev_pool.trim(3 * g, &st);
@@ -337,7 +336,7 @@ void test_stream_arena_holds_its_tail() {
     return all;
   };
   table.ensure_stream_arena(6 * g, &st);
-  table.shrink_stream_arena(2 * g, &st);
+  table.shrink_stream_arena(2 * g);
   st = {};
   dev_pool.acquire_granules(1, &loan, &st);
   EXPECT(st.unmap_calls == 1 && st.create_calls == 0 && table.stream_arena_held_bytes() == 3 * g);

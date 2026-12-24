@@ -342,22 +342,17 @@ size_t PagePool::free_bytes() const {
   return free_bytes_ + held_bytes_;
 }
 
-bool PagePool::set_holder(const void* holder, GiveBackHeld give_back) {
+void PagePool::set_holder(GiveBackHeld give_back) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (holder_ && holder_ != holder) return false;
-  holder_ = holder;
   give_back_held_ = std::move(give_back);
-  return true;
 }
 
-void PagePool::drop_holder(const void* holder) {
+void PagePool::drop_holder() {
   std::lock_guard<std::mutex> lock(mu_);
-  if (holder_ != holder) return;
   if (held_bytes_ != 0) {
     std::fprintf(stderr, "flyx-cuda: paged PagePool: a holder left with %zu B held\n", held_bytes_);
     held_bytes_ = 0;
   }
-  holder_ = nullptr;
   give_back_held_ = {};
 }
 

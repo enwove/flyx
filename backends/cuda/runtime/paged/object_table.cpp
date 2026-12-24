@@ -460,18 +460,16 @@ ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool regist
   if (pageable_pool_->granule() != device_pool_.granule()) {
     throw std::invalid_argument("paged ObjectTable: pageable pool must share allocation granularity");
   }
-  holds_for_pool_ = device_pool_.set_holder(
-      this, [this](size_t need_bytes, VmmStats* stats) { give_back_stream_arena_held(need_bytes, stats); });
+  device_pool_.set_holder(
+      [this](size_t need_bytes, VmmStats* stats) { give_back_stream_arena_held(need_bytes, stats); });
 }
 
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
   device_pool_.unmap_at_rest();  // the granules at rest are mapped in the objects' ranges freed below
   if (stream_arena_audit_token_) audit::dynamic_drop(stream_arena_audit_token_.get());
-  if (holds_for_pool_) {
-    give_back_stream_arena_held(std::numeric_limits<size_t>::max(), nullptr);
-    device_pool_.drop_holder(this);
-  }
+  give_back_stream_arena_held(std::numeric_limits<size_t>::max(), nullptr);
+  device_pool_.drop_holder();
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
     VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
                          /*cpu_access=*/false, nullptr, nullptr};
@@ -1983,30 +1981,14 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   vmm_map_slots(sb, slots, stats, "mapping streaming arena");
 }
 
-void ObjectTable::shrink_stream_arena(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
-  const size_t gran = device_pool_.granule();
-  const size_t keep = vmm::round_up(keep_mapped_bytes, gran);
+void ObjectTable::shrink_stream_arena(size_t keep_mapped_bytes) noexcept {
+  const size_t keep = vmm::round_up(keep_mapped_bytes, device_pool_.granule());
   if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
-  if (holds_for_pool_) {
-    std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
-    const size_t past = stream_arena_mapped_bytes_ - keep;
-    try {
-      device_pool_.hold(past);
-      stream_arena_mapped_bytes_ = keep;
-      stream_arena_held_bytes_ += past;  // [keep, the held granules' end)
-      return;
-    } catch (...) {
-    }
-  }
-  // Unmapped instead: the held granules past them go first, so that what stays mapped ends where the mapped bytes do.
-  // Where they could not be unmapped, the arena stays as it is: the held run starts where the mapped bytes end.
-  give_back_stream_arena_held(std::numeric_limits<size_t>::max(), stats);
-  if (stream_arena_held_bytes() > 0) return;
-  const size_t keep_g = keep / gran;
-  const size_t cur_g = stream_arena_mapped_bytes_ / gran;
-  VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
-                       /*cpu_access=*/false, nullptr, nullptr};
-  (void)vmm_unmap_run(sb, keep_g, cur_g, stats, /*strict=*/false, "unmapping streaming arena tail");
+  std::lock_guard<std::mutex> lock(stream_arena_held_mu_);
+  const size_t past = stream_arena_mapped_bytes_ - keep;
+  device_pool_.hold(past);
+  stream_arena_mapped_bytes_ = keep;
+  stream_arena_held_bytes_ += past;  // [keep, the held granules' end)
 }
 
 size_t ObjectTable::stream_arena_held_bytes() const {
@@ -2025,12 +2007,8 @@ void ObjectTable::give_back_stream_arena_held(size_t need_bytes, VmmStats* stats
   // The last ones: the held granules stay one run after the mapped bytes.
   VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_held_bytes_,
                        /*cpu_access=*/false, nullptr, nullptr};
-  if (!vmm_unmap_run(sb, end_g - give_g, end_g, stats, /*strict=*/false, "giving back held streaming arena granules")) {
-    try {
-      device_pool_.hold(give_g * gran);  // still mapped, still held
-    } catch (...) {
-    }
-  }
+  if (!vmm_unmap_run(sb, end_g - give_g, end_g, stats, /*strict=*/false, "giving back held streaming arena granules"))
+    device_pool_.hold(give_g * gran);  // still mapped, still held
 }
 
 void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset) {

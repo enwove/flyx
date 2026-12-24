@@ -110,11 +110,10 @@ class PagePool {
   // the pool asks (ObjectTable's stream arena, past what the bound plan uses).  Held bytes count as idle (usage,
   // free_bytes, lent_bytes): an acquire that finds too few idle handles (free or at rest), and a trim past those, have
   // the holder give them back first, so a held handle costs what an idle one does, and the holder takes it back for
-  // its own use without a mapping call.  One holder a pool: set_holder refuses a second one (false), which then holds
-  // nothing.
+  // its own use without a mapping call.  One holder a pool: the ObjectTable it lends to.
   using GiveBackHeld = std::function<void(size_t need_bytes, VmmStats* stats)>;
-  bool set_holder(const void* holder, GiveBackHeld give_back);
-  void drop_holder(const void* holder);
+  void set_holder(GiveBackHeld give_back);
+  void drop_holder();
   void hold(size_t bytes);       // of the holder's lent bytes, these are now held
   void take_held(size_t bytes);  // held bytes the holder takes back for its own use
   void unhold(size_t bytes);     // held bytes the holder gives back next
@@ -155,7 +154,6 @@ class PagePool {
   size_t granule_ = 0;
   BytesCallback on_bytes_changed_;
   ReclaimCallback on_reclaim_;
-  const void* holder_ = nullptr;
   GiveBackHeld give_back_held_;
   size_t held_bytes_ = 0;
   mutable std::mutex mu_;
