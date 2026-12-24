@@ -647,6 +647,14 @@ const std::vector<OptionSpec>& option_specs() {
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
+      {"side_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->side_ahead_given = true;
+         return parse_flag_val(key, val, &o->side_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.side_ahead || o.side_ahead_given) ? (o.side_ahead ? "side_ahead=1" : "side_ahead=0") : "";
+       }},
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),
       {"attention",
@@ -1375,6 +1383,7 @@ void take_table_counts(BackendOptions* r) {
   r->kernels.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
+  if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a

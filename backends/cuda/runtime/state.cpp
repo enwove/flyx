@@ -418,6 +418,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
       if (e->shared_inter) {
+        if (m->opt.side_ahead) n.shared_proj = std::max(n.shared_proj, 2 * e->shared_inter);
         ks({e->shared_inter});
         n.q8 |= e->shared_gu.q8_inputs() || e->shared_down.q8_inputs();
       }
@@ -828,6 +829,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->mx = f(size_t(R) * H);
     b->mhn = f(size_t(R) * H);
   }
+  if (n.shared_proj) b->shared_proj = f(size_t(std::min(R, FLYX_MAX_ROWS)) * n.shared_proj);
 }
 
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
@@ -4193,7 +4195,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->graphs = m->opt.graphs;
   if (!s->dry) {
     CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
-    create_side(&s->side);
+    create_side(&s->side, m->opt.side_ahead);
     if (m->need.max_bank) prepare_sublayer_clusters(m->opt.kernels.sc_cluster);
     if (m->need.moe_experts && sm90_or_newer()) {
       create_side(&s->expert_side);
@@ -4801,7 +4803,7 @@ void alloc_batch(flyx_bmodel* m) {
       }
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
-  create_side(&B->side);
+  create_side(&B->side, m->opt.side_ahead);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }

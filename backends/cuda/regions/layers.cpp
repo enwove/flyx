@@ -5032,8 +5032,9 @@ struct MoeRun {
 
   void run() {
     enter();
-    route();
     place_shared_expert();
+    if (shared_from_read) start_shared_side();
+    route();
     if (f.paged_groups.empty()) resident_experts();
     else paged_experts();
     leave();
@@ -5069,7 +5070,7 @@ struct MoeRun {
   const int gu_ld = fuse_act ? I : 2 * I;
   const int ldu = s->m->need.lora;
 
-  // enter: the normed rows the router and the experts read.
+  // enter: the normed rows the router and the experts read, and where their sum goes.
   void enter();
   // A fused round's kernels write what the next one reads, where the generic layer stages it from float32 rows in
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
@@ -5093,14 +5094,24 @@ struct MoeRun {
   ColdWorkPlan cold_plan{true, true, true, 255, false, true, nullptr};
   const bool zero_copy_body = f.body_only && !f.post_conv;
   const float* moe_in = rv.b.h;
-  bool gate_up_mins() const { return moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)); }
-
-  // route: each row's experts and their weights (moe_idx, moe_w), and where their sum goes.
-  void route();
-  bool route_pass256 = false, router_kept_scratch = false;
-  int route_pregrouped = 0;
   float* residual = nullptr;
   float* down_out = nullptr;
+  bool gate_up_mins() const { return moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)); }
+  // The router reads x as the kernel before staged it (x_staged_lin), not its float32 rows.
+  bool router_staged() const {
+    return staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() && can_stage_lin(f.router, H, R, L) &&
+           !f.router_in && !f.from_side;
+  }
+  // The router's launch leaves L.scratch's staged rows as they are: it reads them, or x's float32 rows (a float32 or
+  // bf16 router on 16 rows or fewer, or a round's: router_f32, linear_f32).
+  bool router_keeps_scratch() const {
+    return router_staged() || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
+  }
+
+  // route: each row's experts and their weights (moe_idx, moe_w).
+  void route();
+  bool route_pass256 = false;
+  int route_pregrouped = 0;
   MoeScratch msc16;
 
   // place_shared_expert: whether the shared expert runs before, beside or after the routed ones.
@@ -5109,6 +5120,9 @@ struct MoeRun {
   void run_shared_body() { run_shared_body_on(L); }
   void start_shared_side();
   bool can_overlap_shared = false, shared_on_side = false;
+  // On the side stream from the HC read on, beside the router and the routing too (run; side_ahead): its gate|up rows
+  // in shared_proj, as the router's logits are in proj.
+  bool shared_from_read = false;
   bool shared_body_done = false, shared_side_active = false;
   bool shared_sum_deferred = false;
   SharedExpertSum shared_pass;
@@ -5387,11 +5401,16 @@ void MoeRun::enter() {
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
   staged_ok = fused && f.body_only && cur == rv.b.x && !norm_done;
+  residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
+  // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them; latent
+  // experts': into latent_out, Hx wide, for latent_norm)
+  down_out = latent      ? rv.b.latent_out
+             : f.post_conv ? rv.b.post_raw
+             : mlp_y       ? rv.b.h
+                           : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
 }
 
 void MoeRun::route() {
-  const bool router_staged = staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() &&
-                             can_stage_lin(f.router, H, R, L) && !f.router_in && !f.from_side;
   // What the router and a latent block's latent_down read: the pass's side rows (routed_from_side: an HC READ's second
   // read, or an MTP's side norm, written before this block in its layer: open's rule), else the experts' rows
   if (f.from_side && !rv.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
@@ -5419,7 +5438,7 @@ void MoeRun::route() {
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
   } else {
     if (route_pass) linear_f32_pass(router_x, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
-    else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
+    else if (router_presplit || router_staged()) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
     else if (!gemm_router(router_x, H, f.router, E, H, rv.b.proj, E, R, L))
       gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
     const bool route_counted = fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram &&
@@ -5438,8 +5457,6 @@ void MoeRun::route() {
                 rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale, f.router_bias_on_logits);
     }
   }
-  router_kept_scratch =
-      router_staged || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
 
   // The adapters' experts by their ids, which a mapped layer's routes are no longer once placed in slots
   if (f.lora)
@@ -5449,7 +5466,6 @@ void MoeRun::route() {
   if (cache_beside)
     expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
                         s->gather_side.join);
-  residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
   if (latent) {
     // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
     // into x (mlp_into_x: the router and latent_down have read x)
@@ -5461,12 +5477,6 @@ void MoeRun::route() {
                     fused, false, nullptr, nullptr, 0, false, nullptr, false);
     }
   }
-  // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them; latent
-  // experts': into latent_out, Hx wide, for latent_norm)
-  down_out = latent      ? rv.b.latent_out
-             : f.post_conv ? rv.b.post_raw
-             : mlp_y       ? rv.b.h
-                           : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
   // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
   // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
   // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
@@ -5487,6 +5497,16 @@ void MoeRun::place_shared_expert() {
       fused && can_overlap_shared && R <= FLYX_MAX_ROWS && L.side && L.side->st && opts(L).side_stream && L.scratch &&
       down_out != moe_in && rv.b.post_raw != down_out && rv.b.proj != down_out && rv.b.act != down_out &&
       f.shared_gu.q8_inputs() && f.shared_down.q8_inputs();
+  // From the HC read on, beside the router and the routing too, where the side stream goes ahead of st (the GPU's own
+  // table or the options: BackendOptions::side_ahead), its gate|up rows have a buffer of their own and the router's
+  // launch reads x's float32 rows and writes its logits alone (a float32 or bf16 router in a round: router_f32,
+  // linear_f32), the routing after it the MoE scratch: neither branch writes what the other reads (the shared expert
+  // writes shared_proj, L.scratch's 8-bit rows and the side stream's sums, act and post_raw).  Only where the routed
+  // experts start it first anyway (resident_experts, direct_experts: every expert on the device, no gathered or hybrid
+  // round, which run it on st).  Its blocks go ahead of the routed experts' (the side stream's priority), so it is
+  // done before their down GEMM.
+  shared_from_read = s->m->opt.side_ahead && shared_on_side && rv.b.shared_proj && !f.router_in && !router_staged() &&
+                     (f.router.round.f32 || f.router.round.b16) && (f.paged_groups.empty() || f.paged_all_resident);
 }
 
 void MoeRun::run_shared_body_on(const Launch& L_sh) {
@@ -5495,36 +5515,37 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
   const int I_shared = f.shared_inter, gu_n = gateless ? I_shared : 2 * I_shared;
   const int act = gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU;
   const float limit = moe_relu2_limit(f.act);
+  float* const gu_rows = shared_from_read ? rv.b.shared_proj : rv.b.proj;
   if (fused) {
-    const bool sh_staged = (staged_ok && x_staged_lin && router_kept_scratch &&
+    const bool sh_staged = (staged_ok && x_staged_lin && router_keeps_scratch() &&
                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh)) ||
                            (shexp_pass_q8 && L_sh.scratch == L.scratch && f.shared_gu.q8_inputs());
     if (!gateless && sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
-      const RoundGlu glu{rv.b.proj, 2 * I_shared, I_shared};
+      const RoundGlu glu{gu_rows, 2 * I_shared, I_shared};
       Launch gu = L_sh;
       gu.glu = &glu;
-      gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, gu);
+      gemm_presplit(f.shared_gu, 2 * I_shared, H, gu_rows, 2 * I_shared, R, false, gu);
       const Scratch act_q8 = glu_inputs(*L_sh.scratch);
       Launch down = L_sh;
       down.scratch = &act_q8;
       gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
     } else {
-      if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
+      if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
       else if (!(shexp_x_i8 && L_sh.scratch == L.scratch &&
-                 gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, rv.b.proj, gu_n, R, false, L_sh)))
-        gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
+                 gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, gu_rows, gu_n, R, false, L_sh)))
+        gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
       if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
-        swiglu_split(rv.b.proj, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
+        swiglu_split(gu_rows, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
         gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
       } else {
-        swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
+        swiglu(gu_rows, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
         gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
       }
     }
   } else {
-    gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
-    swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
+    gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
+    swiglu(gu_rows, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
     gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
   }
 }

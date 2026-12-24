@@ -3962,12 +3962,18 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
   if (fused) models.insert(models.end(), {"qwen4_35b_q8", "qwen4_27b_q8"});
   for (const std::string& name : models) {
     const std::string model = dir + "/" + name + ".gguf";
-    for (const std::string how : {"", "graphs=0"}) {
+    // The Q8_0 files' shared expert starts on the side stream beside the router and the routing where that stream goes
+    // ahead (side_ahead, by default the GPU's own table's), else after the routing: both, on every GPU.
+    const bool q8 = name.find("_q8") != std::string::npos;
+    const std::vector<std::string> hows = q8 ? std::vector<std::string>{"side_ahead=0", "side_ahead=1", "graphs=0"}
+                                             : std::vector<std::string>{"", "graphs=0"};
+    for (const std::string& how : hows) {
+      const bool graphs = how != "graphs=0";
       const std::string tag = name + (fused ? "" : ", fusion=0") + (how.empty() ? "" : ", " + how);
-      const int rounds = how.empty() ? 12 : 9;  // past the eighth, which captures the batch's graph
-      engine_rounds(model, options(how, false, FLYX_PLE_GPU), tag + ", plain and lookup rounds", how.empty(),
+      const int rounds = graphs ? 12 : 9;  // past the eighth, which captures the batch's graph
+      engine_rounds(model, options(how, false, FLYX_PLE_GPU), tag + ", plain and lookup rounds", graphs,
                     [&](Engine& e) { return plain_rounds(e, tag, rounds); });
-      engine_rounds(model, options(how, true, FLYX_PLE_GPU), tag + ", the MTP layer's fixed widths", how.empty(),
+      engine_rounds(model, options(how, true, FLYX_PLE_GPU), tag + ", the MTP layer's fixed widths", graphs,
                     [&](Engine& e) { return drafted_rounds(e, tag, rounds); });
     }
     const std::string tag = name + (fused ? "" : ", fusion=0");

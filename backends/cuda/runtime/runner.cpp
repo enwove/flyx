@@ -98,8 +98,12 @@ struct Captured {
 };
 
 // The captured graph made one to launch (what that takes of the device's memory: graph_size); the capture freed.
-bool instantiate(Captured& c, cudaGraphExec_t* out) {
-  const bool ok = cudaGraphInstantiate(out, c.graph, 0) == cudaSuccess;
+// With the side stream ahead (BackendOptions::side_ahead) its kernels keep the priority of the stream they were
+// captured on (the side stream's work goes ahead of the blocks waiting beside it); else every kernel runs at the
+// priority of the stream the graph is launched into.
+bool instantiate(Captured& c, cudaGraphExec_t* out, const flyx_bmodel* m) {
+  const unsigned long long flags = m->opt.side_ahead ? cudaGraphInstantiateFlagUseNodePriority : 0;
+  const bool ok = cudaGraphInstantiateWithFlags(out, c.graph, flags) == cudaSuccess;
   cudaGraphDestroy(c.graph);
   c.graph = nullptr;
   if (!ok) cudaGetLastError();
@@ -2770,7 +2774,7 @@ bool prewarm_round_graph(flyx_seq* s) {
       plan_counted(m, p, size.bytes, flips);
       if (s->graph_held + size.bytes > graph_keep(*s)) return false;  // none gives way to one not run yet
       cudaGraphExec_t exec = nullptr;
-      if (!instantiate(c, &exec)) continue;
+      if (!instantiate(c, &exec, m)) continue;
       if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
       s->graph.emplace(r.key,
                        flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen,
@@ -2972,7 +2976,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                                  "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
                          double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
           s->graph_short = true;
-        } else if (instantiate(c, &exec)) {
+        } else if (instantiate(c, &exec, s->m)) {
           it = s->graph
                    .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
                                                       s->restart_gen,
@@ -3396,7 +3400,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           bool synced = false;
           drop_batch_graph(B, victim, &synced);
         }
-        if (room && instantiate(c, &exec)) {
+        if (room && instantiate(c, &exec, m)) {
           BatchRounds::CachedGraph cg;
           cg.exec = exec;
           cg.used = uint64_t(B.launched);

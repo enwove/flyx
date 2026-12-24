@@ -535,6 +535,17 @@ if text:
     check(slices == ["2", "0", "0"] and rows4 == ["8", "0", "6"],
           "hc_down_slices and hc_up_rows4: the table's own, none inherited, an inheriting table's own", (slices, rows4))
 
+# Whether a round's side stream goes ahead of the stream it forks from, by GPU: a table's own switch, else off (0): no
+# table inherits it (a schedule timed on one GPU stays that GPU's).
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nside_ahead = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nside_ahead = true\n', "d": 'sku = "d"\nside_ahead = false\n',
+                      "e": 'sku = "e"\n'})
+check(text is not None, "tables that say side_ahead generate", err)
+if text:
+    ahead = entries(text, "kSideAhead")[0].split(", ")
+    check(ahead == ["1", "0", "1", "0", "0"],
+          "side_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", ahead)
+
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1283,6 +1294,7 @@ refusals = {
     "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),
     "hc_down_slices that is no count": ('hc_down_slices = true\n', "hc_down_slices takes a count"),
     "hc_up_rows4 past a round's rows": ('hc_up_rows4 = 17\n', "hc_up_rows4 takes a count"),
+    "side_ahead that is a count": ('side_ahead = 1\n', "side_ahead takes true or false"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),

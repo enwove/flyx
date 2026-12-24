@@ -121,9 +121,18 @@ void device_sync_fault_for_test(int error);
 // fail() for a call given no sequence (a session whose seq_new failed or was never made): an error, not a crash.
 int no_sequence(const char* call);
 
-// A side stream and its events (Launch::side), made beside the stream it forks from and gone with it.
-inline void create_side(SideStream* s) {
-  CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
+// A side stream and its events (Launch::side), made beside the stream it forks from and gone with it.  `ahead`: at the
+// device's greatest stream priority, so the blocks of a branch the stream it forks from joins again go ahead of the
+// waiting blocks of that stream's kernels (a round's side stream where BackendOptions::side_ahead says, whose graphs
+// keep each kernel's priority: runner.cpp instantiate; a stage lane's).
+inline void create_side(SideStream* s, bool ahead = false) {
+  if (ahead) {
+    int least = 0, greatest = 0;
+    CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    CK(create_stream_priority(&s->st, cudaStreamNonBlocking, greatest));
+  } else {
+    CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
+  }
   CK(create_event_flags(&s->fork, cudaEventDisableTiming));
   CK(create_event_flags(&s->join, cudaEventDisableTiming));
 }
@@ -145,6 +154,9 @@ inline void destroy_side(SideStream& s) {
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits;
 //                         NVFP4 weights on both sides, 1..16 rows: gemm_fp4_glu; the same bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
+//   side_ahead=0|1        a round's side stream at the device's default / greatest priority, with 1 its graphs'
+//                         kernels at their streams' priorities and a MoE round's shared expert on it from the layer's
+//                         input read on, beside the router (the same bits; default: the GPU's own table, side_ahead)
 //   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU's own
 //                         table's blocks_round_wide, else 16).  A release build compiles the kernel of a 32-row
 //                         launch into the code of an architecture where a GPU table that this code runs names
@@ -249,6 +261,12 @@ struct BackendOptions {
   // bits are the same.
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
+  // A round's side stream ahead of the stream it forks from (create_side's `ahead`): at the device's greatest priority,
+  // its graphs instantiated with their kernels' priorities (runner.cpp instantiate), and a MoE round's shared expert on
+  // it from the layer's input read on, beside the router and the routing (regions/layers.cpp MoeRun::shared_from_read).
+  // The same kernels on the same inputs, so the same bits.  The GPU's own table's side_ahead (the schedule its rounds
+  // were timed with; take_table_counts) unless option side_ahead says.
+  bool side_ahead = false;
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
@@ -278,6 +296,7 @@ struct BackendOptions {
   bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
+  bool side_ahead_given = false; // option side_ahead was given: the GPU table's side_ahead does not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -575,6 +594,9 @@ struct RowBufs {
                               // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
+  // A round's shared expert's gate|up rows where it runs beside the router, whose logits are in proj
+  // (BackendOptions::side_ahead; RowNeeds::shared_proj floats a row, FLYX_MAX_ROWS rows at most)
+  float* shared_proj = nullptr;
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
@@ -620,6 +642,7 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  int shared_proj = 0;  // a shared expert's gate|up rows beside the router (RowBufs::shared_proj; side_ahead)
   // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
   std::vector<PassRingCache> pass_rings;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
@@ -2804,11 +2827,12 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // least blocks a wide round's relative attention gives a row and KV head (rel_round_wide_least), the widest 8-bit
 // row of which a one-row round's sandwich norm is one launch (round_sandwich_q8), the rows from which a round's
 // Hyper-Connection down projection takes its K in slices and up to which its up projection takes 4 rows a block
-// (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four) and the
-// blocks that ask L2 ahead (ahead_blocks).  A count is the measurement of the GPUs the table names, so each is read by
-// own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its architecture's takes the
-// accessors' answers for no table (the options' defaults: round_wide 16): no far tile on tensor cores in a round,
-// whose rows then have the float32 kernel's bits on every such GPU.  open_model calls it ahead of settle_rows.
+// (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four), the blocks that
+// ask L2 ahead (ahead_blocks) and whether a round's side stream goes ahead of the stream it forks from (side_ahead: off
+// for no table).  A count is the measurement of the GPUs the table names, so each is read by own_table
+// (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers
+// for no table (the options' defaults: round_wide 16): no far tile on tensor cores in a round, whose rows then have the
+// float32 kernel's bits on every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,

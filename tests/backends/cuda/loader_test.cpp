@@ -6362,6 +6362,60 @@ void tuning_table_counts() {
           ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
 }
 
+// A round's side stream goes ahead of the stream it forks from (BackendOptions::side_ahead: at the device's greatest
+// priority, its graphs with their kernels' priorities, a MoE round's shared expert on it from the layer's input read)
+// on the GPU whose own table names it, the one those rounds were timed on (the RTX 5090): no other table names it, the
+// tables that inherit the RTX 5090's take none, and neither does a GPU that runs a table as its architecture's nor a
+// GPU without a table, which keep the side stream at the default priority and the shared expert after the routing.
+// An option given stands on any GPU, and the options' line says it.  create_side makes its stream at the priority asked.
+void tuning_side_ahead() {
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_side_ahead(tuning) == (name == "rtx5090"),
+            ("table " + name + ": the side stream ahead on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_side_ahead(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: the side stream not ahead").c_str());
+  }
+  require(!gemm_tuning_side_ahead(-1), "no table: the side stream not ahead");
+  struct Device {
+    const char* name;
+    int cc;
+    bool ahead;  // the GPU's own table names side_ahead
+  };
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
+                          Device{"An sm_120 GPU no table names", 120, false},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, false}, Device{"NVIDIA B200", 100, false},
+                          Device{"NVIDIA H100 80GB HBM3", 90, false}, Device{"NVIDIA GeForce RTX 4090", 89, false},
+                          Device{"NVIDIA GeForce RTX 3090", 86, false}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.side_ahead == d.ahead && !o.side_ahead_given &&
+                (describe(o).find("side_ahead=1") != std::string::npos) == d.ahead,
+            (std::string(d.name) + (d.ahead ? ": the side stream ahead, said" : ": the side stream not ahead")).c_str());
+    const BackendOptions off = settled_on(d.name, d.cc, "side_ahead=0"), on = settled_on(d.name, d.cc, "side_ahead=1");
+    require(off.side_ahead_given && !off.side_ahead && describe(off).find("side_ahead=0") != std::string::npos &&
+                on.side_ahead_given && on.side_ahead && describe(on).find("side_ahead=1") != std::string::npos,
+            (std::string(d.name) + ": option side_ahead stands, and is said").c_str());
+  }
+  int least = 0, greatest = 0;
+  CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+  for (const bool ahead : {false, true}) {
+    SideStream side;
+    create_side(&side, ahead);
+    int priority = 1;
+    const cudaError_t got = cudaStreamGetPriority(side.st, &priority);
+    destroy_side(side);
+    require(got == cudaSuccess && priority == (ahead ? greatest : 0),
+            ahead ? "create_side ahead: the device's greatest stream priority"
+                  : "create_side: the default stream priority (0)");
+  }
+}
+
 // The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
 // take_table_counts): the tiles from which a round's row takes them on binary16 tensor cores (option attn_round_far:
 // other bits for such a row than the float32 kernel's, so off on every GPU whose own table names none) and the rows
@@ -7511,6 +7565,7 @@ int main(int argc, char** argv) {
     tuning_attn_far();
     tuning_unlisted_device();
     tuning_table_counts();
+    tuning_side_ahead();
     drafter_dimensions();
     clustered_assistant_head();
     sign_head_widths();

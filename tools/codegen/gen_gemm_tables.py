@@ -137,6 +137,14 @@ and ``hc_up_rows4 = 8``, the rows up to which the up projection of 5 rows or
 more takes 4 rows a block of 32 columns (8 without); each a table's own count,
 which no table inherits and no GPU that runs the table as its architecture's
 takes, else 0 (never; 8 rows a block).  Neither changes a bit.
+And whether a round's side stream goes ahead of the stream it forks from,
+``side_ahead = true`` (BackendOptions::side_ahead: the side stream at the
+device's greatest priority, a round's graphs with their kernels' priorities,
+and a MoE round's shared expert on it from the layer's input read, beside the
+router; backend.h create_side, regions/layers.cpp MoeRun::shared_from_read): a
+table's own, which no table inherits and no GPU that runs the table as its
+architecture's takes, else off (the side stream at the default priority, and
+the shared expert after the routing); it changes no bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -289,7 +297,8 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # which a round's row takes them on binary16 tensor cores (0: never; a count that changes bits) and the rows times far
 # keys from which a prompt pass takes them on a kernel of their own (0: never); the rows from which a round's
 # Hyper-Connection down projection takes its K in slices over clusters of blocks (0: never) and the rows up to which
-# its up projection takes 4 rows a block from 5 (0: 8 rows a block).
+# its up projection takes 4 rows a block from 5 (0: 8 rows a block); whether a round's side stream goes ahead of the
+# stream it forks from (side_ahead = true: 1; 0: no).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -301,9 +310,12 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"),
               ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"),
               ("hc_down_slices", "kHcDownSlices", 16, "rows"),
-              ("hc_up_rows4", "kHcUpRows4", 16, "rows"))
+              ("hc_up_rows4", "kHcUpRows4", 16, "rows"),
+              ("side_ahead", "kSideAhead", 1, "switch"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
+# The counts a table gives as switches, true or false: the count a table's true stands for.
+SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1}
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -1311,7 +1323,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "kernel of their own (0: never); the widest 8-bit row a one-row round's sandwich norm is one launch "
                "of (0: a prompt pass's width); the rows from which a round's Hyper-Connection down projection takes "
                "its K in slices (0: never) and the rows up to which its up projection takes 4 rows a block from 5 "
-               "(0: 8 rows a block).")
+               "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1600,10 +1612,10 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
         for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
-            if key == "blocks_round_wide":  # a switch: the split kernel's launch, else 16 rows a launch
+            if key in SKU_SWITCHES:  # blocks_round_wide: the split kernel's launch, else 16 rows a launch
                 if n is not None and not isinstance(n, bool):
-                    raise SystemExit(f"{path}: blocks_round_wide takes true or false, not {n!r}")
-                n = ROUND_WIDE_ROWS if n else None
+                    raise SystemExit(f"{path}: {key} takes true or false, not {n!r}")
+                n = SKU_SWITCHES[key] if n else None
             elif n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most):
                 raise SystemExit(f"{path}: {key} takes a count of {what} from 0 to {most}, not {n!r}")
             sku_counts[key].append(n)
