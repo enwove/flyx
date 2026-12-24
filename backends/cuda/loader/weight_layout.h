@@ -22,7 +22,7 @@ struct WeightLayer {
 // or an FFN of its own; with each body the HC MIX or READ right before it, the HC WRITE right after it (its tail), a
 // mixer's PLE right before its MIX or READ (or right before the mixer), an MoE's beside MLP.  The head's layer holds the
 // head, output_hc's COLLAPSE and the head's HC READ (the READ whose next block read is the head).  A drafter's blocks
-// (`draft`) are in none.  On a description that keeps open's rules (core/interfaces/abi_checks.h hc_read_write_refusal:
+// (`draft`) are in none.  On a description that keeps open's rules (backends/common/abi_checks.h hc_read_write_refusal:
 // an HC WRITE right after its mixer or FFN, a READ's side rows read by one MoE of its layer).
 std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft);
 

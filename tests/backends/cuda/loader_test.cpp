@@ -44,7 +44,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/prefill_shapes.h"
-#include "core/interfaces/abi_checks.h"
+#include "backends/common/abi_checks.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
@@ -1745,7 +1745,7 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
   return error && *error ? error : "(refused without a message)";
 }
 
-// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its rules take blocks built zeroed of each kind
+// Backend ABI 142's modes and fields (backends/common/abi_checks.h).  Its rules take blocks built zeroed of each kind
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules).
@@ -1753,7 +1753,7 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
 // qwen4exp_cuda).
 void mode_rules_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
-  namespace ac = interfaces::abi_checks;
+  namespace ac = flyx::backends::abi_checks;
   {
     const ExtendedKinds zeroed;
     std::string why = "unset";
@@ -2108,7 +2108,7 @@ void mode_rules_refused() {
 
 // HC READ and WRITE (ABI 142 flyx_hc_block), which this backend runs: the wide residual of
 // tests/backends/cpu_ref/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
-// broken alone is refused at open, before any device work, in core/interfaces/abi_checks.h's words, as cpu_ref
+// broken alone is refused at open, before any device work, in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
 void wide_residual_rules() {
   using ::flyx::test::cpu_ref::WideResidual;
@@ -2172,7 +2172,7 @@ void owned_weights_of_side_reads() {
 // The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
 // updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
 // updates, keep the rules and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
-// broken alone (gdp_rule_cases) is refused before any device work in core/interfaces/abi_checks.h's words, as cpu_ref
+// broken alone (gdp_rule_cases) is refused before any device work in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (tests/backends/cpu_ref/open_test.cpp).
 void gated_delta_product_open() {
   using ::flyx::test::cpu_ref::GatedDeltaProduct;
@@ -2217,7 +2217,7 @@ void gated_delta_product_open() {
 // DsaModel) opens, with index keys of 16 and of 32 bits, and each rule broken alone is refused by name before any
 // device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
 void dsa_rules() {
-  namespace rules = ::flyx::interfaces::abi_checks;
+  namespace rules = ::flyx::backends::abi_checks;
   using ::flyx::test::cpu_ref::DsaModel;
   const flyx_backend_api* api = flyx_backend_get_api();
   auto open = [&](const DsaModel& model) {

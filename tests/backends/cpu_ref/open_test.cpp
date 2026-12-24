@@ -8,7 +8,7 @@
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
 // once open (BesideExpertsModel); and backend ABI 142's modes and fields: blocks built zeroed of the kinds it extends
 // open (one_block.h ExtendedKinds), and each mode is held to its rules: a wide residual of HC READ and WRITE opens,
-// and each rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual,
+// and each rule broken alone is refused in backends/common/abi_checks.h's words (one_block.h WideResidual,
 // hc_rule_cases);
 // the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
 // broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases);
@@ -21,8 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "backends/common/abi_checks.h"
 #include "core/exec/engine.h"
-#include "core/interfaces/abi_checks.h"
 #include "tests/backends/cpu_ref/latent_experts.h"
 #include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
@@ -262,7 +262,7 @@ int main() {
   // Backend ABI 142: blocks built zeroed of each kind it extends open; each of its modes and fields is held to its
   // rules (below).
   {
-    namespace rules = flyx::interfaces::abi_checks;
+    namespace rules = flyx::backends::abi_checks;
     using flyx::test::cpu_ref::ExtendedKinds;
     const ExtendedKinds zeroed;
     const std::string why = refusal(zeroed);
@@ -343,7 +343,7 @@ int main() {
                                (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
     // An MTP layer over an MoE without hyper-connections (abi_checks.h mtp_rule), its experts routed from its own norm's
     // rows or from the layer's side rows (has_side), opens; each rule broken alone is refused in
-    // core/interfaces/abi_checks.h's words.
+    // backends/common/abi_checks.h's words.
     using M = ExtendedKinds;
     for (const flyx::test::cpu_ref::MtpCase& c : flyx::test::cpu_ref::mtp_cases()) {
       M model;
@@ -356,7 +356,7 @@ int main() {
     }
   }
   // HC READ and WRITE (flyx_hc_block), which the reference runs: the wide residual opens, and each rule broken alone
-  // is refused in core/interfaces/abi_checks.h's words (one_block.h hc_rule_cases).
+  // is refused in backends/common/abi_checks.h's words (one_block.h hc_rule_cases).
   {
     using flyx::test::cpu_ref::WideResidual;
     const WideResidual wide;
@@ -374,7 +374,7 @@ int main() {
   // The gated delta product (ABI 142), which the reference runs: two blocks of 3 updates (q, k and v apart, the decay
   // floor, the gate before a norm per value head) open, as do 1 and 0 updates with those fields; its states' windows
   // are nk dk + u (nk dk + nv dv) wide (flyx_gdn_state_channels); each rule broken alone is refused in
-  // core/interfaces/abi_checks.h's words, as the CUDA backend refuses it.
+  // backends/common/abi_checks.h's words, as the CUDA backend refuses it.
   {
     using flyx::test::cpu_ref::GatedDeltaProduct;
     for (const int updates : {3, 1, 0}) {

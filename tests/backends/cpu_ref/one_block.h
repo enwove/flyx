@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "core/interfaces/abi_checks.h"
+#include "backends/common/abi_checks.h"
 #include "include/flyx/backend_abi.h"
 
 namespace flyx::test::cpu_ref {
@@ -177,7 +177,7 @@ struct ExtendedKinds : OneBlock {
 };
 
 // An MTP layer's MoE without hyper-connections and its side rows (ABI 142, backend_abi.h flyx_mtp_block) on
-// ExtendedKinds: what opens (refusal empty), and each rule broken alone, refused in core/interfaces/abi_checks.h's
+// ExtendedKinds: what opens (refusal empty), and each rule broken alone, refused in backends/common/abi_checks.h's
 // words.
 struct MtpCase {
   const char* what;
@@ -186,7 +186,7 @@ struct MtpCase {
 };
 
 inline const std::vector<MtpCase>& mtp_cases() {
-  namespace rules = flyx::interfaces::abi_checks;
+  namespace rules = flyx::backends::abi_checks;
   using M = ExtendedKinds;
   static constexpr auto over_moe = [](M& m) { m.blocks[M::kMtp].mtp.mlp = M::kMoe; };
   // its MoE routed from side_norm of the layer's rows after fc (any norm's weight: the output norm's)
@@ -349,7 +349,7 @@ struct WideResidual : OneBlock {
 };
 
 // One rule of HC READ and WRITE (backend_abi.h flyx_hc_block) broken alone on WideResidual, and the refusal a backend
-// that runs them gives it (core/interfaces/abi_checks.h's reason, as block_refusal gives it); "" where the rules leave
+// that runs them gives it (backends/common/abi_checks.h's reason, as block_refusal gives it); "" where the rules leave
 // the change alone (a field its phase never reads) and the backend opens the model.
 struct HcRuleCase {
   const char* what;
@@ -552,7 +552,7 @@ struct GatedDeltaProduct : OneBlock {
 };
 
 // One rule of the gated delta product (ABI 142, backend_abi.h's flyx_gdn_block and flyx_state) broken alone on
-// GatedDeltaProduct (u 3), and the refusal both backends give it (core/interfaces/abi_checks.h).
+// GatedDeltaProduct (u 3), and the refusal both backends give it (backends/common/abi_checks.h).
 struct GdpRuleCase {
   const char* what;
   void (*set)(GatedDeltaProduct&);
@@ -669,7 +669,7 @@ struct DsaModel : OneBlock {
 };
 
 // One of ABI 142's DSA rules (backend_abi.h flyx_attn_block) broken alone on DsaModel, and the reason a backend that
-// runs DSA refuses it with (core/interfaces/abi_checks.h, after "attn block 1: "); null where the model opens.
+// runs DSA refuses it with (backends/common/abi_checks.h, after "attn block 1: "); null where the model opens.
 struct DsaCase {
   const char* what;
   void (*set)(DsaModel&);
@@ -677,7 +677,7 @@ struct DsaCase {
 };
 
 inline const std::vector<DsaCase>& dsa_cases() {
-  namespace rules = flyx::interfaces::abi_checks;
+  namespace rules = flyx::backends::abi_checks;
   using M = DsaModel;
   static const std::vector<DsaCase> cases = {
       {"NemoChonk's DSA attention", [](M&) {}, nullptr},

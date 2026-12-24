@@ -2506,7 +2506,7 @@ struct Pass {
   bool reads_copy_only(const KvBuf& kb) const { return reads_copy(kb) && strata == kStrataAll; }
 };
 
-// Whether the description keeps the rules of core/interfaces/abi_checks.h (HC READ and WRITE's, the gated delta
+// Whether the description keeps the rules of backends/common/abi_checks.h (HC READ and WRITE's, the gated delta
 // product's, DSA's, squared ReLU's, the latent experts', side rows', the bias on the logits', the MTP layers' and
 // FLYX_ACT_F32's, in cpu_ref's order), which open checks before anything else reads the description; *why: the
 // refusal of the first rule it breaks.

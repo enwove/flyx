@@ -4,17 +4,13 @@
 //   * a block built zeroed, as every builder builds them, keeps its kind's meaning: a zeroed gated delta net or GDN
 //     state convolves 2 nk dk + nv dv channels (flyx_gdn_channels, flyx_gdn_state_channels: one update), an attention
 //     indexer is QSA's, an MLP SwiGLU without act_limit, an MoE without latent experts, side input or a bias on the
-//     logits, an MTP without side rows whose experts are its own (no expert layer apart);
-//   * the refusal's form of core/interfaces/abi_checks.h's rules.
+//     logits, an MTP without side rows whose experts are its own (no expert layer apart).
 // CPU only, headers only.
-#include <string>
 #include <vector>
 
-#include "core/interfaces/abi_checks.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 
-namespace ac = flyx::interfaces::abi_checks;
 using flyx::test::check;
 
 static_assert(sizeof(flyx_hc_block) == 96, "flyx_hc_block: 96 bytes");
@@ -90,16 +86,6 @@ int main() {
     check(flyx_gdn_channels(&z.blocks[Zeroed::kGdn].gdn) == 64 + 3 * (64 + 64) &&
               flyx_gdn_state_channels(&z.states[0]) == 64 + 3 * (64 + 64),
           "updates 3: nk dk + 3 (nk dk + nv dv) channels (the gated delta product)");
-  }
-  {
-    // The refusal's form for the rules' strings.
-    check(ac::block_refusal(FLYX_BLOCK_GDN, 5, ac::kGdnUpdatesState) == "gdn block 5: updates differ from its state's",
-          "a rule's refusal names the block's kind and index");
-    check(ac::block_refusal(FLYX_BLOCK_MOE, 9, ac::kBiasOnLogitsBeside) ==
-              "moe block 9: router_bias_on_logits beside a logit bias",
-          "the bias on the logits' string");
-    check(ac::block_refusal(FLYX_BLOCK_HC, 2, ac::kHcFamilies) == "hc block 2: HC READ/WRITE beside MIX/SCATTER",
-          "HC READ and WRITE's family string");
   }
   return flyx::test::finish("abi_defaults_test");
 }

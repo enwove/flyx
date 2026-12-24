@@ -5,6 +5,7 @@
 // stacked (q|k|v, gate|up, the GDN in-projection, every DFlash2 layer's
 // context k|v), norms as float.  Knows block
 // kinds, not models.
+#include "backends/common/abi_checks.h"
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
@@ -17,7 +18,6 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "core/interfaces/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
@@ -1686,7 +1686,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
     if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
       continue;
     for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
-    if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
+    if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
     if (t.has_hc) {
       for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
     }
@@ -1727,7 +1727,7 @@ DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
                  (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
              "block " + std::to_string(i) + " names no MLP or MoE block");
       mtp(size_t(b.mtp.mlp));
-      if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
+      if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
       if (b.mtp.has_hc) {
         mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
         mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
@@ -2581,7 +2581,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 // inputs past FLYX_MAX_ROWS rows).  Checked on the description before anything is bound, drafters' and paged layers'
 // blocks too, so open refuses before any device work.
 std::string block_rules_refusal(const flyx_model_desc& d) {
-  namespace ac = interfaces::abi_checks;
+  namespace ac = flyx::backends::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i)
     if (const char* why = ac::act_f32_rule(d, i)) return ac::weight_refusal(i, why);
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
@@ -2601,8 +2601,8 @@ std::string block_rules_refusal(const flyx_model_desc& d) {
 }  // namespace
 
 bool keeps_mode_rules(const flyx_model_desc& d, std::string* why) {
-  *why = interfaces::abi_checks::hc_read_write_refusal(d);
-  if (why->empty()) *why = interfaces::abi_checks::gated_delta_product_refusal(d);
+  *why = flyx::backends::abi_checks::hc_read_write_refusal(d);
+  if (why->empty()) *why = flyx::backends::abi_checks::gated_delta_product_refusal(d);
   if (why->empty()) *why = block_rules_refusal(d);
   return why->empty();
 }

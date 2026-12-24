@@ -351,6 +351,10 @@ flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
 add_test(NAME load_reads COMMAND load_reads_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
+# The description rules both backends check at open (backends/common/abi_checks.h): their refusals' form, the side
+# writer before routed_from_side.
+flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
+add_test(NAME abi_checks COMMAND abi_checks_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)

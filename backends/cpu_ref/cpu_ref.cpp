@@ -30,8 +30,8 @@
 
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
+#include "backends/common/abi_checks.h"
 #include "backends/common/target_stacks.h"
-#include "core/interfaces/abi_checks.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "ops/ops.h"
@@ -40,7 +40,7 @@
 
 namespace {
 
-namespace ac = flyx::interfaces::abi_checks;
+namespace ac = flyx::backends::abi_checks;
 
 thread_local std::string g_error;
 
