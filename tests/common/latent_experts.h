@@ -124,20 +124,14 @@ struct LatentExperts : OneBlock {
   }
 };
 
-// One rule broken alone on LatentExperts (or none: it opens), and the refusal ("" where it opens).
-struct LatentExpertsCase {
-  const char* what;
-  void (*set)(LatentExperts&);
-  std::string refusal;
-};
-
-inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
+// One rule broken alone on LatentExperts, or none (it opens).
+inline const std::vector<RuleCase<LatentExperts>>& latent_experts_cases() {
   using M = LatentExperts;
   namespace ac = flyx::backends::abi_checks;
   auto mlp = [](int i, const char* why) { return ac::block_refusal(FLYX_BLOCK_MLP, i, why); };
   auto moe = [](int i, const char* why) { return ac::block_refusal(FLYX_BLOCK_MOE, i, why); };
   const std::string f32_dtype = ac::kActF32Dtype;
-  static const std::vector<LatentExpertsCase> cases = {
+  static const std::vector<RuleCase<M>> cases = {
       {"NemoChonk's FFNs: a squared-ReLU MLP, latent experts with the bias on the logits beside a squared-ReLU "
        "shared MLP, squared-ReLU experts on the hidden rows, a router of FLYX_ACT_F32",
        [](M&) {}, ""},
@@ -179,6 +173,9 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
       {"a squared-ReLU MLP with an infinite act_limit",
        [](M& m) { m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::infinity(); },
        mlp(M::kMlp, ac::kRelu2Limit)},
+      {"a squared-ReLU MLP with a NaN act_limit",
+       [](M& m) { m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::quiet_NaN(); },
+       mlp(M::kMlp, ac::kRelu2Limit)},
       {"a squared-ReLU MLP with a gate", [](M& m) { m.blocks[M::kMlp].mlp.gate = m.blocks[M::kMlp].mlp.up; },
        mlp(M::kMlp, ac::kRelu2Gate)},
       {"a squared-ReLU MLP without down", [](M& m) { m.blocks[M::kMlp].mlp.down = -1; },
@@ -192,6 +189,15 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
          f.post_norm = f.norm;
        },
        mlp(M::kMlp, ac::kRelu2MlpStages)},
+      {"a squared-ReLU MLP with an out scale",
+       [](M& m) {
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.has_out_scale = 1;
+         f.out_scale = f.norm.w;
+       },
+       mlp(M::kMlp, ac::kRelu2MlpStages)},
+      {"a squared-ReLU MLP with a per-layer stage", [](M& m) { m.blocks[M::kMlp].mlp.has_per_layer = 1; },
+       mlp(M::kMlp, ac::kRelu2MlpStages)},
       {"a squared-ReLU MLP with adapters",
        [](M& m) {
          flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
@@ -201,6 +207,8 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
       // the experts'
       {"latent squared-ReLU experts of act_limit 0 (the plain square)",
        [](M& m) { m.blocks[M::kMoe].moe.act_limit = 0.f; }, ""},
+      {"squared-ReLU experts with an act_limit below 0", [](M& m) { m.blocks[M::kMoe].moe.act_limit = -1.f; },
+       moe(M::kMoe, ac::kRelu2Limit)},
       {"squared-ReLU experts with an infinite act_limit",
        [](M& m) { m.blocks[M::kMoe].moe.act_limit = std::numeric_limits<float>::infinity(); },
        moe(M::kMoe, ac::kRelu2Limit)},
@@ -210,10 +218,20 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
        moe(M::kWide, ac::kRelu2Experts)},
       {"squared-ReLU experts without up (gate_up)", [](M& m) { m.blocks[M::kMoe].moe.gate_up = -1; },
        moe(M::kMoe, ac::kRelu2Weights)},
-      {"squared-ReLU experts with biases",
+      {"squared-ReLU experts without down", [](M& m) { m.blocks[M::kMoe].moe.down = -1; },
+       moe(M::kMoe, ac::kRelu2Weights)},
+      {"squared-ReLU experts with gate biases",
+       [](M& m) { m.blocks[M::kWide].moe.gate_b = m.blocks[M::kWide].moe.router_bias; },
+       moe(M::kWide, ac::kRelu2Experts)},
+      {"squared-ReLU experts with up biases",
        [](M& m) { m.blocks[M::kWide].moe.up_b = m.blocks[M::kWide].moe.router_bias; },
        moe(M::kWide, ac::kRelu2Experts)},
-      {"squared-ReLU experts with SiTU's parameters", [](M& m) { m.blocks[M::kWide].moe.situ_beta = 1.f; },
+      {"squared-ReLU experts with down biases",
+       [](M& m) { m.blocks[M::kWide].moe.down_b = m.blocks[M::kWide].moe.router_bias; },
+       moe(M::kWide, ac::kRelu2Experts)},
+      {"squared-ReLU experts with SiTU's beta", [](M& m) { m.blocks[M::kWide].moe.situ_beta = 1.f; },
+       moe(M::kWide, ac::kRelu2Experts)},
+      {"squared-ReLU experts with SiTU's linear beta", [](M& m) { m.blocks[M::kWide].moe.situ_linear_beta = 0.5f; },
        moe(M::kWide, ac::kRelu2Experts)},
       {"squared-ReLU experts with adapters",
        [](M& m) {
@@ -285,7 +303,8 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
          m.blocks[M::kWide].moe.mlp = M::kSwiglu;
        },
        "an MoE block's MLP beside its experts: not an MLP block of its width with its norm after down, or one with a "
-       "layer scalar or a per-layer stage"},
+       "layer scalar or a per-layer stage",
+       /*rules=*/false},
       // the side rows and the bias on the logits
       {"routed_from_side without a side writer before it", [](M& m) { m.blocks[M::kMoe].moe.routed_from_side = 1; },
        moe(M::kMoe, ac::kRoutedFromSide)},
