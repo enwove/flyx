@@ -200,6 +200,8 @@ bool residual16_pass(const Pass& ps) {
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
 
 namespace {
+bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+
 // Common guard for fusing a block's trailing post-norm residual add with the immediately following block's input
 // RMSNorm staging: strictly fused (Gate 2), single-pass (not a layer-major sub-pass), not paged prefill (where
 // bind_op may re-carve L.scratch before the next node), not a wide round, and next block dense-resident (never
@@ -259,17 +261,20 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 // x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
 // added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
 // by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
-// SwiGLU's), the bits of the unfused calls.  Never the GLU epilogue or the round GLU (SwiGLU's), nothing after down
-// (open's rules).
+// SwiGLU's), the bits of the unfused calls.  A GEMM that gemm takes from float32 rows to per-row INT8
+// (try_gemm_i8_row_tma_f32) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
+// GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's rules).
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
+  const bool up_staged = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
+  const bool down_staged = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);
   if (f.body_only) {
-    if (fused && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
+    if (up_staged && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
     else gemm(x, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
-  } else if (fused) {
+  } else if (up_staged) {
     if (!norm_staged) rmsnorm_split(x, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, f.w_gu.q8_inputs());
     gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
   } else {
@@ -280,7 +285,7 @@ void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int l
   // which give the same bits
   const bool split = f.body_only ? can_stage_lin(f.w_down, I, R, L) && I % 64 == 0
                                  : !f.w_down.q8_inputs() || I % 64 == 0;
-  if (fused && split) {
+  if (down_staged && split) {
     swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, FLYX_MOE_RELU2, false, f.act_limit);
     gemm_presplit(f.w_down, H, I, out, H, R, add, L);
   } else {
@@ -450,8 +455,6 @@ static bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L) 
 }
 
 namespace {
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
-
 // The gated norm and out projection of a GDN block's outputs o, rows ld_o apart.  The gated delta product's norm
 // where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
 // delta product's pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one

@@ -16,6 +16,7 @@
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/regions/paged_gather.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
 #include "ops/dtype/ggml.h"
@@ -567,9 +568,10 @@ void test_relu2() {
 // The squared-ReLU MLP (regions/layers.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
 // widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
 // gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
-// 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage on the GPU's input to it rounded
-// as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's values about the limit and past
-// it.  R: a row alone the bits it has among 16, either way.
+// 17 and 300 rows, and in 520 with q8_tma on (on sm_120 both GEMMs on per-row INT8 from float32 rows, fused too).
+// Against float64 in 16 and 300 rows (a sample of them), each stage on the GPU's input to it rounded as its GEMM takes
+// it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's values about the limit and past it.  R: a row
+// alone the bits it has among 16, either way.
 void test_mlp_relu2() {
   std::printf("mlp_relu2\n");
   constexpr int H = 3072, I = 4096, kRows = 300;
@@ -668,7 +670,42 @@ void test_mlp_relu2() {
     fused(dx + size_t(r) * H, 1, x1, p1);
     expect_device_bits("mlp_relu2 fused" + tag, x1, xa + size_t(r) * H, size_t(H));
   }
-  free_all({dx, dwn, xa, xb, h, pa, pb, act, x1, p1, w_up.data, w_up.scales, w_dn.data, w_dn.scales});
+  // F in a pass of 520 rows with q8_tma on: sm_120 takes up's and down's float32 rows to per-row INT8 there (rows from
+  // 512 where a GPU's table names none, gemm_i8_row_takes), so fusion=0's GEMMs read them so and the fused MLP gives
+  // their bits.  Its scratch is carved for 2,048 rows, which leaves the repacked weights room in its float32 tail.
+  constexpr int kWide = 520, kScratchRows = 2048;
+  const size_t sc_bytes = scratch_bytes(kScratchRows, I);
+  void* sc_mem = dev<uint8_t>(sc_bytes);
+  Scratch sc = scratch_carve(sc_mem, sc_bytes, kScratchRows, I);
+  CK(cudaMemset(sc.q8_count, 0, kQ8Tiles * sizeof(int)));
+  CK(cudaMemset(sc.round_count, 0, sc.round_count_cap * sizeof(int)));
+  CK(cudaMemset(sc.side_count, 0, sc.side_count_cap * sizeof(int)));
+  KernelOptions ko = opts(TL);
+  ko.q8_tma = true;
+  Launch wide = TL;
+  wide.opt = &ko;
+  wide.scratch = &sc;
+  if (gemm_i8_row_tma_supported())
+    expect_true("mlp_relu2 rows 520: up and down take float32 rows to per-row INT8",
+                gemm_blocks_i8_row_f32_takes(w_up, H, kWide, wide) &&
+                    gemm_blocks_i8_row_f32_takes(w_dn, I, kWide, wide));
+  Vec xw = randv(size_t(kWide) * H, 1e4);
+  for (double& a : xw) a = double(float(a));
+  float* dxw = up(xw);
+  float* wa = poisoned(size_t(kWide) * H);
+  float* wb = poisoned(size_t(kWide) * H);
+  float* wh = poisoned(size_t(kWide) * H);
+  float* wpa = poisoned(size_t(kWide) * I);
+  float* wpb = poisoned(size_t(kWide) * I);
+  float* wact = poisoned(size_t(kWide) * I);
+  for (const bool f : {false, true}) {
+    CK(cuda_copy(f ? wb : wa, dxw, size_t(kWide) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    region_mlp_body(f ? wb : wa, mlp, kWide, wh, f ? wpb : wpa, I, wact, I, wide, f);
+  }
+  expect_device_bits("mlp_relu2 fused up = fusion=0's rows 520 (q8_tma)", wpb, wpa, size_t(kWide) * I);
+  expect_device_bits("mlp_relu2 fused = fusion=0 rows 520 (q8_tma)", wb, wa, size_t(kWide) * H);
+  free_all({dx, dwn, xa, xb, h, pa, pb, act, x1, p1, w_up.data, w_up.scales, w_dn.data, w_dn.scales, sc_mem, dxw, wa,
+            wb, wh, wpa, wpb, wact});
 }
 
 namespace {
