@@ -163,15 +163,12 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
     }
   }
   // A GDN state's decay floor is its blocks' (one a state: abi_checks.h gated_delta_product_refusal), which gdn_prep
-  // reads from the state's dims where it runs on the state's replay rows.
-  std::vector<char> floored(m->states.gdn.size(), 0);
+  // reads from the state's dims where it runs on the state's replay rows.  A block naming no GDN state is refused when
+  // it binds (state_of).
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     if (blk.kind != FLYX_BLOCK_GDN || blk.gdn.state < 0 || blk.gdn.state >= int(sm.gdn.size())) continue;
-    const int g = sm.gdn[size_t(blk.gdn.state)];
-    if (g < 0 || floored[size_t(g)]) continue;
-    floored[size_t(g)] = 1;
-    m->states.gdn[size_t(g)].g_min = float(blk.gdn.decay_min);
+    if (const int g = sm.gdn[size_t(blk.gdn.state)]; g >= 0) m->states.gdn[size_t(g)].g_min = float(blk.gdn.decay_min);
   }
   return sm;
 }
@@ -739,8 +736,9 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
            "GDN out_norm_heads: the gated norm's weight is not [nv dv]");
   g.state = state_of(sm.gdn, b.state, "GDN");
   const GdnDims& sd = L.model()->states.gdn[size_t(g.state)];
-  expect(sd.C() == g.gd.C() && sd.updates == g.gd.updates && sd.g_min == g.gd.g_min && sd.dk == g.gd.dk &&
-             sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv && sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
+  // (its updates and decay floor: the state's, by open's gated_delta_product_refusal)
+  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv &&
+             sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
          "GDN block and its state differ in shape");
   expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
          "GDN adapters in an unknown head order");
