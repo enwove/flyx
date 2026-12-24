@@ -827,6 +827,173 @@ __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
                                                inv_sqrt_dim, rope, ws);
 }
 
+// ---- A chain's scores at 128 dims, an octet of lanes a group (k_score_groups_oct) ----
+// k_score_groups_vec's lane l takes dims [4 l, 4 l + 4) of a 128-dim key (E = 4, contiguous): lane_dot's products,
+// then warp_sum adds the 32 lane parts over lane bits 4, 3, 2, 1 and 0 in turn.  Here octet member m (lane & 7) holds
+// the parts l = m + 8 i (i = 0 .. 3; l's bits 4 and 3 are i's bits 1 and 0) of a group's key and adds them itself over
+// bits 4 and 3 (pairs i, i + 2; then i, i + 1); the octet adds over bits 2, 1 and 0 by shuffles.  Each sum is one
+// warp_sum makes, of the same two values, so a score keeps k_score_groups_vec's bits whatever the row count, grid or
+// launch.  A lane holds four groups' keys (its octet's groups o, o + 4, o + 8 and o + 12 of its warp's 16), converted
+// once for every row and head, so that each query value it reads from shared memory serves four groups; the octet adds
+// their four sums over its bits as warp_sum4 does over the warp's (4 shuffles, not 12).
+constexpr int kOctWarps = 8;
+constexpr int kOctGroups = 16 * kOctWarps;  // a block's groups at a time
+
+// An octet member's words of its four groups' keys (j = 0 .. 3: groups g + 4 j, those before `seen`), parts
+// l = m + 8 i as cache.prec holds them (load_materialized_key's E = 4 values), and their float32 values.
+template <int PREC>
+struct OctKeyWords;
+template <>
+struct OctKeyWords<kIndexFp8> {
+  uint32_t w[4][4] = {};
+  float sc[4] = {};
+  __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (g + 4 * j >= seen) continue;
+      const uint8_t* kp = static_cast<const uint8_t*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) w[j][i] = *reinterpret_cast<const uint32_t*>(kp + 32 * i);
+      sc[j] = c.group_scales[g + 4 * j];
+    }
+  }
+  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        e4m3x4_to_float(w[j][i], k[j][i]);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) k[j][i][e] *= sc[j];
+      }
+  }
+};
+template <>
+struct OctKeyWords<kIndexFp16> {
+  uint2 w[4][4] = {};
+  __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (g + 4 * j >= seen) continue;
+      const kv16* kp = static_cast<const kv16*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) w[j][i] = *reinterpret_cast<const uint2*>(kp + 32 * i);
+    }
+  }
+  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&w[j][i].x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&w[j][i].y));
+        k[j][i][0] = f0.x, k[j][i][1] = f0.y, k[j][i][2] = f1.x, k[j][i][3] = f1.y;
+      }
+  }
+};
+template <>
+struct OctKeyWords<kIndexFp32> {
+  float4 w[4][4] = {};
+  __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (g + 4 * j >= seen) continue;
+      const float* kp = static_cast<const float*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) w[j][i] = *reinterpret_cast<const float4*>(kp + 32 * i);
+    }
+  }
+  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        k[j][i][0] = w[j][i].x, k[j][i][1] = w[j][i].y, k[j][i][2] = w[j][i].z, k[j][i][3] = w[j][i].w;
+  }
+};
+
+// One head's dot products of the lane's four groups, warp_sum's bits: `q` the head's query at the member's parts.
+// Member m ends with group j = (m >> 1) & 3's (m's bit 2 is j's bit 1, its bit 1 j's bit 0): at bit 2 each lane keeps
+// two groups' sums and gives its partner the other two, at bit 1 it keeps one of the two, at bit 0 the pair adds it.
+__device__ __forceinline__ float oct_head_dots(const float (&k)[4][4][4], const float (&q)[4][4], int m) {
+  float s[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float part[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) part[i] = lane_dot<4, true>(k[j][i], q[i], 128, 0);
+    s[j] = (part[0] + part[2]) + (part[1] + part[3]);
+  }
+  const bool hi4 = m & 4, hi2 = m & 2;
+  float a0 = hi4 ? s[2] : s[0], a1 = hi4 ? s[3] : s[1];
+  a0 += __shfl_xor_sync(0xffffffffu, hi4 ? s[0] : s[2], 4);
+  a1 += __shfl_xor_sync(0xffffffffu, hi4 ? s[1] : s[3], 4);
+  float b = hi2 ? a1 : a0;
+  b += __shfl_xor_sync(0xffffffffu, hi2 ? a0 : a1, 2);
+  b += __shfl_xor_sync(0xffffffffu, b, 1);
+  return b;
+}
+
+// A chain's rows [first, first + rows) against the groups materialized (no tree), H heads of 128 dims: the block's
+// copy of the rows' queries, its warps 16 groups each at a time over runs of kOctGroups (the grid strides over them).
+// A warp loads the FP8 words of its next 16 groups while it scores these; binary16 and float32 keys, two and four
+// times as many registers, load at the start of their run.
+template <int PREC, int H>
+__global__ void __launch_bounds__(kOctWarps * 32, 2)
+    k_score_groups_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows, float* scores,
+                       int stride, const DevParams* p) {
+  constexpr int D = 128, W = H * D;
+  constexpr bool kAhead = PREC == kIndexFp8;
+  pdl_wait();
+  pdl_trigger();
+  extern __shared__ float4 oct_qs[];
+  const int base = p->position;
+  int seen = 0;
+  for (int rr = 0; rr < rows; ++rr) {
+    const int n = (base + first + rr + 1) / ix.group;
+    if (n > ix.keep) seen = max(seen, n);
+  }
+  if (int(blockIdx.x) * kOctGroups >= seen) return;
+  for (int i = threadIdx.x; i < rows * (W / 4); i += blockDim.x) {
+    const int rr = i / (W / 4), c = i - rr * (W / 4);
+    oct_qs[i] = reinterpret_cast<const float4*>(proj + size_t(first + rr) * (H + 1) * D)[c];
+  }
+  __syncthreads();
+  const float* qs = reinterpret_cast<const float*>(oct_qs);
+  const int lane = threadIdx.x & 31, m = lane & 7, j = m >> 1, warp = threadIdx.x >> 5;
+  const float inv_sqrt_dim = rsqrtf(float(ix.dim));  // k_score_groups_vec's instruction, not a folded constant
+  const int step = int(gridDim.x) * kOctGroups;
+  int g0 = int(blockIdx.x) * kOctGroups;
+  OctKeyWords<PREC> words;
+  if constexpr (kAhead) words.load(cache, g0 + warp * 16 + (lane >> 3), seen, m);
+  for (; g0 < seen; g0 += step) {
+    const int g_lo = g0 + warp * 16, g = g_lo + (lane >> 3);  // the lane's groups g + 4 j
+    if constexpr (!kAhead) words.load(cache, g, seen, m);
+    float k[4][4][4];
+    words.values(k);
+    if constexpr (kAhead) {
+      if (g0 + step < seen) words.load(cache, g + step, seen, m);
+    }
+    for (int rr = 0; rr < rows; ++rr) {
+      const int n = (base + first + rr + 1) / ix.group;
+      if (n <= ix.keep || g_lo >= n) continue;
+      const float* qm = qs + rr * W + 4 * m;
+      float score = 0.f;  // group g + 4 j's
+#pragma unroll 2
+      for (int h = 0; h < H; ++h) {
+        float q[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float4 v = *reinterpret_cast<const float4*>(qm + h * D + 32 * i);
+          q[i][0] = v.x, q[i][1] = v.y, q[i][2] = v.z, q[i][3] = v.w;
+        }
+        score += fmaxf(0.f, oct_head_dots(k, q, m));
+      }
+      if (!(m & 1) && g + 4 * j < n) scores[size_t(rr) * stride + g + 4 * j] = score * inv_sqrt_dim;
+    }
+  }
+}
+
 // Bytes of k_score_groups_tc's query staging: `parts` binary16 copies of `vectors` query vectors' `dims` (padded by 8).
 constexpr size_t score_tc_q_bytes(int parts, int vectors, int dims) {
   return size_t(parts) * vectors * (dims + 8) * sizeof(kv16);
@@ -3900,10 +4067,45 @@ void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, 
   else launch_score_tc_prec<D, 8>(ix, proj, cache, first, n, scores, stride, p, st);
 }
 
+constexpr size_t kVecSharedCap = 48 << 10;
+
+// A chain's rows (no tree) at 128 dims and 1, 2, 4 or 8 heads on k_score_groups_oct (k_score_groups_vec's bits; proj
+// on 16 bytes): launches of as many rows as the block's copy of their queries takes, every block resident.
+template <int PREC, int H>
+void launch_score_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
+                      const DevParams* p, cudaStream_t st, const Launch* L) {
+  static ResidentCache resident;
+  const size_t row_bytes = size_t(H) * 128 * sizeof(float);
+  const int max_sub = std::max(1, int(kVecSharedCap / row_bytes));
+  for (int off = 0; off < n; off += max_sub) {
+    const int sub = std::min(max_sub, n - off);
+    const size_t shared = size_t(sub) * row_bytes;
+    const int blocks = std::max(1, std::min(ceil_div(stride, kOctGroups),
+                                            resident.get(k_score_groups_oct<PREC, H>, kOctWarps * 32, shared)));
+    if (L)
+      launch_dependent_smem(k_score_groups_oct<PREC, H>, dim3(blocks), dim3(kOctWarps * 32), shared,
+                            qsa_launch(*L, st), ix, proj, cache, first + off, sub, scores + size_t(off) * stride,
+                            stride, p);
+    else
+      k_score_groups_oct<PREC, H><<<blocks, kOctWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
+                                                                           scores + size_t(off) * stride, stride, p);
+  }
+}
+
 template <int E, int PREC, bool DSA = false>
 void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
                       const DevParams* p, const TreeRows* tree, cudaStream_t st, const Launch* L) {
-  constexpr size_t kVecSharedCap = 48 << 10;
+  if constexpr (E == 4 && !DSA) {
+    if (!tree && ix.dim == 128 && reinterpret_cast<uintptr_t>(proj) % 16 == 0) {  // its queries copied as float4
+      switch (ix.heads) {
+        case 1: return launch_score_oct<PREC, 1>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        case 2: return launch_score_oct<PREC, 2>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        case 4: return launch_score_oct<PREC, 4>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        case 8: return launch_score_oct<PREC, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        default: break;
+      }
+    }
+  }
   static ResidentCache resident;
   // A row's queries, and with DSA its head weights.
   const size_t row_bytes = (size_t(ix.heads) * ix.dim + (DSA ? ix.heads : 0)) * sizeof(float);
