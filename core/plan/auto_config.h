@@ -214,7 +214,9 @@ class SetupSearch {
   bool undecided() const { return open_ || state_ == State::kChosen; }
   int opened() const { return opened_; }
   bool chosen() const { return state_ == State::kChosen; }
-  const std::string& refusal() const { return refusal_; }  // why nothing loads: the first setup's own reason
+  // Why nothing loads: the first refused setup's reason, or where the setup chosen (or opened again to be chosen) does
+  // not load, that load's own.
+  const std::string& refusal() const { return refusal_; }
   // The setup taken and why, a line for the log; "" where no setup but the first was tried and nothing was left out.
   std::string reason() const;
 

@@ -197,7 +197,9 @@ void test_setups() {
         "trees and chains alike");
 }
 
-// Opens every setup next() gives with its quote, `open` first (what the engine does to open it); the setup taken.
+// Opens every setup next() gives with its quote, `open` first (what the engine does to open it), and refuses what does
+// not load as Engine::load refuses it: a setup without a quote, and one take() passes over where the search is still
+// undecided() (its load fails: another setup is tried).  The setup taken.
 LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, SetupQuote>>& machine,
                const std::function<void(const LoadSetup&)>& open = {}) {
   while (const LoadSetup* s = search.next()) {
@@ -208,6 +210,7 @@ LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, Setup
       if (at == setup) q = &quoted;
     if (!q) search.refuse(SetupSearch::Refusal::kLoad, setup_name(setup) + " does not fit");
     else if (search.take(*q)) return setup;
+    else if (search.undecided()) search.refuse(SetupSearch::Refusal::kLoad, "another setup is tried");
   }
   return {};
 }
@@ -223,6 +226,11 @@ void test_search() {
     check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {nvfp4, quote(kFull, 5, 6, true)}}) == fp8 && s.opened() == 1 &&
               s.chosen() && s.reason().empty(),
           "all on the GPU: the first setup, one open");
+  }
+  {
+    SetupSearch s = search(facts(), {});
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}}) == fp8 && s.opened() == 1 && s.chosen() && s.reason().empty(),
+          "nothing lossier measured, K/V off the GPU: the first setup, one open, no line (a fallback adds nothing)");
   }
   {
     SetupSearch s = search();
@@ -243,6 +251,12 @@ void test_search() {
   }
   {
     SetupSearch s = search();
+    check(walk(s, {{fp8, quote(255000, 10, 12, true)}, {nvfp4, quote(kFull, 10, 12, true)}}) == fp8 &&
+              s.opened() == 3 && s.reason().find("FP8 K/V (255000 tokens") != std::string::npos,
+          "a context longer by less than 5%, rounds as fast: the first setup, opened again");
+  }
+  {
+    SetupSearch s = search();
     check(walk(s, {{nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 && s.reason().find("does not fit") != std::string::npos,
           "the context fits the smaller format alone");
   }
@@ -251,6 +265,13 @@ void test_search() {
     walk(s, {});
     check(!s.chosen() && !s.undecided() && !s.next() && s.refusal() == "FP8 K/V does not fit" && s.opened() == 2,
           "nothing fits: the first setup's reason, binary16 not tried");
+  }
+  {
+    SetupSearch s = search();
+    check(walk(s, {{nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 && s.chosen(), "FP8 does not fit: NVFP4 taken");
+    s.refuse(SetupSearch::Refusal::kLoad, "reading the weights failed");
+    check(!s.chosen() && !s.undecided() && !s.next() && s.refusal() == "reading the weights failed",
+          "the setup taken does not load: the search fails with that load's own reason");
   }
   {
     SetupSearch s = search();
@@ -341,8 +362,8 @@ void test_block_drafters() {
     check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
               s.opened() == 2 &&
               s.reason().find("block drafters left out: with them 800 MiB more read over the link a round where a "
-                              "conversation starts") != std::string::npos,
-          "weights pushed off the GPU: left out");
+                              "conversation starts, their rounds not measured on the model") != std::string::npos,
+          "weights pushed off the GPU: left out, the line saying their rounds were not measured");
   }
   {
     SetupSearch s = search(f);
@@ -366,6 +387,12 @@ void test_block_drafters() {
   }
   {
     SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(252000, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.opened() == 3 && s.chosen(),
+          "a context shorter by less than 5%, its positions all on the GPU: they cost nothing, kept, opened again");
+  }
+  {
+    SetupSearch s = search(f);
     check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)}}) == fp8 && s.chosen(),
           "the model without them does not open: they stay");
   }
@@ -377,6 +404,36 @@ void test_block_drafters() {
                    {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == nvfp4 &&
               s.opened() == 3,
           "a lossier setup the level allows holds them: it drafts with them");
+  }
+  {
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    SetupSearch s = search(lossier);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {fp8_mtp, quote(kFull, 10, 40, false)},
+                   {nvfp4, quote(kFull, 9, 13, false, 300 * kMiB)}, {nvfp4_mtp, quote(kFull, 8, 12, true)}}) == fp8 &&
+              s.opened() == 5 && s.chosen(),
+          "their rounds not measured, FP8 with them as long as NVFP4 without them: the one that keeps them, opened "
+          "again");
+  }
+  {
+    // The copy keeps fewer of its K/V positions on the GPU with them than without them: by more than 5%, a cost.
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    const std::vector<PrecisionRecord> copy_only = {{kModel, kCopy, 0.008, 0, kFull, kFull}};
+    SetupQuote without = quote(kFull, 10, 37, false), fewer = without, nearly = without;
+    without.kv_on_gpu = 57344;
+    fewer.kv_on_gpu = 50000;
+    nearly.kv_on_gpu = 55000;
+    SetupSearch left(load_setups(lossier, copy_only), lossier.ctx);
+    check(walk(left, {{fp8, quote(kFull, 10, 160, false)}, {fp8_mtp, quote(kFull, 10, 150, false)}, {copy, fewer},
+                      {copy_mtp, without}}) == fp8 &&
+              left.opened() == 5 && left.chosen(),
+          "the copy with them 50000 positions on the GPU, 57344 without: left out, and FP8 with them, as long, taken");
+    SetupSearch kept(load_setups(lossier, copy_only), lossier.ctx);
+    check(walk(kept, {{fp8, quote(kFull, 10, 160, false)}, {fp8_mtp, quote(kFull, 10, 150, false)}, {copy, nearly},
+                      {copy_mtp, without}}) == copy &&
+              kept.opened() == 5 && kept.chosen(),
+          "the copy with them 55000 positions on the GPU, 57344 without: they cost nothing, kept");
   }
   {
     SetupSearch s(load_setups(f, kVerified), f.ctx, {3.5, 1});
@@ -527,6 +584,24 @@ void test_block_drafters() {
                         "K/V left out: no FP8 kernels for the drafter",
           "no MTP layer: the line says they were refused, not left out unopened");
   }
+  {
+    // A setup that does not load leaves the fallbacks after it out, but for those of its own caches: FP8 and NVFP4 K/V
+    // refused by their format (--backend-opt attention=head) and binary16 short of room with them, binary16 without
+    // them is opened and taken.
+    SetupSearch s = search(lossier);
+    LoadSetup taken;
+    while (const LoadSetup* p = s.next()) {
+      const LoadSetup setup = *p;
+      if (setup.kv.format != KvFormat::binary16)
+        s.refuse(SetupSearch::Refusal::kFormat, "the option attention=head reads binary16 K/V caches only (--kv 16)");
+      else if (setup.block_drafters)
+        s.refuse(SetupSearch::Refusal::kLoad, setup_name(setup) + " does not fit");
+      else if (s.take(quote(kFull, 12, 14, true)))
+        taken = setup;
+    }
+    check(s.chosen() && taken == LoadSetup{{KvFormat::binary16, false}, false, false},
+          "FP8 and NVFP4 refused by their format, binary16 short of room with them: binary16 without them taken");
+  }
   // Draft trees nobody asked for beside them, which leave something off the GPU where the context ends: the same
   // caches with them in chains are quoted next.
   SetupFacts with_trees = f;
@@ -541,6 +616,14 @@ void test_block_drafters() {
               s.reason().find("draft trees left out: with them 500 MiB more read over the link a round where the "
                               "context ends") != std::string::npos,
           "chains with them that leave nothing off the GPU: taken, the trees left out");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, quote(255000, 10, 12, true)}, {fp8, quote(kFull, 10, 12, true)}}) == fp8 &&
+              s.opened() == 2 && s.chosen() &&
+              s.reason().find("draft trees left out: with them not all of the model and its context on the GPU") !=
+                  std::string::npos,
+          "trees holding a context shorter by less than 5%, chains with them all of it: chains, the line saying why");
   }
   {
     SetupSearch s = search(with_trees);
