@@ -50,6 +50,9 @@ uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& p
 //   physical_host_floor(mem, profile) + (profile.has_measurement ? profile.measured_extra : profile.load_runtime_growth).
 uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile);
 
+// The host bytes kept free: `ram_reserve` where it is given (>= 0), else host_keep().
+uint64_t ram_keep(const os::HostMemory& mem, int64_t ram_reserve, const HostKeepProfile& profile);
+
 // Host bytes available to pin before subtracting host_keep() and reserved:
 // - Subtracts Linux max(CmaTotal, CmaFree) (unclaimable by unmovable pinned allocations).
 // - Bounds by the tightest per-level cgroup v2 non-file headroom when cgroup-limited.
