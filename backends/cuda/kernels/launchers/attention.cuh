@@ -187,8 +187,9 @@ bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
-// with the kernels' own rope_inv. attn_prep and draft_ctx_kv can read the same bits without recomputing
-// them at launch. rope_table returns nullptr for an unregistered configuration.
+// with the kernels' own rope_inv. attn_prep, draft_ctx_kv and the QSA indexer's kernels (qsa_write_index,
+// compact_index, a tree's keys in qsa_score_groups) read the same bits without recomputing them at launch.
+// rope_table returns nullptr for an unregistered configuration.
 void rope_register(double theta, int rot_dim, RopeYaRN yarn = {});
 const double* rope_table(double theta, int rot_dim, RopeYaRN yarn = {});
 // The two implementations attention() chooses from: float32 split-K over the

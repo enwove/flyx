@@ -2239,6 +2239,110 @@ void test_qsa_score_vec() {
     }
 }
 
+// The indexer's rotary factors read from rope_table (rope_register's: the engine registers every attention block's
+// configuration at load) against the kernels' own rope_inv pows, bit for bit, plain and YaRN over [11, 11, 10]
+// sections, 4 heads x 128 with 64 dims rotated: what qsa_write_index leaves (rotated queries, raw ring, FP32 group
+// keys) at 1 to 16 rows (one row: k_write_index's fused group; more: the pass kernels) at anchors across a group, and
+// a 16-row draft tree's (k_write_index), the scores of the groups its paths complete (k_score_groups_vec's tree keys)
+// and the groups compact_index materializes.
+void test_qsa_rope_table() {
+  std::printf("qsa rope table\n");
+  constexpr int D = 128, Q = 4, G = 4, rot = 64, keep = 8, ring = 512, prefix = 1001, wide = 16;
+  auto* ones = up(Vec(D, 1));
+  for (const bool yarn : {false, true}) {
+    // A theta no other test registers: the first runs take the pows.
+    const double theta = yarn ? 10007.0 : 10000019.0;
+    flyx_rope_yarn y{};
+    if (yarn) {
+      y.factor = 4.0f;
+      y.orig_ctx = 256;
+      y.truncate = 1;
+      y.beta_fast = 32.0f;
+      y.beta_slow = 1.0f;
+      y.ext_factor = 1.0f;
+    }
+    const SparseIndex ix{D, Q, G, keep, rot, theta, MRoPE{{11, 11, 10}, 1, nullptr, RopeYaRN::from(y)},
+                         ones, ones, 1e-6f, 0.f};
+    seed("qsa rope table", yarn);
+    const std::vector<float> raw_keys = as_f32(randv(size_t(prefix + wide) * D));
+    const Vec rows = randv(size_t(wide) * (Q + 1) * D);
+    TreeRows tree{};
+    tree.n = wide;
+    for (int r = 1; r < wide; ++r) {
+      std::uniform_int_distribution<int> parent_of(std::max(0, r - 3), r - 1);
+      const int parent = parent_of(rng);
+      tree.depth[r] = tree.depth[parent] + 1;
+      for (int d = 0; d <= tree.depth[parent]; ++d) tree.path[r][d] = tree.path[parent][d];
+      tree.path[r][tree.depth[r]] = (unsigned char)r;
+    }
+    tree.n_taken = tree.depth[wide - 1];
+    for (int d = 0; d <= tree.n_taken; ++d) tree.taken[d] = int(tree.path[wide - 1][d]);
+    TreeRows* dtree = upload_values(&tree, 1);
+    auto run = [&]() {
+      std::vector<uint32_t> bits;
+      auto keep_bits = [&](const float* p, size_t n) {
+        const auto b = down_bits(p, n);
+        bits.insert(bits.end(), b.begin(), b.end());
+      };
+      auto drop = [](IndexCache& c, float* proj) {
+        CK(cudaFree(proj));
+        CK(cudaFree(c.groups));
+        CK(cudaFree(c.raw));
+      };
+      for (int R = 1; R <= wide; ++R) {
+        const int base = prefix + R;
+        IndexCache c = make_index_cache(base / G + wide, ring, D, kIndexFp32);
+        upload_index_prefix(ix, c, raw_keys, base);
+        float* proj = up(Vec(rows.begin(), rows.begin() + ptrdiff_t(R) * (Q + 1) * D));
+        DevParams* p = params(base);
+        qsa_write_index(ix, proj, c, R, p, nullptr, 0);
+        keep_bits(proj, size_t(R) * (Q + 1) * D);
+        keep_bits(c.raw, size_t(ring) * (D + 3));
+        keep_bits(static_cast<const float*>(c.groups), size_t(c.max_groups) * D);
+        drop(c, proj);
+        CK(cudaFree(p));
+      }
+      const int base = prefix + 2, stride = base / G + wide + 1;
+      IndexCache c = make_index_cache(base / G + wide, ring, D, kIndexFp32);
+      upload_index_prefix(ix, c, raw_keys, base);
+      float* proj = up(rows);
+      DevParams hp{};
+      hp.position = base;
+      hp.start = base;
+      DevParams* p = upload_values(&hp, 1);
+      float* scores = dev<float>(size_t(wide) * stride);
+      fill_sentinel(scores, size_t(wide) * stride);
+      qsa_write_index(ix, proj, c, wide, p, dtree, 0);
+      qsa_score_groups(ix, proj, c, 0, wide, scores, stride, p, dtree, 0, false);
+      compact_index(ix, c, p, dtree, 0);
+      keep_bits(proj, size_t(wide) * (Q + 1) * D);
+      keep_bits(scores, size_t(wide) * stride);
+      keep_bits(c.raw, size_t(ring) * (D + 3));
+      keep_bits(static_cast<const float*>(c.groups), size_t(c.max_groups) * D);
+      drop(c, proj);
+      CK(cudaFree(p));
+      CK(cudaFree(scores));
+      return bits;
+    };
+    const bool fresh = rope_table(theta, rot, ix.rope.yarn) == nullptr;
+    const auto pow_bits = run();
+    rope_register(theta, rot, ix.rope.yarn);
+    const bool registered = rope_table(theta, rot, ix.rope.yarn) != nullptr;
+    const auto table_bits = run();
+    std::string first_bad;
+    const size_t bad = count_bit_diffs(table_bits, pow_bits, &first_bad, "");
+    const bool ok = fresh && registered && bad == 0;
+    std::printf("  %-4s qsa rope table == rope_inv's pows (%s: 1 to 16 rows, a 16-row tree; %zu values)", ok ? "ok" : "FAIL",
+                yarn ? "YaRN" : "plain", pow_bits.size());
+    if (!fresh) std::printf(": the table was registered before the pows ran");
+    if (!registered) std::printf(": rope_register kept no table");
+    if (bad) std::printf(": %zu differ, first at%s", bad, first_bad.c_str());
+    std::printf("\n");
+    if (!ok) ++g_fail;
+    CK(cudaFree(dtree));
+  }
+}
+
 // The wide pass's tensor-core scores as k_score_groups_tc must give them (0 ULP), from its arithmetic alone: a warp a
 // tile of 16 A-rows (a = row * H + head, zeros past `rows`) by 8 groups, its fragments read from global memory (no
 // shared memory, no pipelining, no grid of runs).  Each value's binary16 parts (FP32: kv16_of's high part and the

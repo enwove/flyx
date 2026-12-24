@@ -519,6 +519,7 @@ void test_qsa_select();
 void test_qsa_score_tc_fp8();
 void test_qsa_score_tc_bits();
 void test_qsa_score_vec();
+void test_qsa_rope_table();
 void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow);
 void test_qsa_store_bits();
 void test_ple();

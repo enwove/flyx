@@ -536,6 +536,7 @@ void bench_qsa(int argc, char** argv) {
   Buffers mem;
   float* ones = mem.floats(dim, 1u, 1.f, 0.f);
   SparseIndex ix{dim, heads, group, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  rope_register(ix.theta, ix.rot, ix.rope.yarn);  // as the bind registers an attention block's
   float* proj = mem.alloc<float>(size_t(max_rows) * (heads + 1) * dim);
   float* q = mem.floats(size_t(max_rows) * nh * hd, 41u, -1.f, 2.f);
   float* gate = mem.floats(size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
