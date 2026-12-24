@@ -1,10 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // How each drafter kind's adaptive rounds stop (models/model.h: drafter_stop, Model::stop_mode and
-// Model::adaptive_checkpoints): the stop mode the round program carries (flyx_program::stop_mode) and its verify
-// checkpoints, on targets whose verify cost climbs with width (a sparse MoE) and on dense ones; and which targets
-// draft a drafter's trees by default (models::target_drafts_trees_by_default), by their blocks.  No model file.
+// Model::adaptive_checkpoints) on the widths it offers (models::drafter_widths, Model::draft_widths): the stop mode the
+// round program carries (flyx_program::stop_mode) and its verify checkpoints, on targets whose verify cost climbs with
+// width (a sparse MoE) and on dense ones; and which targets draft a drafter's trees by default
+// (models::target_drafts_trees_by_default), by their blocks.  No model file.
 #include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "models/model.h"
@@ -74,42 +76,68 @@ void expect(Drafter d, const std::vector<int>& widths, int max_drafts, bool scal
         what + ": mode " + std::to_string(int(got.mode)) + ", checkpoints " + show(got.checkpoints));
 }
 
+// The widths a drafter of this reach offers (models::drafter_widths, Model::draft_widths), then its adaptive rounds'
+// stop mode and checkpoints on them, as Model::stop finds them.
+void expect_widths(Drafter d, models::DrafterReach reach, bool scales, const std::vector<int>& widths,
+                   flyx_stop_mode mode, const std::vector<int>& cps, const std::string& what) {
+  const std::vector<int> got = models::drafter_widths(d, reach, scales);
+  check(got == widths, what + ": widths " + show(got));
+  expect(d, got, reach.max_drafts, scales, mode, cps, what);
+}
+
 }  // namespace
 
 int main() {
   flyx::test::print_passes = true;
-  // DFlash2 (and DFlash, DSpine): a block drafted at once.  On a sparse MoE its stop may verify none of it (0 first);
-  // its widths there 1, 2, 3, 5, 7, 15 (Model::draft_widths), a block of 16 trained: 15 drafts.
-  const std::vector<int> moe_block = {1, 2, 3, 5, 7, 15};
-  expect(Drafter::kDFlash2, moe_block, 15, true, FLYX_STOP_BLOCK, {0, 1, 2, 3, 5, 7, 15},
-         "DFlash2 on a sparse MoE: block stop from 0");
-  expect(Drafter::kDFlash, moe_block, 15, true, FLYX_STOP_BLOCK, {0, 1, 2, 3, 5, 7, 15}, "DFlash: as DFlash2");
-  expect(Drafter::kDSpine, moe_block, 15, true, FLYX_STOP_BLOCK, {0, 1, 2, 3, 5, 7, 15}, "DSpine: as DFlash2");
+  // DFlash2 (and DFlash, DSpine): a block drafted at once.  On a sparse MoE its stop may verify none of it (0 first),
+  // and its widths up to its trained drafts are its checkpoints: 1, 2, 3, 5 and 7, then 4 and 6 while
+  // FLYX_MAX_STOP_BUCKETS holds them beside 0 and the widest.  A block of 16 trained (15 drafts) offers 1 to 5, 7 and
+  // 15 (6 would overflow the buckets), a block of 8 every width.
+  for (Drafter d : {Drafter::kDFlash2, Drafter::kDFlash, Drafter::kDSpine})
+    expect_widths(d, {15, false}, true, {1, 2, 3, 4, 5, 7, 15}, FLYX_STOP_BLOCK, {0, 1, 2, 3, 4, 5, 7, 15},
+                  std::string(models::drafter_title(d)) + " of a block of 16 on a sparse MoE: block stop from 0");
+  expect_widths(Drafter::kDSpine, {7, false}, true, {1, 2, 3, 4, 5, 6, 7}, FLYX_STOP_BLOCK, {0, 1, 2, 3, 4, 5, 6, 7},
+                "DSpine of a block of 8 on a sparse MoE: every width");
+  expect_widths(Drafter::kDFlash2, {3, false}, true, {1, 2, 3}, FLYX_STOP_BLOCK, {0, 1, 2, 3},
+                "DFlash2 of 3 drafts on a sparse MoE");
+  expect_widths(Drafter::kDFlash2, {1, false}, true, {1}, FLYX_STOP_BLOCK, {0, 1}, "DFlash2 of one draft: 0 or 1");
   // A block stretched past its trained drafts keeps its adaptive rounds within them.
-  expect(Drafter::kDFlash2, {1, 2, 3, 5, 7, 15}, 7, true, FLYX_STOP_BLOCK, {0, 1, 2, 3, 5, 7},
-         "DFlash2 of 7 trained drafts stretched to 15: checkpoints up to 7");
-  expect(Drafter::kDFlash2, {1}, 1, true, FLYX_STOP_BLOCK, {0, 1}, "DFlash2 of one draft: 0 or 1");
+  expect_widths(Drafter::kDFlash2, {7, true}, true, {1, 2, 3, 4, 5, 6, 7, 15}, FLYX_STOP_BLOCK,
+                {0, 1, 2, 3, 4, 5, 6, 7}, "DFlash2 of 7 trained drafts stretched to 15: checkpoints up to 7");
   // Dense targets: verify cost nearly flat across widths, no adaptive plan (QUASAR NVFP4 27B + DFlash2).
-  expect(Drafter::kDFlash2, {3, 7, 15}, 15, false, FLYX_STOP_NONE, {}, "DFlash2 on a dense target: fixed widths");
+  expect_widths(Drafter::kDFlash2, {15, false}, false, {3, 7, 15}, FLYX_STOP_NONE, {},
+                "DFlash2 on a dense target: fixed widths");
   // MTP and EAGLE-4: a step a draft, on any target; tensor-core aligned checkpoints and the widest.
-  expect(Drafter::kMtp, {1, 3, 5, 7}, 7, false, FLYX_STOP_STEP, {1, 3, 5, 7}, "MTP on a dense target");
-  expect(Drafter::kMtp, {1, 3, 5, 7}, 7, true, FLYX_STOP_STEP, {1, 3, 5, 7}, "MTP on a sparse MoE");
-  expect(Drafter::kMtp, {1, 3}, 3, true, FLYX_STOP_STEP, {1, 3}, "MTP of 3 drafts");
-  expect(Drafter::kMtp, {1}, 1, true, FLYX_STOP_NONE, {}, "MTP of one draft: nothing to stop");
-  expect(Drafter::kEagle4, {1, 3, 5, 7}, 7, false, FLYX_STOP_STEP, {1, 3, 5, 7}, "EAGLE-4");
+  expect_widths(Drafter::kMtp, {7, false}, false, {1, 3, 5, 7}, FLYX_STOP_STEP, {1, 3, 5, 7}, "MTP on a dense target");
+  expect_widths(Drafter::kMtp, {7, false}, true, {1, 3, 5, 7}, FLYX_STOP_STEP, {1, 3, 5, 7}, "MTP on a sparse MoE");
+  expect_widths(Drafter::kMtp, {3, false}, true, {1, 3}, FLYX_STOP_STEP, {1, 3}, "MTP of 3 drafts");
+  expect_widths(Drafter::kMtp, {1, false}, true, {1}, FLYX_STOP_NONE, {}, "MTP of one draft: nothing to stop");
+  expect_widths(Drafter::kEagle4, {7, false}, false, {1, 3, 5, 7}, FLYX_STOP_STEP, {1, 3, 5, 7}, "EAGLE-4");
   // DSpark: a block refined a draft at a time, a stop may verify an earlier checkpoint; on a sparse MoE only, and of
   // its block's widths the step checkpoints (no 2).
-  expect(Drafter::kDSpark, {1, 2, 3, 5, 7}, 7, true, FLYX_STOP_STEP_EARLIER, {1, 3, 5, 7}, "DSpark on a sparse MoE");
-  expect(Drafter::kDSpark, {3, 7}, 7, false, FLYX_STOP_NONE, {}, "DSpark on a dense target: fixed widths");
+  expect_widths(Drafter::kDSpark, {7, false}, true, {1, 2, 3, 5, 7}, FLYX_STOP_STEP_EARLIER, {1, 3, 5, 7},
+                "DSpark on a sparse MoE");
+  expect_widths(Drafter::kDSpark, {7, false}, false, {3, 7}, FLYX_STOP_NONE, {},
+                "DSpark on a dense target: fixed widths");
   expect(Drafter::kNone, {1, 3}, 3, true, FLYX_STOP_NONE, {}, "no drafter");
-  // Every adaptive plan's checkpoints fit the policy's buckets, and only a block may start at 0.
-  for (Drafter d : {Drafter::kMtp, Drafter::kDFlash2, Drafter::kDFlash, Drafter::kDSpark, Drafter::kDSpine,
-                    Drafter::kEagle4}) {
-    const DrafterStop s = drafter_stop(d, moe_block, 15, true);
-    check(s.checkpoints.size() >= 2 && s.checkpoints.size() <= size_t(FLYX_MAX_STOP_BUCKETS) &&
-              (s.checkpoints.front() == 0) == (s.mode == FLYX_STOP_BLOCK) && s.checkpoints.back() == 15,
-          std::string(models::drafter_title(d)) + ": checkpoints within FLYX_MAX_STOP_BUCKETS, 0 first for a block only");
-  }
+  // Every drafter's adaptive rounds on a sparse MoE, its block of 8 or 16 stretched or not: its own stop mode, 2 to
+  // FLYX_MAX_STOP_BUCKETS checkpoints up to the most it drafts as trained, 0 first for a block only.  A ladder whose
+  // checkpoints overflow the buckets leaves its drafter no adaptive rounds (drafter_stop gives none).
+  const std::pair<Drafter, flyx_stop_mode> stops[] = {
+      {Drafter::kMtp, FLYX_STOP_STEP},      {Drafter::kEagle4, FLYX_STOP_STEP},
+      {Drafter::kDFlash2, FLYX_STOP_BLOCK}, {Drafter::kDFlash, FLYX_STOP_BLOCK},
+      {Drafter::kDSpine, FLYX_STOP_BLOCK},  {Drafter::kDSpark, FLYX_STOP_STEP_EARLIER},
+  };
+  for (const auto& [d, mode] : stops)
+    for (int max_drafts : {7, 15})
+      for (bool stretch : {false, true}) {
+        const DrafterStop s = drafter_stop(d, models::drafter_widths(d, {max_drafts, stretch}, true), max_drafts, true);
+        check(s.mode == mode && s.checkpoints.size() >= 2 && s.checkpoints.size() <= size_t(FLYX_MAX_STOP_BUCKETS) &&
+                  (s.checkpoints.front() == 0) == (mode == FLYX_STOP_BLOCK) && s.checkpoints.back() == max_drafts,
+              std::string(models::drafter_title(d)) + " of " + std::to_string(max_drafts) + " drafts" +
+                  (stretch ? ", stretched," : "") + " on a sparse MoE: mode " + std::to_string(int(s.mode)) +
+                  ", checkpoints " + show(s.checkpoints) + " within FLYX_MAX_STOP_BUCKETS, 0 first for a block only");
+      }
   trees_by_default();
   return flyx::test::finish("drafter_stop_test");
 }
