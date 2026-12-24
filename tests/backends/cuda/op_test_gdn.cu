@@ -4767,6 +4767,99 @@ void test_hc() {
       CK(cudaFree(d_norm_r1));
     }
 
+    // hc_moe_scatter_rmsnorm in a round of each size 1..16 (hidden 2048, 4 streams, top 8), launched as a round's HC
+    // block launches it (inputs_ahead: its reads but the experts' rows, and the gate, before pdl_wait) and not, with
+    // PDL and without: byte for byte moe_sum_slots_shared + hc_scatter_rmsnorm's streams, hc_norm, 1 / rms and 8-bit
+    // rows, and each row's streams and hc_norm those of the 16-row launch (Gate 4).
+    {
+      const int H = 2048, C = 4, K = 8, Wd = C * H, RM = 16;
+      seed("hc_moe_scatter_rmsnorm_rounds", RM, H);
+      const Vec slots = randv(size_t(RM) * K * H), ew = randv(size_t(RM) * K, 0.25);
+      const Vec sx = randv(size_t(RM) * H), srot = randv(H, 0.25), sexp = randv(size_t(RM) * H);
+      const Vec wide0 = randv(size_t(RM) * Wd), inj = randv(size_t(RM) * C, 0.5), rmsw = randv(Wd, 0.5);
+      const std::vector<float> wide0_f = as_f32(wide0), sx_f = as_f32(sx);  // as up() leaves them
+      auto* d_sl = up(slots);
+      auto* d_ew = up(ew);
+      auto* d_in = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_inj = up(inj);
+      auto* d_rmsw = up(rmsw);
+      auto* d_x = dev<float>(size_t(RM) * H);
+      auto* d_wide = dev<float>(size_t(RM) * Wd);
+      auto* d_copy = dev<float>(size_t(RM) * Wd);
+      auto* d_norm = dev<float>(size_t(RM) * Wd);
+      auto* d_inv = dev<float>(size_t(RM) * C);
+      const size_t sc_b = scratch_bytes(RM, Wd, true);
+      auto* sc_mem = dev<unsigned char>(sc_b);
+      KernelOptions ko_pdl = opts(TL);
+      ko_pdl.pdl = true;
+      struct Got {
+        std::vector<float> wide, copy, norm, inv;
+        Q8Rows q8;
+      };
+      // way: 0 the pair unfused, 1 fused, 2 fused with its inputs ahead
+      auto run = [&](int R, int way, bool pdl) {
+        Scratch sc = scratch_in(sc_mem, sc_b, R, Wd, true);
+        Launch L = TL;
+        L.scratch = &sc;
+        if (pdl) L.opt = &ko_pdl;
+        CK(cuda_copy(d_wide, wide0_f.data(), size_t(R) * Wd * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_copy, 0, size_t(RM) * Wd * sizeof(float)));
+        CK(cudaMemset(d_norm, 0, size_t(RM) * Wd * sizeof(float)));
+        CK(cudaMemset(d_inv, 0, size_t(RM) * C * sizeof(float)));
+        CK(cudaMemset(sc_mem, 0x5a, sc_b));
+        CK(cudaDeviceSynchronize());  // the inputs whole before a launch that reads them ahead of pdl_wait
+        if (way == 0) {
+          CK(cuda_copy(d_x, sx_f.data(), size_t(R) * H * sizeof(float), cudaMemcpyHostToDevice));
+          moe_sum_slots_shared(d_sl, d_ew, R, K, H, d_x, d_x, d_srot, d_sexp, L);
+          hc_scatter_rmsnorm(d_x, d_inj, d_wide, d_copy, d_rmsw, 1.f, 1e-6f, d_norm, R, C, H, L, true, true, d_inv);
+        } else {
+          hc_moe_scatter_rmsnorm(d_sl, d_ew, K, d_in, d_srot, d_sexp, d_inj, d_wide, d_copy, d_rmsw, 1.f, 1e-6f,
+                                 d_norm, R, C, H, L, true, true, d_inv, way == 2);
+        }
+        CK(cudaGetLastError());
+        auto host = [](const float* p, size_t n) {
+          std::vector<float> h(n);
+          CK(cuda_copy(h.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+          return h;
+        };
+        Got g;
+        g.q8 = read_q8(sc, R, Wd);  // (synchronizes)
+        g.wide = host(d_wide, size_t(R) * Wd);
+        g.copy = host(d_copy, size_t(R) * Wd);
+        g.norm = host(d_norm, size_t(R) * Wd);
+        g.inv = host(d_inv, size_t(R) * C);
+        return g;
+      };
+      // a's first b.size() floats b's bytes
+      auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() >= b.size() && std::memcmp(a.data(), b.data(), b.size() * sizeof(float)) == 0;
+      };
+      const Got all16 = run(RM, 0, false);
+      bool fused_same = true, rows_same = true;
+      for (int R = 1; R <= RM; ++R) {
+        const Got ref = run(R, 0, false);
+        rows_same = rows_same && same(all16.wide, ref.wide) && same(all16.norm, ref.norm);
+        for (int way = 1; way <= 2; ++way)
+          for (const bool pdl : {false, true}) {
+            const Got got = run(R, way, pdl);
+            const bool ok = got.wide.size() == ref.wide.size() && same(got.wide, ref.wide) &&
+                            same(got.copy, ref.copy) && same(got.norm, ref.norm) && same(got.inv, ref.inv) &&
+                            got.q8 == ref.q8;
+            if (!ok)
+              std::printf("    hc_moe_scatter_rmsnorm R=%d %s%s differs from the unfused pair\n", R,
+                          way == 2 ? "inputs ahead" : "fused", pdl ? " (PDL)" : "");
+            fused_same = fused_same && ok;
+          }
+      }
+      check_flag(fused_same, "hc_moe_scatter_rmsnorm R=1..16 (ahead, PDL) == unfused bytes");
+      check_flag(rows_same, "hc_moe_scatter_rmsnorm Gate 4: R=1..16 rows == R=16's");
+      for (float* p : {d_sl, d_ew, d_in, d_srot, d_sexp, d_inj, d_rmsw, d_x, d_wide, d_copy, d_norm, d_inv})
+        CK(cudaFree(p));
+      CK(cudaFree(sc_mem));
+    }
+
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.

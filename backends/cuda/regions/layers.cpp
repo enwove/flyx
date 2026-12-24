@@ -4579,7 +4579,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       hc_moe_scatter_rmsnorm(pm.down_buf, pm.ew, pm.top_k, pm.moe_input, pm.shared_router, pm.shared_expert,
                              b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset, hc.norm.eps,
                              skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                             skip_norm ? b.hc_norm : nullptr);
+                             skip_norm ? b.hc_norm : nullptr, pm.inputs_ahead);
     } else if (w16) {
       hc_scatter_rmsnorm_bf16(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
                               hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
@@ -5212,6 +5212,8 @@ struct MoeRun {
   bool shared_from_read = false;
   bool shared_body_done = false, shared_side_active = false;
   bool shared_sum_deferred = false;
+  // direct_down's grouped dp4a down projection, whose kernels wait before they trigger, is the last kernel on st
+  bool down_waits_first = false;
   SharedExpertSum shared_pass;
   bool shexp_pass_q8 = false;  // set around the one call that runs the shared expert before anything writes L.scratch
   // x's two roundings from one read before the shared expert runs (stage_x_both): its gate|up's per-row INT8 rows in
@@ -6251,6 +6253,7 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
       shared_sum_deferred = x.whole && sum_takes_shared() && !msc->down16;
       moe_bank_down_grouped(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, a.scratch(msc),
                             L, nullptr, a.grouped, {BankRange{}, shared_sum_deferred}, a.q8_ready, f.down_b);
+      down_waits_first = shared_sum_deferred;  // its sum deferred: no weighted sum launched after it
       return;
     case GroupedMoe::mxfp4:
       moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc, L, a.act_bf16, a.grouped,
@@ -6359,7 +6362,13 @@ void MoeRun::leave() {
                                 ? std::get_if<HcBlock>(ps.next_block)
                                 : nullptr;
       if (next_hc && next_hc->phase == FLYX_HC_SCATTER && next_hc->hidden == H) {
-        ps.res->pending_moe_sum = {msc->down_buf, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K, H};
+        // The scatter's inputs but the experts' rows (the routing's weights, moe_in, the streams and their inject)
+        // were written before the routed experts' down projection waited, where that is the last kernel on st (the
+        // shared expert's on the side stream): where the GPU's own table or the options say (BackendOptions::
+        // scatter_ahead), the scatter reads them, and computes the shared expert's gate, beside that projection.
+        const bool inputs_ahead = s->m->opt.scatter_ahead && shared_side_active && down_waits_first;
+        ps.res->pending_moe_sum = {msc->down_buf, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K, H,
+                                   inputs_ahead};
       } else {
         moe_sum_slots_shared(msc->down_buf, rv.b.moe_w, R, K, H, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, L,
                              msc->down16, moe_sum_adds(f));

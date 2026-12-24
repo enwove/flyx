@@ -4628,6 +4628,62 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
   }
 }
 
+// Every row's logits of a session's own rounds on `file` (CUDA, the backend options `how`) after `prompt`: plain
+// rounds, then rounds of given drafts at every lookup width up to a round of FLYX_MAX_ROWS rows; none where the load
+// refused a table it has no kernels for.  With `graphs`, the graphs the rounds launched from and the GPU's major
+// version (`sm_major`).
+std::vector<float> round_logits(const std::string& file, const std::vector<int32_t>& prompt, bool fused,
+                                const std::string& how, flyx_graph_stats* graphs = nullptr, int* sm_major = nullptr) {
+  EngineOptions opt = base_opts("cuda", fused);
+  opt.backend_options += (opt.backend_options.empty() ? "" : ",") + how;
+  Engine engine;
+  std::string err;
+  if (!engine.load(file, opt, &err)) {
+    require(err.find("is not compiled for") != std::string::npos, file + " (" + how + "): " + err);
+    return std::vector<float>();
+  }
+  Session s(&engine);
+  require(s.init(&err), err);
+  const auto* api = engine.api();
+  const int vocab = engine.model().desc().vocab;
+  std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
+  require(test::publish_session_decode_home(s, &err), err);
+  flyx_gen_params g{};
+  flyx_round_result r{};
+  require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &g) == 0 &&
+              api->read(s.seq(), &r) == 0,
+          api->last_error());
+  int emitted = r.n_tokens;
+  std::vector<float> logits;
+  auto round = [&](flyx_plan* plan, const flyx_gen_params& gen, int rows) {
+    require(api->launch(plan, s.seq(), &gen) == 0 && api->read(s.seq(), &r) == 0, api->last_error());
+    emitted += r.n_tokens;
+    for (int row = 0; row < rows; ++row) {
+      const size_t at = logits.size();
+      logits.resize(at + size_t(vocab));
+      require(api->logits(s.seq(), row, logits.data() + at) == 0, api->last_error());
+    }
+  };
+  for (int j = 0; j < 3; ++j) round(engine.round_plan(0), g, 1);
+  for (size_t i = 0; i < engine.lookup_widths().size(); ++i) {
+    const int width = engine.lookup_widths()[i];
+    if (width > FLYX_MAX_ROWS - 1) break;
+    std::vector<int32_t> drafts(size_t(width), 0);
+    for (int k = 0; k < width; ++k) drafts[size_t(k)] = (k * 53 + 7) % vocab;
+    flyx_gen_params given = g;
+    given.drafts = drafts.data();
+    given.n_drafts = width;
+    given.drafts_at = int(prompt.size()) + emitted;
+    round(engine.lookup_plan(i), given, width + 1);
+  }
+  if (graphs) {
+    flyx_device_info device{};
+    require(api->graph_stats(s.seq(), graphs) == 0 && api->probe(&device) == 0, api->last_error());
+    if (sm_major) *sm_major = device.sm_major;
+  }
+  return logits;
+}
+
 // A gated delta net's output projection in GGML blocks is asked of L2 ahead of a session's own round (gdn_layer:
 // blocks_ahead) from the blocks gdn_ahead_blocks gives alone, and a gated delta net or attention block's input
 // projection as the MoE block before it ends (before_node: warm_mixer_in) from the blocks mixer_ahead_blocks gives
@@ -4647,54 +4703,7 @@ void test_blocks_ahead(const std::string& dir, bool fused) {
   int sm_major = 0;
   // Every row's logits of the rounds (none: the load refused a table it has no kernels for) and their graphs.
   auto rounds = [&](const std::string& how, flyx_graph_stats* graphs) {
-    EngineOptions opt = base_opts("cuda", fused);
-    opt.backend_options += (opt.backend_options.empty() ? "" : ",") + how;
-    Engine engine;
-    std::string err;
-    if (!engine.load(file, opt, &err)) {
-      require(err.find("is not compiled for") != std::string::npos, file + " (" + how + "): " + err);
-      return std::vector<float>();
-    }
-    Session s(&engine);
-    require(s.init(&err), err);
-    const auto* api = engine.api();
-    const int vocab = engine.model().desc().vocab;
-    std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
-    require(test::publish_session_decode_home(s, &err), err);
-    flyx_gen_params g{};
-    flyx_round_result r{};
-    require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &g) == 0 &&
-                api->read(s.seq(), &r) == 0,
-            api->last_error());
-    int emitted = r.n_tokens;
-    std::vector<float> logits;
-    auto round = [&](flyx_plan* plan, const flyx_gen_params& gen, int rows) {
-      require(api->launch(plan, s.seq(), &gen) == 0 && api->read(s.seq(), &r) == 0, api->last_error());
-      emitted += r.n_tokens;
-      for (int row = 0; row < rows; ++row) {
-        const size_t at = logits.size();
-        logits.resize(at + size_t(vocab));
-        require(api->logits(s.seq(), row, logits.data() + at) == 0, api->last_error());
-      }
-    };
-    for (int j = 0; j < 3; ++j) round(engine.round_plan(0), g, 1);
-    for (size_t i = 0; i < engine.lookup_widths().size(); ++i) {
-      const int width = engine.lookup_widths()[i];
-      if (width > FLYX_MAX_ROWS - 1) break;
-      std::vector<int32_t> drafts(size_t(width), 0);
-      for (int k = 0; k < width; ++k) drafts[size_t(k)] = (k * 53 + 7) % vocab;
-      flyx_gen_params given = g;
-      given.drafts = drafts.data();
-      given.n_drafts = width;
-      given.drafts_at = int(prompt.size()) + emitted;
-      round(engine.lookup_plan(i), given, width + 1);
-    }
-    if (graphs) {
-      flyx_device_info device{};
-      require(api->graph_stats(s.seq(), graphs) == 0 && api->probe(&device) == 0, api->last_error());
-      sm_major = device.sm_major;
-    }
-    return logits;
+    return round_logits(file, prompt, fused, how, graphs, &sm_major);
   };
   auto same_graphs = [](const flyx_graph_stats& a, const flyx_graph_stats& b) {
     return a.from_graph > 0 && a.from_graph == b.from_graph && a.without_graph == b.without_graph && a.held == b.held;
@@ -4734,6 +4743,25 @@ void test_blocks_ahead(const std::string& dir, bool fused) {
   check(same_graphs(pro, pro_none) && holds_requests(pro_asked, pro_none) && holds_requests(pro_mixer, pro_none),
         what + "the RTX PRO 6000 Blackwell Server Edition's table asks none (" + said(pro, pro_none) +
             "), the options ask (" + said(pro_asked, pro_none) + "; " + said(pro_mixer, pro_none) + ")");
+}
+
+// A MoE round's Hyper-Connection scatter after the routed experts reads its inputs but their rows, and computes the
+// shared expert's gate, before it waits for their down projection where the GPU's own table (the RTX 5090's) or the
+// option says (scatter_ahead: hc_moe_scatter_rmsnorm's inputs_ahead), else after the wait: the same operations in the
+// same order.  The 35B's shape with every matrix in Q8_0 blocks on the fused layers (its shared expert on the side
+// stream, its routed experts' grouped down projection leaving their weighted sum to the scatter), after its prompt:
+// every row's logits of its rounds, plain and of given drafts up to FLYX_MAX_ROWS rows, are the same bits read after
+// the wait and ahead of it, from the rounds' graphs and launched one by one.
+void test_scatter_ahead(const std::string& dir) {
+  const std::string file = dir + "/qwen4_35b_q8.gguf";
+  const auto prompt =
+      nlohmann::json::parse(std::ifstream(dir + "/qwen4_35b.json")).at("prompt").get<std::vector<int32_t>>();
+  const auto after = round_logits(file, prompt, true, "scatter_ahead=0");
+  check(!after.empty() && same_bits(round_logits(file, prompt, true, "scatter_ahead=1"), after) &&
+            same_bits(round_logits(file, prompt, true, "scatter_ahead=1,graphs=0"), after) &&
+            same_bits(round_logits(file, prompt, true, "scatter_ahead=0,graphs=0"), after),
+        "Q8_0 MoE rounds, fused layers: every row's logits the same bits, the HC scatter's inputs read ahead of its "
+        "wait or after it, graphs or not");
 }
 
 }  // namespace
@@ -4817,6 +4845,7 @@ int main(int argc, char** argv) {
       test_ple_long_passes(dir, fused);
       test_layer_by_layer(dir, fused);
       test_blocks_ahead(dir, fused);
+      if (fused) test_scatter_ahead(dir);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);

@@ -48,12 +48,16 @@ void hc_moe_scatter(const float* down_buf, const float* ew, int top_k, const flo
 // Fused MoE routed slot weighted sum + scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional
 // Q8 staging, wide_copy, inv_rms_out) for decode rounds (hidden <= 2048, hidden % 4 == 0, top_k <= kMoeRouteMaxTopK):
 // eliminates the rv.b.x global write/4x-read round-trip and is bit-identical to moe_sum_slots_shared +
-// hc_scatter_rmsnorm.
+// hc_scatter_rmsnorm.  inputs_ahead: ew, moe_input, inject and wide hold their values before the kernel this launch
+// follows can trigger (a kernel between their writers and it waits before it triggers, as the routed experts' down
+// projection does), so the kernel reads them and computes the shared expert's gate before pdl_wait: the same bits.
+// A round's HC block asks for it where the GPU's own tuning table names scatter_ahead, the schedule its rounds were
+// timed with (the RTX 5090's), or option scatter_ahead=1 says (BackendOptions::scatter_ahead).
 void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
                             const float* shared_router, const float* shared_expert, const float* inject, float* wide,
                             float* wide_copy, const float* w, float offset, float eps, float* hc_norm, int rows,
                             int streams, int hidden, const Launch& L, bool stage = false, bool q8 = false,
-                            float* inv_rms_out = nullptr);
+                            float* inv_rms_out = nullptr, bool inputs_ahead = false);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
 // Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).  From KernelOptions::hc_down_slices

@@ -663,6 +663,15 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return (o.side_ahead || o.side_ahead_given) ? (o.side_ahead ? "side_ahead=1" : "side_ahead=0") : "";
        }},
+      {"scatter_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->scatter_ahead_given = true;
+         return parse_flag_val(key, val, &o->scatter_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.scatter_ahead || o.scatter_ahead_given) ? (o.scatter_ahead ? "scatter_ahead=1" : "scatter_ahead=0")
+                                                           : "";
+       }},
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),
       {"attention",
@@ -1399,6 +1408,7 @@ void take_table_counts(BackendOptions* r) {
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
   if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
+  if (!r->scatter_ahead_given) r->scatter_ahead = gemm_tuning_scatter_ahead(own);
   if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
   if (!r->mixer_ahead_blocks_given) r->kernels.mixer_ahead_blocks = gemm_tuning_mixer_ahead_blocks(own);
   if (!r->head_screen_given) r->head_screen = gemm_tuning_head_screen(own);

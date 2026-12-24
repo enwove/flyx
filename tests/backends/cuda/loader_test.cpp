@@ -6527,6 +6527,63 @@ void tuning_side_ahead() {
   }
 }
 
+// Whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows, and computes the shared
+// expert's gate, before it waits for their down projection (BackendOptions::scatter_ahead, hc_moe_scatter_rmsnorm's
+// inputs_ahead) is a schedule of the GPU whose own table names it, the one its rounds were timed on (the RTX 5090): no
+// other table names it, and the tables that inherit the RTX 5090's (the RTX PRO 6000 Blackwell's, the RTX 5070's), a
+// GPU that runs a table as its architecture's and a GPU without a table, with programmatic dependent launches or
+// without, read every input after the wait.  An option given stands on any GPU, a 0 against the table's too, and the
+// options' line says what a load runs.
+void tuning_scatter_ahead() {
+  require(!BackendOptions{}.scatter_ahead && !resolved(nullptr, {}).scatter_ahead_given,
+          "the options' own: the scatter's reads after its wait");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_scatter_ahead(tuning) == (name == "rtx5090"),
+            ("table " + name + ": the scatter's reads ahead of its wait on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_scatter_ahead(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: the scatter's reads after its wait").c_str());
+  }
+  require(!gemm_tuning_scatter_ahead(-1), "no table: the scatter's reads after its wait");
+  struct Device {
+    const char* name;
+    int cc;
+    bool ahead;  // the GPU's own table names scatter_ahead
+  };
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
+                          Device{"An sm_120 GPU no table names", 120, false},
+                          Device{"NVIDIA GeForce RTX 5080", 120, false},
+                          Device{"NVIDIA GeForce RTX 5060 Ti", 120, false}, Device{"NVIDIA B200", 100, false},
+                          Device{"NVIDIA H100 80GB HBM3", 90, false}, Device{"NVIDIA GeForce RTX 4090", 89, false},
+                          Device{"NVIDIA GeForce RTX 3090", 86, false}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.scatter_ahead == d.ahead && !o.scatter_ahead_given &&
+                (describe(o).find("scatter_ahead=1") != std::string::npos) == d.ahead,
+            (std::string(d.name) + (d.ahead ? ": the scatter's reads ahead of its wait, said"
+                                            : ": the scatter's reads after its wait"))
+                .c_str());
+    const BackendOptions off = settled_on(d.name, d.cc, "scatter_ahead=0");
+    const BackendOptions on = settled_on(d.name, d.cc, "scatter_ahead=1");
+    require(off.scatter_ahead_given && !off.scatter_ahead &&
+                describe(off).find("scatter_ahead=0") != std::string::npos && on.scatter_ahead_given &&
+                on.scatter_ahead && describe(on).find("scatter_ahead=1") != std::string::npos,
+            (std::string(d.name) + ": option scatter_ahead stands, and is said").c_str());
+  }
+  // The launch flags an inheriting table takes are no reason to take the schedule: pdl is the RTX 5090's on the RTX PRO
+  // 6000 Blackwell's table too, and its rounds still read after the wait.
+  const BackendOptions pro = taken("rtxpro6000", nullptr, 0);
+  require(gemm_tuning_pdl(pro.kernels.tuning) && !pro.scatter_ahead && taken("rtx5090", nullptr, 0).scatter_ahead &&
+              !taken("rtx5090", nullptr, 120).scatter_ahead && !taken(nullptr, nullptr, 0).scatter_ahead &&
+              taken(nullptr, "scatter_ahead=1", 0).scatter_ahead,
+          "scatter_ahead: the RTX 5090's table's own, not with pdl inherited, nor as an architecture's table");
+}
+
 // Whether a target's Q8_0 head is held as planes (option head_screen, head_planes.cuh) is a GPU's own table's
 // (gemm_tuning_head_screen, take_table_counts): the RTX 5090's, where its rounds were timed.  No other table names it,
 // so a GPU that runs the RTX 5090's table as its architecture's, the RTX PRO 6000 Blackwell and a GPU without a table
@@ -7755,6 +7812,7 @@ int main(int argc, char** argv) {
     tuning_selector_pairs();
     tuning_table_counts();
     tuning_side_ahead();
+    tuning_scatter_ahead();
     drafter_dimensions();
     clustered_assistant_head();
     sign_head_widths();

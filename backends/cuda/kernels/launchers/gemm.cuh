@@ -286,6 +286,12 @@ bool gemm_tuning_head_screen(int tuning);
 // table inherits); false without a table or where it says none: one unit a lane.  It is for the GPUs the table names
 // (take_table_counts).
 bool gemm_tuning_moe_gu_units2(int tuning);
+// Whether a MoE round's Hyper-Connection scatter after the routed experts reads its inputs but their rows, and computes
+// the shared expert's gate, before it waits for their down projection (BackendOptions::scatter_ahead,
+// hc_moe_scatter_rmsnorm's inputs_ahead), on the GPUs tuning table `tuning` names (the table's own scatter_ahead, which
+// no table inherits: the schedule its rounds were timed with); false without a table or where it says none: after the
+// wait.  It is for the GPUs the table names (take_table_counts).
+bool gemm_tuning_scatter_ahead(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

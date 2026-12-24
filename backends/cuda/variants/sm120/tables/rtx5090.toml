@@ -125,6 +125,19 @@ hc_up_rows4 = 8
 # / 7.88 (the median of the JSON's rounds of each width); RTX 5090 32 GB, driver 595.112.13, 575 W.  The RTX 5090's
 # own switch: no table inherits it and a GPU that runs this table as its architecture's does not take it.
 side_ahead = true
+# A MoE round's Hyper-Connection scatter after the routed experts (kernels/hyper_connection.cu: hc_moe_scatter_rmsnorm's
+# inputs_ahead) reads the routing's weights, the MoE input, the inject and its streams, and computes the shared expert's
+# gate, before it waits for their grouped down projection, beside it (scatter_ahead; backend.h
+# BackendOptions::scatter_ahead): the same operations in the same order, so the same bits.  Timed on Qwen4-35B-A3B NVFP4
+# (its ple- file, the drafter MTP/dflash-Qwen4-35B-A3B-Q8_0) with docs/benchmarks.md's 256K coding request: `flyx bench
+# MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --json OUT --drafter-file DRAFTER
+# --shard PLE --auto aggressive`, with `--backend-opt scatter_ahead=0` and without in turns (A B B A), the same tokens:
+# ms a round 5.09 and 5.07 with scatter_ahead=0, 5.02 and 5.02 with this table's; a round of 2, 4, 8 and 16 rows 3.98 /
+# 4.67 / 5.60 / 7.26 ms against 3.90 / 4.62 / 5.58 / 7.31 (the median of the JSON's rounds of each width); decode 778.3
+# and 775.3 tok/s against 770.9 and 783.2, at 3.96 and 3.93 tokens a round against 3.87 and 3.93; RTX 5090 32 GB,
+# driver 595.112.13, 575 W.  The RTX 5090's own switch: no table inherits it and a GPU that runs this table as its
+# architecture's does not take it.
+scatter_ahead = true
 # A DFlash2 session with a selector holds its walk's table of scores (flyx_seq::walk_pairs): a walk over codebooks on
 # the device scores every step's candidates after each of the step before's at once (k_selector_pairs), then walks the
 # table (k_selector_take): the drafts, probabilities and margins of the walk a step at a time (k_selector_walk), bit

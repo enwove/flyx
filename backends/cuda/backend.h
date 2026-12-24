@@ -158,6 +158,9 @@ inline void destroy_side(SideStream& s) {
 //   side_ahead=0|1        a round's side stream at the device's default / greatest priority, with 1 its graphs'
 //                         kernels at their streams' priorities and a MoE round's shared expert on it from the layer's
 //                         input read on, beside the router (the same bits; default: the GPU's own table, side_ahead)
+//   scatter_ahead=0|1     a MoE round's Hyper-Connection scatter after the routed experts reads its inputs but their
+//                         rows, and computes the shared expert's gate, after / before it waits for their down
+//                         projection (the same bits; default: the GPU's own table, scatter_ahead)
 //   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU's own
 //                         table's blocks_round_wide, else 16).  A release build compiles the kernel of a 32-row
 //                         launch into the code of an architecture where a GPU table that this code runs names
@@ -268,6 +271,13 @@ struct BackendOptions {
   // The same kernels on the same inputs, so the same bits.  The GPU's own table's side_ahead (the schedule its rounds
   // were timed with; take_table_counts) unless option side_ahead says.
   bool side_ahead = false;
+  // A MoE round's Hyper-Connection scatter after the routed experts (hc_moe_scatter_rmsnorm, where the shared expert
+  // ran on the side stream and the routed experts' grouped dp4a down projection, which waits before it triggers, is
+  // the last kernel before it: regions/layers.cpp MoeRun::leave) reads its inputs but the experts' rows, and computes
+  // the shared expert's gate, before it waits for that projection (its inputs_ahead).  The same operations in the
+  // same order, so the same bits.  The GPU's own table's scatter_ahead (the schedule its rounds were timed with;
+  // take_table_counts) unless option scatter_ahead says.
+  bool scatter_ahead = false;
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
@@ -304,6 +314,7 @@ struct BackendOptions {
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
   bool side_ahead_given = false; // option side_ahead was given: the GPU table's side_ahead does not apply
+  bool scatter_ahead_given = false;  // ... option scatter_ahead: nor its scatter_ahead
   bool head_screen_given = false;  // ... option head_screen: nor its head_screen
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
@@ -2508,6 +2519,10 @@ struct ResState {
     const float* shared_expert = nullptr;
     int top_k = 0;
     int hidden = 0;
+    // The last kernel on the pass's stream is the routed experts' down projection, which waits before it triggers
+    // (the shared expert on the side stream), and BackendOptions::scatter_ahead is on: hc_moe_scatter_rmsnorm's
+    // inputs_ahead.
+    bool inputs_ahead = false;
     explicit operator bool() const { return down_buf != nullptr; }
   };
   PendingMoeSumShared pending_moe_sum{};
@@ -2886,12 +2901,13 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four), the blocks that
 // ask L2 ahead (ahead_blocks: a relative attention group's input projections; gdn_ahead_blocks: a gated delta net's
 // output projection; mixer_ahead_blocks: a gated delta net or attention block's input projection after a MoE block),
-// whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no table) and whether a
-// target's Q8_0 head is held as planes (head_screen).  A count is the measurement of the GPUs the
-// table names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its
-// architecture's takes the accessors' answers for no table (the options' defaults: round_wide 16, the head as the file
-// lays it out): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such
-// GPU.  open_model calls it ahead of settle_rows.
+// whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no table), whether a MoE
+// round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for their down
+// projection (scatter_ahead: off for no table) and whether a target's Q8_0 head is held as planes (head_screen).  A
+// count is the measurement of the GPUs the table names, so each is read by own_table (resolve_tuning's
+// kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers for no table (the
+// options' defaults: round_wide 16, the head as the file lays it out): no far tile on tensor cores in a round, whose
+// rows then have the float32 kernel's bits on every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,

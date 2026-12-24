@@ -243,6 +243,11 @@ __global__ void __launch_bounds__(512)
 // staging) for hidden <= 2048 (H4 <= 512): each (stream, row) CTA computes x[r] in shared s_x[2048] (never writing
 // rv.b.x), scatters into wide[r, c], and normalizes/stages in exact k_moe_weighted_sum_shared_vec4<false> +
 // k_hc_scatter_rmsnorm<4> FMA order (0-ULP bit-identical, strictly R-independent).
+// AHEAD (hc_moe_scatter_rmsnorm's inputs_ahead: nothing this launch follows still writes them once it can start):
+// the row's reads the experts do not write (the routing's weights, the gate's input, the inject and this stream's
+// slice of wide) and the shared expert's gate before pdl_wait, beside the routed experts' down projection.  The same
+// operations in the same order either way.
+template <bool AHEAD>
 __global__ void __launch_bounds__(512, 2)
     k_hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
                              const float* __restrict__ shared_router, const float* shared_expert, const float* inject,
@@ -264,15 +269,18 @@ __global__ void __launch_bounds__(512, 2)
     if (i < hidden) wv[u] = wr[i];
   }
   const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
-  pdl_wait();
-  pdl_trigger();
+  if constexpr (!AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+  }
 
   __shared__ float s_w[kMoeRouteMaxTopK];
   __shared__ float s_x[2048];
   if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
 
   // Every read of the row in flight before the first barrier (a read after it would wait for it): the gate's input,
-  // the first kAhead experts' rows, the shared expert's, the inject and this stream's slice of wide.
+  // the first kAhead experts' rows, the shared expert's, the inject and this stream's slice of wide (AHEAD: the
+  // experts' and the shared expert's rows after the gate, once pdl_wait returns).
   constexpr int kAhead = 8;
   const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
   const size_t row4 = size_t(r) * H4;
@@ -281,13 +289,16 @@ __global__ void __launch_bounds__(512, 2)
   float4 iv = zero, ev = zero, dv[kAhead];
 #pragma unroll
   for (int k = 0; k < kAhead; ++k) dv[k] = zero;
-  if (tid < H4) {
-    iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
-    ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
+  const auto experts_rows = [&] {
+    if (tid < H4) {
+      ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
 #pragma unroll
-    for (int k = 0; k < kAhead; ++k)
-      if (k < top_k) dv[k] = down4[db_at + size_t(k) * H4];
-  }
+      for (int k = 0; k < kAhead; ++k)
+        if (k < top_k) dv[k] = down4[db_at + size_t(k) * H4];
+    }
+  };
+  if (tid < H4) iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
+  if constexpr (!AHEAD) experts_rows();
   const float inj = inject[size_t(r) * streams + c];
   float xv[4];
 #pragma unroll
@@ -305,6 +316,11 @@ __global__ void __launch_bounds__(512, 2)
   }
   // block512_sum synchronizes the CTA, making s_w visible to all threads before weighted accumulation.
   const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  if constexpr (AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+    experts_rows();
+  }
   if (tid < H4) {
     float4 total = zero;
     const auto add = [&](float wk, float4 v) {
@@ -1848,7 +1864,8 @@ void hc_moe_scatter(const float* down_buf, const float* ew, int top_k, const flo
 void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
                             const float* shared_router, const float* shared_expert, const float* inject, float* wide,
                             float* wide_copy, const float* w, float offset, float eps, float* hc_norm, int rows,
-                            int streams, int hidden, const Launch& L, bool stage, bool q8, float* inv_rms_out) {
+                            int streams, int hidden, const Launch& L, bool stage, bool q8, float* inv_rms_out,
+                            bool inputs_ahead) {
   if (rows <= 0) return;
   const uintptr_t bits = reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(moe_input) |
                          reinterpret_cast<uintptr_t>(shared_router) | reinterpret_cast<uintptr_t>(shared_expert);
@@ -1867,9 +1884,9 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
   } else {
     o.y = hc_norm;
   }
-  launch_dependent(k_hc_moe_scatter_rmsnorm, dim3(streams, rows), dim3(512), L, down_buf, ew, top_k, moe_input,
-                   shared_router, shared_expert, inject, wide, wide_copy, w, offset, eps, o, streams, hidden,
-                   inv_rms_out);
+  launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm<true> : k_hc_moe_scatter_rmsnorm<false>,
+                   dim3(streams, rows), dim3(512), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
+                   inject, wide, wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
 }
 
 void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
