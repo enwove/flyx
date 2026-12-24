@@ -7,7 +7,7 @@
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
 //     every expert resident, no CPU target even when forced (no workers needed);
 //   * a prompt pass's in-place expert reads priced at the backend's pass rate on the layers whose passes do not copy
-//     their experts (ABI 142), at the mapped rate elsewhere;
+//     their experts, at the mapped rate elsewhere;
 //   * probe_hardware reads the caps before any backend fact (plan_facts), and keeps none where the backend has
 //     bound nothing yet, errs, or reports another layer count on the second read; it takes the pass rate.
 // CPU only, synthetic inputs (no device, no weights); the times are formula outputs, not GPU measurements.

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The gated delta product's float64 reference (ops/gdn/ref.h, ABI 142): gdn_product_row at u = 1 and u = 3 is the
+// The gated delta product's float64 reference (ops/gdn/ref.h): gdn_product_row at u = 1 and u = 3 is the
 // delta steps written out here (the token's decay before the first only); a fold's replay (no output) leaves the
 // state the row left.  gdn_decay's floor, gdn_out_norm's two orders against values worked out by hand, and the ABI's
 // channel helpers (flyx_gdn_conv_channels, the block's and the state's).

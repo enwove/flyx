@@ -325,7 +325,7 @@ flyx_add_unit_test(route_logit_test ops/moe/route_logit_test.cpp)
 add_test(NAME route_logit COMMAND route_logit_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
-# DeepSeek's lightning indexer (DSA, ABI 142) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
+# DeepSeek's lightning indexer (DSA) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
 flyx_add_unit_test(dsa_ops_test ops/qsa/dsa_test.cpp)
 add_test(NAME dsa_ops COMMAND dsa_ops_test)
 flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
@@ -336,10 +336,10 @@ flyx_add_unit_test(kv_nvfp4_test ops/attention/kv_nvfp4_test.cpp)
 add_test(NAME kv_nvfp4 COMMAND kv_nvfp4_test)
 flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
 add_test(NAME draft_tree COMMAND draft_tree_test)
-# A wide residual's static read and write (ops/hc/ref.h, ABI 142 HC READ and WRITE).
+# A wide residual's static read and write (ops/hc/ref.h, HC READ and WRITE).
 flyx_add_unit_test(hc_ops_test ops/hc/hc_test.cpp)
 add_test(NAME hc_ops COMMAND hc_ops_test)
-# The gated delta product's float64 reference (ABI 142): u steps a token, its pseudo-rows, the floor, the gated norm.
+# The gated delta product's float64 reference: u steps a token, its pseudo-rows, the floor, the gated norm.
 flyx_add_unit_test(gdn_product_test ops/gdn/product_test.cpp)
 add_test(NAME gdn_product COMMAND gdn_product_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -355,15 +355,15 @@ add_test(NAME abi_checks COMMAND abi_checks_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
-# The reference's gated delta product (ABI 142) through the backend ABI against its formulas: passes, rounds, folds.
+# The reference's gated delta product through the backend ABI against its formulas: passes, rounds, folds.
 flyx_add_unit_test(cpu_ref_gdp_test backends/cpu_ref/gdp_test.cpp)
 add_dependencies(cpu_ref_gdp_test flyx-cpu_ref)
 add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
-# DSA (ABI 142) on the reference: an attention block's selected positions, prefilled, as backend_abi.h says.
+# DSA on the reference: an attention block's selected positions, prefilled, as backend_abi.h says.
 flyx_add_unit_test(cpu_ref_dsa_test backends/cpu_ref/dsa_test.cpp)
 add_dependencies(cpu_ref_dsa_test flyx-cpu_ref)
 add_test(NAME cpu_ref_dsa COMMAND cpu_ref_dsa_test)
-# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts, each in a layer of a wide residual
+# NemoChonk's squared-ReLU MLP and latent experts on the reference, each in a layer of a wide residual
 # through the backend ABI, the side rows an HC READ's.
 flyx_add_unit_test(cpu_ref_latent_moe_test backends/cpu_ref/latent_moe_test.cpp)
 add_dependencies(cpu_ref_latent_moe_test flyx-cpu_ref)
@@ -372,7 +372,7 @@ add_test(NAME cpu_ref_latent_moe COMMAND cpu_ref_latent_moe_test)
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)
 add_test(NAME cpu_ref_seq_geometry COMMAND cpu_ref_seq_geometry_test)
-# ABI 142's HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
+# HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
 flyx_add_unit_test(cpu_ref_wide_residual_test backends/cpu_ref/wide_residual_test.cpp)
 add_dependencies(cpu_ref_wide_residual_test flyx-cpu_ref)
 add_test(NAME cpu_ref_wide_residual COMMAND cpu_ref_wide_residual_test)

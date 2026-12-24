@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// ABI 142's wide residual (HC READ and WRITE) through prefill passes of the float64 reference backend: one_block.h's
+// A wide residual (HC READ and WRITE) through prefill passes of the float64 reference backend: one_block.h's
 // WideResidual on weights of varied values (each retention with entries off its diagonal, the bf16 one's values exact
 // in bf16) gives, row by row, the logits of the forward computed here by loops of its own: the embedding's row in each
 // of three streams; per body, the READ's weighted sum of the streams RMS-normed, the SwiGLU body on it and the WRITE

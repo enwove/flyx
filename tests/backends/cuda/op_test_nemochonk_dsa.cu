@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's attention (ABI 142 DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
+// NemoChonk's attention (a DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
 // MQA at head dim 256, the DSA key write and scores, the token selection, the selected attention, and an MTP layer's
 // context keys.
 #include "tests/backends/cuda/op_test.cuh"
@@ -467,7 +467,7 @@ static void dsa_tree_scores(int D, int Q, int prec) {
   for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_tree, d_w, tproj, p, tscores}) CK(cudaFree(ptr));
 }
 
-// DSA's index (ABI 142's index_mode DSA): the query input's LayerNorm, the key write and the scores (above), at
+// DSA's index (index_mode DSA): the query input's LayerNorm, the key write and the scores (above), at
 // NemoChonk's indexer widths (4 and 8 heads of 128) and others of every lane layout (96: not contiguous, 32 and 256).
 void test_dsa_index() {
   std::printf("dsa_index\n");

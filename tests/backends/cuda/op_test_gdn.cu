@@ -4621,7 +4621,7 @@ void test_hc() {
 }
 
 void test_gdn(const GdnDims d, const int rows, const double tol) {
-  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0, ABI 142) at one update
+  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0) at one update
   std::printf("gated delta net (dk %d, dv %d, %d rows%s)\n", d.dk, d.dv, rows, floored ? ", a decay floor" : "");
   seed(floored ? "gated delta net, decay floor" : "gated delta net", d.nk, d.nv, d.dk, d.dv, rows);
   const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
@@ -4835,7 +4835,7 @@ static uint16_t bf16_bits_rn(float f) {
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
   std::printf("gdn conv + prep in one kernel (nk %d, nv %d, dk %d, dv %d, ck %d, %s rows)\n", d.nk, d.nv, d.dk, d.dv,
               d.ck, bf16_rows ? "bf16" : "float32");
-  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0, ABI 142) at one update
+  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0) at one update
   seed(floored ? "gdn conv prep, decay floor" : "gdn conv prep", d.nk, d.nv, d.dk, d.dv, d.ck, int(bf16_rows));
   const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, ld = C + vd + 2 * d.nv, cap = 1024;
   Vec proj = randv(size_t(cap) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5),

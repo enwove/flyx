@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// DeepSeek's lightning indexer (ABI 142 index_mode DSA) through the backend ABI.  one_block.h's DsaModel (an
+// DeepSeek's lightning indexer (index_mode DSA) through the backend ABI.  one_block.h's DsaModel (an
 // embedding, NemoChonk's attention at test sizes, a head) with random weights gives, prefilled, every row's logits as
 // backend_abi.h's flyx_attn_block says, computed here from that text alone: a row's index key written before its
 // scores (its own competes), every position while there are no more than token_budget, else the token_budget best

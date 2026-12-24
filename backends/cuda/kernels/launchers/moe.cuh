@@ -197,7 +197,7 @@ bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 bool blocks_ahead(const L2Ranges& r, const Launch& L);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
-// normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (ABI 142's router_bias_on_logits,
+// normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (the MoE block's router_bias_on_logits,
 // NemoChonk's Flash; not beside logit_bias): the selection adds bias to the logits, not to the gated scores, the
 // weights from the gated scores without it (ops::moe_route's bias_on_logits).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
@@ -221,7 +221,7 @@ void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta,
                cudaStream_t st, bool exact = false);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
 // with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u; RELU2 relu(u)^2, an
-// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer), b its limit (ABI 142's
+// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer), b its limit (an
 // act_limit; 0: the plain square, device.cuh relu2).  bias (null: none): the experts' gate | up biases [E, 2 I], gate's
 // I then up's, added to g and u first.
 struct MoeAct {

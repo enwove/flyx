@@ -888,7 +888,7 @@ void test_prefill_workspace_minimum_exactness() {
 
 // ---- Test 6: NemoChonk's latent MoE (HC + MTP; latent experts beside an MLP) -----------------------------------
 
-// A latent MoE's latent_in and latent_out (ABI 142): carved beside the kept MoE buffers, outside the overlay, R times
+// A latent MoE's latent_in and latent_out: carved beside the kept MoE buffers, outside the overlay, R times
 // the latent floats each, op_sizing's moe_kept to the byte; apart from both branches (the experts' buffers and the
 // slots, which the MLP beside them and the latent tail's GEMM staging run on); none without a latent.
 void test_latent_moe_family() {

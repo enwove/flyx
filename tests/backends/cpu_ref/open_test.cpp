@@ -6,7 +6,7 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel); and backend ABI 142's modes and fields: blocks built zeroed of the kinds it extends
+// once open (BesideExpertsModel); and NemoChonk's modes and fields: blocks built zeroed of the kinds they extend
 // open (one_block.h ExtendedKinds), and each mode is held to its rules: a wide residual of HC READ and WRITE opens,
 // and each rule broken alone is refused in backends/common/abi_checks.h's words (one_block.h WideResidual,
 // hc_rule_cases);
@@ -269,8 +269,8 @@ int main() {
       api->close(bm);
     }
   }
-  // Backend ABI 142: blocks built zeroed of each kind it extends open; each of its modes and fields is held to its
-  // rules (below).
+  // NemoChonk's modes and fields: blocks built zeroed of each kind they extend open; each mode and field is held to
+  // its rules (below).
   {
     using flyx::test::ExtendedKinds;
     const ExtendedKinds zeroed;
@@ -309,7 +309,7 @@ int main() {
                            (why.empty() ? std::string() : " (refused: " + why + ")"));
     expect_refusals(flyx::test::hc_rule_cases());
   }
-  // The gated delta product (ABI 142), which the reference runs: two blocks of 3 updates (q, k and v apart, the decay
+  // The gated delta product, which the reference runs: two blocks of 3 updates (q, k and v apart, the decay
   // floor, the gate before a norm per value head) open, as do 1 and 0 updates with those fields; its states' windows
   // are nk dk + u (nk dk + nv dv) wide (flyx_gdn_state_channels); each rule broken alone is refused in
   // backends/common/abi_checks.h's words, as the CUDA backend refuses it.

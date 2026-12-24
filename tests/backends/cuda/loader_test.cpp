@@ -1769,8 +1769,8 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
   }
 }
 
-// Backend ABI 142's modes and fields (backends/common/abi_checks.h).  Its rules take blocks built zeroed of each kind
-// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
+// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
+// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
 // one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
@@ -1842,7 +1842,7 @@ void mode_rules_refused() {
   expect_refusals(own, false);
 }
 
-// HC READ and WRITE (ABI 142 flyx_hc_block), which this backend runs: the wide residual of
+// HC READ and WRITE (flyx_hc_block), which this backend runs: the wide residual of
 // tests/common/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
 // broken alone is refused at open, before any device work, in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
@@ -1867,7 +1867,7 @@ void wide_residual_rules() {
 }
 
 // bind_skeleton's FLYX_NODE_RES_MIX vectors (vec_weights) leave alone what a block binds itself (block_owned_weights):
-// every weight an HC READ or WRITE (ABI 142) reads, its side read's included, and an MTP layer's side norm, so none
+// every weight an HC READ or WRITE reads, its side read's included, and an MTP layer's side norm, so none
 // is held twice (once in its layer's object, once resident apart).
 void owned_weights_of_side_reads() {
   using ::flyx::test::ExtendedKinds;
@@ -1896,7 +1896,7 @@ void owned_weights_of_side_reads() {
   require(block_owned_weights(ext.desc)[size_t(side)] == 1, "an MTP layer's side norm is the layer's");
 }
 
-// The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
+// The gated delta product, which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
 // updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
 // updates, keep the rules and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
 // broken alone (gdp_rule_cases) is refused before any device work in backends/common/abi_checks.h's words, as cpu_ref
@@ -1928,7 +1928,7 @@ void gated_delta_product_open() {
   expect_refusals(::flyx::test::gdp_rule_cases(), true);
 }
 
-// DSA's open rules (backend_abi.h flyx_attn_block, ABI 142): NemoChonk's attention at test sizes (one_block.h's
+// DSA's open rules (backend_abi.h flyx_attn_block): NemoChonk's attention at test sizes (one_block.h's
 // DsaModel) opens, with index keys of 16 and of 32 bits, and each rule broken alone is refused by name before any
 // device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
 void dsa_rules() {

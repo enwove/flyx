@@ -30,10 +30,10 @@ void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWor
 // weights.
 //
 // An MTP layer (FLYX_BLOCK_MTP) is two parts:
-//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc and, ABI 142 has_side, side_norm),
+//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc and, with has_side, side_norm),
 //     optional hc_attn mix, attention (a DSA indexer's weights with it), and any dedicated embed/head read by its
 //     context (plain MTP with its own head);
-//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block (an MoE's latent projections, ABI 142, and the
+//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block (an MoE's latent projections and the
 //     MLP block beside its experts, has_mlp, a block of the part), and any dedicated head read by draft only.  An
 //     MoE's routed experts (mtp_routed_experts) are not the part's: they are an expert layer of their own
 //     (paged_drafter_node).

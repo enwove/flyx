@@ -86,7 +86,7 @@ struct SparseIndex {
   MRoPE rope;
   const float *qn, *kn;
   float eps, offset;
-  // ABI 142: FLYX_INDEX_QSA, or FLYX_INDEX_DSA (group 1, no rotary, no query norm; the DSA section below).  The
+  // FLYX_INDEX_QSA, or FLYX_INDEX_DSA (group 1, no rotary, no query norm; the DSA section below).  The
   // members after it are DSA's alone, and their defaults are QSA's.
   int mode = FLYX_INDEX_QSA;
   const float* kb = nullptr;  // DSA: the key LayerNorm's bias (kn its weight)
@@ -288,7 +288,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
 void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-// ---- DSA: DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu; ABI 142) ----
+// ---- DSA: DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu) ----
 // SparseIndex::mode FLYX_INDEX_DSA takes the QSA launchers above with groups of one position (group 1: a row's
 // count is its position + 1, its own key among them), in template instances of their own:
 //   * qsa_write_index, index_keys: a row's key is LayerNorm(proj's key; kn, kb, k_eps) in float32 (mean and variance

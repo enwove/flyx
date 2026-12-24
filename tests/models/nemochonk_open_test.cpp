@@ -175,7 +175,7 @@ void check_blocks(const Flavour& f, const std::string& set, const interfaces::Mo
         what + "the MTP's experts route from its side rows exactly where it has ffn_pre_exp_norm");
   const flyx_norm& side = mtp->mtp.side_norm;
   check(f.mtp_side ? side.w > 0 && side.eps > 0 : side.w == 0 && side.offset == 0 && side.eps == 0,
-        what + "its side norm ffn_pre_exp_norm's where it has one, else zeroed (no ABI 142 field set)");
+        what + "its side norm ffn_pre_exp_norm's where it has one, else zeroed (none of its fields set)");
   check(mtp->mtp.embed >= 0 && d.blocks[mtp->mtp.embed].kind == FLYX_BLOCK_EMBED && mtp->mtp.head >= 0 &&
             d.blocks[mtp->mtp.head].kind == FLYX_BLOCK_HEAD,
         what + "the MTP drafts with the trunk's embedding and head");

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A wide residual's static read and write (ABI 142 FLYX_HC_READ / FLYX_HC_WRITE, NemoChonk): the streams X
+// A wide residual's static read and write (FLYX_HC_READ / FLYX_HC_WRITE, NemoChonk): the streams X
 // [streams][hidden] of one row, stream-major as the CUDA rows hold them (column s hidden + i).
 #pragma once
 

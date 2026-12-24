@@ -26,7 +26,7 @@
 //    attention; its layer part: HC FFN mix, a dense MLP, HC head collapse), an MoE's router and experts in neither,
 //    none for a plain MTP layer or one with a head of its own; its context step reads the context part alone, its
 //    round both, the target's embedding and head counted once;
-//  * NemoChonk's blocks (ABI 142): a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
+//  * NemoChonk's blocks: a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
 //    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
 //    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
 //    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
@@ -326,7 +326,7 @@ MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
   return out;
 }
 
-// NemoChonk's blocks (ABI 142).  A wide residual's READ over kWide streams (`normed`: with its norm, else none: the
+// NemoChonk's blocks.  A wide residual's READ over kWide streams (`normed`: with its norm, else none: the
 // READ before a head, whose own norm follows; `side`: with its side read) or WRITE.  Without a side read, side_weights
 // and side_norm stay as built zeroed, naming weight 0, which the block does not read; so does a WRITE's norm.
 constexpr int kWide = 3;
@@ -1714,7 +1714,7 @@ int main() {
     }
   }
 
-  // NemoChonk's layers (ABI 142): FFN-less layers, the wide residual's READ and WRITE blocks among each layer's dense
+  // NemoChonk's layers: FFN-less layers, the wide residual's READ and WRITE blocks among each layer's dense
   // weights and the READ before the head in the head object, a gated delta product, DSA attention, latent experts.
   {
     Model nc;

@@ -105,7 +105,7 @@ struct OneBlock {
   OneBlock& operator=(const OneBlock&) = delete;
 };
 
-// A zeroed block of each kind backend ABI 142 extends (HC, GDN, attention, MLP, MoE, MTP), in one description with
+// A zeroed block of each kind NemoChonk's fields extend (HC, GDN, attention, MLP, MoE, MTP), in one description with
 // what they need (an embedding and a head, the MTP layer's attention and MLP, the K/V, GDN and ring states): what
 // both backends open (tests/backends/cpu_ref/open_test.cpp; CUDA's rules in tests/backends/cuda/loader_test.cpp).
 // Opened, never run.
@@ -192,7 +192,7 @@ struct ExtendedKinds : OneBlock {
   }
 };
 
-// An MTP layer's MoE without hyper-connections and its side rows (ABI 142, backend_abi.h flyx_mtp_block) on
+// An MTP layer's MoE without hyper-connections and its side rows (backend_abi.h flyx_mtp_block) on
 // ExtendedKinds: what opens, and each rule broken alone.
 inline const std::vector<RuleCase<ExtendedKinds>>& mtp_cases() {
   namespace rules = flyx::backends::abi_checks;
@@ -370,7 +370,7 @@ inline const std::vector<RuleCase<ExtendedKinds>>& rule_order_cases() {
   return cases;
 }
 
-// A wide residual of ABI 142's HC READ and WRITE in the order NemoChonk's description has it: the embedding, EXPAND to
+// A wide residual of HC READ and WRITE in the order NemoChonk's description has it: the embedding, EXPAND to
 // three streams, then for each of two plain SwiGLU MLP bodies its READ (normed: plain, then zero-centred), the body
 // and its WRITE (a float32 retention, then a bf16 one), and the head's READ (no norm) before the head.  The reference
 // opens it (open_test.cpp) and runs it (wide_residual_test.cpp).
@@ -613,7 +613,7 @@ inline const std::vector<RuleCase<WideResidual>>& hc_rule_cases() {
   return cases;
 }
 
-// Two gated delta product blocks (ABI 142), each on a GDN state of its own: NemoChonk's mixer in small (updates u, two
+// Two gated delta product blocks, each on a GDN state of its own: NemoChonk's mixer in small (updates u, two
 // key and two value heads of 32 over 64, q, k and v apart, the decay floor -20, the gate before a norm per value head),
 // with an adapter's weights made for the adapters' case.  What both backends open (updates 0, 1 or 3), and the model
 // each rule's case breaks (gdp_rule_cases).  Opened, never run.
@@ -653,7 +653,7 @@ struct GatedDeltaProduct : OneBlock {
   }
 };
 
-// One rule of the gated delta product (ABI 142, backend_abi.h's flyx_gdn_block and flyx_state) broken alone on
+// One rule of the gated delta product (backend_abi.h's flyx_gdn_block and flyx_state) broken alone on
 // GatedDeltaProduct (u 3).
 inline const std::vector<RuleCase<GatedDeltaProduct>>& gdp_rule_cases() {
   using M = GatedDeltaProduct;
@@ -705,7 +705,7 @@ inline const std::vector<RuleCase<GatedDeltaProduct>>& gdp_rule_cases() {
   return cases;
 }
 
-// An attention block with DeepSeek's lightning indexer (ABI 142 index_mode DSA) as NemoChonk's has it, at these tests'
+// An attention block with DeepSeek's lightning indexer (index_mode DSA) as NemoChonk's has it, at these tests'
 // sizes (MQA without rotary, 2 index heads of 16, a budget of 4 positions), between an embedding and a head, with its
 // K/V and INDEXER states; and spare tensors of the shapes its rule cases (dsa_cases) and runs set.
 struct DsaModel : OneBlock {
@@ -764,7 +764,7 @@ struct DsaModel : OneBlock {
   flyx_attn_block& attn() { return blocks[kAttn].attn; }
 };
 
-// One of ABI 142's DSA rules (backend_abi.h flyx_attn_block) broken alone on DsaModel, or none (it opens).
+// One of DSA's rules (backend_abi.h flyx_attn_block) broken alone on DsaModel, or none (it opens).
 inline const std::vector<RuleCase<DsaModel>>& dsa_cases() {
   namespace rules = flyx::backends::abi_checks;
   using M = DsaModel;

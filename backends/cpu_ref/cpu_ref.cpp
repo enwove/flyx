@@ -311,7 +311,7 @@ struct RefSeq {
   const int32_t* pos_3d = nullptr;
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
-  // ABI 142: the pass's side rows [rows, hidden], an HC READ's second read (has_side), which an MoE with
+  // The pass's side rows [rows, hidden], an HC READ's second read (has_side), which an MoE with
   // routed_from_side reads later in the layer.  Pass scratch: never saved, never rolled back.
   Vec side;
   Vec pli;  // ABI 91: the pass's per-layer inputs (FLYX_BLOCK_PER_LAYER_INPUT), rows x layers x dim
@@ -615,7 +615,7 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   }
 }
 
-// ABI 142: a gated delta product of u = max(updates, 1) delta steps a token (u > 1: nk == nv, no adapters, a SiLU
+// A gated delta product of u = max(updates, 1) delta steps a token (u > 1: nk == nv, no adapters, a SiLU
 // gate; abi_checks.h gated_delta_product_refusal), its channels [q | k (u nk dk) | v (u nv dv)] with k's, v's and b's
 // rows update-major; q, k and v projected apart where qkv is -1; a decay floor; the gate before the norm; a norm per
 // head.  At u = 1 with none of them, the plain gated delta net, step for step.
@@ -2572,7 +2572,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
-    // ABI 142's rules of HC READ and WRITE and of the gated delta product, before anything else reads the description
+    // The rules of HC READ and WRITE and of the gated delta product, before anything else reads the description
     if (const std::string why = ac::hc_read_write_refusal(*desc); !why.empty()) throw std::runtime_error(why);
     if (const std::string why = ac::gated_delta_product_refusal(*desc); !why.empty()) throw std::runtime_error(why);
     // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
@@ -2675,7 +2675,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     for (int i = 0; i < desc->n_weights; ++i) {
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
-      // FLYX_ACT_F32 (ABI 142): float32 inputs as they are, which lin gives an F32 or BF16 weight held as it is, of
+      // FLYX_ACT_F32: float32 inputs as they are, which lin gives an F32 or BF16 weight held as it is, of
       // the weights the CUDA backend reads with float32 inputs alone (abi_checks.h act_f32_reader)
       if (const char* why = ac::act_f32_rule(*desc, i)) throw std::runtime_error(ac::weight_refusal(i, why));
       if (lookup_tables.count(i)) {
@@ -2822,7 +2822,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error(ac::block_refusal(k, i, why));
       if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
         throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
-      // ABI 142's squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
+      // The squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
       if (const char* why = k == FLYX_BLOCK_MLP   ? ac::relu2_mlp_rule(b.mlp)
                             : k == FLYX_BLOCK_MOE ? ac::moe_experts_rule(*desc, i)
                                                   : nullptr)
@@ -2852,7 +2852,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
       // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage.
-      // Beside latent experts (ABI 142, NemoChonk's shared expert) it may come without its norm after down.
+      // Beside latent experts (NemoChonk's shared expert) it may come without its norm after down.
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
         const int j = b.moe.mlp;
         const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
@@ -3043,7 +3043,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       bool ok = !m->a4.empty();
       // As the CUDA backend's residual16_model: a block with adapters (ABI 43) adds them in float32 to float32 rows,
       // and so does one whose output is normed before its add (Gemma's), an MLP of another activation, a layer scalar
-      // or a per-layer stage, a gated delta product (ABI 142: more than one update, the gate before the norm, a norm
+      // or a per-layer stage, a gated delta product (more than one update, the gate before the norm, a norm
       // per head), and an embedding whose rows are scaled.
       for (int i = 0; i < desc->n_blocks && ok; ++i) {
         if (drafter[size_t(i)]) continue;
@@ -3947,7 +3947,7 @@ uint64_t layout_hash(const RefModel* m) {
     for (int32_t v : {st.kind, st.layers, st.n_kv, st.head_dim, st.nk, st.nv, st.dk, st.dv, st.conv, st.width,
                       st.window, st.channels})
       flyx::backends::fnv1a64_mix(&h, uint64_t(uint32_t(v)));
-    if (st.kind == FLYX_STATE_GDN && st.updates > 1)  // a gated delta product's (ABI 142): its window is wider
+    if (st.kind == FLYX_STATE_GDN && st.updates > 1)  // a gated delta product's: its window is wider
       flyx::backends::fnv1a64_mix(&h, uint64_t(uint32_t(st.updates)));
   }
   return h;

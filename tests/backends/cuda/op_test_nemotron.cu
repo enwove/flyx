@@ -559,7 +559,7 @@ void test_relu2_nvfp4(int R, int H, int I) {
 // Gateless NVFP4 experts under moe_nvfp4_rounds=q8: moe_bank_gate_up_q8out matches unfused moe_gate_up +
 // moe_act_rows(FLYX_MOE_RELU2) + moe_stage_q8 bit-for-bit across R=1, 4, 16 with and without minima, and
 // moe_act_rows' relu2 matches float64's (ops::relu2) of the up rows; at limit 0 (Nemotron-H's) and at an act_limit
-// (ABI 142, NemoChonk's 16: MoeAct::b, up's values about 24, under the limit and past it).
+// (NemoChonk's 16: MoeAct::b, up's values about 24, under the limit and past it).
 void test_relu2_nvfp4_q8out(int R, int H, int I, float limit) {
   const int E = 8, top_k = 2, M = R * top_k, iu = I / 32;
   if (limit > 0.f) seed("relu2_nvfp4_q8out limit", R, H, I, int(limit));

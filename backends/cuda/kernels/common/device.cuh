@@ -101,7 +101,7 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
-// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0 (an act_limit, ABI 142):
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0 (an act_limit):
 // (limit tanh(max(v, 0) / limit))^2, float32 tanhf then the square; a v <= 0 gives the +0 its product would, without
 // the quotient of a 0, which takes the division's slow path (half of the values are such).  A NaN stays one, as
 // ops::relu2's std::max keeps it (fmaxf would make it 0).

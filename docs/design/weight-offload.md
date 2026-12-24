@@ -348,7 +348,7 @@ of 0 under a layout keeping pageable experts there, and a pass that reaches page
 rather than read the placeholders.
 
 The room is the session's own: every sequence keeps it in its memory, counted in its bytes
-(`flyx_seq_layout::bound_pass_rows`, ABI 142), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
+(`flyx_seq_layout::bound_pass_rows`), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
 a pass of those rows, the most any op of the pass carves (`prefill_pass_workspace_bytes`: the layers', a DFlash or
 DSpark drafter's context with its tap stage, and the head's last row), and where the pass is wider than the shared
 prefill buffers (`pass_cap`) its row buffers too, laid out as a temporary plan's of one pass with the pass rings its

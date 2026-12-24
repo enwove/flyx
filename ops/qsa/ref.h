@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // An attention block's indexer (backend ABI flyx_attn_block::index_mode): Qwen4Exp's QSA, which scores groups of raw
-// rotary keys, and DeepSeek's lightning indexer, DSA (ABI 142, NemoChonk's), which scores a key a token; the
+// rotary keys, and DeepSeek's lightning indexer, DSA (NemoChonk's), which scores a key a token; the
 // positions either selects.
 #pragma once
 
@@ -48,7 +48,7 @@ inline std::vector<int> qsa_positions(const std::vector<double>& scores, int vis
   return positions;
 }
 
-// DSA's index key (ABI 142): layernorm(k_proj; w, b, eps), rounded to binary16 (round_kv16, a binary16 K/V cache's
+// DSA's index key: layernorm(k_proj; w, b, eps), rounded to binary16 (round_kv16, a binary16 K/V cache's
 // value) where key_bits is 16, kept where 32.  key may be k_proj.
 inline void dsa_key(const double* k_proj, const double* w, const double* b, double eps, int dim, int key_bits,
                     double* key) {
@@ -57,7 +57,7 @@ inline void dsa_key(const double* k_proj, const double* w, const double* b, doub
     for (int i = 0; i < dim; ++i) key[i] = round_kv16(key[i]);
 }
 
-// DSA's score of one position (ABI 142): sum_h w[h] max(0, q_h . key), h in order (a NaN product counts as 0, as
+// DSA's score of one position: sum_h w[h] max(0, q_h . key), h in order (a NaN product counts as 0, as
 // fmaxf takes it); q [heads][dim], w [heads] already divided by sqrt(dim heads).  Signed.  Selection: qsa_positions(
 // scores, visible, 1, budget) (equal scores: the earlier position; -0 and +0 are equal; a NaN score below every
 // number; ascending output; every position where visible <= budget).

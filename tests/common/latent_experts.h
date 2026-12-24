@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's FFN blocks of backend ABI 142 (include/flyx/backend_abi.h: an MLP block's RELU2 and act_limit; an MoE
+// NemoChonk's FFN blocks (include/flyx/backend_abi.h: an MLP block's RELU2 and act_limit; an MoE
 // block's RELU2 experts, latent, latent_down, latent_up, latent_norm, routed_from_side and router_bias_on_logits; a
 // router of FLYX_ACT_F32) in one float32 description, and each of their open rules broken alone, with what a backend
 // that runs these modes refuses it with (backends/common/abi_checks.h's words, a few of cpu_ref's own).

@@ -385,7 +385,7 @@ void run_shard_models() {
 void run_shard_gpt_oss() { test_gpt_oss(); }
 void run_shard_hybrid() { test_hybrid_gate_up(); }
 
-// ABI 142 (NemoChonk): op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
+// NemoChonk's families: op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
 void run_shard_nemochonk() {
   test_hc_read_write();
   test_gdp_recur();

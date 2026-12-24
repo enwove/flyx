@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The float64 reference backend's gated delta product (ABI 142) run through the backend ABI against the formulas
+// The float64 reference backend's gated delta product run through the backend ABI against the formulas
 // written out here: an embedding, one GDN block of 3 updates (two key and two value heads, keys of 32 and values of
 // 16, q, k and v projected apart, a decay floor the decays reach, the gate before a norm per value head) and a head,
 // random weights.  A prompt prefilled in one pass and in two gives the same bits; plain rounds (each folding its row

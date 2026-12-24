@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The float64 reference backend's NemoChonk FFN blocks (backend ABI 142) through the backend ABI, each block of
+// The float64 reference backend's NemoChonk FFN blocks through the backend ABI, each block of
 // latent_experts.h's description (random values, act_limit 2 so that relu2's tanh bends) run alone in a layer of a
 // wide residual: the embedding, EXPAND to two streams, a READ (has_side: the side rows too), the block, its WRITE, the
 // head's READ and the head.  Every row's logits of prefill passes of 3 rows and of FLYX_MAX_ROWS + 4 are those of a

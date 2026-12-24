@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's wide residual (ABI 142 HC READ and WRITE) against ops/hc/ref.h: hc_read with and without its side read,
+// NemoChonk's wide residual (HC READ and WRITE) against ops/hc/ref.h: hc_read with and without its side read,
 // hc_write, and hc_write_read against the two.
 #include "backends/cuda/kernels/common/launch.h"
 #include "tests/backends/cuda/op_test.cuh"
