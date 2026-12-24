@@ -641,22 +641,21 @@ bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_CONTEXT && blk && drafter_paradigm(*blk) == DrafterParadigm::kBlock;
 }
 
-// Whether an HC block of a static wide residual (ABI 142) runs on the carried rows alone (x, the side rows and the
-// streams), no workspace of its step's: the EXPAND, a WRITE, and the READ of the head's input.  A body's READ stages
-// that body's input in the GEMM scratch (hc_read_stages), so it binds the workspace the body does.
+// Whether HC READ `block` is the head's input: the READ the load placed with the head's weights (weight_layers()).
+bool head_read(const flyx_bmodel* m, int block) {
+  for (const WeightLayer& l : m->weight_layers)
+    if (l.kind == WeightLayerKind::head && std::find(l.blocks.begin(), l.blocks.end(), block) != l.blocks.end())
+      return true;
+  return false;
+}
+
+// Whether an HC block of a static wide residual runs on the carried rows alone (x, the side rows and the streams), no
+// workspace of its step's: the EXPAND, a WRITE, and the head's READ.  A body's READ stages that body's input in the
+// GEMM scratch (hc_read_stages), so it binds the workspace the body does.
 bool hc_carried_rows_alone(const flyx_bmodel* m, const HcBlock& hc, int block) {
   if (!m->hc_static) return false;
   if (hc.phase == FLYX_HC_EXPAND || hc.phase == FLYX_HC_WRITE) return true;
-  if (hc.phase != FLYX_HC_READ) return false;
-  for (size_t j = size_t(block) + 1; j < m->blocks.size(); ++j) {
-    const Block& b = m->blocks[j];
-    if (std::holds_alternative<HeadBlock>(b)) return true;
-    if (std::holds_alternative<AttnBlock>(b) || std::holds_alternative<GdnBlock>(b) ||
-        std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MlpBlock>(b) ||
-        std::holds_alternative<MoeBlock>(b))
-      return false;
-  }
-  return false;
+  return hc.phase == FLYX_HC_READ && head_read(m, block);
 }
 
 void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
@@ -871,14 +870,10 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
   return out;
 }
 
-// An HC READ node whose weights the load placed with the head's (weight_layers(): the head's READ).
+// A node that runs the head's READ (head_read).
 bool head_weights_read(const flyx_bmodel* m, const flyx_node& nd, const Block* blk) {
   const auto* h = blk && nd.kind == FLYX_NODE_RUN ? std::get_if<HcBlock>(blk) : nullptr;
-  if (!h || h->phase != FLYX_HC_READ) return false;
-  for (const WeightLayer& l : m->weight_layers)
-    if (l.kind == WeightLayerKind::head && std::find(l.blocks.begin(), l.blocks.end(), nd.block) != l.blocks.end())
-      return true;
-  return false;
+  return h && h->phase == FLYX_HC_READ && head_read(m, nd.block);
 }
 
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
