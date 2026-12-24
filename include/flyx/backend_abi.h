@@ -1852,7 +1852,7 @@ typedef struct flyx_prefetch_req {
 } flyx_prefetch_req;
 
 /* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
- * the one that left the device for host memory, and of the one that took its bytes there. */
+ * the one that left its device bytes (for host memory, or for the other's slot), and of the one that took them. */
 typedef struct flyx_expert_move {
   uint64_t out_key, in_key;
 } flyx_expert_move;

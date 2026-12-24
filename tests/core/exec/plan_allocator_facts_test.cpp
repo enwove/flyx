@@ -1808,6 +1808,51 @@ void test_exchange_residents() {
   CHECK(f.alloc.last_decode_resident_keys().count(e[3]) && !f.alloc.last_decode_resident_keys().count(e[0]));
 }
 
+// Two residents that exchange slots (one move, both resident): no resident changes, the slots and their entries do,
+// and the layout solved next leaves each where the device holds it (a fresh packing puts 0 first, as the first layout
+// does).
+void test_exchange_residents_transposition() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t e0 = key_at(ids.exp[0]), e1 = key_at(ids.exp[1]);
+  const UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE1, true, /*single_copy_expert=*/0);
+  CHECK(f.alloc.prepare(f.req(&d)).ok);
+  const uint64_t at0 = f.mock.bound.at(e0).pool_offset, at1 = f.mock.bound.at(e1).pool_offset;
+  CHECK(at0 != at1 && at0 != FLYX_RES_FIXED_VA && at1 != FLYX_RES_FIXED_VA);
+  RuntimeStateSnapshot before;
+  f.alloc.fill_snapshot(&before);
+  CHECK(before.decode_pool && before.active_weights && before.active_weights->resident.at(e0).single_copy &&
+        !before.active_weights->resident.at(e1).single_copy);
+  const uint64_t epoch = f.alloc.epoch(), hash = f.alloc.last_decode_resident_hash();
+
+  const flyx_expert_move swap{e0, e1};
+  CHECK(f.alloc.exchange_residents(&swap, 1));
+  CHECK(f.alloc.epoch() != epoch && f.alloc.last_decode_resident_hash() == hash);
+  RuntimeStateSnapshot st;
+  f.alloc.fill_snapshot(&st);
+  CHECK(st.decode_pool && st.decode_pool->hash != before.decode_pool->hash);
+  int seen = 0;
+  for (const auto& slot : st.decode_pool->slots)
+    if (slot.offset == at0 || slot.offset == at1) {
+      CHECK(slot.key == (slot.offset == at0 ? e1 : e0));
+      ++seen;
+    }
+  CHECK(seen == 2);
+  CHECK(st.active_weights->resident.at(e1).single_copy && !st.active_weights->resident.at(e0).single_copy);
+  CHECK(before.active_weights->resident.at(e0).single_copy);  // an earlier snapshot keeps its facts
+
+  // Moved back: the facts are the first again, and a second exchange that changes nothing reports nothing.
+  CHECK(f.alloc.exchange_residents(&swap, 1));
+  const flyx_expert_move both[] = {swap, swap};
+  const uint64_t back = f.alloc.epoch();
+  CHECK(!f.alloc.exchange_residents(both, 2) && f.alloc.epoch() == back);
+  CHECK(f.alloc.exchange_residents(&swap, 1));
+
+  const UnifiedPlan next = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE2, true, /*single_copy_expert=*/1);
+  CHECK(f.alloc.prepare(f.req(&next)).ok);
+  CHECK(f.mock.bound.at(e1).pool_offset == at0 && f.mock.bound.at(e0).pool_offset == at1);
+}
+
 // PlanAllocator::cache_ uses LRU eviction (retaining hot entries past 64 inserts and protecting active entries)
 // rather than cliff-clearing the entire cache at capacity.
 void test_compile_cache_lru_eviction() {
@@ -2006,6 +2051,7 @@ int main() {
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   test_exchange_residents();
+  test_exchange_residents_transposition();
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
   return flyx::test::finish("plan_allocator_facts_test");
