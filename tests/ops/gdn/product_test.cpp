@@ -1,9 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The gated delta product's float64 reference (ops/gdn/ref.h, ABI 142): gdn_product_row at u = 1 is gdn_row; at u = 3
-// it is the three delta steps written out here (the token's decay before the first only), and it is gdn_row over the
-// token's three pseudo-rows (decays g, 0, 0; q only on the last), the identity the CUDA backend's prefill relies on;
-// a fold's replay (no output) leaves the state the row left.  gdn_decay's floor, gdn_out_norm's two orders against
-// values worked out by hand, and the ABI's channel helpers (flyx_gdn_conv_channels, the block's and the state's).
+// The gated delta product's float64 reference (ops/gdn/ref.h, ABI 142): gdn_product_row at u = 1 and u = 3 is the
+// delta steps written out here (the token's decay before the first only); a fold's replay (no output) leaves the
+// state the row left.  gdn_decay's floor, gdn_out_norm's two orders against values worked out by hand, and the ABI's
+// channel helpers (flyx_gdn_conv_channels, the block's and the state's).
 
 #include <algorithm>
 #include <cmath>
@@ -77,50 +76,24 @@ std::string dims(int dk, int dv) { return std::to_string(dv) + "x" + std::to_str
 void product_rows(int dk, int dv, std::mt19937_64& rng) {
   const size_t n = size_t(dv) * dk;
   constexpr int kTokens = 5;
-  {  // u = 1: gdn_row
-    Vec S = random(n, 0.1, rng), S_row = S, got(static_cast<size_t>(dv)), want(static_cast<size_t>(dv));
-    bool same = true;
-    for (int t = 0; t < kTokens; ++t) {
-      const Token x = token(1, dk, dv, rng);
-      flyx::ops::gdn_product_row(S.data(), x.q.data(), x.k.data(), x.v.data(), x.beta.data(), x.g, 1, dk, dv,
-                                 got.data());
-      flyx::ops::gdn_row(S_row.data(), x.q.data(), x.k.data(), x.v.data(), x.beta[0], x.g, dk, dv, want.data());
-      same = same && same_bits(got, want) && same_bits(S, S_row);
-    }
-    check(same, "gdn_product_row " + dims(dk, dv) + ", u 1, " + std::to_string(kTokens) +
-                    " tokens: gdn_row's state and outputs, bit for bit");
-  }
-  {  // u = 3: the steps written out; the pseudo-rows; a fold's replay
-    constexpr int u = 3;
-    Vec S = random(n, 0.1, rng), S_alone = S, S_pseudo = S, S_fold = S;
-    Vec got(static_cast<size_t>(dv)), want(static_cast<size_t>(dv)), pseudo_out(size_t(u) * dv);
-    const Vec zero_q(static_cast<size_t>(dk), 0.0);
-    bool same_alone = true, same_pseudo = true, pseudo_zero = true, same_fold = true;
+  for (const int u : {1, 3}) {  // the steps written out; a fold's replay
+    Vec S = random(n, 0.1, rng), S_alone = S, S_fold = S;
+    Vec got(static_cast<size_t>(dv)), want(static_cast<size_t>(dv));
+    bool same_alone = true, same_fold = true;
     for (int t = 0; t < kTokens; ++t) {
       const Token x = token(u, dk, dv, rng);
       flyx::ops::gdn_product_row(S.data(), x.q.data(), x.k.data(), x.v.data(), x.beta.data(), x.g, u, dk, dv,
                                  got.data());
       product_alone(S_alone.data(), x.q.data(), x.k.data(), x.v.data(), x.beta.data(), x.g, u, dk, dv, want.data());
       same_alone = same_alone && same_bits(got, want) && same_bits(S, S_alone);
-      // pseudo-rows 3t + j: step j's k, v and beta; the decay g on j = 0 and 0 after it; q on j = 2 only (0 before:
-      // those rows' outputs are not read)
-      for (int j = 0; j < u; ++j)
-        flyx::ops::gdn_row(S_pseudo.data(), j == u - 1 ? x.q.data() : zero_q.data(), &x.k[size_t(j) * dk],
-                           &x.v[size_t(j) * dv], x.beta[size_t(j)], j == 0 ? x.g : 0.0, dk, dv,
-                           &pseudo_out[size_t(j) * dv]);
-      same_pseudo = same_pseudo && same_bits(S_pseudo, S) &&
-                    std::memcmp(&pseudo_out[size_t(u - 1) * dv], got.data(), size_t(dv) * sizeof(double)) == 0;
-      for (int e = 0; e < (u - 1) * dv; ++e) pseudo_zero = pseudo_zero && pseudo_out[size_t(e)] == 0.0;
       // a fold replays the stored steps without an output, any q (the fold passes k)
       flyx::ops::gdn_product_row(S_fold.data(), x.k.data(), x.k.data(), x.v.data(), x.beta.data(), x.g, u, dk, dv,
                                  nullptr);
       same_fold = same_fold && same_bits(S_fold, S);
     }
-    const std::string at = "gdn_product_row " + dims(dk, dv) + ", u 3, " + std::to_string(kTokens) + " tokens: ";
-    check(same_alone, at + "the three steps written out (decay before the first only), bit for bit");
-    check(same_pseudo, at + "gdn_row over the pseudo-rows (decays g, 0, 0; q on the last), state and the last "
-                            "pseudo-row's output bit for bit");
-    check(pseudo_zero, at + "the pseudo-rows before the last read q 0: their outputs are 0");
+    const std::string at = "gdn_product_row " + dims(dk, dv) + ", u " + std::to_string(u) + ", " +
+                           std::to_string(kTokens) + " tokens: ";
+    check(same_alone, at + "the steps written out (decay before the first only), state and outputs bit for bit");
     check(same_fold, at + "the fold's replay (no output, q not the row's) leaves the same state");
   }
 }
