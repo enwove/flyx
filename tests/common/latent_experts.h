@@ -21,8 +21,8 @@ namespace flyx::test {
 // (a body: latent RELU2 experts, a sigmoid router of FLYX_ACT_F32 with its bias on the logits, as Flash's, beside its
 // shared expert); that shared expert (a squared-ReLU MLP body, no norm after down); squared-ReLU experts on the hidden
 // rows (latent 0, normed, the bias on the scores); a SwiGLU MLP (normed, no norm after down).  Unread weights of
-// Q8_0, BF16 and F16 lead the weights (0, 1, 2), for FLYX_ACT_F32's dtype rule.  Opened (and run by
-// latent_moe_test.cpp, its data drawn there), never run as a model: no program reads them in order.
+// Q8_0, BF16 and F16 lead the weights (0, 1, 2), for FLYX_ACT_F32's dtype rule.  Opened as they are; no program
+// reads them in order (latent_moe_test.cpp runs each in a layer of its own, its data drawn there).
 struct LatentExperts : OneBlock {
   enum { kMlp, kMoe, kShared, kWide, kSwiglu, kBlocks };
   enum { kQ8Weight, kBf16Weight, kF16Weight };

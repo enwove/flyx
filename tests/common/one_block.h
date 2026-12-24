@@ -80,12 +80,16 @@ struct OneBlock {
     return b;
   }
 
-  void done() {  // every tensor made: none moves now
+  // Every tensor made: none moves now.  Called again after more tensors (a model built on another), it points the
+  // weights at the views again, keeping what was set of them, and adds the new ones.
+  void done() {
     for (size_t i = 0; i < views.size(); ++i) {
       views[i].data = data[i].data();
       views[i].nbytes = data[i].size() * sizeof(float);
     }
-    for (const flyx_tensor_view& v : views) weights.push_back(flyx_weight{&v, nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+    for (size_t i = 0; i < weights.size(); ++i) weights[i].t = &views[i];
+    for (size_t i = weights.size(); i < views.size(); ++i)
+      weights.push_back(flyx_weight{&views[i], nullptr, nullptr, FLYX_ACT_FORMAT, 0});
     desc.hidden = kHidden;
     desc.vocab = 16;
     desc.n_weights = int(weights.size());

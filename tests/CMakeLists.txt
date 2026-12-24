@@ -30,8 +30,8 @@
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
 #                        load; a session's allocation failed back to its caller; a wide residual's rules at open and
-#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one against
-#                        their composition written out (latent_moe_test.cpp, built with the backend's source)
+#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one through
+#                        the backend ABI against their composition written out (latent_moe_test.cpp)
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
 #                        tower on the backends and vs transformers (pixtral_mmproj.py writes its mmproj)
@@ -363,8 +363,10 @@ add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
 flyx_add_unit_test(cpu_ref_dsa_test backends/cpu_ref/dsa_test.cpp)
 add_dependencies(cpu_ref_dsa_test flyx-cpu_ref)
 add_test(NAME cpu_ref_dsa COMMAND cpu_ref_dsa_test)
-# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts run block by block, side rows by hand.
+# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts, each in a layer of a wide residual
+# through the backend ABI, the side rows an HC READ's.
 flyx_add_unit_test(cpu_ref_latent_moe_test backends/cpu_ref/latent_moe_test.cpp)
+add_dependencies(cpu_ref_latent_moe_test flyx-cpu_ref)
 add_test(NAME cpu_ref_latent_moe COMMAND cpu_ref_latent_moe_test)
 # ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)

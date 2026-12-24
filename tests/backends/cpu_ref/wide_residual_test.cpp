@@ -4,8 +4,8 @@
 // in bf16) gives, row by row, the logits of the forward computed here by loops of its own: the embedding's row in each
 // of three streams; per body, the READ's weighted sum of the streams RMS-normed, the SwiGLU body on it and the WRITE
 // X_s = r_s X_s + w_s x, r_s the retention's diagonal; the head's READ (no norm), then the head.  The same forward
-// reading each retention whole gives other logits, so the check tells the two apart.  The side read (has_side) needs
-// an MoE that reads the side rows, which this model has not: ops/hc's test covers its arithmetic.
+// reading each retention whole gives other logits, so the check tells the two apart.  The side read (has_side), which
+// an MoE routed from the side rows reads, runs in latent_moe_test.cpp.
 #include <algorithm>
 #include <bit>
 #include <cmath>
