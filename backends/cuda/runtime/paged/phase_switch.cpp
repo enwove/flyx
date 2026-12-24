@@ -100,6 +100,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.prefill_pool_end_bytes_ = 0;
   rt.prefill_pool_reach_bytes_ = 0;
   rt.prefill_arena_begin_ = rt.prefill_arena_end_ = 0;
+  rt.decode_ring_begin_ = rt.decode_ring_end_ = 0;
   rt.carried_prefill_bytes_ = 0;
   rt.pool_valid_va_base_ = 0;
   rt.clear_pool_valid_contents();
@@ -1678,6 +1679,8 @@ void PhaseSwitch::commit_bindings() {
       rt_.prefill_arena_begin_ = tp_.arena_end > 0 ? tp_.arena_begin : 0;
       rt_.prefill_arena_end_ = tp_.arena_end;
     }
+    rt_.decode_ring_begin_ = plan_.phase == 1u && tp_.arena_end > 0 ? tp_.arena_begin : 0;
+    rt_.decode_ring_end_ = plan_.phase == 1u ? tp_.arena_end : 0;
 
     const uintptr_t cur_va = uintptr_t(rt_.table_.stream_arena_ptr());
     if (cur_va != rt_.pool_valid_va_base_) {

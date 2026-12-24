@@ -100,7 +100,8 @@ ManifestRequest solved_request(int phase, int rows) {
 // A planner-shaped plan: embed/dense/head resident, the listed experts resident, the rest streamed; it carries its
 // manifest, request and walk as the planner's solves do.
 UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_experts, bool kv_resident,
-                      uint64_t layout_hash, bool weights_resident = true, int single_copy_expert = -1) {
+                      uint64_t layout_hash, bool weights_resident = true, int single_copy_expert = -1,
+                      bool dense_streamed = false) {
   const ManifestRequest mr = solved_request(phase, rows);
   Ids ids;
   const ResourceManifest m = tiny_manifest(mr, &ids);
@@ -117,9 +118,10 @@ UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_expe
   };
   if (weights_resident) {
     make_resident(ids.embed);
-    make_resident(ids.dense);
+    if (!dense_streamed) make_resident(ids.dense);
     make_resident(ids.head);
   }
+  if (dense_streamed) p.walk_plan.keep[size_t(ids.dense)] = Keep::streamed;
   for (int e : resident_experts) make_resident(ids.exp[e]);
   p.walk_plan.keep[size_t(ids.kv)] = kv_resident ? Keep::resident : Keep::streamed;
   p.walk_plan.keep[size_t(ids.rows)] = phase == 1 ? Keep::lent : Keep::streamed;
@@ -154,6 +156,7 @@ struct MockBackend {
   uint64_t last_device_budget_bytes = 0;
   uint64_t last_pinned_peak_bytes = 0;
   uint64_t pool_end = 0;
+  uint64_t arena_offset = 0, arena_bytes = 0;  // the last plan's stream arena
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
@@ -180,6 +183,8 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->last_device_budget_bytes = plan->device_budget_bytes;
   mock->last_pinned_peak_bytes = plan->pinned_peak_bytes;
   mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
+  mock->arena_offset = plan->stream_arena_offset;
+  mock->arena_bytes = plan->stream_arena_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
@@ -2005,6 +2010,50 @@ void test_typed_oom_classification_and_tier_reconcile() {
 
 }  // namespace
 
+// A decode plan that streams its dense layer publishes the dense ring's two slots as its stream arena, above every slot
+// it binds; the prompt after it lays its arena on the same span (no slot moves), and the decode after that binds the
+// ring there again.  A decode plan with nothing to stream publishes no arena.
+void test_decode_ring_span() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t dense_key = key_at(ids.dense);
+  const UnifiedPlan dec = make_plan(1, 1, {0, 1}, true, 0xD0A1, true, -1, /*dense_streamed=*/true);
+  const uint64_t dense_bytes = dec.manifest->objects[size_t(ids.dense)].bytes;
+  const uint64_t ring = 2 * ((dense_bytes + 255) / 256 * 256);
+  CHECK(decode_ring_bytes(*dec.manifest, dec.walk_plan, {}) == ring);
+  CHECK(f.alloc.prepare(f.req(&dec)).ok && f.mock.last_phase == 1u);
+  CHECK(f.mock.arena_bytes == ring && f.mock.arena_offset % 256 == 0);
+  uint64_t slots_end = 0;
+  for (const auto& [key, o] : f.mock.bound) {
+    if (o.pool_offset == FLYX_RES_FIXED_VA) continue;
+    CHECK(key != dense_key);
+    slots_end = std::max(slots_end, o.pool_offset + dec.manifest->objects[size_t(id_of_key(*dec.manifest, key))].bytes);
+  }
+  CHECK(slots_end > 0 && f.mock.arena_offset >= slots_end && f.mock.arena_offset < slots_end + 256);
+  const uint64_t ring_at = f.mock.arena_offset;
+  const auto decode_bound = f.mock.bound;
+
+  const UnifiedPlan pf = make_plan(0, 256, {0, 1}, true, 0xD0A2, true, -1, /*dense_streamed=*/true);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.last_phase == 0u);
+  std::printf("decode ring: %llu B at %llu; the prompt's arena %llu B at %llu\n",
+              static_cast<unsigned long long>(ring), static_cast<unsigned long long>(ring_at),
+              static_cast<unsigned long long>(f.mock.arena_bytes), static_cast<unsigned long long>(f.mock.arena_offset));
+  CHECK(f.mock.arena_offset == ring_at);
+  for (const auto& [key, o] : f.mock.bound) {
+    if (o.pool_offset == FLYX_RES_FIXED_VA) continue;
+    const auto was = decode_bound.find(key);
+    CHECK(was != decode_bound.end() && was->second.pool_offset == o.pool_offset);
+  }
+
+  CHECK(f.alloc.prepare(f.req(&dec)).ok && f.mock.last_phase == 1u);
+  CHECK(f.mock.arena_offset == ring_at && f.mock.arena_bytes == ring);
+
+  Fixture g;
+  const UnifiedPlan held = make_plan(1, 1, {0, 1}, true, 0xD0A3);
+  CHECK(decode_ring_bytes(*held.manifest, held.walk_plan, {}) == 0);
+  CHECK(g.alloc.prepare(g.req(&held)).ok && g.mock.arena_bytes == 0);
+}
+
 int main() {
   {
     Fixture f;
@@ -2054,5 +2103,6 @@ int main() {
   test_exchange_residents_transposition();
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
+  test_decode_ring_span();
   return flyx::test::finish("plan_allocator_facts_test");
 }

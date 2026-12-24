@@ -270,7 +270,8 @@ inline std::string res_layout(const flyx_res_layout* l) {
     << " va=" << l->device_pool_va_bytes << " ws=" << l->max_workspace_bytes << " held=" << l->held_peak_bytes
     << " pinned=" << l->pinned_peak_bytes << " pageable=" << l->pageable_peak_bytes
     << " reads=" << (l->file_reads ? 1 : 0) << " out=" << (l->out_object_bytes ? 1 : 0) << (l->out_vmm_cost ? 1 : 0)
-    << (l->out_active_classes_mask ? 1 : 0) << (l->out_object_host_tier ? 1 : 0) << "}";
+    << (l->out_active_classes_mask ? 1 : 0) << (l->out_object_host_tier ? 1 : 0)
+    << (l->out_object_cpu_mlp_bytes ? 1 : 0) << "}";
   return o.str();
 }
 

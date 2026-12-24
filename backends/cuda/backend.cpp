@@ -2096,6 +2096,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     }
     paged::bind_active_class_objects(m, effective.cold_splits, effective.n_cold_splits);
     m->paged->fill_live_host_tier(effective.objects, effective.n_objects, effective.out_object_host_tier);
+    paged::report_cpu_mlp_bytes(m, layout->objects, layout->n_objects, layout->out_object_cpu_mlp_bytes);
     if (layout->out_object_bytes && !probed_objects.empty()) {
       for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
     }

@@ -699,11 +699,15 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   for (const auto& o : p.manifest->objects)
     if (o.kind == ObjectKind::dense_weights && p.walk_plan.compute_target[size_t(o.id)] == FLYX_RES_COMPUTE_CPU)
       largest = std::max(largest, o.bytes - mlp_bytes);
+  std::vector<DenseCpuFit> fits;
+  if (mlp_bytes > 0)
+    for (int l = 0; l < 52; ++l) fits.push_back({l, mlp_bytes, 0.0, 6656, true, true});
+  const uint64_t ring = decode_ring_bytes(*p.manifest, p.walk_plan, fits);
   std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, ring 2 x %.0f MiB, held "
               "%.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
               what.c_str(), c.resident, c.host_read, c.streamed, c.cpu, c.pageable,
               double(p.walk_result.stream_arena_bytes) / double(kMiB), double(largest) / double(kMiB),
-              double(p.held_peak_bytes) / double(kGiB), double(p.decode_ring_bytes) / double(kMiB),
+              double(p.held_peak_bytes) / double(kGiB), double(ring) / double(kMiB),
               double(p.walk_result.host_peak_bytes) / double(kGiB), p.exec_ms);
   check(c.pageable_not_streamed == 0, what + ": no pageable copy is read in place (dense or head)");
   check(p.walk_result.host_peak_bytes <= pinned, what + ": the pinned peak fits the pinned budget");
@@ -712,14 +716,14 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   check(walk_device_need(p.walk_result) <= device && p.walk_result.held_peak_bytes == p.held_peak_bytes,
         what + ": the walk the engine admits a context with says the same device need");
   if (largest > 0) {
-    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, one
-    // allocation in pool granules.
+    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, the decode
+    // plan's span of the pool.
     const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-    check(p.decode_ring_bytes >= slots && p.decode_ring_bytes < slots + 2 * kMiB && p.held_peak_bytes >= p.decode_ring_bytes,
+    check(ring == slots && p.held_peak_bytes >= ring,
           what + ": the decode dense ring's two slots of the largest object it carries are in the device peak (" +
-              std::to_string(p.decode_ring_bytes >> 20) + " MiB)");
+              std::to_string(ring >> 20) + " MiB)");
   } else {
-    check(p.decode_ring_bytes == 0, what + ": no streamed layer nor CPU layer, no ring");
+    check(ring == 0, what + ": no streamed layer nor CPU layer, no ring");
   }
   for (const auto& o : p.manifest->objects) {
     if (o.kind != ObjectKind::head_weights && o.kind != ObjectKind::embed_weights) continue;
@@ -1376,6 +1380,50 @@ void test_graph_loss_and_pure_stream_sweep() {
   }
 }
 
+// What the decode dense ring carries of each object, and its two slots: a streamed dense object whole, a CPU-MLP
+// layer's rest (its bytes less its MLP's), nothing of a resident one, of a host-read layer without a fit, of another
+// kind or of a dense object no layer owns.
+void test_decode_ring_bytes_table() {
+  interfaces::ResourceManifest m;
+  WalkPlan wp;
+  auto add = [&](ObjectKind kind, interfaces::OwnerKind owner, int layer, uint64_t bytes, Keep keep, uint8_t target) {
+    interfaces::ResourceObject o;
+    o.id = int(m.objects.size());
+    o.kind = kind;
+    o.owner.kind = owner;
+    o.owner.index = layer;
+    o.bytes = bytes;
+    m.objects.push_back(o);
+    wp.keep.push_back(keep);
+    wp.compute_target.push_back(target);
+    return o.id;
+  };
+  using interfaces::OwnerKind;
+  const int streamed = add(ObjectKind::dense_weights, OwnerKind::layer, 0, 100 * kMiB + 7, Keep::streamed,
+                           FLYX_RES_COMPUTE_GPU);
+  const int cpu = add(ObjectKind::dense_weights, OwnerKind::layer, 1, 200 * kMiB, Keep::host_read, FLYX_RES_COMPUTE_CPU);
+  const int resident = add(ObjectKind::dense_weights, OwnerKind::layer, 2, 300 * kMiB, Keep::resident,
+                           FLYX_RES_COMPUTE_GPU);
+  const int unfit = add(ObjectKind::dense_weights, OwnerKind::layer, 3, 120 * kMiB, Keep::host_read,
+                        FLYX_RES_COMPUTE_CPU);
+  const int experts = add(ObjectKind::expert_group, OwnerKind::layer, 4, 500 * kMiB, Keep::streamed,
+                          FLYX_RES_COMPUTE_GPU);
+  const int unowned = add(ObjectKind::dense_weights, OwnerKind::model, 0, 400 * kMiB, Keep::host_read,
+                          FLYX_RES_COMPUTE_CPU);
+  std::vector<DenseCpuFit> fits(1);
+  fits[0].physical_layer = 1;
+  fits[0].mlp_bytes = 150 * kMiB;
+  auto carried = [&](int id) { return decode_ring_carried_bytes(m.objects[size_t(id)], wp, fits); };
+  check(carried(streamed) == 100 * kMiB + 7 && carried(cpu) == 50 * kMiB && carried(resident) == 0 &&
+            carried(unfit) == 0 && carried(experts) == 0 && carried(unowned) == 0,
+        "the ring carries a streamed dense object whole, a CPU-MLP layer's rest, nothing else");
+  check(decode_ring_bytes(m, wp, fits) == 2 * (100 * kMiB + 256), "two slots of the largest, in 256-byte strides");
+  wp.keep[size_t(streamed)] = Keep::resident;
+  check(decode_ring_bytes(m, wp, fits) == 2 * 50 * kMiB, "without the streamed layer: two slots of the CPU rest");
+  wp.compute_target[size_t(cpu)] = FLYX_RES_COMPUTE_GPU;
+  check(decode_ring_bytes(m, wp, fits) == 0, "nothing streamed, no MLP on the CPU: no ring");
+}
+
 int main() {
   test_prices_follow_formulas();
   test_ring_round();
@@ -1398,5 +1446,6 @@ int main() {
   test_multi_session_keeps_batched_host_read();
   test_muse_30b_mixed_cpu_streamed_overlap();
   test_graph_loss_and_pure_stream_sweep();
+  test_decode_ring_bytes_table();
   return flyx::test::finish("dense_offload_test");
 }

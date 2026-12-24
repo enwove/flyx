@@ -642,7 +642,13 @@ void Engine::rebuild_dense_cpu_fits() {
     const uint32_t c = caps[size_t(p)];
     if ((c & FLYX_COLD_CAP_DENSE_MLP_CPU) == 0) continue;
     const auto& f = blk.mlp;
-    const uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    // Once placed, the bytes its packing gives the MLP, which the decode dense ring leaves on the host
+    // (flyx_res_layout::out_object_cpu_mlp_bytes): a layer whose packing has no such span has no CPU path.
+    if (!packed_cpu_mlp_bytes_.empty()) {
+      const auto packed = packed_cpu_mlp_bytes_.find(p);
+      mlp_bytes = packed == packed_cpu_mlp_bytes_.end() ? 0 : packed->second;
+    }
     if (mlp_bytes == 0 || f.hidden <= 0 || f.inter <= 0) continue;
     plan::DenseCpuFit fit;
     fit.physical_layer = p;
@@ -976,6 +982,7 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   close_model();
   dense_cpu_fits_.clear();
+  packed_cpu_mlp_bytes_.clear();
   unified_manifest_load_ = false;
   resource_vmm_cost_.reset();
   hand_plan_.reset();
@@ -2418,17 +2425,28 @@ struct Engine::LayoutReport {
   flyx_res_vmm_cost vmm{};
   uint32_t active_classes = ~0u;
   std::vector<uint64_t> object_bytes;
+  std::vector<uint64_t> cpu_mlp_bytes;  // place_weights alone fills them
 
-  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0) {
+  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0), cpu_mlp_bytes(objects, 0) {
     layout->out_vmm_cost = &vmm;
     layout->out_active_classes_mask = &active_classes;
     layout->out_object_bytes = objects ? object_bytes.data() : nullptr;
+    layout->out_object_cpu_mlp_bytes = objects ? cpu_mlp_bytes.data() : nullptr;
   }
   LayoutReport(const LayoutReport&) = delete;
 };
 
 void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase) {
   record_backend_object_bytes(flat, report.object_bytes);
+  if (phase == 2) {
+    // The packing's own split of each layer's dense object, which rebuild_dense_cpu_fits takes for its MLP's bytes.
+    packed_cpu_mlp_bytes_.clear();
+    for (size_t i = 0; i < flat.objects.size(); ++i) {
+      const flyx_res_object& fo = flat.objects[i];
+      if (fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS && fo.owner_kind == FLYX_RES_OWNER_LAYER)
+        packed_cpu_mlp_bytes_[fo.owner_index] = report.cpu_mlp_bytes[i];
+    }
+  }
   resource_active_classes_mask_ = report.active_classes;
   active_resource_phase_ = phase;
   plan::VmmCostModel vmm;
@@ -2701,6 +2719,7 @@ exec::AllocateRequest Engine::load_allocate_request(const plan::UnifiedPlan& pla
   request.plan = &plan;
   request.work = work;
   request.include_lent_in_arena = plan.phase == 0;
+  request.dense_cpu_fits = &dense_cpu_fits_;
   if (steady_decode_budgets_) request.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
   if (plan.phase == 1 && steady_decode_budgets_) request.decode_budgets = *steady_decode_budgets_;
   request.active_classes_mask = resource_active_classes_mask_;

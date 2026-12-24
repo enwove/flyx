@@ -2619,8 +2619,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   const size_t paged_dev = m->paged_dev_bytes.load(std::memory_order_relaxed);
   const size_t ext_dev = m->external_pool_bytes();
   out->paged_device = (paged_dev > ext_dev ? (paged_dev - ext_dev) : 0) +
-                      m->pageable_stage_bytes.load(std::memory_order_relaxed) +
-                      m->dense_ring_bytes.load(std::memory_order_relaxed);
+                      m->pageable_stage_bytes.load(std::memory_order_relaxed);
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
                                   uint64_t(m->paged->transfer_engine().total_accounted_pinned_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);

@@ -34,7 +34,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
 
@@ -102,6 +104,16 @@ struct DenseRingPiece {
   bool holds_link = false;  // it reads host memory in place over the link: no copy advances beside it
 };
 double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces);
+
+// What the decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) carries of object `o` under decode walk
+// plan `wp`: a streamed dense object whole, one whose MLP the CPU computes less the MLP's bytes (`fits`, its layer's:
+// the packing's own split once placed), any other object nothing.
+uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const WalkPlan& wp,
+                                   const std::vector<DenseCpuFit>& fits);
+// The ring's two slots under `wp`, the bytes its stream arena spans: each the largest it carries, in 256-byte strides.
+// 0: the plan streams no dense object and runs no MLP on the CPU.
+uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                           const std::vector<DenseCpuFit>& fits);
 
 // The choice for a layout's overflow dense objects at `rows` rows.
 struct DenseChoiceRequest {

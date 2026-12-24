@@ -254,10 +254,11 @@ struct UnifiedPlan {
   void update_pinned_reads(KeySet& pinned) const;
   KeySet host_compute_keys;
   KeySet off_gpu_keys;
+  // The walk's device peak; a decode plan's with its dense ring in place of the walk's arena share.
   uint64_t held_peak_bytes = 0;
-  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of the largest streamed dense
-  // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
-  // does not map; 0 without one.
+  // A decode plan's dense ring as the planner prices it (dense_offload.h decode_ring_bytes: two slots of the largest
+  // streamed dense object or CPU layer's rest it carries; PlanAllocator places that size in the pool as the plan's
+  // stream arena); 0 without one.
   uint64_t decode_ring_bytes = 0;
   // A decode plan's physical layers the solve gave the expert cache, ascending: once the plan is published, the
   // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they

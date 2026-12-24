@@ -55,6 +55,7 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   areq.vmm_cost = state.vmm_cost;
   areq.held_granule_bytes = state.held_granule_bytes;
   areq.include_lent_in_arena = state.include_lent_in_arena;
+  areq.dense_cpu_fits = &ctx.dense_cpu_fits;
   areq.build_manifest = std::move(build);
   areq.budget_for_shape = ctx.budget_for_shape;
   areq.expert_cache = state.expert_cache;

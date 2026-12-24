@@ -58,6 +58,8 @@ struct AllocateRequest {
   std::optional<plan::VmmCostModel> vmm_cost;
   uint64_t held_granule_bytes = 2ull << 20;
   bool include_lent_in_arena = true;
+  // The MLPs the CPU can run (PlanRequest::dense_cpu_fits; null: none): a decode plan's dense ring is sized by them.
+  const std::vector<plan::DenseCpuFit>* dense_cpu_fits = nullptr;
   plan::BuildManifestForRequestFn build_manifest;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk

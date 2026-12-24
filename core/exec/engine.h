@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/exec/committed_sessions.h"
@@ -853,6 +854,9 @@ class Engine {
   bool expert_cache_ = false;
   std::vector<plan::RuntimeStateSnapshot::ExpertCacheLayer> expert_cache_layers_;
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
+  // Physical layer -> the bytes of its placed dense object the CPU's MLP reads in place (place_weights' report; empty
+  // before it).
+  std::unordered_map<int, uint64_t> packed_cpu_mlp_bytes_;
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
     int round_width = 0;

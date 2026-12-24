@@ -1099,8 +1099,6 @@ struct ModelAllocations {
   // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
   // when VMM is active; mirrored here for diagnostics.
   std::atomic<size_t> pageable_stage_bytes{0};
-  // Device bytes of the decode dense ring (paged/decode_dense_ring.cpp) when no DevicePool backs it (0 otherwise).
-  std::atomic<size_t> dense_ring_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};

@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 146u
+#define FLYX_BACKEND_ABI_VERSION 147u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1840,6 +1840,9 @@ typedef struct {
   flyx_res_vmm_cost* out_vmm_cost;
   uint32_t* out_active_classes_mask;
   uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+  /* place_weights only, optional (length n_objects): of a dense object whose MLP the CPU can compute, the bytes of its
+   * packing that MLP reads in place, which a decode round's dense ring leaves in host memory; 0 for any other. */
+  uint64_t* out_object_cpu_mlp_bytes;
 } flyx_res_layout;
 
 /* executable pass publication for enter_prefill and enter_decode. */
@@ -1870,6 +1873,8 @@ typedef struct {
   uint32_t n_resident_spans;
   uint32_t n_cold_splits;
   const flyx_cold_split* cold_splits;
+  /* enter_prefill: the pass's streaming arena.  enter_decode: the decode dense ring's two slots (0: the layout
+   * streams no dense layer and computes no MLP on the CPU), a span of the pool beside the decode slots. */
   uint64_t stream_arena_bytes;
   uint64_t stream_arena_offset;       /* where the arena begins in the pool; the pieces' and steps' arena offsets count
                                        * from the pool's base, so they include it */

@@ -10202,7 +10202,6 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
     auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
-    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
     flat_dec.rebind_pointers();
     place_flat(rt, flat_dec);
     publish_flat(rt, flat_dec);
@@ -10436,7 +10435,6 @@ void test_final_pass_inplace_promotion() {
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
     auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
-    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
     publish_flat(rt, flat_dec);
 
     std::vector<int> tids(5, -1);

@@ -267,4 +267,24 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   return out;
 }
 
+uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const WalkPlan& wp,
+                                   const std::vector<DenseCpuFit>& fits) {
+  const size_t id = size_t(o.id);
+  if (o.kind != interfaces::ObjectKind::dense_weights || id >= wp.keep.size()) return 0;
+  if (wp.keep[id] == Keep::streamed) return o.bytes;
+  if (wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
+      wp.compute_target[id] != FLYX_RES_COMPUTE_CPU || o.owner.kind != interfaces::OwnerKind::layer)
+    return 0;
+  for (const DenseCpuFit& f : fits)
+    if (f.physical_layer == o.owner.index) return o.bytes - std::min(o.bytes, f.mlp_bytes);
+  return 0;
+}
+
+uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                           const std::vector<DenseCpuFit>& fits) {
+  uint64_t largest = 0;
+  for (const interfaces::ResourceObject& o : m.objects) largest = std::max(largest, decode_ring_carried_bytes(o, wp, fits));
+  return 2 * ((largest + 255) / 256 * 256);
+}
+
 }  // namespace flyx::plan

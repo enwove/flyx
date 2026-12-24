@@ -2573,31 +2573,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // expert group read in place) until the exact walk fits again.
     std::unordered_map<int, DenseOffloadObject> dense_cpu_objects;  // the overflow objects whose MLP the CPU runs
     // The decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) holds a streamed dense layer, or the
-    // rest of a layer whose MLP the CPU runs, in one of two device slots (256-byte strides of the largest it carries,
-    // one allocation in the device pool's granules).  A decode plan streams no other class and keeps its workspace
-    // out of the arena, so phase 1 maps no arena: the ring takes the walk's arena share of the held peak
+    // rest of a layer whose MLP the CPU runs, in one of two device slots (decode_ring_bytes): the decode plan's stream
+    // arena, a span of the phase pool beside its slots (the plan allocator places it).  A decode plan streams no other
+    // class and keeps its workspace out of the arena, so the ring takes the walk's arena share of the held peak
     // (ceil_g(arena + packed residents) - ceil_g(packed residents), counted here as the arena less a granule: never
     // more than the walk held for it).
     const uint64_t ring_granule = std::max<uint64_t>(wopt.held_granule_bytes, 1);
-    // What the ring carries of an object: a streamed dense object whole, the rest of one whose MLP the CPU runs.
     const auto ring_carried_bytes = [&](const WalkPlan& p, const ResourceObject& o) -> uint64_t {
-      if (o.kind != ObjectKind::dense_weights) return 0;
-      const size_t id = size_t(o.id);
-      if (p.keep[id] == Keep::streamed) return o.bytes;
-      if (p.keep[id] != Keep::host_read || p.compute_target[id] != FLYX_RES_COMPUTE_CPU) return 0;
-      const auto it = dense_cpu_objects.find(o.id);
-      return it == dense_cpu_objects.end() ? 0 : o.bytes - it->second.cpu.mlp_bytes;
-    };
-    const auto decode_ring_bytes_of = [&](const WalkPlan& p) -> uint64_t {
-      uint64_t largest = 0;
-      for (const ResourceObject& o : m.objects) largest = std::max(largest, ring_carried_bytes(p, o));
-      if (largest == 0) return 0;
-      const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-      return (slots + ring_granule - 1) / ring_granule * ring_granule;
+      return decode_ring_carried_bytes(o, p, req.dense_cpu_fits);
     };
     const auto ring_device_need = [&](const WalkPlan& p, const WalkResult& r) -> uint64_t {
       const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      const uint64_t ring = decode_ring_bytes_of(p);
+      const uint64_t ring = (decode_ring_bytes(m, p, req.dense_cpu_fits) + ring_granule - 1) / ring_granule * ring_granule;
       if (ring == 0) return held;
       const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;
       const uint64_t share = arena > ring_granule ? (arena - ring_granule) / ring_granule * ring_granule : 0;
@@ -3078,7 +3065,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     cand.plan.walk_granule_bytes = wopt.held_granule_bytes;
     cand.plan.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
     if (dense_offload) {
-      cand.plan.decode_ring_bytes = decode_ring_bytes_of(wp);
+      cand.plan.decode_ring_bytes = decode_ring_bytes(m, wp, req.dense_cpu_fits);
       if (cand.plan.decode_ring_bytes > 0) {
         cand.plan.held_peak_bytes = ring_device_need(wp, wr);
         // The walk's own held peak says the same, so every walk_device_need (the engine's context check, the stage

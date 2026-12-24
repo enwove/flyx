@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 146. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 147. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -612,10 +612,16 @@ completion (`RestoreJob::report`), a pinned source in paced chunks on the tail s
 through the host's ring on the lane's own thread, so the compute thread launches layer `i` while layer `i + 1`
 copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it reaches it. Each copy follows the
 compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
-sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
-arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
-256-byte strides of the largest object it carries in pool granules, is inside `held_peak_bytes`, so the device budget
-holds it. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
+sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (a decode plan
+streams nothing else and keeps its workspace out of its arena): `decode_ring_bytes` (`core/plan/dense_offload.h`), two
+256-byte strides of the largest object it carries, is inside `held_peak_bytes`, so the device budget holds it. The
+ring's slots are the decode plan's stream arena, a span of the shared phase pool that `PlanAllocator` places above
+the decode slots, where a prompt's arena lands too when no hole between the slots is as wide: a prompt and the decode
+after it take the same mapped granules, and neither publish maps or unmaps the ring. Its first copy after a publish
+follows what that publish issued on the critical H2D and D2H lanes (an eviction reading the span, the switch's
+scratch copies). A layer whose MLP the CPU computes is priced by its packing's own split, which `place_weights`
+reports (`flyx_res_layout::out_object_cpu_mlp_bytes`): the core sizes the span from the bytes the backend's slots
+take. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
 layout that seldom drafts read it in place for less than a layer's MLP costs on the CPU, and a move off the device
 copies a weight a single-copy load held back to host memory, as it does any weight. A dense layer giving its room up
 runs its MLP on the CPU where the plan runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot

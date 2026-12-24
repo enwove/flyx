@@ -1245,15 +1245,12 @@ int drafter_expert_block(const flyx_bmodel* m) {
 void release_pageable_stage(flyx_bmodel* m) {
   if (m && m->paged_weights) {
     hold_pageable_stage(m, *m->paged_weights, 0);
-    hold_decode_dense_ring(m, *m->paged_weights, 0);
+    quiesce_decode_dense_ring(m, *m->paged_weights);
   }
 }
 
 void take_pageable_stage(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
-  // The dense ring first: a plan streaming dense weights cannot run a round without it (its allocation failing fails
-  // the publish).
-  hold_decode_dense_ring(m, *m->paged_weights, m->paged_weights->dense_ring.planned_bytes);
   const size_t want = m->paged_weights->pageable_stage_planned;
   if (want == 0) {
     hold_pageable_stage(m, *m->paged_weights, 0);
@@ -1305,7 +1302,6 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
     }
   }
   if (m->paged_weights->dense_cpu_mlp) m->paged_weights->dense_cpu_mlp->release_all();
-  m->paged_weights->dense_ring.planned_bytes = 0;
   m->paged_weights->resident_populated.clear();
   m->paged_weights->has_decode_sig = false;
   m->paged_weights->initial_high_zone_populated = false;

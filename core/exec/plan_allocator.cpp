@@ -6,6 +6,7 @@
 #include <span>
 #include <utility>
 
+#include "core/plan/dense_offload.h"
 #include "core/plan/manifest_keys.h"
 
 namespace flyx::exec {
@@ -830,13 +831,23 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
       arena_opt.decode_layout = &cur_decode_layout;
     }
-    plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
-    std::string arena_why;
-    if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
-      out.failure = PrepareFailure::rejected;
-      out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
-                  (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
-      return out;
+    plan::StreamArenaPlan arena_plan;
+    if (p.phase == 1) {
+      // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
+      // the ring's two slots, placed above its slots below, where a prompt's arena takes the same granules
+      // (prefill_arena_offset) while the decode is not bound.
+      const std::vector<plan::DenseCpuFit> no_fits;
+      const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
+      arena_plan.arena_bytes = plan::decode_ring_bytes(manifest, wp, fits);
+    } else {
+      arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+      std::string arena_why;
+      if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+        out.failure = PrepareFailure::rejected;
+        out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
+                    (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
+        return out;
+      }
     }
 
     // Build core-owned PoolLayout for this pass's resident objects.
@@ -857,10 +868,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     plan::PoolLayout active_pool_layout;
-    const uint64_t prev_end = decode_slots_taken.end_bytes;  // the decode pool's end, or its last known slot's
-    const uint64_t floor_aligned = p.phase == 0
-        ? (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1)
-        : 0;
+    // The decode pool's end (its ring's where it has one), or its last known slot's.
+    const uint64_t prev_end = decode_slots_taken.end_bytes;
+    const uint64_t floor_aligned =
+        (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
     const uint64_t packed = round_up(floor_aligned + packable_sum);
     // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
     // Keeping old offsets spends *additional* pages on holes. Only the walk's spare granules can pay for
@@ -874,11 +885,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                                      : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
     uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
     if (p.phase == 1) {
-      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved.
-      active_pool_layout = cur_decode_layout.slots.empty()
-                               ? plan::build_pool_layout(manifest, lreq)
-                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, soft_ceil, hard_ceil);
+      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
+      // goes above the slots, inside both.
+      const auto below_ring = [&](uint64_t ceil) { return ceil - std::min(ceil, floor_aligned); };
+      active_pool_layout =
+          cur_decode_layout.slots.empty()
+              ? plan::build_pool_layout(manifest, lreq)
+              : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, below_ring(soft_ceil), below_ring(hard_ceil));
       if (active_pool_layout.valid) {
+        arena_plan.move_to((active_pool_layout.end_bytes + plan::kPoolSlotAlignment - 1) &
+                           ~(plan::kPoolSlotAlignment - 1));
         active_pool_layout.dual_copy_bytes = 0;
         active_pool_layout.dual_copy_boundary = 0;
         for (plan::PoolSlotLayout& s : active_pool_layout.slots) {
@@ -973,7 +989,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
         pool->slots.push_back(
             {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
-      pool->end_bytes = active_pool_layout.end_bytes;
+      pool->end_bytes = std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes);
       pool->seal();
       compiled.decode_pool = std::move(pool);
     }
