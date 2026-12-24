@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/interfaces/options.h"
 #include "models/common/decoder_tree_model.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
@@ -356,6 +355,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   target.vocab = V;
   target.layers = n;
   target.gguf = true;
+  target.block_taps = false;  // its programs tap no layer: it drafts with its MTP layer or by lookup
 
   // The MTP layer: in the model file (nextn_predict_layers 1), or an mtp-*.gguf beside it, its block `layers`; a plain
   // pre-norm layer with its own final norm (shared_head_norm).
@@ -382,18 +382,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     require(projector < 0, what + "a second vision projector");
     projector = i;
   }
-  const DrafterSources& sources = drafters_reg_.sources();
-  if (sources.block != Drafter::kNone || sources.dspark_gguf) {
-    const Drafter beside = sources.block != Drafter::kNone ? sources.block : Drafter::kDSpark;
-    throw std::runtime_error(std::string("a ") + models::drafter_title(beside) +
-                             " drafter beside the model: nemochonk models draft with their MTP layer or by lookup");
-  }
-  // The drafters of the target's taps have no weights for this model: named, each is refused as such.
-  interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
-  if (o.speculative && interfaces::parse_drafter_mode(o.drafter, &mode))
-    require(mode == interfaces::DrafterMode::kAuto || mode == interfaces::DrafterMode::kMtp ||
-                mode == interfaces::DrafterMode::kAll || mode == interfaces::DrafterMode::kNone,
-            std::string("no weights for drafter ") + interfaces::drafter_mode_word(mode));
   if (const int sidecar = drafters_reg_.mtp_companion(); sidecar >= 0) {
     check_sidecar(c_, file, sidecar);
     if (!same_as_model(file, sidecar, "token_embd.weight") || !same_as_model(file, sidecar, "output.weight"))
@@ -402,7 +390,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(o, sources, &requested, &err, &passed_over_)) throw std::runtime_error(err);
+  if (!choose_drafters(o, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, &err))
     throw std::runtime_error(err);
 

@@ -285,12 +285,13 @@ void test_refusals(const std::string& dir) {
   refused("a sidecar beside the MTP inside",
           open(dir + "/nemochonk-nano-F32.gguf", {dir + "/mtp-nemochonk-nano-BF16.gguf"}),
           "companion file 1: the model has its MTP layer already");
-  // Drafters of the target's taps: no weights for them (the engine's --drafter dflash2 refusal).
-  for (const char* drafter : {"dflash2", "dspark", "eagle4"}) {
+  // Drafters of the target's taps: none in its files (choose_drafters' refusal of a drafter named and not there).
+  for (const auto& [drafter, title] :
+       {std::pair{"dflash2", "DFlash2"}, std::pair{"dspark", "DSpark"}, std::pair{"eagle4", "EAGLE-4"}}) {
     interfaces::ModelOptions o;
     o.drafter = drafter;
     refused(std::string("--drafter ") + drafter, open(dir + "/nemochonk-nano-F32.gguf", {}, o),
-            std::string("nemochonk: no weights for drafter ") + drafter);
+            std::string("the model file has no ") + title + " drafter");
   }
   // MXFP4 experts take the inputs --activations names (the CUDA backend runs latent squared-ReLU experts on 8-bit
   // inputs alone: tests/backends/cuda/loader_test.cpp mode_rules_refused).

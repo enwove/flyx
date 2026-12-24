@@ -1798,7 +1798,7 @@ void test_refusals(const std::vector<FileSet>& sets, const std::string& backend,
   {
     EngineOptions o = options(set, backend, fused, Mode::kMtp);
     o.drafter = "dflash2";
-    refused(o, "no weights for drafter dflash2", "--drafter dflash2");
+    refused(o, "the model file has no DFlash2 drafter", "--drafter dflash2");
   }
   // The expert paths that hand experts to the CPU, which has none for NemoChonk's: each refused, naming the one that
   // runs them.
