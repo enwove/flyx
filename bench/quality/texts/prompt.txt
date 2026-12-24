@@ -1,0 +1,140 @@
+# Architecture (as built)
+
+The full design, with its reasoning and sources, is the design document
+"flyx · 本地推理引擎架构设计". This page maps it to the code as it stands
+and lists the rules the implementation keeps.
+
+## Layers
+
+The directories follow the design's 仓库结构 ([0009](../decisions/0009-repository-layout.md));
+a directory boundary is an architecture boundary, and `tools/check_layering.py`
+(a test) enforces the include rules. Dependencies point inward: `core`
+depends on nothing outside itself and `include/`; `ops` only on `core/api`;
+`models` on `core/api` and the file reader (`core/artifact`); backends on
+`core/api` and `ops`; `apps` tie everything together.
+
+```
+include/flyx/     flyx.h (C API), backend_abi.h (engine <-> backend function table, the model as data)
+core/                plain C++, no CUDA
+  api/               model.h: what a model gives the engine (description, drafter, programs); open_model
+  artifact/          .flyx reader (header, mmap tensors)
+  plan/              programs -> plans (the backend lowers them and picks kernels); device memory budget
+  session/           Session (state, prepare: continue / roll back / restore a checkpoint), SessionPool
+  exec/              Engine (load), the generation loop, Executor (GPU thread, queue), C API
+  resources/         ResourceLedger and leases
+  spec/              SpecController (width per round), the round cost table measured at load
+  protocol/          tokenizer, Qwen3.5 chat template (tools), output parser, OpenAI / Anthropic messages
+  platform/          the only platform-specific code (dynamic libraries, time, environment)
+ops/<op>/ref.h       float64 definition of every op, one directory per op; ops/ops.h includes them all;
+                     ops/sampling/sampling.h is the token-choice definition host and device share
+models/              the model file as blocks (weights, state, typed blocks) and its programs; qwen35/, qwen3/
+backends/cpu_ref/    float64 backend (the reference the GPU is tested against)
+backends/cuda/       backend.h, blocks.h (internal types), backend.cpp (the ABI table, probe, open)
+  ops/               the kernels, one translation unit per op family; kernels.cuh declares their launchers
+  regions/           what each node runs on its block (generic and fused), plans: lower() and running them
+  runtime/           sequence state and buffers, prefill passes, rounds as CUDA graphs, token ring, rollback
+  loader/            the description bound to blocks (weights stacked for the kernels), weights onto the device
+  variants/          compiled kernel configurations; sm120/tables: per-GPU tuning tables
+apps/                flyx-cli, flyx-server (OpenAI / Anthropic HTTP)
+python/              flyx (ctypes binding), convert (HuggingFace / ModelOpt -> .flyx), reference (PyTorch)
+tests/               laid out like the sources: core/protocol, backends/cuda, apps/flyx-server; e2e (golden, real model)
+bench/               microbench (cuda_bench), ab (A/B runs), external (llama.cpp), replay (agent sessions), trace (kernel timelines)
+tools/               codegen (tuning tables -> dispatch rules), ci, layering and numerics checks, quickstart
+packaging/           release tarball, wheel, smoke test
+```
+
+Where the code differs from the design's tree:
+
+* `models` include `core/artifact` to read the file (tensors by name, the
+  config); the design's "only `core/api`" needs the reader behind an
+  interface there.
+* Directories that hold nothing yet, with what fills them
+  ([0006](../decisions/0006-design-scope.md)): `core/diag` (timing is in
+  each request's `flyx_usage`, the reason a prompt was or was not reused
+  comes from `Session::prepare` and `SessionPool`, per-node GPU time from
+  `FLYX_PROFILE=1` in the backend); the three-stage completion tickets of
+  `core/resources` (dropped: one GPU thread frees after its stream is idle);
+  pinned double-buffer upload in `backends/cuda/loader` (with 27B); kernels
+  specific to sm_120a and the separate `flyx-cuda-sm120` package in
+  `variants/sm120` (with FP8/FP4 activations, after their quality gate);
+  the relayout cache of `core/artifact` (dropped: kernels read the file's
+  layout, the binder stacks at upload).
+
+## Request path
+
+1. **Protocol.** A chat request (`core/protocol/chat_json`) becomes
+   `ChatMessage`s; `render_qwen35` produces the prompt text and the byte
+   offsets of message boundaries. Text the session has already shown keeps
+   its tokens (`Session::tokenize`); only the new tail is encoded.
+2. **Session choice.** `SessionPool` picks the resident session whose shown
+   history the prompt continues for at least half; else a free slot; else the
+   least recently used. The executor thread owns the GPU; a retry of the
+   running conversation or a closed connection cancels it.
+3. **Prepare.** The longest usable prefix: the live state; a rollback inside
+   the last rounds (fold of saved inputs); or a checkpoint at a message
+   boundary; else from the start. The reason is logged.
+4. **Prefill** in chunks cut at the last two message boundaries (checkpoints
+   taken there and at the prompt end); the last chunk samples the first token.
+5. **Rounds.** Two in flight. Each round is one CUDA graph: draft (MTP steps
+   or a DFlash2 block), verify `width + 1` rows, choose a token per row,
+   accept, commit (fold the recurrent state to the accepted rows, MTP / DFlash2
+   context). The width is chosen per round by `SpecController` from the cost
+   of each width (measured at load) and the acceptance seen so far.
+6. **Output.** Stop tokens on the GPU; stop strings on the host (text that may
+   start one is held back); the output parser splits thinking, text and tool
+   calls; what was shown becomes the session's history.
+
+## Invariants
+
+`docs/design/numerics.md` is the full contract: per kernel, its reference and
+tolerance, which paths must give the same bits, and the coding rules that
+keep them.
+
+* **Token choice is a pure function** of the logits, the parameters, the seed
+  and the position (`ops/sampling/sampling.h`): greedy, or Gumbel-max with noise keyed
+  on (seed, position, token). A draft is accepted iff it equals that choice,
+  which keeps the output distribution exact under speculation and makes
+  speculative output identical to plain output.
+* **A row's result does not depend on the other rows.** The 1..16-row GEMMs
+  split K into a fixed partition (bf16: 16 chunks; NVFP4: one partition per
+  shape) summed in order; all compiled configurations of a partition give the
+  same bits; plain decoding and verification run the same kernels.
+* **Kernels that round, the reference rounds too** (NVFP4 linears take bf16
+  activations; `flyx_ref` and `cpu_ref` round before computing in float64).
+* **Memory is leased before it is taken**: weights and workspace at load,
+  one lease per session; the backend reports exact sizes (`seq_bytes` runs
+  its allocation code in counting mode).
+
+## Program, regions, ops
+
+The design has three layers; two are separate today and the third lives
+inside the backend ([0006](../decisions/0006-design-scope.md)):
+
+* **Blocks**: `models/<arch>` turns the model file into the description a
+  backend runs (`flyx_model_desc`, ABI 6,
+  [0008](../decisions/0008-programs-from-blocks.md)): a table of weights
+  (tensors of the file), a table of per-sequence state (K/V caches, GDN
+  states, the MTP hidden ring) and typed blocks (embedding, attention, gated
+  delta net, MLP, head, the MTP and DFlash2 drafters, DFlash2 layers) with
+  their dimensions, flags (output gate, norm offsets, rotary dims) and the
+  indices of their weights, state and sub-blocks. A backend implements block
+  kinds and allocates what the state table declares; it does not know the
+  model's name, and refuses at open a block its kernels cannot run. The
+  engine reads model facts (vocabulary, the drafter, its block size) from the
+  model, not from the file.
+* **Program**: `models/<arch>` also emits a backend-neutral list of nodes
+  for prefill and for a round of each width: run a block, tap the residual
+  stream for a drafter, draft, take context, accept, commit. No `Builder` or
+  value graph in core: the node list is the graph, and `core/plan` has the
+  backend lower it once per phase and width. Core reaches the model only
+  through `core/api/model.h` (`api::open_model`, defined in `models/`).
+* **Region**: `lower()` in a backend resolves every node to its block and an
+  implementation: the generic one or the most specific registered override
+  that fits the plan's rows and the block's shapes (today: fused producers
+  that write the next GEMM's input already rounded, split for 1..16 rows and
+  bf16 for prefill, and the GDN mixer between its projections as one kernel
+  for up to 4 rows,
+  [0007](../decisions/0007-gdn-round-kernel.md); the backend option `fusion=0`
+  keeps the generic ones and a golden test runs it).
+  The resolved list is the execution plan; a round's plan is captured once
+  per session as a

@@ -1083,7 +1083,8 @@ other work on the host.
 
 The MTP never changes flyx's replies: every reply with it, in every set on both cards, is the plain reply token for
 token; llama.cpp's MTP changes some of its greedy replies. Against llama.cpp's exact path (its experts on the CPU,
-`-cmoe --no-op-offload`; `bench/quality/kld --ref-llama-cpp`, 8 texts, Flash 4), the mean KL D(llama.cpp || flyx) is
+`-cmoe --no-op-offload`; `bench/quality/kld --ref-llama-cpp` on the eight `bench/quality/texts`, Flash on
+`code_py`, `design_en`, `models_en` and `zh`), the mean KL D(llama.cpp || flyx) is
 0.0030 for Nano with every weight on the RTX PRO 6000 (the same top-1 at 97.4% of positions), 0.0031 with its experts
 in host memory on the RTX 5090 (97.1%), and 0.0031 for Flash (97.5%).
 
