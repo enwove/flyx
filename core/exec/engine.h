@@ -80,9 +80,10 @@ struct EngineOptions {
   bool speculative = true;
   // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" | "none") |
   // empty = the drafter files' drafters and the model file's MTP layer, else its block drafter (models/model.h:
-  // choose_drafters); a block drafter only where it costs the model no room on the GPU or its measured rounds pay for
-  // it, and the MTP layer beside it only where its measured rounds pay for it too (auto_level).  With several, the
-  // drafter is chosen every round.
+  // choose_drafters); on CUDA a block drafter only where it costs the model no room on the GPU and the model has no MTP
+  // layer, or where its rounds pay for it, its and the model's without it both measured; the MTP layer beside it only
+  // where its measured rounds pay for it too (auto_level); a host backend keeps every drafter nobody named.  With
+  // several, the drafter is chosen every round.
   std::string drafter;
   // The most tokens a reply takes where its request names no limit (serve --max-tokens); 0: the model file's own
   // (ModelFile::max_new_tokens), else up to the end of the context, as other servers do.
