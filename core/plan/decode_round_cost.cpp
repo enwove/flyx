@@ -85,7 +85,7 @@ double add_routed_group(RoutedReads& rr, const DecodeRoundModel& model, const Ro
     *cold = true;
   } else if (keep == Keep::host_read && wp && pageable_host_read(*wp, id)) {
     // A pageable group is copied whole once per call it is hit, then read from HBM with the hot ones.
-    const double hit = 1.0 - std::pow(1.0 - sh, double(rows) * double(top_k));
+    const double hit = group_touch_probability(sh, top_k, rows);
     const double copy_ms = model.speeds->pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
     rr.staged_ms += hit * (copy_ms + kExpertPageableLaunchMs);
     rr.hot_b += distinct;

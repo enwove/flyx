@@ -3140,8 +3140,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           } else if (kind == ObjectKind::expert_group && pageable_host_read(wp, size_t(u.object))) {
             // CUDA copies a whole slab once per hit group, then reads it from HBM. Approximate independent
             // routes before the router runs. Do not also charge mapped reads or remove this GPU work below.
-            const double routes = double(dec_rows) * std::max(w.moe_top_k, 1);
-            const double hit = 1.0 - std::pow(1.0 - std::clamp(obj_sh, 0.0, 1.0), routes);
+            const double hit = group_touch_probability(obj_sh, std::max(w.moe_top_k, 1), dec_rows);
             const double copy_ms = req.speeds->pcie_transfer_ms(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
             step_sum += hit * (copy_ms + kExpertPageableLaunchMs);
           } else if (req.speeds->dense_host_read_bytes_per_ms > 0.0 &&
