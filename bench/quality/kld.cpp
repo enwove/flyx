@@ -93,12 +93,13 @@ double percentile(std::vector<double> v, double q) {
   return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
 }
 
-// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).
+// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).  The
+// engine has vision (Engine::has_vision, which main requires of --image).
 bool image_tokens_at_own_size(const Engine& e, const interfaces::ImageInput& img, int* tokens, std::string* err) {
   const interfaces::VisionAdapter* vis = e.model().vision();
   interfaces::RgbImage rgb;
   interfaces::PreparedMedia own;
-  if (!vis || !vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
+  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
       !vis->preprocess(rgb, 0, &own, err))
     return false;
   *tokens = int(own.tokens.size());

@@ -65,8 +65,8 @@ class LlamaKldBase {
   int32_t first_token() const { return tokens_.front(); }
   // Chunk c's n_ctx tokens as the model read them: the file's, the first replaced by bos where bos >= 0.
   std::vector<int32_t> chunk_tokens(int32_t chunk, int32_t bos) const;
-  // The next record in the file's order (chunk after chunk, position after position); false at the end or on a
-  // record that is no distribution.
+  // The next record in the file's order (chunk after chunk, position after position), of a file open() took; false at
+  // the end or on a record that is no distribution.
   bool next(LlamaKldRecord* r, std::string* err);
 
  private:

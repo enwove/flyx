@@ -113,10 +113,6 @@ std::vector<int32_t> LlamaKldBase::chunk_tokens(int32_t chunk, int32_t bos) cons
 }
 
 bool LlamaKldBase::next(LlamaKldRecord* r, std::string* err) {
-  if (raw_.empty()) {
-    *err = "no llama.cpp KL base file open";
-    return false;
-  }
   const int64_t chunk = records_read_ / positions(), position = first() + records_read_ % positions();
   const std::string where = " (chunk " + std::to_string(chunk) + ", position " + std::to_string(position) + ")";
   if (records_read_ >= int64_t(n_chunk_) * positions()) {
