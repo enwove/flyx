@@ -66,6 +66,9 @@ struct DrafterReach {
   int max_drafts = 0;
   bool stretch = false;
 };
+// The round widths a drafter of this kind and reach offers (Model::draft_widths), by whether the target's verify
+// cost climbs steeply with the rows a round verifies.
+std::vector<int> drafter_widths(Drafter d, DrafterReach reach, bool verify_scales_with_width);
 
 // What a .flyx file says of its NVFP4 weights' inputs ("quant": {"activations": ...}; "" if nothing).
 std::string declared_activations(const ModelFile& file);
