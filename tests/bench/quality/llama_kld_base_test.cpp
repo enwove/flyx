@@ -2,8 +2,8 @@
 // bench/quality/llama_kld_base.{h,cpp} on files this test writes in llama.cpp's KL base layout (the header comment
 // of llama_kld_base.h): the header, the tokens and each chunk's as the model reads them, every record decoded to its
 // log-probabilities within half a code, the entries below the floor, an odd vocabulary's unused value, the comparison
-// of one position (the KL over the entries the file resolves, the same top-1, both next-token losses), and every file
-// the reader refuses rather than misread.
+// of one position (the KL over the entries above log-probability -16, the same top-1, both next-token losses), and
+// every file the reader refuses rather than misread.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -163,7 +163,7 @@ int main() {
     check(!b.next(&past, &err) && err.find("no record after its last") != std::string::npos, "no record past the last");
   }
 
-  // The KL over the entries the file resolves, against a distribution of another top-1.
+  // The KL over the entries above log-probability -16, against a distribution of another top-1.
   {
     LlamaKldBase b;
     std::string err;

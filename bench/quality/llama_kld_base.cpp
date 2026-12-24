@@ -31,7 +31,7 @@ LlamaKldPosition compare_position(const LlamaKldRecord& base, const float* log_p
     // log_prob grows with the code (scale >= 0, open() and next() check it): the largest code is the largest entry.
     if (base.codes[i] > base.codes[top_base]) top_base = i;
     const double lp = base.log_prob(i);
-    if (lp > kLlamaKldResolved) out.kl += std::exp(lp) * (lp - double(log_probs[i]));
+    if (lp > kLlamaKldCut) out.kl += std::exp(lp) * (lp - double(log_probs[i]));
   }
   out.same_top = top == top_base;
   out.nll = -double(log_probs[next]);
