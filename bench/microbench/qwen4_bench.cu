@@ -13,8 +13,10 @@
 //               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU), and
 //               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
-//               (scatter, staged in 8 bits), hc_down_silu_q8 (the stacked 260 x 8192 down | inject), hc_up_mix_q8
-//               (8192 x 256, the next input staged in 8 bits) and the three back to back.  Rows 1..16.
+//               (scatter, staged in 8 bits), hc_moe_scatter_rmsnorm (the same after a MoE: its 8 experts' rows
+//               weighted and the gated shared expert's added on the way), hc_down_silu_q8 (the stacked 260 x 8192
+//               down | inject), hc_up_mix_q8 (8192 x 256, the next input staged in 8 bits) and the three back to back.
+//               Rows 1..16.
 //   hc_prefill  a Hyper-Connection block of a prompt pass (the same shapes), unfused (the layer's path off sm_120a:
 //               hc_scatter_rmsnorm into hc_norm, gemm_q8_0_tma into the [rows][8192] gains, hc_rows) against fused
 //               (gemm_q8_0_tma_hc_mix reading hc_norm, or recomputing it from wide and inv_rms): hc_up_mix the up
@@ -36,12 +38,12 @@
 // timed by events; --reps samples (10).  Weights (and the HC blocks' activations) come from copies in turn, 128 MiB of
 // them at least, so a call reads them from DRAM as a layer visit does.  gbps: the bytes a call must move at least
 // (weights, its rows in and out) over its median; model_ms: the median times the op's calls a token or pass in the
-// model (q8_prefill: its layers; hc_decode: 80 blocks; router: 40 layers).  fnv1a: FNV-1a of the outputs of one call
-// on the first copy; bits: against the op's reference path at those rows (q8_prefill: blocks_q8, which every other
-// path must match bit for bit, but for dispatch where it takes the per-row INT8 kernel, gemm_i8_row_tma, whose weights
-// are requantized; router: route_round at <= 16 rows, route_pass beyond, which give other bits by design, numerics.md
-// K, so there `differs` says only that their experts or weights differ somewhere).  speedup_vs_pass:
-// q8_pass's median over this path's (hc_prefill: unfused's).
+// model (q8_prefill: its layers; hc_decode: 80 blocks, hc_moe_scatter_rmsnorm 40 MoE layers; router: 40 layers).
+// fnv1a: FNV-1a of the outputs of one call on the first copy; bits: against the op's reference path at those rows
+// (q8_prefill: blocks_q8, which every other path must match bit for bit, but for dispatch where it takes the per-row
+// INT8 kernel, gemm_i8_row_tma, whose weights are requantized; router: route_round at <= 16 rows, route_pass beyond,
+// which give other bits by design, numerics.md K, so there `differs` says only that their experts or weights differ
+// somewhere).  speedup_vs_pass: q8_pass's median over this path's (hc_prefill: unfused's).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -343,10 +345,12 @@ void bench_q8_prefill(const Args& a) {
 
 // ---- hc_decode ----------------------------------------------------------------------------------------------------
 
-// A HC block's buffers: its two Q8_0 matrices and its rows (sized for 16), one set of each copy.
+// A HC block's buffers: its two Q8_0 matrices and its rows (sized for 16), one set of each copy; the MoE's before it:
+// its experts' rows (down_buf, [rows][top 8][hidden]) and weights, its input, the shared expert's router and rows.
 struct HcSet {
   BlockMat down, up;  // [rank + streams][wide] (down | inject), [wide][rank]
   float *x_scat, *inject, *wide, *norm_w, *hc_norm, *act, *x_out;
+  float *down_buf, *ew, *moe_in, *shared_router, *shared_out;
 };
 // Bytes of a HC block's Q8_0 weights: 4,491,264.
 size_t hc_weight_bytes() {
@@ -354,7 +358,8 @@ size_t hc_weight_bytes() {
 }
 
 void bench_hc_decode(const Args& a) {
-  const std::vector<std::string> ops = {"hc_scatter_rmsnorm", "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block"};
+  const std::vector<std::string> ops = {"hc_scatter_rmsnorm", "hc_moe_scatter_rmsnorm", "hc_down_silu_q8",
+                                        "hc_up_mix_q8", "hc_full_block"};
   if (!a.wants_group("hc_decode", ops)) return;
   std::vector<int> rows;
   for (int r : a.rows)
@@ -362,7 +367,8 @@ void bench_hc_decode(const Args& a) {
     else std::fprintf(stderr, "qwen4 hc_decode: %d rows skipped (a round's: 1..%d)\n", r, FLYX_MAX_ROWS);
   if (rows.empty()) return;
   constexpr int most = FLYX_MAX_ROWS;
-  const size_t act_bytes = sizeof(float) * size_t(most) * (H + kStreams + kWide + kWide + kRank + H) + 4 * kWide;
+  const size_t act_bytes = sizeof(float) * size_t(most) * (H + kStreams + kWide + kWide + kRank + H) + 4 * kWide +
+                           sizeof(float) * (size_t(most) * (kTopK * H + kTopK + H + H) + H);
   const int n = copies_for(hc_weight_bytes() + act_bytes);
   for (const std::string& op : ops) {
     if (!a.wants("hc_decode", op)) continue;
@@ -379,6 +385,11 @@ void bench_hc_decode(const Args& a) {
       s.hc_norm = b.mem.floats(size_t(most) * kWide, 47u + c, -1.f, 2.f);
       s.act = b.mem.floats(size_t(most) * kRank, 53u + c, -1.f, 2.f);
       s.x_out = b.mem.zeroed<float>(size_t(most) * H);
+      s.down_buf = b.mem.floats(size_t(most) * kTopK * H, 59u + c, -1.f, 2.f);
+      s.ew = b.mem.floats(size_t(most) * kTopK, 61u + c, 0.f, 0.25f);
+      s.moe_in = b.mem.floats(size_t(most) * H, 67u + c, -1.f, 2.f);
+      s.shared_router = b.mem.floats(H, 71u + c, -0.05f, 0.1f);
+      s.shared_out = b.mem.floats(size_t(most) * H, 73u + c, -1.f, 2.f);
       sets.push_back(s);
     }
     CK(cudaDeviceSynchronize());
@@ -386,6 +397,14 @@ void bench_hc_decode(const Args& a) {
     auto scatter = [&](const HcSet& s, int R) {
       hc_scatter_rmsnorm(s.x_scat, s.inject, s.wide, nullptr, s.norm_w, 0.f, kEps, s.hc_norm, R, kStreams, H, L, true,
                          true);
+    };
+    // as a round's HC block calls it after the routed experts' down projection on this GPU: its inputs but their rows
+    // read before its wait where the GPU's own table names scatter_ahead (BackendOptions::scatter_ahead)
+    const bool inputs_ahead = gemm_tuning_scatter_ahead(own_table(b.opt));
+    auto moe_scatter = [&](const HcSet& s, int R) {
+      hc_moe_scatter_rmsnorm(s.down_buf, s.ew, kTopK, s.moe_in, s.shared_router, s.shared_out, s.inject, s.wide,
+                             nullptr, s.norm_w, 0.f, kEps, s.hc_norm, R, kStreams, H, L, true, true, nullptr,
+                             inputs_ahead);
     };
     auto down = [&](const HcSet& s, int R) {
       hc_down_silu_q8(s.down, nullptr, nullptr, nullptr, s.act, s.inject, R, kStreams, H, kRank, L);
@@ -404,12 +423,18 @@ void bench_hc_decode(const Args& a) {
       bool stage_first;
     } writes{};
     const double scat_rows = 4.0 * (H + kStreams + 2 * kWide + kWide) + kWide * (1.0 + 4.0 / 32 + 4.0 / 32);
+    // x_scat's row read as the experts' rows and weights, the MoE's input and the shared expert's row
+    const double moe_scat_rows = scat_rows - 4.0 * H + 4.0 * (kTopK * H + kTopK + 2 * H);
     const double down_rows = kWide * (1.0 + 4.0 / 32) + 4.0 * (kRank + kStreams);
     const double up_rows = 4.0 * (kRank + kWide + H) + H * (1.0 + 4.0 / 32);
     if (op == "hc_scatter_rmsnorm") {
       run = scatter;
       writes = {true, false, false, true, size_t(kWide), false};
       moved = [&](int R) { return 4.0 * kWide + R * scat_rows; };
+    } else if (op == "hc_moe_scatter_rmsnorm") {
+      run = moe_scatter;
+      writes = {true, false, false, true, size_t(kWide), false};
+      moved = [&](int R) { return 4.0 * (kWide + H) + R * moe_scat_rows; };
     } else if (op == "hc_down_silu_q8") {
       run = down;
       writes = {false, true, false, false, 0, true};
@@ -473,7 +498,7 @@ void bench_hc_decode(const Args& a) {
       r.s = time_op([&] { run(sets[at++ % sets.size()], R); }, b.st, a.reps, true);
       CK(cudaGetLastError());
       r.gbps = moved(R) / r.s.med / 1e3;
-      r.model_ms = r.s.med * kHcBlocks / 1e3;
+      r.model_ms = r.s.med * (op == "hc_moe_scatter_rmsnorm" ? kMoeLayers : kHcBlocks) / 1e3;
       r.fnv = outputs_fnv(R);
       print(r);
     }
@@ -962,6 +987,8 @@ void list_ops() {
     std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
                 s.name, s.N, s.K, s.count);
   std::printf("hc_decode  %-20s scatter + per-stream RMSNorm, staged in 8 bits, 4 x 2048\n", "hc_scatter_rmsnorm");
+  std::printf("hc_decode  %-20s the same after a MoE: 8 experts' rows weighted + the gated shared expert's\n",
+              "hc_moe_scatter_rmsnorm");
   std::printf("hc_decode  %-20s Q8_0 down | inject 260x8192 + SiLU\n", "hc_down_silu_q8");
   std::printf("hc_decode  %-20s Q8_0 up 8192x256 + sigmoid mix, next input staged in 8 bits\n", "hc_up_mix_q8");
   std::printf("hc_decode  %-20s the three back to back, x80 a token\n", "hc_full_block");
@@ -1002,9 +1029,10 @@ int flyx::bench::bench_qwen4(int argc, char** argv) {
     } else a.reps = std::max(3, std::atoi(v));
   }
   const std::vector<std::string> known = {"q8_prefill", "hc_decode", "hc_prefill", "router", "hc_scatter_rmsnorm",
-                                          "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block", "hc_up_mix", "hc_block",
-                                          "route_round", "route_pass", "route_gemm", "route_group", "route_counted",
-                                          "experts", "gate_up", "down", "chain"};
+                                          "hc_moe_scatter_rmsnorm", "hc_down_silu_q8", "hc_up_mix_q8",
+                                          "hc_full_block", "hc_up_mix", "hc_block", "route_round", "route_pass",
+                                          "route_gemm", "route_group", "route_counted", "experts", "gate_up", "down",
+                                          "chain"};
   for (const std::string& want : a.ops) {
     const bool shape = std::any_of(std::begin(kQ8Shapes), std::end(kQ8Shapes),
                                    [&](const Q8Shape& s) { return want == s.name; });
