@@ -210,6 +210,10 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
 
   WalkResult r;
   r.steps.resize(n);
+  // State the session holds in its own memory (held_by_session) is no part of any plan, whatever its Keep: the
+  // sequence's allocation keeps it at fixed addresses and seq_size prices it, so nothing here pulls, writes back, maps,
+  // packs or holds it, in a prompt's plan as in a round's.
+  const auto planned = [&](size_t id) { return !held_by_session(m.objects[id].kind, m.objects[id].owner.kind); };
   // A whole weight streamed or read in place is priced from its visits. Lent, or in a detailed walk, it takes the
   // piece path, where every live item is listed.
   const auto from_visits = [&](size_t id) {
@@ -287,6 +291,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
 
   for (const ResourceObject& o : m.objects) {
     const size_t id = size_t(o.id);
+    if (!planned(id)) continue;
     if (plan.keep[id] == Keep::resident) {
       uint64_t res_b = o.bytes;
       if (partial_state(id)) {
@@ -833,6 +838,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   std::vector<PieceUse> whole_uses;
   for (int oid = 0; oid < int(m.objects.size()); ++oid) {
     const size_t id = size_t(oid);
+    if (!planned(id)) continue;
     if (!index.whole_weight(id)) {
       for (const PieceUses& p : index.pieces(id)) process_piece({oid, p.slice}, p.uses);
       continue;
@@ -1069,7 +1075,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   };
   uint64_t packed_res_weights_bytes = 0;
   for (const auto& o : m.objects) {
-    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && planned(size_t(o.id))) {
       if (options.exclude_decode_lent_rows && lives_in_decode_seq_allocation(o.kind, o.owner.kind)) continue;
       if (is_packed_pool_weight(o)) {
         packed_res_weights_bytes = ((packed_res_weights_bytes + 255ull) & ~255ull) + o.bytes;
@@ -1181,7 +1187,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
         // Resident objects and the single transient arena are mapped once at publish (before step 0) and never
         // unmapped during the pass, so their maps are priced here, at step 0, exactly once.
         for (const auto& o : m.objects) {
-          if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+          if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && planned(size_t(o.id))) {
             // A resident is acquired once, as one contiguous range. Only lent
             // ranges below can overlap another acquisition of the same object.
             const auto count = uint32_t(ceil_granules(o.bytes, gran));
@@ -1312,7 +1318,11 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       const auto it = max_object_bytes->find(key);
       if (it != max_object_bytes->end() && it->second > max_b) max_b = it->second;
     }
-    const Keep k = (o.id >= 0 && size_t(o.id) < wp.keep.size()) ? wp.keep[size_t(o.id)] : Keep::streamed;
+    // State the session holds is lent with nothing to lend: the walk gave it no piece, and a slot or a host copy would
+    // be memory the sequence already holds.
+    const Keep k = held_by_session(o.kind, o.owner.kind) ? Keep::lent
+                   : (o.id >= 0 && size_t(o.id) < wp.keep.size()) ? wp.keep[size_t(o.id)]
+                                                                   : Keep::streamed;
     flyx_res_object fo{};
     fo.id = o.id;
     fo.kind = int32_t(o.kind);

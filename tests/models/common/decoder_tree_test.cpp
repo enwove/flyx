@@ -471,6 +471,46 @@ ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
 
 uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(rows, prefill).at(0).bytes; }
 
+// The drafter K/V a session keeps in its own memory is no piece of a prompt's plan, streamed or lent: the walk pulls,
+// writes back and packs in the arena nothing of it, so the plan is the one of its manifest without those uses.
+void check_session_drafter_kv_unplanned(const ResourceManifest& m, int caches, const std::string& drafter) {
+  const auto held = [&](int id) {
+    const ResourceObject& o = m.objects[size_t(id)];
+    return plan::held_by_session(o.kind, o.owner.kind);
+  };
+  ResourceManifest bare = m;
+  for (auto& st : bare.steps) std::erase_if(st.uses, [&](const StepUse& u) { return held(u.object); });
+  plan::WalkOptions wo;
+  wo.include_lent_in_arena = true;  // a prompt's plan packs its lent pieces in the arena
+  const plan::WalkResult rb = plan::walk(bare, plan::floor_plan(bare), wo);
+  for (const plan::Keep keep : {plan::Keep::streamed, plan::Keep::lent}) {
+    plan::WalkPlan wp = plan::floor_plan(m);
+    int n_held = 0;
+    for (const auto& o : m.objects)
+      if (held(o.id)) wp.keep[size_t(o.id)] = keep, ++n_held;
+    const plan::WalkResult r = plan::walk(m, wp, wo);
+    uint64_t moved = 0;
+    auto count = [&](const std::vector<plan::Piece>& ps) {
+      for (const auto& p : ps) moved += held(p.object) ? p.bytes : 0;
+    };
+    count(r.pull_before_first);
+    for (const auto& sw : r.steps) {
+      count(sw.pull_for_next);
+      count(sw.allocate);
+      count(sw.write_back);
+    }
+    const std::string as = keep == plan::Keep::streamed ? "streamed" : "lent";
+    check(n_held == caches && r.valid && rb.valid && moved == 0 && r.stream_arena_bytes == rb.stream_arena_bytes &&
+              r.h2d_total == rb.h2d_total && r.d2h_total == rb.d2h_total && r.held_peak_bytes == rb.held_peak_bytes,
+          drafter + ": the session's drafter K/V " + as + " in a prompt's plan: " + std::to_string(moved) +
+              " bytes of pieces, arena " + std::to_string(r.stream_arena_bytes) + " (" +
+              std::to_string(rb.stream_arena_bytes) + " without it), H2D " + std::to_string(r.h2d_total) + " (" +
+              std::to_string(rb.h2d_total) + "), D2H " + std::to_string(r.d2h_total) + " (" +
+              std::to_string(rb.d2h_total) + "), held " + std::to_string(r.held_peak_bytes) + " (" +
+              std::to_string(rb.held_peak_bytes) + ")");
+  }
+}
+
 void preorder(const ModuleNode& n, std::vector<const ModuleNode*>* out) {
   out->push_back(&n);
   for (const auto& c : n.children) preorder(c, out);
@@ -703,6 +743,7 @@ int main() {
       check(pulled[0] == header * uint64_t(context_steps) && pulled[1] == 0 && pulled[2] == 0,
             "streamed: each context step pulls the shared part, a prompt never pulls a layer's");
     }
+    check_session_drafter_kv_unplanned(m, 2, "DFlash2 (a 64-row window)");
 
     // A round reads every part, each with its own bytes; each part placed on its own: layer 0 kept on the card, the
     // others streamed, so the round pulls exactly the shared part and layer 1 and the card holds layer 0 alone.
@@ -878,6 +919,7 @@ int main() {
       if (!all_three) break;
     }
     check(all_three, "DSpark's context steps read all three parts");
+    check_session_drafter_kv_unplanned(m, 2, "DSpark (a full and a 128-row window layer)");
 
     Model both;
     make(&both, 0, true);

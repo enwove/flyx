@@ -567,7 +567,8 @@ RandomCase random_case(Rng& rng) {
   for (int i = 0; i < n_obj; ++i) {
     interfaces::ResourceObject o;
     o.kind = kinds[rng.below(9)];
-    o.owner = {interfaces::OwnerKind::layer, int(rng.below(6))};
+    const bool state = o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state;
+    o.owner = {state ? interfaces::OwnerKind::visit : interfaces::OwnerKind::layer, int(rng.below(6))};  // paged state
     o.part = i;
     o.persistent = o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state;
     // Sequence both draws explicitly so every compiler produces the same stream and recorded digest.

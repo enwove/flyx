@@ -2053,7 +2053,9 @@ int main() {
     check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
           "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
 
-    // The same manifest as a prefill: every object is paged, in both the walk and the sim.
+    // The same manifest as a prefill: the rows and the tap are paged, in both the walk and the sim; the state the
+    // session holds (the model's drafter K/V and state) is no piece of it whatever its Keep, and its flat plan lends it
+    // with nothing to lend.
     plan::WalkOptions popt = opt;
     popt.exclude_decode_lent_rows = false;
     popt.include_workspace_in_arena = true;  // as flatten packs a prefill's workspace
@@ -2062,7 +2064,35 @@ int main() {
     const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);
     check(pwr.valid && pwr.held_peak_bytes > wr.held_peak_bytes &&
               test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, g) == pwr.held_peak_bytes,
-          "a prefill plan holds the drafter K/V, state, rows and tap and still matches its sim");
+          "a prefill plan holds the rows and tap and still matches its sim");
+    plan::WalkPlan wp_streamed = wp;
+    wp_streamed.keep[size_t(dkv)] = plan::Keep::streamed;
+    wp_streamed.keep[size_t(mst)] = plan::Keep::streamed;
+    const auto swr = plan::walk(m, wp_streamed, popt);
+    const auto sflat = plan::flatten_resource_plan(m, swr, req, 1ull << 20, nullptr, &wp_streamed);
+    const auto no_piece = [&](const plan::WalkResult& w) {
+      bool none = true;
+      const auto scan = [&](const std::vector<plan::Piece>& ps) {
+        for (const auto& p : ps) none = none && p.object != dkv && p.object != mst;
+      };
+      scan(w.pull_before_first);
+      for (const auto& sw : w.steps) {
+        scan(sw.pull_for_next);
+        scan(sw.allocate);
+        scan(sw.release);
+        scan(sw.write_back);
+      }
+      for (const auto& p : w.resident_spans) none = none && p.object != dkv && p.object != mst;
+      return none;
+    };
+    check(swr.valid && no_piece(pwr) && no_piece(swr) && swr.held_peak_bytes == pwr.held_peak_bytes &&
+              swr.stream_arena_bytes == pwr.stream_arena_bytes && swr.h2d_total == pwr.h2d_total &&
+              swr.d2h_total == pwr.d2h_total,
+          "the session's drafter K/V and state, resident or streamed: no piece, arena, link bytes or held bytes");
+    check(sflat.objects[size_t(dkv)].keep == FLYX_RES_KEEP_LENT && sflat.objects[size_t(dkv)].resident == 0 &&
+              pflat.objects[size_t(dkv)].keep == FLYX_RES_KEEP_LENT && pflat.objects[size_t(dkv)].resident == 0 &&
+              sflat.objects[size_t(mst)].keep == FLYX_RES_KEEP_LENT,
+          "the flat plan lends the session's state with nothing to lend, never a resident slot");
     check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
               plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::visit) &&

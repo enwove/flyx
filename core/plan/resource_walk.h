@@ -149,10 +149,10 @@ struct WalkOptions {
   bool include_lent_in_arena = false;
   // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
-  // A decode plan: objects lives_in_decode_seq_allocation() names (row_result, feature_tap, the state the session
-  // holds) sit in the sequence's unpaged allocation (already deducted via seq_size.unpaged_device; fixed
-  // addresses for CUDA graphs, never mapped through ObjectTable), so held_peak_bytes leaves them out whatever their
-  // Keep (resident spans and lent pieces alike), as PagedRuntime::load_plan does.
+  // A decode plan: the rows and taps lives_in_decode_seq_allocation() names sit in the sequence's unpaged allocation
+  // (already deducted via seq_size.unpaged_device; fixed addresses for CUDA graphs, never mapped through ObjectTable),
+  // so held_peak_bytes leaves them out whatever their Keep (resident spans and lent pieces alike), as
+  // PagedRuntime::load_plan does.  The state the session holds (held_by_session) is no piece of any plan, in any phase.
   bool exclude_decode_lent_rows = false;
   // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
   // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
@@ -246,7 +246,8 @@ WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& pl
 
 // True for state the session keeps in its own memory in every phase, never a plane of the paged slots: kv_exact or
 // recurrent_state owned neither by a target visit nor by a drafter's paged planes (OwnerKind::drafter) -- a drafter
-// cache the session holds itself (OwnerKind::model), its other state.  The backend states the same rule
+// cache the session holds itself (OwnerKind::model), its other state.  walk() gives it no piece and no resident bytes
+// whatever its Keep, and flatten_resource_plan lends it with nothing to lend.  The backend states the same rule
 // (backends/cuda/runtime/paged/object_table.h held_by_sequence).
 bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
