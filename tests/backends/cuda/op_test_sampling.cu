@@ -498,7 +498,7 @@ void test_sample() {
         {1.f, 1.f, 0},     // pure temp (kSampleDirect)
         {0.7f, 1.f, 40},   // pure top_k
     };
-    int mismL = 0, totalL = 0, row_inv_bad = 0, sample_rows_bad = 0;
+    int mismL = 0, totalL = 0, row_inv_bad = 0, sample_rows_bad = 0, one_way_bad = 0;
     for (const auto& c : large_cfgs) {
       DevGen* G = gen_params(c.T, c.top_p, c.top_k, 424242ULL);
       choose_rows(d_big, VL, VL, RL, P, 1, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, 0);
@@ -519,6 +519,14 @@ void test_sample() {
       }
       const auto got_4 = down_i(d_out1, RL);
       for (int r = 0; r < RL; ++r) row_inv_bad += got_4[size_t(r)] != got_all[size_t(r)];
+      // A round's graph of one way (Pass::choose: its request's) chooses the bytes both ways give, 1 to 16 rows.
+      const ChooseBy by = c.T > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+      for (int n = 1; n <= RL; ++n) {
+        CK(cudaMemset(d_out1, 0xff, sizeof(int) * RL));
+        choose_rows(d_big, VL, VL, n, P, 1, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_out1, 0, nullptr, 0, by);
+        const auto got_w = down_i(d_out1, RL);
+        for (int r = 0; r < RL; ++r) one_way_bad += got_w[size_t(r)] != (r < n ? got_all[size_t(r)] : -1);
+      }
 
       flyx_gen_params g{};
       g.temperature = c.T;
@@ -604,9 +612,12 @@ void test_sample() {
       CK(cudaFree(d_sie));
       CK(cudaFree(d_oe));
     }
-    const bool okL = mismL * 50 <= totalL && row_inv_bad == 0 && sample_rows_bad == 0 && graph_bad == 0 && edge_bad == 0;
-    std::printf("  %-4s multi-CTA V=%d (%d/%d ref diff, %d row-inv, %d sample_rows, %d graph, %d tier/overflow/empty)\n",
-                okL ? "ok" : "FAIL", VL, mismL, totalL, row_inv_bad, sample_rows_bad, graph_bad, edge_bad);
+    const bool okL = mismL * 50 <= totalL && row_inv_bad == 0 && sample_rows_bad == 0 && one_way_bad == 0 &&
+                     graph_bad == 0 && edge_bad == 0;
+    std::printf("  %-4s multi-CTA V=%d (%d/%d ref diff, %d row-inv, %d sample_rows, %d one way, %d graph, "
+                "%d tier/overflow/empty)\n",
+                okL ? "ok" : "FAIL", VL, mismL, totalL, row_inv_bad, sample_rows_bad, one_way_bad, graph_bad,
+                edge_bad);
     g_fail += !okL;
     CK(cudaFree(d_big));
     CK(cudaFree(d_czL));

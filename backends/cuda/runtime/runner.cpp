@@ -2621,7 +2621,7 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
   r->prefix = hosted ? s->position / 16 * 16 : 0;
   copy_for(s, ps.strata, rows, r->prefix);
-  r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3) | (int(ps.choose) << 12));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
   if (ps.want_logprobs) r->key.second |= 1 << 11;                   // separate graph when logprobs kernels are present
   // A sequence that keeps its taps (flyx_seq::KeptTaps): the round keeps its rows', and one that drafts from the block
@@ -2662,6 +2662,9 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
   r.ps.want_logprobs = g->want_logprobs != 0;
+  // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
+  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.
+  if (r.ps.rows <= FLYX_MAX_ROWS) r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
   shape_round(&r, s);
   r.ps.v = rows_of(s);
   return r;
@@ -2683,6 +2686,7 @@ GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
+  r.ps.choose = ChooseBy::either;  // the most kernels, and the load's warm-up of both ways' (load_graph_kernels)
   if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (adaptive_graph::can_stop(s, p)) {
@@ -2745,10 +2749,11 @@ bool prewarm_round_graph(flyx_seq* s) {
     if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
       paged::sync_paged_kv_pointers(m, s, /*materialize_draft=*/false, 1);
     }
-    const flyx_gen_params greedy{};
+    flyx_gen_params like{};  // choosing as the session's last round did
+    if (s->last_choice == ChooseBy::sampled) like.temperature = 1.f;
     for (flyx_plan* p : plans) {
       if (s->has_page_exact(s->strata_phase(p->width + 1), p->width + 1)) continue;
-      RoundPass r = round_pass(p, s, &greedy);
+      RoundPass r = round_pass(p, s, &like);
       if (s->graph.count(r.key)) continue;
       const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
       const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
@@ -2771,7 +2776,7 @@ bool prewarm_round_graph(flyx_seq* s) {
         if (captured) size = graph_size(c.graph, m->graph_prices);
       }
       if (!captured) continue;
-      plan_counted(m, p, size.bytes, flips);
+      plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either);
       if (s->graph_held + size.bytes > graph_keep(*s)) return false;  // none gives way to one not run yet
       cudaGraphExec_t exec = nullptr;
       if (!instantiate(c, &exec, m)) continue;
@@ -2894,6 +2899,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
     RoundPass r = round_pass(p, s, g);
+    s->last_choice = r.ps.choose;
     const bool device_stops = r.device_stops;
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
@@ -2968,7 +2974,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       if (!captured) {
         failed = true;
       } else {
-        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips);
+        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either);
         if (!make_graph_room(s, size.bytes)) {
           s->graph_retry = s->seq_no + kGraphRecent;
           if (s->m->verbose && !s->graph_short)

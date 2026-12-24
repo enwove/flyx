@@ -751,13 +751,15 @@ struct GraphSize {
 };
 // A session's room holds a graph of every round plan lowered (graph_keep: an adaptive plan's conditional graph only
 // where the session's rounds may stop on the device, and once it is counted never both it and its drafter's plans of
-// fixed widths up to its own; two of each where the CPU workers may run cold experts' whole pairs): what a greedy
-// round of it takes on a session whose K/V are all on the GPU and read exactly (its first graph, the load's, or one
+// fixed widths up to its own; two of each where the CPU workers may run cold experts' whole pairs): what a round of
+// it takes whose head chooses either way (a greedy round's graph and a sampled one's hold one way: Pass::choose) on a
+// session whose K/V are all on the GPU and read exactly (its first graph, the load's, or one
 // captured on a session of kGraphCountCtx tokens; replaced by its next capture once a decode publish changes a paged
 // gather flag, PlanGraph::gather_flips), and what the session's other rounds of it take more, in kernel and copy
 // nodes (measured on the tiny test model's rounds, -v):
 //   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs (heads differ by a few
-//                        kernels: Qwen3-0.6B's greedy round 322, sampled with a penalty 318);
+//                        kernels: a narrow round's choice of one way, 2 or 5; a penalty, 1; relaxed acceptance's
+//                        statistics, 1);
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
@@ -786,6 +788,9 @@ struct PlanGraph {
   size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
+  // bytes are a session's round whose head chose one way (Pass::choose): its room until seq_size counts the round
+  // that chooses either way (count_round_graphs), so that no count depends on which way a session's first round chose
+  bool one_way = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
   int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
   uint64_t rounds = 0;    // the rounds sessions ran of it, each alone (plan_ran)
@@ -1818,7 +1823,8 @@ struct flyx_seq {
 
   bool graphs = true;
   bool residency_request_open = false;
-  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode).
+  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode, the
+  // head's choice).
   struct RoundGraph {
     cudaGraphExec_t exec;
     int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
@@ -1830,6 +1836,8 @@ struct flyx_seq {
     uint64_t layout_gen = 0;      // the model's layout_gen when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
+  // How its last round's head chose (greedy or sampled): the way the graphs prewarm_round_graph captures choose.
+  flyx::cuda::ChooseBy last_choice = flyx::cuda::ChooseBy::greedy;
   // Bumped where the session's history is replaced (reset_state, a rewind to before its last rounds, a whole
   // snapshot_load) after it held one: its round graphs and its batch graphs captured before are captured again at their
   // next launch where a resource plan was published or cleared since their capture (graph_restarted).  A graph
@@ -2576,6 +2584,9 @@ struct Pass {
   bool sample_last;      // prefill: head on the last row
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
+  // The head's choice: both ways (each kernel returns early where G chooses the other), or a narrow round's
+  // request's alone (greedy or sampled: its graph's key says which).
+  ChooseBy choose = ChooseBy::either;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
@@ -2923,9 +2934,10 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
-// A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
-// gather_flips as the caller read them ahead of the capture.
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
+// A captured graph's bytes as the plan's count, where the plan has none, one of fewer `flips` (the model's
+// gather_flips as the caller read them ahead of the capture), or one of a round whose head chose one way where this
+// graph's chooses either (one_way: its head chose its request's way alone, PlanGraph::one_way).
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 // The drafter block whose adaptive graph runs flat plan p's rounds on s (a chain of its drafts no wider than a counted
@@ -2987,12 +2999,14 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
 // ABI 122: 1 where s runs adaptive plan p with its stopping on the device (its conditional graph), else 0.
 int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
-// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
-// plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
+// A round of plan p on s whose head chooses either way (greedy and sampled rounds' graphs hold one of them), captured
+// as launch() would and not kept: its graph's size (graph_room).  An adaptive plan's: its conditional graph where s's
+// rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
-// Captures and instantiates the next round graph the session is likely to run (greedy; the plans the model's sessions
-// ran most first) under a ready decode layout, inside the session's budgeted graph room, so that its first decode
-// rounds launch from a graph without a capture's stall.  False: it holds them all, or takes no more.
+// Captures and instantiates the next round graph the session is likely to run (choosing as its last round did,
+// greedy before any; the plans the model's sessions ran most first) under a ready decode layout, inside the session's
+// budgeted graph room, so that its first decode rounds launch from a graph without a capture's stall.  False: it holds
+// them all, or takes no more.
 bool prewarm_round_graph(flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);

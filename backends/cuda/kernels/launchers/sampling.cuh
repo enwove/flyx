@@ -13,13 +13,17 @@ namespace flyx::cuda {
 // out[r] = argmax_v logits[r, v] (lowest index on ties).
 void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* scratch, int* iscratch,
                  cudaStream_t st);
+// Which of choose_rows' two ways a launch queues: both (each of their kernels returns early where G chooses the other
+// way: a graph that serves greedy and sampled requests alike), or the one a round's graph serves (its key says which:
+// the argmax where G->temperature <= 0, the sampling where it is above).
+enum class ChooseBy : uint8_t { either, greedy, sampled };
 // Token choice per row as defined in ops/sampling/sampling.h, with the parameters in G
 // (greedy when G->temperature <= 0).  Row r's token goes to position
 // P->position + base_add + r.  When G->mask, row 0 chooses among the tokens set
 // in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
-                 const TreeRows* tree = nullptr, int tree_from = 0);
+                 const TreeRows* tree = nullptr, int tree_from = 0, ChooseBy by = ChooseBy::either);
 // Sampling-only half of choose_rows (no-op when G->temperature <= 0; used by DSpark's full-vocab fallback path).
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,

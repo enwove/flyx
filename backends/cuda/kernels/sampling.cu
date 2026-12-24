@@ -1731,13 +1731,15 @@ void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* 
 
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
-                 const TreeRows* tree, int tree_from) {
-  // Both paths are enqueued so a captured round serves greedy and sampled
-  // requests alike; each kernel reads G and returns early when not chosen.
-  const int chunks = ceil_div(V, kArgChunk);
-  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
-  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
-  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
+                 const TreeRows* tree, int tree_from, ChooseBy by) {
+  // Each kernel reads G and returns early where it is not the way G chooses.
+  if (by != ChooseBy::sampled) {
+    const int chunks = ceil_div(V, kArgChunk);
+    k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
+    k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
+  }
+  if (by != ChooseBy::greedy)
+    launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
 }
 
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
