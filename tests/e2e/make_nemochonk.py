@@ -87,7 +87,8 @@ the tokens are others with the tower's rows in column order, and from the first 
 ("without": the prompt as a text spells it, with no image).  Its tokens are IMAGE_NEW, "without" WITHOUT_NEW.
 
 Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pre tekken-num3 and add_bos_token true
-(a raw prompt begins with <s>), over the real vocabulary's first 40 control tokens, GPT-2's bytes and merges of them.
+(a raw prompt begins with <s>), over Tekken's first 40 special tokens (tekken_tokenizer.py's SPECIALS), GPT-2's bytes
+and merges of them.
 The goldens' prompts are token ids, each beginning with <s> as a raw prompt does.
 
 bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the good file but for what it is named for
@@ -110,7 +111,7 @@ token-embd sidecar, which it loads as the engine does):
   tower's: the reference reads neither a tokenizer nor a tower.
 
 The files are made again where one is missing or the stamp is not the digest of what they are made from (this script,
-the reference, pixtral_mmproj.py, fixture_common.py, the packages' versions).
+the reference, pixtral_mmproj.py, fixture_common.py, tekken_tokenizer.py, the packages' versions).
 """
 from __future__ import annotations
 
@@ -127,6 +128,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
 from fixture_common import byte_tokens, inputs_digest  # noqa: E402
+from tekken_tokenizer import BOS, EOS, PAD, SPECIALS, UNK  # noqa: E402
 from flyx_ref import nemochonk as nc  # noqa: E402
 import pixtral_mmproj as px  # noqa: E402
 
@@ -135,16 +137,8 @@ HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
 ROUTED_SCALE = float(np.float32(3.16))  # the real models' expert_weights_scale, as its f32 key holds it
 EPS_RMS, EPS_LN = float(np.float32(1e-5)), float(np.float32(1e-6))
 PRE_TOKENIZER = "tekken-num3"  # the real files' (Mistral's Tekken), with add_bos_token true
-# the real vocabulary's first control tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
-CONTROL = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
-           "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]", "[MIDDLE]",
-           "[SUFFIX]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_CONTENT]"] + \
-          [f"<SPECIAL_{i}>" for i in range(20, 24)] + ["[AUDIO]", "[BEGIN_AUDIO]"] + \
-          [f"<SPECIAL_{i}>" for i in range(26, 32)] + \
-          ["[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "<SPECIAL_38>",
-           "<SPECIAL_39>"]
-UNK, BOS, EOS, PAD = 0, 1, 2, 11
-FIRST_TEXT = len(CONTROL)  # prompts draw from the bytes and merges
+# the vocabulary: Tekken's first special tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
+FIRST_TEXT = len(SPECIALS)  # prompts draw from the bytes and merges
 MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
 PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
 LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
@@ -337,7 +331,7 @@ def tokenizer_keys():
     space = byte_tokens()[ord(" ")]
     pairs = [(space, c) for c in letters] + [(a, b) for a in letters for b in letters]
     merges = pairs[:VOCAB - FIRST_TEXT - 256]
-    tokens = CONTROL + byte_tokens() + [a + b for a, b in merges]
+    tokens = SPECIALS + byte_tokens() + [a + b for a, b in merges]
     assert len(tokens) == VOCAB and len(set(tokens)) == VOCAB
     return [("tokenizer.ggml.model", "str", "gpt2"), ("tokenizer.ggml.pre", "str", PRE_TOKENIZER),
             ("tokenizer.ggml.merges", "str[]", [f"{a} {b}" for a, b in merges]),
@@ -933,11 +927,12 @@ def check_files(out: Path, files, cfg: nc.Config, weights):
 
 def made_from() -> str:
     """What the files are made from (their stamp): this script, the reference, the towers' pixtral_mmproj.py,
-    fixture_common.py (byte_tokens) and the packages' versions."""
+    fixture_common.py (byte_tokens), tekken_tokenizer.py (the special tokens) and the packages' versions."""
     return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers"),
                          files=(ROOT / "python" / "reference" / "flyx_ref" / "nemochonk.py",
                                 ROOT / "tests" / "e2e" / "pixtral_mmproj.py",
-                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py"))
+                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py",
+                                ROOT / "tests" / "core" / "modelfile" / "tekken_tokenizer.py"))
 
 
 def main(out: Path):

@@ -25,7 +25,8 @@ import numpy as np
 
 from fixture_common import byte_tokens, inputs_digest
 
-# Tekken's special tokens Mistral names, at their ids (its others, up to 1000, are <SPECIAL_n>)
+# Tekken's special tokens Mistral names, at their ids (its others, up to 1000, are <SPECIAL_n>); make_nemochonk.py's
+# vocabulary takes SPECIALS too
 NAMED = {0: "<unk>", 1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]",
          7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]", 10: "[IMG]", 11: "<pad>", 12: "[IMG_BREAK]",
          13: "[IMG_END]", 14: "[PREFIX]", 15: "[MIDDLE]", 16: "[SUFFIX]", 17: "[SYSTEM_PROMPT]", 18: "[/SYSTEM_PROMPT]",
