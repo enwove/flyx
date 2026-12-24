@@ -942,27 +942,40 @@ void test_layer_major_winner_against_pass_major() {
             std::to_string(p.total_cost_ms) + " < " + std::to_string(trace[0].total_ms) + " ms)");
 }
 
+// The expert cache tests' MoE: 12 layers of 64 experts, 256 MiB of them a layer.
+MoeShape expert_cache_moe() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  return sh;
+}
+
+// The expert cache tests' round: a decode round of one row at position 4,096 with host compute allowed, on a CPU that
+// beats the bus where misses are not rare and every layer's cold experts read every way (the CPU's gate|up, whole and
+// exact reads, the GPU's mapped ones).
+void expert_cache_round(MoeRig& rig) {
+  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;
+  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
+  rig.hw.cpu_cold_bit_exact_with_gpu = true;
+  rig.hw.cold_layer_caps.assign(size_t(rig.shape.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
+                                                              FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.work.allow_host_compute = true;
+}
+
 // Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
 // same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
 // already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
 // leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
 // read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
 void test_expert_cache_layout() {
-  MoeShape sh;
-  sh.layers = 12;
-  sh.experts = 64;
-  sh.expert_bytes_per_layer = 256 * kMiB;
+  const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
+  expert_cache_round(rig);
   rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
-  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;  // a CPU that beats the bus where misses are not rare
-  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
-  rig.hw.cpu_cold_bit_exact_with_gpu = true;
-  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
-                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
-  rig.req.work.rows = 1;
-  rig.req.work.pos_begin = 4096;
-  rig.req.work.is_decode_round = true;
-  rig.req.work.allow_host_compute = true;
   auto solve = [&](UnifiedPlanner& planner, bool use_cache = false) {
     UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), use_cache);
     check(p.ok, "expert cache: plan ok: " + p.error);
@@ -1133,21 +1146,10 @@ void test_expert_cache_layout() {
 // caps pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In the load's plan (tiers not fixed), a layer the tier solve
 // left a pageable cold expert has no cache either: its pinned ones go to the CPU.
 void test_expert_cache_slot_copies() {
-  MoeShape sh;
-  sh.layers = 12;
-  sh.experts = 64;
-  sh.expert_bytes_per_layer = 256 * kMiB;
+  const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
+  expert_cache_round(rig);
   rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
-  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;  // a CPU that beats the bus where misses are not rare
-  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
-  rig.hw.cpu_cold_bit_exact_with_gpu = true;
-  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
-                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
-  rig.req.work.rows = 1;
-  rig.req.work.pos_begin = 4096;
-  rig.req.work.is_decode_round = true;
-  rig.req.work.allow_host_compute = true;
   rig.req.state.expert_cache = true;
   rig.req.state.decode_experts = sh.top_k + 3;  // (few residents: a fixed set's misses go to the CPU here)
   struct Layer {
@@ -1228,26 +1230,15 @@ void test_expert_cache_slot_copies() {
 // leaves fewer residents than a round routes to has no cache (the backend seeds none on it), and its misses are priced as
 // a fixed set's (here the CPU computes them); the layers it leaves enough keep the cache.
 void test_expert_cache_beside_the_dense_ring() {
-  MoeShape sh;
-  sh.layers = 12;
-  sh.experts = 64;
-  sh.expert_bytes_per_layer = 256 * kMiB;
+  const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
+  expert_cache_round(rig);
   WeightBlock& big = rig.tree.children[1].children[0].children[0].weights[0];  // layer 0's mixer
   check(big.name == "L0 mixer dense", "dense ring: layer 0's mixer weights");
   big.bytes = 512 * kMiB;  // a ring of two such slots
   rig.req.state.budgets.device_bytes = 1950 * kMiB;
   rig.req.state.decode_streamed_weights = true;
   rig.req.state.decode_stream_all = true;
-  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;
-  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
-  rig.hw.cpu_cold_bit_exact_with_gpu = true;
-  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
-                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
-  rig.req.work.rows = 1;
-  rig.req.work.pos_begin = 4096;
-  rig.req.work.is_decode_round = true;
-  rig.req.work.allow_host_compute = true;
   rig.req.state.expert_cache = true;
   UnifiedPlanner planner;
   const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), true);
