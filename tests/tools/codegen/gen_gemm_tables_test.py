@@ -169,11 +169,18 @@ max_warps = 8
 min_blocks = 2
 """
 text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1}", "{0, 5, 6, 6, 2}", "{0, 9, 12, 8, 2}"]
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8}", "{0, 5, 6, 6, 2, 2, 6}",
+                                                   "{0, 9, 12, 8, 2, 2, 8}"]
       and "kAttentionRowsCount = 3;" in text,
-      "attention rows allow gaps and emit no rules for the inheriting SKU", err)
+      "attention rows allow gaps, take two stages and max_warps rows a block where they do not say, and emit no rules "
+      "for the inheriting SKU", err)
+with open(os.path.join(ROOT, "backends/cuda/variants/attention_rows.h"), encoding="utf-8") as f:
+    named = re.search(r"kAttentionRowsConfigs\[\] = \{(.*?)\};", f.read(), re.S)
+compiled = tuple(tuple(int(v) for v in c.split(",")) for c in re.findall(r"\{([\d, ]+)\}", named.group(1))) if named else ()
+check(compiled == gen.ATTENTION_ROWS_CONFIGS, "variants/attention_rows.h dispatches the configurations a table may name",
+      (compiled, gen.ATTENTION_ROWS_CONFIGS))
 text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
       "an empty attention table emits zero selectable rules", err)
 for before, after, error in [
     ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
@@ -181,9 +188,12 @@ for before, after, error in [
     ("[9, 12]", "[true, 12]", "row range within 1..16"),
     ("max_warps = 6", "max_warps = 4", "is not compiled"),
     ("min_blocks = 1", "min_blocks = true", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nstages = 5", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nrows_a_block = 7", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps = 8", "may take stages and rows_a_block"),
 ]:
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
-    check(err is not None and error in err, f"refused attention rows rule with {after}", err)
+    check(err is not None and error in err, f"refused attention rows rule with {after!r}", err)
 
 PREFILL_SHAPES = """
 [[rel_flash_heads]]
@@ -1450,9 +1460,14 @@ if text is not None:
           (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
-              f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
+              f"{{{sid}, 1, 4, 8, 1, 2, 8}}", f"{{{sid}, 5, 6, 6, 2, 2, 6}}", f"{{{sid}, 7, 8, 8, 2, 2, 8}}",
+              f"{{{sid}, 9, 12, 6, 2, 2, 6}}", f"{{{sid}, 13, 16, 8, 2, 2, 8}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+    s90 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
+    check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 1, 4, 8, 0, 3, 8}}", f"{{{s90}, 5, 8, 6, 2, 2, 8}}", f"{{{s90}, 9, 12, 6, 2, 2, 6}}",
+              f"{{{s90}, 13, 16, 6, 2, 2, 8}}",
+          ], "RTX 5090 emits its measured FP8 round launches")
     # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
     # lookups below are the header's, on the committed table's rows.
     def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):

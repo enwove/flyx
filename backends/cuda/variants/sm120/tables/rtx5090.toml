@@ -886,3 +886,31 @@ rules = [
   { rows = [1, 2], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 1527 r2 1526
   { rows = [3, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r4 1486 r8 1482 r12 1424 r16 1419 (vs 1413/1078/670/530)
 ]
+
+# Qwen3.8-27B's attention rounds (24 query heads over 4 K/V heads of 256 dims, FP8 K/V; kernels/attention_rows.cu): the
+# rows kernel's launch by a round's rows (warps a block at most, the blocks an SM its bounds ask, the key tiles its
+# copies keep in flight, rows a block; every one a row's bits).  `cuda_bench attnround 24 4 260000 1,2,3,...,16` (us a
+# layer's round at 260,000 keys) with FLYX_BENCH_Q8=1 (queries in e4m3, rows_attention_q=fp8) and without (binary16
+# queries), against the generic launch (FLYX_BENCH_TUNING=rtx5070); RTX 5090 32 GB, driver 595.112.13, 575 W.
+[[attention_rows]]
+rows = [1, 4]
+max_warps = 8
+min_blocks = 0
+stages = 3
+
+[[attention_rows]]
+rows = [5, 8]
+max_warps = 6
+min_blocks = 2
+rows_a_block = 8
+
+[[attention_rows]]
+rows = [9, 12]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+rows = [13, 16]
+max_warps = 6
+min_blocks = 2
+rows_a_block = 8

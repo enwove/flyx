@@ -6,6 +6,7 @@
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
+#include "backends/cuda/variants/attention_rows.h"
 
 namespace flyx::optest {
 
@@ -3997,6 +3998,74 @@ void rows_packed_tree_case(int hd, int G, int nkv, int ctx, bool fp8, int window
   for (void* p : std::initializer_list<void*>{dq, dout, d1, part, dtree, P}) CK(cudaFree(p));
 }
 
+// The rows kernel under each table in `tables` (variants/attention_rows.h: the configuration it names for a round's
+// rows, its warps, blocks an SM, copy stages and rows a block), over FP8 caches with q in binary16 and in e4m3 (on the
+// FP8 tensor cores where they sum in float32): every row of a round of 1 to 16 rows, and of a random tree of 16, the
+// bits of the default configuration's.  Three splits: tens of key tiles a block, so the copies run deep.
+void rows_configs_case(int hd, int G, int nkv, int ctx, int window, const std::vector<int>& tables, int cc) {
+  constexpr int kMost = 16;
+  const int nh = G * nkv, qw = nh * hd, total = ctx + kMost, splits = 3;
+  seed("attention rows configs", hd, G, nkv, ctx, window);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  Vec q = randv(size_t(kMost) * qw);
+  for (double& x : q) x = double(float(x));
+  TreeRows t{};
+  t.n = kMost;
+  for (int r = 1; r < kMost; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+  const RowsCache cache(total, nkv, hd, true);
+  std::vector<void*> bufs;
+  const KvRef kv = cache.up(1, total, bufs);
+  float *dq = up(q), *dout = dev<float>(size_t(kMost) * qw);
+  float* part = dev<float>(attention_partial_floats(kMost, nh, hd, splits));
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  DevParams* P = params(ctx);
+  const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(G) + " ctx " + std::to_string(ctx) +
+                          (window > 0 ? " window " + std::to_string(window) : "");
+  for (const bool q8 : {false, true}) {
+    KernelOptions o = opts(TL);
+    o.rows_mma = true;
+    o.rows_mma_from = 0;  // every row on the tensor-core kernel
+    o.rows_mma_q8 = q8;
+    o.fp8_mma = q8 && cc >= 90;  // as the backend sets it
+    o.tuning_arch = 0;           // each table as its GPU's own
+    Launch L = TL;
+    L.opt = &o;
+    // under table `tuning`: the rows of rounds of 1 to 16 rows one after another, then the tree's (no window)
+    auto rounds = [&](int tuning) {
+      o.tuning = tuning;
+      Vec got;
+      auto take = [&](int rows) {
+        const Vec r = down(dout, size_t(rows) * qw);
+        got.insert(got.end(), r.begin(), r.end());
+      };
+      for (int rows = 1; rows <= kMost; ++rows) {
+        attention_split(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0,
+                        window);
+        take(rows);
+      }
+      if (window == 0) {
+        attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, 0,
+                        dtree);
+        take(kMost);
+      }
+      return got;
+    };
+    const Vec want = rounds(-1);
+    for (const int tuning : tables)
+      expect_same_bits(std::string("rows kernel, ") + gemm_tuning_name(tuning) + "'s configurations" +
+                           (q8 ? ", q in e4m3" : "") + ": the default's bits " + tag,
+                       rounds(tuning), want);
+  }
+  for (void* p : bufs) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, dout, part, dtree, P}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 // k_attention_rows_mma with its (row, query head) pairs packed in its warps' columns, every row on it
@@ -4033,6 +4102,36 @@ void test_attention_rows_packed() {
   rows_packed_tree_case(128, 16, 2, 300, false, 0, 24);
   rows_packed_tree_case(256, 4, 2, 300, false, 0, 16);
   rows_packed_tree_case(128, 4, 2, 700, false, 200, 16);
+}
+
+// k_attention_rows_mma under each configuration a tuning table names where this build has it for this GPU
+// (rows_configs_case)
+void test_attention_rows_configs() {
+  std::printf("decode and verification attention on tensor cores, the configurations tables name\n");
+  int dev = 0, major = 0, minor = 0;
+  CK(cudaGetDevice(&dev));
+  CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int cc = major * 10 + minor;
+  std::vector<int> naming;  // the tables that name a configuration other than the default for some round
+  const std::string names = gemm_tuning_names();
+  for (size_t i = 0; i < names.size();) {
+    const size_t e = std::min(names.find(", ", i), names.size());
+    const int t = gemm_tuning_named(names.substr(i, e - i).c_str());
+    i = e + 2;
+    if (t < 0 || !gemm_tuning_compiled_for(t, cc)) continue;
+    bool named = false;
+    for (int rows = 1; rows <= 16; ++rows) named = named || !(attention_rows_config(t, rows) == kAttentionRowsDefault);
+    if (named) naming.push_back(t);
+  }
+  if (naming.empty()) {
+    std::printf("  skip no table this build has for sm_%d names a configuration of the rows kernel\n", cc);
+  } else {
+    rows_configs_case(256, 6, 4, 3000, 0, naming, cc);    // Qwen3.5's and Qwen3.8's 27B: eight rows in six warps
+    rows_configs_case(256, 8, 2, 3000, 0, naming, cc);    // Qwen4's heads: a row a warp
+    rows_configs_case(128, 4, 8, 2000, 0, naming, cc);    // two rows a warp
+    rows_configs_case(256, 6, 4, 3000, 900, naming, cc);  // a sliding window
+  }
 }
 
 }  // namespace flyx::optest

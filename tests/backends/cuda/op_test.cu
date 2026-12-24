@@ -33,6 +33,7 @@
 namespace flyx::optest {
 void test_attention_swa();
 void test_attention_rows_packed();
+void test_attention_rows_configs();
 void test_attention_flash_packed();
 void test_attention_flash_tiles();
 }  // namespace flyx::optest
@@ -199,6 +200,7 @@ void test_attention_family() {
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
   test_attention_rows_packed();
+  test_attention_rows_configs();
   test_attention_flash_packed();
   test_attention_flash_tiles();
   std::printf("strata attention\n");
@@ -455,6 +457,7 @@ int main(int argc, char** argv) {
   void (*shard_fn)() = nullptr;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
+    if (std::strcmp(argv[2], "attention_rows_configs") == 0) filtered_test = test_attention_rows_configs;
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;

@@ -33,7 +33,9 @@ gives (consecutive rules naming the same types) in place of that table's list of
 those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
-with one warp per row and no split-window state. Only the named SKU uses them.
+with one warp per row and no split-window state, and may name the key tiles'
+copy stages (stages) and the rows a block (rows_a_block): the same bits as the
+default configuration's. Only the named SKU uses them.
 [[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]], [[q5_0_pass]], [[q4_0_pass]] and
 [[iq4_nl_pass]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
@@ -354,6 +356,12 @@ MT_ROWS = (17, 64)
 # moe_q8_l1, the carveout of moe_q8_fast's kernel.
 LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64", "moe_q8_l1")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
+# The rows kernel's configurations a table may name for FP8 attention (kernels/attention_rows.cu compiles each where a
+# table's GPU runs the code): (max_warps, min_blocks, stages, rows_a_block) -- a block's warps, the blocks an SM its
+# launch bounds ask, the cp.async stages of key tiles in flight and the rows a block at most; a rule that does not say
+# takes two stages and max_warps rows.
+ATTENTION_ROWS_FIELDS = ("rows", "max_warps", "min_blocks", "stages", "rows_a_block")
+ATTENTION_ROWS_CONFIGS = ((8, 1, 2, 8), (6, 2, 2, 6), (8, 2, 2, 8), (8, 0, 3, 8), (6, 2, 2, 8))
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
 MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
@@ -907,14 +915,16 @@ def attention_rows_rules(path, table, sid):
         raise SystemExit(f"{path}: attention_rows takes an array of tables")
     rules = []
     for rule in entries:
-        if not isinstance(rule, dict) or set(rule) != {"rows", "max_warps", "min_blocks"}:
-            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks")
+        if not isinstance(rule, dict) or not {"rows", "max_warps", "min_blocks"} <= set(rule) <= set(ATTENTION_ROWS_FIELDS):
+            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks, and may take stages and "
+                             "rows_a_block")
         rows = rule["rows"]
         if not _int_pair(rows, 1, 16):
             raise SystemExit(f"{path}: attention_rows takes a row range within 1..16")
         lo, hi = rows
-        config = (rule["max_warps"], rule["min_blocks"])
-        if any(type(v) is not int for v in config) or config not in ((8, 1), (6, 2), (8, 2)):
+        config = (rule["max_warps"], rule["min_blocks"], rule.get("stages", 2),
+                  rule.get("rows_a_block", rule["max_warps"]))
+        if any(type(v) is not int for v in config) or config not in ATTENTION_ROWS_CONFIGS:
             raise SystemExit(f"{path}: attention_rows configuration {config} is not compiled")
         if any(r[1] <= hi and lo <= r[2] for r in rules):
             raise SystemExit(f"{path}: overlapping attention_rows range {rows}")
@@ -1409,8 +1419,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "kGdnRules", gdn, empty="-1, 0, 0, 0, 0, 0", count="kGdnRuleCount")
     emit_table("GdnRoundRule", "int sku, nv, round_max_rows", "kGdnRoundRules", gdn_round,
                empty="-1, 0, 0", count="kGdnRoundRuleCount")
-    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks", "kAttentionRows", attention_rows,
-               empty="-1, 0, 0, 0, 0", count="kAttentionRowsCount")
+    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks, stages, rows_a_block", "kAttentionRows",
+               attention_rows, empty="-1, 0, 0, 0, 0, 0, 0", count="kAttentionRowsCount")
     emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, splits", "kFlashGqaSplit",
                flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0")
     emit_table("BlocksDecodeOnceRule", "int sku, dtype, n, k, min_rows", "kBlocksDecodeOnce",

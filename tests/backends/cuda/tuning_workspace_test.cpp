@@ -66,15 +66,25 @@ void test_non_target_gpu_isolation() {
     check(gdn_gated_norm_row_step(sku, 12) == 1 && gdn_gated_norm_row_step(sku, 63) == 1 &&
               gdn_gated_norm_row_step(sku, 64) == 4,
           "non-target GPU gdn_gated_norm step unchanged at 12/63/64");
-    // attention_rows defaults unchanged on non-target GPUs.
-    for (int r = 1; r <= 16; ++r) {
-      const auto ar = attention_rows_config(sku, r);
-      check(ar.max_warps == 8 && ar.min_blocks == 0, "non-target GPU retains default attention_rows launch bounds");
+    // The rows kernel's default launch where a table names none (the RTX 5090's own below).
+    if (sku != s_5090) {
+      for (int r = 1; r <= 16; ++r)
+        check(attention_rows_config(sku, r) == kAttentionRowsDefault,
+              "non-target GPU retains the default attention_rows launch");
     }
     // split-KV disabled on non-target GPUs.
     check(!flash_gqa_split_has_reachable(sku, 24, 4, 256, 4096, 32784), "non-target GPU has no split-KV rules");
     check(flash_gqa_split_partial_floats(sku, 24, 4, 256, 4096, 32784) == 0,
           "non-target GPU reserves 0 split-KV partials");
+  }
+
+  // The RTX 5090's own launches of the rows kernel by a round's rows.
+  for (int r = 1; r <= 16; ++r) {
+    const AttentionRowsConfig want = r <= 4    ? AttentionRowsConfig{8, 0, 3, 8}
+                                     : r <= 8  ? AttentionRowsConfig{6, 2, 2, 8}
+                                     : r <= 12 ? AttentionRowsConfig{6, 2, 2, 6}
+                                               : AttentionRowsConfig{6, 2, 2, 8};
+    check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
 }
 
