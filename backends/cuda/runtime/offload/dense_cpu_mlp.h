@@ -23,8 +23,7 @@ enum class DenseCpuMlpLayout { in_place, panels };
 DenseCpuMlpLayout dense_cpu_mlp_layout(Q4KPanelIsa isa);
 
 // One dense MLP layer's raw block_q4_K rows (row r of a [rows, cols] matrix at r * (cols / 256) * 144 bytes), the
-// bytes the GPU streams or reads in place, and with DenseCpuMlpLayout::panels their 16-row panels.  Moved, not copied:
-// a copied Q4KPanelMatrix points into its source's storage.
+// bytes the GPU streams or reads in place, and with DenseCpuMlpLayout::panels their 16-row panels.
 struct DenseCpuMlpLayer {
   int hidden = 0;
   int inter = 0;

@@ -13,7 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
 
 #include "backends/cuda/runtime/offload/expert_store.h"
 
@@ -53,13 +53,17 @@ struct Q4KPanelMatrix {
   int cols = 0;
   int n_panels = 0;
   int n_sb = 0;
-  std::vector<uint8_t> storage;
+  std::unique_ptr<uint8_t[]> storage;
+  size_t storage_size = 0;
   Q4KPanelSB* panels = nullptr;
 
   const Q4KPanelSB* panel(int p) const { return panels + size_t(p) * size_t(n_sb); }
   size_t packed_bytes() const { return size_t(n_panels) * size_t(n_sb) * sizeof(Q4KPanelSB); }
   size_t raw_bytes() const { return size_t(rows) * size_t(n_sb) * 144; }
-  size_t storage_bytes() const { return storage.size(); }
+  size_t storage_bytes() const { return storage_size; }
+  // Room for n_panels x n_sb panels, left unwritten: whoever fills the panels touches their pages first, so a repack
+  // spread over threads takes its page faults on all of them.
+  void allocate_panels();
 };
 
 enum class Q4KPanelIsa { auto_best, scalar, avx2, avx_vnni, avx512, avx512_vnni };
