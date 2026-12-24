@@ -197,7 +197,7 @@ void test_moe_route_logit_bias() {
     };
     Vec logits = as_float(randv(size_t(R) * E, 1.5));
     Vec bias = as_float(randv(size_t(E), 1.0));  // of the logits' scale: it moves the selection
-    // Row 0: two experts in warps apart whose keys tie exactly (3.75 + 1 = 4.25 + 0.5), the lower ranked first.
+    // Row 0: two experts in warps apart whose keys tie exactly (9.75 + 1 = 10.25 + 0.5), the lower ranked first.
     const int ea = 3, eb = E > 64 ? 70 : E - 2;
     bias[size_t(ea)] = 1.0, bias[size_t(eb)] = 0.5;
     logits[size_t(ea)] = 9.75, logits[size_t(eb)] = 10.25;

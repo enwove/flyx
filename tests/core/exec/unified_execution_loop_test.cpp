@@ -4581,7 +4581,7 @@ void test_expert_moves_learnt_before_a_solve() {
   // Every layer whose experts the plan leaves off the device with a live cache: a rebalance check reads no routes
   // (Generation::unified_check_mid_decode_heat_rebalance).
   CHECK(!loop.expert_cache_takes_every_miss());
-  mock_bm.cache_layers = 64;  // (every layer the model has)
+  mock_bm.cache_layers = 3;  // (the synthetic manifest's three physical layers)
   allocator.invalidate();
   CHECK(loop.prepare_decode_launch(decode_at(12289)).ok && loop.expert_cache_takes_every_miss());
 }
