@@ -8827,6 +8827,33 @@ static void test_expert_swap_publish_reuses_the_swapped_memory() {
   rt.clear();
 }
 
+// The stage ring tests' prompt: kStageRingSteps layer steps, each reading two dense weights of kStageRingPiece bytes
+// (L<s>_p0 and L<s>_p1), staged rings of 3 and 4.5 MiB (two and three batches ahead), of a size no pool granule has.
+constexpr size_t kStageRingPiece = size_t(768) << 10;
+constexpr int kStageRingSteps = 5;
+static flyx::interfaces::ResourceManifest stage_ring_layers() {
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  for (int s = 0; s < kStageRingSteps; ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = s;
+    st.physical_layer = s;
+    for (int p = 0; p < 2; ++p) {
+      ResourceObject o;
+      o.name = st.name + "_p" + std::to_string(p);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, s};
+      o.part = p;
+      o.bytes = kStageRingPiece;
+      st.uses.push_back({m.add_object(o), 0, kStageRingPiece, Access::read, 0, 0, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+  return m;
+}
+
 // Two prompts whose stage needs differ (the second stages two batches ahead instead of three): core's walk keeps the
 // ring the first one page-locked (kept_stage_ring_bytes), so the second publish, with pinned memory at its ceiling,
 // neither frees nor page-locks a ring, and its pass stages every piece through the larger ring intact.
@@ -8840,26 +8867,7 @@ static void test_prompt_passes_keep_the_stage_ring() {
                     pinned_deltas.push_back(d);
                   },
                   /*register_audit=*/true);
-  constexpr size_t kPiece = size_t(768) << 10;  // rings of 3 and 4.5 MiB: no pool granule has their size
-  constexpr int kSteps = 5;
-  ResourceManifest m;
-  for (int s = 0; s < kSteps; ++s) {
-    ResourceStep st;
-    st.kind = StepKind::layer;
-    st.name = "L" + std::to_string(s);
-    st.visit = s;
-    st.physical_layer = s;
-    for (int p = 0; p < 2; ++p) {
-      ResourceObject o;
-      o.name = st.name + "_p" + std::to_string(p);
-      o.kind = ObjectKind::dense_weights;
-      o.owner = {OwnerKind::layer, s};
-      o.part = p;
-      o.bytes = kPiece;
-      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
-    }
-    m.steps.push_back(std::move(st));
-  }
+  ResourceManifest m = stage_ring_layers();
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
   wp.host_pageable.assign(m.objects.size(), 1);
   wp.pull_ahead = 1;
@@ -8873,28 +8881,28 @@ static void test_prompt_passes_keep_the_stage_ring() {
   auto run_pass = [&] {
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
-    for (int s = 0; s < kSteps; ++s) {
+    for (int s = 0; s < kStageRingSteps; ++s) {
       rt.executor().begin_step(size_t(s));
       for (const StepUse& u : m.steps[size_t(s)].uses) {
         const uint8_t* dptr = rt.objects().current_device_ptr(rt.find_object_by_key(m.objects[size_t(u.object)].key));
         uint32_t first_w = 0, last_w = 0;
         CK(cudaMemcpyAsync(&first_w, dptr, 4, cudaMemcpyDeviceToHost, compute));
-        CK(cudaMemcpyAsync(&last_w, dptr + kPiece - 4, 4, cudaMemcpyDeviceToHost, compute));
+        CK(cudaMemcpyAsync(&last_w, dptr + kStageRingPiece - 4, 4, cudaMemcpyDeviceToHost, compute));
         CK(cudaStreamSynchronize(compute));
         const uint32_t tag = 0x52000000u + uint32_t(u.object) * 0x10000u;
-        EXPECT(first_w == tag && last_w == tag + uint32_t(kPiece / 4 - 1));
+        EXPECT(first_w == tag && last_w == tag + uint32_t(kStageRingPiece / 4 - 1));
       }
       rt.executor().end_step(size_t(s));
     }
     rt.executor().finish_pass();
-    EXPECT(rt.executor().stats().stage_bytes == m.objects.size() * kPiece);
+    EXPECT(rt.executor().stats().stage_bytes == m.objects.size() * kStageRingPiece);
   };
 
   // The first prompt stages three batches ahead: a 4.5 MiB ring, page-locked once.
   flyx::plan::WalkPlan first = wp;
   first.stage_ahead = 2;
   const auto wr1 = flyx::plan::walk(m, first);
-  EXPECT(wr1.valid && wr1.stage_ring_bytes == 6 * kPiece);
+  EXPECT(wr1.valid && wr1.stage_ring_bytes == 6 * kStageRingPiece);
   const auto arena1 = flyx::plan::plan_stream_arena(m, first, wr1);
   ManifestRequest req;
   req.rows = 1;
@@ -8903,13 +8911,13 @@ static void test_prompt_passes_keep_the_stage_ring() {
   publish_flat(rt, flat1);
   for (size_t i = 0; i < m.objects.size(); ++i) {
     const int tid = rt.find_object_by_key(m.objects[i].key);
-    rt.objects().ensure_host_backing(tid, kPiece, HostTier::pageable);
+    rt.objects().ensure_host_backing(tid, kStageRingPiece, HostTier::pageable);
     uint8_t* buf = rt.objects().get(tid).host_ptr();
-    for (size_t off = 0; off < kPiece; off += 4) {
+    for (size_t off = 0; off < kStageRingPiece; off += 4) {
       const uint32_t v = 0x52000000u + uint32_t(i) * 0x10000u + uint32_t(off / 4);
       std::memcpy(buf + off, &v, 4);
     }
-    rt.objects().add_host_valid_range(tid, 0, kPiece);
+    rt.objects().add_host_valid_range(tid, 0, kStageRingPiece);
   }
   run_pass();
   const size_t ring = rt.executor().stage_ring_bytes();
@@ -8919,7 +8927,7 @@ static void test_prompt_passes_keep_the_stage_ring() {
   // The second stages two batches ahead: it needs 3 MiB, and the walk keeps the held 4.5 MiB ring.
   flyx::plan::WalkPlan second = wp;
   second.stage_ahead = 1;
-  EXPECT(flyx::plan::walk(m, second).stage_ring_bytes == 4 * kPiece);
+  EXPECT(flyx::plan::walk(m, second).stage_ring_bytes == 4 * kStageRingPiece);
   flyx::plan::WalkOptions held;
   held.stage_ring_floor_bytes = ring;
   const auto wr2 = flyx::plan::walk(m, second, held);
@@ -8944,32 +8952,13 @@ static void test_prompt_passes_keep_the_stage_ring() {
 static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
   using namespace flyx::interfaces;
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
-  constexpr size_t kPiece = size_t(768) << 10;
-  constexpr int kSteps = 5;
-  ResourceManifest m;
-  for (int s = 0; s < kSteps; ++s) {
-    ResourceStep st;
-    st.kind = StepKind::layer;
-    st.name = "L" + std::to_string(s);
-    st.visit = s;
-    st.physical_layer = s;
-    for (int p = 0; p < 2; ++p) {
-      ResourceObject o;
-      o.name = st.name + "_p" + std::to_string(p);
-      o.kind = ObjectKind::dense_weights;
-      o.owner = {OwnerKind::layer, s};
-      o.part = p;
-      o.bytes = kPiece;
-      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
-    }
-    m.steps.push_back(std::move(st));
-  }
+  ResourceManifest m = stage_ring_layers();
   flyx::plan::WalkPlan prompt = flyx::plan::floor_plan(m);
   prompt.host_pageable.assign(m.objects.size(), 1);
   prompt.pull_ahead = 1;
   prompt.stage_ahead = 2;
   const auto wr = flyx::plan::walk(m, prompt);
-  EXPECT(wr.valid && wr.stage_ring_bytes == 6 * kPiece);
+  EXPECT(wr.valid && wr.stage_ring_bytes == 6 * kStageRingPiece);
   const auto arena = flyx::plan::plan_stream_arena(m, prompt, wr);
   ManifestRequest req;
   req.rows = 1;
