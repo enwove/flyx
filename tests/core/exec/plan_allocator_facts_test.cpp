@@ -157,6 +157,7 @@ struct MockBackend {
   uint64_t last_pinned_peak_bytes = 0;
   uint64_t pool_end = 0;
   uint64_t arena_offset = 0, arena_bytes = 0;  // the last plan's stream arena
+  uint32_t round_graphs = 0;                     // the last plan's (flyx_res_pass_plan::round_graphs)
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
@@ -185,6 +186,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
   mock->arena_offset = plan->stream_arena_offset;
   mock->arena_bytes = plan->stream_arena_bytes;
+  mock->round_graphs = plan->round_graphs;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
@@ -2054,6 +2056,30 @@ void test_decode_ring_span() {
   CHECK(g.alloc.prepare(g.req(&held)).ok && g.mock.arena_bytes == 0);
 }
 
+// A decode plan publishes the round graphs its rounds may capture (plan::round_graph_bits) and tells the observer once
+// it is bound, with the graph room its weights took, which its device limit adds: the backend admits the pool the
+// planner lent it.
+void test_decode_round_graphs_published() {
+  Fixture f;
+  std::vector<std::pair<uint32_t, uint64_t>> bound;
+  f.alloc.set_on_decode_bound([&](uint32_t bits, uint64_t lent) { bound.emplace_back(bits, lent); });
+  const UnifiedPlan held = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD0B1);
+  CHECK(f.alloc.prepare(f.req(&held)).ok && f.mock.round_graphs == round_graph_bits(held) &&
+        (f.mock.round_graphs & FLYX_ROUND_GRAPHS_OWN) != 0);
+  CHECK(bound.size() == 1 && bound[0].first == f.mock.round_graphs && bound[0].second == 0);
+  UnifiedPlan streamed = make_plan(1, 1, {0, 1}, true, 0xD0B2, true, -1, /*dense_streamed=*/true);
+  streamed.lent_graph_bytes = 4 * kMiB;
+  AllocateRequest r = f.req(&streamed);
+  r.device_budget_ceiling_bytes = need_device(streamed.walk_result);
+  CHECK(f.alloc.prepare(r).ok && f.mock.round_graphs == 0);
+  CHECK(f.mock.last_device_budget_bytes == r.device_budget_ceiling_bytes + 4 * kMiB);
+  CHECK(bound.size() == 2 && bound[1].first == 0 && bound[1].second == 4 * kMiB);
+  const auto again = f.alloc.prepare(r);
+  CHECK(again.ok && again.already_active && bound.size() == 2);
+  const UnifiedPlan pf = make_plan(0, 256, {0, 1}, true, 0xD0B3);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.round_graphs == 0 && bound.size() == 2);
+}
+
 int main() {
   {
     Fixture f;
@@ -2104,5 +2130,6 @@ int main() {
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
   test_decode_ring_span();
+  test_decode_round_graphs_published();
   return flyx::test::finish("plan_allocator_facts_test");
 }

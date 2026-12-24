@@ -644,7 +644,7 @@ bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecut
   const interfaces::ManifestRequest mr = manifest_request(req, p);
   const CompileKey ckey = make_key(req, p, mr, /*carried_prefill_bytes=*/0);
   const uint64_t budget = device_limit(0, req.device_budget_ceiling_bytes);
-  const uint64_t limit = with_room(budget, decode_pool_fragment_bytes_);
+  const uint64_t limit = with_room(budget, decode_pool_fragment_bytes_ + p.lent_graph_bytes);
   uint64_t matched_layout_hash = 0;
   if (!matches_active(ckey, limit, &matched_layout_hash)) return false;
   ++fast_path_skips_;
@@ -688,8 +688,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // steady decode budget leaves that room out (Engine::prefill_budgets), so an expert swap that places incoming experts
   // in it, rather than moving the slots that stay, is still a layout that fits, and is neither refused below nor
   // repacked. The same room is added to the budget published to the backend, so the backend admits what the layout
-  // took.
-  const uint64_t room = p.phase == 1 ? decode_pool_fragment_bytes_ : 0;
+  // took.  So may the sessions' graph room the planner lent a decode layout whose rounds capture no graphs of it.
+  const uint64_t room = p.phase == 1 ? decode_pool_fragment_bytes_ + p.lent_graph_bytes : 0;
   const uint64_t limit = with_room(budget, room);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
@@ -1337,6 +1337,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   active_weights_ = std::move(next_weights);
   ++epoch_;
   guard.committed = true;
+  if (p.phase == 1 && on_decode_bound_) on_decode_bound_(cplan.round_graphs, p.lent_graph_bytes);
   out.out_active_classes_mask = out_mask;
   out.ok = true;
   return out;

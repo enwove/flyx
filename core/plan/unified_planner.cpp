@@ -206,10 +206,13 @@ ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
   return decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), indexed);
 }
 
-// Whether a decode walk fits the budgets `req` holds a decode layout to (its decode budgets, else its budgets).
-bool fits_decode_budgets(const WalkResult& wr, const PlanRequest& req) {
+// Whether decode layout `d`'s walk fits the budgets `req` holds a decode layout to (its decode budgets, else its
+// budgets), the device's with the graph room it was lent as far as the sessions' room still lends it.
+bool fits_decode_budgets(const UnifiedPlan& d, const PlanRequest& req) {
   const auto b = req.state.decode_budgets.value_or(req.state.budgets);
-  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes) && b.pinned_cap().holds(wr.host_peak_bytes) &&
+  const auto& wr = d.walk_result;
+  const uint64_t lent = std::min(d.lent_graph_bytes, req.state.graph_room.lent(round_graph_bits(d)));
+  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes + lent) && b.pinned_cap().holds(wr.host_peak_bytes) &&
          !(b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes);
 }
 
@@ -918,6 +921,10 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_experts)));
   h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
+  h = fnv1a_mix(h, k.graph_own);
+  h = fnv1a_mix(h, k.graph_batch);
+  h = fnv1a_mix(h, k.graph_own_taken);
+  h = fnv1a_mix(h, k.graph_batch_taken);
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
@@ -1025,9 +1032,17 @@ bool holds_every_layer(const UnifiedPlan& plan) {
 }
 
 bool rounds_share_launch(const UnifiedPlan& plan) {
-  if (!plan.ok || !plan.host_compute_keys.empty() || plan.walk_result.pageable_stage_bytes > 0) return false;
-  return std::none_of(plan.walk_plan.keep.begin(), plan.walk_plan.keep.end(),
-                      [](Keep k) { return k == Keep::streamed; });
+  return plan.ok && rounds_share_launch(plan.walk_plan, plan.walk_result);
+}
+
+uint32_t round_graph_bits(const UnifiedPlan& plan) {
+  return plan.ok && plan.manifest ? round_graph_bits(*plan.manifest, plan.walk_plan, plan.walk_result) : 0u;
+}
+
+uint64_t RuntimeStateSnapshot::GraphRoom::lent(uint32_t round_graphs) const {
+  const auto left = [](uint64_t room, uint64_t taken) { return room > taken ? room - taken : 0; };
+  return ((round_graphs & FLYX_ROUND_GRAPHS_OWN) ? 0 : left(own, own_taken)) +
+         ((round_graphs & FLYX_ROUND_GRAPHS_BATCH) ? 0 : left(batch, batch_taken));
 }
 
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
@@ -1118,6 +1133,10 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
+  ckey.graph_own = req.state.graph_room.own;
+  ckey.graph_batch = req.state.graph_room.batch;
+  ckey.graph_own_taken = req.state.graph_room.own_taken;
+  ckey.graph_batch_taken = req.state.graph_room.batch_taken;
   {
     uint64_t h = req.dense_cpu_fits.empty() ? 0 : 14695981039346656037ull;
     for (const DenseCpuFit& f : req.dense_cpu_fits) {
@@ -1176,7 +1195,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
   mr.session_id = last_decode_->manifest_req.session_id;
   if (!same_manifest_request(mr, last_decode_->manifest_req) || (!same_session && !anchor.canonical_sessions))
     return {};
-  if (!fits_decode_budgets(last_decode_->walk_result, req)) return {};
+  if (!fits_decode_budgets(*last_decode_, req)) return {};
   return last_decode_;
 }
 
@@ -1223,7 +1242,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::join_bound_decode(const PlanR
   const auto target = session_manifest(req, mr, slot, &kept, &canonical);
   if (!target || !canonical || !target->refusal.empty()) return {};
   UnifiedPlan walked = decode_layout_for_session(from, target, mr, req.state);
-  if (!walked.ok || !fits_decode_budgets(walked.walk_result, req)) return {};
+  if (!walked.ok || !fits_decode_budgets(walked, req)) return {};
   // A session whose bound walk is this one already publishes nothing.
   if (!prompt_reads_layout(walked, req, req.state.active_layout_hash == walked.layout_hash ? 0 : 1)) return {};
   auto plan = std::make_shared<const UnifiedPlan>(std::move(walked));
@@ -3272,28 +3291,33 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // grows (the most any solve asked), each solve packs less, and a candidate whose pool fits but not with its stage
   // after the last is refused rather than admitted past the budget.  A pool past the budget on its own is the solve's
   // as before (the stage does not decide it); nothing changes for a plan with no pageable group or no device limit.
-  auto solve_staged = [&](bool use_indexed, bool native_kv_host = false, bool dense_offload = false) -> SteadyCandidate {
+  // `lent`: device bytes past the budget the candidate's residency may take (solve_staged).
+  auto solve_staged_on = [&](uint64_t lent, bool use_indexed, bool native_kv_host,
+                             bool dense_offload) -> SteadyCandidate {
     constexpr int kStageSolves = 4;
-    const uint64_t budget = home_given.device_bytes;
+    PrefillBudgets given = home_given;
+    if (given.device_bytes) given.device_bytes += lent;
+    const uint64_t budget = given.device_bytes;
     const auto stage_of = [](const SteadyCandidate& c) { return c.plan.walk_result.pageable_stage_bytes; };
     const auto pool_of = [&](const SteadyCandidate& c) { return walk_device_need(c.plan.walk_result) - stage_of(c); };
     const auto over = [&](const SteadyCandidate& c) {
       return c.plan.ok && stage_of(c) > 0 && walk_device_need(c.plan.walk_result) > budget;
     };
-    home_b = home_given;
+    home_b = given;
     SteadyCandidate c = solve_candidate(use_indexed, native_kv_host, dense_offload);
+    home_b = home_given;
     if (unlimited_vram) return c;
     uint64_t reserve = 0;
     for (int i = 1; i < kStageSolves && over(c); ++i) {
       reserve = std::max(reserve, stage_of(c));
       if (reserve >= budget) break;
+      home_b = given;
       home_b.device_bytes = budget - reserve;
       SteadyCandidate again = solve_candidate(use_indexed, native_kv_host, dense_offload);
       home_b = home_given;
       if (!again.plan.ok) break;  // keep the last solve that placed the layout
       c = std::move(again);
     }
-    home_b = home_given;
     if (over(c) && pool_of(c) <= budget) {
       c.plan.ok = false;
       c.plan.error = "UnifiedPlanner::solve_decode_layout: the decode layout's pool (" + std::to_string(pool_of(c)) +
@@ -3303,6 +3327,23 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                      std::to_string(budget) + " B)";
     }
     return c;
+  };
+
+  // The sessions' room for round graphs is the decode budget's only while the layout's rounds capture graphs: a layout
+  // whose rounds capture none of a kind is solved again with that room past the budget (what graphs took of it aside)
+  // and kept where its rounds still capture none of what it was lent.
+  auto solve_staged = [&](bool use_indexed, bool native_kv_host = false, bool dense_offload = false) -> SteadyCandidate {
+    SteadyCandidate c = solve_staged_on(0, use_indexed, native_kv_host, dense_offload);
+    if (unlimited_vram || !c.plan.ok) return c;
+    const uint32_t bits = round_graph_bits(c.plan);
+    const uint64_t lent = req.state.graph_room.lent(bits);
+    if (lent == 0) return c;
+    SteadyCandidate wider = solve_staged_on(lent, use_indexed, native_kv_host, dense_offload);
+    if (!wider.plan.ok || (round_graph_bits(wider.plan) & ~bits) != 0) return c;
+    // What its weights took of the room, which the allocator, the backend and the engine's session room count alone.
+    const uint64_t need = walk_device_need(wider.plan.walk_result);
+    wider.plan.lent_graph_bytes = need > home_given.device_bytes ? std::min(lent, need - home_given.device_bytes) : 0;
+    return wider;
   };
 
   // The overflow dense weights' paths (core/plan/dense_offload.h) are a second solve of the same candidate, kept only

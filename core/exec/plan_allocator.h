@@ -163,6 +163,12 @@ class PlanAllocator {
   void set_decode_pool_fragment_bytes(uint64_t bytes) { decode_pool_fragment_bytes_ = bytes; }
   uint64_t decode_pool_fragment_bytes() const { return decode_pool_fragment_bytes_; }
 
+  // Told of every decode plan bound, once its enter_decode returned: the round graphs its rounds may capture
+  // (plan::round_graph_bits, which the pass plan publishes) and the sessions' graph room its weights took
+  // (UnifiedPlan::lent_graph_bytes, which its device limit adds).  Kept across clear().
+  using DecodeBoundFn = std::function<void(uint32_t round_graphs, uint64_t lent_graph_bytes)>;
+  void set_on_decode_bound(DecodeBoundFn fn) { on_decode_bound_ = std::move(fn); }
+
   // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
   void seed_session_keys(const plan::KeySet& pinned_keys,
@@ -341,6 +347,7 @@ class PlanAllocator {
   plan::KeySet fixed_va_weight_keys_;
   uint64_t decode_pool_fragment_bytes_ = 0;  // set_decode_pool_fragment_bytes
   uint64_t decode_pool_hash() const { return decode_pool_ ? decode_pool_->hash : 0; }
+  DecodeBoundFn on_decode_bound_;
 
   uint64_t epoch_ = 0;
   uint64_t inputs_version_ = 0;

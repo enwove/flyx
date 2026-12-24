@@ -1627,14 +1627,15 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     if (min_exp == INT32_MAX) min_exp = 0;
     const auto& lays = prep.plan.layers;
     log::info("flyx: unified decode layout (pos=%lld, kv=%s, cold=%s): %d/%d dense, embed %s, head %s, "
-              "experts/layer %d..%d, held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
+              "experts/layer %d..%d, held=%.1f MiB (sessions' graph room %.1f MiB of it), plan=%.1f ms, alloc=%.1f ms",
               (long long)live_pos,
               unified_decode_kv_label(prep.plan.kv_indexed,
                                       unified_loop_.bound_model().session.kv_geometry.get()),
               cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers,
               lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
-              double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
+              double(prep.plan.held_peak_bytes) / double(1ull << 20),
+              double(prep.plan.lent_graph_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
   }
   return true;
 }

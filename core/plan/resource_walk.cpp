@@ -1250,6 +1250,28 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   return r;
 }
 
+bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr) {
+  if (wr.pageable_stage_bytes > 0) return false;
+  for (size_t id = 0; id < wp.keep.size(); ++id) {
+    if (wp.keep[id] == Keep::streamed) return false;
+    if (wp.keep[id] == Keep::host_read && id < wp.compute_target.size() &&
+        wp.compute_target[id] == FLYX_RES_COMPUTE_CPU)
+      return false;
+  }
+  return true;
+}
+
+uint32_t round_graph_bits(const ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr) {
+  if (wr.pageable_stage_bytes > 0) return 0;
+  for (const ResourceObject& o : manifest.objects) {
+    if (o.kind != ObjectKind::dense_weights) continue;
+    const size_t id = size_t(o.id);
+    if (id < wp.keep.size() && wp.keep[id] == Keep::streamed) return 0;
+    if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return 0;
+  }
+  return FLYX_ROUND_GRAPHS_OWN | (rounds_share_launch(wp, wr) ? FLYX_ROUND_GRAPHS_BATCH : 0u);
+}
+
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes,
@@ -1477,6 +1499,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
   out.is_decode = (req.phase == interfaces::ManifestPhase::decode);
   out.header.struct_size = uint32_t(sizeof(flyx_res_pass_plan));
+  out.header.round_graphs = out.is_decode ? round_graph_bits(manifest, wp, walk_result) : 0u;
   out.header.session_id = req.session_id;
   out.header.rows = req.rows;
   out.header.pass_rows = req.pass_rows;

@@ -86,6 +86,7 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.expert_cache_layers = src.expert_cache_layers;  // (a few entries: the decode layout key's)
   dst.decode_experts = src.decode_experts;
   dst.decode_sessions = src.decode_sessions;
+  dst.graph_room = src.graph_room;
   return dst;
 }
 

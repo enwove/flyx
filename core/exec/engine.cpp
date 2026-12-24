@@ -983,6 +983,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   close_model();
   dense_cpu_fits_.clear();
   packed_cpu_mlp_bytes_.clear();
+  bound_round_graphs_.store(FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH);
+  bound_lent_graph_bytes_.store(0);
+  graph_own_sessions_most_.store(0);
+  graph_batch_sessions_most_.store(0);
+  plan_allocator_.set_on_decode_bound(
+      [this](uint32_t round_graphs, uint64_t lent_graph_bytes) { note_decode_bound(round_graphs, lent_graph_bytes); });
   unified_manifest_load_ = false;
   resource_vmm_cost_.reset();
   hand_plan_.reset();
@@ -1235,8 +1241,10 @@ static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const
   if (!layout.manifest || !walk.valid)
     return ContextFit::unsized(layout.error.empty() ? "cannot size the full decode layout" : layout.error);
   const uint64_t device = plan::walk_device_need(walk), pinned = walk.host_peak_bytes;
-  if (budget.device_bytes && device > budget.device_bytes)
-    return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, budget.device_bytes);
+  // With the sessions' graph room the solve lent it: its rounds capture no graphs of it.
+  const uint64_t device_budget = budget.device_bytes ? budget.device_bytes + layout.lent_graph_bytes : 0;
+  if (device_budget && device > device_budget)
+    return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, device_budget);
   if (!layout.ok) return ContextFit::unsized(layout.error.empty() ? "cannot solve decode layout" : layout.error);
   if (budget.pinned_bytes && pinned > budget.pinned_bytes)
     return ContextFit::shortage(CtxLimit::kHost, "pinned decode RAM", pinned, budget.pinned_bytes);
@@ -1316,10 +1324,9 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
     add(held.ram_bytes, difference(r.pages.ram_bytes, pinned + pageable));
   }
   auto budget = *steady_decode_budgets_;
-  debit_extra_arenas(budget, full_session_.size,
-                     std::max(running.size() + 1, size_t(ledger_.reservations("session")) - change.leaving.size() +
-                                                      size_t(change.made)),
-                     sessions_.committed());
+  const size_t sessions = std::max(running.size() + 1, size_t(ledger_.reservations("session")) -
+                                                           change.leaving.size() + size_t(change.made));
+  debit_extra_arenas(budget, full_session_.size, sessions, sessions_.committed());
   auto debit = [](uint64_t& room, uint64_t bytes) {
     if (!room) return true;  // unbounded
     if (bytes >= room) return false;
@@ -1339,6 +1346,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
   request.state = exec::snapshot_runtime_state(loop, work);
   request.state.budgets = budget;
   request.state.decode_budgets = budget;
+  request.state.graph_room = graph_room_state(sessions);
   const auto candidate = unified_planner_.solve_decode_layout(request, end, /*use_cache=*/false);
   if (auto fit = decode_layout_fit(candidate, budget); !fit.fits()) return fit;
 
@@ -1627,8 +1635,43 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
   sessions_.build_began();  // the caller's build ends it (Session)
+  note_graph_sessions();
   bump_decode_state_epoch();
   return true;
+}
+
+void Engine::note_decode_bound(uint32_t round_graphs, uint64_t lent_graph_bytes) {
+  bound_round_graphs_.store(round_graphs);
+  bound_lent_graph_bytes_.store(lent_graph_bytes);
+  note_graph_sessions();
+}
+
+void Engine::note_graph_sessions() {
+  // Read after the write it follows (a publish's bits, an admission's lease): of a publish and an admission side by
+  // side, one reads the other's.
+  const uint32_t round_graphs = bound_round_graphs_.load();
+  if (round_graphs == 0) return;
+  const int leased = int(ledger_.reservations("session"));
+  const auto raise = [leased](std::atomic<int>& most_of) {
+    int most = most_of.load();
+    while (leased > most && !most_of.compare_exchange_weak(most, leased)) {
+    }
+    return leased > most;
+  };
+  const bool own = (round_graphs & FLYX_ROUND_GRAPHS_OWN) && raise(graph_own_sessions_most_);
+  const bool batch = (round_graphs & FLYX_ROUND_GRAPHS_BATCH) && raise(graph_batch_sessions_most_);
+  if (own || batch) bump_decode_state_epoch();
+}
+
+plan::RuntimeStateSnapshot::GraphRoom Engine::graph_room_state(size_t sessions) const {
+  const flyx_seq_size& size = full_session_.size;
+  const uint64_t n = std::max<uint64_t>(sessions, uint64_t(std::max(1, sessions_.committed())));
+  plan::RuntimeStateSnapshot::GraphRoom room;
+  room.own = n * size.graph_device;
+  room.batch = n * size.graph_batch_device;
+  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * size.graph_device;
+  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * size.graph_batch_device;
+  return room;
 }
 
 namespace {
@@ -2569,10 +2612,19 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
   base.total = live.total;
   // Less the unspent room the decode pool may still grow into past `live.paged_device` (bytes already held past
   // `decode_budget` have already reduced `live.free`): an expert swap's, not a session's.
-  const uint64_t decode_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  // The bound decode layout's pool may also hold the sessions' graph room its weights took (its rounds capture no graphs
+  // of it).  As far as the pool holds it past the steady budget now and the sessions leased now hold that room, their
+  // leases count it and free has it less: it is added back once.
+  const uint64_t lent = bound_lent_graph_bytes_.load();
+  const uint64_t steady = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  const uint64_t pool_past_steady = steady && live.paged_device > steady ? live.paged_device - steady : 0;
+  const uint64_t leased_lent =
+      std::min({lent, pool_past_steady,
+                graph_room_state(ledger_.reservations("session")).lent(bound_round_graphs_.load())});
+  const uint64_t decode_budget = steady ? steady + lent : 0;
   const uint64_t rem_frag =
       plan::remaining_decode_pool_fragment_room(decode_pool_fragment_room(), live.paged_device, decode_budget);
-  base.free = live.free - std::min(live.free, rem_frag);
+  base.free = live.free - std::min(live.free, rem_frag) + leased_lent;
   base.reserve =
       session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity).session;
   base.leased = ledger_.used();
@@ -2793,14 +2845,16 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
     const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
     const auto& lays = decode.layers;
     log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
-              "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
+              "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB, sessions' graph room %.1f MiB "
+              "past it)",
               decode.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
               dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
               double(decode.held_peak_bytes) / double(1ull << 20),
               double(solve_budget) / double(1ull << 20),
               double(solve_budget > decode.held_peak_bytes ? solve_budget - decode.held_peak_bytes : 0) /
-                  double(1ull << 20));
+                  double(1ull << 20),
+              double(decode.lent_graph_bytes) / double(1ull << 20));
   }
 }
 
@@ -3702,6 +3756,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
     st.decode_sessions = decode_sessions_.load();
+    st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;

@@ -1501,6 +1501,11 @@ typedef struct {
   /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
    * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
   uint64_t unpaged_device;
+  /* of device and unpaged_device, the room the sequence's round graphs may take, each with the part the driver's pool
+   * keeps beside them: graph_device its own rounds' graphs, graph_batch_device its share of the graphs of rounds that
+   * several sequences launch together.  A decode plan whose rounds capture no graph of a kind
+   * (flyx_res_pass_plan::round_graphs) leaves that room to its weights. */
+  uint64_t graph_device, graph_batch_device;
   /* the capacity the dry build gave the sequence, read from it, which the resource plan's slot objects are
    * sized from before they exist: kv_cap the positions a full cache holds (the context and the rows a round writes past
    * it: CUDA flyx_seq::cap), rows_cap the most rows a prompt pass writes into its rings (CUDA flyx_seq::rows_cap;
@@ -1845,6 +1850,10 @@ typedef struct {
   uint64_t* out_object_cpu_mlp_bytes;
 } flyx_res_layout;
 
+/* The round graphs a decode plan's rounds may capture (flyx_res_pass_plan::round_graphs). */
+#define FLYX_ROUND_GRAPHS_OWN 1u   /* a sequence's own rounds */
+#define FLYX_ROUND_GRAPHS_BATCH 2u /* rounds of several sequences in one launch */
+
 /* executable pass publication for enter_prefill and enter_decode. */
 typedef struct {
   uint32_t struct_size;
@@ -1890,6 +1899,10 @@ typedef struct {
   flyx_res_vmm_cost* out_vmm_cost;
   uint32_t* out_active_classes_mask;
   uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+  /* enter_decode: the round graphs (FLYX_ROUND_GRAPHS_*) the plan's rounds may capture.  The core prices a kind it
+   * leaves out as room for the plan's weights: while the plan is bound the backend captures no graph of it, and it
+   * destroys those it holds before the plan's weights move in.  enter_prefill: ignored. */
+  uint32_t round_graphs;
 } flyx_res_pass_plan;
 
 /* separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

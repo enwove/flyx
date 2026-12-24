@@ -2517,7 +2517,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t lazy_device = 0;
-  size_t room = 0;  // for its round graphs: the device memory the driver takes for them
+  GraphRoom room;  // for its round graphs: the device memory the driver takes for them
   try {
     {
       std::lock_guard lock(m->prefill_mu);
@@ -2535,7 +2535,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   size_t arena_pad = 0;
   if (vmm_supported() && (s.arena_dev_bytes || s.page_spill_vram))
     arena_pad = arena_padding(s.arena_dev_bytes, s.page_spill_vram, vmm_granularity());
-  out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room + lazy_device;
+  out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
   out->host = s.dry_host_bytes + s.page_spill_host;
   out->host_mapped = s.dry_mapped_bytes;
   // What the session pins past the room the process may still pin: its host bytes but the K/V's pageable layers (the
@@ -2551,7 +2551,9 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->pinned = locked;
   out->demand_device = s.dry_demand_bytes;
-  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room + lazy_device;
+  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
+  out->graph_device = room.own;
+  out->graph_batch_device = room.batch;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
@@ -4552,7 +4554,7 @@ void seq_free(flyx_seq* s) {
     std::fprintf(stderr, "flyx-cuda: a session's rounds: %llu from a graph, %llu without; %llu graphs made, %.2f MiB "
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
-                 double(s->graph_held) / 1048576.0, graph_room(*s) / 1048576.0);
+                 double(s->graph_held) / 1048576.0, graph_room(*s).total() / 1048576.0);
   // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.  The wait
   // for the batch's seq_sides is here too, under the batch's mutex (drain_seq_sides) and not under prefill_mu: a
   // round takes graph_mu under the batch's mutex (target_class, make_batch_room), and seq_size's count of the round

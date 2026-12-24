@@ -2715,7 +2715,8 @@ std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
 }  // namespace
 
 bool prewarm_round_graph(flyx_seq* s) {
-  if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->allows_graphs()) return false;
+  if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN))
+    return false;
   flyx_bmodel* m = s->m;
   if (m->skeleton != nullptr) return false;
   if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode ||
@@ -2899,9 +2900,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too.
+    // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too, as is any
+    // round of a plan whose rounds the core priced without graphs of their own.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
-                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
+                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode ||
+                            !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
     const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2928,7 +2931,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool missing = it == s->graph.end();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
-    if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
+    if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
@@ -3353,8 +3356,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         it = B.graphs.end();
       }
     }
-    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode &&
-        !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
+    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->rounds_capture(FLYX_ROUND_GRAPHS_BATCH) &&
+        !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];

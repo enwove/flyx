@@ -195,6 +195,16 @@ struct RuntimeStateSnapshot {
   // the count measured since once the layout for it pays for its move), whose rounds share a host_read sweep as far as
   // a launch holds their rows (core/plan/dense_offload.h).
   int decode_sessions = 1;
+  // The sessions' room for round graphs (flyx_seq_size::graph_device and graph_batch_device, of every session the decode
+  // budgets hold: the committed ones, or more where more are leased) and what of each kind graphs may have taken (that
+  // kind's room of every session live while a decode layout whose rounds capture graphs of the kind was bound: the
+  // driver keeps what a destroyed graph held for later graphs).  A decode layout whose rounds capture no graph of a kind
+  // is solved with that kind's room past its device budget, less what graphs of the kind took (lent).
+  struct GraphRoom {
+    uint64_t own = 0, batch = 0, own_taken = 0, batch_taken = 0;
+    uint64_t lent(uint32_t round_graphs) const;
+  };
+  GraphRoom graph_room;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   KeySet fixed_host_pageable_keys;
@@ -264,6 +274,10 @@ struct UnifiedPlan {
   // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they
   // miss to the device.  None for a prefill plan.
   std::vector<int> expert_cache_layers;
+  // Of the sessions' room for round graphs, what this decode layout's weights take past its device budget, at most what
+  // the solve lent it (RuntimeStateSnapshot::GraphRoom::lent): its rounds capture no graph of those kinds
+  // (round_graph_bits).
+  uint64_t lent_graph_bytes = 0;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any
   // comparison and the same in every entry (solver, stay, hand plan, first decode round); move_in_ms = move_in.ms.
@@ -310,11 +324,10 @@ bool holds_every_weight(const UnifiedPlan& plan);
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
 // Whether every layer's weights and the head are on the device: no room would make its rounds read less over the link.
 bool holds_every_layer(const UnifiedPlan& plan);
-// Whether the rounds of several sessions in decode layout `plan` share one launch, the weights read once for all of
-// them: none of its rounds streams a weight through the decode dense ring, computes on the CPU (a dense MLP, cold
-// experts) or stages experts from pageable memory, each of which runs a session's round on its own, one after another
-// (the CUDA backend's launch_batch).  A plan not solved shares none.
+// Decode layout `plan`'s rounds_share_launch and round_graph_bits (core/plan/resource_walk.h), its pass plan's
+// flyx_res_pass_plan::round_graphs.  A plan not solved shares none and captures none.
 bool rounds_share_launch(const UnifiedPlan& plan);
+uint32_t round_graph_bits(const UnifiedPlan& plan);
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
@@ -626,6 +639,7 @@ class UnifiedPlanner {
     uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers, every field
     int decode_experts = -1;
     int decode_sessions = 1;
+    uint64_t graph_own = 0, graph_batch = 0, graph_own_taken = 0, graph_batch_taken = 0;  // RuntimeStateSnapshot::graph_room
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)

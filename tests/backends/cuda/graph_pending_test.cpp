@@ -90,7 +90,10 @@ void pending_and_packed() {
   g_error.clear();
   const size_t keep = graph_keep(s, true);  // a capture would throw "sizing the round graphs: seq_new: publish ..."
   require(keep == ceiling(m.graph_prices, 10) + heads, "pending: the plan at its ceiling and the other heads");
-  require(graph_room(s, true) == keep + keep / kGraphPoolPart, "pending: the pool's part beside it");
+  const GraphRoom room = graph_room(s, true), parts = graph_keep_parts(s, true);
+  require(parts.total() == keep && room.own == parts.own + parts.own / kGraphPoolPart &&
+              room.batch == parts.batch + parts.batch / kGraphPoolPart,
+          "pending: the pool's part beside each part");
   require(!counted(m, &round), "pending: the plan is not counted by its ceiling");
   require(graph_keep(s, false) == 0, "pending: a live session's room holds counts alone");
 

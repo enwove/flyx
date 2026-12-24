@@ -1380,6 +1380,62 @@ void test_graph_loss_and_pure_stream_sweep() {
   }
 }
 
+// The sessions' room for round graphs, lent to a decode layout whose rounds capture none: the 30B on an 8 GB budget
+// streams dense layers either way, and with 700 MiB of room keeps more of them on the device, its pool past the budget
+// by no more than the room, the plan naming what it took of it, and its rounds still capturing no graph.  What graphs
+// of a kind took of that kind's room is not lent, and takes nothing of the other kind's.  A budget that holds every
+// layer captures graphs and is lent nothing.
+void test_graph_room_lent() {
+  const HardwareSpeeds hw = machine(25.0, 20.0, 60.0, 200.0);
+  const auto solve = [&](uint64_t device, const RuntimeStateSnapshot::GraphRoom& room) {
+    DenseRig rig(shape30b(280 * kMiB), hw);
+    rig.budgets(device, 13 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    rig.req.state.graph_room = room;
+    return rig.solve();
+  };
+  const UnifiedPlan base = solve(7 * kGiB, {});
+  check(base.ok && round_graph_bits(base) == 0 && base.lent_graph_bytes == 0 && census(base).streamed > 0,
+        "8 GB: dense layers stream, the rounds capture no graph, nothing to lend");
+  RuntimeStateSnapshot::GraphRoom room;
+  room.own = 600 * kMiB;
+  room.batch = 100 * kMiB;
+  const UnifiedPlan lent = solve(7 * kGiB, room);
+  std::printf("graph room lent: streamed %d -> %d, held %.0f -> %.0f MiB (budget %.0f MiB, lent %.0f MiB)\n",
+              census(base).streamed, census(lent).streamed, double(base.held_peak_bytes) / double(kMiB),
+              double(lent.held_peak_bytes) / double(kMiB), double(7 * kGiB) / double(kMiB),
+              double(lent.lent_graph_bytes) / double(kMiB));
+  const auto past_budget = [](const UnifiedPlan& p) {
+    const uint64_t need = walk_device_need(p.walk_result);
+    return need > 7 * kGiB ? need - 7 * kGiB : 0;
+  };
+  check(lent.ok && round_graph_bits(lent) == 0 && lent.lent_graph_bytes > 0 && lent.lent_graph_bytes <= 700 * kMiB &&
+            lent.lent_graph_bytes == past_budget(lent),
+        "a layout whose rounds capture no graph takes of the room what its pool needs past the budget");
+  check(census(lent).streamed < census(base).streamed && lent.held_peak_bytes > 7 * kGiB &&
+            lent.held_peak_bytes <= 7 * kGiB + 700 * kMiB,
+        "it keeps more layers on the device, past the budget by no more than the room");
+  room.own_taken = 600 * kMiB;
+  room.batch_taken = 50 * kMiB;
+  const UnifiedPlan taken = solve(7 * kGiB, room);
+  check(taken.ok && taken.lent_graph_bytes <= 50 * kMiB && taken.lent_graph_bytes == past_budget(taken) &&
+            walk_device_need(taken.walk_result) <= 7 * kGiB + 50 * kMiB,
+        "what graphs took of the room is not lent");
+  room.own_taken = 600 * kMiB;
+  room.batch_taken = 0;
+  const UnifiedPlan own_taken = solve(7 * kGiB, room);
+  check(room.lent(0) == 100 * kMiB && room.lent(FLYX_ROUND_GRAPHS_BATCH) == 0 && own_taken.ok &&
+            own_taken.lent_graph_bytes == past_budget(own_taken) &&
+            walk_device_need(own_taken.walk_result) <= 7 * kGiB + 100 * kMiB,
+        "the sessions' own graphs took their room alone: the batch graphs' is lent (" +
+            std::to_string(own_taken.lent_graph_bytes / kMiB) + " MiB)");
+  room.own_taken = room.batch_taken = 0;
+  const UnifiedPlan whole = solve(20 * kGiB, room);
+  check(whole.ok && round_graph_bits(whole) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH) &&
+            whole.lent_graph_bytes == 0 && whole.held_peak_bytes <= 20 * kGiB,
+        "a budget that holds every layer: the rounds capture graphs, the budget its own");
+}
+
 // What the decode dense ring carries of each object, and its two slots: a streamed dense object whole, a CPU-MLP
 // layer's rest (its bytes less its MLP's), nothing of a resident one, of a host-read layer without a fit, of another
 // kind or of a dense object no layer owns.
@@ -1447,5 +1503,6 @@ int main() {
   test_muse_30b_mixed_cpu_streamed_overlap();
   test_graph_loss_and_pure_stream_sweep();
   test_decode_ring_bytes_table();
+  test_graph_room_lent();
   return flyx::test::finish("dense_offload_test");
 }

@@ -16,8 +16,8 @@ namespace flyx::cuda::adaptive_graph {
 
 bool can_stop(const flyx_seq* s, const flyx_plan* p) {
 #if CUDART_VERSION >= 12040
-  return p->adaptive() && s->m->allows_graphs() && s->graphs && !s->stop_graph_failed && s->page_layers.empty() &&
-         !s->m->paged_any_pageable_decode && !s->m->paged_streamed_dense_decode &&
+  return p->adaptive() && s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN) && s->graphs && !s->stop_graph_failed &&
+         s->page_layers.empty() && !s->m->paged_any_pageable_decode && !s->m->paged_streamed_dense_decode &&
          !s->m->paged_any_cpu_dense_decode;
 #else
   (void)s;

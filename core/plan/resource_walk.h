@@ -400,6 +400,16 @@ struct FlatResourcePlan {
   }
 };
 
+// Whether the rounds of several sessions in a decode layout share one launch, the weights read once for all of them:
+// none of its rounds streams a weight through the decode dense ring, computes on the CPU (a dense MLP, cold experts)
+// or stages experts from pageable memory, each of which runs a session's round on its own, one after another (the
+// CUDA backend's launch_batch).
+bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr);
+// The round graphs (FLYX_ROUND_GRAPHS_*) a decode layout's rounds may capture: their own unless one of them streams a
+// dense weight through the decode dense ring, computes a dense MLP on the CPU or stages experts from pageable memory
+// (the CUDA backend runs each of those eagerly), a batch's too where they also share a launch.
+uint32_t round_graph_bits(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr);
+
 // When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
 // pins those ranges at load), Keep becomes flyx_res_object::keep, and pull_ahead becomes the plan header's (the
 // executor sizes its event ring from it). When arena_plan is null, flatten_resource_plan computes it from the walk so

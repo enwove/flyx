@@ -840,6 +840,18 @@ class Engine {
   // by it under resource_plan_mu(), read by any runtime snapshot), the sessions measured decoding together since its
   // last weighing (concurrency_mu_), and the rental between the layout solved for the one and for the other.
   std::atomic<int> decode_sessions_{1};
+  // The bound decode layout's round graphs (FLYX_ROUND_GRAPHS_*: both before one is bound) and the sessions' graph room
+  // its weights took (PlanAllocator's on_decode_bound), and of each kind the most sessions leased while a layout whose
+  // rounds capture graphs of it was bound: each may have taken that kind's whole room, which the driver keeps for later
+  // graphs once they go.
+  std::atomic<uint32_t> bound_round_graphs_{FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH};
+  std::atomic<uint64_t> bound_lent_graph_bytes_{0};
+  std::atomic<int> graph_own_sessions_most_{0}, graph_batch_sessions_most_{0};
+  void note_decode_bound(uint32_t round_graphs, uint64_t lent_graph_bytes);
+  void note_graph_sessions();  // after a capturing layout's publish, or a lease under one
+  // The sessions' room for round graphs a decode solve may lend (RuntimeStateSnapshot::graph_room), for `sessions`
+  // sessions or the committed ones, whichever are more.
+  plan::RuntimeStateSnapshot::GraphRoom graph_room_state(size_t sessions) const;
   std::mutex concurrency_mu_;
   plan::DecodeConcurrency concurrency_;
   plan::LayoutRental sessions_rental_;
