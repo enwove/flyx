@@ -49,7 +49,8 @@
 # Labels (docs/testing.md; the test presets in CMakePresets.json select by them).  Every test has one tier, what it
 # needs and so about what it costs:
 #   unit    no fixture, no model file: seconds        tiny    the tiny models (make_assets): seconds
-#   golden  a whole golden_test or gguf_e2e_test run  tools   a bench or tools script's own test (not the engine's)
+#   golden  a whole golden_test or gguf_e2e_test run, or a fixture minutes in the making (make_nemochonk) and the
+#           tests on it                               tools   a bench or tools script's own test (not the engine's)
 # and any of these aspects: gpu (a CUDA device: every test of the CUDA block below, and the ones above it that take
 # the CUDA backend too), gpu_serial (the device's free memory measured: runs alone), smoke (a golden or GPU test the
 # quick preset runs anyway), server (starts flyx serve).  The registering functions below label what they know; flyx_finish_test_labels() (each
@@ -386,8 +387,9 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
-# TIMEOUT: minutes of numpy on every core, half an hour on a busy machine.
-set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny TIMEOUT 3600)
+# Minutes of numpy on every core (half an hour on a busy machine: TIMEOUT) where its stamp is not its inputs' digest:
+# golden, as are the tests on its fixture, so that the quick preset never makes it.
+set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS golden TIMEOUT 3600)
 # NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
 # backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
@@ -397,11 +399,11 @@ set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_mo
 # NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
-set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
 # NemoChonk's tree and manifests on the fixture's file sets: every weight in one object, by its name (pure CPU).
 flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
 add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
-set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
@@ -1370,12 +1372,13 @@ if(TARGET flyx-cuda)
   add_dependencies(pass_gather_test flyx-cuda)
   add_test(NAME pass_gather_cuda COMMAND pass_gather_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
   set_tests_properties(pass_gather_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
-                       LABELS gpu)
+                       LABELS "gpu;golden")
   # A short prompt in a session whose decode layout is bound runs on it: nothing published, the tokens of its own layout.
   flyx_add_unit_test(bound_pass_test e2e/bound_pass_test.cpp)
   add_dependencies(bound_pass_test flyx-cuda)
   add_test(NAME bound_pass_cuda COMMAND bound_pass_test ${qwen4exp_assets} ${nemochonk_assets})
-  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models" LABELS gpu)
+  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models"
+                       LABELS "gpu;golden")
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
   # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
   # groups giving the resident ones' bits.

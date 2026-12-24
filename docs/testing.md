@@ -63,7 +63,7 @@ preset.
 |---|---|---|---|
 | `unit` | tier | no fixture, no model file: seconds | inferred: no `FIXTURES_REQUIRED` |
 | `tiny` | tier | the tiny models `make_assets` makes, not a whole golden run: seconds | inferred: a `FIXTURES_REQUIRED` |
-| `golden` | tier | a whole `golden_test` or `gguf_e2e_test` run: seconds to minutes | `flyx_add_golden_test`; the `gguf_*` runs by hand |
+| `golden` | tier | a whole `golden_test` or `gguf_e2e_test` run: seconds to minutes; or a fixture that takes minutes to make (`make_nemochonk`) and the tests on it, so that `quick` never makes it | `flyx_add_golden_test`; the `gguf_*` runs, `make_nemochonk` and the tests on `nemochonk_models` by hand |
 | `tools` | tier | a bench or tools script's own test, not the engine's | `flyx_add_py_test` for scripts under `bench/`; others by hand |
 | `gpu` | aspect | needs a CUDA device | every test registered in the CUDA block of `tests/CMakeLists.txt`; `vision`, `pixtral_vision`, `pixtral_oracle` and `residual_decision`, registered before it but taking the CUDA backend too, by hand at its end |
 | `gpu_serial` | aspect | measures the device's free memory, so runs alone (`RUN_SERIAL`) | `flyx_add_golden_test(... SERIAL)` |
