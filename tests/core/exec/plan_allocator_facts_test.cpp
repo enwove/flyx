@@ -158,6 +158,7 @@ struct MockBackend {
   uint64_t pool_end = 0;
   uint64_t arena_offset = 0, arena_bytes = 0;  // the last plan's stream arena
   uint32_t round_graphs = 0;                     // the last plan's (flyx_res_pass_plan::round_graphs)
+  uint64_t held_peak = 0;                        // the last plan's held_peak_bytes
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
@@ -187,6 +188,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->arena_offset = plan->stream_arena_offset;
   mock->arena_bytes = plan->stream_arena_bytes;
   mock->round_graphs = plan->round_graphs;
+  mock->held_peak = plan->held_peak_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
@@ -2056,6 +2058,24 @@ void test_decode_ring_span() {
   CHECK(g.alloc.prepare(g.req(&held)).ok && g.mock.arena_bytes == 0);
 }
 
+// A decode plan's held peak is its walk's with the dense ring in place of the walk's arena share (decode_ring_held_bytes),
+// as the planner states it, whether the allocator takes the planner's walk or walks the pass itself (here: the plan
+// walked under other classes): the backend admits the pass by it.
+void test_decode_ring_held_rewalked() {
+  UnifiedPlan dec = make_plan(1, 1, {0, 1}, true, 0xD0A5, true, -1, /*dense_streamed=*/true);
+  const uint64_t raw = dec.walk_result.held_peak_bytes;
+  dec.held_peak_bytes = decode_ring_held_bytes(*dec.manifest, dec.walk_plan, dec.walk_result, {}, dec.walk_granule_bytes);
+  dec.walk_result.held_peak_bytes = dec.held_peak_bytes;
+  CHECK(dec.held_peak_bytes != raw);
+  Fixture f;
+  CHECK(f.alloc.prepare(f.req(&dec)).ok && f.mock.held_peak == dec.held_peak_bytes);
+  UnifiedPlan other = dec;
+  other.layout_hash = 0xD0A6;
+  other.walk_arena_mask ^= 1u << uint32_t(ObjectKind::kv_exact);
+  Fixture g;
+  CHECK(g.alloc.prepare(g.req(&other)).ok && g.mock.held_peak == dec.held_peak_bytes);
+}
+
 // A decode plan publishes the round graphs its rounds may capture (plan::round_graph_bits) and tells the observer once
 // it is bound, with the graph room its weights took, which its device limit adds: the backend admits the pool the
 // planner lent it.
@@ -2131,5 +2151,6 @@ int main() {
   test_typed_oom_classification_and_tier_reconcile();
   test_decode_ring_span();
   test_decode_round_graphs_published();
+  test_decode_ring_held_rewalked();
   return flyx::test::finish("plan_allocator_facts_test");
 }

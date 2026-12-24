@@ -2593,21 +2593,13 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     std::unordered_map<int, DenseOffloadObject> dense_cpu_objects;  // the overflow objects whose MLP the CPU runs
     // The decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) holds a streamed dense layer, or the
     // rest of a layer whose MLP the CPU runs, in one of two device slots (decode_ring_bytes): the decode plan's stream
-    // arena, a span of the phase pool beside its slots (the plan allocator places it).  A decode plan streams no other
-    // class and keeps its workspace out of the arena, so the ring takes the walk's arena share of the held peak
-    // (ceil_g(arena + packed residents) - ceil_g(packed residents), counted here as the arena less a granule: never
-    // more than the walk held for it).
-    const uint64_t ring_granule = std::max<uint64_t>(wopt.held_granule_bytes, 1);
+    // arena, a span of the phase pool beside its slots (the plan allocator places it), in place of the walk's arena
+    // share of the held peak (decode_ring_held_bytes).
     const auto ring_carried_bytes = [&](const WalkPlan& p, const ResourceObject& o) -> uint64_t {
       return decode_ring_carried_bytes(o, p, req.dense_cpu_fits);
     };
     const auto ring_device_need = [&](const WalkPlan& p, const WalkResult& r) -> uint64_t {
-      const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      const uint64_t ring = (decode_ring_bytes(m, p, req.dense_cpu_fits) + ring_granule - 1) / ring_granule * ring_granule;
-      if (ring == 0) return held;
-      const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;
-      const uint64_t share = arena > ring_granule ? (arena - ring_granule) / ring_granule * ring_granule : 0;
-      return held - std::min(held, share) + ring;
+      return decode_ring_held_bytes(m, p, r, req.dense_cpu_fits, wopt.held_granule_bytes);
     };
     const double round_graph_loss_ms = [&]() -> double {
       if (!req.speeds || req.speeds->is_cpu_backend) return 0.0;

@@ -287,4 +287,15 @@ uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan
   return 2 * ((largest + 255) / 256 * 256);
 }
 
+uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,
+                                const std::vector<DenseCpuFit>& fits, uint64_t granule) {
+  const uint64_t g = std::max<uint64_t>(granule, 1);
+  const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+  const uint64_t ring = (decode_ring_bytes(m, wp, fits) + g - 1) / g * g;
+  if (ring == 0) return held;
+  const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;
+  const uint64_t share = arena > g ? (arena - g) / g * g : 0;
+  return held - std::min(held, share) + ring;
+}
+
 }  // namespace flyx::plan

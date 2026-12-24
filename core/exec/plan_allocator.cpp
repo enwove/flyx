@@ -803,13 +803,19 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                             p.walk_granule_bytes == wopt.held_granule_bytes &&
                             p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
                             p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
+    const std::vector<plan::DenseCpuFit> no_fits;
+    const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
       // A decode walk plan of its own (projected or re-walked) stages the groups it leaves pageable for the same
-      // rounds the planner priced; a prefill plan has none.
-      if (computed_wr.valid && p.phase == 1)
+      // rounds the planner priced, and holds its dense ring in place of the walk's arena share as the planner's walk
+      // does; a prefill plan has neither.
+      if (computed_wr.valid && p.phase == 1) {
         computed_wr.pageable_stage_bytes = plan::decode_pageable_stage_bytes(manifest, wp, p.pageable_stage_rounds);
+        computed_wr.held_peak_bytes =
+            plan::decode_ring_held_bytes(manifest, wp, computed_wr, fits, wopt.held_granule_bytes);
+      }
     }
     const plan::WalkResult& wr = reuse_walk ? p.walk_result : computed_wr;
     if (!wr.valid) {
@@ -836,8 +842,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
       // the ring's two slots, placed above its slots below, where a prompt's arena takes the same granules
       // (prefill_arena_offset) while the decode is not bound.
-      const std::vector<plan::DenseCpuFit> no_fits;
-      const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
       arena_plan.arena_bytes = plan::decode_ring_bytes(manifest, wp, fits);
     } else {
       arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);

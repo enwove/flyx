@@ -114,6 +114,13 @@ uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const Wa
 // 0: the plan streams no dense object and runs no MLP on the CPU.
 uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
                            const std::vector<DenseCpuFit>& fits);
+// The device decode walk `r` of `wp` holds with the ring in place of its arena share: a decode plan streams no other
+// class and keeps its workspace out of the arena, so the ring (in `granule`s, the walk's held granule) takes the arena
+// share of the held peak (ceil_g(arena + packed residents) - ceil_g(packed residents), counted as the arena less a
+// granule: never more than the walk held for it).  The walk's own held peak where the plan has no ring.  Every decode
+// walk of a layout states this held peak, whoever walks it (the planner, the plan allocator's walk of its pass).
+uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,
+                                const std::vector<DenseCpuFit>& fits, uint64_t granule);
 
 // The choice for a layout's overflow dense objects at `rows` rows.
 struct DenseChoiceRequest {
