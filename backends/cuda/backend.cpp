@@ -1037,6 +1037,8 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
       table_whole_opt("ahead_blocks", &KernelOptions::ahead_blocks, &BackendOptions::ahead_blocks_given, 0, 64),
+      table_whole_opt("gdn_ahead_blocks", &KernelOptions::gdn_ahead_blocks, &BackendOptions::gdn_ahead_blocks_given, 0,
+                      64),
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
@@ -1384,6 +1386,7 @@ void take_table_counts(BackendOptions* r) {
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
   if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
+  if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a

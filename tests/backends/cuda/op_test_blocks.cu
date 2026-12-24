@@ -1675,11 +1675,7 @@ void test_blocks_round_group() {
       bool same_cfg = true, same_split = true, same_rules = true, same_defaults = true, rows_of_16 = true,
            asks = true;
       int ran_cfg = 0, ran_split = 0, one_launch = 0, lacked = 0, lacked_one = 0;
-      // blocks_ahead asks from the blocks its options name (a GPU's table's count in the backend): 8 here.
-      KernelOptions ahead_opts = opts(TL);
-      ahead_opts.ahead_blocks = 8;
-      Launch AL = TL;
-      AL.opt = &ahead_opts;
+      // blocks_ahead asks from the blocks its caller gives (a GPU's table's count in the backend): 8 here.
       // The defaults' rules (no GPU's table), which name the rows in the MMA's first operand for these columns from 7
       // rows on: a kernel a group does not have, so the group runs the split kernel there.
       KernelOptions defaults_opts = opts(TL);
@@ -1710,7 +1706,7 @@ void test_blocks_round_group() {
             r.add(runs[0].W.data + 4, 1000);
             r.add(runs[0].W.data, 16390);
             r.add(nullptr, 64);
-            asks = asks && blocks_ahead(r, AL) == sm90_or_newer();
+            asks = asks && blocks_ahead(r, TL, 8) == sm90_or_newer();
           };
           for (int cfg = 0; cfg < kBlocksRoundConfigCount; ++cfg) {
             fresh(rows);
@@ -1760,14 +1756,10 @@ void test_blocks_round_group() {
       std::printf("  %-4s %sas the defaults' rules run it, asked ahead or not: the bits of a launch a run, and one "
                   "launch at each of the %d row counts whose rule names a tensor-core kernel a group does not have\n",
                   defaults_ok ? "ok" : "FAIL", what.c_str(), lacked);
-      {  // with no blocks to ask from (the options' default) or no bytes, nothing is launched
+      {  // with no blocks to ask from (the options' default count) or no bytes, nothing is launched
         L2Ranges some, none;
         some.add(runs[0].W, K);
-        KernelOptions no_opts = opts(TL);
-        no_opts.ahead_blocks = 0;
-        Launch NL = TL;
-        NL.opt = &no_opts;
-        asks = asks && !blocks_ahead(some, NL) && !blocks_ahead(none, AL);
+        asks = asks && !blocks_ahead(some, TL, 0) && !blocks_ahead(none, TL, 8);
         CK(cudaGetLastError());
       }
       std::printf("  %-4s %sblocks_ahead asks where it has blocks to ask from and bytes (sm_90 on), else launches "

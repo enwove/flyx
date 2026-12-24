@@ -463,6 +463,19 @@ if text:
     check(blocks == ["11", "0", "6", "0", "0"],
           "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
 
+# From how many blocks a gated delta net's output projection is asked of L2 ahead of it, by GPU: a table's own count,
+# apart from its relative attention groups' (ahead_blocks), else none (0): no table inherits one, and a table that
+# names ahead_blocks alone names none.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 8\ngdn_ahead_blocks = 8\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nahead_blocks = 8\n', "d": 'sku = "d"\ngdn_ahead_blocks = 4\n'})
+check(text is not None, "tables that say gdn_ahead_blocks generate", err)
+if text:
+    gdn = entries(text, "kGdnAheadBlocks")[0].split(", ")
+    attn = entries(text, "kAheadBlocks")[0].split(", ")
+    check(gdn == ["8", "0", "0", "4"] and attn == ["8", "0", "8", "0"],
+          "gdn_ahead_blocks: the table's own, none inherited, none beside ahead_blocks alone, a table's own alone",
+          (gdn, attn))
+
 # The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
 # launch): no table inherits them; the split kernel that takes them (bit 12 of a type's tensor-core kernels) is
 # compiled for a bucket of architectures where a table that the bucket's cubin runs says so (bucket_accepts).
@@ -1278,6 +1291,9 @@ refusals = {
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
     "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "gdn_ahead_blocks that is no count": ('gdn_ahead_blocks = true\n', "gdn_ahead_blocks takes a count"),
+    "gdn_ahead_blocks past the blocks a launch asks from": ('gdn_ahead_blocks = 65\n',
+                                                            "gdn_ahead_blocks takes a count"),
     "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
     "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
     "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',

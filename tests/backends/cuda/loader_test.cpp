@@ -919,8 +919,11 @@ int own_table_of(int tuning, int arch_cc) {
 // The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
 // names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
 // count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
-// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the
-// blocks of its wide rounds' relative attention: its table's.
+// 5090's).  A gated delta net's output projection asks from a count of its own (gemm_tuning_gdn_ahead_blocks): 8 on
+// the RTX 5090, whose gated delta nets' rounds were timed with it, none on the Server Edition, whose table names
+// ahead_blocks alone (timed on relative attention groups), and none on the GPUs above.  And the rows a launch of a
+// wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the blocks of its wide rounds' relative
+// attention: its table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
   require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
@@ -929,16 +932,25 @@ void tuning_ahead_blocks() {
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
           "the tables' blocks that ask L2 ahead");
+  require(gemm_tuning_gdn_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask a gated delta net's output projection of L2 ahead: the RTX 5090's alone");
   auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
   const char* const unnamed = "An sm_120 GPU no table names";
   bool by_arch = false;
   int arch_cc = -1;
   require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
               gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
-              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
           "a GPU that runs the RTX 5090's table as its architecture's asks none");
   require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
-              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
           "the RTX 5090 asks from its own table's blocks");
   // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
   // else 16.
@@ -5370,8 +5382,9 @@ void env_aliases() {
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
                           "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=",
-                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
-                          "round_wide=64", "round_wide="}) {
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "gdn_ahead_blocks=65",
+                          "gdn_ahead_blocks=-1", "gdn_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64",
+                          "round_wide="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
@@ -6260,8 +6273,8 @@ BackendOptions taken(const char* table, const char* text, int arch_cc) {
 }
 
 // What a GPU table sets in the options (take_table_counts), each count where no option gives it: its guessed experts
-// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks) and a wide round's launches
-// (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that runs it as its
+// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks, gdn_ahead_blocks) and a wide round's
+// launches (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that runs it as its
 // architecture's; as the open settles them with a table named (resolve_tuning); and what the options' line says.
 void tuning_table_counts() {
   // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
@@ -6289,6 +6302,24 @@ void tuning_table_counts() {
               describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
               describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
           "ahead_blocks given by option, and said where given");
+  // And its count for a gated delta net's output projection (gdn_ahead_blocks), apart from ahead_blocks: the RTX PRO
+  // 6000 Blackwell Server Edition's table names ahead_blocks alone, so it asks none ahead of that projection; the RTX
+  // 5090's asks from 8, a GPU that runs its table as its architecture's from none; an option given stands against
+  // either, and the options' line says it.
+  require(taken("rtxpro6000", nullptr, 0).kernels.ahead_blocks == 8 &&
+              taken("rtxpro6000", nullptr, 0).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtx5090", nullptr, 0).kernels.gdn_ahead_blocks == 8 &&
+              taken("rtx5090", nullptr, 120).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtxpro6000", "gdn_ahead_blocks=8", 0).kernels.gdn_ahead_blocks == 8 &&
+              taken("rtx5090", "gdn_ahead_blocks=0", 0).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtx5090", "ahead_blocks=0", 0).kernels.gdn_ahead_blocks == 8,
+          "a table's count for a gated delta net's output projection: its own, apart from ahead_blocks");
+  require(!resolved(nullptr, {}).gdn_ahead_blocks_given && resolved(nullptr, {}).kernels.gdn_ahead_blocks == 0 &&
+              resolved("gdn_ahead_blocks=0", {}).gdn_ahead_blocks_given &&
+              resolved("gdn_ahead_blocks=64", {}).kernels.gdn_ahead_blocks == 64 &&
+              !resolved("gdn_ahead_blocks=8", {}).ahead_blocks_given &&
+              describe(resolved("gdn_ahead_blocks=0", {})) == "gdn_ahead_blocks=0",
+          "gdn_ahead_blocks given by option, and said where given");
   // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
   // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
   // the split kernel's rows (a release build, for code that runs no GPU table that names blocks_round_wide:
@@ -6327,18 +6358,22 @@ void tuning_table_counts() {
               (!wide_launch || wide(taken("rtx5090", "round_wide=32", 120)) == Wide{kRoundWideRows, 0}),
           "a wide round's table values: the GPUs the table names, no option given");
   // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
-  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
-  // loaded code refuses its name: that table's cell is left out.
+  // the named table's counts, whichever GPU runs the test (and the blocks that ask a gated delta net's output
+  // projection of L2 ahead: the RTX 5090's 8, none under the Server Edition's table, which names ahead_blocks alone).
+  // A release build without a table's kernels for the loaded code refuses its name: that table's cell is left out.
   {
     struct Settled {
       const char* text;
       Wide wide;
+      int gdn_ahead;
     };
     int checked = 0, held = 0;
-    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}},
-                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}},
-                             Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
-                             Settled{"tuning=defaults", {16, 0}}}) {
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}, 0},
+                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}, 0},
+                             Settled{"tuning=rtxpro6000,gdn_ahead_blocks=8", {kRoundWideRows, 5}, 8},
+                             Settled{"tuning=rtxpro6000ws", {16, 0}, 0},
+                             Settled{"tuning=rtx5090", {kRoundWideRows, 5}, 8},
+                             Settled{"tuning=defaults", {16, 0}, 0}}) {
       BackendOptions o = resolved(c.text, {});
       std::string why;
       if (!resolve_tuning(&o, &why)) {
@@ -6347,7 +6382,7 @@ void tuning_table_counts() {
       }
       take_table_counts(&o);
       ++checked;
-      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide;
+      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide && o.kernels.gdn_ahead_blocks == c.gdn_ahead;
     }
     require(checked > 0 && held == checked, "a named table's counts as the open settles them");
   }
@@ -6523,11 +6558,11 @@ void tuning_attn_far() {
 // A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
 // rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
 // cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
-// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
-// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the prompt-pass kernel's block
-// is a KV head's group with 64 rows of each head, as on a GPU without a table), the options' own launches of a wide
-// round (blocks_round_wide, rel_round_wide_least).  The RTX 5090 itself, by its name, takes each of them from the
-// same table.
+// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks, gdn_ahead_blocks), the
+// kernel's rule for the loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the
+// prompt-pass kernel's block is a KV head's group with 64 rows of each head, as on a GPU without a table), the options'
+// own launches of a wide round (blocks_round_wide, rel_round_wide_least).  The RTX 5090 itself, by its name, takes
+// each of them from the same table.
 void tuning_unlisted_device() {
   const int table = gemm_tuning_named("rtx5090");
   const KernelOptions own;  // the options' defaults
@@ -6547,7 +6582,8 @@ void tuning_unlisted_device() {
               unlisted.kernels.prefetch_k == own.prefetch_k,
           "an unlisted GPU: the options' own counts of guessed experts");
   // the blocks that ask L2 ahead
-  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks,
+  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks &&
+              named.kernels.gdn_ahead_blocks == 8 && unlisted.kernels.gdn_ahead_blocks == own.gdn_ahead_blocks,
           "an unlisted GPU: no block asks L2 ahead");
   // the loop gate's outputs
   require(unlisted.kernels.loop_gate_two == 0 && unlisted.kernels.loop_gate_four == 0,
@@ -6588,7 +6624,7 @@ void tuning_unlisted_device() {
     require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
                 o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
                 o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
-                o.kernels.ahead_blocks == own.ahead_blocks,
+                o.kernels.ahead_blocks == own.ahead_blocks && o.kernels.gdn_ahead_blocks == own.gdn_ahead_blocks,
             (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
   }
 }

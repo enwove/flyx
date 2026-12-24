@@ -205,6 +205,9 @@ struct KernelOptions {
                               // the input projections' of a block that attn_group takes, as the block starts), 0:
                               // none are asked; the backend: the GPU's own table's (gemm_tuning_ahead_blocks) unless
                               // option ahead_blocks says.  Same bits
+  int gdn_ahead_blocks = 0;   // the same for a gated delta net's output projection in GGML blocks, as its mixer
+                              // starts (gdn_layer); the backend: the GPU's own table's (gemm_tuning_gdn_ahead_blocks)
+                              // unless option gdn_ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:

@@ -44,6 +44,15 @@ prefetch_experts = 6
 # --prompts SET -n 256 --temperature 0 --cycle K --backend-opt ahead_blocks=N` (SET and K as rtxpro6000.toml's
 # ahead_blocks says; the counts in turns, the same answers), ms a round of 1, 2, 4 and 8 rows.
 ahead_blocks = 8
+# Eight blocks ask a gated delta net block's output projection (GGML blocks) of L2 as its mixer starts (blocks_ahead;
+# regions/layers.cpp: gdn_layer): the RTX 5090's own count, which a GPU that runs this table as its architecture's
+# does not take (it asks none).  Of 0, 4, 8 and 16, 8 and 16 gave the shortest rounds (of the two, 8 decoded faster)
+# on Qwen4-35B-A3B NVFP4 (its ple- file) with the DFlash2 drafter MTP/dflash-Qwen4-35B-A3B-Q8_0: docs/benchmarks.md's
+# request with `--auto aggressive --backend-opt gdn_ahead_blocks=N` (the counts in turns, two runs each, the same
+# answers; RTX 5090 32 GB, driver 595.112.13, 575 W); ms a round of 2, 3, 4, 6 and 8 rows, the median of the two runs'
+# rounds, and the decoding's tok/s, their mean: 0 4.50 / 5.01 / 5.28 / 6.01 / 6.56, 677; 4 4.52 / 5.00 / 5.26 / 5.95 /
+# 6.36, 684; 8 4.41 / 4.93 / 5.25 / 5.93 / 6.36, 693; 16 4.46 / 4.85 / 5.24 / 5.92 / 6.36, 686.
+gdn_ahead_blocks = 8
 # A wide round's packed GEMMs with 8-bit inputs take 32 rows a launch (the split kernel, which reads the weights once):
 # faster here than 16 rows a launch on Inkling-2-Mini NVFP4's Q8_0 projections at 24, 32 and 48 rows.  us, 32 rows a
 # launch against 16: the attention's group 26.0 / 27.0 / 42.5 against 31.7 / 34.4 / 49.5 (`cuda_bench group Q8_0 2304

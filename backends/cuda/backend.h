@@ -294,6 +294,7 @@ struct BackendOptions {
   bool guess_k_given = false;    // ... option guess_k, prefetch_k: the GPU table's
   bool prefetch_k_given = false; // counts of guessed experts do not apply
   bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
+  bool gdn_ahead_blocks_given = false;  // ... option gdn_ahead_blocks: nor that count for gated delta nets
   bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
@@ -637,6 +638,8 @@ struct RowNeeds {
   size_t round_q8 = 0;  // the 8-bit values a round's group launch stages at most (RelAttnBlock::in_group: its three
                         // inputs of FLYX_MAX_ROWS rows; a skeleton open asks it for every relative attention block,
                         // row_needs), which a round set's scratch holds (scratch_bytes)
+  bool gdn_out_blocks = false;  // a gated delta net's output projection in GGML blocks, which a round asks of L2
+                                // ahead (gdn_layer; KernelOptions::gdn_ahead_blocks)
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank
@@ -1593,8 +1596,9 @@ struct flyx_seq {
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
   flyx::cuda::SideStream expert_side{};
-  // A round's attention weights asked of L2 ahead of their launches (blocks_ahead): a stream of its own, so they
-  // queue neither before the experts' reads ahead nor before Launch::side's GEMMs.
+  // A round's weights asked of L2 ahead of their launches (blocks_ahead: an attention group's input projections, a
+  // gated delta net's output projection): a stream of its own, so they queue neither before the experts' reads ahead
+  // nor before Launch::side's GEMMs.
   flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
   // gate|up copies are in).
@@ -2829,11 +2833,12 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // row of which a one-row round's sandwich norm is one launch (round_sandwich_q8), the rows from which a round's
 // Hyper-Connection down projection takes its K in slices and up to which its up projection takes 4 rows a block
 // (hc_down_slices, hc_up_rows4), the rule for the loop gate's outputs (loop_gate_two, loop_gate_four), the blocks that
-// ask L2 ahead (ahead_blocks) and whether a round's side stream goes ahead of the stream it forks from (side_ahead: off
-// for no table).  A count is the measurement of the GPUs the table names, so each is read by own_table
-// (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers
-// for no table (the options' defaults: round_wide 16): no far tile on tensor cores in a round, whose rows then have the
-// float32 kernel's bits on every such GPU.  open_model calls it ahead of settle_rows.
+// ask L2 ahead (ahead_blocks: a relative attention group's input projections; gdn_ahead_blocks: a gated delta net's
+// output projection) and whether a round's side stream goes ahead of the stream it forks from (side_ahead: off for no
+// table).  A count is the measurement of the GPUs the table names, so each is read by own_table (resolve_tuning's
+// kernels.tuning_arch): a GPU that runs the table as its architecture's takes the accessors' answers for no table (the
+// options' defaults: round_wide 16): no far tile on tensor cores in a round, whose rows then have the float32 kernel's
+// bits on every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,

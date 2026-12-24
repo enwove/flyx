@@ -4628,6 +4628,108 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
   }
 }
 
+// A gated delta net's output projection in GGML blocks is asked of L2 ahead of a session's own round (gdn_layer:
+// blocks_ahead) from the blocks gdn_ahead_blocks gives alone: the count of the GPU's own table (the RTX 5090's, the one
+// its rounds were timed with) or the option's, never a relative attention group's (ahead_blocks).  The 35B's shape
+// with every matrix in Q8_0 blocks, after its prompt: plain rounds, then rounds of given drafts at every lookup width
+// up to a round of FLYX_MAX_ROWS rows.  Every row's logits are the same bits asked or not; with gdn_ahead_blocks=8 the
+// graphs the rounds launch from hold the requests (a kernel and a fork more a GDN layer) on sm_90 and later, and are
+// the same graphs before; with ahead_blocks=8 alone they are the graphs of rounds that ask none.  So under the RTX PRO
+// 6000 Blackwell Server Edition's table (tuning=rtxpro6000: ahead_blocks 8 and no gdn_ahead_blocks) none is asked
+// unless the option says; a build without that table's kernels for the loaded code refuses its name, and those runs
+// are passed over.
+void test_gdn_ahead(const std::string& dir, bool fused) {
+  const std::string file = dir + "/qwen4_35b_q8.gguf";
+  const auto prompt =
+      nlohmann::json::parse(std::ifstream(dir + "/qwen4_35b.json")).at("prompt").get<std::vector<int32_t>>();
+  int sm_major = 0;
+  // Every row's logits of the rounds (none: the load refused a table it has no kernels for) and their graphs.
+  auto rounds = [&](const std::string& how, flyx_graph_stats* graphs) {
+    EngineOptions opt = base_opts("cuda", fused);
+    opt.backend_options += (opt.backend_options.empty() ? "" : ",") + how;
+    Engine engine;
+    std::string err;
+    if (!engine.load(file, opt, &err)) {
+      require(err.find("is not compiled for") != std::string::npos, file + " (" + how + "): " + err);
+      return std::vector<float>();
+    }
+    Session s(&engine);
+    require(s.init(&err), err);
+    const auto* api = engine.api();
+    const int vocab = engine.model().desc().vocab;
+    std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
+    require(test::publish_session_decode_home(s, &err), err);
+    flyx_gen_params g{};
+    flyx_round_result r{};
+    require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &g) == 0 &&
+                api->read(s.seq(), &r) == 0,
+            api->last_error());
+    int emitted = r.n_tokens;
+    std::vector<float> logits;
+    auto round = [&](flyx_plan* plan, const flyx_gen_params& gen, int rows) {
+      require(api->launch(plan, s.seq(), &gen) == 0 && api->read(s.seq(), &r) == 0, api->last_error());
+      emitted += r.n_tokens;
+      for (int row = 0; row < rows; ++row) {
+        const size_t at = logits.size();
+        logits.resize(at + size_t(vocab));
+        require(api->logits(s.seq(), row, logits.data() + at) == 0, api->last_error());
+      }
+    };
+    for (int j = 0; j < 3; ++j) round(engine.round_plan(0), g, 1);
+    for (size_t i = 0; i < engine.lookup_widths().size(); ++i) {
+      const int width = engine.lookup_widths()[i];
+      if (width > FLYX_MAX_ROWS - 1) break;
+      std::vector<int32_t> drafts(size_t(width), 0);
+      for (int k = 0; k < width; ++k) drafts[size_t(k)] = (k * 53 + 7) % vocab;
+      flyx_gen_params given = g;
+      given.drafts = drafts.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + emitted;
+      round(engine.lookup_plan(i), given, width + 1);
+    }
+    if (graphs) {
+      flyx_device_info device{};
+      require(api->graph_stats(s.seq(), graphs) == 0 && api->probe(&device) == 0, api->last_error());
+      sm_major = device.sm_major;
+    }
+    return logits;
+  };
+  auto same_graphs = [](const flyx_graph_stats& a, const flyx_graph_stats& b) {
+    return a.from_graph > 0 && a.from_graph == b.from_graph && a.without_graph == b.without_graph && a.held == b.held;
+  };
+  auto holds_requests = [&](const flyx_graph_stats& with, const flyx_graph_stats& without) {
+    return without.from_graph > 0 && with.from_graph == without.from_graph &&
+           with.without_graph == without.without_graph &&
+           (sm_major >= 9 ? with.held > without.held : with.held == without.held);
+  };
+  auto said = [](const flyx_graph_stats& a, const flyx_graph_stats& b) {
+    return std::to_string(a.held) + " and " + std::to_string(b.held) + " bytes of graphs, " +
+           std::to_string(a.from_graph) + " and " + std::to_string(b.from_graph) + " rounds from a graph";
+  };
+  const std::string what = std::string("Q8_0 gated delta nets, ") + (fused ? "fused" : "generic") + " layers: ";
+  flyx_graph_stats none{}, asked{}, attn{};
+  const auto want = rounds("gdn_ahead_blocks=0", &none);
+  check(!want.empty() && same_bits(rounds("gdn_ahead_blocks=8", &asked), want) &&
+            same_bits(rounds("ahead_blocks=8,gdn_ahead_blocks=0", &attn), want),
+        what + "every row's logits the same bits, the output projection asked of L2 ahead or not");
+  check(holds_requests(asked, none),
+        what + "with gdn_ahead_blocks=8 the rounds' graphs hold the requests (" + said(asked, none) + ")");
+  check(same_graphs(attn, none), what + "ahead_blocks=8 alone asks none (" + said(attn, none) + ")");
+  flyx_graph_stats pro{}, pro_none{}, pro_asked{};
+  const auto pro_want = rounds("tuning=rtxpro6000", &pro);
+  if (pro_want.empty()) {
+    std::printf("%sthe RTX PRO 6000 Blackwell Server Edition's table, not compiled for the loaded code: passed over\n",
+                what.c_str());
+    return;
+  }
+  check(same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=0", &pro_none), pro_want) &&
+            same_bits(rounds("tuning=rtxpro6000,gdn_ahead_blocks=8", &pro_asked), pro_want),
+        what + "the RTX PRO 6000 Blackwell Server Edition's table: every row's logits the same bits, asked or not");
+  check(same_graphs(pro, pro_none) && holds_requests(pro_asked, pro_none),
+        what + "the RTX PRO 6000 Blackwell Server Edition's table asks none (" + said(pro, pro_none) +
+            "), the option asks (" + said(pro_asked, pro_none) + ")");
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -4708,6 +4810,7 @@ int main(int argc, char** argv) {
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);
       test_layer_by_layer(dir, fused);
+      test_gdn_ahead(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);

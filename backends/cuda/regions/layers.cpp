@@ -1523,6 +1523,8 @@ void capture_gather(const Pass& ps, int32_t proj, bool is_out, const float* src,
 }
 }  // namespace
 
+static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead, int blocks);  // below
+
 // fused: the producers write the next GEMM's input already rounded (split for 1..16 rows,
 // bf16 for more), so the GEMM reads it as is.
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
@@ -1759,6 +1761,15 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   const bool direct = ps.round && ps.p->width == 0;
   const int next = direct ? kSlotNext : -1;
   const TreeRows* tree = tree_of(ps);
+  // The out projection's weights (GGML blocks) asked of L2 as the mixer starts (blocks_ahead): the mixer reads little
+  // from memory but the state, which it loads behind the in-projection, so the bytes travel on an idle bus and the
+  // projection finds them in L2.  On the GPUs whose tuning table names the blocks to ask from (gdn_ahead_blocks:
+  // measured as its entry in variants/sm120/tables/rtx5090.toml says; option gdn_ahead_blocks).
+  if (const int ahead = opts(L).gdn_ahead_blocks; ps.round && ahead > 0) {
+    L2Ranges r;
+    for (const BlockMat& w : g.w_out.blk) r.add(w, vd);
+    warm_side(ps, r, true, ahead);
+  }
   if (fused_mixer && ps.round) {
     GdnBufs replay = g.round_bufs(sb.replay);
     replay.d.sigmoid_output = g.gd.sigmoid_output;
@@ -3406,24 +3417,26 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
 
 // Byte ranges asked of L2 on a side stream, from the end of the kernels this pass has launched so far, beside the
 // ones it launches next; the side stream rejoins the main stream at the end of this pass (forward_nodes,
-// forward_layer_major).  On the expert stream (l2_warm), or with ahead on the ahead stream:
-// weights asked of L2 ahead of the launch that reads them (blocks_ahead).  false: nothing asked (no such stream: for
-// the ahead stream a GPU with no blocks to ask from, KernelOptions::ahead_blocks, or one before sm_90; a pass that is
-// not on its sequence's own stream).  A sequence's own round asks whatever else the device runs: beside other
-// sequences' rounds the bus has less idle time for the requests.
+// forward_layer_major).  On the expert stream (l2_warm), or with ahead on the ahead stream from `blocks` blocks of
+// threads at once: weights asked of L2 ahead of the launch that reads them (blocks_ahead).  false: nothing asked (no
+// such stream: for the ahead stream a GPU before sm_90, or a model none of whose weights the GPU's table or the
+// options give blocks to ask from, build_seq; no blocks given; a pass that is not on its sequence's own stream).  A
+// sequence's own round asks whatever else the device runs: beside other sequences' rounds the bus has less idle time
+// for the requests.
 static ExpertGroupTable group_table(const MoeBlock& f, const ExpertMat& w, const PagedProjectionPlanes& planes) {
   return expert_group_table(f.paged_group_bases_dev, f.paged_group_experts, f.paged_has_rs, w, planes);
 }
-static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false) {
+static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false, int blocks = 0) {
   auto* s = ps.s;
   const cudaStream_t st = ps.v.L.st;
   const SideStream& side = ahead ? s->ahead_side : s->expert_side;
   if (!r.count || !ps.res || !side.st || st != s->st) return false;  // a sequence's own stream (batched passes: not)
+  if (ahead && blocks <= 0) return false;
   CK(cudaEventRecord(side.fork, st));
   CK(cudaStreamWaitEvent(side.st, side.fork, 0));
   Launch on = ps.v.L;
   on.st = side.st;
-  const bool asked = ahead ? blocks_ahead(r, on) : l2_warm(r, side.st);
+  const bool asked = ahead ? blocks_ahead(r, on, blocks) : l2_warm(r, side.st);
   CK(cudaEventRecord(side.join, side.st));
   (ahead ? ps.res->ahead_work : ps.res->expert_work) = true;
   return asked;
@@ -3594,7 +3607,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (!is_swa) r.add(a.w_k_conv_proj.blk[0], H);
     r.add(a.w_v.blk[0], H);
     if (!is_swa) r.add(a.w_v_conv_proj.blk[0], H);
-    group_asked = warm_side(ps, r, true);
+    group_asked = warm_side(ps, r, true, ko.ahead_blocks);
   }
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;

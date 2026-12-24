@@ -91,8 +91,11 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 bool gemm_tuning_pdl(int tuning);
 // The blocks a launch's weights are asked of L2 from at once on the GPU this table names (blocks_ahead; the table's
 // own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
-// table and where it says none.  A launch's GPU asks by own_table.
+// table and where it says none.  A launch's GPU asks by own_table.  A relative attention group's input projections.
 int gemm_tuning_ahead_blocks(int tuning);
+// The same for a gated delta net's output projection in GGML blocks, asked as its mixer starts: the table's own
+// gdn_ahead_blocks, timed on gated delta nets' rounds (ahead_blocks is a relative attention group's count).
+int gemm_tuning_gdn_ahead_blocks(int tuning);
 // Whether a round's side stream goes ahead of the stream it forks from on the GPU this table names (the table's own
 // side_ahead, which no table inherits: BackendOptions::side_ahead, the schedule its rounds were timed with); false
 // without a table and where it says none.  The backend asks by own_table (take_table_counts).
