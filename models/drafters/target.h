@@ -53,6 +53,9 @@ struct MtpLayerBlocks {
   // rows after its fc (flyx_mtp_block::has_side, NemoChonk Nano's MTP).
   bool has_side = false;
   flyx_norm side_norm{-1, 0, 0.0, 0.0};
+  // Its MoE's routed experts an expert layer of their own (flyx_mtp_block::expert_layer; the models' choice:
+  // drafter_tree.h mtp_experts_apart).
+  bool expert_layer = false;
 };
 
 // Optional architecture callbacks for targets that can host an embedded or sidecar-GGUF MTP layer.

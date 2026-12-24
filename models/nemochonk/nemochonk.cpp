@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "models/common/decoder_tree_model.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/nemochonk/config.h"
@@ -327,8 +328,9 @@ void NemoChonk::beside_experts(int moe, const std::string& p, bool mtp) {
 
 // The MTP block's layer (block `layers` of the file that holds it): its attention, then its experts and their shared
 // expert, each with its own norm.  Nano's routes from ffn_pre_exp_norm(x0), x0 the rows after eh_proj (side rows of
-// the MTP block's), Flash's (no ffn_pre_exp_norm) from its FFN norm's output, as its shared expert reads.  Its
-// embedding and head are the trunk's.
+// the MTP block's), Flash's (no ffn_pre_exp_norm) from its FFN norm's output, as its shared expert reads; its routed
+// experts an expert layer of their own where the models make them one (drafters::mtp_experts_apart).  Its embedding
+// and head are the trunk's.
 drafters::MtpLayerBlocks NemoChonk::mtp_blocks(int companion) {
   const std::string p = gguf_mtp_block(c_.layers, companion);
   drafters::MtpLayerBlocks lb{};
@@ -337,6 +339,7 @@ drafters::MtpLayerBlocks NemoChonk::mtp_blocks(int companion) {
   lb.mlp = moe_block(p, /*mtp=*/true, lb.has_side);
   beside_experts(lb.mlp, p, /*mtp=*/true);
   if (lb.has_side) lb.side_norm = tables_.norm(p + "ffn_pre_exp_norm.weight", c_.hidden, 0, c_.rms_eps);
+  lb.expert_layer = drafters::mtp_experts_apart(tables_.weights, tables_.at(lb.mlp).moe);
   return lb;
 }
 

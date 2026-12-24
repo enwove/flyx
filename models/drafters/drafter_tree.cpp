@@ -81,14 +81,10 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
   return {};
 }
 
-bool mtp_experts_apart(const flyx_model_desc& d, int moe) {
-  if (moe < 0 || moe >= d.n_blocks || d.blocks[moe].kind != FLYX_BLOCK_MOE) return false;
-  const flyx_moe_block& e = d.blocks[moe].moe;
-  if (e.n_experts <= 0 || e.top_k <= 0) return false;
-  const auto mxfp4_bank = [&d](int w) {
-    if (w < 0 || w >= d.n_weights) return false;
-    const flyx_weight& x = d.weights[w];
-    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
+bool mtp_experts_apart(std::span<const flyx_weight> weights, const flyx_moe_block& e) {
+  const auto mxfp4_bank = [&weights](int w) {
+    const flyx_weight& x = weights[size_t(w)];
+    return x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
   };
   return mxfp4_bank(e.down) &&
          (e.gate_up >= 0 ? mxfp4_bank(e.gate_up) : mxfp4_bank(e.gate) && (e.up < 0 || mxfp4_bank(e.up)));
@@ -96,8 +92,7 @@ bool mtp_experts_apart(const flyx_model_desc& d, int moe) {
 
 bool mtp_routed_experts(const flyx_model_desc& d, int b) {
   if (!mtp_weight_parts_refusal(d, b).empty() || !d.blocks[b].mtp.expert_layer) return false;
-  const flyx_block& f = d.blocks[d.blocks[b].mtp.mlp];
-  return f.kind == FLYX_BLOCK_MOE && f.moe.n_experts > 0 && f.moe.top_k > 0;
+  return d.blocks[d.blocks[b].mtp.mlp].kind == FLYX_BLOCK_MOE;
 }
 
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
