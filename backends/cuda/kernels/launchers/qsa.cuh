@@ -86,6 +86,17 @@ struct SparseIndex {
   MRoPE rope;
   const float *qn, *kn;
   float eps, offset;
+  // ABI 142: FLYX_INDEX_QSA, or FLYX_INDEX_DSA (group 1, no rotary, no query norm; the DSA section below).  The
+  // members after it are DSA's alone, and their defaults are QSA's.
+  int mode = FLYX_INDEX_QSA;
+  const float* kb = nullptr;  // DSA: the key LayerNorm's bias (kn its weight)
+  float k_eps = 0.f;          // DSA: its eps
+  int key_bits = 16;          // DSA: keys rounded to binary16 (16) or kept float32 (32) before they are cached
+  const float* w = nullptr;   // DSA: the rows' head weights (index_w's outputs) [rows][ldw], row r proj's row r's
+  int ldw = 0;
+  float w_scale = 0.f;        // DSA: 1 / sqrt(dim heads)
+  const float* key = nullptr;  // DSA: the rows' projected keys [rows][ldk] (index_k's rows, stacked in the attention's
+  int ldk = 0;                 // w_in), row r proj's row r's; null: proj's key part, as QSA's
 };
 // A QSA layer's K/V in host memory, read by selection (qsa_cache.cu): every position in page-locked host memory
 // (host_k, host_v: [cap][nkv][hd] binary16 or e4m3; host_ks, host_vs: FP8 scales [cap][nkv], null for binary16), and
@@ -277,5 +288,20 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
 void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// ---- DSA: DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu; ABI 142) ----
+// SparseIndex::mode FLYX_INDEX_DSA takes the QSA launchers above with groups of one position (group 1: a row's
+// count is its position + 1, its own key among them), in template instances of their own:
+//   * qsa_write_index, index_keys: a row's key is LayerNorm(proj's key; kn, kb, k_eps) in float32 (mean and variance
+//     in two passes, each over one fixed tree), rounded to binary16 (kv16_of, saturating as ops::round_kv16) where
+//     key_bits is 16; it goes to the raw ring (float32 holding the rounded value, the 3 coordinates 0) and, off a
+//     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
+//     rotary).  compact_index moves a tree's accepted keys in the ring and caches them.
+//   * qsa_score_groups: score(r, s) = sum_h fmaf(w[r][h] w_scale, max(0, q_h . key_s), acc), h in order, each dot
+//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed; the same kernel and bits on
+//     every pass (prefill_tc is ignored: no tensor-core scoring), so a row's scores do not depend on its pass.
+//   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
+//     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
+//     with ratio 1); the 2-stage select past kQsaSelectSplitMin positions as QSA's.
+//   * qsa_selected_attention, indexed_attention: QSA's kernels at group 1 (no trailing partial group).
 
 }  // namespace flyx::cuda

@@ -875,7 +875,24 @@ void test_invalid_vision_modes(const char* backend) {
   rejected(true, FLYX_VPOS_BILINEAR_2D, FLYX_VROPE_NONE, "position mode");
   rejected(true, FLYX_VPOS_BILINEAR_HALF_PIXEL, FLYX_VROPE_AXIAL_2D, "rotary mode");
   rejected(false, FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO + 1, FLYX_VROPE_NONE, "position mode");
-  rejected(false, FLYX_VPOS_NONE, FLYX_VROPE_PAIRWISE_WH + 1, "rotary mode");
+  rejected(false, FLYX_VPOS_NONE, FLYX_VROPE_PAIRWISE_HW_INTERLEAVED + 1, "rotary mode");
+  rejected(true, FLYX_VPOS_NONE, FLYX_VROPE_PAIRWISE_HW_INTERLEAVED, "rotary mode");  // zero-based: no class row
+  {
+    TinyVlm bad;
+    bad.blocks[10].vision_merge.merge_mode = FLYX_VMERGE_SPATIAL_INTERLEAVE + 1;
+    flyx_node all[] = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0}, {FLYX_NODE_RUN, 9, 0, 0},
+                       {FLYX_NODE_RUN, 10, 0, 0}};
+    flyx_program merge_prog{FLYX_PHASE_VISION, 0, 64, 4, all};
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    flyx_bmodel* model = nullptr;
+    flyx_plan* plan = nullptr;
+    CHECK(api->open(&bad.desc, &opts, &model) == 0, api->last_error());
+    CHECK(api->lower(model, &merge_prog, &plan) != 0 &&
+              std::string(api->last_error()).find("merge mode") != std::string::npos,
+          "expected vision plan rejection: merge mode");
+    api->close(model);
+  }
 }
 
 void test_tiny_vlm_backends() {

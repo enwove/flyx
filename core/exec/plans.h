@@ -17,6 +17,11 @@ void free_plans(const flyx_backend_api* api, Plans* plans);
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary = false);
 
+// The plan of prompt passes of up to `rows` rows on a session's bound decode layout, in the row buffers each session
+// keeps for them (flyx_program::bound, flyx_seq_layout::bound_pass_rows).
+int lower_bound_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
+                        flyx_plan** out);
+
 // Reject widths beyond the model's launch limit.
 bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, std::string* err);
 

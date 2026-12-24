@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <utility>
 
 #include "core/interfaces/op_sizing.h"
 #include "core/plan/expert_heat.h"
@@ -85,11 +86,16 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
   std::unordered_map<int32_t, int> opener_to_phys;
   int next_phys = 0;
   LayerStepGeometry* cur = nullptr;
+  // A wide residual's READ runs right before its body: the visit the body opens takes its weights and launch.
+  double read_ahead_bytes = 0.0;
+  int read_ahead_launches = 0;
   auto start_visit = [&](int32_t block_idx) -> LayerStepGeometry& {
     auto [it, inserted] = opener_to_phys.emplace(block_idx, next_phys);
     if (inserted) ++next_phys;
     LayerStepGeometry g;
     g.physical_layer = it->second;
+    g.dense_weight_bytes = std::exchange(read_ahead_bytes, 0.0);
+    g.dense_launches = std::exchange(read_ahead_launches, 0);
     m->visits_.push_back(g);
     if (g.physical_layer >= int(m->phys_to_visit_.size())) {
       m->phys_to_visit_.resize(size_t(g.physical_layer + 1), -1);
@@ -100,7 +106,8 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
     return m->visits_.back();
   };
 
-  for (int32_t bi : run_blocks) {
+  for (size_t at = 0; at < run_blocks.size(); ++at) {
+    const int32_t bi = run_blocks[at];
     const flyx_block& blk = d.blocks[bi];
     switch (blk.kind) {
       case FLYX_BLOCK_EMBED:
@@ -113,6 +120,32 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         m->head_vocab_out_ = blk.head.vocab_out > 0 ? blk.head.vocab_out : blk.head.vocab;
         m->head_bytes_ += weight_entry_bytes(d, blk.head.w) + weight_entry_bytes(d, blk.head.norm.w);
         break;
+      case FLYX_BLOCK_HC: {
+        const auto& h = blk.hc;
+        if (h.phase != FLYX_HC_READ && h.phase != FLYX_HC_WRITE) {
+          if (cur) cur->dense_launches += 1;  // EXPAND, MIX, SCATTER, COLLAPSE: an auxiliary block's launch
+          break;
+        }
+        // A static wide residual's READ (its norm, and its side read where it has one) and WRITE: weights of the
+        // weight layer of the body the READ comes right before or the WRITE right after; the head's READ the head's.
+        const double w = h.phase == FLYX_HC_READ
+                             ? weight_entry_bytes(d, h.weights) + weight_entry_bytes(d, h.norm.w) +
+                                   (h.has_side ? weight_entry_bytes(d, h.side_weights) +
+                                                     weight_entry_bytes(d, h.side_norm.w)
+                                               : 0.0)
+                             : weight_entry_bytes(d, h.weights) + weight_entry_bytes(d, h.retain);
+        const int32_t next = at + 1 < run_blocks.size() ? d.blocks[run_blocks[at + 1]].kind : -1;
+        if (h.phase == FLYX_HC_READ && next == FLYX_BLOCK_HEAD) {
+          m->head_bytes_ += w;
+        } else if (h.phase == FLYX_HC_READ && (is_layer_opener(next) || (is_ffn_block(next) && !cur))) {
+          read_ahead_bytes += w;
+          read_ahead_launches += 1;
+        } else if (cur) {
+          cur->dense_weight_bytes += w;
+          cur->dense_launches += 1;
+        }
+        break;
+      }
       case FLYX_BLOCK_ATTN: {
         cur = &start_visit(bi);
         const auto& a = blk.attn;
@@ -135,6 +168,15 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->kv_bytes_per_token = kv_tok_bytes(a.n_kv, a.head_dim);
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
+        }
+        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // ABI 142: the lightning indexer's weights and work
+          cur->dense_weight_bytes += weight_entry_bytes(d, a.index_q) + weight_entry_bytes(d, a.index_k) +
+                                     weight_entry_bytes(d, a.index_w) + weight_entry_bytes(d, a.index_q_in.w) +
+                                     weight_entry_bytes(d, a.index_q_in.b) + weight_entry_bytes(d, a.index_k_out.w) +
+                                     weight_entry_bytes(d, a.index_k_out.b);
+          cur->dense_flops_per_row +=
+              2.0 * double(a.hidden) * (double(a.index_heads + 1) * double(a.index_dim) + double(a.index_heads));
+          cur->dense_launches += 4;  // the query input's LayerNorm, index_q, index_w and the key write
         }
         break;
       }
@@ -165,13 +207,23 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_GDN: {
         cur = &start_visit(bi);
         const auto& g = blk.gdn;
-        const double w = weight_entry_bytes(d, g.qkv) + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) +
-                         weight_entry_bytes(d, g.a) + weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
+        // q, k and v projected apart (qkv -1, ABI 142) or together
+        const double qkv = g.qkv >= 0 ? weight_entry_bytes(d, g.qkv)
+                                      : weight_entry_bytes(d, g.q) + weight_entry_bytes(d, g.k) +
+                                            weight_entry_bytes(d, g.v);
+        const double w = qkv + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) + weight_entry_bytes(d, g.a) +
+                         weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
                          weight_entry_bytes(d, g.norm.w) + weight_entry_bytes(d, g.out_norm.w);
-        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
+        // the conv's channels, nk dk + u (nk dk + nv dv) at u delta steps a token (the gated delta product's)
+        const double c = double(flyx_gdn_channels(&g));
+        cur->gdn_updates = std::max(g.updates, 1);
         cur->dense_weight_bytes += w;
         cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
-        cur->dense_launches += 4;
+        // The fused round takes one update a token, the norm before the gate and one norm weight for every head. Any
+        // other block is counted with its convolution, gates, recurrence and gated norm launched apart, as a gated
+        // delta product's rounds of more than a few rows are; its smaller rounds launch fewer.
+        const bool split_round = cur->gdn_updates > 1 || g.gate_first || g.out_norm_heads;
+        cur->dense_launches += split_round ? 7 : 4;
         break;
       }
       case FLYX_BLOCK_MLP: {
@@ -181,7 +233,8 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
                          weight_entry_bytes(d, f.norm.w) +
                          (f.has_post_norm ? weight_entry_bytes(d, f.post_norm.w) : 0.0);
         cur->dense_weight_bytes += w;
-        cur->dense_flops_per_row += 6.0 * double(f.hidden) * double(f.inter);
+        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1, ABI 142)
+        cur->dense_flops_per_row += 2.0 * (f.gate >= 0 ? 3.0 : 2.0) * double(f.hidden) * double(f.inter);
         cur->dense_launches += 3;
         break;
       }
@@ -199,19 +252,41 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         const double router_w = weight_entry_bytes(d, f.router) + weight_entry_bytes(d, f.norm.w);
         const int ne = std::max(f.n_experts, 1);
         const int tk = std::max(f.top_k, 1);
+        // ABI 142's latent experts read and write their latent width, and are RELU2's: up and down, two products a route
+        const double expert_width = f.latent > 0 ? double(f.latent) : double(f.hidden);
+        const double expert_mats = f.latent > 0 ? 2.0 : 3.0;
         cur->has_moe = true;
         cur->moe_hidden = f.hidden;
         cur->moe_inter = f.inter;
         cur->moe_n_experts = ne;
         cur->moe_top_k = tk;
+        cur->moe_latent = std::max(f.latent, 0);
         cur->moe_total_weight_bytes = all_exp;
         cur->moe_one_expert_bytes = all_exp / double(ne);
-        cur->moe_flops_per_route = 6.0 * double(f.hidden) * double(f.inter);
+        cur->moe_flops_per_route = 2.0 * expert_mats * expert_width * double(f.inter);
         cur->moe_router_and_shared_bytes += router_w + shared_w;
         cur->moe_router_and_shared_flops_per_row +=
             2.0 * double(f.hidden) * double(ne) +
             ((f.has_shared && f.shared_inter > 0) ? 6.0 * double(f.hidden) * double(f.shared_inter) : 0.0);
         cur->dense_launches += 4;
+        if (f.latent > 0) {
+          // every row's latent_down and latent_up (latent_norm between them), beside the router; and the MLP beside
+          // the latent experts, which the MoE block runs (no node of its own)
+          cur->moe_router_and_shared_bytes += weight_entry_bytes(d, f.latent_down) +
+                                              weight_entry_bytes(d, f.latent_up) +
+                                              weight_entry_bytes(d, f.latent_norm.w);
+          cur->moe_router_and_shared_flops_per_row += 4.0 * double(f.hidden) * double(f.latent);
+          cur->dense_launches += 3;
+          if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+            const auto& g = d.blocks[f.mlp].mlp;
+            cur->moe_router_and_shared_bytes +=
+                weight_entry_bytes(d, g.gate) + weight_entry_bytes(d, g.up) + weight_entry_bytes(d, g.down) +
+                weight_entry_bytes(d, g.norm.w) + (g.has_post_norm ? weight_entry_bytes(d, g.post_norm.w) : 0.0);
+            cur->moe_router_and_shared_flops_per_row +=
+                2.0 * (g.gate >= 0 ? 3.0 : 2.0) * double(g.hidden) * double(g.inter);
+            cur->dense_launches += 3;
+          }
+        }
         break;
       }
       default:

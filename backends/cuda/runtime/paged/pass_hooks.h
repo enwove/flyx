@@ -48,6 +48,7 @@ class PassAdmission {
   flyx_seq* seq_ = nullptr;
   int pass_rows_ = 0;
   bool active_ = false;
+  bool layer_major_ = false;
   bool plan_ = false;
   StepLists lists_;
   StepPreflight preflight_;
@@ -75,7 +76,8 @@ class PagedPassScope {
   static int matching_plan_chunk(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                                  bool aligned_slices);
   // Starts the pass `admission` admitted: with a plan, the tail preload and the first pulls (undone when either throws:
-  // a constructor that throws runs no destructor); without one, the sequence's K/V on their direct mappings.
+  // a constructor that throws runs no destructor); without one, the sequence's K/V on their direct mappings, and the
+  // pass's workspace in the sequence's own room where it holds it (own_ws_), else mapped from the pool.
   // `return_to_decode` (Pass::return_to_decode): the plan returns to the decode layout after this pass, which alone
   // starts the tail-of-pass decode preload; any other pass only drops a stale one before it uses the arena.
   PagedPassScope(PassAdmission admission, cudaStream_t st, bool release_on_exit, bool return_to_decode = false);
@@ -130,6 +132,8 @@ class PagedPassScope {
   // The published plan's steps as `seq`'s pass sees them: the active classes' pieces, the owner's alone.
   static StepLists active_lists(flyx_bmodel* m, flyx_seq* seq);
   void refresh_ws_base(size_t prev_mapped);
+  // own_ws_'s workspace for `bytes`: the sequence's own.bound_ws (std::out_of_range past it).
+  uint8_t* own_workspace(size_t bytes);
 
   flyx_bmodel* m_ = nullptr;
   flyx_seq* seq_ = nullptr;
@@ -141,6 +145,9 @@ class PagedPassScope {
   bool plan_active_ = false;
   bool strict_steps_ = false;
   bool direct_kv_ = false;  // bound caches mapped whole (no matching plan); held by the runtime
+  // No matching plan, one pass of no more rows than its sequence's own.bound_pass_rows (no sub-rows): the pass's
+  // workspace is the sequence's own.bound_ws, nothing mapped for it.
+  bool own_ws_ = false;
   size_t cursor_ = 0;
   int active_step_ = -1;
   int pending_tail_step_ = -1;

@@ -34,6 +34,13 @@ struct PathRates {
   int cpu_threads = 0, hybrid_threads = 0;
 };
 
+// Why the CPU computes none of the model's experts: "moe block N: its experts have no CPU path (latent experts)", for
+// its first target MoE block of latent experts (latent > 0, NemoChonk's), which the CPU's dots do not take
+// (cold_cpu_projection_fit); "" where it has none.  An MTP layer's MoE is the drafter's, never a cold layer.  Such a
+// layer pages through the GPU's paths all the same; open refuses the options that ask the CPU for its experts.
+// Squared-ReLU experts on hidden rows (Nemotron-H's) have no CPU path either; open takes those options for them, the
+// planner giving the CPU none of their work.
+std::string cpu_path_refusal(const flyx_model_desc& d);
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation
 // SwiGLU, SiTU or a gateless expert's relu^2, with no expert bias (not gpt-oss's).  Not a file of other GGML blocks

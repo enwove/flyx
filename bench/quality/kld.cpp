@@ -16,11 +16,15 @@
 //       [--lora DIR]            a LoRA adapter as Hugging Face PEFT saves it (EngineOptions::lora_file)
 //       [--image FILE ...]      pair each --text (assistant reply) 1:1 with an image prompt
 //       [--prompt TEXT]         user prompt sent with each --image (default: "Describe this image in detail.")
+//       [--chat-template FILE]  a Jinja chat template in place of the model file's (for --image)
 //       [--no-think]            disable thinking in multimodal chat template
 //       [--vision-device D]     disk | host | gpu | auto (default: disk)
 //       [--vision-quant Q]      q8 | exact | nvfp4 (default: q8)
 //       --save REF.bin          the distributions, for comparisons against them
 //       --ref REF.bin           compare with a file --save wrote (the same model's vocabulary, texts and tokens)
+//       --ref-llama-cpp FILE    compare with llama.cpp's distributions: a file `llama-perplexity -f TEXT -c N
+//                               --kl-divergence-base FILE` wrote (repeatable; its tokens and positions in place of
+//                               --text, --start and --tokens)
 //
 // Each text is read as a document from its start (Engine::document_tokens: the bos token first where the model's
 // chat template opens every conversation with it).  Each text: a fresh session prefills its first S tokens, then every position up to S + N is one plain round (one row:
@@ -30,6 +34,22 @@
 // vocabulary (float32) after a header with the texts' tokens; --ref prints, per text and in all: the mean KL
 // divergence D(ref || this) and its 90th / 99th percentiles, how often both put the same token first, and each one's
 // perplexity on the text.
+//
+// --ref-llama-cpp teacher forces the file's tokens at llama.cpp's positions (bench/quality/llama_kld_base.h): each
+// chunk of N tokens is read as above from position 0 by a fresh session (the bos in place of its first token where
+// llama.cpp's vocabulary added one: the file then starts with it, a special token), its first N/2 prefilled, then a
+// plain round at each position N/2 .. N-2, held to llama.cpp's record of that position.  It prints, per chunk and in
+// all: the mean KL divergence D(llama.cpp || this) over the entries the file resolves (llama.cpp's own --kl-divergence
+// sums the same ones), its 90th / 99th percentiles, how often both put the same token first, and each one's perplexity
+// on the chunks' second halves (llama.cpp's read from the file as its --kl-divergence reads it: a next token below
+// the floor counts as the floor).  The two engines run the same model file at their own defaults unless told otherwise;
+// a KL number goes with llama.cpp's commit and both command lines.
+//
+// --image prints a line an image: its tokens in the prompt, its tokens at its own size (the model's resize rule with no
+// budget) and the prompt's length.  It takes fewer where its budget shrank it: the GPU's memory's, or the context's
+// (--ctx): an image gets at most half of what the context leaves a prompt (Engine::image_token_budget_for), so at the
+// default context, 2048 up to 1024 --tokens, one of more than 888 tokens is shrunk.  A comparison with an engine that
+// took it whole would then compare two images.
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -42,9 +62,11 @@
 #include <string>
 #include <vector>
 
+#include "bench/quality/llama_kld_base.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
+#include "core/interfaces/vision.h"
 #include "core/session/session.h"
 #include "core/vision/image.h"
 
@@ -69,6 +91,43 @@ double percentile(std::vector<double> v, double q) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
   return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+}
+
+// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).
+bool image_tokens_at_own_size(const Engine& e, const interfaces::ImageInput& img, int* tokens, std::string* err) {
+  const interfaces::VisionAdapter* vis = e.model().vision();
+  interfaces::RgbImage rgb;
+  interfaces::PreparedMedia own;
+  if (!vis || !vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
+      !vis->preprocess(rgb, 0, &own, err))
+    return false;
+  *tokens = int(own.tokens.size());
+  return true;
+}
+
+// A fresh session's first n tokens of t, prefilled as generation prefills a prompt (the token it chooses after them
+// is replaced by the first forced position's).
+bool prefill(Session& s, const std::vector<int32_t>& t, int n, std::string* err) {
+  GenerateRequest rq;
+  rq.prompt.assign(t.begin(), t.begin() + n);
+  rq.max_new_tokens = 1;
+  rq.ignore_eos = true;
+  GenerateResult res;
+  return generate(s, rq, TextSink{}, &res, err) == 0;
+}
+
+// One teacher-forced position: the text's token as the input at pos, whatever the model chose there (rewind puts it
+// in), through a plain round; the head's logits into *z and their log-probabilities into *lp.
+bool forced_position(const flyx_backend_api* api, flyx_plan* plain, flyx_seq* seq, int pos, int32_t token,
+                     std::vector<float>* z, std::vector<float>* lp) {
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  flyx_round_result r{};
+  if (api->rewind(seq, pos, token) != 1 || api->launch(plain, seq, &g) != 0 || api->read(seq, &r) != 0 ||
+      api->logits(seq, 0, z->data()) != 0)
+    return false;
+  log_softmax(*z, lp);
+  return true;
 }
 
 // Run both orders on the same open model, so each expert and dense layer keeps the same placement.
@@ -195,28 +254,95 @@ struct Totals {
   std::vector<double> kl;
   long same_top = 0, n = 0;
   double nll = 0, nll_ref = 0;
-  void print(const char* name) const {
+  void add(const Totals& o) {
+    kl.insert(kl.end(), o.kl.begin(), o.kl.end());
+    same_top += o.same_top;
+    nll += o.nll;
+    nll_ref += o.nll_ref;
+    n += o.n;
+  }
+  void print(const std::string& name, const char* ref_name = "ref") const {
     double mean = 0;
     for (double k : kl) mean += k;
     mean /= std::max<size_t>(1, kl.size());
-    std::printf("%-28s %6ld positions  KL mean %.5f  p90 %.5f  p99 %.5f  same top-1 %6.2f%%  ppl %.4f (ref %.4f)\n",
-                name, n, mean, percentile(kl, 0.9), percentile(kl, 0.99), 100.0 * double(same_top) / double(n),
-                std::exp(nll / double(n)), std::exp(nll_ref / double(n)));
+    std::printf("%-28s %6ld positions  KL mean %.5f  p90 %.5f  p99 %.5f  same top-1 %6.2f%%  ppl %.4f (%s %.4f)\n",
+                name.c_str(), n, mean, percentile(kl, 0.9), percentile(kl, 0.99),
+                100.0 * double(same_top) / double(n), std::exp(nll / double(n)), ref_name,
+                std::exp(nll_ref / double(n)));
   }
 };
+
+// --ref-llama-cpp: every chunk of every file, teacher forced at llama.cpp's positions and held to its records there.
+int compare_llama_cpp(Engine& e, flyx_plan* plain, std::vector<bench::LlamaKldBase>& bases) {
+  const auto* api = e.api();
+  const int V = e.model().desc().vocab;
+  Totals all;
+  std::vector<float> z(size_t(V), 0.f), lp;
+  bench::LlamaKldRecord record;
+  std::string err;
+  for (auto& base : bases) {
+    if (base.n_vocab() != V) {
+      std::fprintf(stderr, "kld: %s holds distributions over %d tokens; the model's vocabulary has %d\n",
+                   base.path().c_str(), base.n_vocab(), V);
+      return 1;
+    }
+    // llama-perplexity reads special tokens in its text as text: a special token first is the bos its vocabulary
+    // adds, which it puts in place of every chunk's first token.
+    const int32_t bos = e.tokenizer().special(base.first_token()) ? base.first_token() : -1;
+    const std::string start = bos >= 0 ? "from token " + std::to_string(bos) + ", the bos" : "as the file holds it";
+    std::printf("%s: llama.cpp's distributions on %d chunks of %d tokens, positions %d..%d of each; each chunk read "
+                "%s\n",
+                base.path().c_str(), base.n_chunk(), base.n_ctx(), base.first(), base.first() + base.positions() - 1,
+                start.c_str());
+    for (int32_t c = 0; c < base.n_chunk(); ++c) {
+      const auto t = base.chunk_tokens(c, bos);
+      Session s(&e);
+      if (!s.init(&err) || !prefill(s, t, base.first(), &err)) {
+        std::fprintf(stderr, "kld: %s chunk %d: %s\n", base.path().c_str(), c, err.c_str());
+        return 1;
+      }
+      Totals one;
+      for (int32_t i = 0; i < base.positions(); ++i) {
+        const int32_t pos = base.first() + i;
+        if (!forced_position(api, plain, s.seq(), pos, t[size_t(pos)], &z, &lp)) {
+          std::fprintf(stderr, "kld: %s chunk %d, position %d: %s\n", base.path().c_str(), c, pos, api->last_error());
+          return 1;
+        }
+        if (!base.next(&record, &err)) {
+          std::fprintf(stderr, "kld: %s\n", err.c_str());
+          return 1;
+        }
+        const auto at = bench::compare_position(record, lp.data(), t[size_t(pos) + 1]);
+        one.kl.push_back(at.kl);
+        one.same_top += at.same_top;
+        one.nll += at.nll;
+        one.nll_ref += at.nll_base;
+        ++one.n;
+      }
+      one.print(base.path() + " #" + std::to_string(c), "llama.cpp");
+      all.add(one);
+      std::fflush(stdout);
+    }
+  }
+  all.print("all", "llama.cpp");
+  return 0;
+}
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] "
-                         "[--activations exact] [-v] (--save REF.bin | --ref REF.bin)\n");
+                         "[--activations exact] [-v] (--save REF.bin | --ref REF.bin)\n"
+                         "       kld MODEL --ref-llama-cpp FILE [--ref-llama-cpp FILE ...] [--backend-options O] "
+                         "[-v]\n");
     return 2;
   }
   const std::string model = argv[1];
-  std::vector<std::string> texts, images;
+  std::vector<std::string> texts, images, llama_refs;
+  bool positions_given = false;
   std::string save, ref, activations, backend_options, kv, kv_method;
-  std::string mmproj, lora, vision_device, vision_quant, prompt_text = "Describe this image in detail.";
+  std::string mmproj, lora, vision_device, vision_quant, chat_template, prompt_text = "Describe this image in detail.";
   double kv_ram = -1;
   int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
   int verbose = 0;
@@ -242,13 +368,17 @@ int main(int argc, char** argv) {
     else if (k == "--image") images.push_back(v);
     else if (k == "--prompt") prompt_text = v;
     else if (k == "--mmproj") mmproj = v;
+    else if (k == "--chat-template") chat_template = v;
     else if (k == "--lora") lora = v;
     else if (k == "--vision-device") vision_device = v;
     else if (k == "--vision-quant") vision_quant = v;
-    else if (k == "--tokens") tokens = std::atoi(v.c_str());
-    else if (k == "--start") {
+    else if (k == "--tokens") {
+      tokens = std::atoi(v.c_str());
+      positions_given = true;
+    } else if (k == "--start") {
       start = std::atoi(v.c_str());
       depths.push_back(start);
+      positions_given = true;
     }
     else if (k == "--ctx") ctx = std::atoi(v.c_str());
     else if (k == "--prefill-chunk") prefill_chunk = std::atoi(v.c_str());
@@ -257,6 +387,7 @@ int main(int argc, char** argv) {
     else if (k == "--workspace-csv") workspace_csv = v;
     else if (k == "--save") save = v;
     else if (k == "--ref") ref = v;
+    else if (k == "--ref-llama-cpp") llama_refs.push_back(v);
     else if (k == "--activations") activations = v;
     else if (k == "--backend-options") backend_options = v;
     else if (k == "--kv") kv = v;
@@ -273,19 +404,40 @@ int main(int argc, char** argv) {
                          "sub_rows == width runs one sub-pass per layer)\n");
     return 2;
   }
-  if (texts.empty() || (sub_rows == 0 && save.empty() == ref.empty())) {
-    std::fprintf(stderr, "kld: one --text at least, and --save or --ref\n");
+  const bool llama = !llama_refs.empty();
+  if (llama && (!texts.empty() || !images.empty() || positions_given || !save.empty() || !ref.empty() ||
+                sub_rows != 0)) {
+    std::fprintf(stderr, "kld: --ref-llama-cpp takes its tokens and positions from the file: no --text, --image, "
+                         "--start, --tokens, --save, --ref or --prefill-sub-rows beside it\n");
+    return 2;
+  }
+  if (!llama && (texts.empty() || (sub_rows == 0 && save.empty() == ref.empty()))) {
+    std::fprintf(stderr, "kld: one --text at least, and --save or --ref (or --ref-llama-cpp alone)\n");
     return 2;
   }
   if (!images.empty() && images.size() != texts.size()) {
     std::fprintf(stderr, "kld: --image count (%zu) must match --text count (%zu)\n", images.size(), texts.size());
     return 2;
   }
+  std::string err;
+  // Each file's header and tokens are read (and its size checked) before the model loads.
+  std::vector<bench::LlamaKldBase> bases(llama_refs.size());
+  int llama_ctx = 0;
+  for (size_t i = 0; i < llama_refs.size(); ++i) {
+    if (!bases[i].open(llama_refs[i], &err)) {
+      std::fprintf(stderr, "kld: %s\n", err.c_str());
+      return 1;
+    }
+    llama_ctx = std::max(llama_ctx, int(bases[i].n_ctx()));
+  }
   EngineOptions o;
   o.verbose = verbose;
   o.speculative = false;
   o.lookup = false;
-  o.max_ctx = ctx > 0 ? ctx : (!images.empty() ? std::max(2048, tokens + 1024) : start + tokens + 64);
+  o.max_ctx = ctx > 0           ? ctx
+              : llama           ? llama_ctx + 64
+              : !images.empty() ? std::max(2048, tokens + 1024)
+                                : start + tokens + 64;
   o.ctx_given = true;
   // A prefill comparison loads at a pass the backend takes whole; the layer_by_layer arm lowers its own wider one.
   if (prefill_chunk > 0)
@@ -303,13 +455,20 @@ int main(int argc, char** argv) {
   if (!kv_method.empty()) o.kv_method = kv_method;
   if (kv_ram >= 0) o.kv_ram = int64_t(kv_ram * 1e9);
   if (!mmproj.empty()) o.mmproj_file = mmproj;
+  if (!chat_template.empty()) {
+    std::ifstream f(chat_template, std::ios::binary);
+    if (!f) {
+      std::fprintf(stderr, "kld: cannot read %s\n", chat_template.c_str());
+      return 1;
+    }
+    o.chat_template.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
   o.lora_file = lora;
   if (!vision_device.empty()) o.vision_device = vision_device;
   if (!vision_quant.empty()) o.vision_quant = vision_quant;
   if (images.empty() && mmproj.empty()) o.vision = false;
   o.backend_options = backend_options;
   Engine e;
-  std::string err;
   const auto load_begin = std::chrono::steady_clock::now();
   if (!e.load(model, o, &err)) {
     std::fprintf(stderr, "load: %s\n", err.c_str());
@@ -342,6 +501,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "kld: no plain round plan\n");
     return 1;
   }
+  if (llama) return compare_llama_cpp(e, plain, bases);
 
   // Tokenize texts: text-only mode needs start + tokens + 1; multimodal mode teacher-forces tokens + 1 reply tokens.
   const bool multimodal = !images.empty();
@@ -423,6 +583,17 @@ int main(int argc, char** argv) {
       }
       base_pos = int(pr.gen.prompt.size());
       t_start = 0;
+      int own_tokens = 0;
+      if (!image_tokens_at_own_size(e, *img, &own_tokens, &err)) {
+        std::fprintf(stderr, "image %s: %s\n", images[ti].c_str(), err.c_str());
+        return 1;
+      }
+      if (pr.gen.media_spans.size() != 1) {
+        std::fprintf(stderr, "image %s: the prompt holds %zu images\n", images[ti].c_str(), pr.gen.media_spans.size());
+        return 1;
+      }
+      std::printf("image %s: %d tokens (%d at its own size), prompt %d tokens\n", images[ti].c_str(),
+                  pr.gen.media_spans[0].n_tokens, own_tokens, base_pos);
       pr.gen.max_new_tokens = 1;
       pr.gen.ignore_eos = true;
       GenerateResult res;
@@ -430,31 +601,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "prefill: %s\n", err.c_str());
         return 1;
       }
-    } else {
-      GenerateRequest rq;
-      rq.prompt.assign(t.begin(), t.begin() + start);
-      rq.max_new_tokens = 1;
-      rq.ignore_eos = true;
-      GenerateResult res;
-      if (generate(s, rq, TextSink{}, &res, &err) != 0) {
-        std::fprintf(stderr, "prefill: %s\n", err.c_str());
-        return 1;
-      }
+    } else if (!prefill(s, t, start, &err)) {
+      std::fprintf(stderr, "prefill: %s\n", err.c_str());
+      return 1;
     }
     Totals one;
-    flyx_gen_params g{};
-    g.top_p = 1.f;
-    flyx_round_result r{};
     for (int step = 0; step < tokens; ++step) {
       const int seq_pos = base_pos + step;
       const size_t ti_pos = size_t(t_start + step);
-      // the text's token is the input at position seq_pos, whatever the model chose there
-      if (api->rewind(s.seq(), seq_pos, t[ti_pos]) != 1 || api->launch(plain, s.seq(), &g) != 0 ||
-          api->read(s.seq(), &r) != 0 || api->logits(s.seq(), 0, z.data()) != 0) {
+      if (!forced_position(api, plain, s.seq(), seq_pos, t[ti_pos], &z, &lp)) {
         std::fprintf(stderr, "kld: position %d: %s\n", seq_pos, api->last_error());
         return 1;
       }
-      log_softmax(z, &lp);
       const int32_t next = t[ti_pos + 1];
       if (out) {
         std::fwrite(lp.data(), sizeof(float), lp.size(), out);
@@ -479,12 +637,8 @@ int main(int argc, char** argv) {
     if (out) {
       std::printf("%-28s %6ld positions  ppl %.4f\n", texts[ti].c_str(), one.n, std::exp(one.nll / double(one.n)));
     } else {
-      one.print(texts[ti].c_str());
-      all.kl.insert(all.kl.end(), one.kl.begin(), one.kl.end());
-      all.same_top += one.same_top;
-      all.nll += one.nll;
-      all.nll_ref += one.nll_ref;
-      all.n += one.n;
+      one.print(texts[ti]);
+      all.add(one);
     }
     std::fflush(stdout);
   }

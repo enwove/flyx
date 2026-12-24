@@ -14,7 +14,8 @@ token for token.
 4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
 5. [Gemma 4 against llama.cpp, vLLM and SGLang](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000): every size and format each engine serves, short prompts and a 200K-token one, plain and with Google's assistant.
 6. [Muse Glimmer 1.5 30B and Qwen4-35B-A3B on five GPUs (v0.4.1)](#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041): five-GPU decode with DFlash2, 4K and 32K 2-bit StrataFlux, INT4-Q4_K, and Gate 4 token-ID verification.
-7. [Benchmarking tools in this repo](#7-benchmarking-tools-in-this-repo).
+7. [Mistral 5 (NemoChonk) against llama.cpp](#7-mistral-5-nemochonk-against-llamacpp-rtx-pro-6000-rtx-5090): Nano with every weight on the GPU and with its experts in host memory, Flash with its experts in host memory, plain and with the MTP.
+8. [Benchmarking tools in this repo](#8-benchmarking-tools-in-this-repo).
 
 ---
 
@@ -993,7 +994,124 @@ python -I bench/ab/same_runs.py qwen4-code-df.json qwen4-code-plain.json --answe
 
 ---
 
-## 7. Benchmarking tools in this repo
+## 7. Mistral 5 (NemoChonk) against llama.cpp (RTX PRO 6000, RTX 5090)
+
+Mistral's NemoChonk-Nano-95B-A7B-Preview and NemoChonk-Flash-422B-A24B-Preview as ggml-org's GGUFs, `MXFP4` experts with
+their MTP sidecars (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`,
+`ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF` at `0ae3ff01`). Nano (53.4 GB) runs with every weight on an RTX PRO
+6000 and with its experts in host memory on an RTX 5090; Flash (227 GB) with its experts in host memory on the RTX PRO
+6000. flyx at PR #646's `fd42349d` (CUDA 13.0, `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real`), every option at its
+default; llama.cpp `e251ff1f` (CUDA 13.0) with the flags of the commands below. Both engines served one request at a
+time over the OpenAI API (`bench/ab/chat_bench.py`), greedy, thinking off (`reasoning_effort` low), the same requests,
+no prompt reused but in the follow-ups (which reuse their conversation's as each engine does by default):
+
+- decode: `chat_short` 1-10 and `code_short` 1-8 of `bench/prompts/` (Flash: 1-5 of each), 256 tokens each with
+  `ignore_eos`; the tokens after the first over the time from the first to the last;
+- TTFT: the median time to the first streamed token over those sets; follow-up: 5 conversations (`chat_short` 1-5) of
+  3 turns of 24 tokens, the median of the second and third turns;
+- prefill: prompts of 1,003, 5,577 and 33,384 tokens (`bench/prompts/prompt_6k.txt`'s first 4,029 bytes, the whole
+  file, and 6 copies of it), 1 output token, the prompt's tokens over the request's time end to end, the best of 3,
+  each request with a first line of its own so that nothing is reused.
+
+flyx learns which experts decoding routes to (the decode expert profile). Every flyx server started from a profile
+learned on 14 prompts that no timed set uses (`chat_short` 11-24). Every cell is the slower and the faster of 2 runs,
+the engines run by turns; in brackets, how much faster flyx is than the llama.cpp row above it on the means of the
+runs (for a time to the first token, llama.cpp's time over flyx's). Decode and prefill in tokens a second, TTFT in ms.
+
+### RTX PRO 6000: Nano with every weight on the GPU
+
+One RTX PRO 6000 Blackwell Server Edition in the cloud (96 GB, driver `595.112.07`, PCIe 5 x16; 27 CPU threads of two
+EPYC 9554, 175 GiB of host memory), `--ctx 16384` for decode and TTFT, 40960 for prefill.
+
+| | decode, chat | decode, code | TTFT, chat | TTFT, code | TTFT, follow-up |
+|---|---|---|---|---|---|
+| llama.cpp | 151.4-151.8 | 151.9-152.1 | 98-108 | 104-114 | 107-117 |
+| flyx | 180.8-183.5 (+20%) | 197.9-202.8 (+32%) | 93-94 (+10%) | 84-87 (+27%) | 68-69 (+64%) |
+| llama.cpp + MTP | 179.9-184.3 | 216.1-219.2 | 136-148 | 130-147 | 136-148 |
+| flyx + MTP | 232-241 (+30%) | 322.6-323.1 (+48%) | 108-116 (+27%) | 95-98 (+44%) | 74-75 (+91%) |
+
+Prefill (llama.cpp's default batch, and `-ub 8192 -b 8192`, its fastest here):
+
+| | 1,003 tokens | 5,577 tokens | 33,384 tokens |
+|---|---|---|---|
+| llama.cpp | 3,204-3,355 | 4,367-4,391 | 4,455-4,467 |
+| llama.cpp `-ub 8192` | 3,688-3,814 | 5,154-5,207 | 4,989-5,010 |
+| flyx | 4,709-4,754 (+26%) | 10,684 (+106%) | 10,104-10,501 (+106%) |
+| llama.cpp + MTP | 2,748-2,874 | 4,033-4,062 | 4,179-4,182 |
+| flyx + MTP | 4,709-4,754 (+68%) | 9,819-10,196 (+147%) | 10,348-10,423 (+148%) |
+
+### RTX PRO 6000: Flash with its experts in host memory
+
+The same machine, `--ctx 16384`. flyx copies the experts a round routes to from host memory and keeps those that
+decoding routes to most on the GPU; llama.cpp `--fit on` holds what fits and computes the other experts on the CPU.
+
+| | decode, chat | decode, code | TTFT, chat | TTFT, code | TTFT, follow-up | 1,003 tokens | 5,577 tokens |
+|---|---|---|---|---|---|---|---|
+| llama.cpp | 28.6-30.9 | 26.8-29.6 | 609-685 | 925-934 | 724-780 | 281 | 266-268 |
+| flyx | 20.6-20.9 (-30%) | 21.2-21.4 (-24%) | 854-901 (-26%) | 999-1,002 (-7%) | 638-640 (+18%) | 339-344 (+22%) | 1,212-1,225 (+356%) |
+| llama.cpp + MTP | 29.3-30.1 | 29.9-31.2 | 792-798 | 1,030-1,094 | 860-887 | 263-264 | 254-257 |
+| flyx + MTP | 21.6-21.8 (-27%) | 23.2-23.7 (-23%) | 940-1,037 (-20%) | 1,019-1,071 (+2%) | 645-652 (+35%) | 324-341 (+26%) | 1,021-1,054 (+306%) |
+
+### RTX 5090: Nano with its experts in host memory
+
+One RTX 5090 in the cloud (32 GB, driver `595.112.13`, PCIe 4 x16; 12 CPU threads of two EPYC 7543, 109 GiB of host
+memory), `--ctx 16384` for decode and TTFT, 40960 for prefill; llama.cpp `--moe-cache-fit`, its fastest offload here.
+
+| | decode, chat | decode, code | TTFT, chat | TTFT, code | TTFT, follow-up |
+|---|---|---|---|---|---|
+| llama.cpp | 110.4-115.8 | 103.4-111.8 | 367.5-433.5 | 532-552.5 | 270-272.5 |
+| flyx | 145.3-154.1 (+32%) | 142.8-151 (+37%) | 198.5-205.5 (+98%) | 266.5-278 (+99%) | 93.5-102 (+177%) |
+| llama.cpp + MTP | 116.4-138.9 | 128.3-147.1 | 320-509.5 | 456.5-650.5 | 273-321 |
+| flyx + MTP | 164.7-169 (+31%) | 164.7-168.5 (+21%) | 226-233.5 (+81%) | 299-302.5 (+84%) | 103-103.5 (+188%) |
+
+Prefill:
+
+| | 1,003 tokens | 5,577 tokens | 33,384 tokens |
+|---|---|---|---|
+| llama.cpp | 965-969 | 2,625-2,846 | 2,822-2,934 |
+| flyx | 1,051-1,052 (+9%) | 3,223-3,265 (+19%) | 8,584-8,666 (+200%) |
+| llama.cpp + MTP | 927-945 | 2,569-2,664 | 2,812-2,902 |
+| flyx + MTP | 907-936 (-2%) | 3,294-3,464 (+29%) | 8,512-8,797 (+203%) |
+
+flyx is ahead of llama.cpp in every Nano cell on both cards but one, the RTX 5090's 1,003-token prompt with the MTP
+(2% behind). On Flash it prefills 22-26% faster at 1,003 tokens, 4.1-4.6 times as fast at 5,577, and answers a
+follow-up sooner, while llama.cpp decodes about 30% faster and answers a first short prompt sooner: llama.cpp computes
+the experts it does not hold on the CPU (27 threads) in host memory, where flyx copies those a round routes to over
+PCIe and computes every expert on the GPU, which pays at a prompt's many rows and costs at a round's one (Flash reads
+24B parameters a token). llama.cpp's Flash rows without its MTP are its second and third runs: its first ran beside
+other work on the host.
+
+The MTP never changes flyx's replies: every reply with it, in every set on both cards, is the plain reply token for
+token; llama.cpp's MTP changes some of its greedy replies. Against llama.cpp's exact path (its experts on the CPU,
+`-cmoe --no-op-offload`; `bench/quality/kld --ref-llama-cpp`, 8 texts, Flash 4), the mean KL D(llama.cpp || flyx) is
+0.0030 for Nano with every weight on the RTX PRO 6000 (the same top-1 at 97.4% of positions), 0.0031 with its experts
+in host memory on the RTX 5090 (97.1%), and 0.0031 for Flash (97.5%).
+
+SGLang's NemoChonk support (sgl-project/sglang#59465) serves neither model on one of these cards: its paths for
+NemoChonk's MXFP4 experts are SM100's, or dequantize them to bf16, more than the card holds.
+
+```sh
+# flyx (M: the model's first GGUF, D: its mtp-*.gguf; C: 16384, or 40960 for the prefill prompts)
+# the decode expert profile, learned once on prompts no timed set uses
+sed -n 11,24p bench/prompts/chat_short.jsonl > learn.jsonl
+flyx bench M --prompts learn.jsonl -n 256 --ignore-eos --ctx 16384 --no-spec
+flyx serve M --ctx C --drafter none                  # flyx
+flyx serve M --ctx C --drafter-file D                # flyx + MTP
+# llama.cpp, T: the machine's CPU threads (27, 12)
+llama-server -m M -fa on -c C -np 1 --jinja -t T -ngl 99 [-ub 8192 -b 8192] [-md D --spec-type draft-mtp]  # Nano, RTX PRO 6000
+llama-server -m M -fa on -c C -np 1 --jinja -t T --fit on -lm dio [-md D --spec-type draft-mtp]             # Flash
+llama-server -m M -fa on -c C -np 1 --jinja -t T --moe-cache-fit [-md D --spec-type draft-mtp]              # Nano, RTX 5090
+# each server alone on the GPU (URL: its address, P: bench/prompts/)
+python -I bench/ab/chat_bench.py URL decode P/chat_short.jsonl --limit 10 --tokens 256   # code_short: --limit 8
+python -I bench/ab/chat_bench.py URL turns P/chat_short.jsonl --limit 5 --tokens 24
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --head 4029 --label prompt_1k.txt    # 1,003 tokens
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt                                      # 5,577
+python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label prompt_32k.txt     # 33,384
+```
+
+---
+
+## 8. Benchmarking tools in this repo
 
 | Tool | Purpose & Command |
 |---|---|
@@ -1007,9 +1125,11 @@ python -I bench/ab/same_runs.py qwen4-code-df.json qwen4-code-plain.json --answe
 | `bench/replay/record_proxy.py`, `bench/replay/fetch_prompts.py` | A real Claude Code session recorded: a proxy between Claude Code and `flyx serve` that passes every stream through as it comes and writes each `/v1/messages` request (its `kind`: main, auxiliary, subagent, compaction, `count_tokens`) to a JSONL trace (`record_proxy.py --upstream URL --out trace.jsonl`); `fetch_prompts.py record --prompt NAME --upstream URL --out trace.jsonl` runs a multi-turn `claude -p` session on one of five coding prompts of `abilzerian/LLM-Prompt-Library` (MIT; fetched at a pinned commit, SHA-256 checked, into a cache outside the repository, never kept here) in a clone of this repository at a fixed commit. |
 | `bench/replay/trace_replay.py` | Such a trace replayed as a deterministic benchmark: every request sent again with `max_tokens` N, `ignore_eos`, a fixed `seed` (preserving realistic recorded/default sampling and `thinking`; optional `--greedy`), streamed; per turn TTFT, engine prefill and decode (the request log's, by message id), e2e, tokens and a SHA-256 of the reply; `--abba --runs 5 --a-cmd ... --b-cmd ...` runs two builds on fresh servers in ABBA order; `--compare A B [--aa-baseline X Y]` fails when any reply differs and calls a regression where a median (TTFT, prefill, decode tok/s, e2e) is worse by more than max(A/A noise, `--threshold-pct` 1%), with a markdown table for a PR. |
 | `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `tcg`, `w4a4`, `place`, `pick`, `gdn`, `attn`, `flash`, `flash_pack`, `relflash`, `relround`, `mlp`, `blocks`, `q8runs`, `passtiles`, `rounds`, `group`, `moe`, `moe_pass`, `route`, `moe_prefill`, `sublayer`, `loopctl`, `strata`, `mma`, `host_read`, `graphs`; `cuda_bench tcg [ROWS...]`: the prefill GEMM's configurations on Gemma 4's dense shapes at a short prompt's rows; `cuda_bench flash NH NKV TOKENS CHUNK [HD [WINDOW]]`: prefill attention of one prompt in passes of CHUNK rows, WINDOW > 0 a sliding window of that many keys (binary16 cache alone); `cuda_bench flash_pack` (the same arguments): `flash`'s passes on the per-head prefill attention kernel, a query head a block against two query heads of a KV head a block (GQA packing), ms each way and whether both gave the same bits; `cuda_bench moe_prefill [gptoss\|q8_0\|mxfp4\|bf16] [ROWS...]`: experts in prefill passes, each model's activation fused, Gemma 4 26B-A4B's and gpt-oss-20b's; `cuda_bench place KMAX [unlisted:]NxK...`: the 1..16-row GEMMs at 8 placements of a session's scratch, with the driver's shared memory carveout and with `skinny_l1`, the one the table's rule gives marked; `unlisted:` as a shape no table lists) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
+| `bench/quality/kld` | Next-token distributions on texts fed token by token (teacher forcing), against another setting's or llama.cpp's: KL divergence (mean, p90, p99), the same top-1 and both perplexities. Against another setting: `kld MODEL --text FILE [--text FILE ...] --start S --tokens N --save REF.bin`, then the same with the other setting and `--ref REF.bin`. Against llama.cpp on the same model file: `llama-perplexity -m MODEL -f TEXT -c 512 --kl-divergence-base llama.kld` (TEXT of at least twice `-c` tokens), then `kld MODEL --ref-llama-cpp llama.kld`: each of the file's chunks through flyx from its first token (the bos where llama.cpp's vocabulary adds one), its second half compared position by position; the KL is D(llama.cpp || flyx) over the entries the file resolves, as `llama-perplexity --kl-divergence` sums it, and llama.cpp's perplexity is the file's as it reads it (a next token below the floor counts as the floor). The file's layout is llama.cpp `075e6c75`'s; a file whose size its header does not give is refused, and a KL number goes with llama.cpp's commit and both command lines. With `--image` (a reply teacher forced after an image and `--prompt`) it prints each image's tokens in the prompt against its tokens at its own size: an image gets at most half of what the context leaves a prompt, so at the default context (2048) one of more than 888 tokens is shrunk; give `--ctx` room (another engine's context) where the comparison is with an engine that takes it whole. |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`. |
 | `bench/ab/rounds_by_kind.py` | Such records' rounds by what they were (plain decoding's, a drafter's by the drafts it verified, a lookup round's): each kind's share and time from the gaps between the host's reads, a reply's first rounds (a fresh session's graph captures) left out, the steady rate, and several runs priced at the costs they share: `python -I bench/ab/rounds_by_kind.py RUN1.json RUN2.json [--skip N]`. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
 | `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3, 4 and 5). |
+| `bench/ab/chat_bench.py` | An OpenAI-compatible chat server (flyx, llama.cpp, SGLang, vLLM) as a chat client sees it, one request at a time, streamed, greedy, the same body for every engine: `decode` (a set's decode tok/s and TTFT), `prefill` (a prompt file, or its first bytes, or copies of it: the best of three end-to-end 1-token requests and of three streamed TTFTs, each request with its own first line) and `turns` (two follow-ups in each conversation: their TTFT) (section 7). |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |

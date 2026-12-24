@@ -193,30 +193,42 @@ void test_vision_pos_embed() {
 
 void test_vision_rope_2d() {
   std::printf("vision_rope_2d\n");
-  for (int hd : {72, 64}) {  // 72: Qwen3.8-27B ViT; 64: standard
-    seed("vision_rope_2d", hd);
-    const int nh = 16, pw = nh * hd, ld = 3 * pw;
-    const int32_t grid[3] = {1, 8, 12};
-    const int N = 8 * 12;
-    const double theta = 10000.0;
-    std::vector<int32_t> ch, cw;
-    ops::vision_spatial_coords(grid, 1, 2, &ch, &cw);
-    const Vec qkv = randv(size_t(N) * ld);
-    for (bool pairwise : {false, true}) {
-      if (pairwise) ch[0] = cw[0] = -1;  // CLS has zero angle in both axes.
+  struct Case {
+    int mode;
+    int32_t grid[3];
+    bool class_row;  // the first row a class token's (coordinate -1: zero angle on both axes)
+  };
+  // 110 rows: the most patches a side of a Pixtral image has (1540 / 14), its angles the widest.
+  const Case cases[] = {{FLYX_VROPE_AXIAL_2D, {1, 8, 12}, false},
+                        {FLYX_VROPE_PAIRWISE_WH, {1, 8, 12}, true},
+                        {FLYX_VROPE_PAIRWISE_HW_INTERLEAVED, {1, 8, 12}, false},
+                        {FLYX_VROPE_PAIRWISE_HW_INTERLEAVED, {1, 110, 6}, false}};
+  for (int hd : {72, 64, 128}) {  // 72: Qwen3.8-27B ViT; 64: standard; 128: Pixtral
+    for (const Case& c : cases) {
+      seed("vision_rope_2d", hd, c.mode, c.grid[1]);
+      const int nh = 16, pw = nh * hd, ld = 3 * pw;
+      const int N = c.grid[1] * c.grid[2];
+      const double theta = 10000.0;
+      std::vector<int32_t> ch, cw;
+      ops::vision_spatial_coords(c.grid, 1, 2, &ch, &cw);
+      if (c.class_row) ch[0] = cw[0] = -1;
+      const Vec qkv = randv(size_t(N) * ld);
       Vec want = qkv;
       for (int r = 0; r < N; ++r) {
         for (int h = 0; h < nh; ++h) {
-          ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
-          ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
+          ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, c.mode);
+          ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd,
+                             c.mode);
         }
       }
       float* dqkv = up(qkv);
       int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
       CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
       CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-      vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0, pairwise);
-      expect("vision_rope_2d hd=" + std::to_string(hd), down(dqkv, qkv.size()), want, 1e-5);
+      vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0, c.mode);
+      expect("vision_rope_2d mode=" + std::to_string(c.mode) + " hd=" + std::to_string(hd) + " grid " +
+                 std::to_string(c.grid[1]) + "x" + std::to_string(c.grid[2]),
+             down(dqkv, qkv.size()), want, 1e-5);
       cudaFree(dqkv);
       cudaFree(dch);
       cudaFree(dcw);
@@ -287,19 +299,25 @@ void test_vision_windows() {
   cudaFree(dorder);
 }
 
-// Each 2 x 2 patches' features as one row of their channels interleaved (FLYX_VMERGE_SPATIAL_INTERLEAVE).
+// Each merge block's patches (2 x 2, 3 x 3) as one row of their channels interleaved (FLYX_VMERGE_SPATIAL_INTERLEAVE).
 void test_vision_interleave() {
   std::printf("vision_interleave_blocks\n");
   seed("vision_interleave_blocks", 24, 4, 1152);
-  for (int H : {1152, 37}) {
-    const int nb = 24, grp = 4;
+  struct Case {
+    int nb, grp, H;
+  };
+  // 24 x 4 x 2048: Pixtral's patch merger input (Mistral 3's merge of 2);
+  // 7 x 9 x 72: a merge of 3 (nine rows a block), a width that is no power of two
+  for (const Case& c : {Case{24, 4, 1152}, Case{24, 4, 37}, Case{24, 4, 2048}, Case{7, 9, 72}}) {
+    const int nb = c.nb, grp = c.grp, H = c.H;
     Vec x = randv(size_t(nb) * grp * H);
     for (double& v : x) v = double(float(v));  // the float32 the kernel moves
     Vec want(x.size());
     ops::vision_interleave_blocks(x.data(), nb, grp, H, want.data());
     float *dx = up(x), *dout = dev<float>(want.size());
     vision_interleave_blocks(dx, nb, grp, H, dout, 0);
-    expect("vision_interleave_blocks 24x4x" + std::to_string(H), down(dout, want.size()), want, 0.0);
+    expect("vision_interleave_blocks " + std::to_string(nb) + "x" + std::to_string(grp) + "x" + std::to_string(H),
+           down(dout, want.size()), want, 0.0);
     cudaFree(dx);
     cudaFree(dout);
   }

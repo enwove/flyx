@@ -5,7 +5,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <string>
 #include <system_error>
+
+#include "backends/cuda/runtime/read_text.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -152,7 +156,28 @@ size_t trim_mapped_pages(const void* p, size_t bytes) {
 #else
 constexpr bool kTrimsPages = false;
 
+#if defined(__linux__)
+ProcessMemorySample sample_process_memory() {
+  LinuxMemoryFiles files;
+  // The process's cgroup (v2), "0::<path>" in /proc/self/cgroup: "/" in a container with its own cgroup namespace.
+  const std::string cgroup = read_text("/proc/self/cgroup");
+  size_t at = cgroup.rfind("\n0::");
+  at = cgroup.compare(0, 3, "0::") == 0 ? 0 : (at == std::string::npos ? at : at + 1);
+  if (at != std::string::npos) {
+    const size_t end = std::min(cgroup.find('\n', at), cgroup.size());
+    std::string dir = "/sys/fs/cgroup" + cgroup.substr(at + 3, end - at - 3);
+    if (dir.back() != '/') dir += '/';
+    files.cgroup_max = read_text(dir + "memory.max");
+    files.cgroup_current = read_text(dir + "memory.current");
+    files.cgroup_stat = read_text(dir + "memory.stat");
+  }
+  files.meminfo = read_text("/proc/meminfo");
+  files.self_status = read_text("/proc/self/status");
+  return linux_memory_sample(files);
+}
+#else
 ProcessMemorySample sample_process_memory() { return {}; }
+#endif
 WorkingSetFloorResult set_working_set_floor(size_t) { return {}; }
 bool lock_working_set_range(void*, size_t) { return false; }
 void unlock_working_set_range(void*, size_t) noexcept {}
@@ -160,6 +185,55 @@ void prefetch_host_range(const void*, size_t) noexcept {}
 
 size_t trim_mapped_pages(const void*, size_t) { return 0; }
 #endif
+
+namespace {
+// The number after `key` at the start of a line of `text` ("key value [kB]"), times 1024 for a kB figure; 0 if absent.
+uint64_t keyed_value(const std::string& text, const char* key) {
+  const size_t key_len = std::strlen(key);
+  for (size_t line = 0; line < text.size();) {
+    const size_t end = std::min(text.find('\n', line), text.size());
+    if (end - line > key_len && text.compare(line, key_len, key) == 0 &&
+        (text[line + key_len] == ' ' || text[line + key_len] == '\t')) {
+      size_t i = line + key_len;
+      while (i < end && (text[i] == ' ' || text[i] == '\t')) ++i;
+      uint64_t v = 0;
+      while (i < end && text[i] >= '0' && text[i] <= '9') v = v * 10 + uint64_t(text[i++] - '0');
+      while (i < end && text[i] == ' ') ++i;
+      return text.compare(i, 2, "kB") == 0 ? v * 1024 : v;
+    }
+    line = end + 1;
+  }
+  return 0;
+}
+
+// A file of one number ("123\n"); 0 for anything else ("max\n", empty).
+uint64_t single_value(const std::string& text) {
+  size_t i = 0;
+  uint64_t v = 0;
+  if (text.empty() || text[0] < '0' || text[0] > '9') return 0;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') v = v * 10 + uint64_t(text[i++] - '0');
+  return v;
+}
+}  // namespace
+
+ProcessMemorySample linux_memory_sample(const LinuxMemoryFiles& files) {
+  ProcessMemorySample out;
+  out.working_set_bytes = keyed_value(files.self_status, "VmRSS:");
+  out.private_bytes = keyed_value(files.self_status, "RssAnon:");
+  out.total_phys_bytes = keyed_value(files.meminfo, "MemTotal:");
+  out.avail_phys_bytes = keyed_value(files.meminfo, "MemAvailable:");
+  const uint64_t limit = single_value(files.cgroup_max);
+  if (limit > 0 && (out.total_phys_bytes == 0 || limit < out.total_phys_bytes)) {
+    const uint64_t held = single_value(files.cgroup_current);
+    const uint64_t cache =
+        keyed_value(files.cgroup_stat, "active_file") + keyed_value(files.cgroup_stat, "inactive_file");
+    const uint64_t used = held - std::min(held, cache);
+    const uint64_t room = limit - std::min(limit, used);
+    out.total_phys_bytes = limit;
+    out.avail_phys_bytes = out.avail_phys_bytes == 0 ? room : std::min(out.avail_phys_bytes, room);
+  }
+  return out;
+}
 
 size_t os_memory_reserve(size_t total_phys) noexcept {
   // An eighth of the RAM, at least 2 GiB and at most 8 GiB: Windows and WDDM's own needs (the kernel's paged pools,

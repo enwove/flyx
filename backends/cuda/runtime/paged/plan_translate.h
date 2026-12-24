@@ -5,6 +5,7 @@
 
 #include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/settled_weights.h"
 #include "flyx/backend_abi.h"
 
 #include <cstddef>
@@ -60,6 +61,8 @@ struct TranslatedPlan {
   bool is_load_va_phase = false;
   bool simulate_pools = false;
   bool keep_resident_holds = false;
+  // The plan names no weight (StayingWeights): their bindings, holds and contents stay as they are.
+  bool weights_stay = false;
   bool ws_active = false;
   bool saw_ws_in_arena = false;
   bool saw_ws_outside_arena = false;
@@ -98,6 +101,7 @@ struct TranslatedPlan {
   std::unordered_map<int, PagedRuntime::PoolSlot> next_decode_layout;
   size_t next_decode_pool_end = 0;
   size_t next_prefill_pool_end = 0;
+  size_t next_prefill_pool_reach = 0;  // PagedRuntime::prefill_pool_reach_bytes_ after this plan
   bool pool_shrunk_for_fixed = false;
 
   std::vector<PagedRuntime::PoolSlot> prev_pool_bindings;
@@ -123,11 +127,6 @@ inline bool is_kv_or_state_kind(ObjectClass k) {
   return k == ObjectClass::kv_exact || k == ObjectClass::kv_draft || k == ObjectClass::recurrent_state;
 }
 
-inline bool is_weight_object_class(ObjectClass k) {
-  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
-}
-
 inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_to_host_read) {
   if (demoting_to_host_read) {
     return ((rec.kind == ObjectClass::expert_group || rec.kind == ObjectClass::kv_exact) &&
@@ -143,7 +142,9 @@ PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char
 PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op);
 
 // Validate headers/objects/steps/slots/clobbers, register objects in ObjectTable, translate StepLists,
-// detect high-zone survivors, and perform O(1) peak checks + write-back metadata scan.
-TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling);
+// detect high-zone survivors, and perform O(1) peak checks + write-back metadata scan.  With `stay`, `plan` is the
+// plan without the weights that stay where they are: the checks count them as the whole plan's would.
+TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling,
+                              const StayingWeights* stay = nullptr);
 
 }  // namespace flyx::cuda::paged

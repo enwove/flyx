@@ -85,7 +85,9 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
   *out = {};
   out->probed = true;
   const char* cls = separate ? "separate" : "gate|up";
-  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.hidden, I = moe.inter;
+  // H: the experts' width, their gate|up GEMM's K and their down GEMM's rows (MoeBlock::expert_in: the latent's where
+  // they run in it)
+  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.expert_in(), I = moe.inter;
   const bool fused = m->opt.fusion && moe_act_base(moe.act);
   int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
   if (R_multi < 2) R_multi = 1;
@@ -586,7 +588,9 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     max_K = std::max(max_K, K);
     max_E = std::max(max_E, E);
     total_visits += el.moe_blocks.size();
-    const bool want_all_res = (el.resident_experts >= E);
+    // (a cached layer's rounds bring their cold experts into its slots: nothing is left to gather)
+    const bool cached = li < st.expert_cache.layers.size() && st.expert_cache.layers[li].live;
+    const bool want_all_res = cached || el.resident_experts >= E;
     const bool separate = layer_separate(m, el);
     const PagedGatherRates& rates = rates_of(separate);
     const int r_multi = std::max(rates.multi_rows, 2);
@@ -850,7 +854,7 @@ PagedGatherLayer paged_gather_layer(const MoeBlock& moe) {
   l.resident = moe.paged_resident_dev;
   l.group_experts = moe.paged_group_experts;
   l.has_rs = moe.paged_has_rs;
-  l.hidden = moe.hidden;
+  l.hidden = moe.expert_in();  // the experts' width: the latent's where they run in it
   l.inter = moe.inter;
   l.n_experts = moe.n_experts;
   l.top_k = moe.top_k;

@@ -43,7 +43,9 @@ Use the current layout for retirement and the decode layout for reload. Transiti
 includes copy and VMM costs. Let X = sum(E) and Y = entry + X + return.
 Over the widths that appear to fit, minimize max(X / min(X), Y / min(Y)).
 The minima belong to the same request. This minimizes the larger relative slowdown
-across execution and end-to-end latency. Break ties by X, then Y. Verify one width. A refused plan can require a narrower
+across execution and end-to-end latency. Break ties by X, then Y. Verify one width; a layer-major one is quoted beside
+the best pass-major width, as the ranking does not see what a layer-major pass repeats on every sub-pass (in-place
+reads of cold weights, a drafter's context), and the better quote wins. A refused plan can require a narrower
 or differently ordered pass. A short request below the minimum wide width first reuses the
 decode layout if the complete plan fits.
 
@@ -53,11 +55,25 @@ A short prefill may use the published decode placement if its layout hash, resid
 KV mode, context bucket and budgets still agree. It builds the real prefill at the new
 position and checks the whole split. Failure returns to the regular solver. The first
 decode round still prices the current heat and rates. Measure its planning time separately.
+Heat and the layout before it only order weights that compete for room. A decode layout
+that holds every weight answers the same request from any later session, at any position of
+its context bucket and under any larger device budget, with that session's keys in place of
+the solved one's. It keeps the round price of the position that solved it, as the decode
+cache keeps one price for a bucket. A smaller budget, another context bucket, host tier or
+held weight, a position that reads a low-bit KV copy, and a native indexer's KV that the
+previous layout hosted, or that a link faster than device memory could host, are solved.
 
 For a tree whose session ID only stamps keys, equal manifest requests share metadata.
 Changing only the session ID copies the metadata and recomputes every session key,
 including fixed objects. A custom key forces a fresh build. Geometry, position, width
 or indexing changes require a matching manifest. No cache contains KV values.
+
+After a decode publish that leaves every weight in its pool slot, the CUDA backend publishes
+a later plan without its weights if the plan keeps each one it names in that slot, puts its
+arena over none and releases no host copy of one (`weights=stay` in the verbose publish line).
+Bindings, contents and host tiers stay. The arena, KV, state and budgets are handled as in
+any publish. Any other plan, a budget that cuts the pool below the slots, or a change to a
+weight object since then takes the whole publish.
 
 For a whole read-only weight of size B, consecutive uses at steps i and j share a binding
 if the weight is held or j - pull_ahead <= i. Otherwise release it at i and pull B bytes
@@ -154,3 +170,28 @@ the KV pricing grid. Stable order gives an exact tie to the earlier layer.
 The curve is accumulated in layer order to preserve floating-point results.
 A discontinuous gain, an ambiguous near tie, a sampled curve or a mixed cost
 retains the grouped dynamic program and residual placement.
+
+## Gated delta product rows
+
+A gated delta product takes u = 3 delta steps a token (ABI 142). Its prefill pass
+runs the chunked GDN recurrence on pseudo-rows: token t becomes rows 3t, 3t + 1
+and 3t + 2 of one update each. Row 3t + j holds the token's key k_j, value v_j and
+beta b_j. Row 3t holds its decay g, the others 0. Row 3t + 2 holds its q, the others 0.
+
+    S = exp(g) S                        row 3t
+    S = S + b_j (v_j - S k_j) k_j^T     row 3t + j, j = 0, 1, 2
+    o = S q                             row 3t + 2
+
+This is the token's step: one decay, then the three updates in order. A pass of R
+tokens from position p runs 3R rows from position 3p. Class K (numerics.md) needs
+chunk starts at multiples of 32. 3p is one exactly when p is, since 3 and 32 are
+coprime. A snapshot at token s is the one at row 3s under the same condition. So
+the prefill alignment and the checkpoints stay at 32 tokens.
+
+With Rg = max(R, 64), the pass's scratch is the set at one update for 3 Rg rows,
+then their outputs, 3 Rg nv dv floats (op_sizing::gdn_prefill_floats). The fused
+pass writes the rows from the in-projection (gdp_conv_prep). A fusion=0 pass
+spreads the token set of gdn_conv and gdn_prep into them (gdp_spread), which CUDA's
+prefill_workspace_minimum reports beyond the models' sizing. Where gdn_chunk does
+not run (gdn_chunk_device, other dims) the three-update recurrence runs token by
+token on the token set.

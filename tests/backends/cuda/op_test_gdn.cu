@@ -4621,8 +4621,9 @@ void test_hc() {
 }
 
 void test_gdn(const GdnDims d, const int rows, const double tol) {
-  std::printf("gated delta net (dk %d, dv %d, %d rows)\n", d.dk, d.dv, rows);
-  seed("gated delta net", d.nk, d.nv, d.dk, d.dv, rows);
+  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0, ABI 142) at one update
+  std::printf("gated delta net (dk %d, dv %d, %d rows%s)\n", d.dk, d.dv, rows, floored ? ", a decay floor" : "");
+  seed(floored ? "gated delta net, decay floor" : "gated delta net", d.nk, d.nv, d.dk, d.dv, rows);
   const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
   // proj rows: [mixed (C) | z (vd) | b (nv) | a (nv)]
   Vec proj = randv(size_t(rows) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5),
@@ -4632,6 +4633,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   // reference: rows in order from (S0, W0)
   Vec S = S0, win = W0, y(size_t(rows) * vd);
   const int kd = d.nk * d.dk, rep = d.nv / d.nk;
+  int raised = 0;  // decays the floor raised
   for (int r = 0; r < rows; ++r) {
     const double* mixed = &proj[size_t(r) * ld];
     Vec conv(C);
@@ -4646,6 +4648,10 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
       const int kh = h / rep;
       double beta = ops::sigmoid(proj[size_t(r) * ld + C + vd + h]);
       double g = -std::exp(alog[h]) * ops::softplus(proj[size_t(r) * ld + C + vd + d.nv + h] + dtb[h]);
+      if (floored && g < d.g_min) {
+        g = d.g_min;
+        ++raised;
+      }
       Vec o(d.dv), on(d.dv);
       ops::gdn_row(&S[size_t(h) * d.dv * d.dk], &conv[kh * d.dk], &conv[kd + kh * d.dk], &conv[2 * kd + h * d.dv], beta, g,
                    d.dk, d.dv, o.data());
@@ -4655,6 +4661,13 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
         y[size_t(r) * vd + h * d.dv + j] = on[j] * (d.sigmoid_output ? ops::sigmoid(z) : ops::silu(z));
       }
     }
+  }
+  if (floored) {
+    const bool binds = raised > 0 && raised < rows * d.nv;
+    std::printf("  %-4s %-48s\n", binds ? "ok" : "FAIL",
+                ("the floor raises " + std::to_string(raised) + " of " + std::to_string(rows * d.nv) + " decays")
+                    .c_str());
+    g_fail += !binds;
   }
   // device: slot 1 holds the start state; rounds read it (round = 1).
   const size_t s_stride = S0.size(), w_stride = W0.size();
@@ -4808,8 +4821,9 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
 
 // gdn_conv_prep (a prefill pass's conv and prep in one kernel) against gdn_conv then gdn_prep: the same bits in
 // every buffer they write (v, normalised q and k, beta, g), the advanced window and a snapshot's window (before the
-// first row, inside a block, at a block's end, after the last row), float32 and bf16 rows; against float64 too; and
-// a row's bits do not depend on the rows after it or on the rows a block takes (Gate 4).
+// first row, inside a block, at a block's end, after the last row), float32 and bf16 rows; against float64 too (g
+// floored where d.g_min < 0, the floor raising some decays); and a row's bits do not depend on the rows after it or
+// on the rows a block takes (Gate 4).
 // A finite float32 value's bf16 (round to nearest even): __float2bfloat16_rn's bits.
 static uint16_t bf16_bits_rn(float f) {
   uint32_t u;
@@ -4821,7 +4835,8 @@ static uint16_t bf16_bits_rn(float f) {
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
   std::printf("gdn conv + prep in one kernel (nk %d, nv %d, dk %d, dv %d, ck %d, %s rows)\n", d.nk, d.nv, d.dk, d.dv,
               d.ck, bf16_rows ? "bf16" : "float32");
-  seed("gdn conv prep", d.nk, d.nv, d.dk, d.dv, d.ck, int(bf16_rows));
+  const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0, ABI 142) at one update
+  seed(floored ? "gdn conv prep, decay floor" : "gdn conv prep", d.nk, d.nv, d.dk, d.dv, d.ck, int(bf16_rows));
   const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, ld = C + vd + 2 * d.nv, cap = 1024;
   Vec proj = randv(size_t(cap) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5),
       dtb = randv(d.nv, 0.5), W0 = randv(size_t(d.ck - 1) * C);
@@ -4968,6 +4983,7 @@ void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
     const int rows = 257;
     const Run o = run(rows, -1, true);
     Vec win = W0, got_v, want_v, got_qk, want_qk, got_bg, want_bg;
+    int raised = 0;  // decays the floor raised
     for (int r = 0; r < rows; ++r) {
       const double* mixed = &proj[size_t(r) * ld];
       Vec conv(C);
@@ -4991,9 +5007,18 @@ void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
       for (int h = 0; h < d.nv; ++h) {
         want_bg.push_back(ops::sigmoid(mixed[C + vd + h]));
         got_bg.push_back(o.bufs[bf.o_beta() + size_t(r) * d.nv + h]);
-        want_bg.push_back(-std::exp(alog[h]) * ops::softplus(mixed[C + vd + d.nv + h] + dtb[h]));
+        const double g = -std::exp(alog[h]) * ops::softplus(mixed[C + vd + d.nv + h] + dtb[h]);
+        raised += floored && g < d.g_min;
+        want_bg.push_back(floored ? std::max(g, double(d.g_min)) : g);
         got_bg.push_back(o.bufs[bf.o_g() + size_t(r) * d.nv + h]);
       }
+    }
+    if (floored) {
+      const bool binds = raised > 0 && raised < rows * d.nv;
+      std::printf("  %-4s %-48s\n", binds ? "ok" : "FAIL",
+                  ("the floor raises " + std::to_string(raised) + " of " + std::to_string(rows * d.nv) + " decays")
+                      .c_str());
+      g_fail += !binds;
     }
     expect("v vs float64", got_v, want_v, 1e-5);
     expect("q, k normalised vs float64", got_qk, want_qk, 1e-5);

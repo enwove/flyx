@@ -13,13 +13,15 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 
 namespace flyx::cuda {
 
-// Point-in-time process physical residency counters (Windows: K32GetProcessMemoryInfo + GlobalMemoryStatusEx;
-// elsewhere zeros). Used to diagnose working-set trims and hard/soft page faults on pageable weight slabs.
+// Point-in-time process physical residency counters (Windows: K32GetProcessMemoryInfo + GlobalMemoryStatusEx; Linux:
+// linux_memory_sample's files; elsewhere zeros). Used to diagnose working-set trims and hard/soft page faults on
+// pageable weight slabs, and to tell when host RAM is short.
 struct ProcessMemorySample {
   uint64_t working_set_bytes = 0;
   uint64_t private_bytes = 0;
@@ -28,6 +30,19 @@ struct ProcessMemorySample {
   uint64_t total_phys_bytes = 0;
 };
 ProcessMemorySample sample_process_memory();
+
+// The text of the files Linux tells a process's memory in (empty: not there).  In a container the cgroup's limit is
+// the RAM the process has, not the machine's.
+struct LinuxMemoryFiles {
+  std::string cgroup_max;      // memory.max of the process's cgroup (v2): bytes, or "max"
+  std::string cgroup_current;  // memory.current: what the cgroup holds, its page cache included
+  std::string cgroup_stat;     // memory.stat: active_file and inactive_file are page cache the kernel takes back
+  std::string meminfo;         // /proc/meminfo: MemTotal, MemAvailable
+  std::string self_status;     // /proc/self/status: VmRSS, RssAnon
+};
+// The tighter of the cgroup's room (its limit less what it holds, its page cache counted free) and the machine's
+// MemAvailable; the working set is VmRSS and the private bytes RssAnon.  Whatever cannot be read stays 0.
+ProcessMemorySample linux_memory_sample(const LinuxMemoryFiles& files);
 
 // Outcome of raising the process's working-set minimum so Windows' balance-set manager does not trim private
 // pageable weight slabs to Memory Compression (~6-7 GB/s) or the pagefile (~1-4 GB/s) when they fit in RAM.

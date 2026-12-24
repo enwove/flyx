@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <span>
 #include <string>
 
 #include "models/common/decoder_tree.h"
@@ -80,6 +81,25 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
   return {};
 }
 
+bool mtp_experts_apart(const flyx_model_desc& d, int moe) {
+  if (moe < 0 || moe >= d.n_blocks || d.blocks[moe].kind != FLYX_BLOCK_MOE) return false;
+  const flyx_moe_block& e = d.blocks[moe].moe;
+  if (e.n_experts <= 0 || e.top_k <= 0) return false;
+  const auto mxfp4_bank = [&d](int w) {
+    if (w < 0 || w >= d.n_weights) return false;
+    const flyx_weight& x = d.weights[w];
+    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
+  };
+  return mxfp4_bank(e.down) &&
+         (e.gate_up >= 0 ? mxfp4_bank(e.gate_up) : mxfp4_bank(e.gate) && (e.up < 0 || mxfp4_bank(e.up)));
+}
+
+bool mtp_routed_experts(const flyx_model_desc& d, int b) {
+  if (!mtp_weight_parts_refusal(d, b).empty() || !d.blocks[b].mtp.expert_layer) return false;
+  const flyx_block& f = d.blocks[d.blocks[b].mtp.mlp];
+  return f.kind == FLYX_BLOCK_MOE && f.moe.n_experts > 0 && f.moe.top_k > 0;
+}
+
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                                                     const std::function<uint64_t(int)>& bytes) {
   auto aligned_buf = [](uint64_t b) { return common::sizing::align256(b) + 2 * op_sizing::kBufferAlignBytes; };
@@ -89,6 +109,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     return b;
   };
   auto norm = [&](const flyx_norm& n) { return bytes(n.w); };
+  auto layer_norm = [&](const flyx_vnorm& n) { return bytes(n.w) + bytes(n.b); };
   auto hc = [&](int j) {
     const flyx_hc_block& h = d.blocks[j].hc;
     return sum({h.down, h.up, h.inject}) + norm(h.norm);
@@ -98,6 +119,9 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                  sum({a.q, a.k, a.v, a.o, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks});
     if (a.has_post_norm) b += norm(a.post_norm);
     if (a.has_indexer) b += sum({a.index_q, a.index_k}) + norm(a.index_q_norm) + norm(a.index_k_norm);
+    // DSA (ABI 142): the head weights' projection and the LayerNorms of the query input and the key.
+    if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA)
+      b += bytes(a.index_w) + layer_norm(a.index_q_in) + layer_norm(a.index_k_out);
     return b;
   };
   auto mlp_bytes = [&](const flyx_mlp_block& f) {
@@ -178,6 +202,9 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       c.header_block = c.block = b;
       c.blocks = {m.attn, b};
       c.bytes = norm(m.norm_emb) + norm(m.norm_hidden) + norm(m.norm) + bytes(m.fc) + attn_bytes(a);
+      // The side read's norm (ABI 142: the rows the draft's MoE routes from), a weight of the MTP block, which the
+      // backends pack with this part (drafter_part_blocks).
+      if (m.has_side) c.bytes += norm(m.side_norm);
       if (m.has_hc) {
         c.blocks.push_back(m.hc_attn);
         c.bytes += hc(m.hc_attn);
@@ -216,14 +243,24 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         const flyx_moe_block& f = d.blocks[m.mlp].moe;
         l.blocks.push_back(m.mlp);
         l.bytes += norm(f.norm) +
-                   sum({f.router, f.router_bias, f.router_logit_b, f.gate_up, f.gate, f.up, f.down, f.gate_b, f.up_b,
-                        f.down_b, f.post_conv, f.res_query});
+                   sum({f.router, f.router_bias, f.router_logit_b, f.gate_b, f.up_b, f.down_b, f.post_conv,
+                        f.res_query});
+        // The routed experts are an expert layer of their own (mtp_routed_experts, paged_drafter_node), else the
+        // part's.
+        if (!mtp_routed_experts(d, b)) l.bytes += sum({f.gate_up, f.gate, f.up, f.down});
         if (f.loop_rank > 0) l.bytes += sum({f.loop_ctrl_down, f.loop_ctrl_gain, f.loop_ctrl_forget});
         if (f.has_shared) l.bytes += sum({f.shared_gate, f.shared_up, f.shared_down, f.shared_router});
         if (f.has_router_norm) l.bytes += norm(f.router_norm) + bytes(f.router_in);
         if (f.has_expert_scale) l.bytes += bytes(f.expert_scale);
         if (f.has_post_norm) l.bytes += norm(f.post_norm);
         if (f.has_out_norm) l.bytes += norm(f.out_norm) + bytes(f.out_scale);
+        // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
+        if (f.latent > 0) l.bytes += sum({f.latent_down, f.latent_up}) + norm(f.latent_norm);
+        // The MLP beside the experts (has_mlp), which the MoE runs on the same rows: a block of this part.
+        if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+          l.blocks.push_back(f.mlp);
+          l.bytes += mlp_bytes(d.blocks[f.mlp].mlp);
+        }
       }
       std::sort(l.blocks.begin(), l.blocks.end());
       l.block = l.blocks.front();
@@ -362,6 +399,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
 // with a window, that window (its row-independent context keeps only a prefill pass's last ring of rows), else 0.
 bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws, int vocab_out,
                         flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, ModuleNode* node) {
+  const int expert_layer = tb.layers();  // the drafter's routed experts' physical layer: one past the target's
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   bool any = false;
   bool generic_ctx = false;
@@ -413,6 +451,26 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       generic_ctx = true;
       merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
                  vocab_out);
+      if (mtp_routed_experts(d, b)) {
+        const flyx_moe_block& e = f.moe;
+        const std::string at = "drafter " + std::to_string(b) + " MTP";
+        ModuleNode mn = tb.make_node(at + ".moe", ModuleKind::moe, expert_layer);
+        mn.dims.hidden = e.hidden;
+        mn.dims.n_experts = e.n_experts;
+        mn.dims.top_k = e.top_k;
+        mn.dims.expert_inter = e.inter;
+        const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
+        const uint64_t experts = common::tensor_bytes(d, gu) + common::tensor_bytes(d, e.gate_up >= 0 ? -1 : e.up) +
+                                 common::tensor_bytes(d, e.down);
+        if (e.n_experts > 0) mn.dims.moe_expert_one_bytes = double(experts) / double(e.n_experts);
+        const flyx_tensor_view* gu_t = d.weights[gu].t;
+        const flyx_dtype expert_dt = gu_t ? static_cast<flyx_dtype>(gu_t->dtype) : FLYX_DT_GGML_Q8_0;
+        const std::span<const uint16_t> prior = e.expert_prior
+                                                    ? std::span<const uint16_t>(e.expert_prior, size_t(e.n_experts))
+                                                    : std::span<const uint16_t>();
+        tb.add_packed_experts(mn, expert_layer, at, e.n_experts, e.top_k, experts, expert_dt, prior);
+        dr.children.push_back(std::move(mn));
+      }
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
       const auto& g = blk.kv_shared_mtp;
       window_ctx_only = false;

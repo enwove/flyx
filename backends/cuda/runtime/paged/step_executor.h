@@ -171,9 +171,9 @@ class StepExecutor {
   // No-op if begin_step already issued it or if the step has no pull_for_next.
   void issue_next_pull();
 
-  // Pre-allocate (or reuse if existing capacity >= required) the pinned staging ring at plan publish so start_pass
-  // does not stall on cudaHostAlloc mid-pass or trigger Windows working-set trims right before step 0.
-  void preallocate_stage_ring(const StepLists& lists, size_t max_bytes = std::numeric_limits<size_t>::max());
+  // Pre-allocate (or reuse if existing capacity >= required) the plan's pinned staging ring at plan publish so
+  // start_pass does not stall on cudaHostAlloc mid-pass or trigger Windows working-set trims right before step 0.
+  void preallocate_stage_ring(const StepLists& lists);
   void release_stage_ring();
 
   // Optional per-step GPU + host + staging-thread JSON trace path (empty = disabled, zero overhead).

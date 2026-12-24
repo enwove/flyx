@@ -13,6 +13,8 @@
 
 namespace flyx::cuda {
 
+struct KernelOptions;  // options.cuh
+
 // The block types the staged packed expert dp4a GEMMs compile every configuration for (variants/candidates.toml,
 // moe_dp4a; tools/codegen/gen_gemm_tables.py's MOE_DP4A_TYPES says the same): the other types the original tiles
 // alone.  Also those cuda_bench and cuda_op_test exercise.
@@ -195,10 +197,13 @@ bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 bool blocks_ahead(const L2Ranges& r, const Launch& L);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
-// normalization and route_scale (Gemma 4's per-expert scale).
+// normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (ABI 142's router_bias_on_logits,
+// NemoChonk's Flash; not beside logit_bias): the selection adds bias to the logits, not to the gated scores, the
+// weights from the gated scores without it (ops::moe_route's bias_on_logits).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr);
+               const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr,
+               bool bias_on_logits = false);
 // A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
 // launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
 // says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer
@@ -216,8 +221,9 @@ void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta,
                cudaStream_t st, bool exact = false);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
 // with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u; RELU2 relu(u)^2, an
-// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer).  bias (null: none):
-// the experts' gate | up biases [E, 2 I], gate's I then up's, added to g and u first.
+// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer), b its limit (ABI 142's
+// act_limit; 0: the plain square, device.cuh relu2).  bias (null: none): the experts' gate | up biases [E, 2 I], gate's
+// I then up's, added to g and u first.
 struct MoeAct {
   int kind = FLYX_MOE_SWIGLU;
   float a = 0.f, b = 0.f;
@@ -235,6 +241,7 @@ inline bool moe_act_base(const MoeAct& a) {
 }
 inline float moe_situ_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.a : 0.f; }
 inline float moe_situ_linear_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.b : 0.f; }
+inline float moe_relu2_limit(const MoeAct& a) { return a.kind == FLYX_MOE_RELU2 ? a.b : 0.f; }
 // rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I]; SwiGLU and SiTU with
 // no biases (moe_act_base) as situ_rows writes them, exact as it takes it, the others with no exact form.
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
@@ -296,9 +303,10 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // what moe_down takes as `grouped` for the same eidx and rows.
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).  act
-// FLYX_MOE_RELU2: a gateless expert's, gu its up [I] a row (moe_act_rows then moe_stage_q8, bit for bit).
+// FLYX_MOE_RELU2: a gateless expert's, gu its up [I] a row, limit its MoeAct's (moe_relu2_limit; moe_act_rows then
+// moe_stage_q8, bit for bit).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st,
-                   int act = FLYX_MOE_SWIGLU);
+                   int act = FLYX_MOE_SWIGLU, float limit = 0.f);
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                 bool q8_ready = false, bf16* act_bf16 = nullptr, uint8_t* act8 = nullptr,
@@ -420,6 +428,9 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
 bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
                       const MoeScratch* sc, const Launch& L);
+// moe_down_pairs16's packed blocks as their format and the options decide it, moe_pairs_f16 asked apart: the prompt
+// kernel of a block type that writes binary16 pairs, K wide.
+bool moe_blocks_pairs16(int blk_dtype, bool blk_q8, int K, const KernelOptions& o);
 // then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8): in
 // the weighted sum's launch (moe_weighted_sum_norm) on more than 16 rows of MXFP4 experts with bf16 or MXFP8 inputs, or
 // a pass's 8-bit ones, where H % 32 == 0, H <= 8192 (any top_k), ld_out % 4 == 0 and out and bias lie on 16 bytes;
@@ -458,6 +469,14 @@ struct ResidentRoutes {
 constexpr int kGatherPlanPairs = 1024;
 void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, int copies, int* out_ids,
                  int* copy_slot, cudaStream_t st);
+// A prompt pass's plan for copying the experts it routes to that are off the device (regions/paged_pass_gather.h,
+// pass_gather_copy).  ids: the pass's `pairs` routed experts of `experts`; an expert that resident[] marks absent and
+// some pair routes to is a copy, ranked in expert order: order[rank] = expert, *count = the copies, and each of its
+// pairs' gathered id (out_ids) is experts + rank.  Every other pair's out_id is its id (a router's invalid one too).
+// One block; experts at most kPassGatherExperts.
+constexpr int kPassGatherExperts = 8192;
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                      int* count, cudaStream_t st);
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
@@ -590,9 +609,18 @@ struct BankDispatch {
   BankRange range;
   bool defer_reduce = false;
 };
-// A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.
+// A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.  mxfp4: MXFP4 blocks
+// too (gateless experts': their generic block kernels resolve a group's planes from the table as the other types' do;
+// the gated activations' MXFP4 layers, gpt-oss's, keep their own paths, moe_grouped_mxfp4_takes).
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
-                              const Launch& L);
+                              const Launch& L, bool mxfp4 = false);
+// Whether moe_bank_gate_up (fuse_act; inter I) and moe_bank_down over W in a prompt pass of `rows` rows take the 64-row
+// MMQ prompt kernel whatever a bank's count of experts (moe_mma_rows): a row's bits the same in a bank of copies as
+// through the group table (regions/paged_pass_gather.h).
+bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L);
+// The part of moe_pass_mmq_takes that W's format and the options decide, before any pass: what a sequence's sizing
+// reads (paged_pass_gathers).  mxfp4_passes: MoeScratch::mxfp4_passes (RowNeeds::moe_mxfp4).
+bool moe_pass_mmq_weights(const ExpertMat& W, bool mxfp4_passes, const KernelOptions& o);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,

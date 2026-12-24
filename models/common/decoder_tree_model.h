@@ -27,8 +27,11 @@ class DecoderTreeModel : public Model {
   }
 
  protected:
+  // The tree's blocks (DecoderTreeSpec): layer i's mixer and FFN (ffns[i] -1: none), and where the model has them,
+  // the blocks each layer runs beside those (layer_extras: empty, or one list a layer) and the head's (head_extras).
   void init_decoder_tree(std::string name, int embed_block, int head_block, std::vector<int> mixers,
-                         std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true) {
+                         std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true,
+                         std::vector<std::vector<int>> layer_extras = {}, std::vector<int> head_extras = {}) {
     tree_name_ = std::move(name);
     tree_embed_ = embed_block;
     tree_head_ = head_block;
@@ -37,6 +40,8 @@ class DecoderTreeModel : public Model {
     tree_pass_ = make_pass_layers(desc(), embed_block, head_block);
     tree_paged_copy_ = paged_copy;
     tree_require_kv_geometry_ = require_kv_geometry;
+    tree_layer_extras_ = std::move(layer_extras);
+    tree_head_extras_ = std::move(head_extras);
   }
 
   void init_decoder_tree_pairs(std::string name, int embed_block, int head_block, std::span<const int> layers,
@@ -95,12 +100,16 @@ class DecoderTreeModel : public Model {
             .ffns = tree_ffns_,
             .pass = tree_pass_,
             .paged_copy = tree_paged_copy_,
-            .require_kv_geometry = tree_require_kv_geometry_};
+            .require_kv_geometry = tree_require_kv_geometry_,
+            .layer_extras = tree_layer_extras_,
+            .head_extras = tree_head_extras_};
   }
 
   std::string tree_name_;
   int tree_embed_ = -1, tree_head_ = -1;
   std::vector<int> tree_mixers_, tree_ffns_;
+  std::vector<std::vector<int>> tree_layer_extras_;
+  std::vector<int> tree_head_extras_;
   interfaces::ModelPassLayers tree_pass_{};
   bool tree_paged_copy_ = false;
   bool tree_require_kv_geometry_ = true;

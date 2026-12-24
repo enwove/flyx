@@ -43,11 +43,13 @@ struct LayerDims {
   int gdn_dk = 0;
   int gdn_dv = 0;
   int gdn_conv = 0;
+  int gdn_updates = 1;  // ABI 142: delta steps a token (a gated delta product's; 1: the gated delta net's)
   // MoE FFN (n_experts == 0: dense).
   int n_experts = 0;
   int top_k = 0;
   int expert_inter = 0;  // one expert's intermediate width
   int shared_inter = 0;  // shared expert's intermediate width (0: none)
+  int moe_latent = 0;    // ABI 142: the width the experts read and write (0: hidden; a latent MoE's latent)
   // Hyper-connections and PLE where the layer has them.
   bool hc = false;
   int hc_streams = 0;

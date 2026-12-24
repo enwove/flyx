@@ -16,6 +16,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 
 namespace flyx::cuda {
 
@@ -243,12 +244,30 @@ void load_graph_kernels(cudaGraph_t g) {
   cudaGetLastError();
 }
 
+std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m) {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the round graphs' lock asked for under an expert cache turn (lock order)");
+  return std::unique_lock<std::mutex>(const_cast<flyx_bmodel*>(m)->graph_mu);
+}
+
+void PrefillMutex::lock() {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
+  mu_.lock();
+}
+
+bool PrefillMutex::try_lock() {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
+  return mu_.try_lock();
+}
+
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
     if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   m->round_graphs[p] = g;
   // Graph captures are invalidated via opened_epoch on layout changes.
 }
@@ -281,22 +300,25 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 }  // namespace
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips >= flips)) return;
   it->second.bytes = bytes;
   it->second.gathered_at_count = count_gathered_moe(m, p);
+  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+  it->second.cached_at_count = cached.blocks;
+  it->second.beside_at_count = cached.beside;
   it->second.counted = true;
   it->second.gather_flips = flips;
 }
 
 void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   if (const auto it = m->round_graphs.find(p); it != m->round_graphs.end()) ++it->second.rounds;
 }
 
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   m->round_graphs.erase(p);
 }
 
@@ -328,6 +350,9 @@ void count_round_graphs(flyx_bmodel* m) {
     if (!current(g)) {
       g.bytes = round_graph_size(const_cast<flyx_plan*>(plan), s).bytes;
       g.gathered_at_count = count_gathered_moe(m, plan);
+      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+      g.cached_at_count = cached.blocks;
+      g.beside_at_count = cached.beside;
       g.counted = true;
       g.gather_flips = flips;
     }
@@ -444,12 +469,13 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     ++qsa_blocks;
     if (a->kv >= 0 && size_t(a->kv) < s.kv.size() && s.kv[size_t(a->kv)].qsa_host()) ++qsa_hosted_blocks;
   }
+  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false);
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
     others += page_n;       // cudaLaunchHostFunc node per pageable layer
   }
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   // Before the experts open deferred are packed, a plan no session counted is given a provisional estimate, not captured
   // (pending_round_graph_bytes).  Only seq_size counts (count): no sequence of the model exists until the pack.
   const bool pending = count && experts_pending(m);
@@ -503,8 +529,16 @@ size_t graph_keep(const flyx_seq& s, bool count) {
         (s.index_select_scratch_bytes > 0 && plan_rows <= FLYX_MAX_ROWS) ? qsa_blocks : 0;
     const size_t qsa_tiles = size_t((plan_rows + kQsaCacheTile - 1) / kQsaCacheTile);
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
-    const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k;
-    const size_t plan_forks = forks + ungathered * 3;
+    // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
+    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it).
+    const size_t uncached =
+        g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
+    const size_t unforked = g.counted && cacheable.beside > g.beside_at_count
+                                ? (cacheable.beside - g.beside_at_count) * kExpertCacheBesideForks
+                                : 0;
+    const size_t plan_kernels =
+        kernels + ungathered * 10 + qsa_split_k + qsa_host_k + uncached * paged::kExpertCacheKernels;
+    const size_t plan_forks = forks + ungathered * 3 + unforked;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;
     size_t round = 0;
@@ -561,19 +595,19 @@ namespace {
 
 // Room for `bytes` more in the session's graphs.  A graph no round launches again goes first, its own before a batch
 // graph it is in, however lately it ran, once its last launch is read: one captured at an earlier opened_epoch of a
-// paged model (gather_gen: paged weights or K/V relayout), before the session's last restart (restart_gen) or on expert
-// group addresses that moved (expert_base_epoch), which the runner drops at its next lookup.  Then the graph it ran
-// least lately, its
-// own or a batch graph it is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds
-// alone gives way to them however few batches run since), once that launch was read (finished: what the graph holds
-// is the driver's pool's again at once, for the next graph) and it ran the graph in none of its last kGraphRecent
-// rounds (0: made ahead, launched by none yet: at once).  B: the model's, its lock held.  False: no room.
+// paged model (gather_gen: paged weights or K/V relayout), before the session's last restart and a publish
+// (graph_restarted) or on expert group addresses that moved (expert_base_epoch), which the runner drops at its next
+// lookup.  Then the graph it ran least lately, its own or a batch graph it is in alike (both by its own rounds' seq_no:
+// a batch graph a session left behind for rounds alone gives way to them however few batches run since), once that
+// launch was read (finished: what the graph holds is the driver's pool's again at once, for the next graph) and it ran
+// the graph in none of its last kGraphRecent rounds (0: made ahead, launched by none yet: at once).  B: the model's,
+// its lock held.  False: no room.
 bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   const size_t room = graph_keep(*s);
   const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
   const uint64_t bepoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
   auto stale_own = [&](const flyx_seq::RoundGraph& g) {
-    return g.gather_gen != ggen || g.restart_gen != s->restart_gen ||
+    return g.gather_gen != ggen || graph_restarted(s, g.restart_gen, g.layout_gen) ||
            (g.expert_base_epoch && g.expert_base_epoch != bepoch);
   };
   auto idle = [&](unsigned long long ran) {
@@ -600,7 +634,7 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
       for (auto g = B->graphs.begin(); g != B->graphs.end() && stale_batch == B->graphs.end(); ++g)
         for (int j = 0; j < g->first.n; ++j)
           if (g->first.seqs[j].seq == uintptr_t(s) && g->second.ran[j] <= s->read_no &&
-              (g->second.gather_gen != ggen || g->second.restart_gen[j] != s->restart_gen ||
+              (g->second.gather_gen != ggen || graph_restarted(s, g->second.restart_gen[j], g->second.layout_gen) ||
                (g->second.expert_base_epoch && g->second.expert_base_epoch != bepoch))) {
             stale_batch = g;
             break;
