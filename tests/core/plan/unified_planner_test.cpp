@@ -2526,8 +2526,8 @@ void test_stay_home_prices_the_backends_cold_reads() {
   const auto [u_hr, u_st] = expert_keeps(rig.hw);
   check(u_st > 0 && u_hr == 0, "stay-home cold reads: with no caps stated the tiled reads stream them (hr=" +
                                    std::to_string(u_hr) + ", st=" + std::to_string(u_st) + ")");
-  // Layers whose passes read in place: stated only with the pass rate measured (price_pass_in_place_reads prices the
-  // reads at it; here it is the mapped rate, so the manifest's bytes stand).
+  // Layers whose passes read in place: stated only with the pass rate measured (the walk prices their expert reads at
+  // it, HardwareSpeeds::pass_expert_read_bytes_per_ms; here it is the mapped rate).
   HardwareSpeeds in_place = rig.hw;
   in_place.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED);
   const auto [n_hr, n_st] = expert_keeps(in_place);

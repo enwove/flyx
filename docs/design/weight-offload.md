@@ -246,15 +246,18 @@ smaller halves mean more waves, each a short copy beside a short GEMM, and less 
 GEMMs; once the copies of the experts a short or mid-length prompt touches run beside its GEMMs, a larger ring only
 keeps more memory in every sequence (`kPassGatherHalfBytes`).
 
-The planner prices each layer's prompt passes as they run (ABI 142). `cold_layer_caps` marks the layers whose passes
-copy (`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the
-mapped rate. The other layers' passes read their experts in place, at the rate `expert_pass_read_rate` measures at load
-(the prompt MMQ kernel's down projection of a 32-row pass over experts in mapped host pages, kept in the disk cache;
-`flyx_plan_facts::pass_read_measured`, the registry's "pass" host read), and `price_pass_in_place_reads` states their
-prompt steps' expert reads at it. A pass of more rows than one MoE slice (`kMoePrefillSliceRows`, MXFP4 experts
-apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_bytes`). The marks, the ring and
-`moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters, whose
-GEMMs run without the tables, is priced as the in-place read it runs.
+The planner prices each layer's prompt passes as they run. `cold_layer_caps` marks the layers whose passes copy
+(`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the mapped
+rate. The other layers' passes read their experts in place, at the rate `expert_pass_read_rate` measures at load (the
+prompt MMQ kernel's down projection of a 32-row pass over experts in mapped host pages, kept in the disk cache;
+`flyx_plan_facts::pass_read_measured`, logged at load as the rate the others' passes read in place). The manifest
+states the bytes; the walk's price reads a prompt step's expert groups at that rate where it is below the mapped one
+(`HardwareSpeeds::pass_expert_read_bytes_per_ms`, `PrefillStepSpeeds::pass_expert_read_bytes_per_ms`), the step's
+other in-place reads at the mapped rate, and a pass's speed sample counts its reads as the bytes the mapped rate moves
+in their time (`mapped_equivalent_host_read_bytes`). A pass of more rows than one MoE slice (`kMoePrefillSliceRows`,
+MXFP4 experts apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_bytes`). The marks, the
+ring and `moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters,
+whose GEMMs run without the tables, is priced as the in-place read it runs.
 
 A prompt layout streams the experts it keeps in pageable host memory through the arena: the transfer engine's threads
 copy each group into a page-locked ring and the GPU's DMA takes it from there (`StepExecutor::submit_stage_copy`). On a
@@ -265,21 +268,21 @@ server's memory channels do, the copies take that many, up to the engine's worke
 threads there leave the pass waiting on its copies.
 
 A pass touches fewer of a layer's cold experts than its rows taken as independent draws would (the share
-`WeightBlock::read_in_place_bytes` states, which reaches every expert of a large layer at a thousand rows): the rows of
-one prompt route alike. After each prompt the engine reads the router's hit counts (`router_hits`), and
+`WeightBlock::read_in_place_bytes` states, which reaches every expert of a large layer at a thousand rows): the rows
+of one prompt route alike. After each prompt the engine reads the router's hit counts (`router_hits`), and
 `PromptTouchTable` (`core/plan/prompt_touch.h`) keeps, per layer and per power of two of a pass's rows, the share of
-that size's passes that touched each expert (the last eight weigh alike); a prompt that ran as one pass is such a pass,
-one that ran in several gives no pass's touch and is not kept. The engine's manifest builder bills a prompt step's
-expert uses at that share where a pass of the step's size was measured (`price_measured_expert_touch`:
-the use's bytes times the share of the group's experts, an expert none of them touched a byte; then the pass rate
-above), and at the model's share where none was: a fresh process, a size not seen yet, a step of more rows than one
-MoE slice. So a prompt kept on the decode layout (the stay-home plan) is quoted at the cold experts that pass reads in
-place or gathers: the host-read groups' billed bytes over the mapped rate, which for a measured size are the bytes of
-the cold experts such prompts touched; every other plan that leaves experts in host memory for a pass is billed the
-same way, with a drafter or without. The table's version is `PlanRequest::manifest_revision`: the planner reuses no
-prompt manifest or wide plan made at another. It moves at a size's first prompt, when the size's mean share moves by
-more than two points and every eight of its prompts, so the first prompt of a size is planned at the model's share and
-the next ones at the measured share.
+that size's passes that touched each expert (the last eight weigh alike); a prompt that ran as one pass is such a
+pass, one that ran in several gives no pass's touch and is not kept. The engine's manifest builder bills a prompt
+step's expert uses at that share where a pass of the step's size was measured (`price_measured_expert_touch`: the
+use's bytes times the share of the group's experts, an expert none of them touched a byte), and at the model's share
+where none was: a fresh process, a size not seen yet, a step of more rows than one MoE slice. So a prompt kept on the
+decode layout (the stay-home plan) is quoted at the cold experts that pass reads in place or gathers: the host-read
+groups' billed bytes at the rate the pass reads them, which for a measured size are the bytes of the cold experts such
+prompts touched; every other plan that leaves experts in host memory for a pass is billed the same way, with a drafter
+or without. The table's version is `PlanRequest::manifest_revision`: the planner reuses no prompt manifest or wide
+plan made at another. It moves at a size's first prompt, when the size's mean share moves by more than two points and
+every eight of its prompts, so the first prompt of a size is planned at the model's share and the next ones at the
+measured share.
 
 ### Prompt passes on the decode layout
 

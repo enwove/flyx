@@ -56,6 +56,10 @@ struct PrefillStepSpeeds {
   // uses), never a joint bound. 0/negative/non-finite = pcie_h2d_bytes_per_ms. price_walk_pass runs these reads on the
   // host-to-device link beside the H2D pulls, capped together at the faster of the two single-path rates.
   double pcie_mapped_bytes_per_ms = 0.0;
+  // Per step, the rate of its in-place reads of expert groups (StepWalk::host_read_expert_bytes) where it is not
+  // pcie_mapped_bytes_per_ms: a prompt pass's expert GEMM reading them in place
+  // (HardwareSpeeds::pass_expert_read_bytes_per_ms).  Empty, or one per step; 0 at a step: pcie_mapped_bytes_per_ms.
+  std::vector<double> pass_expert_read_bytes_per_ms;
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
   double host_pin_alloc_bytes_per_ms = 0.0;  // HardwareSpeeds::host_pin_alloc_bytes_per_ms (0 = unmeasured)
 

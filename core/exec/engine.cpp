@@ -3436,12 +3436,9 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
     }
   };
   take_backend_bytes(m);
-  // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier prompts of
-  // its size; where its layer does not copy them, at the rate such a pass reads them.
-  if (bound.phase == interfaces::ManifestPhase::prefill) {
-    plan::price_measured_expert_touch(&m, prompt_touch_);
-    plan::price_pass_in_place_reads(&m, hardware_speeds_);
-  }
+  // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier passes of
+  // its size.
+  if (bound.phase == interfaces::ManifestPhase::prefill) plan::price_measured_expert_touch(&m, prompt_touch_);
   return m;
 }
 

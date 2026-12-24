@@ -1130,7 +1130,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_prefill_timing_pending_ = false;
   unified_prefill_predicted_pos_ = -1;
   unified_prefill_predicted_rows_ = 0;
-  unified_prefill_host_read_bytes_ = 0;
+  unified_prefill_host_read_bytes_ = 0.0;
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
@@ -1429,7 +1429,10 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     const bool one_pass = prep.passes->passes() == 1 && !prep.passes->first().narrowed;
     unified_prefill_predicted_pos_ = one_pass ? int64_t(pos_) : -1;
     unified_prefill_predicted_rows_ = one_pass ? prep.passes->first().rows : 0;
-    unified_prefill_host_read_bytes_ = one_pass ? prep.plan.walk_result.host_read_total : 0;
+    unified_prefill_host_read_bytes_ =
+        one_pass ? plan::mapped_equivalent_host_read_bytes(*prep.plan.manifest, prep.plan.walk_result,
+                                                           *unified_loop_.context().speeds)
+                 : 0.0;
     unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
     if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
@@ -1481,7 +1484,7 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
   // No solve priced it: no sample (the bound layout's in-place reads are in its kernels).
   unified_prefill_predicted_pos_ = -1;
   unified_prefill_predicted_rows_ = 0;
-  unified_prefill_host_read_bytes_ = 0;
+  unified_prefill_host_read_bytes_ = 0.0;
   unified_prefill_on_bound_ = true;
   if (e_->options().verbose) {
     // Its pageable expert groups (bound_pass_stage.h): the routed ones staged layer by layer, as priced.
@@ -1543,7 +1546,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.cpu_in_kernels = cpu_in_kernels;
   // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
   if (pos_begin == unified_prefill_predicted_pos_ && rows == unified_prefill_predicted_rows_)
-    m.host_read_bytes = double(std::exchange(unified_prefill_host_read_bytes_, 0));
+    m.host_read_bytes = std::exchange(unified_prefill_host_read_bytes_, 0.0);
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;

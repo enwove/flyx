@@ -396,10 +396,11 @@ class Generation {
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
   bool unified_prefill_timing_pending_ = false;
-  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's).
+  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's,
+  // as the bytes the mapped rate moves in their time: plan::mapped_equivalent_host_read_bytes).
   int64_t unified_prefill_predicted_pos_ = -1;
   int unified_prefill_predicted_rows_ = 0;
-  uint64_t unified_prefill_host_read_bytes_ = 0;
+  double unified_prefill_host_read_bytes_ = 0.0;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;

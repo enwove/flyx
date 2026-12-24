@@ -4590,15 +4590,17 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     if (st_ok && !hr_ok) {
       pick_streamed = true;
     } else if (st_ok && hr_ok) {
-      // price_walk_pass bills every Keep::host_read expert_group at 1.0 * bytes / pcie_mapped (as if each group
-      // were swept once sequentially) and bills per-piece H2D copy+event dispatch on streamed groups at 0 ms.
+      // price_walk_pass bills every Keep::host_read expert_group at 1.0 * bytes / its rate (pcie_mapped, or the step's
+      // pass rate; as if each group were swept once sequentially) and bills per-piece H2D copy+event dispatch on
+      // streamed groups at 0 ms.
       // On a multi-row pass (> FLYX_MAX_ROWS), adjust the two comparison keys symmetrically:
       //  1) hr_cmp: coupon-collector sparsity p_touch (blending decode heat with uniform prompt routing) times what
-      //     the pass reads of a touched group.  The backend states that for each layer (cold_layer_caps): its passes
-      //     copy the routed experts onto the device once (FLYX_COLD_CAP_PASS_GATHER), or read them in place at the
-      //     measured pass rate that price_pass_in_place_reads already folded into the use's read_in_place_bytes;
-      //     either way the billed bytes once.  Only a layer without such a statement (no caps, or no gather and no
-      //     measured pass rate) is taken to read every touched expert once per tile of rows
+      //     the pass reads of a touched group, in place of what the walk billed, both as the bytes the mapped rate
+      //     moves in their time.  The backend states that for each layer (cold_layer_caps): its passes copy the
+      //     routed experts onto the device once (FLYX_COLD_CAP_PASS_GATHER), or read them in place at the measured
+      //     pass rate (HardwareSpeeds::pass_expert_read_bytes_per_ms, the walk's rate for them); either way the
+      //     billed bytes once.  Only a layer without such a statement (no caps, or no gather and no measured pass
+      //     rate) is taken to read every touched expert once per tile of rows
       //     (1 + max(0, E[rows | touched] - 2) / (FLYX_MAX_ROWS / 4)).
       //  2) st_cmp: per-piece async H2D + fence dispatch overhead (4 stream ops per pulled expert_group: wait-slot,
       //     async H2D copy, record-ready, compute-wait) so thousands of tiny cold slabs do not look artificially free.
@@ -4638,6 +4640,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           const bool caps_stated =
               st.physical_layer >= 0 && size_t(st.physical_layer) < cold_caps.size() &&
               (pass_rate_measured || (cold_caps[size_t(st.physical_layer)] & FLYX_COLD_CAP_PASS_GATHER) != 0);
+          const double pass_rate = req.speeds->pass_expert_read_bytes_per_ms(st);
+          const double at_mapped = pass_rate > 0.0 ? r_mapped / pass_rate : 1.0;  // the walk's time, in mapped bytes
           for (const auto& u : st.uses) {
             if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
             const ResourceObject& o = sm.objects[size_t(u.object)];
@@ -4664,7 +4668,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             const double lambda = draws * p_single;
             const double p_touch = 1.0 - std::pow(1.0 - p_single, draws);
             const double rows_if_touched = std::min(double(pass_r), p_touch > 1e-12 ? (lambda / p_touch) : 1.0);
-            const double billed_b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+            const double billed_b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes) * at_mapped;
             const double eff_b =
                 caps_stated ? billed_b * p_touch
                             : double(u.bytes) * p_touch * (1.0 + std::max(0.0, rows_if_touched - 2.0) / kMappedTileRows);
