@@ -23,17 +23,17 @@
 
 #include "backends/common/abi_checks.h"
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/latent_experts.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/latent_experts.h"
+#include "tests/common/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHead;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::kInter;
-using flyx::test::cpu_ref::OneBlock;
+using flyx::test::kHead;
+using flyx::test::kHidden;
+using flyx::test::kInter;
+using flyx::test::OneBlock;
 
 // act a flyx_moe_act; adapters: one on gate, up and down; the stages ABI 91 adds, each where asked.
 struct MlpModel : OneBlock {
@@ -263,7 +263,7 @@ int main() {
   // rules (below).
   {
     namespace rules = flyx::backends::abi_checks;
-    using flyx::test::cpu_ref::ExtendedKinds;
+    using flyx::test::ExtendedKinds;
     const ExtendedKinds zeroed;
     const std::string why = refusal(zeroed);
     check(why.empty(), "zeroed HC, GDN, attention, MLP, MoE and MTP blocks: open" +
@@ -311,8 +311,8 @@ int main() {
       }
     }
     // NemoChonk's FFN blocks open; each of their rules, broken alone, is refused in its words.
-    for (const flyx::test::cpu_ref::LatentExpertsCase& c : flyx::test::cpu_ref::latent_experts_cases()) {
-      flyx::test::cpu_ref::LatentExperts model;
+    for (const flyx::test::LatentExpertsCase& c : flyx::test::latent_experts_cases()) {
+      flyx::test::LatentExperts model;
       c.set(model);
       const std::string got = refusal(model);
       if (c.refusal.empty())
@@ -321,8 +321,8 @@ int main() {
         check(got == c.refusal, std::string(c.what) + ": refused (" + got + ")");
     }
     // DSA (the reference runs it): NemoChonk's attention opens, and each rule broken alone is refused by name.
-    using flyx::test::cpu_ref::DsaModel;
-    for (const flyx::test::cpu_ref::DsaCase& c : flyx::test::cpu_ref::dsa_cases()) {
+    using flyx::test::DsaModel;
+    for (const flyx::test::DsaCase& c : flyx::test::dsa_cases()) {
       DsaModel model;
       c.set(model);
       const std::string got = refusal(model);
@@ -345,7 +345,7 @@ int main() {
     // rows or from the layer's side rows (has_side), opens; each rule broken alone is refused in
     // backends/common/abi_checks.h's words.
     using M = ExtendedKinds;
-    for (const flyx::test::cpu_ref::MtpCase& c : flyx::test::cpu_ref::mtp_cases()) {
+    for (const flyx::test::MtpCase& c : flyx::test::mtp_cases()) {
       M model;
       c.set(model);
       const std::string got = refusal(model);
@@ -358,12 +358,12 @@ int main() {
   // HC READ and WRITE (flyx_hc_block), which the reference runs: the wide residual opens, and each rule broken alone
   // is refused in backends/common/abi_checks.h's words (one_block.h hc_rule_cases).
   {
-    using flyx::test::cpu_ref::WideResidual;
+    using flyx::test::WideResidual;
     const WideResidual wide;
     const std::string why = refusal(wide);
     check(why.empty(), "a wide residual of HC READ and WRITE (float32 and bf16 retentions): opens" +
                            (why.empty() ? std::string() : " (refused: " + why + ")"));
-    for (const flyx::test::cpu_ref::HcRuleCase& c : flyx::test::cpu_ref::hc_rule_cases()) {
+    for (const flyx::test::HcRuleCase& c : flyx::test::hc_rule_cases()) {
       WideResidual model;
       c.set(model);
       const std::string got = refusal(model);
@@ -376,7 +376,7 @@ int main() {
   // are nk dk + u (nk dk + nv dv) wide (flyx_gdn_state_channels); each rule broken alone is refused in
   // backends/common/abi_checks.h's words, as the CUDA backend refuses it.
   {
-    using flyx::test::cpu_ref::GatedDeltaProduct;
+    using flyx::test::GatedDeltaProduct;
     for (const int updates : {3, 1, 0}) {
       const GatedDeltaProduct model(updates);
       const std::string why = refusal(model);
@@ -410,7 +410,7 @@ int main() {
     check(one > 0 && three == one + wider, "a session of 3 updates holds windows of nk dk + 3 (nk dk + nv dv) "
                                            "channels: " + std::to_string(three - one) + " bytes more than one "
                                            "update's (" + std::to_string(wider) + ")");
-    for (const flyx::test::cpu_ref::GdpRuleCase& c : flyx::test::cpu_ref::gdp_rule_cases()) {
+    for (const flyx::test::GdpRuleCase& c : flyx::test::gdp_rule_cases()) {
       GatedDeltaProduct model;
       c.set(model);
       const std::string got = refusal(model);

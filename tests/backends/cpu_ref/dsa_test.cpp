@@ -32,14 +32,14 @@
 #include "ops/dtype/ref.h"
 #include "ops/linear/ref.h"
 #include "ops/norm/ref.h"
-#include "tests/backends/cpu_ref/one_block.h"
-#include "tests/backends/cpu_ref/place_resident.h"
+#include "tests/common/one_block.h"
+#include "tests/common/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::DsaModel;
+using flyx::test::DsaModel;
 using Vec = std::vector<double>;
 
 constexpr int kTokens = 12;
@@ -188,10 +188,10 @@ int main(int argc, char** argv) {
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
     flyx_plan* plan = nullptr;
-    flyx::test::cpu_ref::Placed placed;
+    flyx::test::ResidentPlans placed;
     std::string placing;
     if (api->open(&model.desc, &opts, &bm) == 0 && float32)
-      placing = flyx::test::cpu_ref::place_resident(api, bm, {DsaModel::kEmbed, T, 1, T + FLYX_MAX_ROWS}, &placed);
+      placing = flyx::test::place_resident(api, bm, {DsaModel::kEmbed, T, 1, T + FLYX_MAX_ROWS}, &placed);
     const bool lowered = bm && placing.empty() && api->lower(bm, &prefill, &plan) == 0;
     if (!lowered) {
       check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :

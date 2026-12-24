@@ -13,14 +13,14 @@
 
 #include <random>
 
-#include "tests/backends/cpu_ref/latent_experts.h"
+#include "tests/common/latent_experts.h"
 #include "tests/common/check.h"
 
 namespace {
 
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::kInter;
-using flyx::test::cpu_ref::LatentExperts;
+using flyx::test::kHidden;
+using flyx::test::kInter;
+using flyx::test::LatentExperts;
 using Rows = std::vector<double>;
 
 constexpr int H = kHidden;

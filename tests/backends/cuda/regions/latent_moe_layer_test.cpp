@@ -27,8 +27,8 @@
 
 #include "core/exec/engine.h"
 #include "ops/dtype/ref.h"
-#include "tests/backends/cpu_ref/one_block.h"
-#include "tests/backends/cpu_ref/place_resident.h"
+#include "tests/common/one_block.h"
+#include "tests/common/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
@@ -43,7 +43,7 @@ constexpr int kEveryRow = 12, kLastRow = 40, kRoundRows = 3, kContext = 64;
 // An embedding, the FFN and a head.  moe: latent experts (block 1) with the squared-ReLU MLP (block 2) beside them;
 // else that MLP alone (block 1).  Weights drawn from `seed`, each a bf16 value; mlp_down_zero: the MLP's down
 // projection zero (its rows nothing).
-struct FfnModel : flyx::test::cpu_ref::OneBlock {
+struct FfnModel : flyx::test::OneBlock {
   std::vector<flyx_block> blocks;
   int embed = 0, ffn = 1, head = -1, mlp = -1;
   int n_experts = 0;  // the FFN block's routed experts: none where it is the MLP alone
@@ -161,8 +161,7 @@ class Run {
       return;
     }
     if (place_) {
-      error = flyx::test::cpu_ref::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts},
-                                                  &placed_);
+      error = flyx::test::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts}, &placed_);
       if (!error.empty()) return;
     }
     const flyx_node every[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
@@ -223,7 +222,7 @@ class Run {
       g.drafts = drafts ? given : nullptr;
       g.n_drafts = drafts;
       g.drafts_at = res.position + 1;
-      if (place_ && api_->enter_decode(bm_, placed_.round.c_pass()) != 0) return fail("enter_decode"), out;
+      if (place_ && api_->enter_decode(bm_, placed_.decode.c_pass()) != 0) return fail("enter_decode"), out;
       if (api_->launch(drafts ? given_ : plain_, seq, &g) != 0) return fail("launch"), out;
       if (api_->read(seq, &res) != 0) return fail("read"), out;  // the rows' logits are the last round read's
       for (int r = 0; r <= drafts; ++r) out.push_back({r ? given[r - 1] : anchor, row(seq, r)});
@@ -253,7 +252,7 @@ class Run {
 
   const flyx_backend_api* api_;
   bool place_;
-  flyx::test::cpu_ref::Placed placed_;
+  flyx::test::ResidentPlans placed_;
   flyx_bmodel* bm_ = nullptr;
   flyx_plan *every_ = nullptr, *last_ = nullptr, *plain_ = nullptr, *given_ = nullptr;
   std::vector<flyx_seq*> seqs_;

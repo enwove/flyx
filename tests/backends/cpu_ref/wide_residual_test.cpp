@@ -18,15 +18,15 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::kInter;
-using flyx::test::cpu_ref::WideResidual;
+using flyx::test::kHidden;
+using flyx::test::kInter;
+using flyx::test::WideResidual;
 using Vec = std::vector<double>;
 using M = WideResidual;
 constexpr int H = kHidden, I = kInter, S = M::kStreams, V = M::kVocab;

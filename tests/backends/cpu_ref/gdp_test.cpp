@@ -22,16 +22,16 @@
 
 #include "core/exec/engine.h"
 #include "ops/dtype/ref.h"
-#include "tests/backends/cpu_ref/one_block.h"
-#include "tests/backends/cpu_ref/place_resident.h"
+#include "tests/common/one_block.h"
+#include "tests/common/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::OneBlock;
-using flyx::test::cpu_ref::Placed;
+using flyx::test::kHidden;
+using flyx::test::OneBlock;
+using flyx::test::ResidentPlans;
 using Vec = std::vector<double>;
 
 constexpr int kVocab = 32, kDk = 32, kDv = 16, kConv = 4;
@@ -226,8 +226,7 @@ class Run {
       return;
     }
     if (place_) {
-      error = flyx::test::cpu_ref::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext},
-                                                  &placed_);
+      error = flyx::test::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext}, &placed_);
       if (!error.empty()) return;
     }
     const flyx_node pre[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
@@ -275,7 +274,7 @@ class Run {
     g.drafts = drafts.empty() ? nullptr : drafts.data();
     g.n_drafts = int32_t(drafts.size());
     g.drafts_at = position + 1;
-    if (place_ && api_->enter_decode(bm_, placed_.round.c_pass()) != 0)
+    if (place_ && api_->enter_decode(bm_, placed_.decode.c_pass()) != 0)
       return fail("enter_decode"), flyx_round_result{};
     if (api_->launch(drafts.empty() ? plain_ : given_, seq_, &g) != 0) return fail("launch"), flyx_round_result{};
     const flyx_round_result r = read();
@@ -307,7 +306,7 @@ class Run {
 
   const flyx_backend_api* api_;
   bool place_;
-  Placed placed_;
+  ResidentPlans placed_;
   flyx_bmodel* bm_ = nullptr;
   flyx_plan *prefill_ = nullptr, *plain_ = nullptr, *given_ = nullptr;
   flyx_seq* seq_ = nullptr;

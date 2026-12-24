@@ -3,7 +3,8 @@
 // block's RELU2 experts, latent, latent_down, latent_up, latent_norm, routed_from_side and router_bias_on_logits; a
 // router of FLYX_ACT_F32) in one float32 description, and each of their open rules broken alone, with what a backend
 // that runs these modes refuses it with (backends/common/abi_checks.h's words, a few of cpu_ref's own).
-// tests/backends/cpu_ref/open_test.cpp opens them; latent_moe_test.cpp runs the blocks.
+// tests/backends/cpu_ref/open_test.cpp and tests/backends/cuda/loader_test.cpp open them;
+// tests/backends/cpu_ref/latent_moe_test.cpp runs the blocks.
 #pragma once
 
 #include <cstdint>
@@ -12,9 +13,9 @@
 #include <vector>
 
 #include "backends/common/abi_checks.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/one_block.h"
 
-namespace flyx::test::cpu_ref {
+namespace flyx::test {
 
 // The blocks, each of hidden kHidden: a dense squared-ReLU MLP (normed, as Nano's dense layers); NemoChonk's MoE
 // (a body: latent RELU2 experts, a sigmoid router of FLYX_ACT_F32 with its bias on the logits, as Flash's, beside its
@@ -308,4 +309,4 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
   return cases;
 }
 
-}  // namespace flyx::test::cpu_ref
+}  // namespace flyx::test

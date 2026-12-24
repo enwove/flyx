@@ -57,8 +57,8 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
-#include "tests/backends/cpu_ref/latent_experts.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/latent_experts.h"
+#include "tests/common/one_block.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -1746,14 +1746,14 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
 }
 
 // Backend ABI 142's modes and fields (backends/common/abi_checks.h).  Its rules take blocks built zeroed of each kind
-// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
+// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
 // one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
 // Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
 // qwen4exp_cuda).
 void mode_rules_refused() {
-  using ::flyx::test::cpu_ref::ExtendedKinds;
+  using ::flyx::test::ExtendedKinds;
   namespace ac = flyx::backends::abi_checks;
   {
     const ExtendedKinds zeroed;
@@ -2081,7 +2081,7 @@ void mode_rules_refused() {
   };
   std::vector<Rule> all = rules;
   // An MTP layer's MoE without hyper-connections and its side rows (abi_checks.h mtp_rule), as cpu_ref refuses them
-  for (const ::flyx::test::cpu_ref::MtpCase& c : ::flyx::test::cpu_ref::mtp_cases())
+  for (const ::flyx::test::MtpCase& c : ::flyx::test::mtp_cases())
     all.push_back({c.what, c.set, c.refusal});
   for (const Rule& c : all) {
     ExtendedKinds model;
@@ -2097,7 +2097,7 @@ void mode_rules_refused() {
     require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
   // Latent experts and their side rows (abi_checks.h moe_experts_rule) with the rest of NemoChonk's
-  // FFN rules, on cpu_ref's description of its FFN blocks (tests/backends/cpu_ref/latent_experts.h): each broken alone
+  // FFN rules, on cpu_ref's description of its FFN blocks (tests/common/latent_experts.h): each broken alone
   // refused by the rules and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
   // weight's or a block's), in cpu_ref's order; kept, the rules take them.  A rule cpu_ref words its own way (an MLP
   // beside experts on the hidden rows without its norm after down) is bind's moe(), past the rules.
@@ -2106,8 +2106,8 @@ void mode_rules_refused() {
       if (refusal.rfind(lead, 0) == 0) return true;
     return false;
   };
-  for (const ::flyx::test::cpu_ref::LatentExpertsCase& c : ::flyx::test::cpu_ref::latent_experts_cases()) {
-    ::flyx::test::cpu_ref::LatentExperts model;
+  for (const ::flyx::test::LatentExpertsCase& c : ::flyx::test::latent_experts_cases()) {
+    ::flyx::test::LatentExperts model;
     c.set(model);
     std::string why = "unset";
     const bool passes = keeps_mode_rules(model.desc, &why);
@@ -2121,7 +2121,7 @@ void mode_rules_refused() {
   }
   // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
   // squared-ReLU experts in GGML blocks other than NVFP4 on 8-bit inputs alone, after the experts' own rules.
-  using L = ::flyx::test::cpu_ref::LatentExperts;
+  using L = ::flyx::test::LatentExperts;
   struct LatentRule {
     const char* what;
     void (*set)(L&);
@@ -2175,11 +2175,11 @@ void mode_rules_refused() {
 }
 
 // HC READ and WRITE (ABI 142 flyx_hc_block), which this backend runs: the wide residual of
-// tests/backends/cpu_ref/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
+// tests/common/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
 // broken alone is refused at open, before any device work, in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
 void wide_residual_rules() {
-  using ::flyx::test::cpu_ref::WideResidual;
+  using ::flyx::test::WideResidual;
   {
     const WideResidual wide;
     std::string why = "unset";
@@ -2195,7 +2195,7 @@ void wide_residual_rules() {
             "a wide residual of HC READ and WRITE: no shared round");
     api->close(bm);
   }
-  for (const ::flyx::test::cpu_ref::HcRuleCase& c : ::flyx::test::cpu_ref::hc_rule_cases()) {
+  for (const ::flyx::test::HcRuleCase& c : ::flyx::test::hc_rule_cases()) {
     WideResidual model;
     c.set(model);
     std::string why;
@@ -2211,8 +2211,8 @@ void wide_residual_rules() {
 // every weight an HC READ or WRITE (ABI 142) reads, its side read's included, and an MTP layer's side norm, so none
 // is held twice (once in its layer's object, once resident apart).
 void owned_weights_of_side_reads() {
-  using ::flyx::test::cpu_ref::ExtendedKinds;
-  using ::flyx::test::cpu_ref::WideResidual;
+  using ::flyx::test::ExtendedKinds;
+  using ::flyx::test::WideResidual;
   WideResidual wide;
   flyx_hc_block& read = wide.blocks[WideResidual::kRead1].hc;
   flyx_hc_block& other = wide.blocks[WideResidual::kRead2].hc;
@@ -2243,7 +2243,7 @@ void owned_weights_of_side_reads() {
 // broken alone (gdp_rule_cases) is refused before any device work in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (tests/backends/cpu_ref/open_test.cpp).
 void gated_delta_product_open() {
-  using ::flyx::test::cpu_ref::GatedDeltaProduct;
+  using ::flyx::test::GatedDeltaProduct;
   const flyx_backend_api* api = flyx_backend_get_api();
   for (const int updates : {3, 1, 0}) {
     const GatedDeltaProduct model(updates);
@@ -2266,7 +2266,7 @@ void gated_delta_product_open() {
     require(dims, (tag + ": each state's dims carry the updates, the floor and the channels").c_str());
     api->close(bm);
   }
-  for (const ::flyx::test::cpu_ref::GdpRuleCase& c : ::flyx::test::cpu_ref::gdp_rule_cases()) {
+  for (const ::flyx::test::GdpRuleCase& c : ::flyx::test::gdp_rule_cases()) {
     GatedDeltaProduct model;
     c.set(model);
     std::string why;
@@ -2286,7 +2286,7 @@ void gated_delta_product_open() {
 // device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
 void dsa_rules() {
   namespace rules = ::flyx::backends::abi_checks;
-  using ::flyx::test::cpu_ref::DsaModel;
+  using ::flyx::test::DsaModel;
   const flyx_backend_api* api = flyx_backend_get_api();
   auto open = [&](const DsaModel& model) {
     flyx_open_options opts{};
@@ -2296,7 +2296,7 @@ void dsa_rules() {
     if (rc == 0) api->close(bm);
     return error;
   };
-  for (const ::flyx::test::cpu_ref::DsaCase& c : ::flyx::test::cpu_ref::dsa_cases()) {
+  for (const ::flyx::test::DsaCase& c : ::flyx::test::dsa_cases()) {
     DsaModel model;
     c.set(model);
     std::string why;
@@ -3601,7 +3601,7 @@ void backend_abilities_report() {
 // refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
 // none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
 void experts_without_cpu_path() {
-  using M = ::flyx::test::cpu_ref::LatentExperts;
+  using M = ::flyx::test::LatentExperts;
   const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
   M model;
   require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");

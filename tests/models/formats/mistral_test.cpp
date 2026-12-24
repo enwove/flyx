@@ -15,7 +15,7 @@
 #include "core/modelfile/modelfile.h"
 #include "models/formats/mistral.h"
 #include "tests/common/check.h"
-#include "tests/models/formats/mistral_template.h"
+#include "tests/common/mistral_template.h"
 #include "tests/models/formats/replies.h"
 
 using namespace flyx;

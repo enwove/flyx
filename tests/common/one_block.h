@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Minimal synthetic float32 model builder shared by cpu_ref backend tests.
+// Small float32 model descriptions of a block or a few, at test sizes, opened and run by both backends' tests.
 #pragma once
 
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include "include/flyx/backend_abi.h"
 #include "ops/dtype/ref.h"
 
-namespace flyx::test::cpu_ref {
+namespace flyx::test {
 
 constexpr int kHidden = 64, kInter = 96, kHead = 32, kRank = 4;
 
@@ -711,4 +711,4 @@ inline const std::vector<DsaCase>& dsa_cases() {
   return cases;
 }
 
-}  // namespace flyx::test::cpu_ref
+}  // namespace flyx::test

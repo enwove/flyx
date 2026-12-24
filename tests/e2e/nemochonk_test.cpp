@@ -80,7 +80,7 @@
 #include "tests/common/placement_plan.h"
 #include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
-#include "tests/models/formats/mistral_template.h"
+#include "tests/common/mistral_template.h"
 
 using namespace flyx;
 using flyx::test::check;
