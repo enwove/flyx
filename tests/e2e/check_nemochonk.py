@@ -4,7 +4,7 @@ llama.cpp's binaries and the files.
 
     python tests/e2e/check_nemochonk.py --bin BUILD/bin --llama LLAMA/build/bin --work DIR \
         --model Nano-MXFP4.gguf --mtp mtp-Nano-MXFP4.gguf --mmproj mmproj-Nano-Q8_0.gguf --images DIR \
-        --texts bench/quality/texts/*.txt ... --long-texts LONG.txt ... --llama-src LLAMA \
+        --texts TEXT.txt ... --long-texts LONG.txt ... --llama-src LLAMA \
         [--steps kl chunked mtp precision speed vision scans compare] [--index32-bin BUILD32/bin] \
         [--base-bin BASE/bin] [--qwen Qwen3.5-4B.gguf --main-bin MAIN/bin] [--llama-args "-ngl 99 --n-cpu-moe 24"]
     python tests/e2e/check_nemochonk.py --bin ... --llama ... --work DIR --model Flash-MXFP4.gguf \
