@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
 
@@ -279,6 +280,23 @@ inline void poison_q8(const Scratch& sc, size_t count) {
   CK(cudaMemset(sc.q8, 0x80, count));
   CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
   CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
+}
+// What a fused producer stages for the next GEMM of `rows` rows of K values, where split_out puts them (the 8-bit rows
+// with a round's sums, or the bf16 parts or float32 rows), overwritten: no check passes on what an earlier launch left
+// there.
+inline void poison_staged(int rows, int K, bool q8) {
+  const Out o = split_out(TL, rows, K, q8);
+  const size_t n = size_t(rows) * K;
+  CK(cudaDeviceSynchronize());
+  if (q8) {
+    CK(cudaMemset(o.q8, 0x5a, n));
+    CK(cudaMemset(o.q8_d, 0x5a, n / 32 * sizeof(float)));
+    if (o.q8_sums) CK(cudaMemset(o.q8_sums, 0x5a, n / 16 * sizeof(float)));
+  } else {
+    for (bf16* p : {o.hi, o.mid, o.lo})
+      if (p) CK(cudaMemset(p, 0x5a, n * sizeof(bf16)));
+    if (o.f32) CK(cudaMemset(o.f32, 0x5a, n * sizeof(float)));
+  }
 }
 
 // What a round's 8-bit producer writes of rows of K values by the float64 reference (ops::round_q8 a row): the

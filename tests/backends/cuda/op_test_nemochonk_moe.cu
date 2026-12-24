@@ -510,12 +510,14 @@ void test_relu2() {
     fresh();
     swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     gemm(act, I, bw, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(src, I, I, rows, TL, false, also, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y2, N, rows, false, TL);
     same("swiglu_split RELU2, bf16 GEMM = relu2, GEMM");
     expect_device_bits("swiglu_split RELU2's also = relu2's" + tag, also, act, size_t(rows) * I);
     fresh();
     gemm_fp4(act, I, fq, fs, frs, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_fp4_presplit(fq, fs, frs, N, I, y2, N, rows, false, TL);
     same("swiglu_split RELU2, NVFP4 GEMM = relu2, GEMM");
@@ -523,6 +525,7 @@ void test_relu2() {
     blocks_stage(act, I, I, rows, TL, true);
     const Q8Rows staged = q8_rows(rows, I);
     gemm_blocks_staged(qw, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, true);
     swiglu_split(src, I, I, rows, TL, true, also, {}, FLYX_MOE_RELU2, false, kLimit);
     expect_true("swiglu_split RELU2 in 8 bits: blocks_stage's rows" + tag, q8_rows(rows, I) == staged);
     gemm_blocks_staged(qw, I, y2, N, rows, false, TL);
@@ -545,12 +548,13 @@ void test_relu2() {
     expect_device_bits("swiglu RELU2 without a limit off 16 bytes = aligned" + tag, off_out + 1, act, n);
     swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(off + 1, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y2, N, rows, false, TL);
     expect_device_bits("swiglu_split RELU2 off 16 bytes, bf16 GEMM = aligned" + tag, y2, y1, size_t(rows) * N);
     swiglu_split(src, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     const Q8Rows staged = q8_rows(rows, I);
-    CK(cudaMemset(TL.scratch->q8, 0x55, n));
+    poison_staged(rows, I, true);
     swiglu_split(off + 1, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     expect_true("swiglu_split RELU2 in 8 bits off 16 bytes = aligned" + tag, q8_rows(rows, I) == staged);
     free_all({off, off_out});

@@ -325,6 +325,7 @@ void gdp_round_case(GdnDims d, int rows, bool steep, double tol) {
     gdp_gated_norm_split(dout, vd, g.proj + L.C, ld, dw, 1e-6f, rows, d, TL);
     gemm_presplit(bw, N, vd, g1, N, rows, false, TL);
     poison(dalso, size_t(total) * vd);
+    poison_staged(rows, vd, false);
     round(g.W, g.S, -1, P, rows, nullptr, false, 0, 0, dalso);
     gemm_presplit(bw, N, vd, g2, N, rows, false, TL);
     expect("one kernel into the split, a bf16 GEMM: the bits on its rows", down(g2, size_t(rows) * N),
@@ -333,8 +334,7 @@ void gdp_round_case(GdnDims d, int rows, bool steep, double tol) {
     if (d.dv % 32 == 0) {
       gdp_gated_norm_split(dout, vd, g.proj + L.C, ld, dw, 1e-6f, rows, d, TL, true);
       const Q8Rows staged = q8_rows(rows, vd);
-      CK(cudaMemset(TL.scratch->q8, 0x55, n));
-      CK(cudaMemset(TL.scratch->q8_scale, 0x55, n / 32 * sizeof(float)));
+      poison_staged(rows, vd, true);
       round(g.W, g.S, -1, P, rows, nullptr, true);
       check(q8_rows(rows, vd) == staged, "one kernel in 8 bits: gdp_gated_norm_split's rows");
     }
@@ -930,7 +930,7 @@ void test_gdp_gated_norm_fours() {
         check(planes() == split4, "in fours into the split: the bits of one by one" + tag);
         gdp_gated_norm_split(d_o, vd, dz4, ld4, dw, 1e-6f, rows, d, TL, true);
         const Q8Rows fours = q8_rows(rows, vd);
-        CK(cudaMemset(TL.scratch->q8, 0x55, n));
+        poison_staged(rows, vd, true);
         gdp_gated_norm_split(d_o, vd, dz1, ld1, dw, 1e-6f, rows, d, TL, true);
         check(q8_rows(rows, vd) == fours, "in fours in 8 bits: the bits of one by one" + tag);
       }

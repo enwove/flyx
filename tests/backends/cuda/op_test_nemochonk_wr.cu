@@ -45,22 +45,6 @@ std::vector<unsigned char> staged_bytes(int rows, int K, bool q8) {
   return all;
 }
 
-// The staged rows' bytes overwritten (no check passes on what an earlier launch left there).
-void poison_staged(int rows, int K, bool q8) {
-  const Out o = split_out(TL, rows, K, q8);
-  const size_t n = size_t(rows) * K;
-  CK(cudaDeviceSynchronize());
-  if (q8) {
-    CK(cudaMemset(o.q8, 0x5a, n));
-    CK(cudaMemset(o.q8_d, 0x5a, n / 32 * sizeof(float)));
-    if (o.q8_sums) CK(cudaMemset(o.q8_sums, 0x5a, n / 16 * sizeof(float)));
-  } else {
-    for (bf16* p : {o.hi, o.mid, o.lo})
-      if (p) CK(cudaMemset(p, 0x5a, n * sizeof(bf16)));
-    if (o.f32) CK(cudaMemset(o.f32, 0x5a, n * sizeof(float)));
-  }
-}
-
 void poison(float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   CK(cudaMemset(p, 0x5a, n * sizeof(float)));
