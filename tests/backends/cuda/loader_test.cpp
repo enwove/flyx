@@ -1748,7 +1748,8 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
 // Backend ABI 142's modes and fields (backends/common/abi_checks.h).  Its rules take blocks built zeroed of each kind
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
-// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules).
+// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
+// one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
 // Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
 // qwen4exp_cuda).
 void mode_rules_refused() {
@@ -1797,6 +1798,14 @@ void mode_rules_refused() {
   static constexpr auto relu2_moe = [](M& m) {
     flyx_moe_block& e = m.blocks[M::kMoe].moe;
     e.act = FLYX_MOE_RELU2, e.act_limit = 16.f;
+  };
+  // ... the experts in GGML blocks of `dtype` (the rules read the type alone, not the shapes), of inputs `activations`
+  static constexpr auto relu2_blocks = [](M& m, int32_t dtype, int32_t activations) {
+    relu2_moe(m);
+    for (const int w : {m.blocks[M::kMoe].moe.gate_up, m.blocks[M::kMoe].moe.down}) {
+      m.views[size_t(w)].dtype = dtype;
+      m.weights[size_t(w)].activations = activations;
+    }
   };
   const std::string f32_dtype = ac::weight_refusal(M().blocks[M::kMoe].moe.router, ac::kActF32Dtype);
   const std::string mlp_limit = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Limit);
@@ -2032,6 +2041,12 @@ void mode_rules_refused() {
          on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, -1);
        },
        ""},
+      // squared-ReLU experts on the hidden rows (Nemotron-H's) in GGML blocks, on every input: this backend's own rule
+      // (bind.cpp relu2_block_inputs_rule) holds latent experts alone, below
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of exact's binary16 inputs",
+       [](M& m) { relu2_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, ""},
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of bf16 inputs",
+       [](M& m) { relu2_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, ""},
       // the order: the weights' rule, then the blocks' in order, a block's RELU2 rules before its bias on the logits
       {"squared-ReLU experts of a limit below 0 beside the bias on the logits without a bias: the limit first",
        [](M& m) {
@@ -2097,6 +2112,59 @@ void mode_rules_refused() {
     std::string why = "unset";
     const bool passes = keeps_mode_rules(model.desc, &why);
     if (!rule_words(c.refusal)) {
+      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
+      continue;
+    }
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
+    const std::string error = open_refusal(model.desc);
+    require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
+  }
+  // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
+  // squared-ReLU experts in GGML blocks other than NVFP4 on 8-bit inputs alone, after the experts' own rules.
+  using L = ::flyx::test::cpu_ref::LatentExperts;
+  struct LatentRule {
+    const char* what;
+    void (*set)(L&);
+    std::string refusal;
+  };
+  // the latent experts in GGML blocks of `dtype` (the rule reads the type alone, not the shapes), of inputs
+  // `activations`
+  static constexpr auto latent_blocks = [](L& m, int32_t dtype, int32_t activations) {
+    for (const int w : {m.blocks[L::kMoe].moe.gate_up, m.blocks[L::kMoe].moe.down}) {
+      m.views[size_t(w)].dtype = dtype;
+      m.weights[size_t(w)].activations = activations;
+    }
+  };
+  const std::string latent_inputs = ac::block_refusal(
+      FLYX_BLOCK_MOE, L::kMoe,
+      "latent RELU2 experts in GGML blocks with inputs other than 8-bit ones (--activations q8), which this backend "
+      "runs them on alone");
+  const std::vector<LatentRule> latent_rules = {
+      {"latent squared-ReLU experts in Q8_0 blocks of 8-bit inputs",
+       [](L& m) { latent_blocks(m, FLYX_DT_GGML_Q8_0, FLYX_ACT_Q8); }, ""},
+      {"latent squared-ReLU experts in MXFP4 blocks of exact's binary16 inputs",
+       [](L& m) { latent_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, latent_inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of bf16 inputs",
+       [](L& m) { latent_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, latent_inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of MXFP8 inputs in passes, 8-bit ones in rounds",
+       [](L& m) { latent_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_MXFP8_Q8); }, latent_inputs},
+      {"latent squared-ReLU experts in NVFP4 blocks of their own inputs",
+       [](L& m) { latent_blocks(m, FLYX_DT_GGML_NVFP4, FLYX_ACT_FORMAT); }, ""},
+      {"float latent squared-ReLU experts of their own inputs",
+       [](L& m) { latent_blocks(m, FLYX_DT_BF16, FLYX_ACT_FORMAT); }, ""},
+      {"latent squared-ReLU experts of a limit below 0 in MXFP4 blocks of bf16 inputs: the experts' own rules first",
+       [](L& m) {
+         latent_blocks(m, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16);
+         m.blocks[L::kMoe].moe.act_limit = -16.f;
+       },
+       ac::block_refusal(FLYX_BLOCK_MOE, L::kMoe, ac::kRelu2Limit)},
+  };
+  for (const LatentRule& c : latent_rules) {
+    L model;
+    c.set(model);
+    std::string why = "unset";
+    const bool passes = keeps_mode_rules(model.desc, &why);
+    if (c.refusal.empty()) {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
       continue;
     }

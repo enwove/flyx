@@ -171,9 +171,9 @@ NemoConfig read_config(const ModelFile& file) {
   // The experts: sigmoid gates, the kept weights normalized and scaled, one shared expert, latent projections.
   c.experts = m.count("expert_count");
   c.experts_used = m.count("expert_used_count");
-  require(c.experts_used <= c.experts && c.experts <= kMaxExperts,
+  require(c.experts_used <= c.experts,
           "expert_used_count " + str(int64_t(c.experts_used)) + " of expert_count " + str(int64_t(c.experts)) +
-              ": 1 <= used <= count <= " + str(int64_t(kMaxExperts)));
+              ": 1 <= used <= count");
   const int shared = m.count("expert_shared_count", 0), gating = m.count("expert_gating_func", 0);
   require(shared == 1, "expert_shared_count " + str(int64_t(shared)) + ": one shared expert");
   require(gating == 2, "expert_gating_func " + str(int64_t(gating)) + ": 2 (sigmoid)");

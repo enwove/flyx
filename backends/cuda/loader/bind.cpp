@@ -2574,12 +2574,28 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
+// This backend runs latent squared-ReLU experts (NemoChonk's) in GGML blocks other than NVFP4 on 8-bit inputs
+// (FLYX_ACT_Q8, llama.cpp's) alone; squared-ReLU experts on the hidden rows (Nemotron-H's) take every input.  The
+// reason where latent experts `e` take others (bf16, MXFP8, exact's binary16), else null (past moe_experts_rule:
+// gate_up and down named).
+const char* relu2_block_inputs_rule(const flyx_model_desc& d, const flyx_moe_block& e) {
+  if (e.act != FLYX_MOE_RELU2 || e.latent <= 0) return nullptr;
+  for (const int w : {e.gate_up, e.down}) {
+    const flyx_tensor_view* t = w < d.n_weights ? d.weights[w].t : nullptr;
+    if (t && flyx_block_values(t->dtype) && t->dtype != FLYX_DT_GGML_NVFP4 && d.weights[w].activations != FLYX_ACT_Q8)
+      return "latent RELU2 experts in GGML blocks with inputs other than 8-bit ones (--activations q8), which this "
+             "backend runs them on alone";
+  }
+  return nullptr;
+}
+
 // The rules of the modes this backend runs past HC READ and WRITE's and the gated delta product's, in cpu_ref's order
-// (the weights', then each block's in block order, then the MTP layers'): the first refusal, "" where the description
-// keeps them.  FLYX_ACT_F32 goes on F32 or BF16 weights alone (lin_f32 holds them exact), of the blocks that read it
-// (routers and the linears bound through lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16
-// inputs past FLYX_MAX_ROWS rows).  Checked on the description before anything is bound, drafters' and paged layers'
-// blocks too, so open refuses before any device work.
+// (the weights', then each block's in block order, then the MTP layers'), a block's own rules before this backend's
+// (relu2_block_inputs_rule): the first refusal, "" where the description keeps them.  FLYX_ACT_F32 goes on F32 or
+// BF16 weights alone (lin_f32 holds them exact), of the blocks that read it (routers and the linears bound through
+// lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16 inputs past FLYX_MAX_ROWS rows).
+// Checked on the description before anything is bound, drafters' and paged layers' blocks too, so open refuses before
+// any device work.
 std::string block_rules_refusal(const flyx_model_desc& d) {
   namespace ac = flyx::backends::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i)
@@ -2590,6 +2606,7 @@ std::string block_rules_refusal(const flyx_model_desc& d) {
                       : b.kind == FLYX_BLOCK_MLP ? ac::relu2_mlp_rule(b.mlp)
                       : b.kind == FLYX_BLOCK_MOE ? ac::moe_experts_rule(d, i)
                                                  : nullptr;
+    if (!why && b.kind == FLYX_BLOCK_MOE) why = relu2_block_inputs_rule(d, b.moe);
     if (why) return ac::block_refusal(b.kind, i, why);
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i)

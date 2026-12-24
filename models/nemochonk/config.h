@@ -28,11 +28,10 @@ inline constexpr float kNemoReluLimit = 16.0f;
 // the float64 reference does (UPDATES); the tensors' shapes must hold that many.
 inline constexpr int kUpdates = 3;
 
-// The shapes this build runs: attention heads (K and V) of 256 over one K/V head, indexer keys of 128, gated delta
-// product keys of 128 and values of 64, a convolution of 4 taps, at most 512 experts (the router's top-k kernel), 1 to
-// 8 residual streams.
-inline constexpr int kHeadDim = 256, kIndexDim = 128, kSsmKey = 128, kSsmValue = 64, kConvTaps = 4, kMaxExperts = 512,
-                     kMaxStreams = 8;
+// The shapes NemoChonk's blocks are described with (the file's keys are checked against them): attention heads (K and
+// V) of 256 over one K/V head, indexer keys of 128, gated delta product keys of 128 and values of 64, a convolution
+// of 4 taps, 1 to 8 residual streams.
+inline constexpr int kHeadDim = 256, kIndexDim = 128, kSsmKey = 128, kSsmValue = 64, kConvTaps = 4, kMaxStreams = 8;
 
 struct NemoConfig {
   int blocks_total = 0;  // block_count: the trunk's blocks and, where the file holds it, the MTP's (the last)

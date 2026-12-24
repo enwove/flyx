@@ -458,18 +458,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     const int blk = drafters_reg_.attach(kind, file, tables_, target, &mtp, &reach);
     add_drafter(kind, blk, reach);
   }
-  // --activations may give MXFP4 weights bf16 or MXFP8 inputs (gpt-oss's experts), and exact gives GGML blocks
-  // binary16 ones; the squared-ReLU latent experts in GGML blocks take 8-bit inputs alone: llama.cpp's, and the only
-  // ones the CUDA backend's squared-ReLU expert paths are tested with.  Float experts, and NVFP4 ones
-  // (bf16 inputs of their own, whatever --activations says), keep theirs.
-  for (const flyx_block& b : tables_.blocks)
-    if (b.kind == FLYX_BLOCK_MOE)
-      for (int w : {b.moe.gate_up, b.moe.down}) {
-        const flyx_weight& x = tables_.weights[size_t(w)];
-        const bool blocks = flyx_block_values(x.t->dtype) && x.t->dtype != FLYX_DT_GGML_NVFP4;
-        require(!blocks || x.activations == FLYX_ACT_Q8,
-                "--activations " + o.activations + ": its RELU2 latent experts take 8-bit inputs");
-      }
 
   if (o.vision && projector >= 0) {  // --no-vision leaves a projector it was given unread
     auto tower = vision::build_pixtral_vision(file, tables_, projector, vision_target(file, D, V));

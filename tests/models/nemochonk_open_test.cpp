@@ -12,8 +12,8 @@
 //     blocks (Q8_0, MXFP4);
 //   - the model files' and the sidecars' refusals on the fixture's bad/ copies, each naming what it refuses; the
 //     sidecar whose token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights
-//     for, and MXFP4 experts given inputs other than 8-bit ones (--activations bf16, mxfp8, mxfp8/q8, exact), refused;
-//     --activations exact on the F32 file set, whose experts are not in GGML blocks, opens;
+//     for refused; MXFP4 experts given any inputs --activations names (bf16, mxfp8, mxfp8/q8, exact, q8) open, as
+//     --activations exact on the F32 file set, whose experts are not in GGML blocks, does;
 //   - its Pixtral mmproj: claimed on every file set, the text model and its MTP beside it as without it, the images
 //     written with the tokenizer's [IMG], [IMG_BREAK] and [IMG_END]; unread with --no-vision; refused where the
 //     tokenizer has other ids for them, beside another projector, and where it is another tower's.
@@ -292,18 +292,14 @@ void test_refusals(const std::string& dir) {
     refused(std::string("--drafter ") + drafter, open(dir + "/nemochonk-nano-F32.gguf", {}, o),
             std::string("nemochonk: no weights for drafter ") + drafter);
   }
-  // MXFP4 experts take 8-bit inputs only (their squared ReLU as llama.cpp computes it): bf16, MXFP8 and, with exact,
-  // binary16 ones refused.
-  for (const char* how : {"bf16", "mxfp8", "mxfp8/q8", "exact"}) {
+  // MXFP4 experts take the inputs --activations names (the CUDA backend runs latent squared-ReLU experts on 8-bit
+  // inputs alone: tests/backends/cuda/loader_test.cpp mode_rules_refused).
+  for (const char* how : {"bf16", "mxfp8", "mxfp8/q8", "exact", "q8"}) {
     interfaces::ModelOptions o;
     o.activations = how;
-    refused(std::string("--activations ") + how, open(dir + "/nemochonk-flash-MXFP4.gguf", {}, o),
-            std::string("nemochonk: --activations ") + how + ": its RELU2 latent experts take 8-bit inputs");
+    const Opened opened = open(dir + "/nemochonk-flash-MXFP4.gguf", {}, o);
+    check(opened.model != nullptr, std::string("--activations ") + how + " on MXFP4 experts: " + opened.error);
   }
-  interfaces::ModelOptions q8;
-  q8.activations = "q8";
-  const Opened eight = open(dir + "/nemochonk-flash-MXFP4.gguf", {}, q8);
-  check(eight.model != nullptr, "--activations q8 on MXFP4 experts: " + eight.error);
   // Experts held as float32 are not GGML blocks: exact leaves their inputs as they are.
   interfaces::ModelOptions exact;
   exact.activations = "exact";
