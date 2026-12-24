@@ -39,9 +39,10 @@ goldens' entries and its draft rounds within 1e-4. Both also compare which posit
 experts each router picks with the reference's; the rows after a tie broken the other way are printed and not held.
 `check_nemochonk.py` runs the published files' checks: KL against llama.cpp (`kld --ref-llama-cpp`), prefill in
 passes of 64 rows against the default's passes (bit for bit), the MTP's output against plain decoding, index-key and
-K/V precision, speed, vision against llama.cpp's top 20 log-probabilities, and scans of the files (its steps `kl`, `chunked`, `mtp`, `precision`,
-`speed`, `vision`, `scans` by default, `flash` for NemoChonk Flash, `compare` against another build's speed, chosen
-with `--steps`). Its docstring gives each step's commands and bars; it prints one table.
+K/V precision, speed, vision against llama.cpp's top 20 log-probabilities, scans of the files, and speed against
+another build's (`--base-bin`): its steps `kl`, `chunked`, `mtp`, `precision`, `speed`, `vision`, `scans` and
+`compare`, which run by default, and `flash` for NemoChonk Flash, chosen with `--steps`. A step without the inputs it
+needs is reported as not run. Its docstring gives each step's commands and bars; it prints one table.
 
 CI runs on hosted runners without a GPU: every pull request the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`), and
 the CUDA build, compiled and not run (`cuda-compile`), when it touches its paths; every night the CPU tests on Windows
