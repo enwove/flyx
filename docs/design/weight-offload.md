@@ -398,30 +398,30 @@ context; the decode layout keeps 41,320 MiB of experts in pageable memory): the 
 at 32 rows (132 MiB for the two sessions), 0.90 ms at 1,024 rows (2,304 MiB) and 23.4 ms at 16,384 (36,868 MiB), and a
 pass on the bound layout saves 1.3 to 1.6 s, a publish timed at 43 to 118 ms and the move back priced at 95 to 383 ms.
 The engine keeps 1,024 rows: 0.90 ms over 1,024 tokens is 0.92 s against the 1.38 s such a pass saves, where 2,048 rows
-would cost 1.9 s for 1.42 s. Decode runs at 32.4 and 26.6 tok/s (five chat and five code prompts, 256 tokens each). A
-1,003-token prompt runs on the bound layout, staging 4,484 to 12,378 MiB of the pageable experts it is expected to
-route to, in 2.9 to 3.4 s (its first token streamed in 2.95 to 2.99 s); a 5,577-token one, wider than the room,
-publishes its own layout (4.9 s at best). In conversations (five chat prompts, each followed by two short follow-ups,
-24 tokens a reply) every follow-up runs on the bound layout, its first token in 0.47 to 0.84 s. With its MTP sidecar
-(`--drafter-file`, the drafter chosen per round) a token costs 29.54 ms, the chooser's round of one draft giving the
-1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five drafts costs 129 ms:
-the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the bound layout in 3.2 s (its
-first token streamed in 3.0 s).
+would cost 1.9 s for 1.42 s. A 1,003-token prompt runs on the bound layout, staging 4,484 to 12,378 MiB of the
+pageable experts it is expected to route to; a 5,577-token one, wider than the room, publishes its own layout. In
+conversations (five chat prompts, each followed by two short follow-ups) every follow-up runs on the bound layout.
+With its MTP sidecar (`--drafter-file`, the drafter chosen per round) a token costs 29.54 ms, the chooser's round of
+one draft giving the 1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five
+drafts costs 129 ms: the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the
+bound layout. What Flash decodes and prefills on that card, and its times to the first token, are in
+[benchmarks §7](../benchmarks.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
 
 NemoChonk Nano MXFP4 at 40,960 positions, whose decode layout holds every weight on the device, rounds at 5.33 ms
-whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows (2,610
-MiB a session, a session 3.07 GB in all) is the widest whose room leaves all eight their K/V and arenas past the
-weights. A 1,003-token prompt runs on the bound layout, its first token streamed in 153 to 156 ms; a 5,577-token one
-publishes its own layout, its first token in 525 to 543 ms, a 33,384-token one in 3.16 to 3.26 s. On an RTX 5090 (32 GB,
-16,384 positions, the learned expert profile) the decode layout reads experts from host memory: the room adds 0.14 ms to
-an 8.73 ms round at 256 rows against the 184 ms a pass saves (its own layout's move back priced at 111 ms), and 0.27 ms
-at 512 against 204 ms, so the engine keeps 256 rows; decode runs at 146 tok/s, where a load keeping 64 runs at 148 (ten
-chat prompts, back to back, the same text). With the MTP sidecar a token costs 8.18 ms, the chooser's round of one draft
-giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64 rows add 0.054 ms a token against 72 ms
-saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten chat prompts run on the bound layout
-(their first tokens in 172 to 267 ms, decode at 164 tok/s). The room is device memory every session holds whether its
-prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the room (348 MiB on
-the RTX 5090), which the price does not count.
+whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows
+(2,610 MiB a session, a session 3.07 GB in all) is the widest whose room leaves all eight their K/V and arenas past the
+weights. A 1,003-token prompt runs on the bound layout; a 5,577-token one and a 33,384-token one publish their own
+layouts. On an RTX 5090 (32 GB, 16,384 positions, the learned expert profile) the decode layout reads experts from host
+memory: the room adds 0.14 ms to an 8.73 ms round at 256 rows against the 184 ms a pass saves (its own layout's move
+back priced at 111 ms), and 0.27 ms at 512 against 204 ms, so the engine keeps 256 rows; decode runs at 146 tok/s, where
+a load keeping 64 runs at 148 (ten chat prompts, back to back, the same text). With the MTP sidecar a token costs
+8.18 ms, the chooser's round of one draft giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64
+rows add 0.054 ms a token against 72 ms saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten
+chat prompts run on the bound layout. Nano's speeds end to end are in benchmarks §7
+([RTX PRO 6000](../benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
+[RTX 5090](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
+holds whether its prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the
+room (348 MiB on the RTX 5090), which the price does not count.
 
 A session the bound layout was not walked for, a new one or one whose walk the planner last replaced with another
 session's, joins it with its short prompt (`UnifiedPlanner::join_bound_decode`). The layout's manifest names the K/V
