@@ -909,7 +909,7 @@ void bench_gdn(bool big) {
               layers);
   KernelOptions nocluster_opts = g_bench_opts;
   nocluster_opts.gdn_round_cluster = false;
-  for (int rows : {1, 2, 4, 8, 16}) {
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
     auto four = [&](int next) {
       return graph_us(st, [&] {
         for (int i = 0; i < layers; ++i) {
