@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "ops/dtype/ref.h"
 #include "tests/backends/cpu_ref/one_block.h"
 #include "tests/backends/cpu_ref/place_resident.h"
 #include "tests/common/check.h"
@@ -92,7 +93,7 @@ struct GdpModel : OneBlock {
     states.push_back(s);
     if (bf16_values)
       for (std::vector<float>& t : data)
-        for (float& e : t) e = bf16_value(e);
+        for (float& e : t) e = float(flyx::ops::round_bf16(e));
     done();
     desc.vocab = kVocab;
     desc.n_blocks = kBlocks;
@@ -101,15 +102,6 @@ struct GdpModel : OneBlock {
 
   // Element i of tensor t (row-major), as a double.
   double w(int t, size_t i) const { return double(data[size_t(t)][i]); }
-
- private:
-  static float bf16_value(float f) {  // to nearest, ties to even (the values here are finite)
-    uint32_t u;
-    std::memcpy(&u, &f, sizeof u);
-    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
-    std::memcpy(&f, &u, sizeof f);
-    return f;
-  }
 };
 
 double silu(double v) { return v / (1.0 + std::exp(-v)); }

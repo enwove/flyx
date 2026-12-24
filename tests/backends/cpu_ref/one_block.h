@@ -2,7 +2,6 @@
 // Minimal synthetic float32 model builder shared by cpu_ref backend tests.
 #pragma once
 
-#include <bit>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -10,6 +9,7 @@
 
 #include "backends/common/abi_checks.h"
 #include "include/flyx/backend_abi.h"
+#include "ops/dtype/ref.h"
 
 namespace flyx::test::cpu_ref {
 
@@ -311,10 +311,7 @@ struct WideResidual : OneBlock {
     const int w = blocks[kWrite2].hc.retain;
     const std::vector<float>& f = data[size_t(w)];
     retain16.resize(f.size());
-    for (size_t i = 0; i < f.size(); ++i) {
-      const uint32_t u = std::bit_cast<uint32_t>(f[i]);
-      retain16[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-    }
+    for (size_t i = 0; i < f.size(); ++i) retain16[i] = flyx::ops::bf16_bits(f[i]);
     flyx_tensor_view& v = views[size_t(w)];
     v.dtype = FLYX_DT_BF16;
     v.data = retain16.data();
