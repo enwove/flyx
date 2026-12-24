@@ -156,17 +156,30 @@ int gdn_chunk_rows();
 // Window after `rows` (or *rows_dev + 1) rows of bufs.mixed: slot in_sel -> slot out_sel.
 void gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
                    const DevParams* P, int rows, const int* rows_dev, bool skip_if_noop, cudaStream_t st);
-// A round's commit for every gated delta net of a sequence in two launches, not two a layer: gdn_recur (no output,
-// kSkipIfNoop) and gdn_conv_fold (skip if noop) of each, the same arithmetic, with each layer's state, window and
-// replay buffers from `layers` (device memory, n of them, alike: the same dims, slot strides and rows) and bufs' dims
-// and slot stride. False (nothing launched): key dims the lanes kernels do not take.
+// A round's commit for every gated delta net of a sequence in two launches, not two a layer: gdn_recur (no output)
+// and gdn_conv_fold of each, the same arithmetic, with each layer's state, window and replay buffers from `layers`
+// (device memory, n of them, alike: the same dims, slot strides and rows) and bufs' dims and slot stride; both skip as
+// `skip` says (kSkipIfNoop or kSkipUnlessFoldDue).  False (nothing launched): key dims the lanes kernels do not take
+// (gdn_fold_layers_take).
 struct GdnLayer {
   float* S;
   float* win;
   float* replay;
 };
 bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, int in_sel,
-                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st);
+                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st,
+                     int skip = kSkipIfNoop);
+bool gdn_fold_layers_take(const GdnDims& d);
+// The commit a round left to the next round's start (accept's fold_due): gdn_fold_layers from the last round's slot
+// over its accepted rows where P->fold_due, nothing where not, then P->fold_due cleared (the same bits as the round's
+// own commit), `piece` layers a launch (0: gdn_fold_piece's on this GPU).  False (nothing launched): as
+// gdn_fold_layers.
+bool gdn_fold_due(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, DevParams* P,
+                  cudaStream_t st, int piece = 0);
+// gdn_fold_due's layers a launch for gated delta nets of dims d on a GPU of `sms` SMs: at least one, and more only
+// while their lanes blocks (d.nv * ceil(d.dv / 32) a layer) stay within the SMs, as many as do.  A layer of more
+// lanes blocks than the GPU has SMs goes alone (a launch of more blocks than SMs).
+int gdn_fold_piece(const GdnDims& d, int sms);
 // After a tree round's accept: its replay rows (slot kSlotLast) of the accepted path to rows 0 .. n_taken, for the
 // commit and rewinds.  layers non-null: all n of them (bufs: their dims and strides), else bufs' own.
 void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P, const TreeRows* tree,

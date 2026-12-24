@@ -6777,7 +6777,14 @@ void compact_path(const Pass& ps) {
   if (rv.b.feats) compact_rows(rv.b.feats, size_t(rv.ld_feats), rv.ld_feats, s->P, s->tree, st);
 }
 
-// Fold every recurrent state to the round's accepted rows.
+void fold_left(flyx_seq* s, cudaStream_t st) {
+  const GdnBuf& g = s->gdn.at(0);
+  if (!s->gdn_layers || !gdn_fold_due(s->gdn_layers, int(s->gdn.size()), g.s_stride, g.w_stride, g.replay, s->P, st))
+    throw std::logic_error("fold_left: gated delta nets that do not fold in two launches");
+}
+
+// Fold every recurrent state to the round's accepted rows (a round that leaves its gated delta nets' to the next,
+// Pass::fold_ahead: its ShortConv windows').
 void commit(const Pass& ps) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -6787,7 +6794,19 @@ void commit(const Pass& ps) {
     if (!ps.round || (s->m->paged && s->m->paged->executor().in_pass())) {
       throw std::logic_error("shortconv_fold (commit): sconv_layers must never be read during a paged prefill pass");
     }
-    if (s->sconv_alike) {
+    // Beside the round's context step (its gated delta nets' fold left to the next round), joined at the pass's end:
+    // what the next round reads.  Windows of the sequence's own memory (a paged window's pages are the executor's).
+    const bool beside = s->sconv_alike && ps.fold_ahead && ps.res &&
+                        std::none_of(s->sconv.begin(), s->sconv.end(), [](const ShortConvBuf& b) { return b.paged; });
+    if (beside) {
+      const ShortConvBuf& f = s->sconv[0];
+      CK(cudaEventRecord(s->fold_side.fork, rv.L.st));
+      CK(cudaStreamWaitEvent(s->fold_side.st, s->fold_side.fork, 0));
+      shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotLast, kSlotAfterLast,
+                     kSlotLast, f.channels, f.conv, s->P, 0, &s->P->last_n, true, s->fold_side.st);
+      CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
+      ps.res->fold_work = true;
+    } else if (s->sconv_alike) {
       const ShortConvBuf& f = s->sconv[0];
       shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotLast, kSlotAfterLast,
                      kSlotLast, f.channels, f.conv, s->P, 0, &s->P->last_n, true, rv.L.st);
@@ -6799,7 +6818,7 @@ void commit(const Pass& ps) {
       }
     }
   }
-  if (s->gdn.empty()) return;
+  if (s->gdn.empty() || ps.fold_ahead) return;
   // Every layer in two launches when they are alike (the same arithmetic as a layer at a time).
   if (s->gdn_layers) {
     const GdnBuf& g = s->gdn[0];

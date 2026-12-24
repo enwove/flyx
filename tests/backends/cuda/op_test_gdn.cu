@@ -5281,6 +5281,69 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   Vec Wdev = down(dW, 4 * w_stride);
   expect("fold: state", Vec(Sdev.begin() + 3 * s_stride, Sdev.begin() + 4 * s_stride), S, tol);
   expect("fold: conv window", Vec(Wdev.begin() + 3 * w_stride, Wdev.begin() + 4 * w_stride), win, 1e-6);
+  // A round's commit of every layer in two launches (gdn_fold_layers: slot P->last_slot to the next over P->last_n + 1
+  // rows of replay slot P->last_round) and the commit a round leaves to the next round's start (gdn_fold_due, both
+  // layers a launch, a layer a launch and gdn_fold_piece's layers): each layer's state and window the explicit fold's
+  // bits where P->fold_due, untouched where not, and P->fold_due cleared.
+  if (gdn_fold_layers_take(d)) {
+    const Vec S_fold(Sdev.begin() + 3 * s_stride, Sdev.begin() + 4 * s_stride),
+        W_fold(Wdev.begin() + 3 * w_stride, Wdev.begin() + 4 * w_stride);
+    DevParams hp{};
+    hp.round = 2;
+    hp.last_slot = 1;
+    hp.last_round = 1;
+    hp.last_n = rows - 1;
+    DevParams* Pc = dev<DevParams>(1);
+    GdnLayer* dl = dev<GdnLayer>(2);
+    auto flag = [](bool ok, const std::string& what) {
+      std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+      g_fail += !ok;
+    };
+    struct Case {
+      int due, piece;  // due -1: the round's own commit (kSkipIfNoop); piece: gdn_fold_due's (0: gdn_fold_piece's)
+    };
+    for (const Case c : {Case{-1, 0}, Case{1, 2}, Case{1, 1}, Case{1, 0}, Case{0, 1}}) {
+      const int due = c.due;
+      hp.fold_due = due > 0;
+      CK(cuda_copy(Pc, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      float *Sa = up(S4), *Wa = up(W4), *Sb = up(S4), *Wb = up(W4);
+      const Vec S_up = down(Sa, 4 * s_stride), W_up = down(Wa, 4 * w_stride);  // as stored (float)
+      const GdnLayer layers[2] = {{Sa, Wa, bf.base}, {Sb, Wb, bf.base}};
+      CK(cuda_copy(dl, layers, sizeof(layers), cudaMemcpyHostToDevice));
+      const bool took = due < 0 ? gdn_fold_layers(dl, 2, s_stride, w_stride, bf, kSlotLast, kSlotAfterLast, kSlotLast,
+                                                  Pc, &Pc->last_n, 0)
+                                : gdn_fold_due(dl, 2, s_stride, w_stride, bf, Pc, 0, c.piece);
+      const std::string tag = due < 0 ? "commit of two layers"
+                                      : std::string(due ? "fold left, due, " : "fold left, not due, ") +
+                                            (c.piece == 0   ? "gdn_fold_piece's layers a launch"
+                                             : c.piece == 1 ? "a layer a launch"
+                                                            : "both layers a launch");
+      flag(took, tag + ": the lanes kernels take it");
+      for (float* q : {Sa, Sb}) {
+        const Vec got = down(q, 4 * s_stride);
+        if (due)
+          expect(tag + ": the explicit fold's state bits", Vec(got.begin() + 2 * s_stride, got.begin() + 3 * s_stride),
+                 S_fold, 0);
+        else
+          expect(tag + ": the state untouched", got, S_up, 0);
+      }
+      for (float* q : {Wa, Wb}) {
+        const Vec got = down(q, 4 * w_stride);
+        if (due)
+          expect(tag + ": the explicit fold's window bits", Vec(got.begin() + 2 * w_stride, got.begin() + 3 * w_stride),
+                 W_fold, 0);
+        else
+          expect(tag + ": the window untouched", got, W_up, 0);
+      }
+      DevParams after{};
+      CK(cuda_copy(&after, Pc, sizeof(after), cudaMemcpyDeviceToHost));
+      flag(after.fold_due == 0 && after.last_n == hp.last_n && after.last_slot == hp.last_slot,
+           tag + ": P->fold_due clear after, the rest as it was");
+      for (void* q : std::initializer_list<void*>{Sa, Wa, Sb, Wb}) CK(cudaFree(q));
+    }
+    CK(cudaFree(Pc));
+    CK(cudaFree(dl));
+  }
   // prefill-style pass: in place on slot 1, must give the same state
   gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, P, rows, 0);
   gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
@@ -5312,6 +5375,82 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
          Vec(Sdev.begin() + s_stride, Sdev.begin() + 2 * s_stride), 0);
   expect("row by row: same window bits", Vec(W2.begin() + 2 * w_stride, W2.begin() + 3 * w_stride),
          Vec(Wdev.begin() + w_stride, Wdev.begin() + 2 * w_stride), 0);
+}
+
+// gdn_fold_due's layers a launch (gdn_fold_piece) against its rule: at least one, and more only while their lanes
+// blocks (nv * ceil(dv / 32) a layer) stay within the GPU's SMs, as many as do.  On 36, 84 and 170 SMs (RTX 5060 Ti,
+// 5080, 5090) and this GPU's, for the tiny model's dims, two of test_gdn's, Qwen4-35B-A3B's (32 value heads of 128:
+// 128 lanes blocks a layer) and Qwen3.8-27B's (48 of 128: 192): a layer of the last two alone has more blocks than
+// some of those GPUs have SMs.  Then gdn_fold_due's own launches on this GPU over 7 layers, captured and not run: a
+// lanes launch and a conv launch a piece, every layer in one of each, the lanes launches as the rule says, and the
+// kernel that clears P->fold_due.
+void test_gdn_fold_piece() {
+  std::printf("gated delta nets' fold left to the next round: layers a launch\n");
+  int sms_here = 0;
+  CK(cudaDeviceGetAttribute(&sms_here, cudaDevAttrMultiProcessorCount, 0));
+  const GdnDims shapes[] = {GdnDims{2, 4, 16, 16, 4}, GdnDims{2, 4, 64, 48, 4}, GdnDims{4, 8, 128, 128, 4},
+                            GdnDims{16, 32, 128, 128, 4}, GdnDims{16, 48, 128, 128, 4}};
+  const auto blocks_of = [](const GdnDims& d) { return d.nv * ((d.dv + 31) / 32); };
+  int wrong = 0, checked = 0;
+  for (const GdnDims& d : shapes)
+    for (const int sms : {36, 84, 170, sms_here}) {
+      const int blocks = blocks_of(d), piece = gdn_fold_piece(d, sms);
+      const bool ok = piece >= 1 && (piece == 1 || piece * blocks <= sms) && (piece + 1) * blocks > sms;
+      if (!ok)
+        std::printf("  FAIL %d value heads of %d (%d lanes blocks a layer) on %d SMs: %d layers a launch\n", d.nv,
+                    d.dv, blocks, sms, piece);
+      wrong += !ok;
+      ++checked;
+    }
+  std::printf("  %-4s gdn_fold_piece's rule on 36, 84, 170 and this GPU's %d SMs (%d of %d wrong)\n",
+              wrong ? "FAIL" : "ok", sms_here, wrong, checked);
+  g_fail += wrong != 0;
+  constexpr int n = 7;
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DevParams* P = dev<DevParams>(1);
+  GdnLayer* layers = dev<GdnLayer>(n);
+  for (const GdnDims& d : shapes) {
+    if (!gdn_fold_layers_take(d)) continue;
+    GdnBufs bufs{};
+    bufs.d = d;
+    cudaGraph_t g;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    const bool took = gdn_fold_due(layers, n, 0, 0, bufs, P, st);
+    CK(cudaStreamEndCapture(st, &g));
+    size_t count = 0;
+    CK(cudaGraphGetNodes(g, nullptr, &count));
+    std::vector<cudaGraphNode_t> all(count);
+    CK(cudaGraphGetNodes(g, all.data(), &count));
+    const int blocks = blocks_of(d), piece = gdn_fold_piece(d, sms_here), launches = (n + piece - 1) / piece;
+    int lanes = 0, lanes_layers = 0, conv = 0, conv_layers = 0, done = 0;
+    bool rule = true;
+    for (cudaGraphNode_t node : all) {
+      cudaKernelNodeParams kp{};
+      CK(cudaGraphKernelNodeGetParams(node, &kp));
+      const int z = int(kp.gridDim.z);
+      if (kp.blockDim.x == 128) {  // k_gdn_recur_lanes: a layer's lanes blocks in x and y, its layers in z
+        ++lanes;
+        lanes_layers += z;
+        rule = rule && int(kp.gridDim.x * kp.gridDim.y) == blocks && z <= piece && (z == 1 || z * blocks <= sms_here);
+      } else if (kp.blockDim.x == 256) {  // k_gdn_conv_fold: its layers in y
+        ++conv;
+        conv_layers += int(kp.gridDim.y);
+      } else {
+        done += kp.blockDim.x == 1 && kp.gridDim.x * kp.gridDim.y * z == 1;  // k_fold_done
+      }
+    }
+    CK(cudaGraphDestroy(g));
+    const bool ok = took && rule && lanes == launches && lanes_layers == n && conv == launches && conv_layers == n &&
+                    done == 1 && int(count) == 2 * launches + 1;
+    std::printf("  %-4s gdn_fold_due, %d value heads of %d (%d lanes blocks a layer) on %d SMs: %d layers, at most "
+                "%d a launch (launches: %d)\n",
+                ok ? "ok" : "FAIL", d.nv, d.dv, blocks, sms_here, n, piece, lanes);
+    g_fail += !ok;
+  }
+  CK(cudaFree(P));
+  CK(cudaFree(layers));
+  CK(cudaStreamDestroy(st));
 }
 
 // gdn_conv_prep (a prefill pass's conv and prep in one kernel) against gdn_conv then gdn_prep: the same bits in

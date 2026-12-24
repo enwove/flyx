@@ -47,10 +47,13 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
                float* part_v = nullptr, int* part_i = nullptr, int part_rows = 0, float* prob = nullptr,
                float* margin = nullptr);
 // Compare drafts with choices, advance P, write the ring entry.  With a
-// penalty in G the tokens emitted are counted in `reply`.
+// penalty in G the tokens emitted are counted in `reply`.  fold_due: what a
+// round that does something (its sequence not stopped) leaves in P->fold_due
+// (set: its gated delta nets' fold left to the next round's start,
+// gdn_fold_due).
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob = nullptr,
-            const float* draft_margin = nullptr);
+            const float* draft_margin = nullptr, bool fold_due = false);
 // accept of several sequences in one launch (a round of several sequences on a stack of relative-position attention,
 // regions/batch_rel.cpp, whose sequences hold no gated delta net): an entry a sequence, accept's operands for it,
 // which a launch takes by value; each sequence's parameters, ring entry and reply counts what accept gives it.

@@ -524,6 +524,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow);
 void test_qsa_store_bits();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
+void test_gdn_fold_piece();
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows);
 void test_gemm_glu(int M, int I, int K);

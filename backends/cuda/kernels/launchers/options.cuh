@@ -111,6 +111,8 @@ struct KernelOptions {
                               // (flyx_seq::walk_pairs), so a walk over codebooks on the device scores every
                               // step's pairs at once (selector_walk's pairs); the backend: the GPU's own table's
                               // (gemm_tuning_selector_pairs).  Same bits
+  bool fold_ahead = true;     // a drafted round leaves its gated delta nets' fold to the next round, which runs it
+                              // beside its drafting (false: the round folds them; tests)
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   int flash_sums = 0;         // what a prompt pass's attention over an FP8 or NVFP4 cache at head dims 128 and 256

@@ -4217,6 +4217,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
       CK(create_event_flags(&s->pass_counted, cudaEventDisableTiming));
     }
+    if (!m->states.gdn.empty() && m->opt.kernels.fold_ahead) create_side(&s->fold_side);
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
     CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));

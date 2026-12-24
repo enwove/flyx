@@ -1611,6 +1611,13 @@ struct flyx_seq {
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
   // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
+  // A drafted round's start: the fold of its gated delta nets the round before it left (gdn_fold_due) beside its
+  // drafting (Pass::fold_ahead).
+  flyx::cuda::SideStream fold_side{};
+  // The last round launched left its gated delta nets' fold to the next (Pass::fold_ahead; P->fold_due on the device,
+  // where that round accepted): a round that does not run it at its start, and a call that reads the state, runs it
+  // first (settle_fold).
+  bool fold_due = false;
   cudaEvent_t gather_gate = nullptr;
   // Gathered prompt passes (regions/paged_pass_gather.h): the lane their copies run on, into the halves of the ring in
   // own.gathered (pass_gathered_bytes of it), a pair of the lane's events a half; the plan's count of copies read back
@@ -1939,6 +1946,7 @@ struct flyx_seq {
     if (gather_gate) cudaEventDestroy(gather_gate);
     if (pass_counted) cudaEventDestroy(pass_counted);
     flyx::cuda::destroy_side(gather_side);
+    flyx::cuda::destroy_side(fold_side);
     flyx::cuda::destroy_side(qsa_side);
     if (st) cudaStreamDestroy(st);
   }
@@ -2463,6 +2471,7 @@ struct ResState {
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   bool ahead_work = false;           // ... onto ahead_side, likewise
+  bool fold_work = false;            // ... onto fold_side (a commit's ShortConv windows), likewise
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
   bool ple_fetch = false;
@@ -2606,6 +2615,11 @@ struct Pass {
   // the block: one chunk; settle_kept: those it gives).
   bool keeps_taps = false;
   int kept_chunks = 0;
+  // A drafted chain round of a sequence whose gated delta nets fold in two launches (fold_ahead option): beside its
+  // drafting it runs the fold the round before it left (gdn_fold_due on flyx_seq::fold_side, joined before its
+  // target's first node), and leaves its own to the next (its accept sets P->fold_due); its commit folds its ShortConv
+  // windows on fold_side, beside its context step.
+  bool fold_ahead = false;
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
@@ -2715,6 +2729,12 @@ void draft_step_range(const Pass& ps, int start, int end);
 // but the last `leave`, out of a round.
 void kept_context(const Pass& ps, int leave = 0);
 void settle_kept(flyx_seq* s, int leave = 0);
+// The gated delta nets' fold the last round left (P->fold_due: gdn_fold_due) on st: a drafted round's, beside its
+// drafting (Pass::fold_ahead).
+void fold_left(flyx_seq* s, cudaStream_t st);
+// fold_left on the sequence's stream where the last round launched left one (flyx_seq::fold_due), ahead of what reads
+// the state (a prompt pass, a checkpoint, a rewind, a round of several sequences, a round that does not run it).
+void settle_fold(flyx_seq* s);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);

@@ -313,10 +313,9 @@ __global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* c
 // eliminates the local-memory shift buffer on the common CK == 4 path.
 template <int CK = 0>
 __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
-                                const DevParams* P, int rows, const int* rows_dev, int skip_if_noop,
-                                const GdnLayer* layers) {
+                                const DevParams* P, int rows, const int* rows_dev, int skip, const GdnLayer* layers) {
   pdl_trigger();
-  if (skip_if_noop && P->noop) return;
+  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipUnlessFoldDue && !P->fold_due)) return;
   if (layers) {
     win = layers[blockIdx.y].win;
     bufs.base = layers[blockIdx.y].replay;
@@ -346,6 +345,12 @@ __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int o
     }
     for (int j = 0; j < w; ++j) wo[size_t(j) * C + c] = hist[j];
   }
+}
+
+// After gdn_fold_due's kernels, which read P->fold_due: the fold done.
+__global__ void k_fold_done(DevParams* P) {
+  pdl_trigger();
+  P->fold_due = 0;
 }
 
 // grid (u nk + 1, ceil(rows / r_step)) at u = d.updates; block 128.  Block x < u nk normalises key head x % nk of
@@ -906,7 +911,9 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
   constexpr int RT = gdn_stage_rows<TREE, U>(), NS = gdn_stages<TREE, U>();
   static_assert(!SSM || U == 1, "Mamba-2 takes one update a row");
   pdl_trigger();
-  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped)) return;
+  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped) ||
+      (skip == kSkipUnlessFoldDue && !P->fold_due))
+    return;
   if (layers) {
     S = layers[blockIdx.z].S;
     bufs.base = layers[blockIdx.z].replay;
@@ -2714,7 +2721,7 @@ void gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBu
 }
 
 bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, int in_sel,
-                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st) {
+                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st, int skip) {
   const GdnDims& d = bufs.d;
   const dim3 lanes_grid(d.nv, ceil_div(d.dv, kGdnJB), n);
   // the kernels gdn_recur takes for these key dims (an aligned state: gdn_fold_layers' caller checks)
@@ -2723,16 +2730,37 @@ bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_st
         constexpr bool SSM = decltype(ssm)::value;
         lanes_carveout<DK, SSM, U>();
         k_gdn_recur_lanes<DK, false, true, SSM, U><<<lanes_grid, 128, 0, st>>>(
-            nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, kSkipIfNoop, layers, nullptr);
+            nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, skip, layers, nullptr);
       }))
     return false;
   const dim3 conv_grid(ceil_div(d.C(), 256), n);
   if (d.ck == 4)
-    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
   else
-    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
+  return true;
+}
+
+bool gdn_fold_layers_take(const GdnDims& d) {
+  return lanes_dk(d, [](auto, auto, auto) {});
+}
+
+// Beside a drafting, a kernel's blocks wait for room until every block of the kernels queued before them has had
+// some: one launch of every layer would hold the drafting's kernels back for most of the fold.
+int gdn_fold_piece(const GdnDims& d, int sms) {
+  return std::max(1, sms / (d.nv * ceil_div(d.dv, kGdnJB)));
+}
+
+bool gdn_fold_due(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, DevParams* P,
+                  cudaStream_t st, int piece) {
+  if (piece <= 0) piece = gdn_fold_piece(bufs.d, device_sm_count());
+  for (int l0 = 0; l0 < n; l0 += piece)
+    if (!gdn_fold_layers(layers + l0, std::min(piece, n - l0), s_stride, w_stride, bufs, kSlotLast, kSlotAfterLast,
+                         kSlotLast, P, &P->last_n, st, kSkipUnlessFoldDue))
+      return false;
+  k_fold_done<<<1, 1, 0, st>>>(P);
   return true;
 }
 

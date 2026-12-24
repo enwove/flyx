@@ -648,6 +648,7 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   p.seq_no = s->seq_no;
   p.rope_delta = s->rope_delta;
   CK(cudaMemcpyAsync(s->P, &p, offsetof(DevParams, oracle_len), cudaMemcpyHostToDevice, s->st));
+  s->fold_due = false;  // P->fold_due with the rest: a fold left before is the state's no more (settle_fold first)
   if (s->kept_taps.taps) {
     kept_context_below(s->P, position, s->st);  // the kept rows before it stay kept
     // The rows past it are gone: no step runs on them (a settle before a prefill plan's publish would read the drafter's
@@ -683,6 +684,12 @@ void settle_kept(flyx_seq* s, int leave) {
   ps.kept_chunks = (kept.span - leave + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
   kept_context(ps, leave);
   kept.span = leave;
+}
+
+void settle_fold(flyx_seq* s) {
+  if (!s->fold_due) return;
+  fold_left(s, s->st);
+  s->fold_due = false;
 }
 
 // Ahead of a round of s's own (flyx_seq::KeptTaps): the kept rows its graph's context step leaves, those before the
@@ -1087,6 +1094,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
     // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
     settle_kept(s);
+    settle_fold(s);  // the pass's gated delta nets start from the last round's state
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
@@ -2665,6 +2673,10 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
   // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.
   if (r.ps.rows <= FLYX_MAX_ROWS) r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+  // A drafted chain round under the plain rule, of gated delta nets gdn_fold_layers takes, leaves their fold to the
+  // next round (gdn_fold_due).
+  r.ps.fold_ahead = s->m->opt.kernels.fold_ahead && p->has_draft && p->width > 0 && !p->tree && !r.ps.relaxed &&
+                    s->gdn_layers && s->fold_side.st && gdn_fold_layers_take(s->gdn[0].replay.d);
   shape_round(&r, s);
   r.ps.v = rows_of(s);
   return r;
@@ -2909,6 +2921,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/true);
     }
     settle_ahead(s, ps);
+    if (!ps.fold_ahead) settle_fold(s);  // (a round that runs it: at its start)
     flyx::cuda::audit::step("round", 0, ps.rows);
     // Its MoE layers may ring the CPU's workers.
     auto wake = [&] {
@@ -3019,6 +3032,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     }
     own_entry(s, 'R', ps.rows, ps.want_logprobs);
     if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
+    s->fold_due = ps.fold_ahead;
     if (s->session_id) plan_ran(s->m, p);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     s->update_write_hi();
@@ -3291,6 +3305,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);  // on the sequence's stream, before the batch's waits
       late_before(s, seq_rows, true);  // (a checkpoint's rings these rows would reach: ahead too)
       settle_kept(s);  // the round's context step writes its rows, after every row before them
+      settle_fold(s);  // its gated delta nets start from its last round's state
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -3684,6 +3699,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     }
     if (pos == s->position) {
       s->prev_pos3d_at = -1;
+      settle_fold(s);  // the state at pos (a rewind before it folds the rows again from a round's start)
       set_params(s, pos, anchor, s->round);
       return 1;
     }
@@ -3806,6 +3822,7 @@ int checkpoint(flyx_seq* s, int32_t c) {
   return guarded([&] {
     check_idle(s);
     settle_kept(s);  // the drafter's window it keeps (DraftRing::keep), every row there
+    settle_fold(s);  // the state it copies
     s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     s->ckp[c].valid = s->ckp[c].has_head = false;
     const int snap_pos = s->m->prefill_align == 1 ? std::exchange(s->snap_pos, -1) : s->snap_pos;

@@ -2060,7 +2060,7 @@ std::vector<uint8_t> bytes_of(const void* p, size_t n) {
 
 __global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                                     flyx_round_result* ring, Reply reply, const float* draft_prob,
-                                    const float* draft_margin) {
+                                    const float* draft_margin, int fold_due) {
   const unsigned long long seq = ++P->seq_no;
   flyx_round_result* e = ring + (seq % kRing);
   memset(e, 0, sizeof(*e));
@@ -2094,6 +2094,7 @@ __global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* dr
   P->anchor = choice[n];
   P->round += 1;
   P->stopped = ops::reply_ends(choice[n], P->position, G->limit, G->max_ctx, G->stop, G->n_stop);
+  P->fold_due = fold_due;
   e->stopped = P->stopped;
   e->position = P->position;
 }
@@ -2104,7 +2105,8 @@ __global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* dr
 // entries wrap).  Chain rounds of 0 to 63 drafts (1 to 64 rows: both halves of a lane's drafts), all, some and none
 // of them accepted, a stop token among the choices and as a row's past the drafts accepted, a reply that reaches its
 // limit, one that reaches the context's end, a sequence that had stopped, with and without penalties and the drafts'
-// confidence.  And each round against ops::accepted_drafts and ops::reply_ends on the host.
+// confidence, leaving its fold to the next round (P->fold_due) and not.  And each round against ops::accepted_drafts
+// and ops::reply_ends on the host.
 void test_accept() {
   std::printf("accept (a warp a round)\n");
   constexpr int kVocab = 97, kStopA = 90, kStopB = 91, kRounds = 12;
@@ -2165,7 +2167,7 @@ void test_accept() {
         if (round % 3 == 2) choice[size_t(w)] = kStopB;                     // the last row's choice
         for (int r = 0; r < w; ++r)
           drafts[size_t(r)] = r < taken ? choice[size_t(r)] : (choice[size_t(r)] + 1 + int(rng() % 80)) % 89;
-        const bool with_conf = (round + variant) % 2 == 0;
+        const bool with_conf = (round + variant) % 2 == 0, fold = (round + variant) % 3 != 0;
         DevParams before{};
         CK(cuda_copy(&before, st[0].P, sizeof before, cudaMemcpyDeviceToHost));
         for (int c : {0, 1}) {
@@ -2175,10 +2177,10 @@ void test_accept() {
           const Reply rep{d.count, d.seen, d.n_seen};
           if (c == 0)
             accept(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, 0, with_conf ? d.prob : nullptr,
-                   with_conf ? d.margin : nullptr);
+                   with_conf ? d.margin : nullptr, fold);
           else
             k_accept_one_thread<<<1, 1>>>(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, with_conf ? d.prob : nullptr,
-                                          with_conf ? d.margin : nullptr);
+                                          with_conf ? d.margin : nullptr, fold ? 1 : 0);
         }
         CK(cudaDeviceSynchronize());
         std::vector<uint8_t> got[2];
@@ -2193,13 +2195,14 @@ void test_accept() {
         DevParams after{};
         CK(cuda_copy(&after, st[0].P, sizeof after, cudaMemcpyDeviceToHost));
         if (before.stopped) {
-          model = model && after.noop == 1 && after.position == before.position;
+          model = model && after.noop == 1 && after.position == before.position && after.fold_due == before.fold_due;
         } else {
           const int a = ops::accepted_drafts(drafts.data(), choice.data(), w, g.stop, g.n_stop);
           const int at = before.position + a + 1;
           model = model && after.noop == 0 && after.last_n == a && after.position == at &&
                   after.anchor == choice[size_t(a)] && after.round == before.round + 1 &&
-                  after.stopped == ops::reply_ends(choice[size_t(a)], at, g.limit, g.max_ctx, g.stop, g.n_stop);
+                  after.stopped == ops::reply_ends(choice[size_t(a)], at, g.limit, g.max_ctx, g.stop, g.n_stop) &&
+                  after.fold_due == int(fold);
         }
         ++cases;
       }

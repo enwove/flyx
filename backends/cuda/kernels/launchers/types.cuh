@@ -35,6 +35,9 @@ struct DevParams {
   int noop;          // the last launched round did nothing (already stopped)
   unsigned long long seq_no;
   int rope_delta;    // scalar MRoPE offset for decode / text turns after multimodal prefill
+  // The last round left its gated delta nets' fold to the next round's start (accept's fold_due): gdn_fold_due folds
+  // and clears it.
+  int fold_due;
   int oracle_len;
   int last_round;    // round index that started at last_slot (for replay slot indexing)
   // A block drafter whose rounds keep their taps (flyx_seq::KeptTaps): the position below which its context step ran
@@ -76,8 +79,9 @@ static_assert(kRing > FLYX_MAX_IN_FLIGHT, "a round in flight writes an entry not
 enum SlotSel : int { kSlotCur = 0, kSlotLast = 1, kSlotAfterLast = 2, kSlotNext = 3 };
 // When a round-path kernel does nothing: never; when P->noop (commit after a
 // stopped round); when P->stopped (the pass of a round that will be a no-op:
-// it must not write a ring slot the rewind window still holds).
-enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2 };
+// it must not write a ring slot the rewind window still holds); unless
+// P->fold_due (the fold a round left to the next round's start).
+enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2, kSkipUnlessFoldDue = 3 };
 // Where a kernel takes its base position from.
 // kPosKept: P->position + r as kPosPosition, the rows below P->context_end left as they are.
 enum PosSel : int { kPosPosition = 0, kPosStart = 1, kPosKept = 2 };

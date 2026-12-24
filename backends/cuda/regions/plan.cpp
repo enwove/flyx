@@ -1297,10 +1297,24 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
   const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
+  // A drafted round's start: the fold the round before it left, beside its drafting, joined ahead of its target's
+  // first node (an adaptive round's: in its graph's root, adaptive_graph.cpp).
+  const size_t target_at = target_start(ps.p);
+  bool fold_forked = ps.round && begin == 0 && ps.fold_ahead && target_at < end;
+  if (fold_forked) {
+    CK(cudaEventRecord(s->fold_side.fork, ps.v.L.st));
+    CK(cudaStreamWaitEvent(s->fold_side.st, s->fold_side.fork, 0));
+    fold_left(s, s->fold_side.st);
+    CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
+  }
   if (ps.round && begin == 0) kept_context(ps);  // ahead of the round's drafts (an adaptive round's: draft_step_range)
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (fold_forked && i == target_at) {
+      CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+      fold_forked = false;
+    }
     if (ps.audit && next != visits.end()) {
       if (i == next->end) {
         ps.audit->charge(s, next->kind, next->represents);
@@ -1413,6 +1427,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
+  if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
   flush_pending_hc_write(cur);
@@ -1426,6 +1441,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     *carry = res_state;
     carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
     carry->ahead_work = false;   // (and the ahead stream where it asks)
+    carry->fold_work = false;
   }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
@@ -1921,7 +1937,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
                                    s->lp_ring_dev, s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);
         if (ps.p->tree) compact_path(ps);
       } else {
-        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm);
+        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, ps.fold_ahead);
         if (ps.want_logprobs)
           gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev,
                                    s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);

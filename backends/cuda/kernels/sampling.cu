@@ -1277,11 +1277,12 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
 // A sequence's accept of a chain round by one warp: k_accept's, and k_accept_seqs' for its sequence (the same code in
 // both).  ops::accepted_drafts' count from every draft's test at once (lane i drafts i and i + 32: a ballot, its first
 // miss), the entry new_entry's (zeroed, then its fields), and on lane 0 what goes in order: the reply's counts
-// (count_token), then the parameters.  The bytes of P, the ring and the reply are those one thread gives.
+// (count_token), then the parameters (fold_due: P->fold_due, a round that accepts leaving its fold to the next round's
+// start).  The bytes of P, the ring and the reply are those one thread gives.
 constexpr int kAcceptThreads = 32;
 __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
                                              int width, flyx_round_result* ring, Reply reply,
-                                             const float* draft_prob, const float* draft_margin) {
+                                             const float* draft_prob, const float* draft_margin, int fold_due) {
   const int lane = int(threadIdx.x);
   const unsigned long long seq = P->seq_no + 1;
   const int stopped = P->stopped, position = P->position, round = P->round;
@@ -1338,15 +1339,17 @@ __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, cons
   P->anchor = last;
   P->round = round + 1;
   P->stopped = ends;
+  P->fold_due = fold_due;
   e->stopped = ends;
   e->position = at;
 }
 
 // block kAcceptThreads.
 __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
-                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
+                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin,
+                         int fold_due) {
   pdl_trigger();
-  accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+  accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin, fold_due);
 }
 
 // grid: sequences; block kAcceptThreads.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta
@@ -1354,7 +1357,7 @@ __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const
 __global__ void k_accept_seqs(const __grid_constant__ AcceptSeqs t) {
   pdl_trigger();
   const AcceptSeq& q = t.e[blockIdx.x];
-  accept_round(q.P, q.G, q.drafts, q.choice, q.width, q.ring, q.reply, q.draft_prob, q.draft_margin);
+  accept_round(q.P, q.G, q.drafts, q.choice, q.width, q.ring, q.reply, q.draft_prob, q.draft_margin, 0);
 }
 
 // grid: rows; block 1024.  A row's distribution for the relaxed acceptance rules (ops::relaxed_qualifies): with
@@ -1780,8 +1783,9 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
-            const float* draft_margin) {
-  k_accept<<<1, kAcceptThreads, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+            const float* draft_margin, bool fold_due) {
+  k_accept<<<1, kAcceptThreads, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin,
+                                         fold_due ? 1 : 0);
 }
 
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
