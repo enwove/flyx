@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "core/exec/generation.h"
+#include "core/os/os.h"
 #include "core/session/prefix_cache.h"
 
 using namespace flyx;
@@ -470,6 +471,88 @@ int main(int argc, char** argv) {
     paged_owner_huge = false;
     check(!off_quotes, "no private quote on a scoped session budget refusal");
     pool.clear();
+    flyx_test_delegate(&delegated);
+  }
+  {
+    // PrefixCache::discard() and discard_idle() drop slots without parking into RAM, and live host/pinned headroom
+    // clamps SnapshotStore's budget dynamically when OS memory or pinned headroom tightens.
+    static uint64_t mock_pinned_usage = 0, mock_pinned_cap = 0;
+    mock_pinned_usage = mock_pinned_cap = 0;
+    auto live = *cpu;
+    live.seq_size = [](flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* size) {
+      const int dev = std::min(layout->device_positions, layout->max_ctx);
+      const uint64_t host = uint64_t(layout->max_ctx - dev) * 128;
+      *size = {8, host, dev, 0, 0, host};
+      return 0;
+    };
+    live.seq_kv_geometry = host_geometry;
+    live.host_pinned = [](uint64_t* usage, uint64_t* cap) {
+      *usage = mock_pinned_usage;
+      *cap = mock_pinned_cap;
+      return 0;
+    };
+    host_per_position = 128;
+    flyx_test_delegate(&live);
+    EngineOptions live_opt;
+    live_opt.backend = "test-host-kv";
+    live_opt.max_ctx = 64;
+    live_opt.speculative = false;
+    live_opt.kv_gpu = 0;
+    live_opt.kv_ram = 16384;
+    live_opt.kv_method = "exact";
+    Engine live_engine;
+    if (!live_engine.load(argv[1], live_opt, &err)) return 1;
+    SnapshotStore store(3 * 4096, 4096);
+    PrefixCache pool(&live_engine, 3, &store);
+    const auto small8 = live_engine.plan_for_capacity(8);
+    PrefixCache::Choice c1, c2, c3;
+    auto* s1 = pool.acquire(small8, {}, {}, &c1, &err);
+    auto* s2 = pool.acquire(small8, {}, {}, &c2, &err);
+    auto* s3 = pool.acquire(small8, {}, {}, &c3, &err);
+    check(s1 && s2 && s3 && pool.size() == 3, "discard test: acquired 3 sessions");
+    if (s1 && s2 && s3) {
+      s1->set_in_use(true);
+      check(!pool.discard(s1) && pool.size() == 3, "discard() refuses an in-use session");
+      check(pool.discard(s2) && !pool.discard(s2) && pool.size() == 2 && store.size() == 0,
+            "discard() removes a non-busy session without parking");
+      check(pool.discard_idle() == 1 && pool.size() == 1 && pool.slots().front().id == c1.id && store.size() == 0,
+            "discard_idle() removes all idle sessions without parking while preserving busy ones");
+      s1->set_in_use(false);
+      check(pool.discard(s1) && pool.size() == 0 && live_engine.host_in_use() == 0,
+            "discard() releases the final session and its host lease");
+    }
+    // Live host memory tightening shrinks SnapshotStore via refresh_cache_budget().
+    check(store.make_ready(live_engine.api(), 2) && store.make_ready(live_engine.api(), 2) &&
+              store.reserved() == 2 * 4096,
+          "live headroom test: pre-allocated 2 spare pieces");
+    {
+      const os::ScopedHostMemoryForTest tight([] {
+        os::HostMemory m;
+        m.total = m.host_total = 16ull << 30;
+        m.available = m.host_available = 4096;
+        return m;
+      });
+      pool.refresh_cache_budget();
+      check(store.budget() <= 4096 && store.reserved() <= 4096,
+            "live OS host headroom tightens SnapshotStore budget and releases excess pieces");
+    }
+    // Live pinned cap exhaustion tightens SnapshotStore to 0.
+    {
+      const os::ScopedHostMemoryForTest roomy([] {
+        os::HostMemory m;
+        m.total = m.host_total = 16ull << 30;
+        m.available = m.host_available = 8ull << 30;
+        return m;
+      });
+      mock_pinned_cap = 1ull << 30;
+      mock_pinned_usage = 1ull << 30;
+      pool.refresh_cache_budget();
+      check(store.budget() == 0 && store.reserved() == 0,
+            "exhausted live host_pinned headroom clamps SnapshotStore budget to zero");
+      mock_pinned_cap = mock_pinned_usage = 0;
+      pool.refresh_cache_budget();
+      check(store.budget() == 3 * 4096, "restored headroom lets SnapshotStore budget recover");
+    }
     flyx_test_delegate(&delegated);
   }
   return failures != 0;

@@ -799,10 +799,11 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     if (why.empty()) why = "the restored position did not match its checkpoint";
     if (first_failure.empty()) first_failure = why;
     clear_live_state();
-    if (e_->api()->rewind(seq_, 0, prompt.front()) != 1) {
+    const int rw = e_->api()->rewind(seq_, 0, prompt.front());
+    if (rw != 1) {
       needs_reset_ = true;
       *err = "rewinding after an incomplete snapshot: " + why;
-      return -1;
+      return rw < 0 ? rw : -1;
     }
     needs_reset_ = false;
     // Any fallback shorter than prompt.size() must prefill the tail, so it does not require a saved head vector.
@@ -896,9 +897,12 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     // the session's own history, a checkpoint, or a stored snapshot.  History (for tokenize) is kept: the prompt
     // was already tokenized, and the reply will publish anew.
     if (seq_ && state_pos_ > 0 && !prompt.empty()) {
-      if (api->rewind(seq_, 0, prompt.front()) < 0) {
+      const int r = api->rewind(seq_, 0, prompt.front());
+      if (r < 0) {
+        needs_reset_ = true;
+        clear_live_state();
         *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
-        return -1;
+        return r;
       }
     }
     forget_state();
@@ -906,9 +910,10 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     return 0;
   }
   if (needs_reset_) {
-    if (api->rewind(seq_, 0, prompt.front()) != 1) {
+    const int r = api->rewind(seq_, 0, prompt.front());
+    if (r != 1) {
       *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "failed to reset sequence");
-      return -1;
+      return r < 0 ? r : -1;
     }
     needs_reset_ = false;
   }
@@ -931,11 +936,20 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     for (common = tail_from_; common > 0 && !fresh.runs_from(common);) --common;
   const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
-  auto rewind_failed = [&]() {
+  auto rewind_failed = [&](int r) {
     needs_reset_ = true;
     clear_live_state();
     *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
-    return -1;
+    return r < 0 ? r : -1;
+  };
+  auto restore_fatal = [&](int r) {
+    return r == FLYX_ERR_OOM || r == FLYX_ERR_HOST_OOM || r == FLYX_ERR_DEVICE;
+  };
+  auto restore_failed = [&](int r) {
+    needs_reset_ = true;
+    clear_live_state();
+    *err = std::string("restore: ") + (api->last_error() ? api->last_error() : "restore failed");
+    return r;
   };
   auto sync_prefix = [&](int pos) {
     tokens_.resize(size_t(pos));
@@ -957,7 +971,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     // 2. Rollback inside the recent rounds to prompt end when the live sequence still holds its pre-head vector.
     if (common == n && state_pos_ > n && head_ready()) {
       const int r = api->rewind(seq_, n, 0);
-      if (r < 0) return rewind_failed();
+      if (r < 0) return rewind_failed(r);
       if (r == 1) {
         state_pos_ = n;
         cut_checkpoints(n);
@@ -973,34 +987,38 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     }
     // 3. Local prompt-end checkpoint with saved pre-head vector (outside the rollback window, or after a restore).
     const auto [head_slot, head_pos] = checkpoint_for(prompt, n, pm, /*require_head=*/true);
-    if (head_slot >= 0 && head_pos == n && api->restore(seq_, head_slot, 0) == n) {
-      if (head_ready()) {
-        state_pos_ = n;
-        prompt_len_ = n;
-        ck_[head_slot].stamp = ++ck_clock_;
-        if (!ck_[head_slot].ever_hit) {
-          ck_[head_slot].ever_hit = true;
-          ckpt_stats_->note_hit(ck_[head_slot].kind);
+    if (head_slot >= 0 && head_pos == n) {
+      const int rr = api->restore(seq_, head_slot, 0);
+      if (restore_fatal(rr)) return restore_failed(rr);
+      if (rr == n) {
+        if (head_ready()) {
+          state_pos_ = n;
+          prompt_len_ = n;
+          ck_[head_slot].stamp = ++ck_clock_;
+          if (!ck_[head_slot].ever_hit) {
+            ck_[head_slot].ever_hit = true;
+            ckpt_stats_->note_hit(ck_[head_slot].kind);
+          }
+          tokens_.assign(prompt.begin(), prompt.end());
+          media_ = vision::slice_media_prefix(pm, size_t(n));
+          cut_checkpoints(n);
+          restored(head_slot);
+          rounds_.cut(tokens_.size());
+          *how = "restored the prompt-end checkpoint at token " + std::to_string(n);
+          return n;
         }
-        tokens_.assign(prompt.begin(), prompt.end());
-        media_ = vision::slice_media_prefix(pm, size_t(n));
-        cut_checkpoints(n);
-        restored(head_slot);
-        rounds_.cut(tokens_.size());
-        *how = "restored the prompt-end checkpoint at token " + std::to_string(n);
-        return n;
+        if (const int r = api->rewind(seq_, 0, prompt.front()); r != 1) return rewind_failed(r);
+        state_pos_ = 0;
+        device_reset = true;
       }
-      if (api->rewind(seq_, 0, prompt.front()) != 1) return rewind_failed();
-      state_pos_ = 0;
-      device_reset = true;
     }
     // 4. Stored snapshot (host memory or disk) at prompt end with saved pre-head vector.
     if (auto got =
             load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true, fresh, tail_again, observe_div)) {
-      if (*got < 0) return -1;
+      if (*got < 0) return *got;
       if (*got == n && head_ready()) return n;
       if (*got < n) return *got;
-      if (api->rewind(seq_, 0, prompt.front()) != 1) return rewind_failed();
+      if (const int r = api->rewind(seq_, 0, prompt.front()); r != 1) return rewind_failed(r);
       state_pos_ = 0;
       device_reset = true;
     }
@@ -1021,7 +1039,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     // alone); inside the prompt before it, which only the latter holds, where a fresh prefill's passes can follow.
     const int to = L < prompt_len_ ? rewind_target(L, fresh, pm) : L;
     const int r = api->rewind(seq_, to, prompt[to]);
-    if (r < 0) return rewind_failed();
+    if (r < 0) return rewind_failed(r);
     if (r == 1 && (to > 0 || L == 0)) {
       state_pos_ = to;
       cut_checkpoints(to);
@@ -1043,7 +1061,12 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     if (*got > 0) *how += at;
     return *got;
   }
-  const bool from_checkpoint = best >= 0 && api->restore(seq_, best, prompt[best_pos]) == best_pos;
+  int restored_pos = -1;
+  if (best >= 0) {
+    restored_pos = api->restore(seq_, best, prompt[best_pos]);
+    if (restore_fatal(restored_pos)) return restore_failed(restored_pos);
+  }
+  const bool from_checkpoint = best >= 0 && restored_pos == best_pos;
   if (from_checkpoint) {
     state_pos_ = best_pos;
     ck_[best].stamp = ++ck_clock_;

@@ -608,8 +608,15 @@ void sync_stream(flyx_seq* s) {
   if (s->m->opt.wait == WaitMode::spin) {
     CK(cudaStreamSynchronize(s->st));
   } else {
-    CK(cudaEventRecord(s->idle_ev, s->st));
-    poll_event(s->idle_ev, 0);
+    // Query before recording an idle event: on Windows WDDM, cudaEventRecord submits a command/fence and can fail
+    // with cudaErrorMemoryAllocation when host commit charge is tight even though the stream is already idle.
+    const cudaError_t q = cudaStreamQuery(s->st);
+    if (q == cudaErrorNotReady) {
+      CK(cudaEventRecord(s->idle_ev, s->st));
+      poll_event(s->idle_ev, 0);
+    } else if (q != cudaSuccess) {
+      ck(q, "cudaStreamQuery(s->st)");
+    }
   }
   s->ple_prefetch.synchronize();
 }
@@ -3246,13 +3253,8 @@ int read_logits(flyx_seq* s, int32_t row, float* out) {
 int ready(flyx_seq* s) {
   if (!s) return no_sequence("ready");
   return guarded([&] {
-    cudaError_t r;
-    if (!s->pending.empty()) {
-      r = cudaEventQuery(s->ev[(s->read_no + 1) % kRing]);
-    } else {
-      CK(cudaEventRecord(s->idle_ev, s->st));
-      r = cudaEventQuery(s->idle_ev);
-    }
+    const cudaError_t r =
+        !s->pending.empty() ? cudaEventQuery(s->ev[(s->read_no + 1) % kRing]) : cudaStreamQuery(s->st);
     check_ple_io(s);
     if (r == cudaErrorNotReady) return 0;
     CK(r);

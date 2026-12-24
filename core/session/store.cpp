@@ -12,6 +12,7 @@
 
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "core/vision/media_span.h"
 
@@ -107,9 +108,23 @@ uint64_t reclaim_snapshots(const fs::path& dir) {
 
 HostBuffer::HostBuffer(const flyx_backend_api* api, uint64_t bytes) {
   if (bytes == 0) return;
-  if (api && api->host_alloc) p_ = static_cast<uint8_t*>(api->host_alloc(bytes));
-  if (p_) api_ = api;
-  else p_ = new (std::nothrow) uint8_t[bytes];
+  if (api && api->host_alloc) {
+    p_ = static_cast<uint8_t*>(api->host_alloc(bytes));
+    if (p_) {
+      api_ = api;
+      cap_ = bytes;
+      return;
+    }
+    // Pinning failed: only fall back to pageable host RAM when live host headroom can absorb it
+    // without consuming the last OS commit.
+    const os::HostMemory mem = os::host_memory();
+    if (mem.total > 0) {
+      const uint64_t keep = plan::host_keep(mem, {});
+      const uint64_t headroom = mem.available > keep ? mem.available - keep : 0;
+      if (headroom < bytes) return;
+    }
+  }
+  p_ = new (std::nothrow) uint8_t[bytes];
   if (p_) cap_ = bytes;
 }
 
@@ -237,12 +252,15 @@ void SnapshotStore::release_bounce(HostBuffer& buf) {
   release_bounce(one);
 }
 
-void SnapshotStore::clear_bounce_pool() {
+uint64_t SnapshotStore::clear_bounce_pool() {
   std::vector<HostBuffer> discard;
   {
     std::lock_guard<std::mutex> lock(mu_);
     discard.swap(bounce_pool_);
   }
+  uint64_t freed = 0;
+  for (const HostBuffer& b : discard) freed += b.capacity();
+  return freed;
   // discard destructs outside mu_.
 }
 
@@ -806,7 +824,7 @@ int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, con
   }
   f.close();
   release_all();
-  return ok ? pos : -1;
+  return ok ? pos : (pos < 0 ? pos : -1);
 }
 
 bool SnapshotStore::take(const flyx_backend_api* api, size_t n, std::vector<HostBuffer>* out, const Entry* restore) {
@@ -881,6 +899,22 @@ void SnapshotStore::clear() {
   spare_.clear();
   reserved_ = 0;
   clear_bounce_pool();
+}
+
+uint64_t SnapshotStore::release_ram() {
+  settle();
+  for (size_t i = entries_.size(); i-- > 0;) {
+    if (!entries_[i]->pieces.empty() || entries_[i]->file.empty()) drop(i);
+  }
+  uint64_t freed = 0;
+  for (const HostBuffer& b : spare_) {
+    const uint64_t cap = b.capacity();
+    freed += cap;
+    reserved_ -= std::min(reserved_, cap);
+  }
+  spare_.clear();
+  freed += clear_bounce_pool();
+  return freed;
 }
 
 const SnapshotStore::Entry* SnapshotStore::find(const std::vector<int32_t>& prompt, size_t limit, size_t floor,
@@ -1023,7 +1057,7 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
       if (failed_end) *failed_end = end;
       if (!finish_range_write(&part)) return *err = part.range_write->error, -1;
       pos = load_in_parts(api, seq, part, end < e->prefix.size() ? e->prefix[end] : anchor, err);
-      if (pos < 0) return -1;
+      if (pos < 0) return pos;
       if (size_t(pos) != end) return *err = "the restored range did not end at its checkpoint", -1;
       part.used = ++clock_;
     }
@@ -1061,7 +1095,7 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
   }
   const flyx_host_pieces src = e->view();
   const int pos = api->snapshot_load(seq, &src, e->bytes, anchor);
-  if (pos < 0) return *err = api->last_error(), -1;
+  if (pos < 0) return *err = api->last_error(), pos;
   e->used = ++clock_;
   if (!e->ever_hit) {
     e->ever_hit = true;

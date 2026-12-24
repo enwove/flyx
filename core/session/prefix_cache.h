@@ -99,6 +99,12 @@ class PrefixCache {
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
   void clear();
+  // Destroys the matching non-busy slot without parking its checkpoints into the store. Returns true if removed.
+  bool discard(const Session* s);
+  // Destroys the held session and every idle (non-busy) slot without parking into RAM. Returns the count removed.
+  size_t discard_idle();
+  // Refreshes the snapshot store budget against live OS host memory and pinned headroom (no pending session lease).
+  bool refresh_cache_budget(const SnapshotStore::Entry* restore = nullptr);
   // The snapshot in the store that a session without the prompt's tokens starts it from (null: none).
   const SnapshotStore::Entry* stored(const std::vector<int32_t>& prompt,
                                      const std::vector<interfaces::MediaSpan>& media) const;

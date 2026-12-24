@@ -4,7 +4,8 @@
 // figure the server cannot know is null. ?recent=N: the last N finished
 // requests (default 20, at most 100).
 //
-// Schema 1: server, model, state (phase idle | loading | unloaded | prefill
+// Schema 1: server, health (status ok | error and latched device/OOM fault
+// matching GET /health), model, state (phase idle | loading | unloaded | prefill
 // | decode, how many requests are running, and of those the one that started
 // first), rates (decode tokens per second, tokens per round and draft
 // acceptance now over every running request; tokens out, prompt tokens
@@ -86,6 +87,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
   flyx_device_stats d{};
   bool device_ok = false;
   const ModelHost::Served served = s.host->served();
+  const std::string health_error = served.sched ? served.sched->device_failure() : std::string();
   if (served.sched) {
     served.sched->telemetry(&t, &d, &device_ok);
   } else {  // no model: none named yet, or one being fetched or loaded (the "load" object says which)
@@ -285,6 +287,8 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                       {"agent_launch", os::shell_window_supported() ? ojson(launch_agents()) : ojson::array()},
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
+          {"health", {{"status", health_error.empty() ? "ok" : "error"},
+                      {"error", health_error.empty() ? ojson(nullptr) : ojson(health_error)}}},
           {"model", model},
           {"plan", plan_json(t.loaded)},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},

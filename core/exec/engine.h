@@ -577,6 +577,9 @@ class Engine {
   // What this load's first session and request took of the host memory past their plan: the sessions report to it.
   exec::HostKeepMonitor& host_keep() { return host_keep_; }
   plan::HostKeepProfile host_keep_profile() const { return host_keep_.profile(); }
+  // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
+  // known (the backend failed to tell).
+  bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   std::string memory_report() const;
   // ---- a request's plan (core/exec/request_plans.cpp) -------------
   static constexpr const char* kPlannerName = "unified paged resource planner";
@@ -663,9 +666,6 @@ class Engine {
   // What qsa_auto_rounded_sink_ holds for the open model at the context it serves: the first QSA sink where the
   // backend's automatic store rounds the positions it keeps in host memory, else 0.
   int qsa_auto_rounding_sink() const;
-  // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
-  // known (the backend failed to tell).
-  bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
   // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.

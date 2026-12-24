@@ -156,6 +156,7 @@ struct Scheduler::Running {
   std::shared_ptr<Job> job;
   Session* session = nullptr;
   uint64_t assignment = 0;
+  uint64_t started_oom_epoch = 0;
   std::string why;         // which session it got and why, for the log
   int telemetry_id = 0;    // 0: it never started running
   RequestRecord rec;
@@ -240,6 +241,7 @@ bool Scheduler::load(std::string* err) {
   reserve_session();
   next_due_ = true;
   next_fits_.reset();
+  consecutive_oom_ = 0;
   if (opt_.verbose || thread_.joinable())
     log::info("flyx: model loaded in %.2f s", (os::now_ms() - t0) / 1000);
   return true;
@@ -376,6 +378,7 @@ bool Scheduler::prepare_next() {
     }
     return true;
   }
+  prefix_cache_->refresh_cache_budget();
   if (store_.make_ready(engine_->api(), *next_fits_ ? SnapshotStore::kReady : SnapshotStore::kReadyToPark)) return true;
   next_due_ = *next_fits_ && reserved && reserved->commit(kPromptPositions, kPromptCheckpoints);
   return next_due_;
@@ -939,12 +942,22 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     // memory, or the driver's hold on this process after a shortage), a request to send again (503), as the queue's
     // other cannot-serve-now answers.
     ev.unavailable = choice.refused_memory;
+    if (choice.refused_memory) {
+      if (running_.empty()) {
+        ev.text = handle_oom(nullptr, oom_reclaim_epoch_, ev.text);
+      } else {
+        store_.release_ram();
+        next_due_ = false;
+        next_fits_.reset();
+      }
+    }
     return failed(*r, std::move(ev)), Start::kOver;
   }
   next_due_ |= !history;
   next_fits_.reset();  // the running requests changed
   r->session = s;
   r->assignment = choice.assignment;
+  r->started_oom_epoch = oom_reclaim_epoch_;
   r->rec.session = choice.id;
   r->why = std::move(choice.reason);
   if (!in.session_key.empty()) {
@@ -1097,6 +1110,8 @@ bool Scheduler::launch_rounds() {
     // session's prefill cannot switch the active resource plan to phase 0 mid-submission.
     std::string dec_err;
     bool dec_ok = true;
+    bool dec_oom = false;
+    int last_launch_rc = 0;
     // Map all members before submitting any work. Earlier bindings stay live across publications.
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
@@ -1105,7 +1120,7 @@ bool Scheduler::launch_rounds() {
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
           [&](size_t i, std::string* err) {
-            if (!gen_at(i)->ensure_batch_decode_home(err)) return false;
+            if (!gen_at(i)->ensure_batch_decode_home(err, &dec_oom)) return false;
             // Multi-session safety: if a later member of a batch switched phase or published a new shared decode
             // layout (clearing earlier sessions from active_decode_keys_), re-ensure every evicted earlier member
             // before launch_batch submits any work.
@@ -1114,20 +1129,26 @@ bool Scheduler::launch_rounds() {
                 Generation* earlier = gen_at(j);
                 if (earlier && earlier->unified_active() && earlier->session() &&
                     !engine_->plan_allocator().has_active_decode_session(earlier->session()->plan_session_id())) {
-                  if (!earlier->ensure_decode_home(err)) return false;
+                  if (!earlier->ensure_decode_home(err, &dec_oom)) return false;
                 }
               }
             }
             return true;
           },
           [&] {
-            const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
-                                               static_cast<int32_t>(n)) == 0;
-            return all;
+            last_launch_rc = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
+                                               static_cast<int32_t>(n));
+            return last_launch_rc == 0;
           },
-          [&](size_t i) { return api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0; },
+          [&](size_t i) {
+            last_launch_rc = api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1);
+            return last_launch_rc == 0;
+          },
           [&](size_t i) { gen_at(i)->launched(batch_nr_[i]); },
-          [&](size_t i) { gen_at(i)->launch_failed(api->last_error()); });
+          [&](size_t i) {
+            gen_at(i)->launch_failed(api->last_error(),
+                                     last_launch_rc == FLYX_ERR_OOM || last_launch_rc == FLYX_ERR_HOST_OOM);
+          });
       dec_ok = fl.published;
       dec_err = fl.publish_error;
       if (fl.published && n > 1) {
@@ -1139,7 +1160,7 @@ bool Scheduler::launch_rounds() {
     if (!dec_ok) {
       const std::string detail = dec_err.empty() ? "decode resource plan is not active before batch launch" : dec_err;
       for (size_t i = 0; i < n; ++i) {
-        if (Generation* g = batch_ready_[b.items[i].session]) g->launch_failed(detail);
+        if (Generation* g = batch_ready_[b.items[i].session]) g->launch_failed(detail, dec_oom);
       }
     }
   }
@@ -1150,15 +1171,64 @@ bool Scheduler::launch_rounds() {
   return true;
 }
 
+std::string Scheduler::handle_oom(Session* failed_session, uint64_t started_oom_epoch, const std::string& err) {
+  bool dropped_failed = false;
+  size_t dropped_idle = 0;
+  if (prefix_cache_) {
+    if (failed_session) dropped_failed = prefix_cache_->discard(failed_session);
+    dropped_idle = prefix_cache_->discard_idle();
+  }
+  const uint64_t freed_ram = store_.release_ram();
+  next_due_ = false;
+  next_fits_.reset();
+  if (prefix_cache_) publish_memory(session_slots(*prefix_cache_));
+  log::warn("flyx: OOM reclaim after error (%s): discarded failed=%d, idle=%zu, released host cache=%s",
+            err.c_str(), int(dropped_failed), dropped_idle, gb(freed_ram).c_str());
+  if (started_oom_epoch == oom_reclaim_epoch_) {
+    ++consecutive_oom_;
+    ++oom_reclaim_epoch_;
+  }
+  if (consecutive_oom_ >= 2) {
+    const std::string latch =
+        "persistent out-of-memory after reclaiming sessions and host cache (" + err +
+        "): free memory or restart flyx";
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_failure_.empty()) {
+      device_failure_ = latch;
+      admit_due_ = true;
+      log::error("flyx: %s", device_failure_.c_str());
+    }
+    return device_failure_;
+  }
+  return err;
+}
+
 void Scheduler::finish(Running& r) {
   const Request& in = r.job->in_;
   if (r.gen->failed()) {
-    log::error("flyx: %s failed: %s", in.label.c_str(), r.gen->error().c_str());
-    failed(r, r.gen->error());
-    publish_memory(session_slots(*prefix_cache_));
+    const std::string err = r.gen->error();
+    const bool oom = r.gen->oom();
+    const uint64_t oom_epoch = r.started_oom_epoch;
+    Session* const session = r.session;
+    // Destroy Generation before discarding its Session so ~Generation() sees a live session and clears in_use_.
+    r.gen.reset();
+    r.session = nullptr;
+    log::error("flyx: %s failed: %s", in.label.c_str(), err.c_str());
+    JobEvent ev{JobEvent::kError, err, {}, {}, 0};
+    if (oom) {
+      ev.text = handle_oom(session, oom_epoch, err);
+      ev.unavailable = true;
+    } else if (session && session->needs_reset() && prefix_cache_) {
+      // A non-OOM failure whose reset_after_error() rewind(0) also failed leaves a broken flyx_seq; discard it so
+      // it cannot poison subsequent requests.
+      prefix_cache_->discard(session);
+    }
+    failed(r, std::move(ev));
+    if (prefix_cache_) publish_memory(session_slots(*prefix_cache_));
     return;
   }
   const GenerateResult& res = r.gen->result();
+  if (res.usage.finish_reason != FLYX_FINISH_CANCEL || res.output_tokens() > 0) consecutive_oom_ = 0;
   if (!res.parked.empty()) r.why += "; its conversation: " + res.parked;
   OutputParser* parser = r.prepared.parser.get();
   if (parser) forward(*r.job, parser->finish());

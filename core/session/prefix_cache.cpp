@@ -5,6 +5,10 @@
 #include <bit>
 #include <cstring>
 #include <tuple>
+
+#include "core/interfaces/options.h"
+#include "core/os/os.h"
+#include "core/plan/host_keep.h"
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define FLYX_PREFIX_SSE2 1
@@ -259,7 +263,30 @@ uint64_t PrefixCache::cache_budget(uint64_t pending_host, uint64_t pending_mappe
   const uint64_t left_pg = free.pageable - std::min(free.pageable, unmapped_bytes(pending_host, pending_mapped));
   const uint64_t left = std::min(left_total, left_pg);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
-  return std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  // Tighten against live OS host memory headroom when known (another process may have consumed RAM since load).
+  const os::HostMemory mem = os::host_memory();
+  if (mem.available > 0) {
+    const plan::HostKeepProfile profile = e_->host_keep_profile();
+    const uint64_t avail = plan::host_pinnable_available(mem, profile);
+    const uint64_t keep =
+        e_->options().ram_reserve >= 0 ? uint64_t(e_->options().ram_reserve) : plan::host_keep(mem, profile);
+    uint64_t live = avail > keep ? avail - keep : 0;
+    live = live > pending_host ? live - pending_host : 0;
+    budget = std::min(budget, live);
+  }
+  // Tighten against live process pinned headroom when the backend reports a cap (Windows WDDM non-local segment).
+  uint64_t pinned_usage = 0, pinned_cap = 0;
+  if (e_->host_pinned(&pinned_usage, &pinned_cap) && pinned_cap > 0) {
+    uint64_t pinned_room = interfaces::pinned_left(pinned_cap, pinned_usage);
+    pinned_room = pinned_room > pending_host ? pinned_room - pending_host : 0;
+    budget = std::min(budget, pinned_room);
+  }
+  return budget;
+}
+
+bool PrefixCache::refresh_cache_budget(const SnapshotStore::Entry* restore) {
+  return cache_room(0, 0, restore);
 }
 
 bool PrefixCache::has_room(const plan::SessionPlan& plan) const {
@@ -284,6 +311,8 @@ bool PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, con
 
 void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* restore) {
   if (!store_ || !store_->keeps() || !s.resident_tokens()) return;
+  if (!cache_room(0, 0, restore)) restore = nullptr;
+  if (!store_->keeps()) return;
   std::string why;
   s.save_to(*store_, &why, restore);
 }
@@ -410,6 +439,10 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto take_over = [&](Slot& slot, const char* why) {
     choice->reason = "session " + std::to_string(slot.id) + " reused (" + why + ")";
     choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
+    if (choice->park) {
+      if (!cache_room(0, 0, restore())) invalidate_restore();
+      choice->park = store_->keeps();
+    }
     return give(slot);
   };
   // The instructions a new conversation shares with another go to it through the store.
@@ -555,6 +588,33 @@ void PrefixCache::clear() {
   reserved_ = 0;
   held_.reset();
   cache_room(0);
+}
+
+bool PrefixCache::discard(const Session* s) {
+  if (!s) return false;
+  const auto it = slot_of(s);
+  if (it == slots_.end() || it->s->in_use()) return false;
+  if (it->id == reserved_) reserved_ = 0;
+  slots_.erase(it);
+  return true;
+}
+
+size_t PrefixCache::discard_idle() {
+  size_t dropped = 0;
+  if (held_) {
+    held_.reset();
+    ++dropped;
+  }
+  for (auto it = slots_.begin(); it != slots_.end();) {
+    if (it->s->in_use()) {
+      ++it;
+      continue;
+    }
+    if (it->id == reserved_) reserved_ = 0;
+    it = slots_.erase(it);
+    ++dropped;
+  }
+  return dropped;
 }
 
 }  // namespace flyx

@@ -125,6 +125,10 @@ class SnapshotStore {
   void own_memory();
   // Waits for pending writes, drops every stored snapshot, and releases all spare and pooled bounce buffers.
   void clear();
+  // Waits for pending writes, evicts all RAM-backed snapshots, and frees all spare and pooled bounce buffers back to
+  // the OS/backend immediately while preserving the configured budget_ and any disk-backed snapshots.
+  // Returns the number of host bytes released.
+  uint64_t release_ram();
 
   // A conversation's history (its last prompt and the reply its client saw),
   // as the session that held it had it: a request that continues its text
@@ -247,7 +251,7 @@ class SnapshotStore {
   void recycle_bounce_locked(std::vector<HostBuffer>& bufs, std::vector<HostBuffer>* excess);
   void release_bounce(std::vector<HostBuffer>& bufs);
   void release_bounce(HostBuffer& buf);
-  void clear_bounce_pool();
+  uint64_t clear_bounce_pool();
   bool reclaim_pieces(const Entry* restore = nullptr);  // make an entry's host pieces available for reuse or release
   void drop(size_t i);  // entry i's pieces become spare ones, its file goes
   // Make room without evicting an incoming restore target or a delta's parent.

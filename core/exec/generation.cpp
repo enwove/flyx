@@ -25,6 +25,8 @@ int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
   return limit > 0 ? limit : engine.options().max_ctx;
 }
+
+bool is_oom_rc(int rc) noexcept { return rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM; }
 }
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
@@ -102,11 +104,12 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
          std::to_string(std::max(0, prompt_limit(max_ctx))) + " in a context of " + std::to_string(max_ctx) + ")";
 }
 
-bool Generation::fail(std::string msg, bool reset) {
+bool Generation::fail(std::string msg, bool reset, bool oom) {
   if (unified_active_) e_->clear_active_decode_heat();
   restore_forced_width();
   error_ = std::move(msg);
   failed_ = true;
+  oom_ = oom;
   if (reset && s_->seq()) s_->reset_after_error();
   phase_ = Phase::kDone;
   return false;
@@ -208,7 +211,7 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse,
                            req_.divergence_checkpoints);
-  if (reused < 0) return fail(err, true);
+  if (reused < 0) return fail(err, true, is_oom_rc(reused));
   if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
   pos_ = reused;
@@ -224,14 +227,16 @@ bool Generation::admit(bool wait) {
   }
   if (*opened != 0) {
     const char* detail = api_->last_error();
-    return fail(detail && *detail ? detail : "open_request failed", false);
+    return fail(detail && *detail ? detail : "open_request failed", false, is_oom_rc(*opened));
   }
   request_started_ = api_->request_boundary != nullptr;
   int reused = pos_;
   const auto& prompt = req_.prompt;
   // Penalties count the reply's tokens, and a reply starts here with none.
-  if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
-    return fail(std::string("set_reply: ") + api_->last_error(), true);
+  if (!req_.prefill_only && penalized()) {
+    if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
+      return fail(std::string("set_reply: ") + api_->last_error(), true, is_oom_rc(rc));
+  }
 
   // The rest of the prompt goes in passes cut at the checkpoint positions
   // (the last two message boundaries past the reused part); the last pass
@@ -267,8 +272,9 @@ bool Generation::admit(bool wait) {
     if ((req_.prefill_only || api_->replay_head) && e_->unified_loop_available()) {
       unified_bind_session(n_);
       std::string home_err;
-      if (!ensure_decode_home(&home_err))
-        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
+      bool home_oom = false;
+      if (!ensure_decode_home(&home_err, &home_oom))
+        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false, home_oom);
     }
     if (!req_.prefill_only) {
       if (!api_->replay_head) {
@@ -277,7 +283,7 @@ bool Generation::admit(bool wait) {
         const int rc = api_->replay_head(e_->prefill_plan(), s_->seq(), &g_);
         if (rc < 0) {
           const char* detail = api_->last_error();
-          return fail(std::string("replay_head: ") + (detail && *detail ? detail : "failed"), true);
+          return fail(std::string("replay_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
         }
         if (rc == 0) {
           g_.mask = nullptr;
@@ -302,10 +308,12 @@ bool Generation::admit(bool wait) {
     std::string err;
     reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, req_.prefix_reuse,
                          /*allow_divergence=*/false);
-    if (reused < 0) return fail(err, true);
+    if (reused < 0) return fail(err, true, is_oom_rc(reused));
     if (!encode_held(reused)) return false;
-    if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
-      return fail(std::string("set_reply: ") + api_->last_error(), true);
+    if (!req_.prefill_only && penalized()) {
+      if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
+        return fail(std::string("set_reply: ") + api_->last_error(), true, is_oom_rc(rc));
+    }
   }
   s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
   result_.usage.prompt_tokens = n_;
@@ -520,8 +528,10 @@ bool Generation::prefill() {
   if (tail_start_ > 0 && ckpts_.keep == n_) s_->touch_checkpoint(prompt, tail_start_, true, false, media());
 
   const PassSnapshot kept = ckpts_.inside(pass, [this] { return prefill_limits().max_snap_lag; });
-  if (kept.tell && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), *kept.tell) != 0)
-    return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
+  if (kept.tell && api_->prefill_snapshot) {
+    if (const int snap_rc = api_->prefill_snapshot(s_->seq(), *kept.tell); snap_rc != 0)
+      return fail(std::string("prefill_snapshot: ") + api_->last_error(), true, is_oom_rc(snap_rc));
+  }
   if (unified_active_) {
     unified_prefill_pass_t0_ = os::now_ms();
     unified_prefill_pass_rows_ = pass.rows;
@@ -533,7 +543,7 @@ bool Generation::prefill() {
   const bool sample = pass.last && !req_.prefill_only;
   const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
   if (resource_lock.owns_lock()) resource_lock.unlock();
-  if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true);
+  if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, is_oom_rc(rc));
   ran_ = pass;
   s_->prefilled(pos_, int(pass.end()));
   pos_ = int(pass.end());
@@ -667,7 +677,8 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill (its pins are already resident with the live state).
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
+      bool dec_oom = false;
+      if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
@@ -679,7 +690,8 @@ bool Generation::finish_prefill() {
     return false;
   }
   flyx_round_result r{};
-  if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
+  if (const int rc = api_->read(s_->seq(), &r); rc != 0)
+    return fail(std::string("read: ") + api_->last_error(), true, is_oom_rc(rc));
   end_prefill_timing();
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
@@ -689,11 +701,12 @@ bool Generation::finish_prefill() {
   const bool more = deliver(r);
   {
     std::string dec_err;
+    bool dec_oom = false;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
     // prefill_ms (off the unified loop there is no resource plan to publish).
     if (unified_active_ && result_.usage.reused_tokens < n_) e_->ingest_router_hits(/*is_decode=*/false);
-    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
+    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
@@ -829,7 +842,8 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
       // home: zero weight moves, no Gate 4 drift.
       const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(unified_work_batch(1, dec_pos, true));
       if (!prep.ok) {
-        fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
+        fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false,
+             exec::is_backend_oom(prep.failure));
         return false;
       }
       e_->note_resource_phase(prep.phase);
@@ -838,7 +852,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     launch_rc = api_->launch(plan, s_->seq(), &params);
   }
   if (launch_rc != 0) {
-    fail(std::string("launch: ") + api_->last_error(), true);
+    fail(std::string("launch: ") + api_->last_error(), true, is_oom_rc(launch_rc));
     return false;
   }
   // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
@@ -912,7 +926,8 @@ bool Generation::round(bool wait, bool* busy) {
     }
     previous_routes_ = {};
     std::string dec_err;
-    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
+    bool dec_oom = false;
+    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
   }
   // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
   bool launched = false;
@@ -943,7 +958,8 @@ bool Generation::round(bool wait, bool* busy) {
   const bool timed = alone_ && !batched_ && (behind || idle);
   const uint64_t epoch_at_launch = launch_epoch_[0];
   flyx_round_result r{};
-  if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
+  if (const int rc = api_->read(s_->seq(), &r); rc != 0)
+    return fail(std::string("read: ") + api_->last_error(), true, is_oom_rc(rc));
   const double read_at = os::now_ms();
   const bool again = again_;
   again_ = false;
@@ -1045,17 +1061,20 @@ bool Generation::choose_again(const flyx_round_result& r, int bad) {
   const bool more = deliver(head);
   for (int k = 0; k < in_flight_; ++k) {  // the rounds behind it ran on what is now undone
     flyx_round_result behind{};
-    if (api_->read(s_->seq(), &behind) != 0) return fail(std::string("read: ") + api_->last_error(), true);
+    if (const int rc = api_->read(s_->seq(), &behind); rc != 0)
+      return fail(std::string("read: ") + api_->last_error(), true, is_oom_rc(rc));
     s_->record(behind, launched_[k].lookup ? -1 : static_cast<int>(launched_[k].index));
   }
   in_flight_ = 0;
-  if (api_->rewind(s_->seq(), at, s_->tokens()[size_t(at)]) != 1)
+  if (const int rc = api_->rewind(s_->seq(), at, s_->tokens()[size_t(at)]); rc != 1)
     return fail(std::string("grammar rollback: ") + (api_->last_error() ? api_->last_error() : "outside the window"),
-                true);
+                true, is_oom_rc(rc));
   s_->rolled_back(at);
   // The reply is shorter now: what the penalties count is its tokens up to the one at `at`.
-  if (penalized() && api_->set_reply(s_->seq(), s_->tokens().data() + n_, at + 1 - n_) != 0)
-    return fail(std::string("set_reply: ") + api_->last_error(), true);
+  if (penalized()) {
+    if (const int rc = api_->set_reply(s_->seq(), s_->tokens().data() + n_, at + 1 - n_); rc != 0)
+      return fail(std::string("set_reply: ") + api_->last_error(), true, is_oom_rc(rc));
+  }
   ++(thinking_.allows(r.tokens[bad]) ? result_.grammar_fixes : result_.thinking_fixes);  // which refused it (rejected)
   if (!more || !flyx_room(at, e_->options().max_ctx)) return finish_up();
   if (!launch(s_->rounds().next_drafted(static_cast<int>(s_->tokens().size())), true, true)) return false;
@@ -1135,7 +1154,8 @@ void Generation::unified_bind_session(int pos_begin) {
   pending_rebalance_transfer_ms_.reset();
 }
 
-bool Generation::ensure_batch_decode_home(std::string* err) {
+bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
+  if (oom) *oom = false;
   if (!unified_active_) return true;
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
@@ -1151,10 +1171,11 @@ bool Generation::ensure_batch_decode_home(std::string* err) {
       return true;
     }
   }
-  return ensure_decode_home(err);
+  return ensure_decode_home(err, oom);
 }
 
-bool Generation::ensure_decode_home(std::string* err) {
+bool Generation::ensure_decode_home(std::string* err, bool* oom) {
+  if (oom) *oom = false;
   if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
@@ -1168,6 +1189,7 @@ bool Generation::ensure_decode_home(std::string* err) {
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
+    if (oom) *oom = exec::is_backend_oom(prep.failure);
     return false;
   }
   e_->note_resource_phase(prep.allocated.phase);
@@ -1351,7 +1373,8 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
       const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false),
                                                            unified_prefill_plan_, *out);
       if (prep.ok) return adopt(prep);
-      if (prep.failure != exec::PrepareFailure::rejected || recomputed) return fail(prep.error, reset);
+      if (prep.failure != exec::PrepareFailure::rejected || recomputed)
+        return fail(prep.error, reset, exec::is_backend_oom(prep.failure));
       recomputed = true;
       sched.clear();
       continue;
@@ -1381,7 +1404,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
       if (recomputed ||
           (prep.failure == exec::PrepareFailure::rejected && !narrowed && !budget_drift) ||
           (prep.failure != exec::PrepareFailure::rejected && !oom_reclaimed))
-        return fail(prep.error, reset);
+        return fail(prep.error, reset, exec::is_backend_oom(prep.failure));
       recomputed = true;
       continue;
     }
