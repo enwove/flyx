@@ -332,10 +332,10 @@ of the rows with probability `1 - (1 - top_k × share)^rows`, its share from the
 share) at the pageable copy rate, plus a wait for each layer's router (two launches), against every pageable group
 streamed by the prompt's own layout and its two publishes at what a publish has cost past its copies
 (`exec::PublishOverhead`). It takes it only where the stage the layout was priced with holds the groups a pass of
-those rows can route to: the stage is priced for rounds of the widest of the round rows and the sequence's
-`bound_rows` (`WorkBatch::bound_pass_rows`, from `seq_limits`, asked when each prompt starts, so the decode layout
-of a session's first prompt is priced for the next one too), and the stage a bound pass grows to stays inside what
-the plan was admitted with. That stage is device memory the decode layout's resident experts, and the decode expert
+those rows can route to: the stage is priced for rounds of the widest of the round rows and the rows every session
+keeps room for (`WorkBatch::bound_pass_rows`, the width the load keeps: `Engine::keep_bound_pass_rows`, so every decode
+layout from the load's on is priced for such a pass), and the stage a bound pass grows to stays inside what the plan
+was admitted with. That stage is device memory the decode layout's resident experts, and the decode expert
 cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of `round_rows × top_k`, charged in the
 plan's device need (`walk_device_need`) like the rounds' own. A layer whose prompt GEMMs do not all read the group
 tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or adapters, a GEMM other than the prompt
@@ -381,7 +381,8 @@ limit (`kDefaultSessions` without one), and a width is quoted only while those s
 the room past every weight, whatever the round time; where the layout keeps weights off the device, the committed
 sessions are the promise and the room displaces weights, which the round time prices. The sessions' bills grow by the
 room and the decode layout is solved again with them. `EngineOptions::bound_pass_rows` fixes the width (0: none, every
-prompt publishes its own layout). A prompt runs on the bound layout only where the split its own
+prompt publishes its own layout). A backend whose sessions keep no room for such passes (`seq_size` the same with it)
+keeps none, whatever the width. A prompt runs on the bound layout only where the split its own
 layout would take (`plan::PrefillPassSplit`) leaves it one pass: no wider than an explicit `prefill_chunk` (the load's
 or a request's), crossing only the cuts the backend keeps; a load with an explicit `prefill_chunk` keeps no room wider
 than it.

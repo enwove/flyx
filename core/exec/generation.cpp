@@ -313,13 +313,7 @@ bool Generation::admit(bool wait) {
   // From here on: the request owns its slot (request_boundary(0) ends the reads on every way out), and they run beside
   // the session's binding, the cuts below and the prompt's planning.
   read_ahead(reused);
-  if (e_->unified_loop_available()) {
-    unified_bind_session(reused);
-    // The widest pass the sequence's workspace takes on a bound decode layout (pass_limits keeps it for the engine) is
-    // known before this prompt's layouts are solved: the decode layout it returns to stages the pageable experts such
-    // a pass routes to, and the session's next short prompt runs there (bound_pass_stage.h).
-    (void)prefill_limits();
-  }
+  if (e_->unified_loop_available()) unified_bind_session(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   ckpts_.reused = reused;
   std::vector<int>& cuts = ckpts_.cuts;

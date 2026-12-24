@@ -259,6 +259,7 @@ void Engine::close_model() {
   active_draft_weights_.clear();
   drafter_ = "none";
   decode_shape_ = {};
+  bound_pass_rows_ = 0;
   budget_ = plan::Budget{};
   ledger_.set_budget(0);
   host_ledger_.set_budget(0);
@@ -1426,7 +1427,17 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
 }
 
 bool Engine::keep_bound_pass_rows(int rows, std::string* err) {
-  if (rows <= 0) return true;
+  if (rows > 0) {
+    // None where the backend's sessions keep no room for such passes: a session's bill the same with it (seq_size).
+    std::lock_guard lock(session_mu_);
+    const auto bill = [&](int room) {
+      flyx_seq_layout layout = full_session_.layout;
+      layout.bound_pass_rows = room;
+      flyx_seq_size size{};
+      return api_->seq_size(bm_, &layout, &size) == 0 ? plan::session_device_bill(size, true) : 0;
+    };
+    if (bill(rows) <= bill(0)) rows = 0;
+  }
   if (rows > prefill_chunk_ && !plans_.bound &&
       plan::lower_bound_prefill(api_, bm_, *model_, rows, &plans_.bound) != 0) {
     const char* detail = api_->last_error ? api_->last_error() : nullptr;
@@ -1435,10 +1446,9 @@ bool Engine::keep_bound_pass_rows(int rows, std::string* err) {
   }
   std::lock_guard lock(session_mu_);
   if (full_session_.layout.bound_pass_rows != rows) {
-    const int was = std::exchange(kept_bound_pass_rows_, rows);
-    if (!take_context(opt_.max_ctx, err)) return kept_bound_pass_rows_ = was, false;
+    const int was = std::exchange(bound_pass_rows_, rows);
+    if (!take_context(opt_.max_ctx, err)) return bound_pass_rows_ = was, false;
   }
-  bound_pass_rows_.store(rows, std::memory_order_relaxed);
   return true;
 }
 
@@ -2155,8 +2165,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
   // prompt passes on the bound decode layout: a width the options fix, no wider than an explicit prefill_chunk; a
   // priced one is kept once the decode layout is solved (enter_load_layout).
-  kept_bound_pass_rows_ =
-      std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
+  bound_pass_rows_ = std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
   loaded_open_ = open_oo;
   loaded_open_.options = nullptr;
   loaded_open_text_ = open_text;
@@ -2932,18 +2941,18 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
   if (hardware_speeds_.valid()) {
     decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
     // The room every session keeps for prompt passes on its bound decode layout: the options' (kept since the load's
-    // start), else priced on the layout just solved; the sessions' bytes then change, and the layout is solved again
-    // with them (and with the planner's state the quotes left), its solve timed as the one of the layout decoding runs
-    // in.  A compact publish keeps the room the first one kept.
+    // start), else priced on the layout just solved.  Where the width kept changes, the sessions' bytes and the decode
+    // plans' stage change with it, and the layout is solved again with them (and with the planner's state the quotes
+    // left), its solve timed as the one of the layout decoding runs in.  A compact publish keeps the room the first one
+    // kept.
     if (!compact) {
-      const int rows = opt_.bound_pass_rows >= 0 ? kept_bound_pass_rows_
+      const int was = bound_pass_rows_;
+      const int rows = opt_.bound_pass_rows >= 0 ? was
                        : decode.ok                ? priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1)
                                                   : 0;
-      if (std::string why; !keep_bound_pass_rows(rows, &why)) {
+      if (std::string why; !keep_bound_pass_rows(rows, &why))
         log::warn("flyx: no room kept for prompt passes of %d rows on the bound decode layout: %s", rows, why.c_str());
-      } else if (opt_.bound_pass_rows < 0 && rows > 0) {
-        decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
-      }
+      if (bound_pass_rows_ != was) decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
     }
     if (opt_.verbose) log_load_decode_layout(decode, work);
   } else {
@@ -3743,7 +3752,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.draft_share = draft_share_.load();
   wb.round_width = layout_round_width(wb.draft_share);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
-  wb.bound_pass_rows = bound_pass_rows_.load(std::memory_order_relaxed);
+  wb.bound_pass_rows = bound_pass_rows_;
   wb.is_decode_round = is_decode_round;
   wb.kv_format = opt_.kv_format();
   wb.kv_draft = uses_kv_indexer();
