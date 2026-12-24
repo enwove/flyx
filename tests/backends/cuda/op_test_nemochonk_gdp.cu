@@ -693,9 +693,8 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
   gdn_prep(tok, kSlotCur, b, a, L.ld, g.alog, g.dtb, P, rows, 0);
   gdp_spread(tok, ps, rows, 0);
   // the fused way on slot 2, its window before token snap to slot 3
-  check(gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 2, kSlotExplicit + 2, d, pf, g.alog,
-                      g.dtb, P, rows, 0, snap_sel, snap),
-        "gdp_conv_prep takes the pass");
+  gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 2, kSlotExplicit + 2, d, pf, g.alog, g.dtb,
+                P, rows, 0, snap_sel, snap);
   const Vec spread = pseudo_rows(ps, rows, u);
   expect("gdp_spread: the token set's values at their rows", spread, spread_of(tok, rows), 0);
   expect("gdp_conv_prep: gdn_conv, gdn_prep and gdp_spread's bits", pseudo_rows(pf, rows, u), spread, 0);
@@ -729,14 +728,14 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
       float *oa = dev<float>(size_t(u) * snap * vd), *ob = dev<float>(size_t(u) * n2 * vd);
       owned.insert(owned.end(), {pa.base, pb.base, oa, ob});
       const float* p2 = g.proj + size_t(snap) * L.ld;
-      const bool took = gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 0, kSlotExplicit + 0,
-                                      d, pa, g.alog, g.dtb, P, snap, 0) &&
-                        gdn_chunk(g.S, ss, kSlotExplicit + 0, pa, P, u * pos0, oa, u * snap, 0);
+      gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 0, kSlotExplicit + 0, d, pa, g.alog,
+                    g.dtb, P, snap, 0);
+      const bool took = gdn_chunk(g.S, ss, kSlotExplicit + 0, pa, P, u * pos0, oa, u * snap, 0);
       const Vec Sa = slot_of(down(g.S, 4 * ss), 0, ss), Wa = slot_of(down(g.W, 4 * ws), 0, ws);
-      check(took && gdp_conv_prep(p2, L.ld, p2 + L.C + vd, p2 + L.C + vd + u * d.nv, L.ld, g.convw, g.W, ws,
-                                  kSlotExplicit + 0, kSlotExplicit + 0, d, pb, g.alog, g.dtb, P, n2, 0) &&
-                gdn_chunk(g.S, ss, kSlotExplicit + 0, pb, P, u * (pos0 + snap), ob, u * n2, 0),
-            "two passes: gdp_conv_prep and gdn_chunk take them");
+      gdp_conv_prep(p2, L.ld, p2 + L.C + vd, p2 + L.C + vd + u * d.nv, L.ld, g.convw, g.W, ws, kSlotExplicit + 0,
+                    kSlotExplicit + 0, d, pb, g.alog, g.dtb, P, n2, 0);
+      check(took && gdn_chunk(g.S, ss, kSlotExplicit + 0, pb, P, u * (pos0 + snap), ob, u * n2, 0),
+            "two passes: gdn_chunk takes them");
       expect("the snapshot: the state bits of a pass ending there", slot_of(Sd, 3, ss), Sa, 0);
       expect("the snapshot: the window bits of a pass ending there", slot_of(Wd, 3, ws), Wa, 0);
       Vec two = token_outputs(oa, snap, u, vd);

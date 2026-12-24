@@ -2550,16 +2550,15 @@ void lanes_carveout() {
   (void)done;
 }
 
-// Calls f with std::integral_constant<int, U> for the delta steps a row the recurrence kernels are built for
-// (GdnDims::updates_built: 1, the gated delta net and Mamba-2; 3, a gated delta product of three); other counts are
-// refused by plan.cpp's supported().
+// Calls f with std::integral_constant<int, U> for d's delta steps a row, U one of GdnDims::UpdatesBuilt (plan.cpp's
+// supported() refuses the others).
+template <class F, int... U>
+void with_updates_in(const GdnDims& d, F&& f, std::integer_sequence<int, U...>) {
+  (void)((d.updates == U && (f(std::integral_constant<int, U>{}), true)) || ...);
+}
 template <class F>
-decltype(auto) with_updates(const GdnDims& d, F&& f) {
-  switch (d.updates) {
-    case 1: return f(std::integral_constant<int, 1>{});
-    case 3: return f(std::integral_constant<int, 3>{});
-    default: throw std::logic_error("gdn: " + std::to_string(d.updates) + " updates a row (the kernels take 1 and 3)");
-  }
+void with_updates(const GdnDims& d, F&& f) {
+  with_updates_in(d, f, GdnDims::UpdatesBuilt{});
 }
 
 // fn(DK, SSM, U), all as constants, for the key dims the lanes kernels take (Mamba-2 at one update a row); false:
@@ -3090,22 +3089,14 @@ __global__ void __launch_bounds__(128) k_gdp_spread(GdnBufs tok, GdnBufs pseudo)
   }
 }
 
-// Whether `pseudo` is a prefill set of d's heads at one update with room for u rows a token of `rows` tokens.
-bool pseudo_set_of(const GdnDims& d, const GdnBufs& pseudo, int rows) {
-  const GdnDims& p = pseudo.d;
-  return pseudo.slot_stride == 0 && p.updates == 1 && p.nk == d.nk && p.nv == d.nv && p.dk == d.dk && p.dv == d.dv &&
-         int64_t(rows) * d.updates <= int64_t(pseudo.rows_cap);
-}
 }  // namespace
 
-bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
                    int snap_sel, int snap_row) {
-  constexpr int U = 3;  // the instance NemoChonk's blocks take (plan.cpp supported(): 1 or 3 updates)
-  if (d.updates != U || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8 || !pseudo_set_of(d, pseudo, rows))
-    return false;
-  if (rows <= 0) return true;
+  constexpr int U = kGdpUpdates;
+  if (rows <= 0) return;
   const int r_step = std::max(gdn_conv_prep_rows(rows), 8);  // >= ck - 1: only the first block reads the window
   if (snap_row < 0 || snap_row > rows) snap_sel = -1;
   const dim3 grid(U * d.nk + ceil_div(U * d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
@@ -3117,12 +3108,9 @@ bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float
     k_gdp_conv_prep<0, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
                                                 win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
                                                 snap_row);
-  return true;
 }
 
 void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st) {
-  if (tok.slot_stride != 0 || tok.d.updates < 1 || rows > tok.rows_cap || !pseudo_set_of(tok.d, pseudo, rows))
-    throw std::logic_error("gdp_spread: a prefill set into a prefill set of its heads at one update, u rows a token");
   if (rows <= 0) return;
   k_gdp_spread<<<unsigned(rows) * unsigned(tok.d.updates), 128, 0, st>>>(tok, pseudo);
 }

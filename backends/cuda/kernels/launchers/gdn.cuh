@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <utility>
 
 #include "backends/cuda/kernels/launchers/types.cuh"
 
@@ -19,9 +20,13 @@ struct GdnDims {
   int tiled = 0;            // how value heads map to key heads (flyx_gdn_head_order)
   int sigmoid_output = 0;
   int ssm = 0;              // flyx_gdn_rule
-  int updates = 1;          // delta steps a token (the gated delta product, ABI 142); 1: the gated delta net
-  // Whether the recurrence kernels are built for u delta steps a token (gdn.cu's with_updates instances).
-  static constexpr bool updates_built(int u) { return u == 1 || u == 3; }
+  int updates = 1;          // delta steps a token (the gated delta product); 1: the gated delta net
+  // The delta steps a token the recurrence kernels are built for (gdn.cu's with_updates instances): 1, the gated
+  // delta net and Mamba-2; 3, a gated delta product of three.
+  using UpdatesBuilt = std::integer_sequence<int, 1, 3>;
+  static constexpr bool updates_built(int u) { return updates_in(u, UpdatesBuilt{}); }
+  template <int... U>
+  static constexpr bool updates_in(int u, std::integer_sequence<int, U...>) { return ((u == U) || ...); }
   float g_min = 0.f;        // floor of g where < 0 (flyx_gdn_block.decay_min); 0: none
   int gate_first = 0;       // y = rmsnorm(o * act(z)) * w, the gate before the norm
   int norm_per_head = 0;    // the gated norm's weight is [nv dv], a head's own
@@ -217,15 +222,15 @@ void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, co
 // from position u pos0 takes the token's u steps after one decay and reads its output on its last row.
 // gdp_conv_prep: the conv (+SiLU) of the rows' d.C() channels against win (slot win_sel; the advanced window to
 // win_out_sel; with snap_sel >= 0 the window before row snap_row also to that slot), then gdn_prep's arithmetic,
-// written as those rows: the bits of gdn_conv and gdn_prep at d followed by gdp_spread.  false where it does not take
-// the shape (updates other than 3, dk > 128, ck > 8; a set of slots, other heads or too few rows; nothing launched).
-bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+// written as those rows: the bits of gdn_conv and gdn_prep at d followed by gdp_spread.  d at 3 updates, dk <= 128 and
+// ck <= 8 (plan.cpp's supported()); `pseudo` a set without slots at d.one_update() with room for the rows
+// (gdn_chunk_fits).
+void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
                    int snap_sel = -1, int snap_row = -1);
 // gdn_conv and gdn_prep's prefill set at d (`tok`, slot_stride 0) copied into `pseudo` as those rows: keys, values
-// and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact; throws
-// where the sets do not match.
+// and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact.
 void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
 
 }  // namespace flyx::cuda

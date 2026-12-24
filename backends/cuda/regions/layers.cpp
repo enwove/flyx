@@ -1706,9 +1706,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!pseudo.base || !out || !gdn_chunk_fits(sb.S, sb.s_stride, pseudo, out, u * R))
       throw std::logic_error("cuda: a gated delta product's pass without the pseudo-rows gdn_chunk takes");
     if (s->m->opt.fusion) {
-      if (!gdp_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur,
-                         gd, pseudo, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))
-        throw std::logic_error("cuda: gdp_conv_prep refused a gated delta product's pass");
+      gdp_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, gd,
+                    pseudo, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row);
     } else {
       const GdnBufs tok{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       if (!tok.base || tok.base + tok.floats() > pseudo.base)
