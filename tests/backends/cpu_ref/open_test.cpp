@@ -7,7 +7,9 @@
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
 // once open (BesideExpertsModel).
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -215,6 +217,59 @@ int main() {
        "adapters on an attention block with a norm after o"},
   };
   run(attns);
+  {  // Per-linear variable ranks and scales within one block (Design A): accepted when finite and non-negative,
+     // refused on negative rank or non-finite scale.
+    struct MixedLoraAttn : OneBlock {
+      MixedLoraAttn(int r_q, float s_q, int r_v, float s_v, int r_o, float s_o) {
+        block = make_attn();
+        auto& a = block.attn;
+        auto mk = [&](int in, int out, int r, float s) -> flyx_lora {
+          if (r <= 0) return {-1, -1, r, s};
+          return {tensor(r, in), tensor(out, r), r, s};
+        };
+        a.lora[FLYX_LIN_Q] = mk(kHidden, 2 * kHead, r_q, s_q);
+        a.lora[FLYX_LIN_K] = {-1, -1, 0, 0.f};
+        a.lora[FLYX_LIN_V] = mk(kHidden, kHead, r_v, s_v);
+        a.lora[FLYX_LIN_O] = mk(2 * kHead, kHidden, r_o, s_o);
+        states.push_back(kv_state());
+        done();
+      }
+    };
+    struct MixedLoraMlp : OneBlock {
+      MixedLoraMlp(int r_g, float s_g, int r_u, float s_u, int r_d, float s_d) {
+        block.kind = FLYX_BLOCK_MLP;
+        auto& f = block.mlp;
+        f.hidden = kHidden;
+        f.inter = kInter;
+        f.norm = norm();
+        f.gate = tensor(kInter, kHidden);
+        f.up = tensor(kInter, kHidden);
+        f.down = tensor(kHidden, kInter);
+        f.act = FLYX_MOE_SWIGLU;
+        auto mk = [&](int in, int out, int r, float s) -> flyx_lora {
+          if (r <= 0) return {-1, -1, r, s};
+          return {tensor(r, in), tensor(out, r), r, s};
+        };
+        f.lora[0] = mk(kHidden, kInter, r_g, s_g);
+        f.lora[1] = mk(kHidden, kInter, r_u, s_u);
+        f.lora[2] = mk(kInter, kHidden, r_d, s_d);
+        done();
+      }
+    };
+    const MixedLoraAttn ok_attn(3, 2.0f, 8, 0.5f, 5, 1.5f);
+    check(refusal(ok_attn).empty(), "cpu_ref opens attention block with mixed per-linear ranks and scales");
+    const MixedLoraMlp ok_mlp(0, 0.f, 6, 1.25f, 16, 0.75f);
+    check(refusal(ok_mlp).empty(), "cpu_ref opens MLP block with rank-0 gate and mixed up/down ranks and scales");
+    const MixedLoraAttn neg_rank(-1, 1.0f, 4, 1.0f, 0, 0.f);
+    check(refusal(neg_rank).find("negative rank") != std::string::npos,
+          "cpu_ref refuses negative rank: " + refusal(neg_rank));
+    const MixedLoraAttn nan_scale(4, std::numeric_limits<float>::quiet_NaN(), 8, 1.0f, 0, 0.f);
+    check(refusal(nan_scale).find("not finite") != std::string::npos,
+          "cpu_ref refuses NaN adapter scale: " + refusal(nan_scale));
+    const MixedLoraMlp inf_scale(4, 1.0f, 0, 0.f, 8, std::numeric_limits<float>::infinity());
+    check(refusal(inf_scale).find("not finite") != std::string::npos,
+          "cpu_ref refuses infinite adapter scale: " + refusal(inf_scale));
+  }
   {
     const BesideExpertsModel model;
     const std::string what = "a layer with an MLP beside its experts, one on its K/V and a kv-shared MTP drafter";

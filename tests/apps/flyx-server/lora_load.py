@@ -52,6 +52,74 @@ def without_one_tensor(src, dst):
     return f"L{layer}.{'attn' if blk == 'self_attn' else 'mlp'}.{proj.removesuffix('_proj')}"
 
 
+def variable_rank_adapter(src, dst):
+    """Derive a variable-rank PEFT adapter (r=0 global, rank_pattern with 0 and non-multiples of 8, alpha_pattern,
+    use_rslora=True) by slicing src's float32 rank-6 safetensors."""
+    blob = (src / "adapter_model.safetensors").read_bytes()
+    n = struct.unpack("<Q", blob[:8])[0]
+    header, data = json.loads(blob[8:8 + n]), blob[8 + n:]
+    # Layer 0 becomes o-only attention and down-only MLP; layers 1..2 carry mixed ranks 2..6.
+    rank_pattern = {
+        "layers.0.self_attn.q_proj": 0,
+        "layers.0.self_attn.v_proj": 0,
+        "layers.0.mlp.gate_proj": 0,
+        "q_proj": 3,
+        "v_proj": 5,
+        "o_proj": 4,
+        "gate_proj": 2,
+        "down_proj": 6,
+    }
+    alpha_pattern = {
+        r"layers\.0\..*": 12.0,
+        "o_proj": 16.0,
+        "down_proj": 24.0,
+    }
+
+    def resolve_rank(tensor_key):
+        # Strip base_model.model. and .lora_{A,B}.weight
+        mk = tensor_key.removeprefix("base_model.model.")
+        for suf in (".lora_A.weight", ".lora_B.weight"):
+            if mk.endswith(suf):
+                mk = mk[:-len(suf)]
+                break
+        for pat, r in rank_pattern.items():
+            if mk == pat or mk.endswith("." + pat):
+                return r
+        return 0
+
+    out, parts, at = {}, [], 0
+    for key, t in header.items():
+        if key == "__metadata__":
+            continue
+        rk = resolve_rank(key)
+        if rk <= 0:
+            continue
+        first, last = t["data_offsets"]
+        raw = data[first:last]
+        assert t["dtype"] == "F32", f"expected F32 tensor in {src}, got {t['dtype']}"
+        r0, r1 = t["shape"]
+        if ".lora_A." in key:
+            sliced = raw[:rk * r1 * 4]
+            shape = [rk, r1]
+        else:
+            row_bytes = r1 * 4
+            sliced = b"".join(raw[row * row_bytes:row * row_bytes + rk * 4] for row in range(r0))
+            shape = [r0, rk]
+        out[key] = {"dtype": "F32", "shape": shape, "data_offsets": [at, at + len(sliced)]}
+        parts.append(sliced)
+        at += len(sliced)
+    text = json.dumps(out).encode()
+    dst.mkdir(parents=True)
+    (dst / "adapter_model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + b"".join(parts))
+    cfg = json.loads((src / "adapter_config.json").read_text())
+    cfg["r"] = 0
+    cfg["lora_alpha"] = 8
+    cfg["use_rslora"] = True
+    cfg["rank_pattern"] = rank_pattern
+    cfg["alpha_pattern"] = alpha_pattern
+    (dst / "adapter_config.json").write_text(json.dumps(cfg))
+
+
 def main():
     exe, model, peft = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
     tmp = Path(tempfile.mkdtemp(prefix="flyx-lora-load-"))
@@ -75,6 +143,7 @@ def main():
         snapshot = repo_dir / "snapshots" / commit
         shutil.copytree(peft, snapshot / "whole")
         alone = without_one_tensor(peft, snapshot / "one_sided")
+        variable_rank_adapter(peft, snapshot / "var_rank")
         env = server_env(tmp / "config", exe, HF_HUB_CACHE=tmp / "hf" / "hub", HF_HUB_OFFLINE="1")
         gguf = str(models / model.name)
         served = {}
@@ -90,7 +159,7 @@ def main():
                   "a listed adapter's name is the folder \"lora\" takes")
             hub_loras = sorted(m["name"] for m in cached.get("models", [])
                                if m.get("kind") == "lora" and m.get("source") == "hub")
-            check(hub_loras == ["acme/tiny-loras:one_sided", "acme/tiny-loras:whole"],
+            check(hub_loras == ["acme/tiny-loras:one_sided", "acme/tiny-loras:var_rank", "acme/tiny-loras:whole"],
                   "the cache's adapters are listed by the names that fetch them", json.dumps(hub_loras))
 
             # The Hub's adapters: a file outside the cache has no base to ask for; offline, the Hub is not asked.
@@ -105,7 +174,11 @@ def main():
             # A repository's adapters as the listing reads them (config and safetensors header): what the load does.
             code, listed = client.get("/v1/hub/lora?repo=acme/tiny-loras")
             why = {a["folder"]: a["why"] for a in listed.get("adapters", [])}
+            ranks = {a["folder"]: a.get("rank") for a in listed.get("adapters", [])}
             check(code == 200 and why.get("whole", "") is None, "GET /v1/hub/lora: the whole adapter loads (why null)",
+                  json.dumps(listed)[:600])
+            check(why.get("var_rank", "") is None and ranks.get("var_rank") == 6,
+                  "GET /v1/hub/lora: rank_pattern/alpha_pattern (r=0) adapter loads (why null, rank=max_rank=6)",
                   json.dumps(listed)[:600])
             check(f"{alone} has lora_A alone" in (why.get("one_sided") or ""),
                   "GET /v1/hub/lora: a linear's lora_A alone is not loadable, for the load's reason",
@@ -133,6 +206,12 @@ def main():
             st = client.load(gguf, lora="acme/tiny-loras:whole", speculative=False)
             check(st["state"] == "ready" and reply(client) == adapted,
                   "a cached adapter loads by its Hub name (org/name:FOLDER)", json.dumps(st)[:300])
+            # The cache's variable-rank (rank_pattern + alpha_pattern + r=0 + use_rslora) adapter loads and runs.
+            st = client.load(gguf, lora="acme/tiny-loras:var_rank", speculative=False)
+            var_reply = reply(client) if st["state"] == "ready" else ""
+            check(st["state"] == "ready" and var_reply != plain,
+                  "a cached rank_pattern/alpha_pattern adapter loads by Hub name and changes output",
+                  f"{st.get('state')} {var_reply!r} vs plain {plain!r}")
 
             # A name that cannot be fetched fails before the model served goes: it keeps serving.  An adapter that
             # is read and refused fails the load.

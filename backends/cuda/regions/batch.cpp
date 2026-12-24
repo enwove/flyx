@@ -70,7 +70,7 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
     replay.d.sigmoid_output = gd.sigmoid_output;
     gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, g.gated.w,
               g.gated.eps, replay, s->P, ps.rows, nullptr, L, g.w_out.q8_inputs(), bp.rows, bp.first[i],
-              g.lora ? v.b.act + first * vd : nullptr);
+              g.lora.out_rank > 0 ? v.b.act + first * vd : nullptr);
     return;
   }
   if (fused_recur && gd.ssm &&
@@ -112,24 +112,24 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const GdnDims gd = g.gd;
   const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
   const int ldu = bp.seq[0].s->m->need.lora;
-  if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
-    norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, ldu);
+  if (g.lora.in_rank > 0) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
+    norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, ldu);
     const int out[4] = {C, vd, gd.nv, gd.nv};
     lora_in_end(v, g.lora, 4, out, v.b.h, H, H, R, ldu, v.L);
   } else {
-    norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused);
+    norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer);
   }
   if (fused_mixer && gdn_rounds_fit(bp, g)) {
     for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
-    if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
+    if (g.lora.out_rank > 0) lora_begin(v, g.lora.a_out, g.lora.out_rank, v.b.act, vd, vd, R, ldu, v.L);
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
-    if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
+    if (g.lora.out_rank > 0) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
     return;
   }
   // each sequence's convolution and recurrence, as in a round of its own
   for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L, fused_mixer);
   gdn_out_project(v, g, R, fused);
-  if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
+  if (g.lora.out_rank > 0) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
 
 void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* res, const Block* next_block,

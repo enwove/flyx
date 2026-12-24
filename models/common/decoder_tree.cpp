@@ -51,15 +51,16 @@ uint64_t node_bytes(const flyx_model_desc& d, std::initializer_list<int> weights
 // An adapter's rank as uploaded (adapter_sizing::padded_rank), 0 for none.
 int uploaded_rank(int stored) { return stored > 0 ? interfaces::adapter_sizing::padded_rank(stored) : 0; }
 
-// A block's adapters run `count` stacked down-projections of `rank` over `in_dim`, the last one over `last_in`, at the
-// rank the backend uploads them at (uploaded_rank: a multiple of 8, where the Hub's adapters have ranks 1 and 4).
-void add_lora_part(GenericWorkspaceDims& ws, int count, int stored_rank, int in_dim, int last_in) {
-  const int rank = uploaded_rank(stored_rank);
-  if (rank <= 0) return;
-  ws.lora = std::max(ws.lora, count * rank);
-  ws.lora_part = std::max({ws.lora_part, op_sizing::lora_down_part_floats(count * rank, in_dim, 1),
-                           op_sizing::lora_down_part_floats(rank, last_in, 1)});
-  ws.k_max = std::max(ws.k_max, rank);
+// A block's adapters run stacked input-side down-projections (`in_rank` padded floats over `in_dim`) and an optional
+// output-side down-projection (`out_rank` padded floats over `last_in`); `max_rank` is the block's widest padded rank.
+void add_lora_part(GenericWorkspaceDims& ws, int in_rank, int out_rank, int max_rank, int in_dim, int last_in) {
+  if (in_rank <= 0 && out_rank <= 0) return;
+  ws.lora = std::max({ws.lora, in_rank, out_rank});
+  if (in_rank > 0 && in_dim > 0)
+    ws.lora_part = std::max(ws.lora_part, op_sizing::lora_down_part_floats(in_rank, in_dim, 1));
+  if (out_rank > 0 && last_in > 0)
+    ws.lora_part = std::max(ws.lora_part, op_sizing::lora_down_part_floats(out_rank, last_in, 1));
+  ws.k_max = std::max(ws.k_max, max_rank);
 }
 
 // Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.
@@ -125,7 +126,9 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       else
         add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
-      add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
+      namespace as = interfaces::adapter_sizing;
+      add_lora_part(ws, as::in_padded_rank(a.lora, 3), as::out_padded_rank(a.lora[3]), as::max_padded_rank(a.lora, 4),
+                    a.hidden, q_dim);
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;
       const int vw = g.nv * g.dv;
@@ -139,7 +142,9 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.k_max = std::max({ws.k_max, g.hidden, vw});
       add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
       add_decode_once(ws, d, {g.out}, vw);
-      add_lora_part(ws, 4, max_lora_rank(g.lora), g.hidden, vw);
+      namespace as = interfaces::adapter_sizing;
+      add_lora_part(ws, as::in_padded_rank(g.lora, 4), as::out_padded_rank(g.lora[4]), as::max_padded_rank(g.lora, 5),
+                    g.hidden, vw);
     } else if (blk.kind == FLYX_BLOCK_MLP) {
       const auto& f = blk.mlp;
       ws.proj = std::max(ws.proj, 2 * f.inter);
@@ -154,7 +159,9 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       }
       add_decode_once(ws, d, {f.gate, f.up}, f.hidden);
       add_decode_once(ws, d, {f.down}, f.inter);
-      add_lora_part(ws, 2, max_lora_rank(f.lora), f.hidden, f.inter);
+      namespace as = interfaces::adapter_sizing;
+      add_lora_part(ws, as::in_padded_rank(f.lora, 2), as::out_padded_rank(f.lora[2]), as::max_padded_rank(f.lora, 3),
+                    f.hidden, f.inter);
     } else if (blk.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
       // Every layer's input of a row at once: the embedded rows' projection into them, in the projection slot.
       const auto& q = blk.per_layer_input;
@@ -182,9 +189,13 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.moe_stage.pass_view |= mxfp4 || is_float(gu_dt) || is_float(up_dt) || is_float(dn_dt);
       for (int wi : {gu, e.up, e.down})
         if (wi >= 0 && d.weights[wi].activations == FLYX_ACT_BF16) ws.moe_stage.bf16_inputs = true;
-      const int rank = max_lora_rank(e.lora);
-      if (rank > 0) ws.moe_lora = true;
-      add_lora_part(ws, 2, rank, e.hidden, e.hidden);
+      namespace as = interfaces::adapter_sizing;
+      const int in_rank = as::in_padded_rank(e.lora, 2);
+      const int out_rank = as::out_padded_rank(e.lora[2]);
+      const int max_rank = as::max_padded_rank(e.lora, 3);
+      if (max_rank > 0) ws.moe_lora = true;
+      // MoE down's first product uses moe_lora_down (not lora_down_rows), so lora_part covers gate|up over e.hidden alone.
+      add_lora_part(ws, in_rank, out_rank, max_rank, e.hidden, 0);
     } else if (blk.kind == FLYX_BLOCK_HEAD) {
       const auto& h = blk.head;
       if (const int rank = uploaded_rank(h.lora.rank); rank > 0) {
@@ -375,7 +386,10 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       mn.dims.expert_inter = e.inter;
       // The dense MLP beside the experts runs on every row, as a shared expert does: both are the shared stage.
       mn.dims.shared_inter = (e.has_shared ? e.shared_inter : 0) + (beside ? beside->inter : 0);
-      mn.dims.lora_rank = uploaded_rank(max_lora_rank(e.lora));
+      namespace as = interfaces::adapter_sizing;
+      mn.dims.lora_rank = as::max_padded_rank(e.lora, 3);
+      mn.dims.lora_in_floats = as::in_padded_rank(e.lora, 2);
+      mn.dims.lora_out_rank = as::out_padded_rank(e.lora[2]);
       // The layer's own weights (norm, router, the experts' biases; a shared expert and the MLP beside, read by the
       // shared stage and priced there alone), then the experts', which the backend packs expert by expert and reports
       // exactly (ABI 109) where its layout is larger.

@@ -12,16 +12,22 @@
 namespace flyx::cuda {
 namespace {
 
-// grid ceil(2 pairs N / 256); a thread an output of a pair of gate's (lin 0) or up's (lin 1), its sum over j in order
-// (b's row 16 bytes at a time where the rank is a multiple of 8, else a value at a time: the same order either way).
-// Up's u columns from rank, its y columns from N.
+// grid ceil(active pairs N / 256); a thread an output of a pair of an active gate (lin 0) or up (lin 1) half, its sum
+// over j in order (b's row 16 bytes at a time where the rank is a multiple of 8, else a value at a time: the same order
+// either way).  Up's u columns start at rank_gate (0 if gate is inactive), its y columns at N.
 __global__ void __launch_bounds__(256) k_moe_lora_up(const float* u, int ldu, const int* ids, int pairs, int top_k,
-                                                     const bf16* b_gate, const bf16* b_up, int N, int rank,
-                                                     float scale, float* y, int ldy) {
+                                                     const bf16* b_gate, int rank_gate, float scale_gate,
+                                                     const bf16* b_up, int rank_up, float scale_up, int N, float* y,
+                                                     int ldy) {
   const size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x, per = size_t(pairs) * size_t(N);
-  if (t >= 2 * per) return;
-  const int lin = int(t / per), p = int(t % per / size_t(N)), n = int(t % size_t(N));
-  const float* ur = u + size_t(p / top_k) * ldu + lin * rank;
+  const int active = (rank_gate > 0 ? 1 : 0) + (rank_up > 0 ? 1 : 0);
+  if (t >= size_t(active) * per) return;
+  const int slot = int(t / per);
+  const int lin = (rank_gate > 0 && slot == 0) ? 0 : 1;
+  const int p = int(t % per / size_t(N)), n = int(t % size_t(N));
+  const int rank = lin ? rank_up : rank_gate;
+  const float scale = lin ? scale_up : scale_gate;
+  const float* ur = u + size_t(p / top_k) * ldu + (lin ? rank_gate : 0);
   const bf16* br = (lin ? b_up : b_gate) + (size_t(ids[p]) * size_t(N) + size_t(n)) * size_t(rank);
   float acc = 0.f;
   if (rank % 8 == 0) {
@@ -77,19 +83,24 @@ __global__ void __launch_bounds__(1024) k_moe_lora_down(const float* x, int ldx,
 
 }  // namespace
 
-void moe_lora_gate_up(const float* u, int ldu, const int* ids, int rows, int top_k, const bf16* b_gate,
-                      const bf16* b_up, int N, int rank, float scale, float* y, int ldy, cudaStream_t st) {
-  if (rows < 1) return;
-  if (rank % 8 == 0 && (reinterpret_cast<uintptr_t>(b_gate) % 16 || reinterpret_cast<uintptr_t>(b_up) % 16))
-    throw std::logic_error("moe_lora_gate_up: b off 16 bytes");
-  const size_t outputs = 2 * size_t(rows) * size_t(top_k) * size_t(N);
-  k_moe_lora_up<<<unsigned((outputs + 255) / 256), 256, 0, st>>>(u, ldu, ids, rows * top_k, top_k, b_gate, b_up, N,
-                                                                  rank, scale, y, ldy);
+void moe_lora_gate_up(const float* u, int ldu, const int* ids, int rows, int top_k, const bf16* b_gate, int rank_gate,
+                      float scale_gate, const bf16* b_up, int rank_up, float scale_up, int N, float* y, int ldy,
+                      cudaStream_t st) {
+  if (rank_gate < 0 || rank_up < 0) throw std::logic_error("moe_lora_gate_up: negative rank");
+  const int active = (rank_gate > 0 ? 1 : 0) + (rank_up > 0 ? 1 : 0);
+  if (rows < 1 || active == 0 || top_k < 1 || N < 1) return;
+  if (rank_gate > 0 && rank_gate % 8 == 0 && reinterpret_cast<uintptr_t>(b_gate) % 16)
+    throw std::logic_error("moe_lora_gate_up: b_gate off 16 bytes");
+  if (rank_up > 0 && rank_up % 8 == 0 && reinterpret_cast<uintptr_t>(b_up) % 16)
+    throw std::logic_error("moe_lora_gate_up: b_up off 16 bytes");
+  const size_t outputs = size_t(active) * size_t(rows) * size_t(top_k) * size_t(N);
+  k_moe_lora_up<<<unsigned((outputs + 255) / 256), 256, 0, st>>>(u, ldu, ids, rows * top_k, top_k, b_gate, rank_gate,
+                                                                  scale_gate, b_up, rank_up, scale_up, N, y, ldy);
 }
 
 void moe_lora_down(const float* x, int ldx, const int* ids, const float* ew, int rows, int top_k, const bf16* a, int K,
                    int rank, float* v, int ldv, cudaStream_t st) {
-  if (rows < 1) return;
+  if (rows < 1 || rank < 1) return;
   if (K % 8 || ldx % 4 || reinterpret_cast<uintptr_t>(x) % 16 || reinterpret_cast<uintptr_t>(a) % 16 || top_k < 1 ||
       top_k > 32 || rank > 65535)
     throw std::logic_error("moe_lora_down: the width no multiple of 8, rows or a off 16 bytes, or 1 to 32 experts a row");

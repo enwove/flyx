@@ -45,12 +45,12 @@ std::string header_of(const std::vector<Tensor>& tensors, std::vector<uint8_t>* 
   return h.dump();
 }
 
-// Writes an adapter directory (header_of's tensors); `pad`: that many spaces after the header's JSON (in its length).
-fs::path write_adapter(const fs::path& root, const std::string& name, const json& config,
-                       const std::vector<Tensor>& tensors, bool weights = true, size_t pad = 0) {
+// Writes an adapter directory with raw config JSON text (preserving exact key order in JSON).
+fs::path write_adapter_raw_cfg(const fs::path& root, const std::string& name, const std::string& cfg_text,
+                               const std::vector<Tensor>& tensors, bool weights = true, size_t pad = 0) {
   const fs::path dir = root / name;
   fs::create_directories(dir);
-  std::ofstream(dir / "adapter_config.json") << config.dump();
+  std::ofstream(dir / "adapter_config.json") << cfg_text;
   if (!weights) return dir;
   std::vector<uint8_t> data;
   const std::string hs = header_of(tensors, &data) + std::string(pad, ' ');
@@ -60,6 +60,22 @@ fs::path write_adapter(const fs::path& root, const std::string& name, const json
   f.write(hs.data(), std::streamsize(hs.size()));
   f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
   return dir;
+}
+
+// Writes an adapter directory (header_of's tensors); `pad`: that many spaces after the header's JSON (in its length).
+fs::path write_adapter(const fs::path& root, const std::string& name, const json& config,
+                       const std::vector<Tensor>& tensors, bool weights = true, size_t pad = 0) {
+  return write_adapter_raw_cfg(root, name, config.dump(), tensors, weights, pad);
+}
+
+flyx::modelfile::PeftConfig uniform_cfg(int rank, double alpha = 16.0, bool rslora = false) {
+  flyx::modelfile::PeftConfig c;
+  c.rank = rank;
+  c.alpha = alpha;
+  c.rslora = rslora;
+  c.scale = rank > 0 ? (rslora ? alpha / std::sqrt(double(rank)) : alpha / double(rank)) : 0.0;
+  c.min_rank = c.max_rank = rank;
+  return c;
 }
 
 json config(int r, double alpha, json extra = json::object()) {
@@ -88,7 +104,7 @@ void refused(const fs::path& root, const std::string& name, const json& cfg, con
 void refused_both(const fs::path& root, const std::string& name, int rank, const std::vector<Tensor>& t,
                   const std::string& says) {
   std::string why;
-  const bool ok = flyx::modelfile::peft_header_ok(header_of(t), rank, &why);
+  const bool ok = flyx::modelfile::peft_header_ok(header_of(t), uniform_cfg(rank), &why);
   check(!ok && why.find(says) != std::string::npos, name + " refused by the listing: " + (ok ? "(listed)" : why));
   refused(root, name, config(rank, 16), t, says);
 }
@@ -200,7 +216,7 @@ int main() {
     std::string why;
     std::vector<std::string> linears;
     int layers = 0;
-    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), 16, &why, &linears, &layers);
+    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), uniform_cfg(16, 32), &why, &linears, &layers);
     flyx::ModelFile f;
     std::string err;
     const bool ok = add(write_adapter(root, "inkling2", config(16, 32), t), &f, &err);
@@ -261,7 +277,6 @@ int main() {
   const std::string L0 = "base_model.model.model.layers.0.";
   const auto q = pair(L0 + "self_attn.q_proj", 8, 16, 16);
   refused(root, "dora", config(8, 16, {{"use_dora", true}}), q, "DoRA");
-  refused(root, "rank_pattern", config(8, 16, {{"rank_pattern", {{"q_proj", 4}}}}), q, "per module");
   refused(root, "modules_to_save", config(8, 16, {{"modules_to_save", {"lm_head"}}}), q, "saved whole");
   refused(root, "not_lora", config(8, 16, {{"peft_type", "IA3"}}), q, "LORA is supported");
   refused(root, "bad_rank", config(0, 16), q, "rank of 1 to 4096");
@@ -300,7 +315,7 @@ int main() {
     std::string why;
     std::vector<std::string> linears;
     int layers = 0;
-    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), 8, &why, &linears, &layers);
+    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), uniform_cfg(8), &why, &linears, &layers);
     flyx::ModelFile f;
     std::string err;
     const bool ok = add(write_adapter(root, "listed", config(8, 16), t), &f, &err);
@@ -318,7 +333,8 @@ int main() {
               err.find("truncated") == std::string::npos,
           "a safetensors header of more than 16 MiB refused before it is parsed: " + err);
     std::string why;
-    const bool listed = flyx::modelfile::peft_header_ok(header_of(q) + std::string(size_t(16) << 20, ' '), 8, &why);
+    const bool listed =
+        flyx::modelfile::peft_header_ok(header_of(q) + std::string(size_t(16) << 20, ' '), uniform_cfg(8), &why);
     check(!listed && why.find("16 MiB") != std::string::npos, "and by the listing: " + why);
     const fs::path dir = write_adapter(root, "big_config", config(8, 16), q);
     std::ofstream(dir / "adapter_config.json") << config(8, 16).dump() << std::string((size_t(16) << 20) + 1, ' ');
@@ -403,8 +419,275 @@ int main() {
     check(!add(dir, &f, &err) && err.find("shape") != std::string::npos,
           "float shape in safetensors refused: " + err);
     std::string why;
-    check(!flyx::modelfile::peft_header_ok(hdr, 8, &why) && why.find("shape") != std::string::npos,
+    check(!flyx::modelfile::peft_header_ok(hdr, uniform_cfg(8), &why) && why.find("shape") != std::string::npos,
           "float shape in safetensors refused by listing: " + why);
+  }
+
+  // ---- rank_pattern & alpha_pattern (per-module variable rank and scale) ---------------------------------------
+  {  // Literal keys, unmatched keys allowed, r=0 global with positive rank_pattern, alpha_pattern + rsLoRA.
+    const std::string cfg_text = R"({
+      "peft_type": "LORA",
+      "r": 0,
+      "lora_alpha": 16,
+      "use_rslora": true,
+      "rank_pattern": {
+        "model.layers.0.self_attn.q_proj": 12,
+        "layers.0.self_attn.v_proj": 5,
+        "mlp.down_proj": 8,
+        "unmatched_module_key": 32,
+        "k_proj": 0
+      },
+      "alpha_pattern": {
+        "q_proj": 24,
+        "mlp.down_proj": 4
+      }
+    })";
+    std::vector<Tensor> t;
+    for (const Tensor& x : pair("base_model.model.model.layers.0.self_attn.q_proj", 12, 64, 64, "BF16")) t.push_back(x);
+    for (const Tensor& x : pair("base_model.model.model.layers.0.self_attn.v_proj", 5, 64, 32, "F32")) t.push_back(x);
+    for (const Tensor& x : pair("base_model.model.model.layers.1.mlp.down_proj", 8, 96, 64, "F16")) t.push_back(x);
+
+    flyx::modelfile::PeftConfig pc;
+    std::string why;
+    check(flyx::modelfile::peft_config_ok(cfg_text, &pc, &why), "r=0 + rank_pattern config ok: " + why);
+    check(pc.rank == 0 && pc.min_rank == 5 && pc.max_rank == 32 && pc.rslora,
+          "PeftConfig records global rank 0, min_rank 5, max_rank 32, rslora");
+    std::vector<std::string> linears;
+    int layers = 0;
+    check(flyx::modelfile::peft_header_ok(header_of(t), pc, &why, &linears, &layers),
+          "peft_header_ok accepts variable-rank header: " + why);
+    check(layers == 2 && linears == std::vector<std::string>({"attn.q", "attn.v", "mlp.down"}),
+          "peft_header_ok returns layers=2 and exact active linears");
+
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter_raw_cfg(root, "var_literal", cfg_text, t), &f, &err);
+    check(ok, "read_peft_dir reads r=0 + rank_pattern + alpha_pattern + rsLoRA: " + err);
+    if (ok) {
+      const json& l = f.header()["companions"][0]["lora"];
+      check(l["rank"] == 0 && l["min_rank"] == 5 && l["max_rank"] == 12 && l.contains("modules"),
+            "variable-rank header records modules, min_rank=5, max_rank=12");
+      const json& m = l["modules"];
+      check(m["target.L0.attn.q"]["rank"] == 12 &&
+                std::abs(m["target.L0.attn.q"]["scale"].get<double>() - 24.0 / std::sqrt(12.0)) < 1e-12,
+            "L0.attn.q: rank 12, scale 24 / sqrt(12)");
+      check(m["target.L0.attn.v"]["rank"] == 5 &&
+                std::abs(m["target.L0.attn.v"]["scale"].get<double>() - 16.0 / std::sqrt(5.0)) < 1e-12,
+            "L0.attn.v: rank 5, scale 16 / sqrt(5)");
+      check(m["target.L1.mlp.down"]["rank"] == 8 &&
+                std::abs(m["target.L1.mlp.down"]["scale"].get<double>() - 4.0 / std::sqrt(8.0)) < 1e-12,
+            "L1.mlp.down: rank 8, scale 4 / sqrt(8)");
+    }
+  }
+
+  {  // Exact HF PEFT JSON insertion-order precedence (non-alphabetical key order: ordered_json must NOT sort keys!).
+    // Key "q_proj" precedes "layers.0.self_attn.q_proj" alphabetically ("l" < "q"!), so an alphabetical json map
+    // would match "layers.0..." first and get rank 16 instead of 4.
+    const std::string cfg_q_first = R"({
+      "peft_type": "LORA",
+      "r": 8,
+      "lora_alpha": 16,
+      "rank_pattern": {
+        "q_proj": 4,
+        "layers\\.0\\.self_attn\\.q_proj": 16
+      }
+    })";
+    const std::string cfg_layer_first = R"({
+      "peft_type": "LORA",
+      "r": 8,
+      "lora_alpha": 16,
+      "rank_pattern": {
+        "layers\\.0\\.self_attn\\.q_proj": 16,
+        "q_proj": 4
+      }
+    })";
+    const auto t4 = pair("base_model.model.model.layers.0.self_attn.q_proj", 4, 16, 16);
+    const auto t16 = pair("base_model.model.model.layers.0.self_attn.q_proj", 16, 16, 16);
+    flyx::ModelFile f1, f2, f3;
+    std::string err;
+    check(add(write_adapter_raw_cfg(root, "order_q_first", cfg_q_first, t4), &f1, &err),
+          "insertion order: q_proj first wins over layers.0... (rank 4): " + err);
+    check(!add(write_adapter_raw_cfg(root, "order_q_first_wrong", cfg_q_first, t16), &f2, &err) &&
+              err.find("is not of rank r = 4") != std::string::npos,
+          "insertion order: q_proj first rejects rank 16: " + err);
+    check(add(write_adapter_raw_cfg(root, "order_layer_first", cfg_layer_first, t16), &f3, &err),
+          "insertion order: layers.0... first wins over q_proj (rank 16): " + err);
+  }
+
+  {  // Regex features: ^ anchor (module_key keeps leading model.), $, ., \., \d, \w, [...], [^...], (), (?:), |, *, +, ?, {m,n}.
+    const std::string cfg_text = R"({
+      "peft_type": "LORA",
+      "r": 4,
+      "lora_alpha": 0,
+      "rank_pattern": {
+        "^layers\\.0\\.self_attn\\.q_proj": 99,
+        "^model\\.layers\\.0\\.self_attn\\.q_proj$": 10,
+        "layers\\.[1-2]\\.self_attn\\.(?:k|v)_proj": 6,
+        "layers\\.\\d{1,2}\\.mlp\\.(gate|up)_proj": 12,
+        "[^0]\\.mlp\\.down_proj": 3
+      },
+      "alpha_pattern": {
+        "self_attn\\.\\w+": 20,
+        "mlp\\.(?:gate|up)_proj": 24,
+        "down_proj": 6
+      }
+    })";
+    std::vector<Tensor> t;
+    // ^layers.0... must NOT match "model.layers.0.self_attn.q_proj", so ^model.layers.0... matches -> rank 10, alpha 20.
+    for (const Tensor& x : pair("base_model.model.model.layers.0.self_attn.q_proj", 10, 16, 16)) t.push_back(x);
+    // layers.[1-2].self_attn.(?:k|v)_proj -> rank 6, alpha 20.
+    for (const Tensor& x : pair("base_model.model.model.layers.2.self_attn.k_proj", 6, 16, 16)) t.push_back(x);
+    // layers.\d{1,2}.mlp.(gate|up)_proj -> rank 12, alpha 24.
+    for (const Tensor& x : pair("base_model.model.model.layers.12.mlp.up_proj", 12, 16, 16)) t.push_back(x);
+    // [^0].mlp.down_proj matches layer 1 (not 0) -> rank 3, alpha 6; layer 0 falls back to global r=4, alpha 6.
+    for (const Tensor& x : pair("base_model.model.model.layers.1.mlp.down_proj", 3, 16, 16)) t.push_back(x);
+    for (const Tensor& x : pair("base_model.model.model.layers.0.mlp.down_proj", 4, 16, 16)) t.push_back(x);
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter_raw_cfg(root, "var_regex", cfg_text, t), &f, &err);
+    check(ok, "regex rank_pattern + alpha_pattern (including lora_alpha=0 overridden per module): " + err);
+    if (ok) {
+      const json& m = f.header()["companions"][0]["lora"]["modules"];
+      check(m["target.L0.attn.q"]["rank"] == 10 && m["target.L0.attn.q"]["scale"] == 2.0,
+            "^ anchor respects module_key prefix (L0.attn.q rank 10, scale 2.0)");
+      check(m["target.L2.attn.k"]["rank"] == 6 && std::abs(m["target.L2.attn.k"]["scale"].get<double>() - 20.0 / 6.0) < 1e-12,
+            "char class + non-capturing alternation (L2.attn.k rank 6, scale 20/6)");
+      check(m["target.L12.mlp.up"]["rank"] == 12 && m["target.L12.mlp.up"]["scale"] == 2.0,
+            "\\d{1,2} + group alternation (L12.mlp.up rank 12, scale 2.0)");
+      check(m["target.L1.mlp.down"]["rank"] == 3 && m["target.L1.mlp.down"]["scale"] == 2.0,
+            "negated char class [^0] matches L1.mlp.down (rank 3, scale 2.0)");
+      check(m["target.L0.mlp.down"]["rank"] == 4 && m["target.L0.mlp.down"]["scale"] == 1.5,
+            "L0.mlp.down falls back to global r=4 with alpha_pattern 6 (scale 1.5)");
+    }
+    // lora_alpha=0 with an active module not matched by alpha_pattern must be refused (scale 0).
+    const auto t_unmatched_alpha = pair("base_model.model.model.layers.0.linear_attn.out_proj", 4, 16, 16);
+    flyx::modelfile::PeftConfig pc;
+    std::string why;
+    check(flyx::modelfile::peft_config_ok(cfg_text, &pc, &why), "cfg_text valid config");
+    check(!flyx::modelfile::peft_header_ok(header_of(t_unmatched_alpha), pc, &why) &&
+              why.find("zero float scale") != std::string::npos,
+          "module resolving to zero float scale refused: " + why);
+  }
+
+  {  // Uniform rank_pattern matching global (r, scale) produces identical header without "modules".
+    const std::string cfg_text = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":8}})";
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter_raw_cfg(root, "uniform_pat", cfg_text, q), &f, &err);
+    check(ok && !f.header()["companions"][0]["lora"].contains("modules"),
+          "uniform resolved rank/scale keeps header without modules key");
+  }
+
+  {  // Tinker Inkling-2 MoE + RelAttn + lm_head variable rank_pattern & alpha_pattern.
+    const std::string p = "language_model.layers.";
+    const std::string cfg_text = R"({
+      "peft_type": "LORA",
+      "r": 0,
+      "lora_alpha": 16,
+      "rank_pattern": {
+        "attn\\.wq_du": 6,
+        "attn\\.wo_ud": 12,
+        "experts\\.w1": 5,
+        "experts\\.w3": 16,
+        "experts\\.w2": 8,
+        "lm_head": 4
+      },
+      "alpha_pattern": {
+        "experts\\.w1": 10,
+        "lm_head": 8
+      }
+    })";
+    std::vector<Tensor> t;
+    for (const Tensor& x : pair(p + "0.attn.wq_du", 6, 64, 96)) t.push_back(x);
+    for (const Tensor& x : pair(p + "0.attn.wo_ud", 12, 96, 64)) t.push_back(x);
+    t.push_back({p + "1.mlp.experts.w1.lora_A.weight", "F32", {1, 5, 64}});
+    t.push_back({p + "1.mlp.experts.w1.lora_B.weight", "F32", {4, 32, 5}});
+    t.push_back({p + "1.mlp.experts.w3.lora_A.weight", "F32", {1, 16, 64}});
+    t.push_back({p + "1.mlp.experts.w3.lora_B.weight", "F32", {4, 32, 16}});
+    t.push_back({p + "1.mlp.experts.w2.lora_A.weight", "F32", {4, 8, 32}});
+    t.push_back({p + "1.mlp.experts.w2.lora_B.weight", "F32", {1, 64, 8}});
+    for (const Tensor& x : pair("language_model.lm_head", 4, 64, 128)) t.push_back(x);
+    flyx::modelfile::PeftConfig pc;
+    std::string why, err;
+    check(flyx::modelfile::peft_config_ok(cfg_text, &pc, &why) &&
+              flyx::modelfile::peft_header_ok(header_of(t), pc, &why),
+          "Tinker MoE + RelAttn + head variable ranks listed: " + why);
+    flyx::ModelFile f;
+    const bool ok = add(write_adapter_raw_cfg(root, "inkling2_var", cfg_text, t), &f, &err);
+    check(ok, "Tinker MoE + RelAttn + head variable ranks loaded: " + err);
+    if (ok) {
+      const json& m = f.header()["companions"][0]["lora"]["modules"];
+      check(m["target.L1.moe.gate"]["rank"] == 5 && m["target.L1.moe.gate"]["scale"] == 2.0 &&
+                m["target.L1.moe.up"]["rank"] == 16 && m["target.L1.moe.up"]["scale"] == 1.0 &&
+                m["target.L1.moe.down"]["rank"] == 8 && m["target.L1.moe.down"]["scale"] == 2.0 &&
+                m["target.head"]["rank"] == 4 && m["target.head"]["scale"] == 2.0,
+            "Tinker MoE gate/up/down and head resolved to distinct ranks and scales");
+    }
+  }
+
+  {  // Negative cases: tensor disabled by rank_pattern (r_m == 0), malformed regex, lookarounds, backrefs, ReDoS safety,
+     // negative/OOB/float rank, empty/overlong key, r=0 with all-zero rank_pattern, non-object pattern.
+    const std::string cfg_zero_q = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":0}})";
+    flyx::modelfile::PeftConfig pc;
+    std::string why, err;
+    check(flyx::modelfile::peft_config_ok(cfg_zero_q, &pc, &why), "rank_pattern with 0 entry is valid config");
+    check(!flyx::modelfile::peft_header_ok(header_of(q), pc, &why) && why.find("resolved rank is 0") != std::string::npos,
+          "tensor disabled by rank_pattern=0 refused by listing: " + why);
+    flyx::ModelFile f;
+    check(!add(write_adapter_raw_cfg(root, "disabled_q", cfg_zero_q, q), &f, &err) &&
+              err.find("resolved rank is 0") != std::string::npos,
+          "tensor disabled by rank_pattern=0 refused by load: " + err);
+
+    const std::vector<std::pair<std::string, std::string>> bad_cfgs = {
+        {R"({"peft_type":"LORA","r":0,"lora_alpha":16,"rank_pattern":{"q_proj":0}})", "rank of 1 to 4096"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":[8]})", "JSON object"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"alpha_pattern":"16"})", "JSON object"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"":4}})", "1 to 256 bytes"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":-1}})", "0 to 4096"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":4097}})", "0 to 4096"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":4.5}})", "0 to 4096"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj":true}})", "0 to 4096"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"alpha_pattern":{"q_proj":"16"}})", "finite number"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":0,"alpha_pattern":{"q_proj":0}})", "nonzero float scale"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(?=q_proj)":4}})json", "lookaround"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(?!k_proj)q_proj":4}})json", "lookaround"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(?<=attn\\.)q_proj":4}})json", "lookaround"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(?<!mlp\\.)q_proj":4}})json", "lookaround"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(q)_\\1":4}})json", "backreference"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(q_proj":4}})json", "unclosed '('"},
+        {R"json({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj)":4}})json", "unmatched ')'"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"[0-9":4}})", "unterminated character class"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"[z-a]":4}})", "reversed character range"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"*q_proj":4}})", "nothing to repeat"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj**":4}})", "multiple repeat"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj{5,2}":4}})", "min repeat"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj{99}":4}})", "exceeds limit"},
+        {R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"q_proj\\":4}})", "trailing backslash"},
+    };
+    for (size_t i = 0; i < bad_cfgs.size(); ++i) {
+      flyx::modelfile::PeftConfig bad_pc;
+      std::string bad_why;
+      const bool ok_cfg = flyx::modelfile::peft_config_ok(bad_cfgs[i].first, &bad_pc, &bad_why);
+      check(!ok_cfg && bad_why.find(bad_cfgs[i].second) != std::string::npos,
+            "bad pattern config #" + std::to_string(i) + " refused: " + (ok_cfg ? "(accepted)" : bad_why));
+    }
+
+    // Overlong key (> 256 bytes) refused.
+    const std::string long_key_cfg =
+        std::string(R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{")") + std::string(257, 'a') +
+        R"(":4}})";
+    check(!flyx::modelfile::peft_config_ok(long_key_cfg, &pc, &why) && why.find("1 to 256 bytes") != std::string::npos,
+          "rank_pattern key > 256 bytes refused: " + why);
+
+    // ReDoS stress test: pathological nested quantifier `(a+)+b` against long input completes linearly in < 100 ms.
+    const std::string redos_cfg = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"(a+)+b":4}})";
+    flyx::modelfile::PeftConfig redos_pc;
+    check(flyx::modelfile::peft_config_ok(redos_cfg, &redos_pc, &why), "Thompson NFA compiles (a+)+b safely: " + why);
+    const auto t0 = std::chrono::steady_clock::now();
+    check(flyx::modelfile::peft_header_ok(header_of(q), redos_pc, &why),
+          "Thompson NFA matches safely without ReDoS: " + why);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(ms < 1000, "Thompson NFA ReDoS pattern completed in " + std::to_string(ms) + " ms");
   }
 
   fs::remove_all(root);

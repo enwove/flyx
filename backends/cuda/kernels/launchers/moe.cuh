@@ -39,12 +39,14 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
 // A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora; ops/moe/ref.h moe_lora_gate_up and
 // moe_lora_down), on the (row, expert) pairs p = r top_k + k of `ids` (expert ids [rows][top_k], not a mapped layer's
 // slots), each output's sum in one thread in the order the reference takes, whatever the rows: a row's bits alone.
-// moe_lora_gate_up: gate's and up's second products in one launch, y[p][n] += sum_j (scale u[r][j]) b_gate[ids[p]][n][j]
-// and y[p][N + n] += sum_j (scale u[r][rank + j]) b_up[ids[p]][n][j] for n < N (the MoE layer's gate|up rows, y
-// [pairs][2 N]), b [E, N, rank] bf16, u the rows' first products, gate's then up's (their a's: lora_down_round), scale
-// on u first (one float32 product).
-void moe_lora_gate_up(const float* u, int ldu, const int* ids, int rows, int top_k, const bf16* b_gate,
-                      const bf16* b_up, int N, int rank, float scale, float* y, int ldy, cudaStream_t st);
+// moe_lora_gate_up: gate's and up's second products in one launch, y[p][n] += sum_j (scale_gate u[r][j])
+// b_gate[ids[p]][n][j] (for rank_gate > 0) and y[p][N + n] += sum_j (scale_up u[r][rank_gate + j]) b_up[ids[p]][n][j]
+// (for rank_up > 0) for n < N (the MoE layer's gate|up rows, y [pairs][2 N]), b [E, N, rank] bf16, u the rows' first
+// products (gate's rank_gate columns then up's rank_up columns), scale on u first (one float32 product); either half
+// with rank 0 is skipped (its b pointer may be null).
+void moe_lora_gate_up(const float* u, int ldu, const int* ids, int rows, int top_k, const bf16* b_gate, int rank_gate,
+                      float scale_gate, const bf16* b_up, int rank_up, float scale_up, int N, float* y, int ldy,
+                      cudaStream_t st);
 // moe_lora_down: down's first product weighted by the routing, v[r][j] = sum_k ew[r][k] (a[ids[p]][j] . x[p]) with
 // a [E, rank, K] bf16 and x the pairs' activations [rows top_k][ldx], K a multiple of 8 (a block a (row, j), a warp a
 // pair: its lanes' sums over their 8 values at a time in order, then warp_sum; the pairs in k's order).  Its second
