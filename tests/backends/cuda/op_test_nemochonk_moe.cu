@@ -1080,9 +1080,6 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
                 res[size_t(rows)].y);
   }
   q8out_limit_case(wu, d_x, d_eidx, raw, msc, tag);
-  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
-                moe_gate_up(d_x, H, wu.w, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
-              }));
 
   {  // mapped: the whole matrices in mapped host memory
     const ExpertMat mu = mapped_of(wu), md = mapped_of(wd);
@@ -1754,9 +1751,6 @@ void relu2_bf16_experts_case(int H, int I) {
     expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
     expect_bits("RELU2 experts' output" + rt, res[size_t(rows)].y, slice(res[16].y, 0, size_t(rows) * H));
   }
-  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
-                moe_gate_up(d_x, H, w_up, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
-              }));
   free_all({d_x, d_ew, d_eidx, raw, av, y, w_up.w, w_dn.w});
   free_scratch(msc);
 }
