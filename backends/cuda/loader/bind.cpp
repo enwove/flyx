@@ -463,12 +463,14 @@ Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve)
 LayerNormW layer_norm(WeightLoader& L, const flyx_vnorm& n) { return {L.vec(n.w), L.vec(n.b), float(n.eps)}; }
 
 // A DSA indexer's head weights (index_w [heads][hidden]): a float matrix's exact values (linear_f32's RoundWeight),
-// read on float32 inputs as the reference reads them; another format as a GEMM's weight.
+// read on float32 inputs in passes of every length as the reference reads them (f32_inputs); another format as a
+// GEMM's weight.
 Lin dsa_head_weights(WeightLoader& L, int w) {
   const int dt = L.t(w)->dtype;
   if (dt != FLYX_DT_F32 && dt != FLYX_DT_BF16 && dt != FLYX_DT_F16) return L.lin(w);
   Lin l;
   l.round = L.round_weight(w, nullptr);
+  l.f32_inputs = true;
   return l;
 }
 

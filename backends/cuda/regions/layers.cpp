@@ -852,12 +852,12 @@ SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float*
   return ix;
 }
 
-// A DSA indexer's inputs (ABI 142, backend_abi.h) for R rows from the block's normed input x_n (a body's x; else x's
+// A DSA indexer's inputs (backend_abi.h) for R rows from the block's normed input x_n (a body's x; else x's
 // norm, here in float32 into h, a prefill pass's qbuf, free until attn_prep): its query heads index_q(LayerNorm(x_n;
 // index_q_in)) (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its
 // head weights index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's
-// rows).  A float index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in
-// longer passes (gemm()'s rule for exact weights; FLYX_ACT_F32 on index_w asks for float32 inputs).
+// rows).  A float index_w takes float32 inputs in passes of every length (dsa_head_weights: f32_inputs, gemm()'s
+// rule).
 void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
   const Launch& L = rv.L;
   const int H = a.hidden, Q = a.index_heads, width = (Q + 1) * a.index_dim;
@@ -868,10 +868,7 @@ void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
   }
   layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st, &L);
   gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
-  float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
-  if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);
-  else if (R <= FLYX_MAX_ROWS || L.round_rows) linear_f32(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st, &L);
-  else linear_f32_pass(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st);
+  gemm(xn, H, a.index_w, Q, H, rv.b.index_proj + size_t(Q) * a.index_dim, width, R, false, L);
 }
 
 // A DSA attention of an MTP draft step, its row at P->position + pos_offset, from the session's own rows (w_in's in

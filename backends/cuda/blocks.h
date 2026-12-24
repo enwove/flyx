@@ -32,8 +32,8 @@ struct Lin {
   float* rs = nullptr;
   // Control projections use these exact values with float32 inputs in rounds. Larger prefill passes use w.
   RoundWeight round{};
-  // FLYX_ACT_F32 (an F32 or BF16 weight): round's values on float32 inputs in passes of every length too, never w's
-  // bf16 GEMM (gemm: linear_f32_pass past 16 rows).
+  // FLYX_ACT_F32 (an F32 or BF16 weight) and a DSA indexer's float head weights (dsa_head_weights): round's values on
+  // float32 inputs in passes of every length too, never w's bf16 GEMM (gemm: linear_f32_pass past 16 rows).
   bool f32_inputs = false;
   std::vector<BlockMat> blk{};
   bool packed() const { return !blk.empty(); }
