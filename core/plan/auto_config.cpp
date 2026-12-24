@@ -31,12 +31,17 @@ constexpr PrecisionRecord kRecords[] = {
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
 // with the Q4_K_M drafter on an RTX 5080 3.28 to 3.57 a round; INT4-Q4_K with its own drafter: RTX 3090 3.68, RTX 4090
 // 5.06, RTX 5090 4.06; NVFP4 on the RTX 5090 3.90.  Qwen4-35B-A3B NVFP4 with its MTP layer and the Q8_0 DFlash2 drafter
-// on an RTX 5090: the two 3.99 and 4.06, DFlash2 alone 3.84 to 3.99, the MTP layer alone 3.79.
+// on an RTX 5090: the two 3.99 and 4.06, DFlash2 alone 3.84 to 3.99, the MTP layer alone 3.79.  Qwen3.8-27B
+// NVFP4-MTP-N4_0 with its MTP layer and the Q8_0 DFlash2 drafter on an RTX 5090, at both levels: the two 4.60 to 5.62,
+// DFlash2 alone 4.82 to 5.44, the MTP layer alone 4.65 to 5.11.
 constexpr DraftRecord kDraftRecords[] = {
     {{"muse-glimmer", 6656}, "dflash2", 3.28, "code"},
     {{"qwen4exp", 2048}, "mtp+dflash2", 3.99, "code"},
     {{"qwen4exp", 2048}, "dflash2", 3.84, "code"},
     {{"qwen4exp", 2048}, "mtp", 3.79, "code"},
+    {{"qwen35", 5120}, "mtp+dflash2", 4.60, "code"},
+    {{"qwen35", 5120}, "dflash2", 4.82, "code"},
+    {{"qwen35", 5120}, "mtp", 4.65, "code"},
 };
 
 std::string kv_name(const KvSetup& kv) {
@@ -238,6 +243,9 @@ bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const LoadSetup &l = options_[later.option].setup, &b = options_[best.option].setup;
   if (l.block_drafters != b.block_drafters || l.mtp_layer != b.mtp_layer)
     return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
+  // Past a setup that holds everything without the block drafters, the lossier caches are opened for their room alone:
+  // one that leaves them out too is not taken for its rounds.
+  if (!l.block_drafters && holds_all(best.quote)) return false;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
   return ms > 0 && ms < least * (1 - kFasterRound);
 }

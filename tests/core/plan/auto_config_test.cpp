@@ -529,6 +529,18 @@ void test_block_drafters() {
           "short of room with them beside a measured MTP layer: a lossier setup holds them, their rounds pay there");
   }
   {
+    // The same, their rounds not paying there either: NVFP4 was opened for their room alone, and without them it is
+    // not taken over FP8 without them, which holds everything, however fast its rounds are quoted.
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 7, 9, true)}, {nvfp4_mtp, quote(kFull, 6, 7, true)}}) == fp8_mtp &&
+              s.opened() == 5 && s.chosen() &&
+              s.reason().starts_with("FP8 K/V, no block drafter (262144 tokens, 8.0 ms a round at the start, 9.0 at "
+                                     "the end), block drafters left out: with them 800 MiB more"),
+          "short of room with them beside a measured MTP layer, a lossier setup holding them but their rounds not "
+          "paying there: without them the setup before, opened again, NVFP4 quoted faster");
+  }
+  {
     // The same caches without them do not load: with them they stand, and holding everything as the best so far they
     // end the search as a setup weighed so would, though a lossier one would pay.
     SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {3.84, 3.79, 0, true});
@@ -888,6 +900,71 @@ void test_mtp_layer() {
           "the block drafters alone holding a context 2.7% shorter, their rounds paying: kept, opened again");
   }
   {
+    // Qwen3.8-27B's records: the two never opened (4.60 against DFlash2's 4.82 alone), and DFlash2 alone, 3.7% more
+    // tokens a round than the MTP layer's alone, stays only where its rounds are quoted more than 1.28% cheaper.
+    const DraftTokens qwen38{4.60, 4.65, 4.82, true};
+    SetupSearch dearer = search(qwen38);
+    check(walk(dearer, {{alone, quote(kFull, 12.6, 18.2, true)}, {mtp, quote(kFull, 11.4, 17.0, true)}}) == mtp &&
+              dearer.opened() == 2 && dearer.chosen() &&
+              dearer.reason().find("block drafters left out: they cost the model nothing, 4.82 tokens a round in 15.4 "
+                                   "ms against 4.65 in 14.2") != std::string::npos,
+          "the RTX 5090's quotes at 256K, DFlash2's round 8.5% dearer: the MTP layer alone");
+    SetupSearch cheaper = search(qwen38);
+    check(walk(cheaper, {{alone, quote(kFull, 11.4, 16.4, true)}, {mtp, quote(kFull, 11.4, 17.0, true)}}) == alone &&
+              cheaper.opened() == 3 && cheaper.chosen() &&
+              cheaper.reason().find("block drafters kept: they cost the model nothing, 4.82 tokens a round in 13.9 ms "
+                                    "against 4.65 in 14.2") != std::string::npos,
+          "DFlash2's round quoted 2.1% cheaper: kept, opened again");
+  }
+  {
+    // The same model with its own records, the K/V format left open: an RTX 5090's quotes at 256K beside 5.5 GB taken
+    // by another program, where DFlash2 alone reads 242 MiB a round over the link where the context ends and the MTP
+    // layer alone holds everything.  NVFP4 (and at aggressive the copy) is opened for DFlash2's room, its rounds leave
+    // it out there too, and the load takes FP8 with the MTP layer alone, as without the drafter file, though NVFP4's
+    // rounds are quoted faster.
+    const ModelShape qwen38{"qwen35", 5120};
+    const KvSetup kv_copy{KvFormat::fp8, true};
+    const LoadSetup alone4{kNvfp4, false, true, false}, mtp4{kNvfp4, false, false},
+        alone_copy{kv_copy, false, true, false}, mtp_copy{kv_copy, false, false};
+    SetupQuote alone_split = quote(kFull, 12.6, 18.2, false, 0, 242 * kMiB);
+    SetupQuote mtp_split = quote(kFull, 11.4, 17.0, false);
+    alone_split.kv_on_gpu = 193600;
+    mtp_split.kv_on_gpu = 240976;
+    const std::string taken =
+        "FP8 K/V, no block drafter (262144 tokens, 11.4 ms a round at the start, 17.0 at the end), block drafters left "
+        "out: with them 242 MiB more read over the link a round where the context ends, 4.82 tokens a round in 15.4 ms "
+        "against 4.65 in 14.2; NVFP4 K/V, no block drafter: 262144 tokens, 11.4 ms a round at the start, 14.6 at the "
+        "end";
+    const std::string copy_quoted = "; FP8 K/V in host memory read through a 2-bit copy, no block drafter: 262144 "
+                                    "tokens, 240976 of them on the GPU, 11.4 ms a round at the start, 17.0 at the end";
+    for (const AutoLevel level : {AutoLevel::kDefault, AutoLevel::kAggressive}) {
+      SetupFacts own = facts(level);
+      own.model = qwen38;
+      own.block_drafters_offered = true;
+      own.mtp_layer_offered = true;
+      SetupSearch s(load_setups(own), own.ctx, offered_draft_tokens(qwen38, "mtp+dflash2", "mtp", "dflash2"));
+      const bool aggressive = level == AutoLevel::kAggressive;
+      check(walk(s, {{alone, quote(kFull, 12.6, 18.2, false, 0, 242 * kMiB)},
+                     {mtp, quote(kFull, 11.4, 17.0, true)},
+                     {alone4, quote(kFull, 12.5, 16.1, true)},
+                     {mtp4, quote(kFull, 11.4, 14.6, true)},
+                     {alone_copy, alone_split},
+                     {mtp_copy, mtp_split}}) == mtp &&
+                s.opened() == (aggressive ? 7 : 5) && s.chosen() &&
+                s.reason() == taken + (aggressive ? copy_quoted : ""),
+            std::string("Qwen3.8-27B's records at ") + auto_level_name(level) +
+                ", DFlash2 short of room in FP8 and left out by its rounds in the lossier caches: FP8 with the MTP "
+                "layer alone, opened again");
+      SetupFacts plain = facts(level);
+      plain.model = qwen38;
+      SetupSearch without(load_setups(plain), plain.ctx);
+      check(walk(without, {{{kFp8}, quote(kFull, 11.4, 17.0, true)}, {{kNvfp4}, quote(kFull, 11.4, 14.6, true)}}) ==
+                    LoadSetup{kFp8} &&
+                without.opened() == 1 && without.chosen(),
+            std::string("Qwen3.8-27B at ") + auto_level_name(level) + " without the drafter file: FP8, one open");
+    }
+  }
+  {
     // The engine's models through that walk (SetupModels): each setup opened swaps in the model with its drafters, the
     // others wait in their places, and the load ends holding the block drafters alone (it logs the MTP layer left out).
     using Models = SetupModels<std::unique_ptr<std::string>>;
@@ -921,7 +998,7 @@ void test_mtp_layer() {
 // A load's rounds from the records: the MTP layer's kept wherever they were measured, and whether the model drafts with
 // it without the block drafters, its rounds measured or not.
 void test_offered_draft_tokens() {
-  const ModelShape qwen4{"qwen4exp", 2048}, muse{"muse-glimmer", 6656}, qwen38{"qwen35", 5120};
+  const ModelShape qwen4{"qwen4exp", 2048}, muse{"muse-glimmer", 6656}, qwen38{"qwen35", 5120}, qwen35{"qwen35", 2560};
   const auto same = [](DraftTokens t, double with, double without, double alone, bool mtp_layer) {
     return t.with == with && t.without == without && t.alone == alone && t.mtp_layer == mtp_layer;
   };
@@ -931,8 +1008,11 @@ void test_offered_draft_tokens() {
         "Qwen4-35B-A3B with a drafter not measured on it: the MTP layer's rounds all the same");
   check(same(offered_draft_tokens(muse, "dflash2", "", "dflash2"), 3.28, 1, 0, false),
         "Muse Glimmer with DFlash2: no MTP layer, a token a round without it");
-  check(same(offered_draft_tokens(qwen38, "mtp+dflash2", "mtp", "dflash2"), 0, 1, 0, true),
-        "Qwen3.8 with DFlash2: an MTP layer whose rounds were not measured drafts all the same");
+  check(same(offered_draft_tokens(qwen38, "mtp+dflash2", "mtp", "dflash2"), 4.60, 4.65, 4.82, true),
+        "Qwen3.8-27B with DFlash2, and Qwen3.5-27B, of the same shape: the rounds of the two, of the MTP layer alone "
+        "and of DFlash2 alone");
+  check(same(offered_draft_tokens(qwen35, "mtp+dflash2", "mtp", "dflash2"), 0, 1, 0, true),
+        "a narrower Qwen3.5 with DFlash2: an MTP layer whose rounds were not measured drafts all the same");
   const std::vector<DraftRecord> with_both = {{kModel, "mtp+dflash2", 4.2, "code"}};
   check(same(offered_draft_tokens(kModel, "mtp+dflash2", "mtp", "dflash2", with_both), 0, 1, 0, true),
         "the rounds with them measured, the MTP layer's not: nothing to weigh them against");
