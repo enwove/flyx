@@ -574,7 +574,12 @@ bool UnifiedExecutionLoop::learn_expert_moves() {
   for (int more = 1; more > 0;) {
     uint32_t n = 0;
     more = api->expert_cache_moves(ctx_.bmodel, moves.data(), uint32_t(moves.size()), &n);
-    if (more < 0 || (n == 0 && more > 0)) break;  // (what the device holds stays the backend's to say: names only)
+    if (more < 0) {
+      // What the rounds moved past the moves read is unknown: the bound state is forgotten, so the next layout is
+      // published whole (one planned on names the device no longer holds stays correct: the backend moves them back).
+      ctx_.allocator->invalidate();
+      return true;
+    }
     any |= ctx_.allocator->exchange_residents(moves.data(), n);
   }
   return any;
