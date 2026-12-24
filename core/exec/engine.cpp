@@ -2460,12 +2460,15 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     resident.insert(load.placement.dual_copy_keys.begin(), load.placement.dual_copy_keys.end());
     resident.insert(load.placement.single_copy_keys.begin(), load.placement.single_copy_keys.end());
   }
+  const double solve_at = os::now_ms();
   plan::UnifiedPlan decode = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-  plan::UnifiedPlan other;
-  if (weights_on_disk) {
-    other = choose_load_draft_layout(request, &decode);
-    work->draft_share = draft_share_.load();
-  }
+  layout_solve_ms_ = os::now_ms() - solve_at;
+  // The drafters' layouts are weighed where the load decides where the weights go and again once they lie there: the
+  // backend says which dense layers the CPU runs only of weights it holds (refresh_cold_layer_caps), and a layout
+  // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
+  plan::UnifiedPlan other = choose_load_draft_layout(request, &decode);
+  work->draft_share = draft_share_.load();
+  work->round_width = layout_round_width(work->draft_share);
   if (decode.ok || !weights_on_disk) steady_decode_budgets_ = request.state.budgets;
   bump_decode_state_epoch();
   if (decode.ok) {
@@ -2484,30 +2487,40 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   return decode;
 }
 
-plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& held_request, plan::UnifiedPlan* decode) {
+plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& request, plan::UnifiedPlan* decode) {
+  draft_layouts_apart_ = false;
   if (!decode->ok || !has_drafter()) return {};
-  plan::PlanRequest request = held_request;
-  request.work.draft_share = 0.0;
-  plan::UnifiedPlan other = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-  if (!other.ok || other.layout_hash == decode->layout_hash) return {};
-  draft_layouts_apart_ = true;
-  DraftLayout& held = draft_layouts_[1];
-  DraftLayout& in_host = draft_layouts_[0];
-  held.prices = price_layout_rounds(*decode, *decode->manifest, /*context=*/64);
-  in_host.prices = price_layout_rounds(other, *other.manifest, /*context=*/64);
-  held.move_ms = plan::layout_move_ms(*decode, other, hardware_speeds_);
-  in_host.move_ms = plan::layout_move_ms(other, *decode, hardware_speeds_);
-  const double held_rate = layout_rate(held.prices.ms), read_rate = layout_rate(in_host.prices.ms);
-  if (read_rate > held_rate) {
-    draft_share_ = 0.0;
+  const int here = request.work.draft_share > 0.0 ? 1 : 0;
+  plan::PlanRequest there = request;
+  there.work.draft_share = double(1 - here);
+  there.work.round_width = layout_round_width(there.work.draft_share);
+  plan::UnifiedPlan other = unified_planner_.solve_decode_layout(there, /*post_ctx=*/1);
+  if (!other.ok) return {};
+  // Where the held one keeps on the device all the other keeps there, it serves every round as well or better: one.
+  const plan::UnifiedPlan& held_plan = here ? *decode : other;
+  const plan::UnifiedPlan& in_host_plan = here ? other : *decode;
+  int best = 1;
+  if (!plan::holds_all_of(held_plan, in_host_plan)) {
+    draft_layouts_apart_ = true;
+    DraftLayout& held = draft_layouts_[1];
+    DraftLayout& in_host = draft_layouts_[0];
+    held.prices = price_layout_rounds(held_plan, *held_plan.manifest, /*context=*/64);
+    in_host.prices = price_layout_rounds(in_host_plan, *in_host_plan.manifest, /*context=*/64);
+    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_);
+    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_);
+    const double held_rate = layout_rate(held.prices.ms), read_rate = layout_rate(in_host.prices.ms);
+    best = read_rate > held_rate ? 0 : 1;
+    if (opt_.verbose)
+      log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a "
+                "session starts from), a move %.1f / %.1f ms: decoding with them %s",
+                1000.0 * held_rate, 1000.0 * read_rate, held.move_ms, in_host.move_ms,
+                best ? "held" : "in host memory");
+  }
+  if (best != here) {
+    draft_share_ = double(best);
     std::swap(*decode, other);
   }
-  if (opt_.verbose)
-    log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a session "
-              "starts from), a move %.1f / %.1f ms: decoding with them %s",
-              1000.0 * held_rate, 1000.0 * read_rate, held.move_ms, in_host.move_ms,
-              draft_share_ > 0.0 ? "held" : "in host memory");
-  return other;
+  return draft_layouts_apart_ ? other : plan::UnifiedPlan{};
 }
 
 bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err) {
@@ -2677,9 +2690,7 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
   plan::UnifiedPlan decode;
   plan::WorkBatch work;
   if (hardware_speeds_.valid()) {
-    const double t_solve0 = os::now_ms();
     decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
-    layout_solve_ms_ = os::now_ms() - t_solve0;
     if (opt_.verbose) log_load_decode_layout(decode, work);
   } else {
     steady_decode_budgets_.reset();
@@ -3447,7 +3458,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  wb.round_width = decode_shape_.round_width;
+  wb.draft_share = draft_share_.load();
+  wb.round_width = layout_round_width(wb.draft_share);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
   wb.is_decode_round = is_decode_round;
   wb.kv_format = opt_.kv_format();
@@ -3455,11 +3467,10 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
-  wb.draft_share = draft_share_.load();
   wb.context_kept_rows = context_kept_rows_;
   // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
   for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
-    if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, wb.round_width);
+    if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.round_width);
   wb.expert_group_size = default_expert_group_size();
   wb.allow_host_compute = placement_.allow_host_compute;
   wb.force_host_compute = placement_.force_host_compute;

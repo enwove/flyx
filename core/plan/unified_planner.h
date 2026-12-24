@@ -340,6 +340,11 @@ inline constexpr double kLayoutGraphRecaptureMs = 25.0;
 // graphs' recapture.  Both carry their manifests.
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds);
 
+// Whether decode layout `a` serves every round at least as well as `b` by where it keeps the weights: each weight `b`
+// keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
+// as `b` does (the cold experts split alike).  The rows each was solved for aside.  Both carry their manifests.
+bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
+
 // Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
   int added_experts = 0;

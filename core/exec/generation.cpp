@@ -841,9 +841,11 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
   }
+  // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
+  // its own round starts on the device as the launch returns, the capture done.
   const bool captured_graph = graph_captures() != captures_before;
-  if (captured_graph) read_ms_ = 0;  // capture stalled this launch: neither the in-flight round nor this one is timed
-  launch_ms_[in_flight_] = alone_ && !batched_ && !captured_graph ? launching : kUntimed;
+  if (captured_graph && in_flight_ > 0) read_ms_ = 0;
+  launch_ms_[in_flight_] = alone_ && !batched_ ? (captured_graph ? os::now_ms() : launching) : kUntimed;
   launch_at_[in_flight_] = static_cast<int>(s_->tokens().size());
   launch_idle_[in_flight_] = in_flight_ == 0;
   launched_[in_flight_++] = round;
