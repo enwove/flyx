@@ -692,8 +692,10 @@ bool Generation::finish_prefill() {
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
     // prefill_ms (off the unified loop there is no resource plan to publish).
-    if (unified_active_ && result_.usage.reused_tokens < n_)
-      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, n_ - result_.usage.reused_tokens);
+    // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
+    const int new_rows = n_ - result_.usage.reused_tokens;
+    if (unified_active_ && new_rows > 0)
+      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
     if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;

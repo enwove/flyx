@@ -483,8 +483,9 @@ class Engine {
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
-  // A prompt's routes (is_decode false) also measure the share of experts its `prompt_rows` rows touched.
-  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int prompt_rows = 0);
+  // A prompt's routes (is_decode false) also measure the share of experts one pass of `pass_rows` rows touched, where
+  // the prompt ran as that one pass (0: no pass's touch is known).
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int pass_rows = 0);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   // The planner's caches of decode layouts and the one kept for a heat past its own (KeptDecodeRent), as tests read

@@ -3694,7 +3694,7 @@ void Engine::clear_active_decode_heat() {
   expert_heat_.clear_active_decode();
 }
 
-bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int prompt_rows) {
+bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int pass_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
   const double ingest_t0 = os::now_ms();
@@ -3718,7 +3718,7 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int prompt_rows
     }
     if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
-    if (!is_decode && prompt_rows > 0) prompt_touch_.observe(phys, prompt_rows, delta);
+    if (!is_decode && pass_rows > 0) prompt_touch_.observe(phys, pass_rows, delta);
     const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)
                                   : (mid_decode ? expert_heat_.observe_active_decode(phys, delta)
                                                 : expert_heat_.observe_decode(phys, delta));

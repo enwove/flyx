@@ -267,9 +267,10 @@ threads there leave the pass waiting on its copies.
 A pass touches fewer of a layer's cold experts than its rows taken as independent draws would (the share
 `WeightBlock::read_in_place_bytes` states, which reaches every expert of a large layer at a thousand rows): the rows of
 one prompt route alike. After each prompt the engine reads the router's hit counts (`router_hits`), and
-`PromptTouchTable` (`core/plan/prompt_touch.h`) keeps, per layer and per power of two of the prompt's rows, the share
-of that size's prompts that touched each expert (the last eight weigh alike). The engine's manifest builder bills a
-prompt step's expert uses at that share where a prompt of the step's size was measured (`price_measured_expert_touch`:
+`PromptTouchTable` (`core/plan/prompt_touch.h`) keeps, per layer and per power of two of a pass's rows, the share of
+that size's passes that touched each expert (the last eight weigh alike); a prompt that ran as one pass is such a pass,
+one that ran in several gives no pass's touch and is not kept. The engine's manifest builder bills a prompt step's
+expert uses at that share where a pass of the step's size was measured (`price_measured_expert_touch`:
 the use's bytes times the share of the group's experts, an expert none of them touched a byte; then the pass rate
 above), and at the model's share where none was: a fresh process, a size not seen yet, a step of more rows than one
 MoE slice. So a prompt kept on the decode layout (the stay-home plan) is quoted at the cold experts that pass reads in
