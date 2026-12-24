@@ -522,6 +522,7 @@ k_draft_select_finish(float* rough, int ld_rough, const uint32_t* part_keys, con
 
 // A row's pool keys and indices between k_draft_select_part and k_draft_select_finish (Scratch::q8).
 constexpr size_t kSelPartRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
+static_assert(kSelPartRowBytes == kSelectPoolRowBytes, "the pool a session's scratch holds a row (RowNeeds::select_q8)");
 
 void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
   // Only partition when all rows fit in one Scratch::q8 buffer so CUDA round graphs add at most 1 node and

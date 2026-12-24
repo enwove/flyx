@@ -675,6 +675,37 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       CK(cudaFree(d_a));
       CK(cudaFree(d_b2));
     }
+    {  // a block drafter's round scratch (RowNeeds::select_q8: FLYX_MAX_ROWS pools): a round's rows at once on the
+       // partitioned selector, each row's candidates and count those of the one-block selector (a scratch without
+       // the room)
+      constexpr int Vs = 151936, Rs = FLYX_MAX_ROWS;
+      seed("draft_select_cands round rows");
+      Scratch room{}, none{};
+      room.q8 = dev<int8_t>(size_t(Rs) * kSelectPoolRowBytes);
+      room.q8_round_cap = size_t(Rs) * kSelectPoolRowBytes;
+      Launch Lr = TL, Ln = TL;
+      Lr.scratch = &room;
+      Ln.scratch = &none;
+      const std::vector<float> scores = as_f32(randv(size_t(Rs) * Vs, 3.0));
+      float *d_r = up_raw(scores), *d_n = up_raw(scores);
+      bool ok = draft_select_rows(Lr, Vs, Rs) == Rs;
+      draft_select_cands(d_r, Vs, Vs, Rs, Lr);
+      draft_select_cands(d_n, Vs, Vs, Rs, Ln);
+      const auto ra = down_raw(d_r, scores.size()), rn = down_raw(d_n, scores.size());
+      for (int r = 0; r < Rs; ++r) {
+        const int* ia = reinterpret_cast<const int*>(ra.data() + size_t(r) * Vs);
+        const int* ib = reinterpret_cast<const int*>(rn.data() + size_t(r) * Vs);
+        const int na = ia[2 * kDraftCandCap], nb = ib[2 * kDraftCandCap];
+        std::vector<int> ca(ia, ia + std::max(0, std::min(na, kDraftCandCap)));
+        std::vector<int> cb(ib, ib + std::max(0, std::min(nb, kDraftCandCap)));
+        std::sort(ca.begin(), ca.end());
+        std::sort(cb.begin(), cb.end());
+        ok = ok && na == nb && na >= kDraftCands && ca == cb;
+      }
+      std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "draft_select_cands: 16 rows partitioned == one block");
+      g_fail += !ok;
+      for (void* p : std::initializer_list<void*>{room.q8, d_r, d_n}) CK(cudaFree(p));
+    }
   }
 }
 

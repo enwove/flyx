@@ -56,6 +56,10 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 // over the GPU (the partitioned selector, which takes the rows the launch's scratch holds): `rows` where one launch
 // takes them all, or where no launch is partitioned.  Any split selects the same candidates for a row.
 int draft_select_rows(const Launch& L, int V, int rows);
+// A row's pool of candidates (4096 keys and as many indices) as the partitioned selector keeps it in the scratch's
+// 8-bit staging (Scratch::q8, q8_round_cap bytes of it) between its two kernels: a session whose block drafter picks
+// a round's rows at once holds FLYX_MAX_ROWS of them (RowNeeds::select_q8).
+constexpr size_t kSelectPoolRowBytes = size_t(4096) * (sizeof(uint32_t) + sizeof(int));
 // draft_pick from rough scores already in `rough` (rows x ld, ld >= max(V, kDraftPickFloats)): the `want` best of
 // each row's V (and their ties, up to kDraftCandCap; want <= kDraftCands) scored exactly with the bf16 rows of W
 // [V, K] against x, then their top k (draft_pick_topk).  EAGLE-4's candidate head, its rough scores low-rank.

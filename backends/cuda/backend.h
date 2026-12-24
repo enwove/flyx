@@ -638,6 +638,9 @@ struct RowNeeds {
   size_t round_q8 = 0;  // the 8-bit values a round's group launch stages at most (RelAttnBlock::in_group: its three
                         // inputs of FLYX_MAX_ROWS rows; a skeleton open asks it for every relative attention block,
                         // row_needs), which a round set's scratch holds (scratch_bytes)
+  // The bytes a block drafter's head pick keeps its rows' candidate pools in, in the same staging (FLYX_MAX_ROWS of
+  // kSelectPoolRowBytes): its rows' scans spread over the GPU (draft_select_cands' partitioned selector)
+  size_t select_q8 = 0;
   bool gdn_out_blocks = false;  // a gated delta net's output projection in GGML blocks, which a round asks of L2
                                 // ahead (gdn_layer; KernelOptions::gdn_ahead_blocks)
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
