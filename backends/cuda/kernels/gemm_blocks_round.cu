@@ -46,20 +46,28 @@ constexpr bool kRoundWindows[] = {
 
 // The rules a round on a GPU of table `tuning` follows: the first that matches the layer's type `dtype`, the round's
 // rows (1..16) and the layer's N columns, among this GPU's table's (or the one it inherits) or else the defaults
-// (variants/candidates.toml); `dp4a`: only the rules that run the dp4a kernel.
-const tables::BlocksRoundRule* round_rule(int tuning, int dtype, int N, int rows, bool dp4a = false) {
+// (variants/candidates.toml); a rule its table marks as its GPU's own (own = true) only where that table is `own`,
+// the GPU's own table (options.cuh's own_table: none where the GPU runs `tuning` as its architecture's); `dp4a`: only
+// the rules that run the dp4a kernel.
+const tables::BlocksRoundRule* round_rule(int tuning, int own, int dtype, int N, int rows, bool dp4a = false) {
   const int s = tables::rules_sku(tuning, tables::kFamilyBlocksRound);
   for (const tables::BlocksRoundRule& r : tables::kBlocksRound)
-    if (r.sku == s && (r.dtype == dtype || r.dtype < 0) && rows >= r.lo && rows <= r.hi && N > r.n_min &&
-        N <= r.n_max && (!dp4a || r.kernel == 0))
+    if (r.sku == s && (!r.own || own == s) && (r.dtype == dtype || r.dtype < 0) && rows >= r.lo && rows <= r.hi &&
+        N > r.n_min && N <= r.n_max && (!dp4a || r.kernel == 0))
       return &r;
   return nullptr;
 }
 
-const tables::BlocksRoundRule& default_round_rule(int tuning, int dtype, int N, int rows) {
-  if (const tables::BlocksRoundRule* r = round_rule(tuning, dtype, N, rows)) return *r;
+const tables::BlocksRoundRule& default_round_rule(int tuning, int own, int dtype, int N, int rows) {
+  if (const tables::BlocksRoundRule* r = round_rule(tuning, own, dtype, N, rows)) return *r;
   std::fprintf(stderr, "flyx-cuda: no blocks_round rule for %d rows (variants)\n", rows);
   std::abort();
+}
+
+// The rule a launch's GPU follows: its options' table's, and its own table's own rules.
+const tables::BlocksRoundRule& launch_round_rule(const Launch& L, int dtype, int N, int rows) {
+  const KernelOptions& o = opts(L);
+  return default_round_rule(o.tuning, own_table(o), dtype, N, rows);
 }
 
 // The launcher of a wide round's rows on a layer of this type (gemm_blocks_ops.h); nullptr for a type without one.
@@ -99,7 +107,7 @@ int stack_cfg(const BlockMat* W, int n, int rows, const Launch& L, RoundStackFn*
   }
   *launch = round_stack_ops(dtype, n);
   if (!*launch) return -1;
-  const tables::BlocksRoundRule& rule = default_round_rule(opts(L).tuning, W[0].dtype, W[0].rows, rows);
+  const tables::BlocksRoundRule& rule = launch_round_rule(L, W[0].dtype, W[0].rows, rows);
   return rule.kernel == 0 && !kRoundWindows[rule.cfg] ? rule.cfg : -1;
 }
 
@@ -112,14 +120,14 @@ void round_q8(int kernel, int cfg, const BlockMat& W, int K, float* y, int ldy, 
                          "K %% 32 == 0 (rows %d, K %d, configuration %d)\n", rows, K, cfg);
     std::abort();
   }
-  const int tuning = opts(L).tuning;
+  const int tuning = opts(L).tuning, own = own_table(opts(L));
   if (kernel < 0) {
-    const tables::BlocksRoundRule& rule = default_round_rule(tuning, W.dtype, W.rows, rows);
+    const tables::BlocksRoundRule& rule = default_round_rule(tuning, own, W.dtype, W.rows, rows);
     kernel = rule.kernel;
     if (cfg < 0) cfg = rule.cfg;
   }
   if (kernel == 0 && cfg < 0) {  // dp4a asked for, the rules a tensor-core kernel: the first dp4a rule that matches
-    if (const tables::BlocksRoundRule* r = round_rule(tuning, W.dtype, W.rows, rows, true)) {
+    if (const tables::BlocksRoundRule* r = round_rule(tuning, own, W.dtype, W.rows, rows, true)) {
       if (gemm_blocks_round_cfg_compiled(W.dtype, r->cfg)) cfg = r->cfg;
     }
     if (cfg < 0) {  // a compiled configuration that holds the round's rows
@@ -153,11 +161,11 @@ const BlocksRoundConfig kBlocksRoundConfigs[] = {
 };
 const int kBlocksRoundConfigCount = FLYX_BLOCKS_ROUND_COUNT;
 
-int gemm_blocks_round_default(int tuning, int dtype, int N, int rows) {
-  return default_round_rule(tuning, dtype, N, rows).cfg;
+int gemm_blocks_round_default(int tuning, int own, int dtype, int N, int rows) {
+  return default_round_rule(tuning, own, dtype, N, rows).cfg;
 }
-int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows) {
-  return default_round_rule(tuning, dtype, N, rows).kernel;
+int gemm_blocks_round_default_kernel(int tuning, int own, int dtype, int N, int rows) {
+  return default_round_rule(tuning, own, dtype, N, rows).kernel;
 }
 
 // The rows of a wide round one launch takes: KernelOptions::round_wide, 16 or kRoundWideRows.
@@ -311,7 +319,7 @@ bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, cons
   for (int i = 0; i < n; ++i) {
     // a run after the first that could share a launch with the one before (gemm_blocks_staged_runs): none
     if (!W[i].q8 || (i > 0 && W[i].rows <= kStackNextColumns)) return false;
-    const tables::BlocksRoundRule& r = default_round_rule(opts(L).tuning, W[i].dtype, W[i].rows, rows);
+    const tables::BlocksRoundRule& r = launch_round_rule(L, W[i].dtype, W[i].rows, rows);
     if (r.kernel != 0 || kRoundWindows[r.cfg] || kRoundParts[r.cfg] != 1 || kRoundRows[r.cfg] > kRoundGluRows ||
         rows > kRoundRows[r.cfg])
       return false;
@@ -349,7 +357,7 @@ bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows,
     *cfg = -1;
     return rows <= kRoundWideRows && gemm_blocks_round_kernel_compiled(dtype, 3, rows);
   }
-  const tables::BlocksRoundRule& rule = default_round_rule(opts(L).tuning, dtype, columns, rows);
+  const tables::BlocksRoundRule& rule = launch_round_rule(L, dtype, columns, rows);
   *cfg = rule.cfg;
   if (rule.kernel == 0) {
     *kernel = 0;

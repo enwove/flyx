@@ -3987,6 +3987,44 @@ void q8_0_pass_rules() {
   }
 }
 
+// A round's rules on GGML block weights by GPU (gemm_blocks_round_default, _kernel): a rule a table marks as its GPU's
+// own (own = true) holds only where that table is the GPU's own (own_table).  The RTX 5090's Q8_0 rounds of 5-8 rows
+// on up to 2048 columns (two columns a warp, two warps a column set) and of 9-16 rows on 5120-12288 columns (the split
+// kernel) were timed there alone: the RTX 5070 and both RTX PRO 6000s, whose tables take the RTX 5090's rounds, and an
+// sm_120 GPU that runs the RTX 5090's table as its architecture's keep the rules after them (the type's unit of columns
+// a warp; the rows in the MMA's first operand, which a group of an attention's 8600 columns runs on the split kernel:
+// gemm_blocks_round.cu group_kernel).
+void round_rules_own() {
+  struct Gpu {
+    const char* table;
+    int arch_cc;  // 0: the GPU's own table; else the architecture whose table it runs
+    bool own;     // whether the RTX 5090's own rules hold there
+  };
+  for (const Gpu& g : {Gpu{"rtx5090", 0, true}, Gpu{"rtx5090", 120, false}, Gpu{"rtx5070", 0, false},
+                       Gpu{"rtxpro6000", 0, false}, Gpu{"rtxpro6000ws", 0, false}}) {
+    const int tuning = gemm_tuning_named(g.table), own = own_table_of(tuning, g.arch_cc);
+    const std::string what = std::string(g.table) + (g.arch_cc ? " as sm_120's table" : "");
+    require(tuning >= 0, (what + ": the table exists").c_str());
+    for (int rows = 5; rows <= 8; ++rows)
+      for (int n : {256, 512, 1024, 2048}) {
+        const int kernel = gemm_blocks_round_default_kernel(tuning, own, FLYX_DT_GGML_Q8_0, n, rows);
+        const int cfg = gemm_blocks_round_default(tuning, own, FLYX_DT_GGML_Q8_0, n, rows);
+        const BlocksRoundConfig& c = kBlocksRoundConfigs[cfg < 0 ? 0 : cfg];
+        require(kernel == 0 && cfg >= 0 && c.rows == 8 && c.columns == (g.own ? 2 : 0) && c.ahead == 0 &&
+                    c.warps == 16 && c.staged == 1 && c.parts == 2,
+                (what + ": Q8_0 rounds of " + std::to_string(rows) + " rows on " + std::to_string(n) + " columns, " +
+                 (g.own ? "two columns a warp" : "the type's unit of columns a warp"))
+                    .c_str());
+      }
+    for (int rows = 9; rows <= 16; ++rows)
+      for (int n : {5121, 6144, 8600, 9216, 12288})
+        require(gemm_blocks_round_default_kernel(tuning, own, FLYX_DT_GGML_Q8_0, n, rows) == (g.own ? 3 : 1),
+                (what + ": Q8_0 rounds of " + std::to_string(rows) + " rows on " + std::to_string(n) + " columns, " +
+                 (g.own ? "the split kernel" : "the rows in the MMA's first operand"))
+                    .c_str());
+  }
+}
+
 // RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
 // for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
 // keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
@@ -7658,6 +7696,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_limits();
     bf16_pass_rules();
     q8_0_pass_rules();
+    round_rules_own();
     mxfp4_pass_needs();
     moe_stage_views();
     latent_mxfp4_stage_bounded();

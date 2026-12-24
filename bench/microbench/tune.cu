@@ -377,8 +377,8 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
       return ch.pick(mats[m].dtype, c, width_class(mats[m].N));
     });
     const double defaults = total_us(mats, costs, c, [&](size_t m) {
-      const int k = gemm_blocks_round_default_kernel(-1, mats[m].dtype, mats[m].N, rc.rows);
-      return k == 0 ? gemm_blocks_round_default(-1, mats[m].dtype, mats[m].N, rc.rows) : -k;
+      const int k = gemm_blocks_round_default_kernel(-1, -1, mats[m].dtype, mats[m].N, rc.rows);
+      return k == 0 ? gemm_blocks_round_default(-1, -1, mats[m].dtype, mats[m].N, rc.rows) : -k;
     });
     char what[64];
     std::snprintf(what, sizeof what, "rounds of %d rows", rc.rows);
@@ -386,8 +386,9 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
     // What the table this build gives the GPU costs there: how far a table already in use is from these rules (on
     // stderr: for the console, not the table).
     const double built = total_us(mats, costs, c, [&](size_t m) {
-      const int k = gemm_blocks_round_default_kernel(g_bench_opts.tuning, mats[m].dtype, mats[m].N, rc.rows);
-      return k == 0 ? gemm_blocks_round_default(g_bench_opts.tuning, mats[m].dtype, mats[m].N, rc.rows) : -k;
+      const int own = own_table(g_bench_opts);
+      const int k = gemm_blocks_round_default_kernel(g_bench_opts.tuning, own, mats[m].dtype, mats[m].N, rc.rows);
+      return k == 0 ? gemm_blocks_round_default(g_bench_opts.tuning, own, mats[m].dtype, mats[m].N, rc.rows) : -k;
     });
     if (built < kInfiniteCost)
       std::fprintf(stderr, "blocks_round, %s: %.0f us with the table this build gives the GPU (these rules %+.1f%%)\n",
@@ -406,8 +407,9 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
       for (size_t m : ms)
         for (const auto& [k, t] : costs[m][c]) us[k] += mats[m].count * t;
       if (us.empty()) continue;
-      const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, dtype, n, rows);
-      const int active = kernel ? -kernel : gemm_blocks_round_default(g_bench_opts.tuning, dtype, n, rows);
+      const int own = own_table(g_bench_opts);
+      const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, own, dtype, n, rows);
+      const int active = kernel ? -kernel : gemm_blocks_round_default(g_bench_opts.tuning, own, dtype, n, rows);
       const auto best = std::min_element(us.begin(), us.end(), [](const auto& a, const auto& b) {
         return a.second != b.second ? a.second < b.second : before(a.first, b.first);
       });

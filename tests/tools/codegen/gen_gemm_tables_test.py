@@ -84,7 +84,7 @@ if text:
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
-    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0}}"],
+    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1, 0}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0, 0}}"],
           "the GPU's round rules, its type's exception first", own[:2])
     check(len(own) == 6 and not any(r.startswith("{1,") for r in rounds),
           "every rule of the GPU's own, none of another's")
@@ -405,7 +405,7 @@ check(text is not None, "a table naming a staged configuration generates", err)
 if text:
     compiled = re.search(r"X\((\d+), 2, 4, 0, 16, 1, 1\)", text)
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 2, 2,")]
-    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0}}")),
+    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0, 0}}")),
           "its rule runs that configuration", rule)
 
 # The tensor cores with the streams split among blocks: kernel 3, no dp4a configuration.
@@ -413,7 +413,7 @@ text, err = generate({"a": STAGED.replace('rows = [9, 16], tensor_cores = "rows"
 check(text is not None, "a table naming the split kernel generates", err)
 if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
-    check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
+    check(bool(rule and rule[0].endswith(", -1, 3, 0}")), "its rule runs kernel 3", rule)
 
 # How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout, a bf16 experts' pass's
 # k-tiles), each flag on its own: a table's own, else the one it inherits, else off.
@@ -1688,19 +1688,19 @@ if iq_t:
     cfg16_c1 = int(re.search(r"X\((\d+), 16, 1, 0, 16, 1, 1\)", iq_t).group(1))
     cfg12_c4 = int(re.search(r"X\((\d+), 12, 4, 0, 16, 1, 1\)", iq_t).group(1))
     expected_head = [
-        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7}",
-        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0}}",
+        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5, 0}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
     ]
     check(own_r[:len(expected_head)] == expected_head,
           "emitted kBlocksRound tuples match kernel IDs (5 warps, 7 warps8) and 12/16-row dp4a configs",
@@ -1744,6 +1744,48 @@ round_refusals = {
 for what, (rule, says) in round_refusals.items():
     _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
     check(err is not None and says in err, "refused: " + what, err)
+
+# A type's round rule a table marks as its GPU's own (own = true): emitted with own 1 (round_rule takes it only where
+# the table is the GPU's own), the rules after it serving the GPUs that take the list otherwise (a table that inherits
+# it, a GPU that runs it as its architecture's), so a release build compiles both configurations; a table that takes
+# the list with { inherit = true } leaves the parent's own rule out.
+cand_cfgs = [gen.round_key(c) for c in gen._load_toml(CANDIDATES)["blocks_round"]]
+two = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 2, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+unit = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+OWN_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 2, ahead = 0, warps = 16, staged = 1, '
+            'parts = 2, own = true }')
+NEXT_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 0, ahead = 0, warps = 16, staged = 1, '
+             'parts = 2 }')
+OWN_ROUNDS = (f'sku = "a"\ndevices = ["GPU A"]\n[rules]\n'
+              f'blocks_round = [{OWN_RULE}, {NEXT_RULE}, {{ defaults = true }}]\n')
+own_t, err = generate({"a": OWN_ROUNDS, "b": INHERITS})
+check(own_t is not None, "a table with a round rule of its GPU's own generates", err)
+if own_t:
+    rounds = entries(own_t, "kBlocksRound")
+    check(rounds[:2] == [f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {two}, 0, 1}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {unit}, 0, 0}}"] and
+          [r for r in rounds if r.endswith(", 1}")] == rounds[:1],
+          "the own rule is emitted with own 1, every other rule with 0", rounds[:2])
+    dp4a_q8 = reach_mat(own_t, "kReachRoundDp4a")[gen.ARCH_BUCKETS.index(120)][gen.GGML_TYPES.index("Q8_0")]
+    check(bool(dp4a_q8 & (1 << two)) and bool(dp4a_q8 & (1 << unit)),
+          "a release build compiles the own rule's configuration and the one after it", hex(dp4a_q8))
+own_child = 'sku = "c"\ninherit = "a"\n[rules]\nblocks_round = [' + override + ', { inherit = true }]\n'
+child_t, err = generate({"a": OWN_ROUNDS, "c": own_child})
+check(child_t is not None, "a table that takes a list with an own rule by { inherit = true } generates", err)
+if child_t:
+    rounds = entries(child_t, "kBlocksRound")
+    a_rules, c_rules = [r for r in rounds if r.startswith("{0,")], [r for r in rounds if r.startswith("{1,")]
+    check(c_rules[0].startswith("{1, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and
+          c_rules[1:] == [r.replace("{0,", "{1,", 1) for r in a_rules[1:]],
+          "it leaves the parent's own rule out and keeps every other in order", c_rules[:3])
+for what, rule in (("own on a rule for every type", '{ rows = [5, 8], columns = 2, ahead = 0, own = true }'),
+                   ("own that is not true or false", OWN_RULE.replace("own = true", 'own = "yes"'))):
+    _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
+    check(err is not None and "own takes true or false" in err, "refused: " + what, err)
+err = defaults_refused(lambda t: t.replace('{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows" }',
+                                          '{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows", '
+                                          'own = true }', 1))
+check(err is not None and "own takes true or false" in err, "refused: an own round rule in the defaults", err)
 
 # Exhaustive mirror of bench/microbench/tune.cu's kRoundClasses + round_candidates + print_round_rule: every rule
 # cuda_bench tune blocks_round can emit for any row class and candidate must be accepted by gen_gemm_tables.py.

@@ -139,7 +139,8 @@ int round_parts(int rows, const Launch& L, RoundPart* parts);
 // gemm_blocks_round_warps_takes; others run kernel 3); the same bits (gemm_blocks_staged picks by the rules).  The dp4a kernel's compiled configurations (variants/candidates.toml,
 // blocks_round: the rows it holds, columns a warp takes at once, groups a lane loads ahead per column, 0 by the
 // type's unit, warps a block, the rows staged in shared memory or not) give the same bits too; _cfg runs one (rows: at most its own); _default_kernel names the kernel a round
-// of `rows` rows on a layer of type `dtype` and N columns runs by default on a GPU of tuning table `tuning`,
+// of `rows` rows on a layer of type `dtype` and N columns runs by default on a GPU of tuning table `tuning` whose own
+// table is `own` (options.cuh's own_table: the rules a table marks as its GPU's own hold where it is that table),
 // _default its dp4a configuration (-1 when the kernel is another).
 void gemm_blocks_round_q8_kernel(int kernel, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                                  const Launch& L);
@@ -160,8 +161,8 @@ bool gemm_blocks_round_glu_compiled(int dtype, int cfg);
 bool gemm_blocks_round_stack_compiled(const int* dtype, int n);
 bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, float* y, int ldy, int rows,
                                     bool accumulate, const Launch& L);
-int gemm_blocks_round_default(int tuning, int dtype, int N, int rows);
-int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
+int gemm_blocks_round_default(int tuning, int own, int dtype, int N, int rows);
+int gemm_blocks_round_default_kernel(int tuning, int own, int dtype, int N, int rows);
 // A round's GEMMs on several weights of one block type in one launch: run i's columns
 // y[r ldy + n] = sum_k a(x)[r, k] W[n, k] over the rows of one of the launch's `inputs` staged inputs, each run into
 // rows of its own.  The scratch holds the inputs as a round of inputs x rows rows, input g's row r the staged row

@@ -26,6 +26,12 @@ from one place. A GPU's blocks_round list can end with `{ defaults = true }`
 to append the default round rules after its measured type-specific exceptions.
 Use `{ inherit = true }` instead to append the parent's round rules, including
 its measured exceptions, when that GPU would otherwise be the fallback.
+A blocks_round rule that names types may say ``own = true``: its GPU's own
+measurement, which a GPU takes only where the table that holds the rule is its
+own (kernels/gemm_blocks_round.cu: round_rule, by options.cuh's own_table).  A
+GPU whose table takes the list from one it inherits (with `{ inherit = true }`
+or without a list of its own) and a GPU that runs the table as its
+architecture's go on to the rules after it.
 A GPU's blocks_q8 list can be another table's with rules of its own for some
 block types: ``blocks_q8_of = "rtx5090"`` beside it takes that table's list (its
 own, else as it inherits it, else the defaults') with each list of types the GPU
@@ -626,9 +632,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     streams split among blocks of threads, k_round_blocks_split; "split_columns", the same with the columns in the
     MMA's first operand, rounds of up to 8 rows; "warps", the columns there and the streams split among a block's
     warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES; "split1", the split kernel with one weight slot;
-    "warps8", the 8-warp split-among-warps kernel, for WARPS8_TYPES).
+    "warps8", the 8-warp split-among-warps kernel, for WARPS8_TYPES).  A GPU's rule that names types may be its own
+    (`own = true`: only a GPU whose own table holds it takes it); the defaults' are every GPU's.
     (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps,
-    6 split1, 7 warps8)."""
+    6 split1, 7 warps8, own: 1 the GPU's own, else 0)."""
     held = lambda rows: next(r for r in ROUND_ROWS if r >= rows)  # noqa: E731
     engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5, "split1": 6, "warps8": 7}
     out, generic = [], False
@@ -657,6 +664,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
                              f"and n_min < n_max, and either a dp4a configuration or tensor_cores = \"rows\", "
                              f"\"columns\", \"split\", \"split1\", \"split_columns\" (at most 8 rows), \"warps\" "
                              f"(types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
+        own = r.get("own", False)
+        if not isinstance(own, bool) or (own and (default_rounds is None or not types)):
+            raise SystemExit(f"{where}: own takes true or false, true in a GPU's table on a rule that names types (its "
+                             f"GPU's own measurement; the rules for every type and the defaults' serve every GPU): {r}")
         cfg = -1
         if engine is None:
             k = round_key({**r, "rows": kernel})
@@ -666,9 +677,9 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
         if types and generic:
             raise SystemExit(f"{where}: blocks_round rules that name types come before the others")
         generic = generic or not types
-        out.append((types, lo, hi, n_min, n_max, cfg, engines[engine]))
+        out.append((types, lo, hi, n_min, n_max, cfg, engines[engine], int(own)))
     # The rules for every type: each round's rows and every width reach one (the first that matches).
-    rest = [(lo, hi, n_min, n_max) for types, lo, hi, n_min, n_max, _, _ in out if not types]
+    rest = [(lo, hi, n_min, n_max) for types, lo, hi, n_min, n_max, *_ in out if not types]
     for rows in range(1, 17):
         # a gap between the rules' widths starts at 1 or just past some rule's n_max
         for n in sorted({1, INF} | {v for *_, n_min, n_max in rest for v in (n_min + 1, n_max, n_max + 1) if v <= INF}):
@@ -1263,14 +1274,16 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                 break
         # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
         # in rounds of at most ROUND_STACK_ROWS rows)
-        for sid in bskus:
-            rr = resolve(sid, "blocks_round")
-            ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, _, _ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
+        # The GPU whose own table holds a list takes its first rule that matches; another GPU that takes the list (its
+        # table inherits it, or it runs the table as its architecture's) the first that is not the own GPU's (own).
+        lists = [resolve(sid, "blocks_round") for sid in bskus]
+        for rr in lists + [[r for r in rr if not r[7]] for rr in lists if any(r[7] for r in rr)]:
+            ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, *_ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
             for dt in GGML_TYPES:
                 di = dt_idx[dt]
                 for rows in range(1, 17):
                     for n in ns:
-                        for types, lo, hi, nmin, nmax, cfg, eng in rr:
+                        for types, lo, hi, nmin, nmax, cfg, eng, _ in rr:
                             if (not types or dt in types) and lo <= rows <= hi and nmin < n <= nmax:
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
@@ -1498,8 +1511,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                struct_comment="layers of up to n_max columns and k_max of K")
     out.append("// block type (-1: every type), rounds of lo..hi rows, layers of more than n_min and at most n_max columns;")
     out.append("// the first rule that matches.  kernel: 0 dp4a in configuration cfg; else tensor cores (cfg -1):")
-    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.")
-    emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel", "kBlocksRound",
+    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.  own 1: the GPU's own")
+    out.append("// (own = true), which a GPU takes only where sku is its own table (own_table).")
+    emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel, own", "kBlocksRound",
                typed_rows("blocks_round"),
                array_comment="// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
     out.append("// MoE layers' packed expert dp4a GEMMs: the original tiles' configuration (FLYX_MOE_DP4A), every type's;")
@@ -1593,8 +1607,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
 
 
 def inherited_rounds(sku: str, by_sku: dict, where: str) -> list:
-    """Prepend measured exceptions to the parent GPU's ordered list, preserving every unmeasured shape."""
-    seen, result = set(), []
+    """Prepend measured exceptions to the parent GPU's ordered list, preserving every unmeasured shape.  The rules a
+    table it inherits marks as its own GPU's (own = true) stay that GPU's: the list goes on without them."""
+    seen, result, table_sku = set(), [], sku
     while sku:
         if sku in seen:
             raise SystemExit(f"{where}: blocks_round inheritance goes round at {sku!r}")
@@ -1604,12 +1619,13 @@ def inherited_rounds(sku: str, by_sku: dict, where: str) -> list:
         _, table = by_sku[sku]
         rules = table.get("rules", {}).get("blocks_round")
         if rules is not None:
+            taken = rules if sku == table_sku else [r for r in rules if r.get("own") is not True]
             if not any("inherit" in r for r in rules):
-                return result + rules
+                return result + taken
             if (set(rules[-1]) != {"inherit"} or rules[-1]["inherit"] is not True or
                     any("inherit" in r or not r.get("types") for r in rules[:-1])):
                 raise SystemExit(f"{where}: {{ inherit = true }} must end type-specific blocks_round rules")
-            result.extend(rules[:-1])
+            result.extend(taken[:-1])
         sku = table.get("inherit")
     raise SystemExit(f"{where}: blocks_round needs a parent with round rules, or use {{ defaults = true }}")
 

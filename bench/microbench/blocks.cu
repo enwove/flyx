@@ -198,8 +198,9 @@ void bench_rounds(const char* only) {
       for (int rows : {1, 2, 4, 6, 8}) {
         blocks_stage(x, k_max, s.K, rows, L, true);
         std::printf("%-8s %-13s %6d x %5d r%d", t.name, s.name, s.N, s.K, rows);
-        const int def_kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, t.dtype, s.N, rows);
-        const int def = def_kernel == 0 ? gemm_blocks_round_default(g_bench_opts.tuning, t.dtype, s.N, rows) : -1;
+        const int own = own_table(g_bench_opts);
+        const int def_kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, own, t.dtype, s.N, rows);
+        const int def = def_kernel == 0 ? gemm_blocks_round_default(g_bench_opts.tuning, own, t.dtype, s.N, rows) : -1;
         const int held = rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : 8;
         // the candidates: dp4a configurations (>= 0) and the tensor-core kernels (-1 mma, -2 cols, -3 split)
         std::vector<int> cands;
@@ -817,10 +818,10 @@ void bench_glu(int argc, char** argv) {
      // configuration compiled with it
     const std::vector<BlockMat> W = runs();
     for (const BlockMat& b : W) {
-      const int tuning = g_bench_opts.tuning;
-      const BlocksRoundConfig& c = kBlocksRoundConfigs[std::max(0, gemm_blocks_round_default(tuning, b.dtype, b.rows,
-                                                                                             rows))];
-      if (gemm_blocks_round_default_kernel(tuning, b.dtype, b.rows, rows) != 0 || c.rows > 4 || c.parts != 1 ||
+      const int tuning = g_bench_opts.tuning, own = own_table(g_bench_opts);
+      const BlocksRoundConfig& c =
+          kBlocksRoundConfigs[std::max(0, gemm_blocks_round_default(tuning, own, b.dtype, b.rows, rows))];
+      if (gemm_blocks_round_default_kernel(tuning, own, b.dtype, b.rows, rows) != 0 || c.rows > 4 || c.parts != 1 ||
           c.staged == 2 || (n == 2 && I <= 2048)) {
         std::printf("the rules do not run this GEMM in a dp4a configuration compiled with a SwiGLU\n");
         std::exit(1);
@@ -1146,8 +1147,9 @@ void bench_group(int argc, char** argv) {
       if (!same) std::exit(1);
       continue;
     }
-    const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, t->dtype, columns, rows);
-    const int rule = gemm_blocks_round_default(g_bench_opts.tuning, t->dtype, columns, rows);
+    const int own = own_table(g_bench_opts);
+    const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, own, t->dtype, columns, rows);
+    const int rule = gemm_blocks_round_default(g_bench_opts.tuning, own, t->dtype, columns, rows);
     char name[96];
     std::snprintf(name, sizeof name, "the rules' (kernel %d, configuration %d): %s", kernel, rule,
                   gemm_blocks_round_group_takes(runs, n, inputs, K, rows, L) ? "one launch" : "a launch a run");

@@ -1729,7 +1729,7 @@ void test_blocks_round_group() {
           same_rules = same_rules && bits() == want;
           fresh(rows);
           ask();
-          const int rule_kernel = gemm_blocks_round_default_kernel(-1, bt.dtype, columns, rows);
+          const int rule_kernel = gemm_blocks_round_default_kernel(-1, -1, bt.dtype, columns, rows);
           if (!asked && rule_kernel != 0 && rule_kernel != 3 && rule_kernel != 4 &&
               gemm_blocks_round_kernel_compiled(bt.dtype, 3, rows)) {
             ++lacked;
