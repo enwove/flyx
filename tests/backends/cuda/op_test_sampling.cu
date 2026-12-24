@@ -1335,6 +1335,56 @@ void test_select() {
   test_selector_tree_calibrated();
 }
 
+namespace {
+// stop_decide_block's choice taken by one thread, a draft and a bucket after another (no conditional handles): the
+// order of every product and sum the block kernel keeps, whose bits it must give.
+__device__ float serial_draft_prob(float prob, float margin, int pos, const flyx_stop_policy& pol) {
+  if (prob <= 0.f) return pol.p_pos[pos < FLYX_MAX_ROWS ? pos : FLYX_MAX_ROWS - 1];
+  const float p = fminf(fmaxf(prob, 1e-5f), 1.f - 1e-5f);
+  const float lp = fminf(fmaxf(logf(p / (1.f - p)), -6.f), 10.f);
+  const float mg = fminf(fmaxf(margin, 0.f), 12.f);
+  const float z = fminf(fmaxf(pol.w_bias + pol.w_margin * mg + pol.w_logit_p * lp, -20.f), 20.f);
+  return 1.f / (1.f + expf(-z));
+}
+__global__ void k_stop_block_serial(const float* prob, const float* margin, const flyx_stop_policy* pol,
+                                    DevStopState* state) {
+  const flyx_stop_policy P = *pol;
+  const int n = P.n_buckets < 1 ? 1 : (P.n_buckets > FLYX_MAX_STOP_BUCKETS ? FLYX_MAX_STOP_BUCKETS : P.n_buckets);
+  int best = n - 1;
+  float last_s = 1.f;
+  if (n > 1 && P.enabled) {
+    int w_max = P.widths[n - 1];
+    if (w_max < 0) w_max = 0;
+    if (w_max > FLYX_MAX_ROWS) w_max = FLYX_MAX_ROWS;
+    float S[FLYX_MAX_ROWS];
+    float prod = 1.f;
+    for (int k = 0; k < w_max; ++k) {
+      prod *= serial_draft_prob(prob[k], margin[k], k, P);
+      S[k] = prod;
+    }
+    last_s = prod;
+    best = 0;
+    float best_val = -1e30f;
+    const float c0 = P.costs[0];
+    for (int b = 0; b < n; ++b) {
+      int wb = P.widths[b];
+      if (wb < 0) wb = 0;
+      if (wb > w_max) wb = w_max;
+      float etok = 1.f;
+      for (int k = 0; k < wb; ++k) etok += S[k];
+      const float val = etok - P.lambda * (P.costs[b] - c0);
+      if (val > best_val) {
+        best_val = val;
+        best = b;
+      }
+    }
+  }
+  state->survival = last_s;
+  state->decision = best;
+  state->verify_bucket = best;
+}
+}  // namespace
+
 void test_stop_decide() {
   std::printf("stop_decide (sequential & block confidence stopping)\n");
   flyx_stop_policy pol{};
@@ -1408,6 +1458,46 @@ void test_stop_decide() {
   std::printf("  %-4s sequential stop_decide_step matches float64 reference\n", step_ok ? "ok" : "FAIL");
   std::printf("  %-4s parallel stop_decide_block matches float64 reference\n", block_ok ? "ok" : "FAIL");
   g_fail += !step_ok + !block_ok;
+
+  {  // stop_decide_block against one thread's walk over the drafts and buckets, byte for byte: random policies of 1 to
+     // FLYX_MAX_STOP_BUCKETS buckets, widths 0 to past FLYX_MAX_ROWS, drafts with no confidence (the prior), off
+    DevStopState* d_serial = dev<DevStopState>(1);
+    std::uniform_int_distribution<int> u_n(1, FLYX_MAX_STOP_BUCKETS), u_w(0, FLYX_MAX_ROWS + 2);
+    std::uniform_real_distribution<double> u_cost(10.0, 40.0), u_unit(0.0, 1.0);
+    bool same = true;
+    for (int trial = 0; trial < 256; ++trial) {
+      flyx_stop_policy cur = pol;
+      cur.enabled = trial % 17 != 0;
+      cur.n_buckets = u_n(rng);
+      std::vector<int> w(FLYX_MAX_STOP_BUCKETS);
+      for (int& x : w) x = u_w(rng);
+      std::sort(w.begin(), w.end());
+      for (int b = 0; b < FLYX_MAX_STOP_BUCKETS; ++b) {
+        cur.widths[b] = w[size_t(b)];
+        cur.costs[b] = float(u_cost(rng));
+      }
+      for (int k = 0; k < FLYX_MAX_ROWS; ++k) cur.p_pos[k] = float(u_unit(rng));
+      cur.lambda = float(0.4 * u_unit(rng));
+      std::vector<float> hp(FLYX_MAX_ROWS), hm(FLYX_MAX_ROWS);
+      for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
+        hp[size_t(k)] = trial % 5 == 0 && k % 3 == 0 ? 0.f : float(u_prob(rng));
+        hm[size_t(k)] = float(u_margin(rng));
+      }
+      CK(cuda_copy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      stop_decide_block(dprob, dmargin, dpol, dst, StopCondHandles{}, 0);
+      k_stop_block_serial<<<1, 1>>>(dprob, dmargin, dpol, d_serial);
+      DevStopState a{}, b{};
+      CK(cuda_copy(&a, dst, sizeof(a), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&b, d_serial, sizeof(b), cudaMemcpyDeviceToHost));
+      same = same && std::memcmp(&a, &b, sizeof(a)) == 0;
+    }
+    std::printf("  %-4s stop_decide_block == one thread's choice, byte for byte (256 policies)\n", same ? "ok" : "FAIL");
+    g_fail += !same;
+    CK(cuda_copy(dpol, &pol, sizeof(pol), cudaMemcpyHostToDevice));
+    CK(cudaFree(d_serial));
+  }
 
   // Out-of-bounds n_buckets / widths must clamp cleanly inside FLYX_MAX_STOP_BUCKETS and FLYX_MAX_ROWS.
   flyx_stop_policy oob = pol;
