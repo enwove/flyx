@@ -36,6 +36,12 @@ every other type.  The result is checked as any table's.
 with one warp per row and no split-window state, and may name the key tiles'
 copy stages (stages) and the rows a block (rows_a_block): the same bits as the
 default configuration's. Only the named SKU uses them.
+[[round_splits]] names for a head shape (nh, nkv, hd) the key splits of a
+round's attention (round_splits): other bits than the default count's, the same
+for every round of the shape whatever its rows; at head dims up to 256 no fewer
+than the default 64 (kRoundSplits), the partials strata's rounds and EAGLE-4's
+steps write into a round's. Only the named SKU's own GPU takes them; a GPU that
+runs the table as its architecture's keeps the default.
 [[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]], [[q5_0_pass]], [[q4_0_pass]] and
 [[iq4_nl_pass]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
@@ -362,6 +368,9 @@ MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefil
 # takes two stages and max_warps rows.
 ATTENTION_ROWS_FIELDS = ("rows", "max_warps", "min_blocks", "stages", "rows_a_block")
 ATTENTION_ROWS_CONFIGS = ((8, 1, 2, 8), (6, 2, 2, 6), (8, 2, 2, 8), (8, 0, 3, 8), (6, 2, 2, 8))
+# A round's key splits at head dims up to 256 where no table names a count (the backend's kRoundSplits): the partials
+# strata's rounds and EAGLE-4's steps write into a round's, so a table names no fewer there.
+ROUND_SPLITS = 64
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
 MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
@@ -932,6 +941,28 @@ def attention_rows_rules(path, table, sid):
     return rules
 
 
+def round_splits_rules(path, table, sid):
+    entries = table.get("round_splits", [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: round_splits takes an array of tables")
+    fields = ("nh", "nkv", "hd", "splits")
+    rules = []
+    for rule in entries:
+        if not isinstance(rule, dict) or set(rule) != set(fields) or any(type(rule[f]) is not int for f in fields):
+            raise SystemExit(f"{path}: round_splits takes integers nh, nkv, hd and splits")
+        nh, nkv, hd, splits = (rule[f] for f in fields)
+        if nkv < 1 or nh < nkv or nh % nkv or hd not in (32, 64, 128, 256, 512) or not 2 <= splits <= 128:
+            raise SystemExit(f"{path}: round_splits takes whole groups of query heads, a head dim the rows kernel "
+                             "takes and 2 to 128 splits")
+        if hd <= 256 and splits < ROUND_SPLITS:
+            raise SystemExit(f"{path}: round_splits takes {ROUND_SPLITS} splits or more at head dims up to 256 (the "
+                             "partials strata's rounds and EAGLE-4's steps write into a round's)")
+        if any(r[1:4] == (nh, nkv, hd) for r in rules):
+            raise SystemExit(f"{path}: duplicate round_splits rule for {(nh, nkv, hd)}")
+        rules.append((sid, nh, nkv, hd, splits))
+    return rules
+
+
 def flash_gqa_split_rules(path, table, sid):
     rules = []
     int_fields = ("nh", "nkv", "hd", "prefix_min", "splits")
@@ -1293,7 +1324,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_archs=None,
          attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
          blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
-         split_floats=()) -> str:
+         split_floats=(), round_splits=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1421,6 +1452,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                empty="-1, 0, 0", count="kGdnRoundRuleCount")
     emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks, stages, rows_a_block", "kAttentionRows",
                attention_rows, empty="-1, 0, 0, 0, 0, 0, 0", count="kAttentionRowsCount")
+    out.append("// A GPU's own key splits of a round's attention for one head shape (variants/attention_rows.h:")
+    out.append("// round_splits_rule).")
+    emit_table("RoundSplitsRule", "int sku, nh, nkv, hd, splits", "kRoundSplitsRules", round_splits,
+               empty="-1, 0, 0, 0, 0", count="kRoundSplitsRuleCount")
     emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, splits", "kFlashGqaSplit",
                flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0")
     emit_table("BlocksDecodeOnceRule", "int sku, dtype, n, k, min_rows", "kBlocksDecodeOnce",
@@ -1623,6 +1658,7 @@ def main(argv=None) -> int:
 
     skus, sku_archs, rules, families, archs, strata_placement = [], [], [], [], [], []
     attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], []
+    round_splits = []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
@@ -1686,6 +1722,7 @@ def main(argv=None) -> int:
         gdn += gdn_rules(path, t, sid)
         gdn_round += gdn_round_rules(path, t, sid)
         attention_rows += attention_rows_rules(path, t, sid)
+        round_splits += round_splits_rules(path, t, sid)
         for section in PREFILL_SHAPE_SECTIONS:
             prefill_shapes[section] += prefill_shape_rules(path, t, sid, section)
         flash_gqa_split += flash_gqa_split_rules(path, t, sid)
@@ -1731,7 +1768,8 @@ def main(argv=None) -> int:
     text = emit(c, skus, rules, families, archs, strata_placement, sku_archs,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
-                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))
+                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c),
+                round_splits=round_splits)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

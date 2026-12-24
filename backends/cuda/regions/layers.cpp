@@ -1246,7 +1246,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
                 nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, a.rope);
       s->stage_before(kb, -1, 1, st);
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
-                own.part, round_splits(hd, a.nkv), L, -1, a.window > 0 ? a.window - 1 : 0);
+                own.part, round_splits(opts(L), nh, a.nkv, hd), L, -1, a.window > 0 ? a.window - 1 : 0);
       gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
       const bool fuse_mlp = fused && L.scratch && a.post_norm.w && !f.body_only && !f.lora && f.hidden == H &&
                             f.norm.w && !(f.w_gu.q8_inputs() && !sandwich_q8_takes(H, 0, 0));
@@ -2276,7 +2276,7 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
     if (!direct) s->stage_before(kb, 0, R, st);
     const KvRef kv = direct ? kb.ref() : kb.staged();
     attention(q, kv, nh, nkv, hd, R, true, 0, a.scale, s->P, gate, ld_proj, out, nh * hd, part,
-              round_splits(hd, nkv), L, 0, a.window, nullptr, a.sinks, FlashForms{}, split_q8, also);
+              round_splits(opts(L), nh, nkv, hd), L, 0, a.window, nullptr, a.sinks, FlashForms{}, split_q8, also);
     if (!direct) s->stage_after(kb, st);
   }
   if (ps.reads_copy(kb)) {
@@ -2765,7 +2765,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       }
       if (!split_prefill)
         attention(q_rows, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, nh * hd, rv.b.part,
-                  ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, a.sinks,
+                  ps.round ? round_splits(opts(L), nh, nkv, hd) : kPrefillSplits, L, 0, a.window, tree, a.sinks,
                   forms, split_q8, also);
       if (!direct) s->stage_after(kb, st);
     }

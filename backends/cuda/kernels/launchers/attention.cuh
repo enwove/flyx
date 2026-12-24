@@ -80,14 +80,15 @@ __host__ __device__ inline void attn_split_range(int total, int split, int split
 // to kAttnCoresSplits (fewer at short contexts); a relative attention's round kernel its 48 and the 16 of its far
 // key tiles after them (kRelRoundPartSplits).
 constexpr int kRoundSplits = 64;
-// A round's key splits for an attention layer of head dim hd over nkv K/V heads: kRoundSplits, but at head dim 512
-// (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at 200K keys) one wave of the rows
-// kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most kRoundSplitsWide.  64 left blocks of
-// a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V heads 1263 -> 1502 GB/s with 47,
-// one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with 36).  Fixed per layer and device:
-// a row's splits are its own keys' (attn_split_range), whatever rows its round has.
+// A round's key splits for an attention layer of nh query heads over nkv K/V heads of head dim hd: the count the
+// GPU's own table names for the shape (round_splits_rule: the rows kernel's blocks in whole waves there), else
+// kRoundSplits, but at head dim 512 (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at
+// 200K keys) one wave of the rows kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most
+// kRoundSplitsWide.  64 left blocks of a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V
+// heads 1263 -> 1502 GB/s with 47, one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with
+// 36).  Fixed per layer and device: a row's splits are its own keys' (attn_split_range), whatever rows its round has.
 constexpr int kRoundSplitsWide = 128;
-int round_splits(int hd, int nkv);
+int round_splits(const KernelOptions& o, int nh, int nkv, int hd);
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
 // The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);

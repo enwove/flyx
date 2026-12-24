@@ -227,7 +227,7 @@ void bench_attn_round(int argc, char** argv) {
   int max_rows = 1;
   for (int r : row_list) max_rows = std::max(max_rows, r);
   const int splits = std::getenv("FLYX_BENCH_SPLITS") ? std::atoi(std::getenv("FLYX_BENCH_SPLITS"))
-                                                      : round_splits(hd, nkv);
+                                                      : round_splits(g_bench_opts, nh, nkv, hd);
   if (const char* e = std::getenv("FLYX_BENCH_Q8"); e && std::string(e) == "1") {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));

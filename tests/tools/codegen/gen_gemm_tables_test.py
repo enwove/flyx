@@ -314,6 +314,43 @@ check(text and entries(text, "kFlashGqaSplit") == [
           "{0, 24, 4, 256, 8192, 17, 728, 7}",
           "{0, 24, 4, 256, 8192, 729, 1048576, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+ROUND_SPLITS = """
+[[round_splits]]
+nh = 24
+nkv = 4
+hd = 256
+splits = 85
+
+[[round_splits]]
+nh = 16
+nkv = 2
+hd = 256
+splits = 64
+"""
+text, err = generate({"a": OWN + ROUND_SPLITS, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 256, 64}"]
+      and "kRoundSplitsRuleCount = 2;" in text,
+      "a round's key splits name one SKU and one head shape (none for the table that inherits it)", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{-1, 0, 0, 0, 0}"] and "kRoundSplitsRuleCount = 0;" in text,
+      "no round_splits rule: none to select", err)
+text, err = generate({"a": OWN + ROUND_SPLITS.replace("hd = 256\nsplits = 64", "hd = 512\nsplits = 36", 1)})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 512, 36}"],
+      "fewer than 64 key splits at head dim 512, where no strata or EAGLE-4 partials go into a round's", err)
+for before, after, error in [
+    ("splits = 64", "splits = 64\n[[round_splits]]\nnh = 16\nnkv = 2\nhd = 256\nsplits = 96",
+     "duplicate round_splits rule"),
+    ("splits = 85", "splits = 129", "2 to 128 splits"),
+    ("splits = 85", "splits = 1", "2 to 128 splits"),
+    ("splits = 85", "splits = 63", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 128\nsplits = 48", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 96\nsplits = 85", "a head dim the rows kernel takes"),
+    ("nh = 24", "nh = 26", "whole groups of query heads"),
+    ("splits = 85", "splits = true", "integers nh, nkv, hd and splits"),
+    ("splits = 85", "splits = 85\nrows = [1, 16]", "integers nh, nkv, hd and splits"),
+]:
+    _, err = generate({"a": OWN + ROUND_SPLITS.replace(before, after, 1)})
+    check(err is not None and error in err, f"refused round_splits rule with {after!r}", err)
 REL_FLASH_BLOCK = """
 [[rel_flash_block]]
 nh = 24
@@ -1467,7 +1504,9 @@ if text is not None:
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
               f"{{{s90}, 1, 4, 8, 0, 3, 8}}", f"{{{s90}, 5, 8, 6, 2, 2, 8}}", f"{{{s90}, 9, 12, 6, 2, 2, 6}}",
               f"{{{s90}, 13, 16, 6, 2, 2, 8}}",
-          ], "RTX 5090 emits its measured FP8 round launches")
+          ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 24, 4, 256, 85}}",
+          ], "RTX 5090 emits its measured FP8 round launches and Qwen3.8's 85 key splits")
     # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
     # lookups below are the header's, on the committed table's rows.
     def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):

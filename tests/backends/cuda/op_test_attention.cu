@@ -4066,6 +4066,79 @@ void rows_configs_case(int hd, int G, int nkv, int ctx, int window, const std::v
   for (void* p : std::initializer_list<void*>{dq, dout, part, dtree, P}) CK(cudaFree(p));
 }
 
+// A round's attention at `splits` key splits (a count a table names for the head shape: round_splits_rule), every
+// split holding keys (more than kAttnMinSplitKeys of them a split): the rows of a round of 8 on the rows kernel over
+// FP8 caches, with q in binary16 and in e4m3, each within the float32 sums' tolerance of float64 attention (q rounded
+// as the kernel rounds it) and the bits of decoding it alone.
+void round_splits_case(int nh, int nkv, int hd, int splits, int cc) {
+  constexpr int kMost = 8;
+  // the rows' keys from splits * 256 - 7 to splits * 256: a row's splits take 256 keys each (attn_split_range), its
+  // last one 249 or more
+  const int G = nh / nkv, qw = nh * hd, ctx = splits * 2 * kAttnMinSplitKeys - kMost, total = ctx + kMost;
+  seed("attention round splits", nh, nkv, hd, splits);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  Vec q = randv(size_t(kMost) * qw);
+  for (double& x : q) x = double(float(x));
+  const RowsCache cache(total, nkv, hd, true);
+  // q as the kernel takes it: as it is, or each query vector to the nearest e4m3 times 2^(8 - e) (its largest |value|
+  // below 2^e), and back
+  Vec q8(q.size());
+  for (size_t at = 0; at < q.size(); at += size_t(hd)) {
+    double mx = 0;
+    for (int d = 0; d < hd; ++d) mx = std::max(mx, std::fabs(q[at + d]));
+    int ex = 0;
+    std::frexp(mx, &ex);
+    for (int d = 0; d < hd; ++d)
+      q8[at + d] = std::ldexp(
+          e4m3_value(__nv_cvt_float_to_fp8(float(std::ldexp(q[at + d], 8 - ex)), __NV_SATFINITE, __NV_E4M3)), ex - 8);
+  }
+  std::vector<void*> bufs;
+  const KvRef kv = cache.up(1, total, bufs);
+  float *dq = up(q), *dout = dev<float>(size_t(kMost) * qw);
+  float* part = dev<float>(attention_partial_floats(kMost, nh, hd, splits));
+  DevParams* P = params(ctx);
+  const std::string tag = std::to_string(nh) + " over " + std::to_string(nkv) + " heads of " + std::to_string(hd) +
+                          ", " + std::to_string(splits) + " splits, ctx " + std::to_string(ctx);
+  bool filled = true;
+  for (int r = 0; r < kMost; ++r) {
+    filled &= attn_split_used(ctx + r + 1, splits) == splits;
+    for (int sp = 0; sp < splits; ++sp) {
+      int ks = 0, ke = 0;
+      attn_split_range(ctx + r + 1, sp, splits, &ks, &ke);
+      filled &= ke - ks > kAttnMinSplitKeys;
+    }
+  }
+  std::printf("  %-4s every split of every row holding more than %d keys, %s\n", filled ? "ok" : "FAIL",
+              kAttnMinSplitKeys, tag.c_str());
+  g_fail += !filled;
+  for (const bool e4m3 : {false, true}) {
+    const Vec& qr = e4m3 ? q8 : q;
+    Vec want(size_t(kMost) * qw);
+    for (int r = 0; r < kMost; ++r)
+      for (int h = 0; h < nh; ++h)
+        ops::attend_range(&qr[(size_t(r) * nh + h) * hd], cache.K.data(), cache.V.data(), 0, ctx + r + 1, nkv, hd,
+                          h / G, scale, &want[(size_t(r) * nh + h) * hd]);
+    KernelOptions o = opts(TL);
+    o.rows_mma = true;
+    o.rows_mma_from = 0;
+    o.rows_mma_q8 = e4m3;
+    o.fp8_mma = e4m3 && cc >= 90;
+    Launch L = TL;
+    L.opt = &o;
+    for (int r = 0; r < kMost; ++r)
+      attention_split(dq + size_t(r) * qw, kv, nh, nkv, hd, 1, true, 0, scale, P, nullptr, 0, dout + size_t(r) * qw, qw,
+                      part, splits, L, r);
+    const Vec alone = down(dout, want.size());
+    const std::string how = e4m3 ? ", q in e4m3 " : " ";
+    expect("rows kernel, each row alone" + how + tag, alone, want, rows_tolerance(true, 0, hd, total));
+    attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L);
+    expect_same_bits("rows kernel, a round of " + std::to_string(kMost) + " rows: each row's bits alone" + how + tag,
+                     down(dout, want.size()), alone);
+  }
+  for (void* p : bufs) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, dout, part, P}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 // k_attention_rows_mma with its (row, query head) pairs packed in its warps' columns, every row on it
@@ -4105,9 +4178,9 @@ void test_attention_rows_packed() {
 }
 
 // k_attention_rows_mma under each configuration a tuning table names where this build has it for this GPU
-// (rows_configs_case)
+// (rows_configs_case), and at each round's key splits a table names (round_splits_case)
 void test_attention_rows_configs() {
-  std::printf("decode and verification attention on tensor cores, the configurations tables name\n");
+  std::printf("decode and verification attention on tensor cores, the configurations and key splits tables name\n");
   int dev = 0, major = 0, minor = 0;
   CK(cudaGetDevice(&dev));
   CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
@@ -4132,6 +4205,19 @@ void test_attention_rows_configs() {
     rows_configs_case(128, 4, 8, 2000, 0, naming, cc);    // two rows a warp
     rows_configs_case(256, 6, 4, 3000, 900, naming, cc);  // a sliding window
   }
+  int counts = 0;
+  for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
+    const auto& r = tables::kRoundSplitsRules[i];
+    bool again = false;  // a shape and count an earlier table names
+    for (int j = 0; j < i; ++j) {
+      const auto& b = tables::kRoundSplitsRules[j];
+      again = again || (b.nh == r.nh && b.nkv == r.nkv && b.hd == r.hd && b.splits == r.splits);
+    }
+    if (again || r.hd > 256) continue;
+    round_splits_case(r.nh, r.nkv, r.hd, r.splits, cc);
+    ++counts;
+  }
+  if (!counts) std::printf("  skip no table names a round's key splits\n");
 }
 
 }  // namespace flyx::optest

@@ -17,6 +17,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/strata_pack.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 #include <climits>
 
 namespace flyx::cuda {
@@ -1139,7 +1140,8 @@ int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
-int round_splits(int hd, int nkv) {
+int round_splits(const KernelOptions& o, int nh, int nkv, int hd) {
+  if (const int named = round_splits_rule(own_table(o), nh, nkv, hd)) return named;
   return hd <= 256 || nkv < 1 ? kRoundSplits : std::max(1, std::min(kRoundSplitsWide, device_sm_count() / nkv));
 }
 

@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/variants/attention_rows.h"
 #include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
@@ -740,7 +741,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       static_assert(kQsaDecodeSplits <= kRoundSplits, "a round's partials hold the QSA layers' splits");
-      const int splits = std::max(round_splits(a->hd, a->nkv), a->index_state >= 0 ? kQsaDecodeSplits : 1);
+      // up to head dim 256 strata's rounds and EAGLE-4's steps write kRoundSplits partials a row and head into these,
+      // whatever count the tables name for the round (gen_gemm_tables.py refuses fewer there)
+      static_assert(round_splits_rules_at_least(256, kRoundSplits),
+                    "a round's partials hold strata's and EAGLE-4's kRoundSplits slots");
+      const int splits =
+          std::max(round_splits(m->opt.kernels, a->nh, a->nkv, a->hd), a->index_state >= 0 ? kQsaDecodeSplits : 1);
       part = std::max(part, attention_partial_floats(R, a->nh, a->hd, splits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, kRoundSplits));

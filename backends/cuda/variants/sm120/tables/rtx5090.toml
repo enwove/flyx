@@ -888,10 +888,21 @@ rules = [
 ]
 
 # Qwen3.8-27B's attention rounds (24 query heads over 4 K/V heads of 256 dims, FP8 K/V; kernels/attention_rows.cu): the
-# rows kernel's launch by a round's rows (warps a block at most, the blocks an SM its bounds ask, the key tiles its
-# copies keep in flight, rows a block; every one a row's bits).  `cuda_bench attnround 24 4 260000 1,2,3,...,16` (us a
-# layer's round at 260,000 keys) with FLYX_BENCH_Q8=1 (queries in e4m3, rows_attention_q=fp8) and without (binary16
-# queries), against the generic launch (FLYX_BENCH_TUNING=rtx5070); RTX 5090 32 GB, driver 595.112.13, 575 W.
+# key splits of a round's partials (round_splits), and the rows kernel's launch by a round's rows (warps a block at
+# most, the blocks an SM its bounds ask, the key tiles its copies keep in flight, rows a block; every one a row's bits).
+# 85 splits: two blocks of the 4 K/V heads' on each of the 170 SMs.  `cuda_bench attnround 24 4 260000
+# 1,2,3,...,16` (us a layer's round at 260,000 keys) with FLYX_BENCH_Q8=1 (queries in e4m3, rows_attention_q=fp8) and
+# without (binary16 queries), and against the generic launch at 85 and 64 splits (FLYX_BENCH_TUNING=rtx5070,
+# FLYX_BENCH_SPLITS=85 / 64); RTX 5090 32 GB, driver 595.112.13, 575 W.  At 1 / 2 / 4 / 8 / 12 / 16 rows, e4m3:
+# 350 / 355 / 353 / 389 / 702 / 769 (the generic launch at 85: 351 / 386 / 411 / 442 / 859 / 865; at 64: 424 / 494 /
+# 533 / 553 / 1105 / 1111); binary16: 347 / 368 / 374 / 468 / 887 / 923 (346 / 365 / 393 / 775 / 1522 / 1536; 419 /
+# 474 / 506 / 1012 / 1714 / 1975).
+[[round_splits]]
+nh = 24
+nkv = 4
+hd = 256
+splits = 85
+
 [[attention_rows]]
 rows = [1, 4]
 max_warps = 8

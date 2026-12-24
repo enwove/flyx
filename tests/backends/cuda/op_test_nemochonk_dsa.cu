@@ -713,7 +713,7 @@ void test_attention_mqa256() {
     round_f16(V);
     kv16 *dK = up_f16(K), *dV = up_f16(V);
     const KvRef kv{dK, dV, nullptr, nullptr};
-    const int splits = round_splits(hd, nkv);
+    const int splits = round_splits(opts(TL), nh, nkv, hd);
     float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits));
     for (const int rows : {1, 4, 16, 37, 300}) {
       const bool pass = rows > FLYX_MAX_ROWS;

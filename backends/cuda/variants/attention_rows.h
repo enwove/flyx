@@ -36,4 +36,24 @@ inline constexpr bool attention_rows_one_warp(int nh, int nkv) {
   return nkv > 0 && nh >= nkv && nh % nkv == 0 && nh / nkv <= 8;
 }
 
+// The key splits of a round's attention table `sku` names for heads of this shape (its [[round_splits]]), 0 where it
+// names none.
+inline constexpr int round_splits_rule(int sku, int nh, int nkv, int hd) {
+  for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
+    const auto& r = tables::kRoundSplitsRules[i];
+    if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd) return r.splits;
+  }
+  return 0;
+}
+
+// Whether every count of key splits the tables name for a round's attention at head dims up to `hd` is `least` or
+// more.
+inline constexpr bool round_splits_rules_at_least(int hd, int least) {
+  for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
+    const auto& r = tables::kRoundSplitsRules[i];
+    if (r.hd <= hd && r.splits < least) return false;
+  }
+  return true;
+}
+
 }  // namespace flyx::cuda
