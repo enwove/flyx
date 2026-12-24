@@ -627,11 +627,9 @@ struct MoeBlock {
   bool paged_gather_r1 = false;
   bool paged_gather_multi = false;
   bool paged_all_resident = false;
-  // The experts off the device, and whether the GPU reads each of them from its pinned pages through the group table
-  // (none staged or computed on the CPU): what a prompt pass gathers (regions/paged_pass_gather.h).  A group the
-  // prompt layout streams is on the device while the layer runs, and counts as the device's in both.
+  // The experts off the device: what a prompt pass gathers (regions/paged_pass_gather.h).  A group the prompt layout
+  // streams is on the device while the layer runs, and counts as the device's.
   int paged_cold_experts = 0;
-  bool paged_cold_in_place = false;
   // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
   // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
   bool paged_cold_pass_readable = false;

@@ -28,8 +28,8 @@
 namespace flyx::cuda {
 
 // A layer as its paged groups hold it (paged::paged_gather_layer), with the experts the bound layout leaves off the
-// device.  A pass reads each of those from its pinned host pages through the group table (layer.group_bases:
-// paged_cold_in_place), and copies them from there.
+// device.  A pass reads each of those from its pinned host pages through the group table (layer.group_bases), and
+// copies them from there.
 struct PassGatherLayer {
   PagedGatherLayer layer;
   int cold_experts = 0;

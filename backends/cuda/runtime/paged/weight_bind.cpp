@@ -700,15 +700,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         any_ptr_changed = true;
       }
       const int cold_experts = want_all_res ? 0 : std::max(0, el.n_experts - res_experts - streamed_experts);
-      const bool cold_read_in_place = !want_all_res && cold_in_place;
       // A pass stages a pageable group into the layer's tables alone.
       const bool pageable_read = !any_pageable_cold_in_layer || paged_pass_reads_tables(m, moe);
       if (!want_all_res && !pageable_read) pageable_pass_unread_model = true;
       const bool cold_pass_reads = !want_all_res && cold_pass_readable && pageable_read;
-      if (moe.paged_cold_experts != cold_experts || moe.paged_cold_in_place != cold_read_in_place ||
-          moe.paged_cold_pass_readable != cold_pass_reads) {
+      if (moe.paged_cold_experts != cold_experts || moe.paged_cold_pass_readable != cold_pass_reads) {
         moe.paged_cold_experts = cold_experts;
-        moe.paged_cold_in_place = cold_read_in_place;
         moe.paged_cold_pass_readable = cold_pass_reads;
         any_ptr_changed = true;
       }
