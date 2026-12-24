@@ -32,12 +32,14 @@ mtp        the MTP: flyx bench MODEL --drafter-file MTP --prompts SET --limit P 
            code_short, greedy and seeded (--temperature 0.7 --top-p 0.95 --seed 7); plain (--no-spec), then MTP chains
            (--no-draft-trees) and MTP trees (--draft-trees): every prompt's tokens must be plain decoding's; tokens a
            round recorded, below 1.5 a FAIL.
-precision  kld --save with --index32-bin's build (the model's index_key_bits set to 32) and --ref with this one, on
-           --long-texts at positions 8K and 32K: mean KL <= 1e-3.  llama.cpp's KL of binary16 K/V against float32 on the
-           same file (llama-perplexity -c 8192 --chunks 1 -ctk f32 -ctv f32 --kl-divergence-base, then the default
-           caches with --kl-divergence; a --long-texts file of 16K tokens or more): <= 1e-3.  llama.cpp's index-key
-           cache type, read from --llama-src (the indexer's cache made with the attention's type_k, the context's, and
-           that type's default): the model's 16 must be its default (GGML_TYPE_F16).
+precision  kld --save with --index32-bin's build and --ref with this one, on --long-texts at positions 8K and 32K: mean
+           KL <= 1e-3.  --index32-bin is a build of this commit with one line changed: in models/nemochonk/nemochonk.cpp
+           (NemoChonk::attention_block), `a.index_key_bits = 16;` made `a.index_key_bits = 32;` (float32 index
+           keys; no option sets it).  llama.cpp's KL of binary16 K/V against float32 on the same file
+           (llama-perplexity -c 8192 --chunks 1 -ctk f32 -ctv f32 --kl-divergence-base, then the default caches with
+           --kl-divergence; a --long-texts file of 16K tokens or more): <= 1e-3.  llama.cpp's index-key cache type,
+           read from --llama-src (the indexer's cache made with the attention's type_k, the context's, and that type's
+           default): the model's 16 must be its default (GGML_TYPE_F16).
 speed      flyx bench on moe_offload and code_short, -n 128, plain and MTP; prefill of prompt_6k.txt; llama-bench -fa 1
            -p 512 -n 128 -r 2: recorded.  --qwen with --main-bin: Qwen3.5-4B's decode with --main-bin's build and this
            one, the same flags, within 2%.
@@ -635,7 +637,9 @@ def main():
     ap.add_argument("--precision-tokens", type=int, default=64,
                     help="the precision step's compared positions a depth (default %(default)s)")
     ap.add_argument("--vision-prompt", default="Describe this image in detail.", help="the vision step's question")
-    ap.add_argument("--index32-bin", type=Path, help="the precision step: a build whose model sets index_key_bits 32")
+    ap.add_argument("--index32-bin", type=Path,
+                    help="the precision step: a build of this commit with a.index_key_bits = 32 in "
+                         "models/nemochonk/nemochonk.cpp's NemoChonk::attention_block (float32 index keys)")
     ap.add_argument("--base-bin", type=Path, help="the compare step: the build whose speed this one's is compared with")
     ap.add_argument("--qwen", type=Path, help="the speed step: Qwen3.5-4B's file, run with this build and --main-bin's")
     ap.add_argument("--main-bin", type=Path, help="the speed step: a build of main, for --qwen")
