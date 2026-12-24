@@ -771,6 +771,11 @@ void publish_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat,
     rt.enter_prefill(*flat.c_pass(), preserve_resident_kv, live_device_ceiling, live_pinned_ceiling);
 }
 
+// The ranges pinned as resident: the objects' own fixed-VA ones and the shared pool's slots.
+size_t resident_pieces(const PagedRuntime& rt) {
+  return rt.fixed_resident_pieces().size() + rt.pool_resident_pieces().size();
+}
+
 void place_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat) {
   const flyx_res_layout lay = flat.make_layout();
   rt.place(lay);
@@ -1109,7 +1114,7 @@ void test_resident_objects_pinned_at_load() {
   EXPECT(rt.plan_pull_ahead() == 1 && rt.lists().pull_ahead == 1);
   const int expert = rt.find_object_by_key(101);
   EXPECT(expert >= 0);
-  EXPECT(rt.resident_pieces().size() == 1);
+  EXPECT(resident_pieces(rt) == 1);
   EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // 2g resident pin + 2g streaming arena mapped at load
   EXPECT(rt.device_pool().created_bytes() == 4 * g);
   EXPECT(rt.device_pool().lent_bytes() == 4 * g);
@@ -1149,7 +1154,7 @@ void test_resident_objects_pinned_at_load() {
   flat2.resident_slots.clear();
   flat2.rebind_pointers();
   publish_flat(rt, flat2);
-  EXPECT(rt.resident_pieces().empty());
+  EXPECT(resident_pieces(rt) == 0);
   EXPECT(rt.objects().get(expert).mapped_bytes == 0);
   EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // streaming arena only
 }
@@ -1917,7 +1922,7 @@ void test_pin_failure_leaves_old_plan_live() {
   hand_finish(flat_a, 1);
   flat_a.header.rows = 111;
   publish_flat(rt, flat_a);
-  EXPECT(rt.plan_rows() == 111 && rt.resident_pieces().empty());
+  EXPECT(rt.plan_rows() == 111 && resident_pieces(rt) == 0);
 
   const int expert = rt.find_object_by_key(401);
   rt.objects().map_device(expert, 2 * g);  // whole-prefix mode: the interval pin acquire must refuse
@@ -1930,13 +1935,13 @@ void test_pin_failure_leaves_old_plan_live() {
   EXPECT(throws_type<std::logic_error>([&] { publish_flat(rt, flat_b); }));
   EXPECT(rt.plan_rows() == 111);                    // old plan still live...
   EXPECT(rt.lists().steps.size() == 1);             // ...with its lists...
-  EXPECT(rt.resident_pieces().empty());             // ...and no half-taken pin
+  EXPECT(resident_pieces(rt) == 0);                 // ...and no half-taken pin
   EXPECT(rt.objects().get(expert).mapped_bytes == 2 * g);  // the manual whole-prefix map is untouched
 
   rt.objects().unmap_device(expert);
   publish_flat(rt, flat_b);
   EXPECT(rt.plan_rows() == 222);
-  EXPECT(rt.resident_pieces().size() == 1);
+  EXPECT(resident_pieces(rt) == 1);
   EXPECT(rt.objects().get(expert).mapped_bytes == 4 * g);
 }
 
@@ -2047,7 +2052,7 @@ void test_mask_gates_resident_collection() {
     hand_step(flat, {}, {}, {}, {});
     hand_finish(flat, 1);
     publish_flat(rt, flat);
-    EXPECT(rt.resident_pieces().empty());  // class not migrated: nothing pinned, nothing simulated
+    EXPECT(resident_pieces(rt) == 0);  // class not migrated: nothing pinned, nothing simulated
     EXPECT(rt.objects().total_mapped_device_bytes() == 0);
   }
   {
@@ -2058,7 +2063,7 @@ void test_mask_gates_resident_collection() {
     hand_step(flat, {}, {}, {}, {});
     hand_finish(flat, 1);
     publish_flat(rt, flat);
-    EXPECT(rt.resident_pieces().size() == 1 && rt.objects().total_mapped_device_bytes() == 2 * g);
+    EXPECT(resident_pieces(rt) == 1 && rt.objects().total_mapped_device_bytes() == 2 * g);
 
     auto dropped = flat;
     dropped.objects[0].resident = 0;
@@ -2067,12 +2072,12 @@ void test_mask_gates_resident_collection() {
     dropped.rebind_pointers();
     rt.set_active_classes_mask(0);
     publish_flat(rt, dropped);
-    EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
+    EXPECT(resident_pieces(rt) == 1);  // inactive class: pin carried, not retired under it
     EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
 
     rt.set_active_classes_mask(kAllObjectClasses);
     publish_flat(rt, dropped);
-    EXPECT(rt.resident_pieces().empty());
+    EXPECT(resident_pieces(rt) == 0);
     EXPECT(rt.objects().total_mapped_device_bytes() == 0);
   }
 }
@@ -9816,7 +9821,7 @@ struct SettledModel {
                        rt.device_pool().created_bytes(), rt.device_pool().lent_bytes(), rt.simulated_peak_dev_bytes(),
                        rt.plan_pinned_peak_bytes(), rt.shared_pool_prefill_end_bytes(),
                        rt.shared_pool_decode_end_bytes(), rt.shared_pool_prefill_arena_bytes(), rt.plan_phase(),
-                       rt.resident_pieces().size(), rt.fixed_resident_pieces().size(),
+                       resident_pieces(rt), rt.fixed_resident_pieces().size(),
                        rt.last_decode_resident_holds().size(), rt.workspace_in_arena(), rt.lists().steps.size(),
                        rt.last_load_diag().device.limit, rt.last_load_diag().device.required_arena,
                        rt.last_load_diag().device.outside_arena, rt.backing_epoch()});

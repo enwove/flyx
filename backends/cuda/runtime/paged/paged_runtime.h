@@ -180,9 +180,9 @@ class PagedRuntime {
   uint64_t backing_epoch() const { return backing_epoch_.load(std::memory_order_acquire); }
   int plan_pull_ahead() const { return pull_ahead_; }
   // Every range pinned as resident at load_plan (the executor never releases one): the objects' own fixed-VA ranges,
-  // then the shared pool's slots, whole objects (object, 0, bytes).
-  std::vector<StepPiece> resident_pieces() const;
+  // and the shared pool's slots, whole objects (object, 0, bytes).
   const std::vector<StepPiece>& fixed_resident_pieces() const { return fixed_resident_holds_; }
+  const std::vector<StepPiece>& pool_resident_pieces() const { return pool_resident_holds_; }
   // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
