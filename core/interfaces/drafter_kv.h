@@ -22,6 +22,21 @@ inline int drafter_kv_ordinal(const flyx_model_desc& d, int state) {
   return ordinal;
 }
 
+// Whether the model tree declares planes for description state `state` (models/drafters/drafter_tree.cpp
+// paged_drafter_node): a DFlash2's, a DSpine's or a DSpark layer's cache.  An MTP layer's and EAGLE-4's caches it
+// leaves to the session, so only these may bind the slots' drafter planes.
+inline bool drafter_kv_declared(const flyx_model_desc& d, int state) {
+  if (state < 0) return false;
+  for (int b = 0; b < d.n_blocks; ++b) {
+    const flyx_block& blk = d.blocks[b];
+    if ((blk.kind == FLYX_BLOCK_DFLASH2 && blk.dflash2.kv == state) ||
+        (blk.kind == FLYX_BLOCK_DSPINE && blk.dspine.kv == state) ||
+        (blk.kind == FLYX_BLOCK_DSPARK_LAYER && blk.dspark_layer.kv == state))
+      return true;
+  }
+  return false;
+}
+
 // The part of drafter cache `ordinal`'s K (side 0) or V (side 1) plane: unique among every drafter cache's planes,
 // whichever owner holds them, as a plan file tells objects no layer or visit owns apart by part alone.
 inline int drafter_kv_part(int ordinal, int side) { return 2 * ordinal + side; }

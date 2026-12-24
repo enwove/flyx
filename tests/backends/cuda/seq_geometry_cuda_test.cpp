@@ -6,7 +6,10 @@
 // the homes are the real build's (flyx_seq::cap, rows_cap, kv_home; flyx_bmodel::wide_rows).  Every position in host
 // memory: a cache in tiers is TIERED in every mode, never PAGED.  With a paged runtime that has no K/V objects: OWNER
 // without a session id is refused with nothing made, LIVE and OFF build in their own memory, every mode is quoted as
-// before the runtime, and two OWNER sessions live side by side bind nothing.  Needs a GPU.
+// before the runtime, and two OWNER sessions live side by side bind nothing.  ABI 147's drafter homes, DFlash2's
+// stacked cache on the tiny model: never PAGED under LIVE or OFF; under OWNER, PAGED exactly where the model tree
+// declares its drafter's planes (KvSpec::drafter) and VMM is present, the same bytes built before they exist.  Needs a
+// GPU.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/modelfile/modelfile.h"
@@ -348,6 +351,40 @@ int main(int argc, char** argv) {
     }
     for (flyx_seq* s : pair)
       if (s) api->seq_free(s);
+  }
+  {
+    flyx::interfaces::ModelOptions with_dflash;
+    with_dflash.drafter = "dflash2";
+    const auto dflash = flyx::models::open(file, with_dflash, &err);
+    flyx_bmodel* dm = nullptr;
+    check(dflash && api->open(&dflash->desc(), &opts, &dm) == 0 && dm, "a DFlash2 model opens");
+    if (dm) {
+      const Geometry d_live = geometry(api, dm, device, FLYX_PAGED_KV_LIVE);
+      const Geometry d_off = geometry(api, dm, device, FLYX_PAGED_KV_OFF);
+      const Geometry d_own = geometry(api, dm, device, FLYX_PAGED_KV_OWNER);
+      std::vector<const KvSpec*> drafts;
+      for (const KvSpec& k : dm->states.kv)
+        if (k.draft) drafts.push_back(&k);
+      check(d_live.rc == 0 && d_off.rc == 0 && d_own.rc == 0 && !drafts.empty() &&
+                d_live.draft_homes.size() == drafts.size() && d_off.draft_homes.size() == drafts.size() &&
+                d_own.draft_homes.size() == drafts.size(),
+            "DFlash2: a home for each drafter cache in every mode");
+      int declared = 0, paged = 0;
+      for (size_t i = 0; i < drafts.size() && i < d_own.draft_homes.size(); ++i) {
+        const KvSpec& k = *drafts[i];
+        declared += k.drafter >= 0;
+        paged += d_own.draft_homes[i] == FLYX_KV_HOME_PAGED;
+        check(d_live.draft_homes[i] != FLYX_KV_HOME_PAGED && d_off.draft_homes[i] == d_live.draft_homes[i],
+              "DFlash2: LIVE and OFF keep drafter cache " + std::to_string(i) + " where the build puts it");
+        check(d_own.draft_homes[i] == (k.drafter >= 0 && vmm_supported() ? FLYX_KV_HOME_PAGED : d_live.draft_homes[i]),
+              "DFlash2 OWNER: drafter cache " + std::to_string(i) + " PAGED exactly where its planes are declared");
+      }
+      check(declared == int(drafts.size()), "DFlash2: the model tree declares its stacked cache's planes");
+      check(d_own.size.paged == 0 && d_own.size.device == d_live.size.device,
+            "DFlash2 OWNER before its drafter's planes exist: the same build, nothing bound");
+      std::printf("tiny DFlash2: %zu drafter caches, %d PAGED under OWNER\n", drafts.size(), paged);
+      api->close(dm);
+    }
   }
   flyx_seq_layout bad = device;
   bad.paged_kv = 3;

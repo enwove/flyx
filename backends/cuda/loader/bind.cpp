@@ -20,6 +20,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/drafter_kv.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
 #include "ops/sampling/sampling.h"
@@ -129,7 +130,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
              !keep_kv16[size_t(i)])
                 ? m->kv_format
                 : kv_storage::KvFormat::binary16;
-        m->states.kv.push_back({s.layers, s.n_kv, s.head_dim, fmt, s.draft != 0, s.window});
+        KvSpec& kv = m->states.kv.emplace_back(KvSpec{s.layers, s.n_kv, s.head_dim, fmt, s.draft != 0, s.window});
+        if (interfaces::drafter_kv_declared(d, i)) kv.drafter = interfaces::drafter_kv_ordinal(d, i);
         break;
       }
       case FLYX_STATE_INDEXER:

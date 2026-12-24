@@ -36,6 +36,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
+#include "core/interfaces/drafter_kv.h"
 
 namespace flyx::cuda {
 
@@ -518,9 +519,9 @@ void late_flush(flyx_seq* s) {
 
 // One past the last row a round of `rows` rows launched now may write: its rows past the position the host last read
 // and the rounds in flight, and the rows its drafter's block writes past them for the next round (DSpark's block
-// attention: KvBuf::draft_ref).
+// attention: KvBuf::draft_ref; the manifest's drafter_kv_lead_rows).
 long long round_end(const flyx_seq* s, int rows) {
-  return (long long)s->position + s->in_flight_rows() + rows + std::max(FLYX_MAX_ROWS, s->m->wide_rows);
+  return (long long)s->position + s->in_flight_rows() + rows + interfaces::drafter_kv_lead_rows(s->m->wide_rows);
 }
 
 // Ahead of a launch of `rows` rows of a sequence: a round's, or a prompt pass's from its position.
@@ -4113,11 +4114,11 @@ struct SnapshotProbe {
   std::vector<PagedSpan> windows;  // the routed ShortConv round slots a load writes (their windows: paged_fill_host_window)
 };
 
-// The K/V cache's planes are its visit's ObjectTable objects bound as the sequence's own layout, at the object's live
-// base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object (paged::paged_move), so a plane without
-// device pages is read from, or restored into, the host copy the passes pull.  Not routed (copied through their pointers
-// as before, refused when unmapped): host_read planes, sparse staging (pageable), hosted QSA, split FP8 scales, a cache
-// whose pointers are not the objects' bases.
+// The K/V cache's planes are its visit's (or its drafter's) ObjectTable objects bound as the sequence's own layout, at
+// the object's live base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object
+// (paged::paged_move), so a plane without device pages is read from, or restored into, the host copy the passes pull.
+// Not routed (copied through their pointers, refused when unmapped): host_read planes, sparse staging (pageable),
+// hosted QSA, split FP8 scales, a cache whose pointers are not the objects' bases.
 bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
   if (!s->m->paged || b.paged_k_id < 0 || b.paged_v_id < 0 || b.pageable || b.qsa_host() || b.paged_kv_host_read ||
       b.ks_host || b.vk)

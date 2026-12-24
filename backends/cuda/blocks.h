@@ -134,6 +134,9 @@ struct KvSpec {
   bool draft = false;  // only drafting reads it (the MTP layer's): on the device, never in tiers
   int window = 0;      // >0: sliding-window ring cache kept on device (never tiered)
   bool sparse = false;
+  // A drafter cache the model tree declares planes for (core/interfaces/drafter_kv.h drafter_kv_declared): its drafter
+  // ordinal, the owner index of those planes; -1 otherwise.
+  int drafter = -1;
   bool fp8() const { return fmt == kv_storage::KvFormat::fp8; }
   bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
   bool scaled() const { return fmt != kv_storage::KvFormat::binary16; }
@@ -888,6 +891,9 @@ struct KvBuf {
   int paged_visit = -1;
   // The visits whose attention reads these planes and holds none (kv_shared blocks): their steps rebind them too.
   std::vector<int> paged_read_visits;
+  // A drafter cache bound to its drafter's planes (FLYX_RES_OWNER_DRAFTER): its drafter ordinal, whose steps rebind
+  // them (rebind_step_drafter_kv_pointers); -1 for a visit's planes and a cache in the sequence's own memory.
+  int paged_drafter = -1;
   int paged_k_id = -1;
   int paged_v_id = -1;
   size_t paged_k_scale_off = 0;

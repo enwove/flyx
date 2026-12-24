@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/kv_plane_fit.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/op_sizing.h"
 
 #include <algorithm>
@@ -29,6 +30,13 @@ constexpr int kOwnerVisit = FLYX_RES_OWNER_VISIT;
 int find_plane(const flyx_bmodel* m, ObjectClass kind, int visit, int part, uint64_t session_id = 0) {
   if (!m || !m->paged) return -1;
   const int base_id = m->paged->objects().find_by_owner(kind, kOwnerVisit, visit, part);
+  return base_id < 0 ? -1 : m->paged->session_object(session_id, base_id);
+}
+
+// The table id of drafter cache `drafter`'s K (side 0) or V (side 1) plane, or -1 when the model published none.
+int find_drafter_plane(const flyx_bmodel* m, int drafter, int side, uint64_t session_id) {
+  const int base_id = m->paged->objects().find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_DRAFTER, drafter,
+                                                        interfaces::drafter_kv_part(drafter, side));
   return base_id < 0 ? -1 : m->paged->session_object(session_id, base_id);
 }
 
@@ -152,14 +160,13 @@ int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool f
   return int64_t(rec.logical_bytes / row_all);
 }
 
-PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
-                              size_t scale_row, bool ring, bool own_layout, uint64_t session_id) {
+namespace {
+
+// The K plane `k_id` and the V plane `v_id` (-1: none) bound for a cache of `positions` slots (paged_kv_planes).
+PagedKvPlanes bind_kv_planes(const flyx_bmodel* m, int k_id, int v_id, int64_t positions, size_t plane_row, bool fp8,
+                             size_t scale_row, bool ring, bool own_layout) {
   PagedKvPlanes out;
-  if (!m || !m->paged || visit < 0 || positions <= 0) return out;
   const ObjectTable& table = m->paged->objects();
-  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0, session_id);
-  if (k_id < 0) return out;  // not covered by the manifest: the old allocation path serves this visit
-  const int v_id = find_plane(m, ObjectClass::kv_exact, visit, 1, session_id);
   // Each object is [data plane: slots][scale plane: slots] (scales only when fp8): slots from its logical bytes, the
   // scale plane right after the data plane; each plane holds every position the cache writes (kv_plane_fit.h).
   auto sizes = [&](int id) {
@@ -185,6 +192,26 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
   }
   out.bound = true;
   return out;
+}
+
+}  // namespace
+
+PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
+                              size_t scale_row, bool ring, bool own_layout, uint64_t session_id) {
+  if (!m || !m->paged || visit < 0 || positions <= 0) return {};
+  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0, session_id);
+  if (k_id < 0) return {};  // not covered by the manifest: the cache keeps its own allocation
+  return bind_kv_planes(m, k_id, find_plane(m, ObjectClass::kv_exact, visit, 1, session_id), positions, plane_row, fp8,
+                        scale_row, ring, own_layout);
+}
+
+PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row,
+                                      uint64_t session_id) {
+  if (!m || !m->paged || slots <= 0) return {};
+  const int k_id = find_drafter_plane(m, drafter, 0, session_id);
+  if (k_id < 0) return {};
+  return bind_kv_planes(m, k_id, find_drafter_plane(m, drafter, 1, session_id), slots, plane_row, /*fp8=*/false,
+                        /*scale_row=*/0, /*ring=*/false, /*own_layout=*/true);
 }
 
 bool has_paged_kv_draft(const flyx_bmodel* m) {
@@ -224,8 +251,11 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
   return m->paged->objects().current_device_base_ptr(id);
 }
 
-void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
-  if (!m || !m->paged || !s || visit < 0) return;
+namespace {
+
+// Rebinds the paged caches `binds` names to their objects' current addresses (rebind_step_kv_pointers').
+template <class Binds>
+void rebind_kv_pointers(const flyx_bmodel* m, flyx_seq* s, Binds&& binds) {
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
   auto resolve_live = [&](int id) -> uint8_t* {
@@ -235,10 +265,7 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
   const bool own = own_layout_of(s);
   for (size_t ki = 0; ki < s->kv.size(); ++ki) {
     KvBuf& kb = s->kv[ki];
-    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    if (kb.paged_visit != visit &&
-        std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) == kb.paged_read_visits.end())
-      continue;
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0 || !binds(kb)) continue;
     if (own) require_own_planes(table, kb);  // this step's kernels address them next
     if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     uint8_t* k_base = resolve_live(kb.paged_k_id);
@@ -272,10 +299,26 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
       }
     }
   }
+}
+
+}  // namespace
+
+void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
+  if (!m || !m->paged || !s || visit < 0) return;
+  rebind_kv_pointers(m, s, [visit](const KvBuf& kb) {
+    return kb.paged_visit == visit ||
+           std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) != kb.paged_read_visits.end();
+  });
+  const ObjectTable& table = m->paged->objects();
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_visit != visit || sc.paged_obj_id < 0) continue;
     sc.win = reinterpret_cast<float*>(table.current_device_base_ptr(sc.paged_obj_id));
   }
+}
+
+void rebind_step_drafter_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
+  if (!m || !m->paged || !s) return;
+  rebind_kv_pointers(m, s, [](const KvBuf& kb) { return kb.paged_drafter >= 0; });
 }
 
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
