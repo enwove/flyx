@@ -5,7 +5,7 @@
 // with no end mark, back to back), spelled with a real byte-level tokenizer;
 // and Mistral's marks as the control tokens of a Tekken vocabulary.
 //
-//   grammar_test MODEL.flyx [TEKKEN_TOK.gguf]
+//   grammar_test MODEL.flyx TEKKEN_TOK.gguf
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -105,8 +105,8 @@ std::string mistral_call(const std::string& name, const std::string& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: grammar_test MODEL.flyx [TEKKEN_TOK.gguf]\n");
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: grammar_test MODEL.flyx TEKKEN_TOK.gguf\n");
     return 2;
   }
   ModelFile file;
@@ -422,41 +422,39 @@ int main(int argc, char** argv) {
 
     // The marks as control tokens (the Tekken fixture): each taken as its token where the grammar writes it and
     // nowhere else, its text spelled in ordinary tokens never; a call with no end mark compiles with them too.
-    if (argc > 2) {
-      ModelFile tfile;
-      Tokenizer ttok;
-      if (!tfile.open(argv[2], &err) || !ttok.load(tfile, &err)) {
-        std::fprintf(stderr, "%s: %s\n", argv[2], err.c_str());
-        return 1;
-      }
-      std::vector<int32_t> markers;
-      for (const std::string& mark : mistral_reply_tokens()) {
-        const int32_t id = ttok.added_id(mark);
-        if (!ttok.special(id)) {
-          ++failures;
-          std::printf("FAIL %s is no control token of %s\n", mark.c_str(), argv[2]);
-        }
-        markers.push_back(id);
-      }
-      Grammar tg;
-      tg.init(ttok, ttok.n_tokens() + 64, tfile.eos_ids(), markers);
-      const std::vector<TextSpan> no_spans;  // where special tokens are read: nowhere, every mark spelled out
-      auto expect_marks = [&](const char* what, const std::string& tag, const std::string& reply, bool want) {
-        expect(tg, what, tag, ttok.encode(reply), reply, want);
-        if (want)
-          expect(tg, (std::string(what) + ", its marks spelled out").c_str(), tag, ttok.encode(reply, &no_spans),
-                 reply, false);
-      };
-      expect_marks("mistral tokens, required: a thought, then two calls", required, thought + paris + tokyo, true);
-      expect_marks("mistral tokens, required: a call alone", required, paris, true);
-      expect_marks("mistral tokens, required: text only", required, thought + "Hello!", false);
-      expect_marks("mistral tokens, one call: one", single, thought + paris, true);
-      expect_marks("mistral tokens, one call: two", single, thought + paris + tokyo, false);
-      expect_marks("mistral tokens, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
-      expect_marks("mistral tokens, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
-      expect_marks("mistral tokens, json+tools: two calls back to back", both, thought + paris + tokyo, true);
-      expect_marks("mistral tokens, json+tools: a JSON answer", both, thought + answer, true);
+    ModelFile tfile;
+    Tokenizer ttok;
+    if (!tfile.open(argv[2], &err) || !ttok.load(tfile, &err)) {
+      std::fprintf(stderr, "%s: %s\n", argv[2], err.c_str());
+      return 1;
     }
+    std::vector<int32_t> markers;
+    for (const std::string& mark : mistral_reply_tokens()) {
+      const int32_t id = ttok.added_id(mark);
+      if (!ttok.special(id)) {
+        ++failures;
+        std::printf("FAIL %s is no control token of %s\n", mark.c_str(), argv[2]);
+      }
+      markers.push_back(id);
+    }
+    Grammar tg;
+    tg.init(ttok, ttok.n_tokens() + 64, tfile.eos_ids(), markers);
+    const std::vector<TextSpan> no_spans;  // where special tokens are read: nowhere, every mark spelled out
+    auto expect_marks = [&](const char* what, const std::string& tag, const std::string& reply, bool want) {
+      expect(tg, what, tag, ttok.encode(reply), reply, want);
+      if (want)
+        expect(tg, (std::string(what) + ", its marks spelled out").c_str(), tag, ttok.encode(reply, &no_spans),
+               reply, false);
+    };
+    expect_marks("mistral tokens, required: a thought, then two calls", required, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, required: a call alone", required, paris, true);
+    expect_marks("mistral tokens, required: text only", required, thought + "Hello!", false);
+    expect_marks("mistral tokens, one call: one", single, thought + paris, true);
+    expect_marks("mistral tokens, one call: two", single, thought + paris + tokyo, false);
+    expect_marks("mistral tokens, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
+    expect_marks("mistral tokens, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
+    expect_marks("mistral tokens, json+tools: two calls back to back", both, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, json+tools: a JSON answer", both, thought + answer, true);
   }
 
   // Nothing to hold the reply to.

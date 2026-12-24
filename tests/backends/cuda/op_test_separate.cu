@@ -371,8 +371,7 @@ void separate_nvfp4_exact_case(int R, int I) {
 // A round's cold experts copied on a side stream, then the down GEMM over the copies, a dependent launch right after
 // the wait for them, launched and from a captured graph as in a gathered round: every round gives the bits of the same
 // GEMM over the experts in place.  Each round first overwrites the copies' buffer, so the GEMM must read the copies
-// only after its wait for them: a read ahead of it gives stale bytes in a few rounds of many (expert_cache_cuda's
-// rounds with the cache off show it more often than this case).
+// only after its wait for them: a read ahead of it gives stale bytes in a few rounds of many, hence kRepeats rounds.
 void copied_bank_after_its_copies_case(int dtype) {
   constexpr int E = 16, K = 256, N = 1024, top_k = 8, kRepeats = 100;
   const BlockLayout bl = blocks_layout(dtype);

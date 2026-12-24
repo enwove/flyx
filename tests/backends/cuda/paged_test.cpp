@@ -7813,9 +7813,9 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   rt.clear();
 }
 
-// Regression test: when a phase-0 plan carries a tight plan->host_peak_bytes budget, load_plan must allocate the plan's
-// stage ring byte for byte, release transient D2H/H2D bounce buffers, and trim idle host_pool_ handles so total pinned
-// memory stays within plan->host_peak_bytes.
+// A phase-0 plan that carries a tight plan->host_peak_bytes budget: load_plan allocates the plan's stage ring byte for
+// byte, releases the transient D2H/H2D bounce buffers and trims idle host_pool_ handles, so that the pinned memory in
+// all stays within plan->host_peak_bytes.
 static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
