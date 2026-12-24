@@ -33,8 +33,8 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
 // Called right after PagedRuntime place / enter_prefill / enter_decode.
 void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr, uint32_t n_cold_splits = 0);
 
-// After a decode publish of `plan` and its binds: lets the publishes that follow leave the weights alone while they stay
-// where this one put them (PagedRuntime::settle_weights).
+// After a decode publish of `plan` and its binds (which ran the gather probe and cleared the tail preload): lets the
+// publishes that follow leave the weights alone while they stay where this one put them (PagedRuntime::settle_weights).
 void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan);
 
 // True if `m` has migrated its weights onto PagedRuntime.

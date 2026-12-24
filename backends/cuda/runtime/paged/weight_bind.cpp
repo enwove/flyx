@@ -1030,10 +1030,6 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
 
 void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan) {
   if (!has_paged_weights(m) || !m->paged) return;
-  const PagedWeightsState& st = *m->paged_weights;
-  // The one-time gather probe is a decode bind's to run (measure_paged_gather).
-  if (!st.from_test && !st.paged_gather_measured && !st.expert_layers.empty()) return;
-  if (!st.tail_pinned_tids.empty() || !st.tail_schedule.empty()) return;
   m->paged->settle_weights(plan);
 }
 
