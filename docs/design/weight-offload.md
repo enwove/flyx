@@ -485,10 +485,11 @@ bytes the fixed split would have used. Once the experts are packed, these are th
 before, every layer whose experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the
 fixed split, and the others share the rest. It keeps the experts the device holds, so a new reply waits for no
 copies but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
-of the [learned profile](#per-request-plans) or of the model's own priors. The order in which a reply's first rounds
-give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every other layer is
-planned as it is without the cache. A mid-decode rebalance leaves out the layers the bound layout gives a cache:
-their rounds bring in what they route to. The round prices the load seeds once its decode layout is published
+of the learned decode expert profile (the `expert_profile` backend option,
+[server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
+reply's first rounds give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every
+other layer is planned as it is without the cache. A mid-decode rebalance leaves out the layers the bound layout gives
+a cache: their rounds bring in what they route to. The round prices the load seeds once its decode layout is published
 (`plan::price_decode_round`) read a cache layer's routed experts from the device where neither expert heat nor the
 model's priors say which experts its slots will hold: priced on the layout's residents alone, a drafter's wider rounds
 would cost more than plain ones and never run, and the clock corrects only rounds that run.
