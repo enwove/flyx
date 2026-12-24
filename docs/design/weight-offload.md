@@ -118,13 +118,15 @@ reads its drafter's parts in place. Where the held layout keeps on the device al
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
 (`Engine::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
-`plan::price_decode_round`), the lookup rounds the sessions ran at its lookup prices, and the other tokens at its best
-round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). Before the
+`plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
+round plan: what a round's drafts kept is in the tokens it gave), and the tokens no round gave (a reply's first) at its
+best round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`), as
+the load rates the two before anything is decoded. Before the
 load publishes either, each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
 (`UnifiedPlan::expert_cache_layers`); once it publishes one, both are priced again on the layers whose caches went live,
 so what the two differ by is where the drafter's weights are. A summary
-copied from its document is mostly lookup rounds of many drafts, which the layout that keeps more of the target on the
-device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
+copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs,
+which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
 57 ms with the drafter's weights in host memory, 98 ms with them held); a chat reply is drafted by the drafter, which
 the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
 there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes

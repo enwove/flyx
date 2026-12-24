@@ -810,7 +810,7 @@ double Engine::layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& m
     if (plans_.drafter_trees[i]) continue;
     chain = std::max(chain, SpecController::layout_tokens(prices_.tokens, plans_.drafters[i], plans_.widths[i]) / p.ms[i]);
   }
-  return plan::mixed_rate(mix, double(std::max(sessions, 1)) * chain, p.lookup_ms, sessions);
+  return plan::mixed_rate(mix, double(sessions) * chain, p.ms, p.lookup_ms, sessions);
 }
 
 void Engine::price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan,

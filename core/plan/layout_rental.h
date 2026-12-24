@@ -73,33 +73,43 @@ class DecodeConcurrency {
   double ms_ = 0.0, session_ms_ = 0.0;
 };
 
-// The tokens decoded since the layouts were last weighed, and the lookup rounds among the rounds that made them (by
-// lookup width) with the tokens those gave.  A layout's rate is for what decoding does: a summary copied from its
-// document is mostly lookup rounds of many tokens, which a layout that keeps more of the target on the device runs
-// faster than one that holds the drafter's weights.
+// The tokens decoded since the layouts were last weighed, and the rounds that made them: the lookup rounds by lookup
+// width, the others by round plan (plain decoding's, a drafter's), with the tokens each kind gave.  A layout's rate is
+// for what decoding does: a summary copied from its document is mostly lookup rounds of many tokens and drafted rounds
+// that keep nearly all their drafts, which a layout that keeps more of the target on the device runs faster than one
+// that holds the drafter's weights; a chat's drafted rounds keep a few drafts each, which the held drafter's layout
+// runs faster.
 struct DecodedMix {
-  double tokens = 0.0, lookup_tokens = 0.0;
-  std::vector<double> lookup_rounds;
+  double tokens = 0.0, lookup_tokens = 0.0, round_tokens = 0.0;
+  std::vector<double> lookup_rounds, rounds;
 
   void add(const DecodedMix& o) {
     tokens += o.tokens;
     lookup_tokens += o.lookup_tokens;
-    if (lookup_rounds.size() < o.lookup_rounds.size()) lookup_rounds.resize(o.lookup_rounds.size(), 0.0);
-    for (size_t k = 0; k < o.lookup_rounds.size(); ++k) lookup_rounds[k] += o.lookup_rounds[k];
+    round_tokens += o.round_tokens;
+    const auto add_counts = [](std::vector<double>& to, const std::vector<double>& from) {
+      if (to.size() < from.size()) to.resize(from.size(), 0.0);
+      for (size_t k = 0; k < from.size(); ++k) to[k] += from[k];
+    };
+    add_counts(lookup_rounds, o.lookup_rounds);
+    add_counts(rounds, o.rounds);
   }
 };
 
-// The tokens a millisecond a layout decodes `mix` at: its lookup rounds at the layout's `lookup_ms` (by lookup width),
-// the rest of its tokens at `chain` tokens a millisecond (the layout's best round of a drafter's chain or plain
-// decoding).  Prices of `sessions` sessions' rounds together (a round of each) price each session's at their share.
-// No tokens: `chain` alone.
-inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& lookup_ms, int sessions) {
+// The tokens a millisecond a layout decodes `mix` at: its rounds at the layout's prices of them (`round_ms` by round
+// plan, `lookup_ms` by lookup width), the tokens no round gave (a reply's first, its prompt's) at `chain` tokens a
+// millisecond (the layout's best round of a drafter's chain or plain decoding).  Prices of `sessions` sessions' rounds
+// together (a round of each) price each session's at their share.  No tokens: `chain` alone.
+inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
+                         const std::vector<double>& lookup_ms, int sessions) {
   if (chain <= 0.0) return 0.0;
   if (mix.tokens <= 0.0) return chain;
+  const double share = 1.0 / double(std::max(sessions, 1));
   double ms = 0.0;
   for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
-    ms += mix.lookup_rounds[k] * lookup_ms[k] / double(std::max(sessions, 1));
-  ms += std::max(0.0, mix.tokens - mix.lookup_tokens) / chain;
+    ms += mix.lookup_rounds[k] * lookup_ms[k] * share;
+  for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i] * share;
+  ms += std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
 

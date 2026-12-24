@@ -41,6 +41,7 @@ Generation::~Generation() {
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
   decoded_.tokens = double(emitted_);
   decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
+  decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
   e_->note_decoded(decoded_);
   e_->generation_ended();
   s_->set_in_use(false);
@@ -1397,6 +1398,9 @@ bool Generation::round(bool wait, bool* busy) {
       }
       ++result_.round_choices[choice_idx];
       result_.round_accepted[choice_idx] += r.n_accepted;
+      if (decoded_.rounds.size() <= choice_idx) decoded_.rounds.resize(choice_idx + 1, 0.0);
+      ++decoded_.rounds[choice_idx];
+      decoded_.round_tokens += r.n_tokens;
     }
   }
   // A tree's trunk (its first drafts that are the drafter's chain: tree_chain_rows) accepted the accepted tokens it

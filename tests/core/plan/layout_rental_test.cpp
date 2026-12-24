@@ -14,10 +14,12 @@
 //   * each take starts the count over.
 //   plan::mixed_rate, a layout's rate for what was decoded:
 //   * nothing decoded: the chain's rate;
-//   * lookup rounds at the layout's lookup prices, the other tokens at its chain's rate, so a summary copied by lookup
-//     rounds and a chat drafted by the drafter can each lead in another layout;
-//   * prices of sessions decoding together: each session's lookup round its share of the launch;
-//   * lookup widths past the prices add no time; mixes add.
+//   * each round at the layout's price of it (lookup rounds by width, the others by round plan), the tokens no round
+//     gave at its chain's rate, so a summary copied by lookup rounds and drafts that keep nearly all their drafts, and
+//     a chat whose drafts keep a few, can each lead in another layout;
+//   * every token from a round: the chain prices none;
+//   * prices of sessions decoding together: each session's round its share of the launch;
+//   * rounds and lookup widths past the prices add no time; mixes add.
 #include <cmath>
 #include <string>
 #include <vector>
@@ -114,40 +116,55 @@ void concurrency_weighs_time_and_skips_idle() {
   check(c.take() == 4, "the stretch closed: four sessions");
 }
 
-void mix_prices_lookup_rounds_at_each_layout() {
-  // A held drafter's layout: its chain 44 tokens/s, a lookup round of 15 drafts 98 ms; the layout that reads the
-  // drafter's weights from host memory: 36 tokens/s, 57 ms (Muse-Glimmer 30B Q4_K with DFlash2 on a 5090 kept to
-  // 15.1 GB).
-  const double held_chain = 0.044, read_chain = 0.036;
-  const std::vector<double> held_lookup = {90.0, 98.0}, read_lookup = {50.0, 57.0};
-  check(mixed_rate({}, held_chain, held_lookup, 1) == held_chain, "nothing decoded: the chain's rate");
-  // A summary copied from its document: 1055 tokens, 871 of them from 56 lookup rounds of 15 drafts.
+void mix_prices_its_rounds_at_each_layout() {
+  // Muse-Glimmer 30B Q4_K with DFlash2 on a 5090 kept to 15.1 GB, as the engine prices its two draft layouts: with
+  // the drafter's weights held, plain decoding 73.2 ms a round and DFlash2's 15 drafts 89.1, a lookup round of 7 or 15
+  // drafts 86.9 or 87.1; with them read from host memory, 41.3 and 173.4, 48.6 and 50.1.  Chains: the held layout's
+  // 44 tokens/s, the other's plain decoding's 24.
+  const double held_chain = 0.044, read_chain = 1.0 / 41.3;
+  const std::vector<double> held_rounds = {73.2, 89.1}, read_rounds = {41.3, 173.4};
+  const std::vector<double> held_lookup = {86.9, 87.1}, read_lookup = {48.6, 50.1};
+  check(mixed_rate({}, held_chain, held_rounds, held_lookup, 1) == held_chain, "nothing decoded: the chain's rate");
+  // Eight summaries copied from their documents: 1127 tokens, 849 of them from 56 lookup rounds of 15 drafts, 270
+  // from 17 rounds of 15 drafts that kept nearly all of them, a reply's first from its prompt.
   DecodedMix summary;
-  summary.tokens = 1055.0;
-  summary.lookup_tokens = 871.0;
+  summary.tokens = 1127.0;
+  summary.lookup_tokens = 849.0;
   summary.lookup_rounds = {0.0, 56.0};
-  const double held = mixed_rate(summary, held_chain, held_lookup, 1);
-  const double read = mixed_rate(summary, read_chain, read_lookup, 1);
-  check(std::abs(held - 1055.0 / (56.0 * 98.0 + 184.0 / held_chain)) < 1e-12, "lookup rounds at their price, the rest at the chain's");
-  check(read > held, "a summary decodes faster with more of the target on the device");
-  // Chat: 1036 tokens, 3 of them from 3 lookup rounds.
+  summary.round_tokens = 270.0;
+  summary.rounds = {0.0, 17.0};
+  const double held = mixed_rate(summary, held_chain, held_rounds, held_lookup, 1);
+  const double read = mixed_rate(summary, read_chain, read_rounds, read_lookup, 1);
+  check(std::abs(held - 1127.0 / (56.0 * 87.1 + 17.0 * 89.1 + 8.0 / held_chain)) < 1e-12,
+        "each round at the layout's price of it, the tokens no round gave at the chain's");
+  check(read > held, "summaries decode faster with more of the target on the device");
+  // Eight chats: 1036 tokens from 250 rounds of 15 drafts and the replies' first.
   DecodedMix chat;
   chat.tokens = 1036.0;
-  chat.lookup_tokens = 3.0;
-  chat.lookup_rounds = {0.0, 3.0};
-  check(mixed_rate(chat, held_chain, held_lookup, 1) > mixed_rate(chat, read_chain, read_lookup, 1),
+  chat.round_tokens = 1028.0;
+  chat.rounds = {0.0, 250.0};
+  check(mixed_rate(chat, held_chain, held_rounds, held_lookup, 1) >
+            mixed_rate(chat, read_chain, read_rounds, read_lookup, 1),
         "chat decodes faster with the drafter's weights held");
-  // Two sessions whose rounds share a launch as cheaply as one session's: each one's lookup round is half of the pair's
-  // and the chain gives twice the tokens, so the pair decodes the mix twice as fast.
-  check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_lookup, 2) - 2.0 * held) < 1e-12,
+  DecodedMix rounds_only = chat;
+  rounds_only.tokens = rounds_only.round_tokens;
+  check(mixed_rate(rounds_only, held_chain, held_rounds, held_lookup, 1) ==
+            mixed_rate(rounds_only, 2.0 * held_chain, held_rounds, held_lookup, 1),
+        "every token from a round: the chain prices none");
+  // Two sessions whose rounds share a launch as cheaply as one session's: each one's round is half of the pair's and
+  // the chain gives twice the tokens, so the pair decodes the mix twice as fast.
+  check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_rounds, held_lookup, 2) - 2.0 * held) < 1e-12,
         "two sessions in one launch: twice one session's tokens a millisecond");
-  // Lookup widths the prices do not cover add no time; their tokens are still the mix's.
+  // Rounds and lookup widths the prices do not cover add no time; their tokens are still the mix's.
   DecodedMix wider = summary;
   wider.lookup_rounds.push_back(5.0);
-  check(mixed_rate(wider, held_chain, held_lookup, 1) == held, "a width past the prices: no time added");
+  wider.rounds.push_back(5.0);
+  check(mixed_rate(wider, held_chain, held_rounds, held_lookup, 1) == held, "rounds past the prices: no time added");
   DecodedMix more = chat;
   more.add(summary);
-  check(more.tokens == 2091.0 && more.lookup_tokens == 874.0 && more.lookup_rounds[1] == 59.0, "mixes add");
+  check(more.tokens == 2163.0 && more.lookup_tokens == 849.0 && more.lookup_rounds[1] == 56.0 &&
+            more.round_tokens == 1298.0 && more.rounds[1] == 267.0,
+        "mixes add");
 }
 
 }  // namespace
@@ -161,6 +178,6 @@ int main() {
   unknown_rates_forget();
   concurrency_alone_and_none();
   concurrency_weighs_time_and_skips_idle();
-  mix_prices_lookup_rounds_at_each_layout();
+  mix_prices_its_rounds_at_each_layout();
   return flyx::test::finish("layout_rental_test");
 }
