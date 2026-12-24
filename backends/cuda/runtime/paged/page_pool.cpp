@@ -376,11 +376,6 @@ void PagePool::unhold(size_t bytes) {
   held_bytes_ -= std::min(held_bytes_, bytes);
 }
 
-size_t PagePool::held_bytes() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return held_bytes_;
-}
-
 size_t PagePool::peak_lent_bytes() const {
   std::lock_guard<std::mutex> lock(mu_);
   return peak_lent_bytes_;

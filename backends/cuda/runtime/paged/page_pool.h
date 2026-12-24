@@ -117,7 +117,6 @@ class PagePool {
   void hold(size_t bytes);       // of the holder's lent bytes, these are now held
   void take_held(size_t bytes);  // held bytes the holder takes back for its own use
   void unhold(size_t bytes);     // held bytes the holder gives back next
-  size_t held_bytes() const;
 
   bool is_host() const { return host_; }
   int device() const { return device_; }
