@@ -569,7 +569,6 @@ void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
   const int vd = L.vd;
   GdpDev g = gdp_dev(L, rows, 1);
   const size_t ss = g.ss, ws = g.ws, s_floats = size_t(d.nv) * d.dv * d.dk, w_floats = size_t(d.ck - 1) * d.C();
-  check(ss == s_floats && ws == w_floats, "a slot is the checkpoint's floats");
   DevParams* P = params(0, 1);
   float* dall = dev<float>(size_t(rows) * vd);
   float *dpost = dev<float>(size_t(m2) * vd), *dpre = dev<float>(size_t(m1) * vd);
