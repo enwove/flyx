@@ -347,18 +347,8 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
   }
   const RoutedShares shares(model);
   for (const auto& [layer, uses] : own) {
-    int top_k = tree_routed_top_k(model.tree, layer);
-    if (top_k <= 0) {  // the top_k whose touch at the step's rows is what the round's in-place reads state
-      double full = 0.0, read = 0.0;
-      for (const interfaces::StepUse* u : uses) {
-        full += double(u->bytes);
-        read += double(u->read_in_place_bytes > 0 ? u->read_in_place_bytes : u->bytes);
-      }
-      const int experts = std::max(shares.total(layer), 1);
-      const double touched = full > 0.0 ? std::clamp(read / full, 0.0, 1.0) : 1.0;
-      const double per_row = 1.0 - std::pow(1.0 - touched, 1.0 / double(step_rows));
-      top_k = std::clamp(int(std::llround(double(experts) * per_row)), 1, experts);
-    }
+    const int top_k = tree_routed_top_k(model.tree, layer);
+    if (top_k <= 0) continue;  // no MoE node states the layer's routes
     RoutedReads rr;
     for (const interfaces::StepUse* u : uses) {
       const ResourceObject& o = m.objects[size_t(u->object)];

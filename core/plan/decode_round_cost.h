@@ -80,8 +80,8 @@ struct DecodeRoundModel {
   // PlanAllocator::expert_cache_live_layers; before a publish, those the solve gave it,
   // UnifiedPlan::expert_cache_layers); null: none.
   const std::vector<int>* cache_layers = nullptr;
-  // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k); null: what the
-  // draft round's in-place reads of them state.
+  // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k); a layer it
+  // states none for (or null) prices none of those experts.
   const interfaces::ModuleNode* tree = nullptr;
 };
 
@@ -109,11 +109,10 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
 //
 // A drafter's own routed experts (an expert layer no layer step reads, which its draft round reads: an MTP's,
 // drafters::mtp_routed_experts) are read by each draft step, a MoE call of its own over the draft round step's rows
-// (one, an MTP's) routing to the layer's top_k (tree_routed_top_k, else what the draft round's in-place reads of them
-// state for its rows).  One step's reads are priced as price_decode_round prices a layer's groups: each group's
-// distinct touched bytes by its share of the routes (measured heat, else the prior, else uniform), from device memory;
-// those in pinned host memory read in place; a pageable group copied whole, with its staging launch, in a step that
-// hits it.
+// (one, an MTP's) routing to the layer's top_k as the model tree states it (tree_routed_top_k).  One step's reads are
+// priced as price_decode_round prices a layer's groups: each group's distinct touched bytes by its share of the routes
+// (measured heat, else the prior, else uniform), from device memory; those in pinned host memory read in place; a
+// pageable group copied whole, with its staging launch, in a step that hits it.
 struct DrafterReadPrice {
   double context_ms = 0.0;    // the parts the drafters' context step reads (ResourceObject::read_by_context): every
                               // round, a plain one too
