@@ -523,7 +523,7 @@ hot layers more of their experts, with it every layer takes an equal share (**Th
 turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
 its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
-`cuda_op_test --filter expert_cache_rate` times the two kernels: 3.0 us a layer when every routed expert is on the
+`cuda_bench expert_cache` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
 16 blocks to 256 alike.
 

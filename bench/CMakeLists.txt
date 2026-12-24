@@ -24,6 +24,7 @@ target_link_libraries(q4k_panel_bench PRIVATE flyx_cuda_cold_cpu flyx_core)
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
+                            microbench/expert_cache.cu
                             microbench/relflash.cu
                             microbench/relround.cu
                             microbench/loopctl.cu

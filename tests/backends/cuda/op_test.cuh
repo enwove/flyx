@@ -531,7 +531,6 @@ void test_grouped_conv();
 void test_fp4();
 void sweep_hybrid_split();
 void test_expert_cache();
-void sweep_expert_cache();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_dense_cpu_mlp_exact();  // op_test_hybrid.cu
 void test_penalize();
