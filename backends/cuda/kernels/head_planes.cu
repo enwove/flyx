@@ -737,19 +737,33 @@ __device__ __forceinline__ bool takes(float v, int i, float bv, int bi) { return
 
 // The candidates of kHeadPickChunk tokens of a row (grid: rows x chunks): the tokens whose hi is not below the row's
 // largest lo, their exact logits a warp each, the best into part_v / part_i [rows][chunks] (-inf, INT_MAX: none).
+// The row's last block to finish (done[r], zero between launches: it leaves it zero) chooses the row from its chunks'
+// best, 0 where no logit is a number: takes() orders (value, token) totally, so any order of the chunks gives the
+// choice a pass over them in order gives (k_argmax_final's).
 __global__ void __launch_bounds__(kThreads) k_head_pick(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
                                                         int N, int K, const int8_t* __restrict__ A,
                                                         const float* __restrict__ dA, const float* hi, int ld,
                                                         const float* bounds, int parts, float* part_v, int* part_i,
-                                                        const DevGen* G) {
+                                                        int* done, int* choice, const DevGen* G) {
   __shared__ int cand[kHeadPickChunk];
   __shared__ int n_cand;
   __shared__ float sv[kWarps];
   __shared__ int si[kWarps];
+  __shared__ bool last;
   pdl_trigger();
   pdl_wait();  // hi and the bounds come from the screen, the rows from before it
   if (G && !screens(G)) return;  // the request's choice is choose_rows'
   const int r = blockIdx.x, chunk = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int v0 = chunk * kHeadPickChunk, v1 = min(N, v0 + kHeadPickChunk);
+  // The thread's tokens' hi asked for with the bounds (both the screen's), before the largest lo is known.
+  constexpr int kPer = kHeadPickChunk / kThreads;
+  static_assert(kHeadPickChunk % kThreads == 0, "a chunk's tokens are the block's threads' kPer each");
+  float up[kPer];
+#pragma unroll
+  for (int k = 0; k < kPer; ++k) {
+    const int v = v0 + int(threadIdx.x) + k * kThreads;
+    up[k] = v < v1 ? hi[size_t(r) * ld + v] : 0.f;
+  }
   float t = -INFINITY;
   for (int i = threadIdx.x; i < parts; i += blockDim.x) t = fmaxf(t, bounds[size_t(r) * parts + i]);
 #pragma unroll
@@ -760,9 +774,11 @@ __global__ void __launch_bounds__(kThreads) k_head_pick(const uint8_t* __restric
   t = sv[0];
 #pragma unroll
   for (int w = 1; w < kWarps; ++w) t = fmaxf(t, sv[w]);
-  const int v0 = chunk * kHeadPickChunk, v1 = min(N, v0 + kHeadPickChunk);
-  for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
-    if (!(hi[size_t(r) * ld + v] < t)) cand[atomicAdd(&n_cand, 1)] = v;
+#pragma unroll
+  for (int k = 0; k < kPer; ++k) {
+    const int v = v0 + int(threadIdx.x) + k * kThreads;
+    if (v < v1 && !(up[k] < t)) cand[atomicAdd(&n_cand, 1)] = v;
+  }
   __syncthreads();
   const int n = n_cand, units = K / 32;
   float bv = -INFINITY;
@@ -775,29 +791,35 @@ __global__ void __launch_bounds__(kThreads) k_head_pick(const uint8_t* __restric
   __syncthreads();  // sv is read above
   if (lane == 0) sv[warp] = bv, si[warp] = bi;
   __syncthreads();
+  const int chunks = int(gridDim.y);
   if (threadIdx.x == 0) {
     for (int w = 1; w < kWarps; ++w)
       if (takes(sv[w], si[w], bv, bi)) bv = sv[w], bi = si[w];
-    part_v[size_t(r) * gridDim.y + chunk] = bv;
-    part_i[size_t(r) * gridDim.y + chunk] = bi;
+    part_v[size_t(r) * chunks + chunk] = bv;
+    part_i[size_t(r) * chunks + chunk] = bi;
+    __threadfence();  // the chunk's best out before the count that says so
+    last = atomicAdd(done + r, 1) == chunks - 1;
   }
-}
-
-// Each row's choice from its chunks' best (k_argmax_final): 0 where no logit is a number.
-__global__ void k_head_choice(const float* part_v, const int* part_i, int chunks, int* choice, const DevGen* G) {
-  pdl_trigger();
-  pdl_wait();
-  if (G && !screens(G)) return;  // the request's choice is choose_rows'
-  const int r = blockIdx.x;
-  if (threadIdx.x != 0) return;
-  float bv = -INFINITY;
-  int bi = INT_MAX;
-  for (int b = 0; b < chunks; ++b) {
-    const float v = part_v[r * chunks + b];
-    const int i = part_i[r * chunks + b];
+  __syncthreads();
+  if (!last || warp != 0) return;
+  __threadfence();  // every chunk's best, as the counts said
+  bv = -INFINITY;
+  bi = INT_MAX;
+  for (int b = lane; b < chunks; b += 32) {
+    const float v = __ldcg(part_v + size_t(r) * chunks + b);
+    const int i = __ldcg(part_i + size_t(r) * chunks + b);
     if (takes(v, i, bv, bi)) bv = v, bi = i;
   }
-  choice[r] = bi == INT_MAX ? 0 : bi;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int i = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (takes(v, i, bv, bi)) bv = v, bi = i;
+  }
+  if (lane == 0) {
+    choice[r] = bi == INT_MAX ? 0 : bi;
+    done[r] = 0;
+  }
 }
 
 // ---- launches -----------------------------------------------------------------------------------------------------
@@ -1024,11 +1046,15 @@ void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int 
                    : rows == 2 ? launch_screen<2, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
                    : rows <= 4 ? launch_screen<4, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
                                : launch_screen<8, 2>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L);
+  // the rows' counts of chunks done: the scratch's counters, zero between launches (Scratch::round_count)
+  if (!sc.round_count || sc.round_count_cap < size_t(rows)) {
+    std::fprintf(stderr, "flyx-cuda: a head screen of %d rows without the scratch's counters\n", rows);
+    std::abort();
+  }
   const int chunks = ceil_div(V, kHeadPickChunk);
   launch_dependent(k_head_pick, dim3(rows, chunks), dim3(kThreads), L, W.data, W.scales, V, K, A, dA,
-                   static_cast<const float*>(hi), ld, static_cast<const float*>(p.bounds), grid, p.part_v, p.part_i, G);
-  launch_dependent(k_head_choice, dim3(rows), dim3(32), L, static_cast<const float*>(p.part_v),
-                   static_cast<const int*>(p.part_i), chunks, p.choice, G);
+                   static_cast<const float*>(hi), ld, static_cast<const float*>(p.bounds), grid, p.part_v, p.part_i,
+                   sc.round_count, p.choice, G);
 }
 
 }  // namespace flyx::cuda

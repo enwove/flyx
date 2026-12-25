@@ -52,6 +52,8 @@ struct HeadPick {
 // every logit, not the logits.  With p.G, where the request does not screen: choice untouched and hi the logits
 // gemm_blocks_staged gives (of W's first V tokens).  A round of more rows takes the GEMM on the tensor cores and its
 // choice: the screen's products of every row on the dp4a units cost more there than the low plane's bytes it saves.
+// The rows come from L's scratch, as does a counter a row (Scratch::round_count, zero between launches): the last of
+// a row's pick blocks to finish chooses.
 constexpr int kHeadScreenRows = 8;
 void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int ld, const HeadPick& p, const Launch& L);
 
