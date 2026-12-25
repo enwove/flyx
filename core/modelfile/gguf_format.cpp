@@ -313,14 +313,19 @@ std::string pre_tokenizer(const json& meta) {
 // A gpt2 file's add_bos_token is its tokenizer's post-processor (Muse Glimmer's TemplateProcessing puts
 // <|begin_of_text|> before every text, Cascade-3's <s>): a raw prompt begins with the bos token, the .flyx file's
 // prefix_ids.
+// A gpt2 vocabulary split as tekken-num3 (Mistral's Tekken) has no transformers tokenizer to match: its raw prompt
+// begins with <s>, as mistral_common's and llama.cpp's do (add_bos_token, on unless the file turns it off); a chat
+// template writes its own <s>, so a chat prompt has one.
 void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
   const std::string model = meta.value("tokenizer.ggml.model", "");
   const bool metaspace = model == "gemma4";
   if (model != "gpt2" && !metaspace) invalid("unsupported GGUF tokenizer model (need gpt2 or gemma4 BPE)");
+  const std::string pre = metaspace ? "gemma4" : pre_tokenizer(meta);
+  const bool is_tekken_num3 = pre == "tekken-num3";
   for (const char* key :
        {"tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
     if (meta.value(key, false)) invalid(std::string("unsupported GGUF tokenizer option ") + key);
-  const bool bos_prefix = !metaspace && meta.value("tokenizer.ggml.add_bos_token", false);
+  const bool bos_prefix = !metaspace && meta.value("tokenizer.ggml.add_bos_token", is_tekken_num3);
   if (!raw.seen_tokens || !raw.seen_types || !raw.seen_merges)
     invalid("GGUF tokenizer without tokens, token types or merges");
   if (!raw.has_tokens || raw.tokens.empty() || !raw.has_types || raw.types.size() != raw.tokens.size())
@@ -543,18 +548,18 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   }
   out->blobs["tokenizer.merges"] =
       std::string_view(reinterpret_cast<const char*>(merges_buf.data()), merges_buf.size());
-  const std::string pre = metaspace ? "gemma4" : pre_tokenizer(meta);
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
   const bool is_qwen4 = pre == "qwen4";
   const bool is_tekken = pre == "tekken";  // no normalizer, and a piece that is a token whole is that token
   // gemma4's normalizer none: its pre-tokenizer writes the spaces U+2581 (core/tokenizer), its byte_ids below
-  const bool nfc =
-      !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4 || is_tekken));
+  const bool nfc = !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4 ||
+                                                                               is_tekken || is_tekken_num3));
   out->header["tokenizer"] = {
       {"pretokenizer", pre},
       {"normalizer", nfc ? "nfc" : "none"},
-      {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4 || is_tekken)},
+      {"ignore_merges",
+       meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4 || is_tekken || is_tekken_num3)},
       {"n_tokens", n},
       {"n_merges", n_merges}};
   if (metaspace) {

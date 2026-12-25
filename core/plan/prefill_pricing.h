@@ -38,12 +38,12 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/key_set.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -80,10 +80,10 @@ struct PrefillPricingInputs {
   HostTierFacts facts;  // the session's host-tier facts; the sets it points to must outlive the pricing
   // The decode layout resumed after the prompt's last pass (decode layout's resident keys) and its held peak.  nullptr or
   // empty: decode does not resume here, no return home is priced.
-  const std::unordered_set<uint64_t>* decode_resident_keys = nullptr;
+  const KeySet* decode_resident_keys = nullptr;
   std::optional<uint64_t> decode_placement_session;
   uint64_t decode_held_peak_bytes = 0;
-  // The move from the bound layout (R4: ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
+  // The move from the bound layout (ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
   // and build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.
   OtherPhaseMaskFn move_in_source;
   OtherPhaseMaskFn must_be_resident;

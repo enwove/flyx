@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/op_sizing.h"
+#include "models/common/kv_indexers.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 
@@ -39,6 +41,9 @@ int32_t dtype(const flyx_model_desc& d, int wi) {
   return t ? t->dtype : -1;
 }
 
+// Whether an attention block's indexer is DeepSeek's lightning indexer (FLYX_INDEX_DSA: NemoChonk's).
+bool has_dsa_indexer(const flyx_attn_block& a) { return a.has_indexer && a.index_mode == FLYX_INDEX_DSA; }
+
 // A block's node: its weights as packed, and its adapters as the backend carves them (adapter_sizing: the padded
 // rank, zeros for the block's unadapted linears), which stay with the block's layer: the carve pins the block, and the
 // opening keeps such a layer on the device (exec::adapter_resident_floor).
@@ -62,7 +67,8 @@ void add_lora_part(GenericWorkspaceDims& ws, int count, int stored_rank, int in_
   ws.k_max = std::max(ws.k_max, rank);
 }
 
-// Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.
+// Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.  A weight the
+// block does not have (-1) is not in the stack: the matrices around it are consecutive.
 void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::initializer_list<int> weights, int K) {
   if (K <= 0 || K % 256 != 0) return;
   int run_dt = -1;
@@ -77,6 +83,7 @@ void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::in
     run_rows = 0;
   };
   for (int wi : weights) {
+    if (wi < 0) continue;
     const flyx_tensor_view* t = tensor(d, wi);
     if (!t || t->ndim < 2) {
       flush_run();
@@ -93,7 +100,8 @@ void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::in
   flush_run();
 }
 
-// The workspace every layer of the target (and the MTP layer's attention and MLP blocks) shares.
+}  // namespace
+
 GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   GenericWorkspaceDims ws{};
   ws.hidden = d.hidden;
@@ -103,7 +111,10 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& wt = d.weights[w];
     if (!wt.t) continue;
-    if (is_q8_block_dtype(wt.t->dtype)) ws.q8_parts = true;
+    // 8-bit inputs, as the backend sizes its GEMM staging for them (settle_rows): GGML blocks', and whatever else takes
+    // them, MXFP4 experts beside float linears among them.
+    if (is_q8_block_dtype(wt.t->dtype) || wt.activations == FLYX_ACT_Q8 || wt.activations == FLYX_ACT_MXFP8_Q8)
+      ws.q8_parts = true;
     if ((wt.t->dtype == FLYX_DT_NVFP4 || wt.t->dtype == FLYX_DT_GGML_NVFP4) && wt.activations == FLYX_ACT_NVFP4_BF16)
       ws.f32_rows = true;
   }
@@ -113,36 +124,54 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       const auto& a = blk.attn;
       const int q_dim = a.n_heads * a.head_dim;
       const int kv_dim = a.n_kv * a.head_dim;
-      ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim);
+      const bool dsa = has_dsa_indexer(a);
+      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, a gate of
+      // its own (FLYX_GATE_SEPARATE), k, v and a DSA indexer's key projection, index_dim rows after them.
+      ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim + (dsa ? a.index_dim : 0));
       ws.act = std::max(ws.act, q_dim);
       ws.q = std::max(ws.q, q_dim);
       ws.n_heads = std::max(ws.n_heads, a.n_heads);
       ws.head_dim = std::max(ws.head_dim, a.head_dim);
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       if (a.window == 0) ws.has_global_attn = true;
-      if (a.gate == FLYX_GATE_SEPARATE)  // the backend stacks q | gate | k | v
-        add_decode_once(ws, d, {a.q, a.gate_w, a.k, a.v}, a.hidden);
-      else
-        add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
+      add_decode_once(ws, d,
+                      {a.q, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, a.k, a.v, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
+      if (dsa) {
+        // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
+        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
+        ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
+        ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
+        ws.act = std::max(ws.act, a.hidden);
+        ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
+        add_decode_once(ws, d, {a.index_q}, a.hidden);
+        add_decode_once(ws, d, {a.index_w}, a.hidden);
+      }
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;
       const int vw = g.nv * g.dv;
-      ws.proj = std::max(ws.proj, 2 * g.nk * g.dk + 2 * vw + 2 * g.nv);
+      const int u = std::max(g.updates, 1);  // delta steps a token (a gated delta product's)
+      // The projections' rows: the convolved channels, z's, then b's u and a's one a value head.
+      ws.proj = std::max(ws.proj, flyx_gdn_channels(&g) + vw + (u + 1) * g.nv);
       ws.act = std::max(ws.act, vw);
       ws.gdn_o = std::max(ws.gdn_o, vw);
       ws.gdn_nk = std::max(ws.gdn_nk, g.nk);
       ws.gdn_nv = std::max(ws.gdn_nv, g.nv);
       ws.gdn_dk = std::max(ws.gdn_dk, g.dk);
       ws.gdn_dv = std::max(ws.gdn_dv, g.dv);
+      ws.gdn_updates = std::max(ws.gdn_updates, u);
       ws.k_max = std::max({ws.k_max, g.hidden, vw});
-      add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
+      if (g.qkv < 0)  // q, k and v apart, the convolved channels' rows in that order
+        add_decode_once(ws, d, {g.q, g.k, g.v, g.z, g.b, g.a}, g.hidden);
+      else
+        add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
       add_decode_once(ws, d, {g.out}, vw);
       add_lora_part(ws, 4, max_lora_rank(g.lora), g.hidden, vw);
     } else if (blk.kind == FLYX_BLOCK_MLP) {
       const auto& f = blk.mlp;
-      ws.proj = std::max(ws.proj, 2 * f.inter);
+      // FLYX_MOE_RELU2 has no gate: up's rows alone, no gate half.
+      ws.proj = std::max(ws.proj, f.act == FLYX_MOE_RELU2 ? f.inter : 2 * f.inter);
       ws.act = std::max(ws.act, f.inter);
       ws.k_max = std::max({ws.k_max, f.hidden, f.inter});
       const flyx_tensor_view* gate = tensor(d, f.gate);
@@ -169,14 +198,22 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.moe_experts = std::max(ws.moe_experts, e.n_experts);
       ws.moe_topk = std::max(ws.moe_topk, e.top_k);
       ws.moe_inter = std::max(ws.moe_inter, e.inter);
-      ws.k_max = std::max({ws.k_max, e.hidden, e.inter, 2 * e.hidden, e.loop_rank, e.shared_inter});
+      ws.k_max = std::max({ws.k_max, e.hidden, e.inter, 2 * e.hidden, e.loop_rank, e.shared_inter, e.latent});
       if (e.has_shared) {
         add_decode_once(ws, d, {e.shared_gate, e.shared_up}, e.hidden);
         add_decode_once(ws, d, {e.shared_down}, e.shared_inter);
       }
+      if (e.latent > 0) {
+        // Latent experts: the routed rows projected to the latent width, the experts' sum back to hidden.
+        ws.moe_latent = std::max(ws.moe_latent, e.latent);
+        add_decode_once(ws, d, {e.latent_down}, e.hidden);
+        add_decode_once(ws, d, {e.latent_up}, e.latent);
+      }
       const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
       const int32_t gu_dt = dtype(d, gu), up_dt = dtype(d, e.up), dn_dt = dtype(d, e.down);
-      const bool mxfp4 = gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
+      // The MXFP4 pass experts are gpt-oss's gated ones (CUDA's mxfp4_pass_block): others, squared-ReLU experts among
+      // them, run as GGML blocks, whose scratch keeps a bf16 view of up to kMoeDefaultChunkRows rows.
+      const bool mxfp4 = e.act == FLYX_MOE_SWIGLU_OAI && gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
       moe_mxfp4 = moe_mxfp4 && mxfp4;
       ws.moe_stage.nvfp4 |= is_nvfp4(gu_dt) || is_nvfp4(up_dt) || is_nvfp4(dn_dt);
       ws.moe_stage.pass_view |= mxfp4 || is_float(gu_dt) || is_float(up_dt) || is_float(dn_dt);
@@ -199,6 +236,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   return ws;
 }
 
+namespace {
+
 // MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it, the layer's
 // scalar and its per-layer input stage (the gate, the projection and the norm after it).
 uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block) {
@@ -207,6 +246,54 @@ uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block)
                      f.has_out_scale ? f.out_scale : -1, f.has_per_layer ? f.per_layer_gate : -1,
                      f.has_per_layer ? f.per_layer_proj : -1, f.has_per_layer ? f.per_layer_norm.w : -1},
                     block);
+}
+
+// A wide residual's READ or WRITE block's bytes, as packed: a READ's weights and norm and, with has_side,
+// its side read's weights and norm (a READ without one has side_weights 0, which names a weight); a WRITE's weights and
+// retention.  Throws `refusal` where `block` is neither, or no READ where `read_only`.
+uint64_t wide_residual_bytes(const flyx_model_desc& d, int block, bool read_only, const std::string& refusal) {
+  const flyx_hc_block* h = block >= 0 && block < d.n_blocks && d.blocks[block].kind == FLYX_BLOCK_HC
+                               ? &d.blocks[block].hc
+                               : nullptr;
+  if (h && h->phase == FLYX_HC_READ)
+    return node_bytes(
+        d, {h->weights, h->norm.w, h->has_side ? h->side_weights : -1, h->has_side ? h->side_norm.w : -1}, -1);
+  if (h && h->phase == FLYX_HC_WRITE && !read_only) return node_bytes(d, {h->weights, h->retain}, -1);
+  throw std::invalid_argument(refusal);
+}
+
+// The target cache ordinal of K/V state `s` (SessionKvGeometry::cache_home's index, flyx_seq_layout's per-cache
+// arrays'): its place among the description's K/V states that are not a drafter's; -1 for any other state.
+int target_cache_ordinal(const flyx_model_desc& d, int s) {
+  const auto target_kv = [&](int j) { return d.states[j].kind == FLYX_STATE_KV && !d.states[j].draft; };
+  if (s < 0 || s >= d.n_states || !target_kv(s)) return -1;
+  int ordinal = 0;
+  for (int j = 0; j < s; ++j) ordinal += target_kv(j) ? 1 : 0;
+  return ordinal;
+}
+
+// Each DSA layer's selection on its steps (ResourceStep::kv_indexer, each distinct selection once): the native grouped
+// indexer of one-token blocks keeping the layer's token_budget, whatever its cache's home, and the target cache it
+// reads (indexed_cache).  A budget that keeps nothing (the backends refuse it) claims no saving.  A manifest without
+// steps (the load's weight view) or refused states none.
+void stamp_dsa_indexers(const flyx_model_desc& d, std::span<const int> mixers, ResourceManifest* m) {
+  if (!m->refusal.empty() || m->steps.empty()) return;
+  std::vector<int> spec_of(mixers.size(), -1), cache_of(mixers.size(), -1);
+  for (size_t p = 0; p < mixers.size(); ++p) {
+    const flyx_block& b = d.blocks[mixers[p]];
+    if (b.kind != FLYX_BLOCK_ATTN || !has_dsa_indexer(b.attn)) continue;
+    const KvIndexerSpec s = KvIndexerSpec::grouped_indexer_of_budget(1, b.attn.token_budget);
+    if (!s.valid()) continue;
+    spec_of[p] = native_indexer_id(m, s);
+    cache_of[p] = target_cache_ordinal(d, b.attn.kv);
+  }
+  for (ResourceStep& st : m->steps) {
+    if (st.kind != StepKind::layer || st.physical_layer < 0 || size_t(st.physical_layer) >= spec_of.size()) continue;
+    const size_t p = size_t(st.physical_layer);
+    if (spec_of[p] < 0) continue;
+    st.kv_indexer = spec_of[p];
+    st.indexed_cache = cache_of[p];
+  }
 }
 
 }  // namespace
@@ -287,6 +374,18 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
     layer.dims.hidden = d.hidden;
 
+    // The wide residual's READ and WRITE blocks the layer runs, stated with its mixer: a layer's dense
+    // weights are one object, its mixer's and FFN's, as the backends pack a layer's blocks.
+    uint64_t extra_bytes = 0;
+    if (!spec.layer_extras.empty())
+      for (int x : spec.layer_extras[i])
+        extra_bytes += wide_residual_bytes(d, x, /*read_only=*/false,
+                                           "decoder tree: layer " + lp +
+                                               "'s extra block is not a wide residual's READ or WRITE");
+    const auto add_extras = [&](ModuleNode& mixer) {
+      if (extra_bytes > 0) ModelTreeBuilder::add_dense_weights(mixer, lp + " wide residual dense", extra_bytes);
+    };
+
     const flyx_block& mb = d.blocks[spec.mixers[i]];
     if (mb.kind == FLYX_BLOCK_GDN) {
       const auto& g = mb.gdn;
@@ -297,26 +396,45 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       gn.dims.gdn_dk = g.dk;
       gn.dims.gdn_dv = g.dv;
       gn.dims.gdn_conv = g.conv;
+      const bool split = g.qkv < 0;  // q, k and v apart (read only then)
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
                                        g.out_norm.w, g.rule == FLYX_GDN_RULE_SSM ? g.conv_b : -1,
-                                       g.rule == FLYX_GDN_RULE_SSM ? g.D : -1},
+                                       g.rule == FLYX_GDN_RULE_SSM ? g.D : -1, split ? g.q : -1, split ? g.k : -1,
+                                       split ? g.v : -1},
                                    spec.mixers[i]));
+      add_extras(gn);
       gn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(gn));
     } else if (mb.kind == FLYX_BLOCK_ATTN) {
       const auto& a = mb.attn;
+      // A QSA indexer (Qwen4Exp's) selects groups of keys this tree does not size; its model builds its own tree.
+      if (a.has_indexer && !has_dsa_indexer(a))
+        throw std::invalid_argument("decoder tree: layer " + lp + "'s attention has a QSA indexer");
+      const bool dsa = has_dsa_indexer(a);
       ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
       an.dims.hidden = a.hidden;
       an.dims.n_heads = a.n_heads;
       an.dims.n_kv = a.n_kv;
       an.dims.head_dim = a.head_dim;
       an.dims.sliding_window = a.window;
+      if (dsa) {
+        // DSA: one-token groups, the layer's token_budget of them kept (DecoderTree::manifest stamps the
+        // same selection on the layer's steps).
+        an.dims.qsa_index_heads = a.index_heads;
+        an.dims.qsa_index_dim = a.index_dim;
+        an.dims.qsa_group = 1;
+        an.dims.qsa_keep = KvIndexerSpec::grouped_indexer_of_budget(1, a.token_budget).keep_blocks;
+      }
       ModelTreeBuilder::add_dense_weights(an, lp + " attn dense",
                         node_bytes(d, {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
                                        a.sinks, a.has_post_norm ? a.post_norm.w : -1,
-                                       a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1},
+                                       a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1,
+                                       dsa ? a.index_q : -1, dsa ? a.index_k : -1, dsa ? a.index_w : -1,
+                                       dsa ? a.index_q_in.w : -1, dsa ? a.index_q_in.b : -1,
+                                       dsa ? a.index_k_out.w : -1, dsa ? a.index_k_out.b : -1},
                                    spec.mixers[i]));
+      add_extras(an);
       KvCache kv{};
       kv.n_kv = a.n_kv;
       kv.head_dim = a.head_dim;
@@ -340,7 +458,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       throw std::invalid_argument("decoder tree: layer " + lp + "'s mixer is neither attention nor GDN");
     }
 
-    if (spec.ffns[i] < 0) {  // a mixer alone (Nemotron-H's before an attention)
+    if (spec.ffns[i] < 0) {  // a mixer alone (Nemotron-H's before an attention, NemoChonk's M blocks)
       body.children.push_back(std::move(layer));
       continue;
     }
@@ -388,6 +506,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                          e.has_expert_scale ? e.expert_scale : -1, e.has_post_norm ? e.post_norm.w : -1,
                          e.has_out_norm ? e.out_norm.w : -1, e.has_out_norm ? e.out_scale : -1},
                         -1);
+      // Latent experts: the projections to and from the latent width and the routed sum's norm.
+      if (e.latent > 0) own += node_bytes(d, {e.latent_down, e.latent_up, e.latent_norm.w}, -1);
       if (beside) shared += mlp_bytes(d, *beside, e.mlp);
       mn.dims.moe_router_bytes = double(own);
       mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
@@ -419,12 +539,17 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   // The head holds the output norm and its own matrix (ABI 109 reports the exact packed bytes from the head block);
   // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
   // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
-  // own adapter (none a decoder builds today) is carved and pinned with it.
+  // own adapter (none a decoder builds today) is carved and pinned with it, and the wide residual's READ the head's
+  // step runs first (NemoChonk's) joins it.
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;
+  uint64_t head_extra_bytes = 0;
+  for (int x : spec.head_extras)
+    head_extra_bytes += wide_residual_bytes(d, x, /*read_only=*/true,
+                                            "decoder tree: the head's extra block is not a wide residual's READ");
   root.children.push_back(tb.make_head(d.hidden, vocab_out,
                                        (tied ? 0 : align256(spec.pass.head_bytes)) + head_norm_bytes +
-                                           head_adapter_bytes,
+                                           head_adapter_bytes + head_extra_bytes,
                                        tied, head_lora_rank, ws.q8_parts, head_dt, head_ws));
   return root;
 }
@@ -445,15 +570,20 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
   }
   ManifestGenOptions o = opts;
   o.drafter_context_before_head = true;
+  const ModuleNode* t = nullptr;
   if (o.force_q8_workspace) {
     std::call_once(q8_once_, [&] {
       DecoderTreeSpec q8 = spec;
       q8.force_q8 = true;
       q8_tree_ = build_decoder_tree(d, q8);
     });
-    return generate_tree_manifest(q8_tree_, request, o, /*hooks=*/nullptr);
+    t = &q8_tree_;
+  } else {
+    t = tree(d, spec);
   }
-  return generate_tree_manifest(*tree(d, spec), request, o, /*hooks=*/nullptr);
+  GeneratedManifest gen = generate_tree_manifest(*t, request, o, /*hooks=*/nullptr);
+  stamp_dsa_indexers(d, spec.mixers, &gen.manifest);
+  return gen;
 }
 
 }  // namespace flyx::models::common

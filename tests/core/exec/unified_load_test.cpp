@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A CUDA-shaped backend with cpu_ref storage, no exact-open ABI and observable failure points.
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -670,6 +671,34 @@ int main(int argc, char** argv) {
     probe.memory = orig_memory;
     probe.seq_size = orig_seq_size;
     probe.enter_decode = orig_enter_decode;
+  }
+
+  // A backend that gives the load's decode layout an expert cache (flyx_backend_api::expert_cache_layers): the load's
+  // publish learns its live layers, as a session's does, so the rounds' priors (seed_unified_round_costs) and the
+  // first rounds price and learn the cache before any session publishes.
+  {
+    reject_phase = -2;
+    const auto orig_stats = probe.expert_cache_stats;
+    const auto orig_layers = probe.expert_cache_layers;
+    probe.expert_cache_stats = [](flyx_bmodel*, flyx_expert_cache_stats* out) {
+      *out = {};
+      out->enabled = 1;
+      return 0;
+    };
+    probe.expert_cache_layers = [](flyx_bmodel*, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
+      *n = 1;
+      if (capacity > 0) out[0] = {0, INT32_MAX, 0, 1};
+      return 0;
+    };
+    auto e = std::make_unique<Engine>();
+    err.clear();
+    const bool ok = e->load(argv[1], o, &err);
+    check(ok, "load with a live expert cache: " + err);
+    if (ok)
+      check(e->plan_allocator().expert_cache_live_layers() == std::vector<int>{0},
+            "the load's decode publish learns the layers its expert cache is live on");
+    probe.expert_cache_stats = orig_stats;
+    probe.expert_cache_layers = orig_layers;
   }
 
   // Drafter "none" string-comparison fix (not pointer equality) and cached WorkBatch flags:
@@ -1513,6 +1542,82 @@ int main(int argc, char** argv) {
       one_exp.n_blocks = 1;
       check(Engine::compute_decode_pool_fragment_room(one_exp) == 0, "single-expert MoE block has zero fragment room");
     }
+  }
+
+  // The sessions' bills grow at the load's decode publish: CUDA's publish runs the gather probe, which turns gather rows
+  // on, and every session then reserves their copies.  Where the grown sessions no longer fit beside the published
+  // layout, the load solves the layout again at their bills and publishes that one; sessions that keep their bills get
+  // one publish.  The probe's device takes the bytes a published layout holds off its free memory (as a paged pool
+  // does), has kRoom past the reserve and the steady pad for the layout (more than the 10 MiB the model holds on a
+  // roomy one), and its sessions hold `s_growth` more device bytes once a decode layout is published.
+  {
+    constexpr uint64_t kMiB = 1ull << 20;
+    static uint64_t s_room = 0, s_growth = 0, s_held = 0;
+    static std::vector<uint64_t> s_entered;  // what each decode layout entered holds
+    const flyx_backend_api saved = probe;
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096 * kMiB;
+      out->paged_device = s_held;
+      out->free = s_room > s_held ? s_room - s_held : 0;
+      out->granularity = 4096;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc != 0) return rc;
+      out->paged = 1;
+      out->host = out->pinned = out->host_mapped = 0;
+      out->device = out->unpaged_device = s_entered.empty() ? 0 : s_growth;
+      out->demand_device = 0;
+      return 0;
+    };
+    probe.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, int32_t* homes,
+                               int32_t n) {
+      const int rc = host->seq_kv_geometry(m, layout, size, homes, n);
+      if (rc != 0) return rc;
+      size->kv_cap += 2 * FLYX_MAX_ROWS;
+      size->paged = 1;
+      size->host = size->pinned = size->host_mapped = 0;
+      size->device = size->unpaged_device = s_entered.empty() ? 0 : s_growth;
+      size->demand_device = 0;
+      for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+      return 0;
+    };
+    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t, int64_t, flyx_kv_pool_usage* out) {
+      *out = {};
+      return 0;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      const int rc = host->enter_decode(m, plan);
+      if (rc == 0 && plan) {
+        s_held = plan->held_peak_bytes;
+        s_entered.push_back(plan->held_peak_bytes);
+      }
+      return rc;
+    };
+    EngineOptions grow_opts = o;
+    grow_opts.max_ctx = 512;
+    grow_opts.vram_reserve = 256 * kMiB;
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    constexpr uint64_t kRoom = 32 * kMiB;
+    auto load_with = [&](uint64_t growth) {
+      s_room = kept + kRoom;
+      s_growth = growth;
+      s_held = 0;
+      s_entered.clear();
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      return e->load(argv[1], grow_opts, &err);
+    };
+    check(load_with(0) && s_entered.size() == 1, "sessions that keep their bills: one decode layout at load: " + err);
+    const uint64_t first = s_entered.empty() ? 0 : s_entered[0];
+    // grown by every byte the device has free: beside no layout, so the load is refused once the layout is solved again
+    const bool grown = load_with(kept + kRoom);
+    check(!grown && s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
+          "sessions grown at the decode publish past their room: the layout solved again at their bills, holding "
+          "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
+    probe = saved;
   }
   return test::finish("unified_load");
 }

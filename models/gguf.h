@@ -7,9 +7,12 @@
 #pragma once
 
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/modelfile/modelfile.h"
 
@@ -74,13 +77,42 @@ class GgufMeta {
         throw std::runtime_error("GGUF " + key + ": non-uniform per-layer dimensions are not supported");
     return first;
   }
-  // A positive number.
-  double real_or(const std::string& key, double fallback) const {
+  // A per-block integer array of exactly len entries, each >= min; a scalar key of that name gives len copies of it (as
+  // llama.cpp's get_key_or_arr and python/reference/flyx_ref/nemochonk.py's per_block read both).
+  std::vector<int64_t> counts(const std::string& key, int len, int64_t min = 0) const {
+    const auto& v = at(key);
+    const std::string name = "GGUF " + prefix_ + key;
+    auto entry = [&](const nlohmann::json& x, const std::string& where) {
+      if (!x.is_number_integer() || (x.is_number_unsigned() && x.get<uint64_t>() > uint64_t(INT64_MAX)))
+        throw std::runtime_error(name + where + ": not an integer in range");
+      const int64_t n = x.get<int64_t>();
+      if (n < min) throw std::runtime_error(name + where + ": below " + std::to_string(min));
+      return n;
+    };
+    if (!v.is_array()) return std::vector<int64_t>(size_t(len), entry(v, ""));
+    if (v.size() != size_t(len))
+      throw std::runtime_error(name + ": " + std::to_string(v.size()) + " entries, not one a block (" +
+                               std::to_string(len) + ")");
+    std::vector<int64_t> out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out.push_back(entry(v[i], "[" + std::to_string(i) + "]"));
+    return out;
+  }
+  // A finite real of any sign (count_or/real_or take positives only); fallback where the key is absent.
+  double signed_real(const std::string& key, double fallback) const {
     if (!has(key)) return fallback;
+    const auto& v = at(key);
+    if (!v.is_number() || !std::isfinite(v.get<double>()))
+      throw std::runtime_error("GGUF " + prefix_ + key + ": not a finite number");
+    return v.get<double>();
+  }
+  // A positive number.
+  double real(const std::string& key) const {
     const auto& v = at(key);
     if (!v.is_number() || !(v.get<double>() > 0)) throw std::runtime_error("GGUF " + prefix_ + key + ": not a positive number");
     return v.get<double>();
   }
+  double real_or(const std::string& key, double fallback) const { return has(key) ? real(key) : fallback; }
   std::string text_or(const std::string& key, const std::string& fallback) const {
     return has(key) && at(key).is_string() ? at(key).get<std::string>() : fallback;
   }

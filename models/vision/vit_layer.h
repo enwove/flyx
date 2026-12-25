@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the ViT encoders of mmproj GGUFs with llama.cpp's names share (Muse Glimmer's and Inkling-2's): their layers
-// and the RGB normalization they declare.
+// What the ViT encoders of mmproj GGUFs with llama.cpp's names share: Muse Glimmer's and Inkling-2's their layers, and
+// they and Pixtral's the RGB normalization they declare.
 #pragma once
 
 #include <array>

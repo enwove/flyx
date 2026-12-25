@@ -1,0 +1,87 @@
+# Architecture
+
+System architecture, repository layout, execution pipeline, memory hierarchy, and invariants of `flyx`.
+
+---
+
+## 1. Repository Layout and Layer Boundaries
+
+Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together.
+
+```text
+include/flyx/         Public C API (flyx.h, version 5) and engine <-> backend ABI (backend_abi.h, version 135)
+core/                 Plain C++20 engine, zero CUDA headers
+  interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
+  modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
+  hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
+  plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets
+  session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
+  exec/               Engine load/unload, unified Request pipeline (request.h), Generation state machine,
+                      ReplyText (UTF-8 & stop strings), Scheduler (GPU thread & queue), Telemetry, C API
+  resources/          ResourceLedger and VRAM/host memory leases
+  speculation/        RoundChooser, SpecController (cost-weighted drafter/width selection), LookupDrafter
+  render/             ChatTemplate (native renderer or Jinja fallback), OpenAI/Anthropic/Responses converters
+  vision/             Base64/data-URI & in-memory image decoding (image.cpp), media-span prefix matching (media_span.h)
+  document/           Documents in requests as text: PDF (pdf.cpp), Office Open XML (ooxml.cpp over zip.cpp, xml.cpp),
+                      bounded DEFLATE (inflate.cpp), text files; a per-document Budget, the parse cache (document.cpp)
+  tokenizer/          Byte-level and SentencePiece BPE (template-only special tokens) and streaming UTF-8 decoder
+  grammar/            XGrammar compiler, cache, and per-request token matcher
+  os/                 OS abstraction (mmap, dynamic libraries, time, process/system stats, env.h, utf8.manifest)
+ops/<op>/ref.h        Float64 reference per op; ops/sampling/sampling.h (host/device token choice);
+                      ops/dtype/ggml.h (GGML block float64 semantics)
+models/               Architecture descriptions (blocks, weights, state) and Programs: qwen35/, qwen4exp/, llama/
+                      (Qwen3 and Llama), inkling2/ (Inkling-2's looped core and its inkling2v projector), gemma4/
+                      (Gemma 4 from GGUF or .flyx; its assistant from Google's directory or llama.cpp's GGUF,
+                      assistant.cpp; a layer of either, layer.h), vision/ (VisionAdapter preprocessing, smart-resize,
+                      3D MRoPE positions; qwen3vl.cpp, the ViT and merger Qwen3.5 and Qwen4Exp share), gguf.h
+  drafters/           Drafters the architectures share: DFlash2's block (dflash2.cpp: DFlash2 from a .flyx file, its
+                      authors' directory or a dflash GGUF; DFlash and DSpark, its block without convolutions, from a
+                      .flyx file or their authors' directory), DSpark from a Markov-context dflash GGUF (dspark.cpp),
+                      DSpine from a .flyx file or its authors' directory (dspine.cpp), EAGLE-4 (eagle4.cpp), their
+                      shared Qwen3 layers and context K/V (qwen3_layer.h), claimed, attached and given their program
+                      nodes by registry.cpp
+  formats/            Bidirectional chat formats: detection, reply parsing (tags/calls), XGrammar structural tags,
+                      and byte-identical native renderers (qwen35.cpp)
+backends/cpu_ref/     Independent float64 reference backend (shared library)
+backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, drafter_family.h (the
+                      drafters by paradigm: step MTP / KV-shared MTP / EAGLE-4, block DFlash2 / DSpark /
+                      DSpine; the model's table of their blocks and a sequence's scratch for them)
+  kernels/            CUDA kernels by op family (gemm*, attention*, gdn*, rows, sampling, draft, tree, vision);
+                      kernels.cuh declares all public launchers; common/ holds device.cuh and launch.h
+  regions/            Generic and fused region implementations (layers.cpp, linear.cpp, plan.cpp)
+  runtime/            Sequence buffers & VMM KV mapping (state.cpp), CUDA-graph rounds & rollback (runner.cpp),
+                      round-graph memory and each session's room for it (graphs.cpp), disk-offloaded vision
+                      weight streaming (vision_disk.cpp), adaptive host wait (sleep.cpp), NVML telemetry (device_stats.cpp)
+  runtime/paged/      Object residency, paged weight binding, transfers and execution of published plans
+  runtime/offload/    Expert layouts, host dot products and cold work dispatched through CpuExecution
+  loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
+  variants/           Compiled kernel configs (candidates.toml) and per-GPU tuning tables (<arch>/tables/<sku>.toml)
+apps/                 flyx-cli (unified `flyx` binary + terminal monitor), flyx-server (`serve`: openai_chat.cpp,
+                      openai_responses.cpp, anthropic_messages.cpp, embedded dashboard),
+                      common/ (shared engine/sampling flag parser, defaults.h, model_source.cpp)
+python/               flyx/ (ctypes binding), convert/ (HF/ModelOpt -> .flyx), reference/ (PyTorch float64 ref)
+tests/                Mirrors source tree + tests/e2e/ (golden, GGUF, real-model checks)
+third_party/          Vendored libs (nlohmann/json, utf8proc, cpp-httplib, jinja, xgrammar, ggml, preact, htm, stb)
+bench/                cuda_bench, tree_bench, ab/, external/, prompts/, quality/, replay/, trace/
+tools/                codegen/ (gen_gemm_tables.py), windows/ (vsenv.ps1), ci/, check_layering.py, check_numerics.py,
+                      check_docs.py
+packaging/            Linux tarball + manylinux wheel (package.sh), Windows ZIP + win_amd64 wheel
+                      (package_windows.ps1), smoke checks
+```
+
+---
+
+## 2. Unified Request Pipeline
+
+`Engine::load` routes model loading through `load_unified`. CUDA requires a `ModelTree`. The engine
+reserves virtual addresses, checks the session budget and selects the initial weight layout before
+packing the weights. An explicit context must fit. Automatic context is bounded by hardware capacity
+and the training length when available. Sessions draw physical KV pages on demand from a shared pool.
+See [weight placement and context capacity](weight-offload.md).
+
+Every entrypoint (HTTP server via `Scheduler`, C API, Python binding, CLI) builds a `Request` (`core/exec/request.h`) and runs the same two functions—wire handlers never reimplement prompt framing or checkpoint rules:
+
+1. **Render (`render_request`, stateless):** Converts OpenAI Chat messages, OpenAI Responses items, or Anthropic content blocks into `ChatMessage`s and renders them through `ChatTemplate` (native renderer when matched, otherwise vendored Jinja). Tracks exact byte spans emitted by the template vs user text so special tokens are tokenized only where the template wrote them (preventing prompt-injection turn breaks). Records conversation branch points and whether an open thinking block was started.
+2. **Session selection (`PrefixCache`):** Matches a resident session whose history the prompt extends (respecting client isolation headers like Claude Code session/subagent IDs and Codex `thread-id`), else picks a free slot, else evicts a sibling sharing ≥ 256 bytes of prefix (same system prompt/tools), else LRU. A request naming its session (`Request::session_key`, a digest of its session header) prefers the slots its key last ran, never continues or waits for another key's slot unless it extends that slot's whole idle history, and reclaims other keys' slots before its own ([session affinity](../server.md#session-affinity)). Evicted sessions save checkpoints into `SnapshotStore` (pinned host memory and optional `--kv-disk`) for fast restoration. A retry or continuation of an actively generating conversation cancels the superseded run.
+3. **Prepare (`prepare_request`):** Reuses existing session tokens for the unchanged prefix, then picks the longest valid starting state: live state, short-window rollback inside the last rounds (folded from saved inputs), checkpoint restore (at message boundary or from host/disk snapshot), or cold start.
+4. **Prefill** uses the [runtime planner](weight-offload.md#per-request-plans) to split the uncached prompt into passes, respec

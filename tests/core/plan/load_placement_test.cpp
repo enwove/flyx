@@ -16,7 +16,7 @@ constexpr uint64_t MiB = 1ull << 20;
 struct Fixture {
   ResourceManifest manifest;
   std::unordered_map<uint64_t, uint64_t> capacity;
-  std::unordered_set<uint64_t> off_gpu, pinned;
+  flyx::plan::KeySet off_gpu, pinned;
   plan::ExpertHeatTable heat;
   std::map<int, int> experts;
   plan::LoadPlacementInput input{manifest, capacity, off_gpu, pinned, heat, experts};

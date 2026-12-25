@@ -85,7 +85,9 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
   *out = {};
   out->probed = true;
   const char* cls = separate ? "separate" : "gate|up";
-  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.hidden, I = moe.inter;
+  // H: the experts' width, their gate|up GEMM's K and their down GEMM's rows (MoeBlock::expert_in: the latent's where
+  // they run in it)
+  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.expert_in(), I = moe.inter;
   const bool fused = m->opt.fusion && moe_act_base(moe.act);
   int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
   if (R_multi < 2) R_multi = 1;
@@ -520,55 +522,12 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
   const bool need_hist =
       !st.from_test && (fused_rates.r1_save > 0.0 || fused_rates.multi_save > 0.0 || st.sep_gather.r1_save > 0.0 ||
                         st.sep_gather.multi_save > 0.0);
-  // Reuse the pinned histogram buffer freshly fetched by read_paged_router_hits when valid, else batch all
-  // per-layer route_histogram D2H copies into ONE non-blocking pinned transfer on hist_stream (avoiding 24x
-  // synchronous pageable WDDM D2H stalls after bind_active_class_objects).
-  bool hist_ready = false;
-  if (need_hist) {
-    if (st.hist_cached_for_gather && st.host_hist_pinned && st.hist_offsets.size() == st.expert_layers.size()) {
-      hist_ready = true;
-    } else {
-      if (!st.hist_stream) (void)cudaStreamCreateWithFlags(&st.hist_stream, cudaStreamNonBlocking);
-      st.hist_offsets.assign(st.expert_layers.size(), 0);
-      size_t total_u32 = 0;
-      for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-        st.hist_offsets[li] = total_u32;
-        if (st.expert_layers[li].route_histogram && st.expert_layers[li].n_experts > 0) {
-          total_u32 += size_t(st.expert_layers[li].n_experts) * 2u;
-        }
-      }
-      if (total_u32 > st.host_hist_cap && total_u32 > 0) {
-        if (st.host_hist_pinned) {
-          (void)cudaFreeHost(st.host_hist_pinned);
-          st.host_hist_pinned = nullptr;
-          st.host_hist_cap = 0;
-        }
-        if (cuda_alloc_pinned(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) == cudaSuccess) {
-          st.host_hist_cap = total_u32;
-        } else {
-          (void)cudaGetLastError();
-        }
-      }
-      if (st.hist_stream && st.host_hist_pinned && total_u32 > 0) {
-        bool any_enqueued = false;
-        bool ok = true;
-        for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-          const auto& el = st.expert_layers[li];
-          if (el.resident_experts >= el.n_experts || el.biased || !el.route_histogram || el.n_experts <= 0) continue;
-          if (cudaMemcpyAsync(st.host_hist_pinned + st.hist_offsets[li], el.route_histogram,
-                              size_t(2 * el.n_experts) * sizeof(uint32_t), cudaMemcpyDeviceToHost,
-                              st.hist_stream) != cudaSuccess) {
-            ok = false;
-            break;
-          }
-          any_enqueued = true;
-        }
-        if (ok && any_enqueued) {
-          hist_ready = (cudaStreamSynchronize(st.hist_stream) == cudaSuccess);
-        }
-      }
-    }
-  }
+  // The route counters in host memory: those read_paged_router_hits or the expert cache's seeding fetched
+  // (hist_cached_for_gather), else one fetch here (fetch_route_histograms).
+  const bool hist_ready =
+      need_hist &&
+      ((st.hist_cached_for_gather && st.host_hist_pinned && st.hist_offsets.size() == st.expert_layers.size()) ||
+       fetch_route_histograms(st));
   st.hist_cached_for_gather = false;
   std::vector<uint8_t> want_r1_vec(st.expert_layers.size(), 0);
   std::vector<uint8_t> want_multi_vec(st.expert_layers.size(), 0);
@@ -586,7 +545,9 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     max_K = std::max(max_K, K);
     max_E = std::max(max_E, E);
     total_visits += el.moe_blocks.size();
-    const bool want_all_res = (el.resident_experts >= E);
+    // (a cached layer's rounds bring their cold experts into its slots: nothing is left to gather)
+    const bool cached = li < st.expert_cache.layers.size() && st.expert_cache.layers[li].live;
+    const bool want_all_res = cached || el.resident_experts >= E;
     const bool separate = layer_separate(m, el);
     const PagedGatherRates& rates = rates_of(separate);
     const int r_multi = std::max(rates.multi_rows, 2);
@@ -850,7 +811,7 @@ PagedGatherLayer paged_gather_layer(const MoeBlock& moe) {
   l.resident = moe.paged_resident_dev;
   l.group_experts = moe.paged_group_experts;
   l.has_rs = moe.paged_has_rs;
-  l.hidden = moe.hidden;
+  l.hidden = moe.expert_in();  // the experts' width: the latent's where they run in it
   l.inter = moe.inter;
   l.n_experts = moe.n_experts;
   l.top_k = moe.top_k;

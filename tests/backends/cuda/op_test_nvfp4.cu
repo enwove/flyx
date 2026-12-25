@@ -19,9 +19,9 @@ void test_quantize_nvfp4() {
   quantize_nvfp4(dw, N, K, dq, ds, drs, 0);
   std::vector<uint8_t> q(size_t(N) * K / 2), sc(size_t(N) * K / 16);
   std::vector<float> rs(N);
-  CK(cudaMemcpy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sc.data(), ds, sc.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(rs.data(), drs, rs.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sc.data(), ds, sc.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(rs.data(), drs, rs.size() * 4, cudaMemcpyDeviceToHost));
   // Every value lands within half a step of the grid at its block's scale:
   // at most (6 - 4) / 2 = 1 scale unit, plus the e4m3 rounding of the scale.
   double worst = 0;
@@ -56,9 +56,9 @@ void test_quantize_nvfp4() {
   CK(cudaStreamDestroy(st));
   std::vector<uint8_t> q2(q.size()), sc2(sc.size());
   std::vector<float> rs2(N);
-  CK(cudaMemcpy(q2.data(), dq2, q2.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sc2.data(), ds2, sc2.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(rs2.data(), drs2, rs2.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(q2.data(), dq2, q2.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sc2.data(), ds2, sc2.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(rs2.data(), drs2, rs2.size() * 4, cudaMemcpyDeviceToHost));
   const bool same = q == q2 && sc == sc2 && std::memcmp(rs.data(), rs2.data(), rs.size() * 4) == 0;
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "chunked streaming == whole matrix (bit-identical)");
   if (!same) ++g_fail;
@@ -117,11 +117,11 @@ void test_quantize_rows_nvfp4_widths() {
       }
     }
     float* dx = dev<float>(xf.size());
-    CK(cudaMemcpy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
     bf16* dxb = dev<bf16>(xb.size());
-    CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
     float* damax = dev<float>(M);
-    CK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
     uint8_t *dq = dev<uint8_t>(qh.size()), *ds = dev<uint8_t>(sh.size());
     float* dinv = dev<float>(M);
     for (int from = 0; from < 3; ++from) {
@@ -132,9 +132,9 @@ void test_quantize_rows_nvfp4_widths() {
       CK(cudaDeviceSynchronize());
       std::vector<uint8_t> qd(qh.size()), sd(sh.size());
       std::vector<float> invd(M);
-      CK(cudaMemcpy(qd.data(), dq, qd.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(sd.data(), ds, sd.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(invd.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(qd.data(), dq, qd.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(sd.data(), ds, sd.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(invd.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
       const bool same = qd == qh && sd == sh && std::memcmp(invd.data(), invh.data(), M * 4) == 0;
       char what[96];
       std::snprintf(what, sizeof what, "K %d, ld %d, %s: the host's bits", K, ld,
@@ -204,16 +204,16 @@ void test_rmsnorm_nvfp4() {
           x[i] = xf[i];
         }
         const std::vector<float> wf = as_f32(w);
-        CK(cudaMemcpy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dw, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dw, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice));
         const size_t n = size_t(R) * H;
         auto bytes_of = [&](const uint8_t* dq, const uint8_t* ds, const float* di) {
           std::vector<uint8_t> b(n / 2 + n / 16 + size_t(R) * 4);
           CK(cudaDeviceSynchronize());
-          CK(cudaMemcpy(b.data(), dq, n / 2, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(b.data() + n / 2, ds, n / 16, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(b.data() + n / 2 + n / 16, di, size_t(R) * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(b.data(), dq, n / 2, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(b.data() + n / 2, ds, n / 16, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(b.data() + n / 2 + n / 16, di, size_t(R) * 4, cudaMemcpyDeviceToHost));
           return b;
         };
         auto poison = [&] {
@@ -229,13 +229,13 @@ void test_rmsnorm_nvfp4() {
           quantize_rows_nvfp4(dy, H, R, H, dq0, ds0, di0, 0);
           const std::vector<uint8_t> want = bytes_of(dq0, ds0, di0);
           std::vector<float> yf(n), ff(n);
-          CK(cudaMemcpy(yf.data(), dy, n * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(yf.data(), dy, n * 4, cudaMemcpyDeviceToHost));
           // fused, with the float32 rows beside the planes and without them
           poison();
           if (bf16_rows) rmsnorm_nvfp4(dxb, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, df, 0);
           else rmsnorm_nvfp4(dx, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, df, 0);
           same = same && bytes_of(dq1, ds1, di1) == want;
-          CK(cudaMemcpy(ff.data(), df, n * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(ff.data(), df, n * 4, cudaMemcpyDeviceToHost));
           same_f32 = same_f32 && std::memcmp(ff.data(), yf.data(), n * 4) == 0;
           poison();
           if (bf16_rows) rmsnorm_nvfp4(dxb, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, nullptr, 0);
@@ -411,21 +411,21 @@ void test_gemm_w4a4(int M, int N, int K) {
   }
   // device
   float* dx = dev<float>(xf.size());
-  CK(cudaMemcpy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
   uint8_t *dq = dev<uint8_t>(qh.size()), *ds = dev<uint8_t>(sh.size()), *dQ = dev<uint8_t>(Qh.size()),
           *dS = dev<uint8_t>(Sh.size());
   float *dinv = dev<float>(M), *dRS = dev<float>(N), *dy = dev<float>(size_t(M) * N);
-  CK(cudaMemcpy(dQ, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dS, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dRS, RSh.data(), N * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dQ, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dS, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dRS, RSh.data(), N * 4, cudaMemcpyHostToDevice));
   quantize_rows_nvfp4(dx, K, M, K, dq, ds, dinv, 0);
   gemm_w4a4(dq, ds, dinv, dQ, dS, dRS, N, K, dy, N, M, false, 0);
   std::vector<uint8_t> qd(qh.size()), sd(sh.size());
   std::vector<float> invd(M);
   CK(cudaDeviceSynchronize());
-  CK(cudaMemcpy(qd.data(), dq, qd.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sd.data(), ds, sd.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(invd.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(qd.data(), dq, qd.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sd.data(), ds, sd.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(invd.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
   const bool same = qd == qh && sd == sh && std::memcmp(invd.data(), invh.data(), M * 4) == 0;
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "activations: the host's codes, scales, row factors");
   if (!same) ++g_fail;
@@ -452,11 +452,11 @@ void test_gemm_w4a4(int M, int N, int K) {
       amax[i / K] = std::max(amax[i / K], std::fabs(xbf[i]));
     }
     float* dxf = dev<float>(xbf.size());
-    CK(cudaMemcpy(dxf, xbf.data(), xbf.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dxf, xbf.data(), xbf.size() * 4, cudaMemcpyHostToDevice));
     bf16* dxb = dev<bf16>(xb.size());
-    CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
     float* damax = dev<float>(M);
-    CK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
     uint8_t *dq2 = dev<uint8_t>(qh.size()), *ds2 = dev<uint8_t>(sh.size());
     float* dinv2 = dev<float>(M);
     quantize_rows_nvfp4(dxf, K, M, K, dq, ds, dinv, 0);
@@ -464,20 +464,20 @@ void test_gemm_w4a4(int M, int N, int K) {
     std::vector<uint8_t> qa(qh.size()), qb(qh.size()), sa(sh.size()), sb(sh.size());
     std::vector<float> ia(M), ib(M);
     CK(cudaDeviceSynchronize());
-    CK(cudaMemcpy(qa.data(), dq, qa.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(qb.data(), dq2, qb.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(sa.data(), ds, sa.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(sb.data(), ds2, sb.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ia.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ib.data(), dinv2, M * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(qa.data(), dq, qa.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(qb.data(), dq2, qb.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sa.data(), ds, sa.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sb.data(), ds2, sb.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ia.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ib.data(), dinv2, M * 4, cudaMemcpyDeviceToHost));
     const bool same_bf16 = qa == qb && sa == sb && std::memcmp(ia.data(), ib.data(), M * 4) == 0;
     std::printf("  %-4s %-48s\n", same_bf16 ? "ok" : "FAIL", "bf16 rows, maxima given: the float32 path's codes");
     if (!same_bf16) ++g_fail;
     quantize_rows_nvfp4_bf16(dxb, K, M, K, nullptr, dq2, ds2, dinv2, 0);  // a bf16 gate|up GEMM's rows: no maxima
     CK(cudaDeviceSynchronize());
-    CK(cudaMemcpy(qb.data(), dq2, qb.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(sb.data(), ds2, sb.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ib.data(), dinv2, M * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(qb.data(), dq2, qb.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sb.data(), ds2, sb.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ib.data(), dinv2, M * 4, cudaMemcpyDeviceToHost));
     const bool same_found = qa == qb && sa == sb && std::memcmp(ia.data(), ib.data(), M * 4) == 0;
     std::printf("  %-4s %-48s\n", same_found ? "ok" : "FAIL", "bf16 rows, maxima found: the float32 path's codes");
     if (!same_found) ++g_fail;
@@ -523,7 +523,7 @@ void test_gemm_w4a4(int M, int N, int K) {
       base[i] = to_bf16(0.25 * std::sin(double(i)));
       want_acc[i] = from_bf16(to_bf16(double(float(from_bf16(base[i])) + float(got[i]))));
     }
-    CK(cudaMemcpy(dy16, base.data(), base.size() * 2, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dy16, base.data(), base.size() * 2, cudaMemcpyHostToDevice));
     gemm_w4a4(dq, ds, dinv, dQ, dS, dRS, N, K, nullptr, N, M, true, 0, cfg, nullptr, nullptr, dy16);
     expect("tile configuration " + std::to_string(cfg) + ": bf16 rows accumulated, the float32 sum rounded",
            down_bf16(dy16, size_t(M) * N), want_acc, 0);
@@ -552,10 +552,10 @@ void test_fp4() {
     uint32_t *din, *dout;
     CK(cudaMalloc(&din, in.size() * 4));
     CK(cudaMalloc(&dout, in.size() * 16));
-    CK(cudaMemcpy(din, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(din, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
     k_check_fp4x8_to_bf16<<<int(in.size() + 127) / 128, 128>>>(din, dout, int(in.size()));
     std::vector<uint32_t> out(in.size() * 4);
-    CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     bool ok = true;
     for (size_t i = 0; i < in.size(); ++i)
       for (int v = 0; v < 8; ++v) {
@@ -585,8 +585,8 @@ void test_fp4() {
     flyx_tensor_view dense{"w", FLYX_DT_F64, 2, {s.N, s.K}, w.data(), w.size() * sizeof(double)};
     ops::linear_a16(x.data(), s.rows, s.K, &dense, s.N, want.data());
     uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
-    CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(ds, sc.data(), SB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ds, sc.data(), SB, cudaMemcpyHostToDevice));
     float* drs = up(Vec(rs.begin(), rs.end()));
     float* dx = up(x);
     float* dy = dev<float>(want.size());

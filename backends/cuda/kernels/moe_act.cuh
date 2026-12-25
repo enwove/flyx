@@ -20,7 +20,8 @@ __device__ __forceinline__ float situ_val(float g, float u, float beta, float li
 }
 
 // mact's activation (launchers/moe.cuh MoeAct) of expert e's gate value g and up value u at column col of I, its biases
-// added first where it has them; SITU with no beta is SWIGLU; RELU2 (an expert with no gate) takes its up as g.
+// added first where it has them; SITU with no beta is SWIGLU; RELU2 (an expert with no gate) takes its up as g, b its
+// limit.
 __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float u, int e, int col, int I) {
   // The biases in roundings of their own, as moe_act_rows adds them to the stored rows: a caller's product (an NVFP4
   // GEMM's acc * rs) is not fused into an fma with them.
@@ -34,7 +35,7 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
     return (uc + 1.f) * gc * sigm(mact.a * gc);
   }
   if (mact.kind == FLYX_MOE_GELU_TANH) return gelu_tanh(g) * u;
-  if (mact.kind == FLYX_MOE_RELU2) return relu2(g);
+  if (mact.kind == FLYX_MOE_RELU2) return relu2(g, mact.b);
   if (mact.kind == FLYX_MOE_SITU && mact.a > 0.f) {
     const float act = mact.a * tanhf(g / mact.a) * sigm(g);
     return act * (mact.b > 0.f ? mact.b * tanhf(u / mact.b) : u);

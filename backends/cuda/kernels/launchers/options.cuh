@@ -50,7 +50,8 @@ struct KernelOptions {
                               // SM's L1 / shared memory L1; 0 the driver's; -1 the tuning table's, its rule's for the
                               // shape and the row count (gemm_skinny_l1; an explicit configuration, gemm_skinny_cfg:
                               // the table's default, gemm_tuning_skinny_l1)
-  bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
+  bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows; a gated delta product's up to 4,
+                              // Mamba-2's up to 16)
   bool gdn_round_cluster = true;  // ... that kernel in clusters of blocks on sm_90 and later (false: one CTA a head,
                                   // k_gdn_round_nocluster, the only one below sm_90; the same bits)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
@@ -202,6 +203,8 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
+  bool moe_tables = true;       // a paged MoE layer's experts read through its group tables where a kernel takes them;
+                                // off (tests): each group at its own address (the per-group loop)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
                                 // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
                                 // MoE files (numerics.md, moe_pairs_f16)

@@ -252,6 +252,8 @@ struct Harness {
   PlanAllocator alloc;
   MockBackend mock;
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  PublishOverhead publish;
+  PromptTouchTable touch;
   int budget_queries = 0;
   int snapshots = 0;
   explicit Harness(bool with_tree = true)
@@ -266,6 +268,8 @@ struct Harness {
     c.allocator = &alloc;
     c.speeds = &speeds;
     c.expert_heat = &heat;
+    c.publish_overhead = &publish;
+    c.prompt_touch = &touch;
     c.model_name = "geo";
     c.snapshot_state = [this](const WorkBatch&) {
       ++snapshots;

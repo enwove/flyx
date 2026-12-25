@@ -32,6 +32,9 @@ struct Lin {
   float* rs = nullptr;
   // Control projections use these exact values with float32 inputs in rounds. Larger prefill passes use w.
   RoundWeight round{};
+  // FLYX_ACT_F32 (an F32 or BF16 weight) and a DSA indexer's float head weights (dsa_head_weights): round's values on
+  // float32 inputs in passes of every length too, never w's bf16 GEMM (gemm: linear_f32_pass past 16 rows).
+  bool f32_inputs = false;
   std::vector<BlockMat> blk{};
   bool packed() const { return !blk.empty(); }
   // Block weights whose inputs are 8 bits in every pass (FLYX_ACT_Q8): a fused producer writes them so.
@@ -42,6 +45,12 @@ struct Lin {
 struct Norm {
   float* w = nullptr;
   float offset = 0.f, eps = 0.f;
+};
+
+// LayerNorm: y = (x - mean) / sqrt(var + eps) * w + b (a DSA indexer's).
+struct LayerNormW {
+  float *w = nullptr, *b = nullptr;
+  float eps = 0.f;
 };
 
 // A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA), y = W x + scale b (a x) on each of its
@@ -82,6 +91,7 @@ struct ShortConvSpec {
 // a checkpoint keeps the one before its position.
 struct IndexSpec {
   int dim = 0, group = 0;
+  int prec = -1;  // the cache's IndexPrec where its indexer fixes it (DSA: by its keys' bits), -1: option index_prec
 };
 struct StateTable {
   std::vector<KvSpec> kv;
@@ -98,6 +108,15 @@ struct HcBlock {
   Norm norm;
   Lin down, up, inject;
   Lin down_inject;  // optional stacked [down; inject] for FLYX_HC_MIX (bound in place of separate down and inject)
+  // The static phases (NemoChonk's wide residual): a READ's weights [streams] (w_read; norm: its norm, null w
+  // where it has none) and, with has_side, its side read's (w_side, side_norm); a WRITE's weights [streams] (w_write)
+  // and its retention's diagonal [streams] (r_diag, the only entries a WRITE reads).
+  float *w_read = nullptr, *r_diag = nullptr, *w_side = nullptr, *w_write = nullptr;
+  Norm side_norm;
+  bool has_side = false;
+  // A mixer's WRITE whose next block is its layer's FFN READ: that READ's block index, which takes the WRITE in its
+  // own launch where both run fused (hc_layer's pending_hc_write: hc_write_read); -1 for any other block.
+  int write_read = -1;
 };
 
 struct PleBlock {
@@ -143,6 +162,12 @@ struct AttnBlock {
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
   Norm index_q_norm, index_k_norm;
+  // DSA (index_mode FLYX_INDEX_DSA): index_in is index_q's alone, on index_q_in's LayerNorm (iq_norm) of the
+  // block's normed input; index_k's rows are w_in's last dsa_key (index_dim, its key LayerNorm ik_norm); index_w the
+  // head weights, exact (round) on float32 inputs where it is a float matrix, else a GEMM's; keys of key_bits bits.
+  int index_mode = FLYX_INDEX_QSA, key_bits = 16, dsa_key = 0;
+  Lin index_w;
+  LayerNormW iq_norm, ik_norm;
   // gpt-oss (ABI 86): q|k|v's biases stacked as w_in's rows ([n_in()]) and o's ([hidden]), null: none; sinks [nh] (a
   // logit per head in its softmax's denominator), null: none; window (0: every position).
   float *qkv_b = nullptr, *o_b = nullptr, *sinks = nullptr;
@@ -158,8 +183,9 @@ struct AttnBlock {
   bool kv_shared = false;      // its K/V another block's, which writes it: w_in is q's alone (ABI 91)
   float v_eps = 0.f;
   Norm post_norm;
+  bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
-  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd; }
+  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
   int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};
@@ -168,6 +194,7 @@ struct AttnBlock {
 
 // norm -> [mixed (q|k|v) | z | b | a] -> causal conv, gated delta rule over
 // its state -> gated norm (w, eps; offset 0) -> output projection, added to the residual.
+// At gd.updates u (the gated delta product): mixed is q | u keys | u values, b has u nv columns.
 struct GdnBlock {
   bool body_only = false;
   int hidden = 0;
@@ -179,7 +206,8 @@ struct GdnBlock {
   int state = -1;              // StateTable::gdn
   Adapters lora;               // its own adapters on qkv, z, b, a and out (ABI 50)
   int v_width() const { return gd.nv * gd.dv; }
-  int n_in() const { return gd.C() + v_width() + (gd.ssm ? 1 : 2) * gd.nv; }  // qkv | z | b | a (Mamba-2: no a)
+  // qkv | z | b | a: b's u = gd.updates columns a value head (Mamba-2: one, and no a)
+  int n_in() const { return gd.C() + v_width() + (gd.ssm ? 1 : gd.updates + 1) * gd.nv; }
   GdnBufs round_bufs(const GdnBufs& replay) const {  // a sequence's replay buffers with the block's own weights
     GdnBufs b = replay;
     b.conv_b = conv_b;
@@ -200,6 +228,10 @@ struct MlpBlock {
   // none) on down's output before the add, and out_scale ([1] on the device, null: none) multiplying the residual
   // after it.
   int act = FLYX_MOE_SWIGLU;
+  // NemoChonk's: act FLYX_MOE_RELU2, gateless (as MoeBlock::gateless): w_gu holds up alone (inter rows) and
+  // the block is down(relu2(up(norm(x)))), act_limit relu2's limit (0: the plain square).
+  float act_limit = 0.f;
+  bool gateless() const { return act == FLYX_MOE_RELU2; }
   Norm post_norm;
   const float* out_scale = nullptr;
   // Gemma 4's E2B / E4B (ABI 91): after the residual add, x += pl_norm(w_pl_proj(act(w_pl_gate(x)) * pli)), pli
@@ -246,13 +278,17 @@ struct HeadBlock {
 // layer predicts the token after.  Gather: [norm_emb(embed[token]) |
 // norm_hidden(hidden)] with (1 + w) norms -> fc -> the attention and MLP
 // blocks -> norm -> the head's draft logits.  Its context keeps the target's
-// final-normed hidden in the ring.
+// final-normed hidden in the ring.  has_side (without
+// hyper-connections): its MoE routes from side_norm of the layer's input (fc's
+// rows, before the attention), which a draft step writes to its rows' side.
 struct MtpBlock {
   int embed = -1, head = -1, attn = -1, mlp = -1;  // blocks it runs or reads
   bool has_hc = false;
   int hc_attn = -1, hc_ffn = -1, hc_head = -1;
   Norm norm_emb, norm_hidden, norm;
   Lin fc;                                          // [hidden, 2 * hidden]
+  bool has_side = false;
+  Norm side_norm;
 };
 
 // EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/layers.cpp eagle4_draft) over its own layer.  A step's input
@@ -538,11 +574,25 @@ struct MoeBlock {
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f;
   MoeAct act;  // its bias: an expert's gate then up biases [E, 2 I] (either zeros where the block has none)
+  // The experts' input width, latent (> 0) where they read the latent rows, else hidden (expert_in); act.b is
+  // gateless experts' relu2 limit (launchers/moe.cuh moe_relu2_limit).
+  int latent = 0;
+  int expert_in() const { return latent > 0 ? latent : hidden; }
+  // Latent experts (latent > 0): latent_down [latent, hidden] takes the rows the router reads into the experts' input
+  // (RowBufs::latent_in); their weighted sum, latent wide (RowBufs::latent_out), is normed (latent_norm) and projected
+  // back (latent_up [hidden, latent]).  from_side (routed_from_side): the router and latent_down read the pass's side
+  // rows (RowBufs::side) in place of the block's normed rows.
+  Lin latent_down, latent_up;
+  Norm latent_norm;
+  bool from_side = false;
   float* down_b = nullptr;     // [E, H]
   float* router_logit_b = nullptr;  // [E], added to the router's logits
   Norm norm;
   Lin router;
   float* router_bias = nullptr;
+  // NemoChonk's Flash: router_bias added to the logits for the selection, not to the gated scores; the
+  // weights from the gated scores alone (moe_route's bias_on_logits).  Never beside router_logit_b (open's rule).
+  bool router_bias_on_logits = false;
   ExpertMat gate_up, down;
   float *post_conv = nullptr, *res_query = nullptr;
   int loop_rank = 0;
@@ -577,6 +627,12 @@ struct MoeBlock {
   bool paged_gather_r1 = false;
   bool paged_gather_multi = false;
   bool paged_all_resident = false;
+  // The experts off the device: what a prompt pass gathers (regions/paged_pass_gather.h).  A group the prompt layout
+  // streams is on the device while the layer runs, and counts as the device's.
+  int paged_cold_experts = 0;
+  // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
+  // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
+  bool paged_cold_pass_readable = false;
   // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
@@ -585,6 +641,9 @@ struct MoeBlock {
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
   bool paged_any_cpu_compute = false;     // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU
+  // Set while the decode plan's rounds run the layer's expert cache (paged/expert_cache.h): the tables a round plans
+  // with once it has routed, ahead of the GEMMs that read them.
+  const ExpertCacheTables* paged_cache = nullptr;
   bool paged_any_pageable_cold = false;   // true iff >= 1 off-GPU expert_group stays in PageablePool during decode
 };
 

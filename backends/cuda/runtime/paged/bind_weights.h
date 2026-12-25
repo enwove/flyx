@@ -33,8 +33,17 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
 // Called right after PagedRuntime place / enter_prefill / enter_decode.
 void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr, uint32_t n_cold_splits = 0);
 
+// After a decode publish of `plan` and its binds (which ran the gather probe and cleared the tail preload): lets the
+// publishes that follow leave the weights alone while they stay where this one put them (PagedRuntime::settle_weights).
+void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan);
+
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
+
+// Whether a prompt pass's gathered slices may hold the host until the device has counted their copies
+// (regions/paged_pass_gather.h, PassGatherSlice::count_host): not while the decode expert cache is live, for the pass
+// then holds the cache's turn (ExpertCacheTurn), which every other stream's round waits for.
+bool pass_waits_for_counts(const flyx_bmodel* m);
 
 // Maximum round row count that any migrated paged MoE layer wants to gather on a side stream (0: none, 1: single-row
 // only, planned_rows: multi-row). Avoids reserving hundreds of MiB of unused gather scratch when no layer gathers.
@@ -48,6 +57,10 @@ void drain_paged_weight_streams(flyx_bmodel* m);
 
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
+
+// The MoE block of the drafter's own routed layer (PagedWeightsState::drafter_expert_layer: an MTP's experts), which a
+// round's drafts alone run, one sequence at a time (a skeleton load's before its pack); -1: none paged.
+int drafter_expert_block(const flyx_bmodel* m);
 
 // The MTP block whose layer is two drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal:
 // hyper-connections, the model's only embedding and head), -1 for none.  Its prefill context is a drafter context

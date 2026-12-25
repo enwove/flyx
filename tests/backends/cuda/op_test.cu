@@ -3,7 +3,7 @@
 //
 //   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
 //                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
-//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid
+//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk
 //                           a part of the run, for parallel GPU slots: the parts and the long families make the run
 //   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
@@ -16,6 +16,11 @@
 //   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
 //                                                   attn_prep, per-layer inputs, clustered head and experts
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
+//   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
+//   cuda_op_test --filter pass_gather               a prompt pass's cold experts copied in waves beside its GEMMs
+//   cuda_op_test --bits FILE [--shard S | --filter F]
+//                                                   also every copy back from the device hashed into FILE
+//                                                   (tools/compare_bits.py compares two runs)
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -250,6 +255,7 @@ void test_sampling_family() {
 }
 
 int report_result() {
+  if (g_bits) std::fclose(g_bits);
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
 }
@@ -369,6 +375,7 @@ void run_shard_models() {
   test_inkling2_moe();
   test_moe_prompt_fast();
   test_moe_separate_gate_up();
+  test_expert_cache();
   test_dspark();
   test_gemma4();
   test_nemotron_h();
@@ -377,9 +384,51 @@ void run_shard_models() {
 
 void run_shard_gpt_oss() { test_gpt_oss(); }
 void run_shard_hybrid() { test_hybrid_gate_up(); }
+
+// NemoChonk's families: op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
+void run_shard_nemochonk() {
+  test_hc_read_write();
+  test_gdp_recur();
+  test_gdp_round();
+  test_gdp_tree_fold();
+  test_gdp_gated_norm();
+  test_gdp_gated_norm_fours();
+  test_gdp_prefill();
+  test_gdp_chunk_extreme();
+  // the decay floor at one update: the gated delta net's kernels and its one-kernel round in both forms, and
+  // gdn_conv_prep's (float32 and bf16 rows, out16, all16)
+  test_gdn(GdnDims{2, 4, 64, 48, 4, 0, 0, 0, 1, -1.f}, 4, 1e-5);
+  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, 0, 0, 1, -1.f}, 8, 1e-5);
+  for (const bool bf16_rows : {false, true})
+    test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4, 0, 0, 0, 1, -1.f}, bf16_rows);
+  test_attention_mqa256();
+  test_dsa_index();
+  test_dsa_select();
+  test_dsa_attention();
+  test_dsa_context();
+  test_linear_f32_act();
+  test_moe_route_logit_bias();
+  test_relu2();
+  test_mlp_relu2();
+  test_relu2_experts();
+  test_pass_gather();
+  test_moe_latent();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  // --bits FILE (anywhere among the arguments): the hashes of every copy back from the device go to FILE.
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], "--bits") != 0) continue;
+    g_bits = std::fopen(argv[i + 1], "w");
+    if (!g_bits) {
+      std::fprintf(stderr, "cuda_op_test: cannot write %s\n", argv[i + 1]);
+      return 2;
+    }
+    for (int j = i + 2; j < argc; ++j) argv[j - 2] = argv[j];
+    argc -= 2;
+    break;
+  }
   void (*filtered_test)() = nullptr;
   void (*shard_fn)() = nullptr;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
@@ -409,6 +458,8 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
+    if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
+    if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -416,14 +467,17 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "models") == 0) shard_fn = run_shard_models;
     if (std::strcmp(argv[2], "gpt_oss") == 0) shard_fn = run_shard_gpt_oss;
     if (std::strcmp(argv[2], "hybrid") == 0) shard_fn = run_shard_hybrid;
+    if (std::strcmp(argv[2], "nemochonk") == 0) shard_fn = run_shard_nemochonk;
   }
   if (argc != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] [--filter inkling2_rounds|"
+                 "usage: cuda_op_test [--bits FILE] [--shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk] "
+                 "[--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
+                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
+                 "expert_cache]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -492,6 +546,7 @@ int main(int argc, char** argv) {
     run_shard_models();
     run_shard_gpt_oss();
     run_shard_hybrid();
+    run_shard_nemochonk();
     test_inkling2_rounds();  // the long families
   }
   return report_result();

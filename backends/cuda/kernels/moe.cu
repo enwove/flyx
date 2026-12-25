@@ -74,8 +74,9 @@ __device__ __forceinline__ float routed_weight(float prob, float norm, const flo
 
 // LOGIT_BIAS: the router's logit bias where it has one (gpt-oss: the router linear's own) added to each logit; the
 // other instance reads the logits alone.  expert_scale [E] (null: none): each routed weight times its expert's scale
-// (Gemma 4's).
-template <bool LOGIT_BIAS>
+// (Gemma 4's).  SEL_LOGIT (moe_route's bias_on_logits): the selection's score the logit plus bias in place of the
+// gated score plus bias; the weights the gated scores either way.
+template <bool LOGIT_BIAS, bool SEL_LOGIT = false>
 __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits,
                                                              const float* __restrict__ bias, int E, int top_k,
                                                              int gating_sigmoid, int norm_weights, float norm_eps,
@@ -102,7 +103,7 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
     for (int e = tid; e < E; e += kRouteThreads) {
       const float p = sigm(lg(e));
       probs[e] = p;
-      const float score = p + (bias ? bias[e] : 0.f);
+      const float score = (SEL_LOGIT ? lg(e) : p) + (bias ? bias[e] : 0.f);
       sel[e] = fmaxf(score, -INFINITY);  // CUDA fmax maps a NaN score to the lower endpoint.
     }
   } else {
@@ -120,7 +121,7 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
     for (int e = tid; e < E; e += kRouteThreads) {
       const float p = probs[e] * inv_z;
       probs[e] = p;
-      const float score = p + (bias ? bias[e] : 0.f);
+      const float score = (SEL_LOGIT ? lg(e) : p) + (bias ? bias[e] : 0.f);
       sel[e] = fmaxf(score, -INFINITY);  // CUDA fmax maps a NaN score to the lower endpoint.
     }
   }
@@ -168,7 +169,8 @@ __device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
 // Fast 1-pass routing for E <= 512 (1..16 warps, 1 thread per expert): exact register bitonic sort per warp
 // (descending by score_better) followed by a warp-0 nw-way merge over top_k.  Preserves exact tie-breaking,
 // NaN ordering (valid experts use id < E, sentinels use id >= E), and Gate 4 row independence.  expert_scale as
-// k_moe_route's (routed_weight).
+// k_moe_route's (routed_weight).  SEL_LOGIT: k_moe_route's.
+template <bool SEL_LOGIT = false>
 __global__ void __launch_bounds__(512)
     k_moe_route_512(const float* logits, const float* __restrict__ bias, int E, int top_k, int gating_sigmoid,
                     int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
@@ -190,7 +192,7 @@ __global__ void __launch_bounds__(512)
   float p, v;
   if (gating_sigmoid) {
     p = valid ? sigm(lr[tid]) : 0.f;
-    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    const float score = valid ? ((SEL_LOGIT ? lr[tid] : p) + (bias ? bias[tid] : 0.f)) : -INFINITY;
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
   } else {
     const float raw = valid ? lr[tid] : -INFINITY;
@@ -223,7 +225,7 @@ __global__ void __launch_bounds__(512)
     __syncthreads();
     const float z = s_z[0];
     p = valid ? (ex * (1.f / z)) : 0.f;
-    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    const float score = valid ? ((SEL_LOGIT ? raw : p) + (bias ? bias[tid] : 0.f)) : -INFINITY;
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
   }
 
@@ -1474,8 +1476,10 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (grp < units) {
-      const float dg = m / 127.f;
-      const int p0 = q8_of(v.x, dg), p1 = q8_of(v.y, dg), p2 = q8_of(v.z, dg), p3 = q8_of(v.w, dg);
+      const float dg = q8_scale_of(m), values[4] = {v.x, v.y, v.z, v.w};
+      int p[4];
+      q8_of_group(values, dg, p);
+      const int p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
       const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
                               (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
       reinterpret_cast<uint32_t*>(q8_a + size_t(r) * K + size_t(grp) * 32)[sub] = packed;
@@ -1490,22 +1494,24 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// RELU2: an expert with no gate, rows of up alone -> relu^2.
+// RELU2: an expert with no gate, rows of up alone -> relu^2 (device.cuh relu2 of limit).  Row blockIdx.x's groups of
+// 32 values by gridDim.y blocks, each 32 groups at a time (a group's 8 threads 4 values each), staged by
+// put_q8_quad_norm.
 template <bool MINS, bool RELU2>
 __global__ void __launch_bounds__(256)
     k_swiglu_moe_q8(const float* __restrict__ gu, int ld_gu, int I, int8_t* __restrict__ q8_a,
-                    float* __restrict__ q8_d, float* __restrict__ q8_s) {
+                    float* __restrict__ q8_d, float* __restrict__ q8_s, float limit) {
   pdl_wait();
   pdl_trigger();
-  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int units = I >> 5;
-  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const int r = int(blockIdx.x), units = I >> 5, sub = int(threadIdx.x) & 7;
   const size_t row_at = size_t(r) * ld_gu;
   const bool aligned4 = (ld_gu & 3) == 0 && (I & 3) == 0 && (reinterpret_cast<uintptr_t>(gu) & 15u) == 0;
-  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
-    const int grp = base + g_in_warp;
+  Out o{nullptr, nullptr, nullptr, nullptr};
+  o.q8 = q8_a, o.q8_d = q8_d, o.q8_sums = MINS ? q8_s : nullptr, o.q8_k = I;
+  for (int grp = int(blockIdx.y * 32 + (threadIdx.x >> 3)); (grp & ~3) < units; grp += int(gridDim.y) * 32) {
+    const bool in = grp < units;
     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (grp < units) {
+    if (in) {
       const size_t off = size_t(grp) * 32 + 4 * sub;
       const float* gs = gu + row_at + off;
       const float* us = RELU2 ? gs : gs + I;
@@ -1517,28 +1523,11 @@ __global__ void __launch_bounds__(256)
         g4 = make_float4(gs[0], gs[1], gs[2], gs[3]);
         u4 = make_float4(us[0], us[1], us[2], us[3]);
       }
-      if constexpr (RELU2) v = make_float4(relu2(g4.x), relu2(g4.y), relu2(g4.z), relu2(g4.w));
+      if constexpr (RELU2)
+        v = make_float4(relu2(g4.x, limit), relu2(g4.y, limit), relu2(g4.z, limit), relu2(g4.w, limit));
       else v = make_float4(silu(g4.x) * u4.x, silu(g4.y) * u4.y, silu(g4.z) * u4.z, silu(g4.w) * u4.w);
     }
-    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    float dg = 0.f;
-    int s16 = 0;
-    if (grp < units) {
-      dg = m / 127.f;
-      const int p0 = q8_of(v.x, dg), p1 = q8_of(v.y, dg), p2 = q8_of(v.z, dg), p3 = q8_of(v.w, dg);
-      const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
-                              (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
-      reinterpret_cast<uint32_t*>(q8_a + size_t(r) * I + size_t(grp) * 32)[sub] = packed;
-      if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
-      if constexpr (MINS) s16 = p0 + p1 + p2 + p3;
-    }
-    if constexpr (MINS) {
-      s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
-      s16 += __shfl_xor_sync(0xffffffffu, s16, 2);
-      if (grp < units && (sub & 3) == 0) q8_s[(size_t(r) * units + grp) * 2 + (sub >> 2)] = dg * float(s16);
-    }
+    put_q8_quad_norm<true, false>(o, r, grp, v.x, v.y, v.z, v.w, in);
   }
 }
 
@@ -3570,23 +3559,26 @@ bool blocks_ahead(const L2Ranges& r, const Launch& L) {
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias, bool force_generic, const float* expert_scale) {
+               const float* logit_bias, bool force_generic, const float* expert_scale, bool bias_on_logits) {
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
-  // k_moe_route_512 adds no bias to the logits, and with an expert's scale it is moe_route_counted's: a router with
-  // either (gpt-oss's bias, Gemma 4's scales) takes k_moe_route here, the kernel the others are held to.
+  // k_moe_route_512 adds no logit bias before the gating, and with an expert's scale it is moe_route_counted's: a
+  // router with either (gpt-oss's bias, Gemma 4's scales) takes k_moe_route here, the kernel the others are held to.
+  // The bias on the logits (SEL_LOGIT) both take, the same bits.
   if (!force_generic && !logit_bias && !expert_scale && n_experts <= 512) {
     const int threads = ceil_div(n_experts, 32) * 32;
-    launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
-                     int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out,
-                     static_cast<uint32_t*>(nullptr), static_cast<const float*>(nullptr));
+    launch_dependent(bias_on_logits ? k_moe_route_512<true> : k_moe_route_512<false>, dim3(rows), dim3(threads), L,
+                     logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
+                     idx_out, w_out, static_cast<uint32_t*>(nullptr), static_cast<const float*>(nullptr));
     return;
   }
   const size_t smem = size_t(2) * size_t(n_experts) * sizeof(float);
-  launch_dependent_smem(logit_bias ? k_moe_route<true> : k_moe_route<false>, dim3(rows), dim3(kRouteThreads), smem, L,
-                        logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
-                        idx_out, w_out, logit_bias, expert_scale);
+  launch_dependent_smem(bias_on_logits ? k_moe_route<false, true>
+                        : logit_bias   ? k_moe_route<true>
+                                       : k_moe_route<false>,
+                        dim3(rows), dim3(kRouteThreads), smem, L, logits, bias, n_experts, top_k, int(gating_sigmoid),
+                        int(norm_weights), norm_eps, route_scale, idx_out, w_out, logit_bias, expert_scale);
 }
 
 bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
@@ -3613,8 +3605,9 @@ bool moe_route_counted(const float* logits, const float* bias, int rows, int n_e
     return false;
   }
   const int threads = ceil_div(n_experts, 32) * 32;
-  launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k, int(gating_sigmoid),
-                   int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts, expert_scale);
+  launch_dependent(k_moe_route_512<false>, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
+                   int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts,
+                   expert_scale);
   return false;
 }
 
@@ -3871,6 +3864,99 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
   k_gather_plan<<<1, 256, 0, st>>>(ids, pairs, resident, split, copies, out_ids, copy_slot);
 }
 
+// pass_gather_plan's block: the experts' marks in shared memory (1 where a pair routes to it and it is off the device),
+// then each thread's run of experts ranked by a block scan, then every pair's gathered id.
+constexpr int kPassGatherThreads = 1024;
+__global__ void __launch_bounds__(kPassGatherThreads)
+    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                       int* count) {
+  extern __shared__ int s_rank[];  // [experts]
+  __shared__ int s_warp[kPassGatherThreads / 32];
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) s_rank[e] = 0;
+  __syncthreads();
+  for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+    const int id = ids[p];
+    if (unsigned(id) < unsigned(experts) && !resident[id]) s_rank[id] = 1;
+  }
+  __syncthreads();
+  const int per = (experts + int(blockDim.x) - 1) / int(blockDim.x);
+  const int lo = min(experts, int(threadIdx.x) * per), hi = min(experts, lo + per);
+  int mine = 0;
+  for (int e = lo; e < hi; ++e) mine += s_rank[e];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int incl = mine;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += v;
+  }
+  if (lane == 31) s_warp[warp] = incl;
+  __syncthreads();
+  if (warp == 0) {
+    int w = lane < int(blockDim.x >> 5) ? s_warp[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, w, o);
+      if (lane >= o) w += v;
+    }
+    s_warp[lane] = w;
+  }
+  __syncthreads();
+  int rank = incl - mine + (warp ? s_warp[warp - 1] : 0);
+  for (int e = lo; e < hi; ++e) {
+    const int takes = s_rank[e];
+    s_rank[e] = takes ? rank : -1;
+    if (takes) order[rank++] = e;
+  }
+  if (threadIdx.x == blockDim.x - 1) *count = rank;
+  __syncthreads();
+  for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+    const int id = ids[p];
+    out_ids[p] = unsigned(id) < unsigned(experts) && s_rank[id] >= 0 ? experts + s_rank[id] : id;
+  }
+}
+
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
+                      int* count, cudaStream_t st) {
+  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || !resident || !out_ids || !order || !count)
+    throw std::logic_error("pass_gather_plan: invalid pairs, experts or buffers");
+  k_pass_gather_plan<<<1, kPassGatherThreads, size_t(experts) * sizeof(int), st>>>(ids, pairs, resident, experts,
+                                                                                   out_ids, order, count);
+}
+
+// Expert e (numbered across every group) of the plane this block's blockIdx.x falls in, copied to that plane's target
+// at slot: the plane's blocks stride over its bytes, 16 at a time where the size and both ends are 16-byte aligned.
+__device__ __forceinline__ void copy_grouped_expert(const GroupedGatherPlanes& planes, int e, int slot) {
+  const int g = e / planes.group_experts;
+  const int le = e - g * planes.group_experts;
+  int block = blockIdx.x, which = 0;
+  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
+  const GroupedGatherPlane& plane = planes.plane[which];
+  const uint8_t* src = plane.group_base[g] + plane.group_off + size_t(le) * plane.stride;
+  uint8_t* dst = plane.target + size_t(slot) * plane.stride;
+  size_t i = size_t(block) * blockDim.x + threadIdx.x;
+  const size_t step = size_t(plane.blocks) * blockDim.x;
+  if (!(plane.stride % 16) && !(reinterpret_cast<uintptr_t>(src) % 16) && !(reinterpret_cast<uintptr_t>(dst) % 16)) {
+    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+  } else {
+    for (; i < plane.stride; i += step) dst[i] = src[i];
+  }
+}
+
+__global__ void k_pass_gather_copy(GroupedGatherPlanes planes, const int* order, const int* count, int first) {
+  const int slot = blockIdx.y, rank = first + slot;
+  if (rank >= *count) return;
+  copy_grouped_expert(planes, order[rank], slot);
+}
+
+void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
+                      cudaStream_t st) {
+  if (!planes.blocks || slots < 1) return;
+  if (planes.group_experts <= 0 || planes.count < 0 || planes.count > GroupedGatherPlanes::kMaxPlanes || first < 0)
+    throw std::logic_error("pass_gather_copy: invalid planes or ranks");
+  k_pass_gather_copy<<<dim3(planes.blocks, slots), 128, 0, st>>>(planes, order, count, first);
+}
+
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
   if (dtype == FLYX_DT_NVFP4) {
     if (a.act_bf16 || !a.xf || (!a.gt.group_base && (!a.W || !a.S)))
@@ -3946,40 +4032,17 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
   if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
 }
 
-struct GroupedGatherLaunch {
-  GroupedGatherPlane plane[6]{};
-  int count = 0, blocks = 0;
-};
-
-__global__ void k_gather_copy_grouped(GroupedGatherLaunch planes, int group_experts, const int* ids,
-                                      const int* copy_slot) {
+__global__ void k_gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot) {
   const int pair = blockIdx.y, slot = copy_slot[pair];
   if (slot < 0) return;
-  const int id = ids[pair];
-  const int g = id / group_experts;
-  const int le = id - g * group_experts;
-  int block = blockIdx.x, which = 0;
-  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
-  const auto plane = planes.plane[which];
-  const uint8_t* src = plane.group_base[g] + plane.group_off + size_t(le) * plane.stride;
-  uint8_t* dst = plane.target + size_t(slot) * plane.stride;
-  size_t i = size_t(block) * blockDim.x + threadIdx.x;
-  const size_t step = size_t(plane.blocks) * blockDim.x;
-  if (!(plane.stride % 16) && !(reinterpret_cast<uintptr_t>(src) % 16) && !(reinterpret_cast<uintptr_t>(dst) % 16)) {
-    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
-  } else {
-    for (; i < plane.stride; i += step) dst[i] = src[i];
-  }
+  copy_grouped_expert(planes, ids[pair], slot);
 }
 
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (!planes.blocks || planes.group_experts <= 0) return;
-  if (planes.count < 0 || planes.count > 6) throw std::logic_error("gather_copy_grouped: plane count past 6");
-  GroupedGatherLaunch g;
-  for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
-  g.count = planes.count;
-  g.blocks = planes.blocks;
-  k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
+  if (planes.count < 0 || planes.count > GroupedGatherPlanes::kMaxPlanes)
+    throw std::logic_error("gather_copy_grouped: more planes than GroupedGatherPlanes holds");
+  k_gather_copy_grouped<<<dim3(planes.blocks, pairs), 128, 0, st>>>(planes, ids, copy_slot);
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
@@ -4056,11 +4119,14 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
            nvfp4_a4_take(pass, group * top_k, K, sc);
   }
+  return moe_blocks_pairs16(blk_dtype, blk_q8, K, opts(L)) && sc->q8_a && moe_prompt_mmq(pass, pass_rows, true);
+}
+
+bool moe_blocks_pairs16(int blk_dtype, bool blk_q8, int K, const KernelOptions& o) {
   // moe_blocks_down's fast prompt kernels (moe_q8_fast: Q8_0, Q5_0, Q4_0, IQ4_NL) for every chunk of the pass
   const bool fast_type = blk_dtype == FLYX_DT_GGML_Q8_0 || blk_dtype == FLYX_DT_GGML_Q5_0 ||
                          blk_dtype == FLYX_DT_GGML_Q4_0 || blk_dtype == FLYX_DT_GGML_IQ4_NL;
-  return fast_type && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
-         moe_prompt_mmq(pass, pass_rows, true);
+  return fast_type && blk_q8 && o.moe_q8_fast && K % 64 == 0;  // K: kQ8FastBK
 }
 
 bool moe_q8_mins(const ExpertMat& W) {
@@ -4168,7 +4234,7 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
 }
 
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st,
-                   int act) {
+                   int act, float limit) {
   if (rows <= 0 || I <= 0) return;
   if (I % 32 != 0 || (mins && I % 128 != 0) || !sc.q8_a || !sc.q8_d || (mins && !sc.q8_s))
     throw std::runtime_error("swiglu_moe_q8: invalid dimensions or Q8 scratch");
@@ -4184,9 +4250,25 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
     int8_t* a = sc.q8_a + size_t(at) * I;
     float* d = sc.q8_d + size_t(at) * units;
     float* s = sc.q8_s ? sc.q8_s + size_t(at) * units * 2 : nullptr;
-    kernel<<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
+    kernel<<<dim3(count, relu ? ceil_div(I, 1024) : 1), 256, 0, st>>>(g, ld_gu, I, a, d, s, relu ? limit : 0.f);
     at += count;
   }
+}
+
+// moe_bank_gate_up's and moe_down_rows's packed path, ahead of which no other path takes W in a pass (NVFP4's 8-bit
+// view, MXFP8, bf16 or the MXFP4 pass kernels'): there the prompt MMQ kernel's choice reads no count of experts.
+bool moe_pass_mmq_weights(const ExpertMat& W, bool mxfp4_passes, const KernelOptions& o) {
+  if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.bf16 || !o.moe_mmq) return false;
+  if (W.blk.dtype == FLYX_DT_GGML_MXFP4 && mxfp4_passes) return false;  // moe_mxfp4_q8_passes
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  return ops && !ops->rounds_only && ops->mmq;
+}
+
+bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L) {
+  if (rows <= 0 || !sc || !sc->q8_a || !sc->tasks || !sc->pairs || !sc->down_buf) return false;
+  if (!moe_pass_mmq_weights(W, sc->mxfp4_passes, opts(L)) || (fuse_act && W.N != 2 * I)) return false;
+  return moe_prompt_mmq(L, L.pass_rows ? L.pass_rows : rows, true);
 }
 
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
@@ -4614,7 +4696,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
-      const bool pdl_preload = !ran_group && (q8_ready || staged_q8);
+      // (A bank of copies, range.first > 0: its weights may be what the launch right before wrote, a gather's or a
+      // stage's, so none of them are read ahead of the wait.)
+      const bool pdl_preload = !ran_group && (q8_ready || staged_q8) && dispatch.range.first <= 0;
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
                                        dp4a, L, dispatch.range, bias, gt, pdl_preload);
       if (wrote_buf && !dispatch.defer_reduce)
@@ -4819,7 +4903,7 @@ bool moe_mmq_fast_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int 
 
 int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                                int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
-                               const ExpertGroupTable* gt, int grouped_in) {
+                               const ExpertGroupTable* gt, int grouped_in, float relu2_limit) {
   if (gt && (!gt->group_base || gt->group_experts <= 0))
     throw std::logic_error("moe_bank_gate_up_mmq_q8out: invalid ExpertGroupTable");
   if (!q8_out.q8_a || !q8_out.q8_d || !moe_mmq_fast_q8out_takes(W_meta, rows, top_k, I, K, sc, L, FLYX_MOE_RELU2))
@@ -4832,7 +4916,7 @@ int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta,
   const int mt = max_work_tiles(M, W_meta.n_experts, bm);
   if (!tiles_serve(grouped_in, bm, rows))
     group_tasks(eidx, M, W_meta.n_experts, bm, sc, L.st, -1, opts(L).moe_group_wide, &L);
-  ops->gu_mmq_q8out(W_meta, I, K, top_k, q8_out, sc, mt, L, gt);
+  ops->gu_mmq_q8out(W_meta, I, K, top_k, q8_out, sc, mt, L, gt, relu2_limit);
   return bm;
 }
 
@@ -4970,6 +5054,7 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
   if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: gt_up requires matching gt ExpertGroupTable");
+  // The kernel's relu^2 has no limit (moe_relu2_limit): a limited gateless expert's up runs unfused (act16_pass).
   const bool relu2 = mact.kind == FLYX_MOE_RELU2;
   if (relu2 ? (gt_up || W_meta.N != I) : (W_meta.N != 2 * I && !(gt_up && W_meta.N == I)))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I), separate "
@@ -5031,9 +5116,9 @@ bool moe_bank_down_grouped_nvfp4_act16_keep(const bf16* act, int ld_act, const E
 }
 
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
-                              const Launch& L) {
+                              const Launch& L, bool mxfp4) {
   if (rows <= 0 || !W_meta.packed() || !W_meta.blk.q8) return false;
-  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16 || W_meta.blk.dtype == FLYX_DT_GGML_MXFP4)
+  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16 || (W_meta.blk.dtype == FLYX_DT_GGML_MXFP4 && !mxfp4))
     return false;
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(W_meta.blk.dtype);

@@ -205,7 +205,7 @@ struct Harness {
   HardwareSpeeds hw = speeds();
   std::vector<Built> built;
   int budget_calls = 0;
-  std::unordered_set<uint64_t> decode_keys;
+  flyx::plan::KeySet decode_keys;
   PrefillPricingInputs in;
 
   explicit Harness(const PrefillPassSplit& split) {
@@ -493,7 +493,7 @@ void test_three_sources_same_decision_same_price() {
   manual.walk_plan = &none;
   manual.hand_plan = &hp;
 
-  std::unordered_set<uint64_t> resident;
+  flyx::plan::KeySet resident;
   for (int id : {sids.embed, sids.head, sids.dense[0], sids.dense[1], sids.exp[0][0], sids.exp[1][0], sids.kv[0],
                  sids.kv[1]}) {
     resident.insert(key(solve, id));

@@ -184,6 +184,8 @@ struct Fixture {
   PlanAllocator alloc;
   MockBackend mock;
   flyx_backend_api api{};
+  PublishOverhead publish;
+  PromptTouchTable touch;
   UnifiedExecutionLoop loop;
   static constexpr int64_t kCtx = 16384;
 
@@ -202,6 +204,8 @@ struct Fixture {
     ctx.planner = &planner;
     ctx.allocator = &alloc;
     ctx.speeds = &speeds;
+    ctx.publish_overhead = &publish;
+    ctx.prompt_touch = &touch;
     ctx.model_name = "tiny_moe";
     ctx.snapshot_state = [](const WorkBatch&) {
       RuntimeStateSnapshot st;
@@ -473,7 +477,7 @@ void test_epoch_recompute_from_position() {
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 141u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 142u);
   CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 
