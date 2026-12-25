@@ -30,9 +30,9 @@ BS = chr(92)
 QUESTION = "What is 2 + 3?"
 SUFFIX_ARG = BS + "nAnswer in " + BS + "boxed{}."  # as typed: \n a newline, \b kept
 SUFFIX = "\nAnswer in " + BS + "boxed{}."
-# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: a lookup round drafts
-# all of it after the first token, the end token last, and accepts it (tiny.flyx's own answer, found by a search;
-# a new tiny model needs another).
+# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: lookup rounds draft
+# all of it after the first token, the last of them the end token last, and accept it (their widths what the CPU's
+# costs make pay; tiny.flyx's own answer, found by a search; a new tiny model needs another).
 STOP_PROMPT = [438, 358, 741, 368, 506, 355, 204, 327, 349, 135, 299, 603, 211, 307, 94]
 STOP_ANSWER = [319, 319, 106, 106, 106, 106, 106] + [407] * 8 + [0]
 
@@ -98,9 +98,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check(counted == sum(p["rounds"] for p in ps) == sum(k[0] for k in kinds.values()) and rate > 0
           and any(k.startswith("lookup ") for k in kinds),
           "rounds_by_kind: every round of the record under one kind, the lookup rounds among them", sorted(kinds))
-    check(ps[3]["ids"] == STOP_ANSWER and [step[:3] for step in ps[3]["trace"]] == [[15, 14, 1]],
-          "the end token accepted as a draft: the round's 15 tokens, 14 accepted drafts, its last token a draft",
-          (ps[3]["ids"], ps[3]["trace"]))
+    last = ps[3]["trace"][-1] if ps[3]["trace"] else [0, 0, 0, 0, 0]
+    check(ps[3]["ids"] == STOP_ANSWER and last[2] == 1 and last[0] == last[1] + 1,
+          "the end token accepted as a draft: the answer the prompt holds, its last round's tokens the drafts it "
+          "accepted and the end token, a draft", (ps[3]["ids"], ps[3]["trace"]))
     plain_rec = json.load(open(plain, encoding="utf8"))
     check([p["ids"] for p in ps] == [p["ids"] for p in plain_rec["prompts"]], "the drafted answers are plain's")
     check(all(step[1] == 0 for p in plain_rec["prompts"] for step in p["trace"]),
