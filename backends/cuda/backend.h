@@ -1651,7 +1651,7 @@ struct flyx_seq {
     // [flyx_bmodel::kept_tap_rows][the block's n_taps * target_hidden]: position p's taps at row p % kept_tap_rows.
     float* taps = nullptr;
     // The rows of the rounds launched since the step last ran: at least the positions waiting, P->context_end to
-    // P->position (a rewind lowers those, not this bound, which a settle or a restore sets again).
+    // P->position (a rewind lowers both by the positions it drops; a settle or a restore sets it again).
     int span = 0;
   } kept_taps;
   int* oracle = nullptr;
