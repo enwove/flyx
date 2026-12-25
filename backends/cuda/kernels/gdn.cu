@@ -1027,9 +1027,9 @@ __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevPar
   }
 }
 
-// grid (nv, ceil(rows / r_step)); block = dv threads.
-template <class TZ = float>
-__global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int nv,
+// grid (nv, ceil(rows / r_step)); block = dv threads.  o and z float32 or bf16 (each value converted as it is read).
+template <class TZ = float, class TO = float>
+__global__ void k_gdn_gated_norm(const TO* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int nv,
                                  int dv, int rows, int r_step, bool sigmoid_output) {
   pdl_trigger();
   const int h = blockIdx.x, r0 = int(blockIdx.y) * r_step, r1 = min(rows, r0 + r_step);
@@ -1041,7 +1041,7 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
     const int lane = j & 31, warp = j >> 5;
     size_t at = size_t(r0) * o_stride + size_t(h) * dv + j;
     size_t zat = size_t(r0) * ld_z + size_t(h) * dv + j;
-    float v = j < dv ? o[at] : 0.f;
+    float v = j < dv ? in_value(o + at) : 0.f;
     float zv = j < dv ? in_value(z + zat) : 0.f;
     for (int r = r0; r < r1; ++r) {
       const int b = (r - r0) & 1;
@@ -1050,7 +1050,7 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
       // Prefetch next row's o and z before the barrier so their DRAM latency hides behind reduction + output store.
       float v_nxt = 0.f, z_nxt = 0.f;
       if (r + 1 < r1 && j < dv) {
-        v_nxt = o[at + o_stride];
+        v_nxt = in_value(o + at + o_stride);
         z_nxt = in_value(z + zat + ld_z);
       }
       if (lane == 0) sw[b][warp] = ws;
@@ -1070,7 +1070,7 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
   }
   for (int r = r0; r < r1; ++r) {
     const size_t at = size_t(r) * o_stride + size_t(h) * dv + j;
-    const float v = j < dv ? o[at] : 0.f;
+    const float v = j < dv ? in_value(o + at) : 0.f;
     const float zv = j < dv ? in_value(z + size_t(r) * ld_z + size_t(h) * dv + j) : 0.f;
     const float sz = j < dv ? (sigmoid_output ? 1.f / (1.f + expf(-zv)) : silu(zv)) : 0.f;
     const float inv = rsqrtf(block_sum(__fmul_rn(v, v)) / dv + eps);
@@ -2691,6 +2691,22 @@ void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float*
   if (d.ssm) return ssm_gated_norm(o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, r_step, L.st);
   k_gdn_gated_norm<<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, L.st>>>(
       o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), d.nv, d.dv, rows, r_step, d.sigmoid_output);
+}
+
+void gdn_gated_norm(const float* o, const bf16* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st, int sku) {
+  const int r_step = gdn_gated_norm_row_step(sku, rows);
+  if (d.ssm) return ssm_gated_norm(o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, rows, d, r_step, st);
+  k_gdn_gated_norm<bf16><<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, st>>>(
+      o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
+}
+
+void gdn_gated_norm(const bf16* o, const bf16* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st, int sku) {
+  if (d.ssm) throw std::logic_error("gdn_gated_norm: a Mamba-2 block's outputs in bf16");
+  const int r_step = gdn_gated_norm_row_step(sku, rows);
+  k_gdn_gated_norm<bf16, bf16><<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, st>>>(
+      o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }
 
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,

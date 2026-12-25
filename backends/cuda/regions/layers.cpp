@@ -134,6 +134,13 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
   a4.a4_k = H;
   return a4;
 }
+
+// Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks (try_gemm_i8_row_tma_f32).  A
+// fused producer stages no 8-bit rows for such a GEMM, where they would reach it quantized twice (gemm_presplit's
+// per-row repack): it writes the float32 rows fusion=0's producer writes and runs gemm (Gate 2).
+bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
+  return w.packed() && w.blk.size() == 1 && gemm_blocks_i8_row_f32_takes(w.blk[0], K, R, L);
+}
 }  // namespace
 
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
@@ -142,6 +149,7 @@ bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.roun
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
+  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
   if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
     gemm_presplit(w, N, H, out, ld_out, R, false, norm_a4_rows(x, H, n, R, H, L));
   } else if (fused) {
@@ -200,8 +208,6 @@ bool residual16_pass(const Pass& ps) {
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && !ps.capture && residual16_pass(ps); }
 
 namespace {
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
-
 // Common guard for fusing a block's trailing post-norm residual add with the immediately following block's input
 // RMSNorm staging: strictly fused (Gate 2), single-pass (not a layer-major sub-pass), not paged prefill (where
 // bind_op may re-carve L.scratch before the next node), not a wide round, and next block dense-resident (never
@@ -240,6 +246,7 @@ bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool 
   // (H > kSandwichQ8), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs, but
   // for a one-row round up to the width the GPU's table names (sandwich_q8_takes).
   if (q8 && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return false;
+  if (lin_i8_row_f32_takes(nf->w_gu, H, R, L)) return false;  // its GEMM reads the norm's float32 rows
   *out_norm = &nf->norm;
   *out_q8 = q8;
   if (out_hi_only) *out_hi_only = lin_hi_only(nf->w_gu);
@@ -254,6 +261,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   if (!na || na != std::get_if<AttnBlock>(ps.next_block)) return nullptr;
   if (na->body_only || na->lora || na->hidden != H || !na->norm.w) return nullptr;
   if (na->w_in.q8_inputs() && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return nullptr;
+  if (lin_i8_row_f32_takes(na->w_in, H, R, L)) return nullptr;  // its GEMM reads the norm's float32 rows
   return na;
 }
 
@@ -348,7 +356,9 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   // the 1..16-row rounds'), and of a prefill pass of FLYX_MAX_ROWS rows or fewer, as the experts' (moe_situ_exact).
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
-  if (fused) {
+  // Where gemm takes either GEMM's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the generic body below runs
+  // instead (the norm after down still the one the caller asked for: finish).
+  if (fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L) && !lin_i8_row_f32_takes(f.w_down, I, R, L)) {
     // A pass on block weights whose gate|up GEMM the tiles take: the activation in its epilogue (mlp_pass_glu), the
     // norm's 8-bit rows in proj.
     if (!norm_staged && mlp_pass_glu_takes(f.w_gu, f.w_down, H, I, proj, ld_proj, R, exact_glu, L)) {
@@ -1495,22 +1505,6 @@ void capture_gather(const Pass& ps, int32_t proj, bool is_out, const float* src,
     if (bias) add_bias(dst + size_t(sl.dst_off) * size_t(cols), cols, bias + col_off, sl.n_rows, cols, st);
   });
 }
-
-// When capturing on a block that would otherwise run fused (match_staged_q8), packed Q8_0 weights on sm_120 wide
-// prefill (R > FLYX_MAX_ROWS, !L.round_rows) would run staged k_stage_q8 + gemm_presplit (double-quantized
-// i8_row_repack_a_q8_0) when capture is off, whereas plain gemm() routes single-block unbiased Q8_0 weights to
-// direct single-quantized try_gemm_i8_row_tma_f32.  Stage via blocks_stage + gemm_presplit so capture-on == off at
-// 0 ULP across every width and GPU.
-void gemm_match_fused_q8(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int R,
-                         bool accumulate, const Launch& L, bool match_staged_q8, const float* bias = nullptr) {
-  if (match_staged_q8 && W.packed() && W.q8_inputs() && R > FLYX_MAX_ROWS && !L.round_rows && !W.round.f32 &&
-      !W.round.b16) {
-    blocks_stage(x, ldx, K, R, L, true);
-    gemm_presplit(W, N, K, y, ldy, R, accumulate, L, bias);
-    return;
-  }
-  gemm(x, ldx, W, N, K, y, ldy, R, accumulate, L, bias);
-}
 }  // namespace
 
 // fused: the producers write the next GEMM's input already rounded (split for 1..16 rows,
@@ -1520,7 +1514,6 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // norm_project_adapted) and the gated norm's output (gdn_round writes them beside its staged ones in a round, else
   // the generic producer); their products go to the in-projection's rows before the convolution and the gates read
   // them, then to the residual after the out projection.
-  const bool orig_fused = fused;
   const bool capturing = ps.capture && ps.capture->has_block(ps.cur_block);
   const bool fused_mixer = capturing ? false : fused;
   if (g.lora || capturing) fused = false;  // outside gdn_round: the generic producers
@@ -1543,7 +1536,10 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // them); its gated norm (the gate first, a norm per head) takes neither 16-bit row path below (their ends are the
   // gated delta net's norm), and at one step the rows are rounded in place where those paths would round them.
   const bool gdp = gd.updates > 1, gdp_norm = gd.gate_first || gd.norm_per_head;
-  const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !x16 && gdn_q8_in16_takes(g, H, R, L);
+  // Not where fusion=0's gemm takes the norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes): fused, the kernel
+  // reads the norm's 8-bit rows.  A body_only block's rows are staged either way (blocks_stage).
+  const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !x16 && gdn_q8_in16_takes(g, H, R, L) &&
+                       (g.body_only || !lin_i8_row_f32_takes(g.w_in, H, R, L));
   // A fused prefill pass on the in-projection's bf16 rows p16 (rv.ld_proj apart): conv and gates, the recurrence, the
   // gated norm and the out projection.  q and k go to the chunked recurrence in bf16 where it takes the pass
   // (gdn_conv_prep_out16, gdn_chunk_in16: its products round them to bf16 anyway, so the same bits).
@@ -1586,6 +1582,10 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
     }
     bool gdn_out_done = false;
+    // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes) and the per-row INT8
+    // producer below does not write that GEMM's rows itself: float32 rows for gemm, as gdn_out_project_from writes
+    // them, not 8-bit rows that would reach it quantized twice.
+    const bool out_f32 = !x16 && lin_i8_row_f32_takes(g.w_out, vd, R, L);
     if (o16) {
       // Wave 13B: direct per-row INT8 output from gated norm into sc.q8 + sc.row_scale, followed immediately by
       // gemm_i8_row_tma (skipping q8_scale writes and i8_row_repack_a_q8_0).  Gated by gemm_i8_row_takes (and
@@ -1608,14 +1608,23 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
           gdn_out_done = true;
         }
       }
-      if (!gdn_out_done)
+      if (gdn_out_done) {
+      } else if (out_f32) {
+        gdn_gated_norm(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w, g.gated.eps,
+                       rv.b.act, R, gd, st, opts(L).tuning);
+      } else {
         gdn_gated_norm_split_o16(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w, g.gated.eps,
                                  R, gd, L, true);
+      }
+    } else if (out_f32) {
+      gdn_gated_norm(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, rv.b.act, R, gd, st, opts(L).tuning);
     } else {
       gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
     }
     if (gdn_out_done) {
       // g.w_out already ran on sc.q8 / sc.row_scale above
+    } else if (out_f32) {
+      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
     } else if (!x16) {
       gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
     } else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true)) {
@@ -1696,11 +1705,11 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
       if (g.lora.in_rank > 0) {
         lora_begin(rv, g.lora.a_in, g.lora.in_rank, rv.b.h, H, H, R, s->m->need.lora, L);
-        gemm_match_fused_q8(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+        gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
         const int out[4] = {C, vd, gd.nv, gd.nv};
         lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
       } else {
-        gemm_match_fused_q8(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+        gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
       }
     } else if (g.lora.in_rank > 0) {
       norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, s->m->need.lora);
@@ -1713,7 +1722,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   } else {
     if (capturing) {
       rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
-      gemm_match_fused_q8(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+      gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
     } else {
       norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
     }
@@ -1840,44 +1849,21 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     else
       gdn_gated_norm(o, z, rv.ld_proj, g.gated.w, g.gated.eps, rv.b.act, R, gd, st, opts(L).tuning);
     capture_gather(ps, FLYX_PROJ_GDN_OUT, false, rv.b.act, vd, 0, vd);
-    // Match bf16_rows_pass's Wave 13B single-quantized per-row INT8 path (or gdn_out_project_from's
-    // lin_i8_row_f32_takes when !q8_in16): when capture-off runs single-quantized per-row INT8, gemm() already
-    // matches it (via try_gemm_i8_row_tma_f32); otherwise, when orig_fused && !g.lora, capture-off ran staged
-    // k_stage_q8 + gemm_presplit.
-    bool o16_row_i8 = false;
-    if (orig_fused && !g.lora && q8_in16 && !x16 && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !gd.ssm &&
-        gd.dk >= 1 && gd.dk <= 128 && gd.ck >= 1 && gd.ck <= 8 && g.w_out.q8_inputs() &&
-        gdn_gated_norm_o16_takes(gd)) {
-      const GdnBufs bf_check{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr, g.conv_b, g.D};
-      if (gdn_chunk_fits(sb.S, sb.s_stride, bf_check, rv.b.gdn_o, R) &&
-          gemm_i8_row_takes(opts(L).tuning, R, H, vd) && opts(L).q8_tma && opts(L).act_group <= 32 &&
-          opts(L).act_fp4 == 0 && gemm_i8_row_tma_supported() && g.w_out.packed() && g.w_out.blk.size() == 1 &&
-          g.w_out.blk[0].dtype == FLYX_DT_GGML_Q8_0 && g.w_out.blk[0].q8 && g.w_out.blk[0].rows == H &&
-          g.w_out.blk[0].data && g.w_out.blk[0].scales &&
-          (reinterpret_cast<uintptr_t>(g.w_out.blk[0].data) & 15u) == 0 && vd >= 64 && (vd & 63) == 0 &&
-          vd <= 131008 && gdn_gated_norm_o16_row_i8_takes(gd, R, L) && L.scratch) {
-        int8_t* w_row = nullptr;
-        float* w_rs = nullptr;
-        o16_row_i8 = carve_i8_row_w_f32(*L.scratch, size_t(H) * size_t(vd), size_t(H) * sizeof(float), w_row, w_rs);
-      }
-    }
     const bool add16 = residual16_pass(ps);
-    const bool out_row_i8 = q8_in16 ? o16_row_i8 : (!add16 && lin_i8_row_f32_takes(g.w_out, vd, R, L));
-    const bool match_out_q8 = orig_fused && !g.lora && !out_row_i8;
     const bool want_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_GDN_OUT);
     if (add16 && !g.lora) {
-      gemm_match_fused_q8(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L, match_out_q8);
+      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L);
       if (want_out) capture_gather(ps, FLYX_PROJ_GDN_OUT, true, rv.b.h, H, 0, H);
       add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
     } else if (g.body_only) {
-      gemm_match_fused_q8(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, false, L, match_out_q8);
+      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, false, L);
       if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);
       if (want_out) capture_gather(ps, FLYX_PROJ_GDN_OUT, true, rv.b.x, H, 0, H);
     } else {
-      gemm_match_fused_q8(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, true, L, match_out_q8);
+      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, true, L);
       if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);
       if (want_out) {
-        gemm_match_fused_q8(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L, match_out_q8);
+        gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L);
         if (g.lora.out_rank > 0) {
           lora_begin(rv, g.lora.a_out, g.lora.out_rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
           lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L, rv.b.h);
@@ -2075,6 +2061,7 @@ void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w,
     return;
   }
   const Launch& L = rv.L;
+  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
   if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
   else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
   lora_begin(rv, l.a_in, l.in_rank, rv.b.h, H, H, R, ldu, L);
@@ -2329,7 +2316,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, st);
     if (a.lora.in_rank > 0) {
       lora_begin(rv, a.lora.a_in, a.lora.in_rank, rv.b.h, H, H, R, ldu, L);
-      gemm_match_fused_q8(rv.b.h, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+      gemm(rv.b.h, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
       if (a.separate_gate) {
         const int out[4] = {nh * hd, nh * hd, nkv * hd, nkv * hd};  // q | gate | k | v
         lora_in_end(rv, a.lora, 4, out, rv.b.h, H, H, R, ldu, L);
@@ -2338,7 +2325,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, L);
       }
     } else {
-      gemm_match_fused_q8(rv.b.h, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+      gemm(rv.b.h, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
     }
   } else {
     attn_in_project(rv, a, R, ldu, fused);
@@ -2591,8 +2578,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // float32; at head dim 512 a pass of more than 16 rows only where the tensor-core kernel takes it, since attention()
   // slices the others 16 rows at a time on the split kernel, option attention=split or a sliding window over a cache
   // that keeps first positions for good, each slice its float32 rows), in 8 bits for those that do where it takes
-  // FlashForms; else float32 rows, which the out projection's GEMM stages.
-  forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
+  // FlashForms and the GEMM would stage them (not where it takes float32 rows to per-row INT8); else float32 rows,
+  // which the out projection's GEMM stages.
+  forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs() && !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L);
   const bool split_q8 = fused && ps.round && !a.lora && !ps.reads_copy(kb) && a.w_out.q8_inputs() &&
                         hd % 32 == 0 && can_stage_lin(a.w_out, nh * hd, R, L);
   const bool split = (fused && !a.w_out.q8_inputs() && !a.lora &&
@@ -2674,12 +2662,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const int w = nh * hd;
     capture_gather(ps, FLYX_PROJ_ATTN_O, false, rv.b.act, w, 0, w);
     const bool want_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_ATTN_O);
-    const bool match_out_q8 = orig_fused && !ps.round && a.index_state < 0 && !a.lora && a.w_out.q8_inputs() &&
-                              attention_takes_forms(kb.ref(), hd, R, a.window, L);
     if (a.post_norm.w) {
       if (a.body_only) throw std::logic_error("cuda: an attention body (body_only) with a norm after o");
       if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
-      gemm_match_fused_q8(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, match_out_q8, a.o_b);
+      gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
       if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L, rv.b.h);
       if (want_out) capture_gather(ps, FLYX_PROJ_ATTN_O, true, rv.b.h, H, 0, H);
       norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
@@ -2704,16 +2690,16 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       }
     } else if (a.body_only) {
       if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
-      gemm_match_fused_q8(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, false, L, match_out_q8, a.o_b);
+      gemm(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, false, L, a.o_b);
       if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L);
       if (want_out) capture_gather(ps, FLYX_PROJ_ATTN_O, true, rv.b.x, H, 0, H);
     } else {
       if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
-      gemm_match_fused_q8(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, true, L, match_out_q8, a.o_b);
+      gemm(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, true, L, a.o_b);
       if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L);
       if (want_out) {
         if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
-        gemm_match_fused_q8(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, match_out_q8, a.o_b);
+        gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
         if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L, rv.b.h);
         capture_gather(ps, FLYX_PROJ_ATTN_O, true, rv.b.h, H, 0, H);
       }
@@ -2753,7 +2739,6 @@ void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q) {
 }
 
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
-  const bool orig_fused = fused;
   const RowView& rv = ps.v;
   if (ps.capture && ps.capture->has_block(ps.cur_block)) {
     if (ps.res) {
@@ -2765,29 +2750,25 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     const Launch& L = rv.L;
     cudaStream_t st = L.st;
     if (f.gateless()) {
-      const bool up_staged = orig_fused && !f.body_only && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
-      const bool down_staged = orig_fused && !lin_i8_row_f32_takes(f.w_down, I, R, L) &&
-                               (f.body_only ? can_stage_lin(f.w_down, I, R, L) && I % 64 == 0
-                                            : !f.w_down.q8_inputs() || I % 64 == 0);
       if (f.body_only) {
         capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.x, H, 0, H);
         gemm(rv.b.x, H, f.w_gu, I, H, rv.b.proj, rv.ld_proj, R, false, L);
       } else {
         rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
         capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
-        gemm_match_fused_q8(rv.b.h, H, f.w_gu, I, H, rv.b.proj, rv.ld_proj, R, false, L, up_staged);
+        gemm(rv.b.h, H, f.w_gu, I, H, rv.b.proj, rv.ld_proj, R, false, L);
       }
       capture_gather(ps, FLYX_PROJ_MLP_UP, true, rv.b.proj, rv.ld_proj, 0, I);
       swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, L, FLYX_MOE_RELU2, false, f.act_limit);
       capture_gather(ps, FLYX_PROJ_MLP_DOWN, false, rv.b.act, rv.ld_act, 0, I);
       const bool want_down_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_MLP_DOWN);
       if (f.body_only) {
-        gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, false, L, down_staged);
+        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, false, L);
         if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.x, H, 0, H);
       } else {
-        gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L, down_staged);
+        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L);
         if (want_down_out) {
-          gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L, down_staged);
+          gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
           capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
         }
       }
@@ -2804,7 +2785,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       const int gu[2] = {I, I};
       rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
       lora_begin(rv, f.lora.a_in, f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
-      gemm_match_fused_q8(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+      gemm(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L);
       lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
       capture_gather(ps, FLYX_PROJ_MLP_GATE, false, rv.b.h, H, 0, H);
       capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
@@ -2812,7 +2793,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
       capture_gather(ps, FLYX_PROJ_MLP_GATE, false, rv.b.h, H, 0, H);
       capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
-      gemm_match_fused_q8(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L, orig_fused);
+      gemm(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L);
     }
     capture_gather(ps, FLYX_PROJ_MLP_GATE, true, rv.b.proj, rv.ld_proj, 0, I);
     capture_gather(ps, FLYX_PROJ_MLP_UP, true, rv.b.proj, rv.ld_proj, I, I);
@@ -2830,7 +2811,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.x, H, 0, H);
     } else if (post) {
       if (f.lora.out_rank > 0) lora_begin(rv, f.lora.a_out, f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-      gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L, orig_fused);
+      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
       if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L, rv.b.h);
       if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
       if (f.per_layer < 0) {
@@ -2845,16 +2826,16 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
         norm_add(rv.b.x, H, rv.b.h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, st);
       }
     } else if (add16) {
-      gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L, orig_fused);
+      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
       if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
       add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
     } else {
       if (f.lora.out_rank > 0) lora_begin(rv, f.lora.a_out, f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-      gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L, orig_fused);
+      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L);
       if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L);
       if (want_down_out) {
         if (f.lora.out_rank > 0) lora_begin(rv, f.lora.a_out, f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-        gemm_match_fused_q8(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L, orig_fused);
+        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
         if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L, rv.b.h);
         capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
       }
@@ -2944,8 +2925,9 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const Launch& L = rv.L;
   const int gu[2] = {I, I};
   norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, ldu);
+  const bool fused_down = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);  // else down reads float32 rows
   // the SwiGLU rows: I apart beside staged ones, rv.ld_act apart from the generic producer
-  const int lda = fused ? I : rv.ld_act;
+  const int lda = fused_down ? I : rv.ld_act;
   const float* act = rv.b.act;  // the SwiGLU's float32 rows (beside the staged ones), the adapters' (attn_layer)
   float* act_also = f.lora.out_rank > 0 ? rv.b.act : nullptr;
   // The SwiGLU takes gate's and up's second products (lora_up's bits) as it reads them, when both gate and up share
@@ -2955,7 +2937,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   const bool glu = !L.opt || L.opt->lora_glu;
-  if (fused && !exact_glu && glu && f.lora.rank[0] > 0 && f.lora.rank[0] == f.lora.rank[1] &&
+  if (fused_down && !exact_glu && glu && f.lora.rank[0] > 0 && f.lora.rank[0] == f.lora.rank[1] &&
       f.lora.scale[0] == f.lora.scale[1] && lora_lanes(f.lora.rank[0], L.opt ? L.opt->lora_lanes : 0) == 1) {
     lora_ready(rv, f.lora.a_in, f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
     LoraGlu lg;
@@ -2968,13 +2950,13 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, lg);
   } else {
     if (f.lora.in_rank > 0) lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
-    if (fused) swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, {}, f.act, exact_glu);
+    if (fused_down) swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, {}, f.act, exact_glu);
     else swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, st, f.act, exact_glu);
   }
   const bool post = f.post_norm.w != nullptr;
   float* const down_y = post ? rv.b.h : rv.b.x;
   if (f.lora.out_rank > 0) lora_begin(rv, f.lora.a_out, f.lora.out_rank, act, lda, I, R, ldu, L);
-  if (fused) gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
+  if (fused_down) gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
   else gemm(rv.b.act, rv.ld_act, f.w_down, H, I, down_y, H, R, !post, L);
   if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, act, lda, I, H, R, ldu, L, down_y);
   if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
@@ -3543,7 +3525,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         const float* msg = rv.b.loop_msg + size_t(j) * R * H;
         if (j == 0 && fused) {
           if (ko.proj_norm_q8 && !ps.round && R > 16 && H % 32 == 0 && a.stacked_qgr && !a.lora &&
-              a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() &&
+              a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() && !lin_i8_row_f32_takes(a.w_qgr, H, R, L) &&
+              !lin_i8_row_f32_takes(a.w_sink, H, R, L) &&
               loop_up_fused(a.loop_ctrl[0], rv.b.ctrl_gate, in_raw[0], msg, rv.b.ctrl_gf, R, H, a.loop_rank, true,
                             L)) {
             apply_loop_ctrl_down(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], rv.b.ctrl_cat, rv.b.ctrl_gate,
@@ -3601,9 +3584,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       else rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
       launch_pair_presplit(w, cols, out, ld_out, companion, companion_cols, companion_out);
     } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
-               companion.q8_inputs()) {
-      // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs): the norm writes the 8-bit rows
-      // both GEMMs read (blocks_stage's work, the same bits), instead of float32 rows each GEMM staged again.
+               companion.q8_inputs() && !lin_i8_row_f32_takes(w, H, R, L) &&
+               !lin_i8_row_f32_takes(companion, H, R, L)) {
+      // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs, neither GEMM one that takes float32
+      // rows to per-row INT8): the norm writes the 8-bit rows both GEMMs read (blocks_stage's work, the same bits),
+      // instead of float32 rows each GEMM staged again.
       rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true);
       gemm_presplit(w, cols, H, out, ld_out, R, false, L);
       gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
@@ -3697,10 +3682,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   // A sliding-window block's q, k and v read one input through one norm: q's 8-bit rows serve k and v too.  The
-  // sink's GEMM, the packed GEMMs and the ShortConv that run in between leave those rows as they are.
+  // sink's GEMM, the packed GEMMs and the ShortConv that run in between leave those rows as they are.  Neither where
+  // gemm takes k's or v's float32 rows to per-row INT8 (lin_i8_row_f32_takes): both then project their own rows
+  // (norm_project's), so that k's GEMM leaves nothing in the scratch v would read as q's.
   const bool reuse_q = q_staged && is_swa && in_raw[0] == in_raw[1] && in_raw[0] == in_raw[2] &&
                        same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
-                       a.w_k.q8_inputs() && a.w_v.q8_inputs();
+                       a.w_k.q8_inputs() && a.w_v.q8_inputs() && !lin_i8_row_f32_takes(a.w_k, H, R, L) &&
+                       !lin_i8_row_f32_takes(a.w_v, H, R, L);
   // In fused rounds (next_sel != kSlotCur), write raw K/V directly into rv.b.kv_conv and run both K & V ShortConvs
   // inside rel_attn_prep (eliminating 2 shortconv_pass launches + DRAM round-trips per layer).
   const bool fuse_kv_sc = round_q8;
@@ -3768,8 +3756,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                          !ps.reads_copy(kb) && !q8_out;
   bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
-  // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
+  // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits; nor where gemm
+  // takes the out projection's float32 rows to per-row INT8, lin_i8_row_f32_takes: 8-bit rows would reach it
+  // quantized twice).
   bool q8_flash = false;
+  const bool o_reads_q8 = a.w_o.q8_inputs() && !lin_i8_row_f32_takes(a.w_o, q_dim, R, L);
   // When an SWA ring is smaller than a wide prefill pass, linearize the temporary FP8 K/V inside dead rv.b.act
   // (which rel_attention leaves untouched when q8_flash writes directly to L.scratch->q8), eliminating dozens of
   // chunk_swa sub-launches + float32 act traffic and writing only the final `min(R, kb.ring)` rows back to kb.
@@ -3781,7 +3772,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const size_t lin_s_plane = align256(size_t(std::max(lin_rows, 0)) * lin_s_row);
   const size_t lin_need = 2 * lin_k_plane + 2 * lin_s_plane;
   const bool use_lin_swa = chunk_swa && fused && !L.round_rows && R > FLYX_MAX_ROWS && !a.lora && ko.attn_out_q8 &&
-                           a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && ko.attention != kAttnSplit && kv.fp8() &&
+                           o_reads_q8 && hd % 32 == 0 && dr <= 64 && ko.attention != kAttnSplit && kv.fp8() &&
                            !kv.kq && !kv.host_writes && kv.scale_split == INT32_MAX && kb.ring > a.window &&
                            kb.sink == 0 && kv.ring_pad == 0 && !kb.copy_hosted && rv.b.act &&
                            lin_need <= size_t(R) * size_t(rv.ld_act) * sizeof(float);
@@ -3869,7 +3860,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       } else {
         const bool direct_kv = s->reads_direct(kb, R, ps.round);
         q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
-                   a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) &&
+                   o_reads_q8 && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) &&
                    ko.attention != kAttnSplit && ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
         if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
         // A prompt pass far into a global layer lends its rows' softmax state to the far key tiles' kernel (option
@@ -3976,11 +3967,6 @@ bool hc_wide16_pass(const Pass& ps, bool /*fused*/, int streams, int hidden) {
   return ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows && ps.s->m->opt.hc_wide16 &&
          !ps.s->m->hc_static && ps.v.b.hc_wide && hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) &&
          plan_takes_hc_wide16(ps.s->m, ps.p);
-}
-
-// Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks (try_gemm_i8_row_tma_f32).
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
-  return w.packed() && w.blk.size() == 1 && gemm_blocks_i8_row_f32_takes(w.blk[0], K, R, L);
 }
 
 // Whether the block right after a fused prefill pass's HC MIX takes x staged in 8 bits by the MIX's up projection
@@ -5535,12 +5521,14 @@ void MoeRun::resident_gate_and_up(const Slice& x, bool q8_in, Activations& a) {
 void MoeRun::resident_down(const Slice& x, const Activations& a) {
   // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
   // launch for a pass: moe_weighted_sum_norm), where that attention takes them (attn_layer); not in a layer-major
-  // pass's sub-pass, after which the next node runs every other sub-pass first
+  // pass's sub-pass, after which the next node runs every other sub-pass first, nor where gemm takes that attention's
+  // float32 rows to per-row INT8 (lin_i8_row_f32_takes: 8-bit rows would reach it quantized twice)
   const AttnBlock* na = ps.next_fused_attn;
   const bool layer_major = s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass();
   const bool then_norm = x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
                          !f.post_conv && !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter &&
-                         !na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() && !residual16(ps);
+                         !na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) &&
+                         !lin_i8_row_f32_takes(na->w_in, H, R, L);
   moe_down(rv.b.moe_act, I, f.down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, moe_sum_adds(f), a.scratch(msc), L,
            a.act_bf16, a.grouped, f.down_b, a.act8,
            then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, a.q8_ready);

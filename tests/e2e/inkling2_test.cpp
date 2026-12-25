@@ -2690,6 +2690,46 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
   }
 }
 
+// Gate 2 on Q8_0 attention projections in a prompt pass of 700 rows (inkling2_test cuda --q8-fusion; ctest's
+// inkling2_cuda_q8_fusion), from 512 of which the per-row INT8 GEMM takes a GEMM's float32 rows under tuning=defaults,
+// whatever rules the GPU's table names (try_gemm_i8_row_tma_f32): the last row's logits fusion=0's bits.  Gate rank
+// 16: a projection and its companion behind one norm (proj_norm_q8); 32: a looped block's controllers together, q's
+// applied rows the norm's (loop_up_fused).  Over binary16 and FP8 K/V caches: on FP8 the attention writes its out
+// projection's 8-bit rows where that GEMM reads them (attn_out_q8).
+void test_q8_fusion(const std::filesystem::path& dir, const TinySpec& spec) {
+  std::vector<int32_t> prompt(700);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(10 + (i * 37 + i / 7) % 240);
+  for (const int rank : {16, 32}) {
+    TinySpec packed = spec;
+    packed.gate_rank = rank, packed.gguf_experts = true, packed.q8_attn = true;
+    const auto path = dir / ("tiny_inkling2_q8_attn_rank" + std::to_string(rank) + ".gguf");
+    write_tiny_inkling2(path, packed, true, 2011);
+    for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
+      std::vector<float> logits[2];
+      for (const bool generic : {true, false}) {
+        auto eng = load_engine(path.string(), "cuda",
+                               {.max_ctx = 1024,
+                                .prefill_chunk = 1024,
+                                .kv = kv,
+                                .backend_opts = generic ? "tuning=defaults,fusion=0" : "tuning=defaults"});
+        Session s(eng.get());
+        std::string err;
+        if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+        (void)run_gen(s, prompt, 1, false);
+        std::vector<float>& z = logits[generic];
+        z.resize(size_t(spec.vocab_unpadded));
+        if (eng->api()->logits(s.seq(), 0, z.data()) != 0) throw std::runtime_error("logits(prefill) failed");
+      }
+      size_t differ = 0;
+      for (size_t i = 0; i < logits[0].size(); ++i) differ += std::memcmp(&logits[0][i], &logits[1][i], 4) != 0;
+      const std::string what = "Q8_0 attention, gate rank " + std::to_string(rank) +
+                               (kv == FLYX_KV_FP8 ? ", FP8 K/V" : ", binary16 K/V");
+      check(differ == 0, what + ": a pass of 700 rows, the last row's logits fusion=0's bits (" +
+                             std::to_string(differ) + " of " + std::to_string(logits[0].size()) + " differ)");
+    }
+  }
+}
+
 // The wide rounds' run (inkling2_test cuda --wide-rounds; ctest's inkling2_cuda_wide_rounds), on the tiny file whose
 // every dense projection, sink and tap is Q8_0 beside NVFP4 and Q8_0 experts (ggml-org's Inkling-2-Mini NVFP4 layout),
 // each row of a wide round through the fused layers (the group's parts, the boundaries and the norms in 8 bits a row a
@@ -4380,7 +4420,8 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
     std::fprintf(stderr,
-                 "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME] | cuda --layer-major-limit|--wide-rounds\n");
+                 "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME] | cuda --layer-major-limit|--wide-rounds|"
+                 "--q8-fusion\n");
     return 2;
   }
   const std::filesystem::path dir(argv[1]);
@@ -4400,6 +4441,10 @@ int main(int argc, char** argv) {
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
       test_prefill_row_limit(dir);
       return flyx::test::finish("inkling2_layer_major_limit");
+    }
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--q8-fusion") {
+      test_q8_fusion(dir, TinySpec{});
+      return flyx::test::finish("inkling2_q8_fusion");
     }
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--wide-rounds") {
       std::vector<int32_t> prompt;
