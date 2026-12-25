@@ -9,6 +9,8 @@
 //   (e) Multi-chunk prefill (prefill_chunk=8) and prefix-cache reuse match fresh single-pass capture.
 //   (f) Muse Glimmer (FLYX_GATE_SEPARATE + FLYX_ROPE_INTERLEAVED + has_post_norm): HF split-half order on both
 //       sliding RoPE layer 0 and global NoPE layer 3, verified via gate_only / qk_sliding / qk_nope / full LoRA.
+//   (g) CUDA: capture on gives capture off's logits bit for bit in a prompt pass of 700 rows on Q8_0 weights under
+//       tuning=defaults, where the per-row INT8 GEMM takes the GEMMs' float32 rows (from 512 rows).
 //
 //   activations_e2e_test ASSETS BACKEND
 #include <algorithm>
@@ -41,10 +43,12 @@ using namespace flyx;
 using json = nlohmann::json;
 
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, int prefill_chunk = 64,
-                                    const std::string& lora_file = "", const std::string& activations = "") {
+                                    const std::string& lora_file = "", const std::string& activations = "",
+                                    int max_ctx = 256, const std::string& backend_options = "") {
   EngineOptions opts;
   opts.backend = backend;
-  opts.max_ctx = 256;
+  opts.backend_options = backend_options;
+  opts.max_ctx = max_ctx;
   opts.prefill_chunk = prefill_chunk;
   opts.speculative = false;
   opts.drafter = "none";
@@ -579,6 +583,36 @@ void run_all(const std::string& dir, const std::string& backend) {
             "(f) Muse full LoRA: capture-on greedy tokens identical to capture-off");
       check(decode_tokens(*e_mfull, mprompt, 16, true, p_s) == decode_tokens(*e_mfull, mprompt, 16, true, nullptr),
             "(f) Muse full LoRA: capture-on seeded tokens identical to capture-off");
+    }
+  }
+
+  // (g) A captured block runs the generic producers, which read float32 rows; the fused ones beside it must give the
+  // same bits (Gate 2) where the per-row INT8 GEMM takes those rows: from 512 rows under tuning=defaults, whatever the
+  // GPU's table names.  The tiny Qwen3.5 quantized (gated delta nets, gated attention) and Muse Glimmer, in Q8_0.
+  if (backend == "cuda") {
+    std::vector<int32_t> wide(700);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
+    const std::pair<const char*, std::vector<std::pair<int, const char*>>> files[] = {
+        {"tiny_q8", {{0, "gdn.qkv"}, {0, "gdn.out"}, {0, "mlp.down"}, {3, "attn.q"}, {3, "attn.o"}, {3, "mlp.up"}}},
+        {"tiny_muse_glimmer", {{0, "attn.q"}, {0, "attn.o"}, {0, "mlp.down"}, {3, "attn.v"}, {3, "mlp.gate"}}},
+    };
+    for (const auto& [stem, hooks] : files) {
+      auto eng = load_engine(dir + "/" + stem + ".gguf", backend, 1024, "", "", 1024, "tuning=defaults");
+      ActivationCaptureSpec spec;
+      for (const auto& [layer, proj] : hooks) spec.hooks.push_back({layer, proj, true, true, false});
+      spec.positions = {0, 511, -1};
+      std::shared_ptr<ActivationCapturePlan> plan;
+      std::string err;
+      check(ActivationCapturePlan::build(eng->model(), spec, int32_t(wide.size()), &plan, &err),
+            std::string("(g) ") + stem + ": build the hook plan (" + err + ")");
+      const auto z_off = prefill_logits(*eng, wide, nullptr, backend, 1024);
+      const auto z_on = prefill_logits(*eng, wide, plan, backend, 1024);
+      size_t differ = z_on.size() == z_off.size() ? 0 : z_off.size();
+      for (size_t i = 0; i < z_off.size() && z_on.size() == z_off.size(); ++i)
+        differ += std::memcmp(&z_on[i], &z_off[i], 4) != 0;
+      check(same_bits(z_off, z_on), std::string("(g) ") + stem + ": a pass of 700 rows, capture-on logits " +
+                                        "capture-off's bits (" + std::to_string(differ) + " of " +
+                                        std::to_string(z_off.size()) + " differ)");
     }
   }
 }

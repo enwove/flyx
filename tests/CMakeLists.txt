@@ -1372,6 +1372,8 @@ if(TARGET flyx-cuda)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
   # fusion=0 and the float64 backend's next tokens among its checks
   add_test(NAME gguf_nemotron_h_cuda COMMAND gguf_e2e_test ${ASSETS} cuda nemotron-h)
+  # Q8_0 weights in a pass of 700 rows, which the per-row INT8 GEMM takes: fusion=0's last-row logits (Gate 2)
+  add_test(NAME gguf_cuda_q8_fusion COMMAND gguf_e2e_test ${ASSETS} cuda q8-fusion)
   add_test(NAME ple_recovery_cuda COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cuda)
   set_tests_properties(ple_recovery_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # Input preparation on CUDA: its prefetch_inputs under the recording (PLE table and encoder on disk), the tokens of
@@ -1433,7 +1435,7 @@ if(TARGET flyx-cuda)
   # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
   flyx_add_golden_test(golden_cuda_gpt_oss_hd64 ARGS cuda gpt_oss_plain ${ASSETS}/tiny_gpt_oss_hd64.gguf
                        FIXTURES gguf_assets)
-  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda gguf_cuda_q8_fusion
                        PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
   # A family of kernels a file (op_test_*.cu), helpers in op_test.cuh, main() in op_test.cu.
@@ -1483,6 +1485,11 @@ if(TARGET flyx-cuda)
   # (inkling2_cuda_wide is the whole run's section of that name).
   flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide_rounds cuda
                      --wide-rounds)
+  # inkling2_test's --q8-fusion: Q8_0 attention projections in a prompt pass of 700 rows, which the per-row INT8 GEMM
+  # takes under tuning=defaults, over binary16 and FP8 K/V caches, the last row's logits fusion=0's (Gate 2;
+  # test_q8_fusion)
+  flyx_register_test(inkling2_cuda_q8_fusion inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_q8_fusion cuda
+                     --q8-fusion)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
@@ -1641,7 +1648,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TEST quickstart_venv APPEND PROPERTY LABELS tools)   # tools/quickstart.sh's environment
 endif()
 if(TARGET flyx-cuda)
-  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda gguf_cuda_q8_fusion
                APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid

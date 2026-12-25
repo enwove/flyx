@@ -2,6 +2,7 @@
 // A model from its GGUF file is the model.
 //   gguf_e2e_test ASSETS BACKEND [BACKEND_OPTIONS]
 //   gguf_e2e_test ASSETS cuda load-reads
+//   gguf_e2e_test ASSETS cuda q8-fusion
 // * The tiny Qwen3.5 as GGUF (float32 weights in llama.cpp's layout) gives the
 //   golden outputs of the float64 reference, with and without the MTP
 //   drafter; seeded sampling and edited prompts as from its .flyx file.
@@ -24,6 +25,8 @@
 // * gpt-oss's experts on mapped expert pages (CUDA): a split's tokens full residency's.
 // * load-reads (CUDA): gpt-oss's experts copied from the core's reads of the file, at full residency and at 8 of 16
 //   experts on mapped pages: every expert byte from those reads, once, the mapping's tokens.
+// * q8-fusion (CUDA): one prompt pass of 700 rows on the tiny models' Q8_0 weights, which the per-row INT8 GEMM takes
+//   under tuning=defaults, gives fusion=0's last-row logits bit for bit.
 // * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
 //   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
 //   its directory and from its GGUF (and the models it is refused beside), and
@@ -1675,6 +1678,24 @@ void gpt_oss_load_reads(const std::string& dir) {
   }
 }
 
+// A prompt's last row's logits: its first `split` rows prefilled as passes of their own (0: none), the rest as one
+// pass.  Empty where a call failed.
+std::vector<float> last_row_logits(Engine& en, const std::vector<int32_t>& prompt, size_t split) {
+  const auto* api = en.api();
+  Session s(&en);
+  std::string err;
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  flyx_round_result rr{};
+  std::vector<float> z(size_t(en.model().desc().vocab));
+  const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
+                  api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split, int32_t(prompt.size() - split),
+                               &g) == 0 &&
+                  api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
+  if (!ok) z.clear();
+  return z;
+}
+
 // numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than 16 rows
 // prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400, 37 then 663
 // (the sliding window's key tiles off its pass's start), and one pass of the generic regions, with each of
@@ -1695,21 +1716,7 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
     auto unfused = backend == "cpu_ref" ? nullptr
                                         : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
                                                                  .options = "fusion=0", .activations = act});
-    auto last_logits = [&](Engine& en, size_t split) {
-      const auto* api = en.api();
-      Session s(&en);
-      std::string err;
-      flyx_gen_params g{};
-      g.top_p = 1.f;
-      flyx_round_result rr{};
-      std::vector<float> z(size_t(en.model().desc().vocab));
-      const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
-                      api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split, int32_t(prompt.size() - split),
-                                   &g) == 0 &&
-                      api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
-      if (!ok) z.clear();
-      return z;
-    };
+    auto last_logits = [&](Engine& en, size_t split) { return last_row_logits(en, prompt, split); };
     const auto one = last_logits(*e, 0);
     auto same = [&](const std::vector<float>& z) {
       return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
@@ -1721,6 +1728,32 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
     if (unfused)
       check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
                                                    "regions' bits");
+  }
+}
+
+// Gate 2 on GGML blocks with 8-bit inputs (numerics.md F): one prompt pass of 700 rows on a file's Q8_0 weights gives
+// its last row's logits bit for bit with fusion=0.  From 512 rows the per-row INT8 GEMM takes a GEMM's float32 rows
+// under tuning=defaults, whatever rules the GPU's table names (try_gemm_i8_row_tma_f32), which fusion=0's GEMMs read:
+// the tiny Qwen3 (attention and a SwiGLU MLP, every matrix Q8_0), the tiny Qwen3.5 quantized (gated delta nets, gated
+// attention), Gemma 4 dense, Nemotron-H and Muse Glimmer.
+void q8_fusion(const std::string& dir, const std::string& backend) {
+  std::vector<int32_t> prompt(700);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
+  for (const char* stem : {"quant_Q8_0", "tiny_q8", "tiny_gemma4", "tiny_nemotron_h", "tiny_muse_glimmer"}) {
+    const std::string path = dir + "/" + stem + ".gguf";
+    std::string why;
+    auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "tuning=defaults"}, &why);
+    auto unfused =
+        engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "tuning=defaults,fusion=0"});
+    check(fused && unfused, std::string(stem) + ": loads (" + why + ")");
+    if (!fused || !unfused) continue;
+    const auto want = last_row_logits(*unfused, prompt, 0), got = last_row_logits(*fused, prompt, 0);
+    size_t differ = got.size() == want.size() ? 0 : want.size();
+    for (size_t i = 0; i < want.size() && got.size() == want.size(); ++i)
+      differ += std::memcmp(&got[i], &want[i], 4) != 0;
+    check(!want.empty() && differ == 0, std::string(stem) + ": a pass of 700 rows, the last row's logits fusion=0's " +
+                                            "bits (" + std::to_string(differ) + " of " + std::to_string(want.size()) +
+                                            " differ)");
   }
 }
 
@@ -3427,6 +3460,16 @@ int main(int argc, char** argv) {
       return 1;
     }
     return flyx::test::finish("gguf_e2e_test load reads");
+  }
+  if (argc > 3 && std::string(argv[3]) == "q8-fusion") {  // gguf_cuda_q8_fusion
+    if (backend == "cpu_ref") return 2;
+    try {
+      q8_fusion(dir, backend);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+    return flyx::test::finish("gguf_e2e_test q8-fusion");
   }
   if (argc > 3 && std::string(argv[3]) == "nemotron-h") {  // this model alone (gguf_nemotron_h_*)
     try {
