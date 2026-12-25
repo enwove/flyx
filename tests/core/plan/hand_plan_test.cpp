@@ -375,7 +375,7 @@ void fit_refusals_name_the_peak() {
     check(plan::build_hand_plan_walk(hp, m, &wp, &err), "valid pageable rule builds (" + err + ")");
     const uint64_t l0_key = m.objects[0].key ? m.objects[0].key
                                              : interfaces::default_object_key(m.objects[0].kind, m.objects[0].owner, m.objects[0].part);
-    std::unordered_set<uint64_t> pinned_union{l0_key};
+    flyx::plan::KeySet pinned_union{l0_key};
     plan::apply_pinned_object_keys(m, pinned_union, &wp);
     check(wp.host_pageable[0] == 0, "apply_pinned_object_keys forces decode host_read object to pinned");
 
@@ -550,7 +550,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
                     (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes,
                     pwr.stage_ms_total);
         // Also simulate default decode host_read union (embed + L20-23 parts 3..15 pinned) to show session pinned peak.
-        std::unordered_set<uint64_t> dec_pinned;
+        flyx::plan::KeySet dec_pinned;
         for (const auto& o : m.objects) {
           if (o.kind == ObjectKind::embed_weights ||
               (o.kind == ObjectKind::expert_group && o.owner.index >= 20 && o.expert_first >= 24)) {
@@ -666,6 +666,36 @@ void prefill_budgets_and_reserve_fit() {
         "compute_prefill_budgets credits reclaimable pinned weights and deducts non-weight + pending session pinned");
   check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
         "compute_prefill_budgets credits legacy freed host bytes and deducts pending session pinned");
+
+  // What the host keeps free (--ram-reserve, else host_keep) is no weight's: it comes off the RAM budget with the
+  // pending sessions' pinned bytes, and off nothing else; a keep past the pool leaves the known no-room value.
+  plan::PrefillBudgetInputs keep_in = home_in;
+  keep_in.ram_keep_bytes = 4 * kGiB;
+  const plan::PrefillBudgets kept = plan::compute_prefill_budgets(keep_in);
+  check(kept.ram_bytes == 24 * kGiB - (60 * kMiB), "compute_prefill_budgets keeps --ram-reserve off the RAM budget");
+  check(kept.device_bytes == b.device_bytes && kept.pinned_bytes == b.pinned_bytes,
+        "the RAM keep leaves the device and pinned budgets alone");
+  keep_in.ram_keep_bytes = 28 * kGiB;
+  check(plan::compute_prefill_budgets(keep_in).ram_bytes == 1, "a keep of the whole pool leaves no RAM room (1)");
+  keep_in.ram_keep_bytes = std::numeric_limits<uint64_t>::max();
+  check(plan::compute_prefill_budgets(keep_in).ram_bytes == 1, "a saturated keep never wraps into room");
+
+  // The pinned room a plan keeps past its own peak: the session's largest peak past it, within its pinned budget and,
+  // beside its own pinned and private pageable bytes, its RAM budget; 0 is unchecked.
+  plan::PrefillBudgets kb;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 60, "unchecked budgets keep the session's room past the plan's");
+  check(plan::kept_pinned_bytes(160, 0, 100, kb) == 0 && plan::kept_pinned_bytes(100, 0, 100, kb) == 0,
+        "a plan at or past the session's largest peak keeps nothing past its own");
+  kb.pinned_bytes = 130;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 30, "the pinned budget bounds the kept room");
+  kb.pinned_bytes = 90;
+  check(plan::kept_pinned_bytes(100, 0, 160, kb) == 0, "a plan past its pinned budget keeps nothing");
+  kb.pinned_bytes = 0;
+  kb.ram_bytes = 150;
+  check(plan::kept_pinned_bytes(100, 30, 160, kb) == 20,
+        "the RAM budget bounds the kept room beside the plan's own pinned and private pageable bytes");
+  kb.pinned_bytes = 115;
+  check(plan::kept_pinned_bytes(100, 30, 160, kb) == 15, "the tighter of the two budgets bounds the kept room");
 
   const ResourceManifest m = three_layers();
   plan::WalkPlan wp = plan::floor_plan(m);
@@ -1322,9 +1352,9 @@ void manual_projection_restores_session_facts() {
         "moves_off): " +
             bare.error);
 
-  const std::unordered_set<uint64_t> pinned{key_of(m.objects[1])};
-  const std::unordered_set<uint64_t> off_gpu{key_of(m.objects[0])};
-  const std::unordered_set<uint64_t> fixed_pageable{key_of(m.objects[2])};
+  const flyx::plan::KeySet pinned{key_of(m.objects[1])};
+  const flyx::plan::KeySet off_gpu{key_of(m.objects[0])};
+  const flyx::plan::KeySet fixed_pageable{key_of(m.objects[2])};
   plan::HostTierFacts facts;
   facts.session_pinned_keys = &pinned;
   facts.other_phase_off_gpu_keys = &off_gpu;

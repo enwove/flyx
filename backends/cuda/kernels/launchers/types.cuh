@@ -56,7 +56,7 @@ struct DevGen {
   float frequency;
   float accept_min_p;    // relaxed acceptance (flyx_gen_params; ops::relaxed_qualifies); 0 = off
   float accept_typical;
-  int want_logprobs;     // 1 = compute logprobs_rows + gather_accepted_logprobs; 0 = off (ABI 144)
+  int want_logprobs;     // 1 = compute logprobs_rows + gather_accepted_logprobs; 0 = off (ABI 145)
   int top_logprobs;      // 0..FLYX_MAX_TOP_LOGPROBS (read when want_logprobs != 0)
 };
 

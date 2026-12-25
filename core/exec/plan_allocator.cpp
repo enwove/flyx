@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <span>
 #include <utility>
+
+#include "core/plan/manifest_keys.h"
 
 namespace flyx::exec {
 namespace {
@@ -36,10 +39,44 @@ bool is_weight_kind(interfaces::ObjectKind k) {
 
 uint32_t kind_bit(int32_t kind) { return (kind >= 0 && kind < 32) ? (1u << uint32_t(kind)) : 0u; }
 
-// The shared weights a flat plan binds resident. Known classes: the weight classes the manifest declares, all of whose
-// objects are shared (a class with any other object is unprovable). nullptr: the flat plan does not mirror the manifest.
-std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(const interfaces::ResourceManifest& m,
-                                                              const plan::FlatResourcePlan& flat) {
+// The weights of the classes in `known` that `flat` binds resident, in its order: `bound` or `other` itself when that
+// is what one of them holds.  `live`: the host tiers the backend reported by object (at most 1: a host copy, 2: none);
+// an object without one takes the plan's word for its copies.
+std::shared_ptr<const plan::ActiveWeightLayout> resident_weights(
+    const plan::FlatResourcePlan& flat, uint32_t known, const std::shared_ptr<const plan::ActiveWeightLayout>& bound,
+    const std::shared_ptr<const plan::ActiveWeightLayout>& other = nullptr, std::span<const uint8_t> live = {}) {
+  auto binds = [known](const flyx_res_object& fo) { return fo.resident != 0 && (known & kind_bit(fo.kind)) != 0; };
+  auto entry_of = [&](size_t i) {
+    const flyx_res_object& fo = flat.objects[i];
+    const bool reported = i < live.size() && live[i] <= 2u;
+    return plan::ActiveWeightLayout::Entry{fo.bytes, reported ? live[i] == 2u : fo.release_source_on_move != 0};
+  };
+  for (const auto* held : {&bound, &other}) {
+    if (!*held || (*held)->known_classes_mask != known) continue;
+    auto next = (*held)->resident.begin();
+    const auto end = (*held)->resident.end();
+    bool same = true;
+    for (size_t i = 0; i < flat.objects.size() && same; ++i) {
+      if (!binds(flat.objects[i])) continue;
+      same = next != end && next->first == flat.objects[i].key && next->second == entry_of(i);
+      if (same) ++next;
+    }
+    if (same && next == end) return *held;
+  }
+  auto w = std::make_shared<plan::ActiveWeightLayout>();
+  w->known_classes_mask = known;
+  w->resident.reserve(flat.objects.size());
+  for (size_t i = 0; i < flat.objects.size(); ++i)
+    if (binds(flat.objects[i])) w->resident[flat.objects[i].key] = entry_of(i);
+  return w;
+}
+
+// The shared weights a flat plan binds resident (`bound` when it is the layout bound now). Known classes: the weight
+// classes the manifest declares, all of whose objects are shared (a class with any other object is unprovable).
+// nullptr: the flat plan does not mirror the manifest.
+std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(
+    const interfaces::ResourceManifest& m, const plan::FlatResourcePlan& flat,
+    const std::shared_ptr<const plan::ActiveWeightLayout>& bound) {
   if (flat.objects.size() != m.objects.size()) return nullptr;
   uint32_t declared = 0;
   uint32_t unprovable = 0;
@@ -49,13 +86,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(const interfaces::
     declared |= bit;
     if (o.scope != interfaces::ObjectScope::shared) unprovable |= bit;
   }
-  auto w = std::make_shared<plan::ActiveWeightLayout>();
-  w->known_classes_mask = declared & ~unprovable;
-  for (const flyx_res_object& fo : flat.objects) {
-    if (fo.resident == 0 || (w->known_classes_mask & kind_bit(fo.kind)) == 0) continue;
-    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
-  }
-  return w;
+  return resident_weights(flat, declared & ~unprovable, bound);
 }
 
 // `weights` restricted to the classes in `mask` (allocates only when the mask drops a known class).
@@ -66,13 +97,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> restrict_weights(
   const uint32_t known = weights->known_classes_mask & mask;
   if (known == 0) return nullptr;
   if (known == weights->known_classes_mask) return weights;
-  auto w = std::make_shared<plan::ActiveWeightLayout>();
-  w->known_classes_mask = known;
-  for (const flyx_res_object& fo : flat.objects) {
-    if (fo.resident == 0 || (known & kind_bit(fo.kind)) == 0) continue;
-    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
-  }
-  return w;
+  return resident_weights(flat, known, nullptr);
 }
 
 // The scalar fields check_hand_plan_fit reads (cached entries keep these, not the walk's steps).
@@ -85,6 +110,7 @@ plan::WalkResult peak_fields(const plan::WalkResult& wr) {
   p.pageable_stage_bytes = wr.pageable_stage_bytes;
   p.host_peak_bytes = wr.host_peak_bytes;
   p.private_pageable_bytes = wr.private_pageable_bytes;
+  p.stage_ring_bytes = wr.stage_ring_bytes;
   return p;
 }
 
@@ -94,6 +120,27 @@ bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
 }
 
 uint64_t device_need(const plan::WalkResult& w) { return plan::walk_device_need(w); }
+
+// Finds a flat manifest's objects by key, looking first where the caller expects one: a model's weights keep their ids
+// from one of its manifests to the next, so the index is built only once that fails.
+class ObjectsByKey {
+ public:
+  explicit ObjectsByKey(std::span<const flyx_res_object> objects) : objects_(objects) {}
+
+  // The place of the object with `key`, or -1.
+  int find(uint64_t key, int expected) {
+    if (expected >= 0 && size_t(expected) < objects_.size() && objects_[size_t(expected)].key == key) return expected;
+    if (!index_) {
+      index_.emplace(objects_.size());
+      for (size_t i = 0; i < objects_.size(); ++i) index_->insert(objects_[i].key, int(i));
+    }
+    return index_->find(key);
+  }
+
+ private:
+  std::span<const flyx_res_object> objects_;
+  std::optional<plan::ManifestKeyIndex> index_;
+};
 
 uint64_t device_limit(uint64_t live, uint64_t ceiling) {
   if (!live || !ceiling) return std::max(live, ceiling);
@@ -206,6 +253,15 @@ bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces
 
 }  // namespace
 
+std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api& api, flyx_bmodel* m) {
+  std::vector<flyx_expert_cache_layer> layers;
+  uint32_t n = 0;
+  if (!api.expert_cache_layers || api.expert_cache_layers(m, nullptr, 0, &n) != 0 || n == 0) return layers;
+  layers.resize(n);
+  if (api.expert_cache_layers(m, layers.data(), n, &n) != 0) layers.clear();
+  return layers;
+}
+
 size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noexcept {
   uint64_t h = 0x84222325cbf29ce4ull;
   h = mix(h, uint64_t(reinterpret_cast<uintptr_t>(k.bm)));
@@ -228,6 +284,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.vmm_unmap_bits);
   h = mix(h, k.vmm_access_bits);
   h = mix(h, k.carried_prefill_bytes);
+  h = mix(h, k.stage_ring_floor_bytes);
   h = mix(h, k.inputs_version);
   h = mix(h, k.decode_pool_hash);
   return size_t(h);
@@ -266,10 +323,11 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
     k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
   }
   k.carried_prefill_bytes = carried_prefill_bytes;
+  k.stage_ring_floor_bytes = p.phase == 0 ? p.stage_ring_floor_bytes : 0;
   k.inputs_version = inputs_version_;
   // Only prefill passes emit clobbers[] / promotions against the live decode pool layout; decode plans key by their
   // own layout_hash so returning to a previously compiled decode layout hits the cache even across invalidations.
-  k.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
+  k.decode_pool_hash = (p.phase == 0) ? decode_pool_hash() : 0;
   return k;
 }
 
@@ -336,32 +394,64 @@ uint64_t PlanAllocator::active_decode_layout_hash(uint64_t session_id) const noe
   return 0;
 }
 
+void PlanAllocator::active_decode_layout_hashes(std::vector<uint64_t>* out) const {
+  out->clear();
+  if (!active_valid_ || active_phase_ != 1) return;
+  out->push_back(active_.layout_hash);
+  for (const ActiveEntry& e : active_decode_keys_)
+    if (e.layout_hash != active_.layout_hash) out->push_back(e.layout_hash);
+}
+
 uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const noexcept {
   if (active_valid_ && active_phase_ == 1) {
     if (active_.key.session_id == session_id) return active_.resident_hash;
     for (const ActiveEntry& e : active_decode_keys_)
       if (e.key.session_id == session_id) return e.resident_hash;
   }
-  return last_decode_resident_hash_;
+  return last_decode_resident_keys_.hash();
 }
 
-void PlanAllocator::recompute_decode_pool_hash() {
-  if (decode_pool_slots_.empty()) {
-    decode_pool_hash_ = 0;
-    return;
+bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) {
+  if (n == 0 || (active_valid_ && active_phase_ != 1)) return false;
+  // Each of these is shared with the plans bound on it (CompiledEntry): changed in copies, never in place.
+  std::shared_ptr<DecodePool> pool = decode_pool_ ? std::make_shared<DecodePool>(*decode_pool_) : nullptr;
+  std::shared_ptr<plan::ActiveWeightLayout> weights =
+      active_weights_ ? std::make_shared<plan::ActiveWeightLayout>(*active_weights_) : nullptr;
+  plan::KeySet residents = last_decode_resident_keys_;
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t a = moves[i].out_key, b = moves[i].in_key;
+    if (pool)
+      for (DecodePool::Slot& slot : pool->slots) {
+        if (slot.key == a) slot.key = b;
+        else if (slot.key == b) slot.key = a;
+      }
+    if (weights) {
+      auto& map = weights->resident;
+      const auto x = map.find(a), y = map.find(b);
+      const std::optional<plan::ActiveWeightLayout::Entry> ea =
+          x != map.end() ? std::optional(x->second) : std::nullopt;
+      const std::optional<plan::ActiveWeightLayout::Entry> eb =
+          y != map.end() ? std::optional(y->second) : std::nullopt;
+      map.erase(a);
+      map.erase(b);
+      if (ea) map[b] = *ea;
+      if (eb) map[a] = *eb;
+    }
+    const bool had_a = residents.erase(a) > 0, had_b = residents.erase(b) > 0;
+    if (had_a) residents.insert(b);
+    if (had_b) residents.insert(a);
   }
-  std::vector<std::pair<uint64_t, ActivePoolSlot>> sorted(decode_pool_slots_.begin(), decode_pool_slots_.end());
-  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-    return a.second.offset != b.second.offset ? a.second.offset < b.second.offset : a.first < b.first;
-  });
-  uint64_t h = 0xD3C0DE9001A7051ull;
-  for (const auto& [k, s] : sorted) {
-    h = mix(h, k);
-    h = mix(h, s.offset);
-    h = mix(h, s.bytes);
-    h = mix(h, s.dual_copy ? 1ull : 0ull);
-  }
-  decode_pool_hash_ = h ? h : 1ull;
+  if (pool) pool->seal();
+  // Two residents that exchange slots leave the residents as they were, not the slots: the next layout is solved from
+  // where the device holds them.
+  if (residents == last_decode_resident_keys_ && plan::same_bound_pool(pool, decode_pool_) &&
+      plan::same_weight_layout(weights, active_weights_))
+    return false;
+  if (pool) decode_pool_ = std::move(pool);
+  if (weights) active_weights_ = std::move(weights);
+  last_decode_resident_keys_ = std::move(residents);
+  ++epoch_;
+  return true;
 }
 
 void PlanAllocator::invalidate() noexcept {
@@ -374,10 +464,8 @@ void PlanAllocator::invalidate() noexcept {
   active_peaks_ = plan::WalkResult{};
   active_layers_.clear();
   active_weights_.reset();
-  decode_pool_slots_.clear();
+  decode_pool_.reset();
   fixed_va_weight_keys_.clear();
-  decode_pool_end_bytes_ = 0;
-  decode_pool_hash_ = 0;
   ++epoch_;
 }
 
@@ -387,7 +475,9 @@ void PlanAllocator::clear() {
   invalidate();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
-  last_decode_resident_hash_ = 0;
+  expert_cache_live_layers_.clear();
+  stage_ring_bytes_ = 0;
+  session_pinned_peak_bytes_ = 0;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -397,21 +487,21 @@ void PlanAllocator::clear() {
   mark_inputs_changed();
 }
 
-void PlanAllocator::seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
-                                      const std::unordered_set<uint64_t>& other_phase_off_gpu_keys) {
+void PlanAllocator::seed_session_keys(const plan::KeySet& pinned_keys,
+                                      const plan::KeySet& other_phase_off_gpu_keys) {
   bool changed = false;
   for (uint64_t k : pinned_keys) changed |= session_pinned_keys_.insert(k).second;
   for (uint64_t k : other_phase_off_gpu_keys) changed |= other_phase_off_gpu_keys_.insert(k).second;
   if (changed) mark_inputs_changed();
 }
 
-void PlanAllocator::set_other_phase_off_gpu_keys(const std::unordered_set<uint64_t>& other_phase_off_gpu_keys) {
+void PlanAllocator::set_other_phase_off_gpu_keys(const plan::KeySet& other_phase_off_gpu_keys) {
   if (other_phase_off_gpu_keys_ == other_phase_off_gpu_keys) return;
   other_phase_off_gpu_keys_ = other_phase_off_gpu_keys;
   mark_inputs_changed();
 }
 
-void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
+void PlanAllocator::seed_host_pageable_keys(const plan::KeySet& pageable_keys,
                                             bool single_copy_experts) {
   single_copy_experts_ = single_copy_experts;
   has_fixed_host_tiers_ = true;
@@ -422,7 +512,7 @@ void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& 
 void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manifest,
                                        const plan::FlatResourcePlan& flat, uint32_t active_classes_mask,
                                        const std::vector<uint64_t>* actual_obj_bytes) {
-  auto w = bound_weights(manifest, flat);
+  auto w = bound_weights(manifest, flat, nullptr);
   if (w && actual_obj_bytes && actual_obj_bytes->size() == flat.objects.size()) {
     auto adjusted = std::make_shared<plan::ActiveWeightLayout>(*w);
     for (size_t i = 0; i < flat.objects.size(); ++i) {
@@ -443,34 +533,32 @@ void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manif
 void PlanAllocator::seed_decode_pool_layout(const interfaces::ResourceManifest& manifest,
                                             const plan::PoolLayout& layout,
                                             const std::vector<uint64_t>* actual_obj_bytes) {
-  decode_pool_slots_.clear();
+  decode_pool_.reset();
   fixed_va_weight_keys_.clear();
-  decode_pool_end_bytes_ = 0;
-  if (!layout.valid) {
-    decode_pool_hash_ = 0;
-    return;
-  }
+  if (!layout.valid) return;
   for (int oid : layout.fixed_objects) {
     if (oid < 0 || size_t(oid) >= manifest.objects.size()) continue;
     const auto& o = manifest.objects[size_t(oid)];
     if (is_weight_kind(o.kind)) fixed_va_weight_keys_.insert(key_of(o));
   }
+  auto pool = std::make_shared<DecodePool>();
+  pool->slots.reserve(layout.slots.size());
   for (const plan::PoolSlotLayout& s : layout.slots) {
     if (s.object_id < 0 || size_t(s.object_id) >= manifest.objects.size() || s.bytes == 0) continue;
     if (actual_obj_bytes && size_t(s.object_id) < actual_obj_bytes->size()) {
       const uint64_t ab = (*actual_obj_bytes)[size_t(s.object_id)];
       if (ab > 0 && ab != s.bytes) continue;
     }
-    const auto& o = manifest.objects[size_t(s.object_id)];
-    decode_pool_slots_[key_of(o)] = ActivePoolSlot{s.offset, s.bytes, s.dual_copy};
-    decode_pool_end_bytes_ = std::max(decode_pool_end_bytes_, s.offset + s.bytes);
+    pool->slots.push_back(
+        {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
+    pool->end_bytes = std::max(pool->end_bytes, s.offset + s.bytes);
   }
-  recompute_decode_pool_hash();
+  pool->seal();
+  decode_pool_ = std::move(pool);
 }
 
-void PlanAllocator::seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys) {
+void PlanAllocator::seed_last_decode_keys(const plan::KeySet& resident_keys) {
   last_decode_resident_keys_ = resident_keys;
-  last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
 }
 
 void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
@@ -506,6 +594,7 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   }
   st->prev_decode_resident_keys = last_decode_resident_keys_;
   st->active_weights = active_weights_;
+  st->decode_pool = decode_pool_;
 }
 
 bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
@@ -704,13 +793,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     contract.held_granule_bytes = req.held_granule_bytes;
     contract.include_lent_in_arena = req.include_lent_in_arena;
     contract.carried_prefill_bytes = carried_bytes;
+    contract.stage_ring_floor_bytes = p.stage_ring_floor_bytes;
     const plan::WalkOptions wopt = plan::pass_walk_options(contract);
 
     const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
                             p.walk_arena_mask == wopt.stream_arena_kind_mask &&
                             p.walk_include_lent == wopt.include_lent_in_arena &&
                             p.walk_granule_bytes == wopt.held_granule_bytes &&
-                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes;
+                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
+                            p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
@@ -726,37 +817,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       return out;
     }
 
-    // Project active decode PoolLayout onto this pass's manifest (key-indexed so IDs may differ across manifests).
-    auto project_decode_layout = [&]() -> plan::PoolLayout {
-      plan::PoolLayout dl;
-      if (decode_pool_slots_.empty()) return dl;
-      dl.slots.reserve(decode_pool_slots_.size());
-      for (const auto& o : manifest.objects) {
-        if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
-        const auto sit = decode_pool_slots_.find(key_of(o));
-        if (sit == decode_pool_slots_.end() || sit->second.bytes != o.bytes) continue;
-        dl.slots.push_back({o.id, sit->second.offset, sit->second.bytes, sit->second.dual_copy});
-      }
-      std::sort(dl.slots.begin(), dl.slots.end(),
-                [](const plan::PoolSlotLayout& a, const plan::PoolSlotLayout& b) { return a.offset < b.offset; });
-      std::vector<plan::PoolSlotLayout> disjoint;
-      disjoint.reserve(dl.slots.size());
-      uint64_t prev_end = 0;
-      for (const auto& s : dl.slots) {
-        if (s.offset >= prev_end) {
-          disjoint.push_back(s);
-          prev_end = s.offset + s.bytes;
-          if (s.dual_copy) {
-            dl.dual_copy_bytes += s.bytes;
-            dl.dual_copy_boundary = std::max(dl.dual_copy_boundary, prev_end);
-          }
-        }
-      }
-      dl.slots.swap(disjoint);
-      dl.end_bytes = prev_end;
-      return dl;
-    };
-    const plan::PoolLayout cur_decode_layout = project_decode_layout();
+    // The decode pool's slots on this pass's manifest, by key (ids may differ across manifests): `cur_decode_layout`
+    // holds those of the weights this pass knows, `decode_slots_taken` every slot (object -1: only the decode reads it).
+    plan::PoolLayout cur_decode_layout, decode_slots_taken;
+    if (decode_pool_) plan::bound_pool_on(manifest, *decode_pool_, &cur_decode_layout, &decode_slots_taken);
 
     plan::StreamArenaOptions arena_opt;
     arena_opt.object_kind_mask = req.active_classes_mask;
@@ -793,7 +857,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     plan::PoolLayout active_pool_layout;
-    const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_end_bytes_);
+    const uint64_t prev_end = decode_slots_taken.end_bytes;  // the decode pool's end, or its last known slot's
     const uint64_t floor_aligned = p.phase == 0
         ? (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1)
         : 0;
@@ -839,18 +903,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         if (lreq.fixed_va[size_t(id)] == 0) kept[size_t(id)] = 1, ++without_slot;
       for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) without_slot -= kept[size_t(s.object_id)];
       std::optional<uint64_t> arena_at;
-      if (without_slot == 0) {
-        // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
-        plan::PoolLayout taken = cur_decode_layout;
-        std::unordered_set<uint64_t> known;
-        for (const plan::PoolSlotLayout& s : cur_decode_layout.slots)
-          known.insert(key_of(manifest.objects[size_t(s.object_id)]));
-        for (const auto& [key, slot] : decode_pool_slots_)
-          if (!known.count(key)) taken.slots.push_back({-1, slot.offset, slot.bytes, slot.dual_copy});
-        std::sort(taken.slots.begin(), taken.slots.end(),
-                  [](const plan::PoolSlotLayout& a, const plan::PoolSlotLayout& b) { return a.offset < b.offset; });
-        arena_at = plan::prefill_arena_offset(taken, kept, floor_aligned, hard_ceil);
-      }
+      // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
+      if (without_slot == 0) arena_at = plan::prefill_arena_offset(decode_slots_taken, kept, floor_aligned, hard_ceil);
       if (arena_at) arena_plan.move_to(*arena_at);
       if (!arena_at && !cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
         // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
@@ -914,14 +968,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
         /*emit_promotions=*/(p.phase == 0 && !cur_decode_layout.slots.empty()));
     if (p.phase == 1) {
-      compiled.decode_slots.reserve(active_pool_layout.slots.size());
-      for (const plan::PoolSlotLayout& s : active_pool_layout.slots) {
-        compiled.decode_slots[key_of(manifest.objects[size_t(s.object_id)])] =
-            ActivePoolSlot{s.offset, s.bytes, s.dual_copy};
-      }
-      compiled.decode_pool_end = active_pool_layout.end_bytes;
+      auto pool = std::make_shared<DecodePool>();
+      pool->slots.reserve(active_pool_layout.slots.size());
+      for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
+        pool->slots.push_back(
+            {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
+      pool->end_bytes = active_pool_layout.end_bytes;
+      pool->seal();
+      compiled.decode_pool = std::move(pool);
     }
-    compiled.weights = bound_weights(manifest, compiled.flat);
+    compiled.weights = bound_weights(manifest, compiled.flat, active_weights_);
     compiled.projected = !own_shape;
     compiled.retiered = proj.retiered;
     compiled.source = proj.source;
@@ -1007,8 +1063,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (session_pinned_keys_.count(k) != 0) pinned_will_change = true;
     if (has_fixed_host_tiers_ && host_pageable_keys_.count(k) == 0) pageable_will_change = true;
   }
-  std::optional<std::unordered_set<uint64_t>> next_pinned_opt;
-  std::optional<std::unordered_set<uint64_t>> next_pageable_opt;
+  std::optional<plan::KeySet> next_pinned_opt;
+  std::optional<plan::KeySet> next_pageable_opt;
   bool inputs_changed = false;
   if (pinned_will_change) {
     next_pinned_opt = session_pinned_keys_;
@@ -1024,14 +1080,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   plan::WalkResult next_peaks = entry->peaks;  // scalars: no allocation
   const bool sets_last_decode = (p.phase == 1);
   bool last_decode_same = true;
-  std::unordered_set<uint64_t> next_last_decode;
-  std::optional<std::unordered_map<uint64_t, ActivePoolSlot>> next_decode_slots_opt;
-  uint64_t next_decode_end = 0;
+  plan::KeySet next_last_decode;
+  std::shared_ptr<const DecodePool> next_decode_pool = decode_pool_;
   if (sets_last_decode) {
     last_decode_same = (last_decode_resident_keys_ == p.resident_keys);
     if (!last_decode_same) next_last_decode = p.resident_keys;
-    if (decode_pool_slots_ != entry->decode_slots) next_decode_slots_opt = entry->decode_slots;
-    next_decode_end = entry->decode_pool_end;
+    if (!decode_pool_ || !(*decode_pool_ == *entry->decode_pool)) next_decode_pool = entry->decode_pool;
   }
   out.host_read_keys = entry->host_read_keys;
 
@@ -1051,6 +1105,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     }
     cplan.device_budget_bytes -= entry->peaks.pageable_stage_bytes;
   }
+  // The pinned room another plan of the session needs past this one's (a long prompt's host copies and stage ring
+  // through the decode after it) stays mapped while this plan's budgets hold it: its pinned peak says so, and the
+  // backend keeps what the published peak names.
+  const std::optional<plan::PrefillBudgets>& kept_budgets = p.phase == 1 ? req.decode_budgets : prefetched_budget;
+  out.kept_pinned_bytes =
+      plan::kept_pinned_bytes(entry->peaks.host_peak_bytes, entry->peaks.private_pageable_bytes,
+                              session_pinned_peak_bytes_, kept_budgets.value_or(plan::PrefillBudgets{}));
+  cplan.pinned_peak_bytes += out.kept_pinned_bytes;
   std::vector<uint8_t> live_host_tier;
   if (cplan.n_objects > 0) {
     live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));
@@ -1103,6 +1165,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
     return out;
   }
+  expert_cache_live_layers_.clear();
+  if (p.phase == 1 && req.expert_cache)
+    for (const flyx_expert_cache_layer& l : expert_cache_layers(*req.api, req.bmodel))
+      if (l.live) expert_cache_live_layers_.push_back(l.layer);
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
@@ -1117,41 +1183,44 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (reported_any) {
       next_pinned_opt.reset();
       next_pageable_opt.reset();
-      auto ensure_pinned = [&]() -> std::unordered_set<uint64_t>& {
+      auto ensure_pinned = [&]() -> plan::KeySet& {
         if (!next_pinned_opt) next_pinned_opt = session_pinned_keys_;
         return *next_pinned_opt;
       };
-      auto ensure_pageable = [&]() -> std::unordered_set<uint64_t>& {
+      auto ensure_pageable = [&]() -> plan::KeySet& {
         if (!next_pageable_opt) next_pageable_opt = host_pageable_keys_;
         return *next_pageable_opt;
       };
       // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
       // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
       // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
-      // Copied on the first difference: next_weights may be the cached entry's own layout.
-      std::shared_ptr<plan::ActiveWeightLayout> reconciled_weights;
+      if (next_weights) {
+        next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
+                                        live_host_tier);
+      }
+      if (sets_last_decode) {
+        std::shared_ptr<DecodePool> reconciled_pool;
+        ObjectsByKey by_key(entry->flat.objects);
+        for (size_t i = 0; i < next_decode_pool->slots.size(); ++i) {
+          const DecodePool::Slot& s = next_decode_pool->slots[i];
+          const int id = by_key.find(s.key, s.object);
+          if (id < 0 || live_host_tier[size_t(id)] > 2u) continue;
+          const bool live_dual = live_host_tier[size_t(id)] <= 1u;
+          if (s.dual_copy == live_dual) continue;
+          if (!reconciled_pool) reconciled_pool = std::make_shared<DecodePool>(*next_decode_pool);
+          reconciled_pool->slots[i].dual_copy = live_dual;
+        }
+        if (reconciled_pool) {
+          reconciled_pool->seal();
+          next_decode_pool = std::move(reconciled_pool);
+          if (decode_pool_ && *decode_pool_ == *next_decode_pool) next_decode_pool = decode_pool_;
+        }
+      }
       for (uint32_t i = 0; i < cplan.n_objects; ++i) {
         const uint8_t live = live_host_tier[i];
+        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const flyx_res_object& fo = entry->flat.objects[i];
         if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
-        if (sets_last_decode && live <= 2u) {
-          const bool live_dual = (live <= 1u);
-          const auto& cur_slots = next_decode_slots_opt ? *next_decode_slots_opt : decode_pool_slots_;
-          if (auto sit = cur_slots.find(fo.key); sit != cur_slots.end() && sit->second.dual_copy != live_dual) {
-            if (!next_decode_slots_opt) next_decode_slots_opt = decode_pool_slots_;
-            (*next_decode_slots_opt)[fo.key].dual_copy = live_dual;
-          }
-        }
-        if (next_weights && live <= 2u) {
-          const plan::ActiveWeightLayout& cur = reconciled_weights ? *reconciled_weights : *next_weights;
-          const auto rit = cur.resident.find(fo.key);
-          const bool live_single = (live > 1u);
-          if (rit != cur.resident.end() && rit->second.single_copy != live_single) {
-            if (!reconciled_weights) reconciled_weights = std::make_shared<plan::ActiveWeightLayout>(*next_weights);
-            reconciled_weights->resident[fo.key].single_copy = live_single;
-          }
-        }
-        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const uint64_t k = fo.key;
         if (live == 1u) {
           const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
@@ -1171,28 +1240,18 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
           }
         }
       }
-      if (reconciled_weights) next_weights = std::move(reconciled_weights);
       inputs_changed = (next_pinned_opt && *next_pinned_opt != session_pinned_keys_) ||
                        (next_pageable_opt && *next_pageable_opt != host_pageable_keys_);
     }
   }
 
   // Commit (no allocation below).
-  const bool decode_slots_changed =
-      sets_last_decode && next_decode_slots_opt && (*next_decode_slots_opt != decode_pool_slots_);
-  const bool decode_pool_changed =
-      sets_last_decode && (decode_slots_changed || decode_pool_end_bytes_ != next_decode_end);
+  const bool decode_pool_changed = sets_last_decode && next_decode_pool != decode_pool_;
   uint64_t next_res_hash = 0;
   if (sets_last_decode) {
-    if (!last_decode_same) {
-      last_decode_resident_keys_.swap(next_last_decode);
-      last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
-    }
-    next_res_hash = last_decode_resident_hash_;
-    if (decode_pool_changed) {
-      if (decode_slots_changed) decode_pool_slots_.swap(*next_decode_slots_opt);
-      decode_pool_end_bytes_ = next_decode_end;
-    }
+    if (!last_decode_same) last_decode_resident_keys_.swap(next_last_decode);
+    next_res_hash = last_decode_resident_keys_.hash();
+    decode_pool_.swap(next_decode_pool);
   }
   if (next_pinned_opt) session_pinned_keys_.swap(*next_pinned_opt);
   if (next_pageable_opt) host_pageable_keys_.swap(*next_pageable_opt);
@@ -1204,7 +1263,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
   // same request again would bind the same tiers, so the bound key carries the post-publish version.
   next_active_key.inputs_version = inputs_version_;
-  next_active_key.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
+  next_active_key.decode_pool_hash = (p.phase == 0) ? decode_pool_hash() : 0;
   auto same_shared_decode_base = [](const CompileKey& a, const CompileKey& b) noexcept -> bool {
     return a.bm == b.bm && a.phase == interfaces::ManifestPhase::decode &&
            b.phase == interfaces::ManifestPhase::decode && a.order == b.order && a.speculation == b.speculation &&
@@ -1213,17 +1272,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
            a.granule_bytes == b.granule_bytes && a.has_vmm == b.has_vmm && a.vmm_map_bits == b.vmm_map_bits &&
            a.vmm_unmap_bits == b.vmm_unmap_bits && a.vmm_access_bits == b.vmm_access_bits &&
            a.inputs_version == b.inputs_version;
-  };
-  auto same_active_weights = [](const plan::ActiveWeightLayout* a, const plan::ActiveWeightLayout* b) noexcept -> bool {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    if (a->known_classes_mask != b->known_classes_mask || a->resident.size() != b->resident.size()) return false;
-    for (const auto& [k, ent] : a->resident) {
-      const auto it = b->resident.find(k);
-      if (it == b->resident.end() || it->second.bytes != ent.bytes || it->second.single_copy != ent.single_copy)
-        return false;
-    }
-    return true;
   };
   auto same_layers = [](const std::vector<plan::LayerResidency2D>& a,
                         const std::vector<plan::LayerResidency2D>& b) noexcept -> bool {
@@ -1244,7 +1292,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     const bool keep_other_sessions =
         active_valid_ && active_phase_ == 1 && !inputs_changed && !decode_pool_changed &&
         same_shared_decode_base(active_.key, next_active_key) &&
-        same_active_weights(active_weights_.get(), next_weights.get()) &&
+        plan::same_weight_layout(active_weights_, next_weights) &&
         (layers_same || same_layers(active_layers_, committed_layers));
     if (!keep_other_sessions) {
       active_decode_keys_.clear();
@@ -1266,12 +1314,13 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_recheck_ = p.phase == 0;
+  if (p.phase == 0) stage_ring_bytes_ = next_peaks.stage_ring_bytes;
+  session_pinned_peak_bytes_ = std::max(session_pinned_peak_bytes_, next_peaks.host_peak_bytes);
   active_peaks_ = std::move(next_peaks);
   if (!layers_same) active_layers_.swap(next_layers);
   active_weights_ = std::move(next_weights);
   ++epoch_;
   guard.committed = true;
-  if (sets_last_decode) recompute_decode_pool_hash();
   out.out_active_classes_mask = out_mask;
   out.ok = true;
   return out;

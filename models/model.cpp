@@ -15,6 +15,7 @@
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
 #include "models/muse_glimmer/muse_glimmer.h"
+#include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4exp/qwen4exp.h"
 
@@ -287,7 +288,23 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
     l.scale = d.at("scale").get<float>();
     l.layers = d.at("layers").get<int>();
     if (d.value("layout", "") != "hf") throw std::runtime_error("lora: an adapter in a row order other than hf's");
-    if (l.rank < 1 || l.rank > kMaxHeadDim || !std::isfinite(l.scale) || l.scale == 0.f)
+    if (d.contains("modules") && !d.at("modules").is_null()) {
+      const nlohmann::json& mods = d.at("modules");
+      if (!mods.is_object()) throw std::runtime_error("lora: modules must be a JSON object");
+      for (auto it = mods.begin(); it != mods.end(); ++it) {
+        if (!it.value().is_object()) throw std::runtime_error("lora: module entry must be a JSON object");
+        const int r = it.value().at("rank").get<int>();
+        const float sc = it.value().at("scale").get<float>();
+        if (r < 1 || r > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
+          throw std::runtime_error("lora: module " + it.key() + " has rank " + std::to_string(r) + ", scale " +
+                                   std::to_string(sc) + " (a rank of 1 to " + std::to_string(kMaxHeadDim) +
+                                   ", a finite scale other than 0)");
+        l.modules.emplace(it.key(), CompanionLora::Entry{r, sc});
+      }
+    }
+    const bool global_ok = l.rank >= 1 && l.rank <= kMaxHeadDim && std::isfinite(l.scale) && l.scale != 0.f;
+    const bool override_ok = !l.modules.empty() && l.rank >= 0 && l.rank <= kMaxHeadDim && std::isfinite(l.scale);
+    if (!global_ok && !override_ok)
       throw std::runtime_error("lora: rank " + std::to_string(l.rank) + ", scale " + std::to_string(l.scale) +
                                " (a rank of 1 to " + std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
     if (l.layers > layers)
@@ -303,10 +320,13 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
 
 flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a_shape,
                        std::vector<int64_t> b_shape) {
+  if (!l) return flyx_lora{-1, -1, 0, l.scale};
   const std::string c = ModelFile::companion_name(l.companion, name);
-  if (!l || !has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale};
-  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), l.rank,
-                    l.scale};
+  if (!has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale};
+  const auto [r, sc] = l.for_linear(name);
+  if (r < 1 || r > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
+    throw std::runtime_error(name + ": invalid adapter rank " + std::to_string(r) + " or scale " + std::to_string(sc));
+  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), r, sc};
   for (int w : {a.a, a.b}) {
     const int dt = weights[size_t(w)].t->dtype;
     if (dt != FLYX_DT_BF16 && dt != FLYX_DT_F16 && dt != FLYX_DT_F32)
@@ -643,6 +663,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"gemma4", gemma4::open, true, false, false, nullptr},
     {"muse-glimmer", muse_glimmer::open, true, true, true, nullptr},
     {"nemotron_h_moe", nemotron_h::open, true, false, false, nullptr},
+    {"nemochonk", nemochonk::open, true, true, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
@@ -868,7 +889,8 @@ bool Model::resolve_projection(int layer, std::string_view name, ResolvedHook* o
                   "layer " + std::to_string(layer) + " is not a GDN layer (cannot hook '" + std::string(name) + "')");
     }
     const flyx_gdn_block& g = blk.gdn;
-    const int32_t cdim = 2 * g.nk * g.dk + g.nv * g.dv;
+    const int32_t u = std::max(g.updates, 1);
+    const int32_t cdim = flyx_gdn_channels(&g);
     const int32_t vdim = g.nv * g.dv;
     switch (spec->proj) {
       case FLYX_PROJ_GDN_QKV:
@@ -881,7 +903,7 @@ bool Model::resolve_projection(int layer, std::string_view name, ResolvedHook* o
         break;
       case FLYX_PROJ_GDN_B:
         r.in_dim = g.hidden;
-        r.out_dim = g.nv;
+        r.out_dim = u * g.nv;
         break;
       case FLYX_PROJ_GDN_A:
         if (g.rule == FLYX_GDN_RULE_SSM || g.a < 0)
@@ -905,6 +927,13 @@ bool Model::resolve_projection(int layer, std::string_view name, ResolvedHook* o
     const flyx_mlp_block& f = blk.mlp;
     switch (spec->proj) {
       case FLYX_PROJ_MLP_GATE:
+        if (f.act == FLYX_MOE_RELU2 || f.gate < 0)
+          return fail(ProjectionResolveStatus::kNotOnLayer,
+                      "layer " + std::to_string(layer) + " is a gateless MLP (no '" + std::string(name) +
+                          "' projection)");
+        r.in_dim = f.hidden;
+        r.out_dim = f.inter;
+        break;
       case FLYX_PROJ_MLP_UP:
         r.in_dim = f.hidden;
         r.out_dim = f.inter;

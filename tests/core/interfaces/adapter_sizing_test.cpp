@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The adapters' uploaded size (core/interfaces/adapter_sizing.h), as the models' trees bill them:
-//   * an attention block's rank-4 adapter on q and v alone: the rank padded to 8, k's and o's linears as zeros, each
-//     piece on 128 elements -- four times the stored a/b bytes a stored-size count gives (the estimate's old 3.66 MiB
-//     against the carve's 14.62 MiB for 36 Qwen3-8B-shaped layers);
-//   * a rank that is a multiple of 8 unpadded; a zeroed linear (rank 0, a = b = 0) zeros; no adapter, no bytes;
-//   * a routed experts' stack: gate|up a's stacked, down's a widened per expert, the b's widened, a missing linear zeros;
+//   * each active linear's rank padded individually to a multiple of 8, rank-0 linears omitted (zero bytes), each
+//     non-empty piece on 128 bf16 elements (256 bytes);
+//   * an attention block's rank-4 adapter on q and v alone omits k and o completely (2x smaller than zero-filling);
+//   * heterogeneous ranks across attn, mlp, gdn, rel_attn, moe and head, including o-only and down-only blocks;
+//   * a routed experts' stack: active gate|up a's stacked, down's a widened per expert, active b's widened, rank-0
+//     linears omitted;
 //   * the head's adapter over the padded vocabulary; each of a looped layer's visits on its own.
 // CPU only, headers only.
 #include <cstdint>
@@ -76,18 +77,15 @@ void attention_rank4_q_v() {
   const int blk = qwen3_attention(dd, 4, true);
   const flyx_model_desc d = dd.view();
   constexpr uint64_t H = 4096, Q = 4096, KV = 1024, R = 8;  // rank 4 padded to 8
-  const uint64_t expected = round128(3 * R * H)       // q's a (4 rows + 4 zero rows), k's zeros, v's a, stacked
-                            + round128(R * Q)         // o's a: zeros
-                            + round128(Q * R) + round128(KV * R) + round128(KV * R) + round128(H * R);  // b's
-  check(as::padded_rank(4) == 8 && as::padded_rank(8) == 8 && as::padded_rank(9) == 16, "the rank padded to 8");
-  check(!as::block_pieces(d, blk).empty(), "an adapted block has pieces");
-  check(as::block_elems(d, blk) == expected, "rank 4 on q and v: padded rank, zeros for k and o, 128-element pieces");
+  const uint64_t expected = round128(2 * R * H)             // q's a and v's a stacked (k omitted)
+                            + round128(Q * R) + round128(KV * R);  // q's b and v's b (k and o omitted)
+  check(as::padded_rank(0) == 0 && as::padded_rank(4) == 8 && as::padded_rank(8) == 8 && as::padded_rank(9) == 16,
+        "the rank padded to 8 (0 stays 0)");
+  check(as::block_pieces(d, blk).size() == 3, "q and v only: 3 non-empty pieces (a_in, q_b, v_b)");
+  check(as::block_elems(d, blk) == expected, "rank 4 on q and v: padded rank, k and o omitted (0 bytes)");
   const uint64_t stored_bytes = 2 * ((4 * H + Q * 4) + (4 * H + KV * 4));
-  check(as::block_bytes(d, blk) == 4 * stored_bytes,
-        "the carve is 4x the stored a/b bytes a stored-size estimate bills (it billed a quarter)");
-  // 36 such layers: 14.62 MiB carved, where a stored-size count gave 3.66 MiB.
-  const double mib = 36.0 * double(as::block_bytes(d, blk)) / double(1 << 20);
-  check(mib > 14.6 && mib < 14.65, "36 Qwen3-8B-shaped layers: 14.62 MiB of adapters");
+  check(as::block_bytes(d, blk) == 2 * stored_bytes,
+        "skipping rank-0 linears cuts partial q,v carve in half (2x stored from 4->8 padding alone)");
 }
 
 void unpadded_and_none() {
@@ -95,35 +93,106 @@ void unpadded_and_none() {
   const int r8 = qwen3_attention(dd, 8, true), none = qwen3_attention(dd, 0, false);
   const flyx_model_desc d = dd.view();
   constexpr uint64_t H = 4096, Q = 4096, KV = 1024, R = 8;
-  const uint64_t expected =
-      round128(3 * R * H) + round128(R * Q) + round128(Q * R) + round128(KV * R) + round128(KV * R) + round128(H * R);
-  check(as::block_elems(d, r8) == expected, "rank 8: no padding, zeros for the unadapted linears still");
+  const uint64_t expected = round128(2 * R * H) + round128(Q * R) + round128(KV * R);
+  check(as::block_elems(d, r8) == expected, "rank 8 on q and v: no padding and k, o omitted");
   check(as::block_pieces(d, none).empty() && as::block_elems(d, none) == 0, "no adapter: no pieces, no bytes");
-  // A block built zeroed leaves an unadapted linear's a and b at 0 (rank 0): none, not weight 0.
+  // A block built zeroed leaves an unadapted linear's a and b at 0 (rank 0): omitted, not weight 0.
   Desc z;
   z.w({1, 1});  // weight 0
   const int zb = qwen3_attention(z, 8, true);
   for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) z.blocks[size_t(zb)].attn.lora[i] = {0, 0, 0, 0.0f};
-  check(as::block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is carved as zeros");
+  check(as::block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is omitted");
 }
 
 void moe_stack() {
   Desc dd;
-  constexpr int H = 512, I = 256, E = 8, r = 3;
+  constexpr int H = 512, I = 256, E = 8, rg = 3, rd = 10;
   flyx_block b{};
   b.kind = FLYX_BLOCK_MOE;
   b.moe.hidden = H, b.moe.inter = I, b.moe.n_experts = E, b.moe.top_k = 2;
-  b.moe.lora[0] = {dd.w({r, H}), dd.w({E, I, r}, FLYX_DT_F32), r, 1.0f};  // gate
-  b.moe.lora[1] = {-1, -1, 0, 0.0f};                                    // up: none
-  b.moe.lora[2] = {dd.w({E, r, I}), dd.w({H, r}), r, 1.0f};              // down
+  b.moe.lora[0] = {dd.w({rg, H}), dd.w({E, I, rg}, FLYX_DT_F32), rg, 1.0f};  // gate: 3 -> 8
+  b.moe.lora[1] = {-1, -1, 0, 0.0f};                                         // up: none (omitted)
+  b.moe.lora[2] = {dd.w({E, rd, I}), dd.w({H, rd}), rd, 2.0f};               // down: 10 -> 16
   const int blk = dd.add(b);
   const flyx_model_desc d = dd.view();
-  constexpr uint64_t R = 8;
-  const uint64_t expected = round128(uint64_t(r) * H + (R - r) * H + R * H)  // gate's a, its zero rows, up's zeros
-                            + round128(uint64_t(E) * R * I)                 // down's a, each expert's rows widened
-                            + round128(uint64_t(E) * I * R) + round128(uint64_t(E) * I * R) + round128(H * R);
-  check(as::block_elems(d, blk) == expected, "a routed stack: padded, widened, zeros for up");
+  constexpr uint64_t RG = 8, RD = 16;
+  const uint64_t expected = round128(RG * H)                 // gate's a alone (up omitted)
+                            + round128(uint64_t(E) * RD * I) // down's a widened per expert to 16
+                            + round128(uint64_t(E) * I * RG) // gate's b (up omitted)
+                            + round128(H * RD);              // down's b
+  check(as::block_elems(d, blk) == expected, "a routed stack: per-linear padded ranks (8, 0, 16), up omitted");
   check(as::block_bytes(d, blk) == 2 * expected, "bf16 whatever the stored type (a float32 b bills as bf16)");
+  check(as::in_padded_rank(b.moe.lora, 2) == 8 && as::out_padded_rank(b.moe.lora[2]) == 16 &&
+            as::max_padded_rank(b.moe.lora, 3) == 16,
+        "MoE padded rank helpers: in=8, out=16, max=16");
+}
+
+void heterogeneous_and_output_only_blocks() {
+  Desc dd;
+  constexpr int H = 256, Q = 256, KV = 128, I = 384;
+  // 1. Attention: o-only (a_in omitted, only a_out + b[3]).
+  flyx_block ao{};
+  ao.kind = FLYX_BLOCK_ATTN;
+  ao.attn.hidden = H, ao.attn.n_heads = 4, ao.attn.n_kv = 2, ao.attn.head_dim = 64;
+  for (auto& l : ao.attn.lora) l = {-1, -1, 0, 0.0f};
+  ao.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.5f};  // 5 -> 8
+  const int ao_blk = dd.add(ao);
+
+  // 2. Attention: heterogeneous q=3 (->8), k=0, v=16 (->16), o=9 (->16).
+  flyx_block ah = ao;
+  ah.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f};
+  ah.attn.lora[FLYX_LIN_K] = {-1, -1, 0, 0.0f};
+  ah.attn.lora[FLYX_LIN_V] = {dd.w({16, H}), dd.w({KV, 16}), 16, 0.5f};
+  ah.attn.lora[FLYX_LIN_O] = {dd.w({9, Q}), dd.w({H, 9}), 9, 1.0f};
+  const int ah_blk = dd.add(ah);
+
+  // 3. MLP: down-only (a_in omitted, only a_out + b[2]).
+  flyx_block md{};
+  md.kind = FLYX_BLOCK_MLP;
+  md.mlp.hidden = H, md.mlp.inter = I;
+  for (auto& l : md.mlp.lora) l = {-1, -1, 0, 0.0f};
+  md.mlp.lora[2] = {dd.w({12, I}), dd.w({H, 12}), 12, 0.75f};  // 12 -> 16
+  const int md_blk = dd.add(md);
+
+  // 4. GDN: heterogeneous qkv=4 (->8), z=0, b=16 (->16), a=0, out=3 (->8).
+  flyx_block g{};
+  g.kind = FLYX_BLOCK_GDN;
+  g.gdn.hidden = H, g.gdn.nk = 2, g.gdn.nv = 4, g.gdn.dk = 32, g.gdn.dv = 32;
+  const int v = 4 * 32, C = 2 * 2 * 32 + v;
+  for (auto& l : g.gdn.lora) l = {-1, -1, 0, 0.0f};
+  g.gdn.lora[FLYX_GDN_LIN_QKV] = {dd.w({4, H}), dd.w({C, 4}), 4, 2.0f};
+  g.gdn.lora[FLYX_GDN_LIN_B] = {dd.w({16, H}), dd.w({4, 16}), 16, 1.0f};
+  g.gdn.lora[FLYX_GDN_LIN_OUT] = {dd.w({3, v}), dd.w({H, 3}), 3, 1.5f};
+  const int g_blk = dd.add(g);
+
+  // 5. RelAttn: q=6 (->8), gate=0, rel=12 (->16), k=0, v=4 (->8), o=0.
+  flyx_block r{};
+  r.kind = FLYX_BLOCK_REL_ATTN;
+  r.rel_attn.hidden = H, r.rel_attn.n_heads = 4, r.rel_attn.n_kv = 2, r.rel_attn.head_dim = 64, r.rel_attn.d_rel = 16;
+  for (auto& l : r.rel_attn.lora) l = {-1, -1, 0, 0.0f};
+  r.rel_attn.lora[FLYX_REL_LIN_Q] = {dd.w({6, H}), dd.w({Q, 6}), 6, 1.0f};
+  r.rel_attn.lora[FLYX_REL_LIN_REL] = {dd.w({12, H}), dd.w({4 * 16, 12}), 12, 2.0f};
+  r.rel_attn.lora[FLYX_REL_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f};
+  const int r_blk = dd.add(r);
+
+  const flyx_model_desc d = dd.view();
+  check(as::block_pieces(d, ao_blk).size() == 2 &&
+            as::block_elems(d, ao_blk) == round128(8ull * Q) + round128(8ull * H),
+        "o-only attention omits a_in and all inactive b's");
+  check(as::block_elems(d, ah_blk) ==
+            round128((8ull + 16ull) * H) + round128(16ull * Q) + round128(8ull * Q) + round128(16ull * KV) +
+                round128(16ull * H),
+        "heterogeneous attention (q=8, k=0, v=16, o=16)");
+  check(as::block_pieces(d, md_blk).size() == 2 &&
+            as::block_elems(d, md_blk) == round128(16ull * I) + round128(16ull * H),
+        "down-only MLP omits a_in and gate/up b's");
+  check(as::block_elems(d, g_blk) ==
+            round128((8ull + 16ull) * H) + round128(8ull * v) + round128(8ull * C) + round128(16ull * 4) +
+                round128(8ull * H),
+        "heterogeneous GDN (qkv=8, z=0, b=16, a=0, out=8)");
+  check(as::block_elems(d, r_blk) ==
+            round128((8ull + 16ull + 8ull) * H) + round128(8ull * Q) + round128(16ull * 64) + round128(8ull * KV),
+        "heterogeneous RelAttn (q=8, gate=0, rel=16, k=0, v=8, o=0)");
 }
 
 void head_and_visits() {
@@ -144,10 +213,9 @@ void head_and_visits() {
   const flyx_model_desc d = dd.view();
   check(as::block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
         "the head's adapter: a, then b over the padded vocabulary");
-  // Per visit: the q|k|v a's (q's weights, k's and v's zeros) and o's zeros, q's b, then k's, v's and o's b (zeros).
-  const uint64_t a_in = round128(3ull * r * H), o_a = round128(uint64_t(r) * 128), q_b = round128(128ull * r),
-                 k_b = round128(64ull * r), v_b = k_b, o_b = round128(uint64_t(H) * r);
-  check(as::block_elems(d, v0) == a_in + o_a + q_b + k_b + v_b + o_b, "a visit's pieces");
+  // Per visit: q's a and q's b only (k, v, o omitted).
+  const uint64_t a_in = round128(uint64_t(r) * H), q_b = round128(128ull * r);
+  check(as::block_elems(d, v0) == a_in + q_b, "a visit's pieces (only active q)");
   check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
 }
 
@@ -172,19 +240,40 @@ void attention_separate_gate() {
     return dd.add(b);
   };
   const int full = make_sep(false), gate_only = make_sep(true);
+  // Heterogeneous separate-gate attention: q=3 (->8), gate=12 (->16), k=0 (omitted), v=4 (->8), o=5 (->8).
+  flyx_block mb{};
+  mb.kind = FLYX_BLOCK_ATTN;
+  mb.attn.hidden = H, mb.attn.n_heads = NH, mb.attn.n_kv = NKV, mb.attn.head_dim = HD;
+  mb.attn.gate = FLYX_GATE_SEPARATE;
+  mb.attn.q = mb.attn.gate_w = mb.attn.k = mb.attn.v = mb.attn.o = mb.attn.q_b = mb.attn.k_b = mb.attn.v_b =
+      mb.attn.o_b = mb.attn.sinks = -1;
+  mb.attn.norm.w = mb.attn.q_norm.w = mb.attn.k_norm.w = -1;
+  mb.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f};
+  mb.attn.gate_lora = {dd.w({12, H}), dd.w({Q, 12}), 12, 1.5f};
+  mb.attn.lora[FLYX_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f};
+  mb.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.0f};
+  const int mixed = dd.add(mb);
   const flyx_model_desc d = dd.view();
-  const uint64_t expected = round128(4 * R * H)  // q | gate | k | v a's stacked
-                            + round128(R * Q)    // o's a
-                            + round128(Q * R) + round128(Q * R) + round128(KV * R) + round128(KV * R) +
-                            round128(H * R);
-  check(as::attn_max_rank(d.blocks[size_t(full)].attn) == r &&
-            as::attn_max_rank(d.blocks[size_t(gate_only)].attn) == r,
-        "separate gate: attn_max_rank includes gate_lora (full and gate_lora-only)");
-  check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected,
-        "separate gate: 5 linears (a_in stacks 4, a_out, 5 b's)");
-  check(as::block_pieces(d, gate_only).size() == 7 && as::block_elems(d, gate_only) == expected &&
-            as::block_bytes(d, gate_only) == 2 * expected,
-        "separate gate_lora-only: non-empty pieces and exact padded carve bytes");
+  const uint64_t expected_full = round128(4 * R * H)  // q | gate | k | v a's stacked
+                                 + round128(R * Q)    // o's a
+                                 + round128(Q * R) + round128(Q * R) + round128(KV * R) + round128(KV * R) +
+                                 round128(H * R);
+  const uint64_t expected_gate_only = round128(R * H) + round128(Q * R);
+  const uint64_t expected_mixed = round128((8ull + 16ull + 8ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
+                                  round128(16ull * Q) + round128(8ull * KV) + round128(8ull * H);
+  flyx_lora ml[5];
+  int min_d[5], mout_d[5];
+  const int mn = as::attn_loras(d.blocks[size_t(mixed)].attn, ml, min_d, mout_d);
+  check(mn == 5 && as::in_padded_rank(ml, 4) == 32 && as::out_padded_rank(ml[4]) == 8 &&
+            as::max_padded_rank(ml, 5) == 16,
+        "separate gate mixed: attn_loras(5), in_padded_rank=32, out_padded_rank=8, max_padded_rank=16");
+  check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected_full,
+        "separate gate: 5 active linears (a_in stacks 4, a_out, 5 b's)");
+  check(as::block_pieces(d, gate_only).size() == 2 && as::block_elems(d, gate_only) == expected_gate_only &&
+            as::block_bytes(d, gate_only) == 2 * expected_gate_only,
+        "separate gate_lora-only: omits rank-0 q/k/v/o and bills gate_lora a+b only");
+  check(as::block_pieces(d, mixed).size() == 6 && as::block_elems(d, mixed) == expected_mixed,
+        "separate gate heterogeneous: omits rank-0 k and pads q=8, gate=16, v=8, o=8 individually");
 }
 
 }  // namespace
@@ -193,6 +282,7 @@ int main() {
   attention_rank4_q_v();
   unpadded_and_none();
   moe_stack();
+  heterogeneous_and_output_only_blocks();
   head_and_visits();
   attention_separate_gate();
   return flyx::test::finish("adapter_sizing_test");

@@ -63,7 +63,7 @@ class PhaseSwitch {
   size_t live_pinned_ceiling_ = 0;
 
   std::vector<StepPiece> planned_fixed_holds_;
-  std::vector<StepPiece> planned_resident_holds_;
+  std::vector<StepPiece> planned_pool_holds_;
   std::vector<PagedRuntime::PoolSlot> inplace_valid_pool_slots_;
   std::vector<int> dropped_d2d_tids_;
   std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges_;

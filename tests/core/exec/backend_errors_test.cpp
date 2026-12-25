@@ -40,7 +40,7 @@ int main() {
   expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
                ": no NVIDIA driver found");
 
-  // An ABI-144 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
+  // An ABI-145 backend whose probe succeeds but omits the required prefill_ex hook is rejected cleanly at open.
   flyx_backend_api no_prefill_ex{};
   no_prefill_ex.abi_version = FLYX_BACKEND_ABI_VERSION;
   no_prefill_ex.struct_size = sizeof(no_prefill_ex);
@@ -50,7 +50,7 @@ int main() {
   expect_error("no usable backend\n  " + os::executable_dir() + "/libflyx-test-host-kv" + os::kDynLibSuffix +
                ": backend does not provide prefill_ex");
 
-  // An ABI-144 backend that provides prefill_ex but omits read_logprobs or score_head is also rejected cleanly.
+  // An ABI-145 backend that provides prefill_ex but omits read_logprobs or score_head is also rejected cleanly.
   flyx_backend_api no_logprobs = no_prefill_ex;
   no_logprobs.prefill_ex = [](flyx_plan*, flyx_seq*, const flyx_prefill_input*, const flyx_gen_params*) { return 0; };
   flyx_test_delegate(&no_logprobs);

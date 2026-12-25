@@ -98,8 +98,15 @@ inline void vision_interleave_blocks(const double* x, int n_blocks, int group, i
         out[(size_t(b) * hidden + c) * group + j] = x[(size_t(b) * group + j) * hidden + c];
 }
 
+// A class row (coordinate -1) turns only where its mode places it: PAIRWISE_WH's one-based coordinates give it zero.
 inline bool vision_rope_supported(int mode, bool has_class) {
-  return mode == FLYX_VROPE_NONE || mode == FLYX_VROPE_PAIRWISE_WH || (!has_class && mode == FLYX_VROPE_AXIAL_2D);
+  return mode == FLYX_VROPE_NONE || mode == FLYX_VROPE_PAIRWISE_WH ||
+         (!has_class && (mode == FLYX_VROPE_AXIAL_2D || mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED));
+}
+
+inline bool vision_merge_supported(int mode) {
+  return mode == FLYX_VMERGE_NONE || mode == FLYX_VMERGE_SPATIAL_CONCAT || mode == FLYX_VMERGE_AVG_POOL_2D ||
+         mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
 }
 
 // Encoder row boundaries including one class token per image. Input segments count only patches.

@@ -202,6 +202,7 @@ add_library(flyx_core STATIC
   core/plan/walk_projection.cpp
   core/plan/stream_arena.cpp
   core/plan/expert_heat.cpp
+  core/plan/prompt_touch.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
@@ -262,13 +263,19 @@ add_library(flyx_models OBJECT models/model.cpp
             models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
             models/muse_glimmer/muse_glimmer.cpp
+            models/nemochonk/config.cpp models/nemochonk/nemochonk.cpp
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp
+            models/vision/mistral_image.cpp models/vision/pixtral.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp models/formats/muse_glimmer.cpp
-            models/formats/gemma4.cpp)
+            models/formats/gemma4.cpp models/formats/mistral.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
+# Mistral's image resize gives OpenCV's float32 bits only with its roundings as written (no fused multiply-add).
+if(NOT MSVC)
+  set_source_files_properties(models/vision/mistral_image.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)
 
 # C API as a shared library (Python bindings and other embedders link this).

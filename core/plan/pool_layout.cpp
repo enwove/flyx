@@ -54,8 +54,8 @@ struct PackEntry {
   uint32_t expert_first;
 };
 
-// Validates `req` and partitions requested objects into fixed_objects (ascending id) and watermark-sorted packable
-// entries.  Returns an empty string on success.
+// Validates `req` and partitions requested objects into fixed_objects (ascending id) and packable entries in the
+// request's order (sort_entries puts them in watermark order).  Returns an empty string on success.
 std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& req, std::vector<int>* fixed_objects,
                             std::vector<PackEntry>* entries) {
   const size_t n = m.objects.size();
@@ -81,9 +81,13 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
     entries->push_back({id, z, z == kLayer ? o.owner.index : 0, o.kind == ObjectKind::expert_group ? 0 : 1,
                         req.heat.empty() ? 0.0 : req.heat[size_t(id)], o.expert_first});
   }
-  std::sort(fixed_objects->begin(), fixed_objects->end());
-  const bool by_heat = !req.heat.empty();
-  std::sort(entries->begin(), entries->end(), [by_heat](const PackEntry& a, const PackEntry& b) {
+  if (!std::is_sorted(fixed_objects->begin(), fixed_objects->end()))
+    std::sort(fixed_objects->begin(), fixed_objects->end());
+  return {};
+}
+
+void sort_entries(std::vector<PackEntry>& entries, bool by_heat) {
+  std::sort(entries.begin(), entries.end(), [by_heat](const PackEntry& a, const PackEntry& b) {
     if (a.zone != b.zone) return a.zone < b.zone;
     if (a.layer != b.layer) return a.layer > b.layer;  // L_{N-1} lowest, L_0 highest
     if (a.sub != b.sub) return a.sub < b.sub;
@@ -93,7 +97,6 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
     }
     return a.id < b.id;
   });
-  return {};
 }
 
 using Gap = std::pair<uint64_t, uint64_t>;  // [lo, hi)
@@ -478,6 +481,7 @@ PoolLayout build_pool_layout(const ResourceManifest& m, const PoolLayoutRequest&
   PoolLayout out;
   std::vector<PackEntry> entries;
   if (std::string err = collect_entries(m, req, &out.fixed_objects, &entries); !err.empty()) return refused(err);
+  sort_entries(entries, !req.heat.empty());
   out.slots.reserve(entries.size());
   uint64_t cursor = 0;
   for (const PackEntry& e : entries) {
@@ -511,19 +515,37 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
   const uint64_t eff_ceiling = ceiling_bytes > 0 ? ceiling_bytes : std::max(prev->end_bytes, packed_bytes);
   if (eff_ceiling < packed_bytes) return build_pool_layout(m, req);
 
-  std::unordered_map<int, const PoolSlotLayout*> prev_by_id;
-  prev_by_id.reserve(prev->slots.size());
-  for (const PoolSlotLayout& s : prev->slots) prev_by_id.emplace(s.object_id, &s);
+  const std::vector<const PoolSlotLayout*> prev_slot = slots_by_object(*prev, m.objects.size());
+  // The slot of `prev` an entry stays in; null where it has none it can keep.
+  const auto kept_slot = [&](const PackEntry& e) -> const PoolSlotLayout* {
+    const PoolSlotLayout* s = prev_slot[size_t(e.id)];
+    const uint64_t bytes = m.objects[size_t(e.id)].bytes;
+    return s && s->bytes == bytes && (s->offset % align) == 0 && s->offset + bytes <= eff_ceiling ? s : nullptr;
+  };
+  // A layout that holds exactly the requested objects stays as it is.
+  if (prev->slots.size() == entries.size() &&
+      std::all_of(entries.begin(), entries.end(), [&](const PackEntry& e) { return kept_slot(e) != nullptr; })) {
+    bool disjoint = true;
+    uint64_t end = 0;
+    for (const PoolSlotLayout& s : prev->slots) {
+      disjoint = disjoint && s.offset >= end;
+      end = s.offset + s.bytes;
+    }
+    if (disjoint) {
+      out.slots = prev->slots;
+      for (PoolSlotLayout& s : out.slots) s.dual_copy = false;
+      out.end_bytes = end;
+      return out;
+    }
+  }
+  sort_entries(entries, !req.heat.empty());
 
   std::vector<PoolSlotLayout> kept;
   std::vector<int> incoming;
   kept.reserve(entries.size());
   for (const PackEntry& e : entries) {
-    const uint64_t bytes = m.objects[size_t(e.id)].bytes;
-    const auto it = prev_by_id.find(e.id);
-    if (it != prev_by_id.end() && it->second->bytes == bytes && (it->second->offset % align) == 0 &&
-        it->second->offset + bytes <= eff_ceiling) {
-      kept.push_back({e.id, it->second->offset, bytes, false});
+    if (const PoolSlotLayout* s = kept_slot(e)) {
+      kept.push_back({e.id, s->offset, s->bytes, false});
     } else {
       incoming.push_back(e.id);
     }
@@ -709,8 +731,8 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
     auto stayed = [&](const std::vector<PoolSlotLayout>& slots) {
       uint64_t b = 0;
       for (const PoolSlotLayout& sl : slots)
-        if (const auto it = prev_by_id.find(sl.object_id);
-            it != prev_by_id.end() && it->second->offset == sl.offset && it->second->bytes == sl.bytes)
+        if (const PoolSlotLayout* p = prev_slot[size_t(sl.object_id)];
+            p && p->offset == sl.offset && p->bytes == sl.bytes)
           b += sl.bytes;
       return b;
     };
@@ -736,20 +758,32 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   std::vector<PoolSlotLayout> stationary;
   std::vector<PackEntry> displaced;
   stationary.reserve(entries.size());
+  // Whether a slot sits where the pass can leave it.
+  const auto stays = [&](const PoolSlotLayout& s, uint64_t bytes) {
+    return s.bytes == bytes && s.offset >= floor && (s.offset % align) == 0 &&
+           (eff_hard == 0 || s.offset + bytes <= eff_hard);
+  };
+  const auto by_offset = [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; };
   for (const PackEntry& e : entries) {
     const uint64_t bytes = m.objects[size_t(e.id)].bytes;
-    if (have_decode) {
-      if (const PoolSlotLayout* s = decode_slot[size_t(e.id)];
-          s && s->bytes == bytes && s->offset >= floor && (s->offset % align) == 0 &&
-          (eff_hard == 0 || s->offset + bytes <= eff_hard)) {
-        stationary.push_back({e.id, s->offset, bytes, s->dual_copy});
-        continue;
-      }
-    }
-    displaced.push_back(e);
+    if (const PoolSlotLayout* s = have_decode ? decode_slot[size_t(e.id)] : nullptr; s && stays(*s, bytes))
+      stationary.push_back({e.id, s->offset, bytes, s->dual_copy});
+    else
+      displaced.push_back(e);
   }
-  std::sort(stationary.begin(), stationary.end(),
-            [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
+  if (displaced.empty() && std::is_sorted(decode_layout->slots.begin(), decode_layout->slots.end(), by_offset)) {
+    // Every entry stays: the decode layout's order is theirs.
+    std::vector<uint8_t> requested(m.objects.size(), 0);
+    for (const PackEntry& e : entries) requested[size_t(e.id)] = 1;
+    stationary.clear();
+    for (const PoolSlotLayout& s : decode_layout->slots)
+      if (s.object_id >= 0 && size_t(s.object_id) < requested.size() && decode_slot[size_t(s.object_id)] == &s &&
+          requested[size_t(s.object_id)])
+        stationary.push_back(s);
+  } else {
+    std::sort(stationary.begin(), stationary.end(), by_offset);
+  }
+  sort_entries(displaced, !req.heat.empty());
 
   std::vector<PoolSlotLayout> placed = stationary;
   const uint64_t dec_end = have_decode ? decode_layout->end_bytes : 0;
@@ -809,8 +843,7 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
     }
   }
 
-  std::sort(placed.begin(), placed.end(),
-            [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
+  if (!displaced.empty()) std::sort(placed.begin(), placed.end(), by_offset);
   uint64_t end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
   // The bytes of `slots` that sit where the decode layout has them.
   auto stayed = [&](const std::vector<PoolSlotLayout>& slots) {
@@ -934,6 +967,7 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   if (eff_hard > 0 && (end_b > eff_hard || cascaded)) {
     std::vector<PoolSlotLayout> dense;
     dense.reserve(entries.size());
+    sort_entries(entries, !req.heat.empty());
     uint64_t cursor = floor;
     for (const PackEntry& e : entries) {
       const uint64_t bytes = m.objects[size_t(e.id)].bytes;
@@ -1126,6 +1160,7 @@ std::vector<ClobberEntry> clobber_list(const PoolLayout& decode_layout, const st
 
 void compute_in_place_promotions(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes,
                                  std::vector<StreamedPull>& pulls) {
+  if (pulls.empty()) return;
   const auto& slots = decode_layout.slots;
   // Per slot, from one pass over the writes: the latest step of a write overlapping it, and the latest step of one by
   // another object.  A pull of the slot's object at step t is overwritten when some write is later than t, or one by
@@ -1162,19 +1197,80 @@ void compute_in_place_promotions(const PoolLayout& decode_layout, const std::vec
     for (; it != slots.end() && it->offset < w.hi; ++it)
       if (overlaps(w.lo, w.hi, *it)) note(size_t(it - slots.begin()), w);
   }
-  std::unordered_map<int, size_t> slot_of;  // an object's first slot
-  slot_of.reserve(slots.size());
-  for (size_t i = 0; i < slots.size(); ++i) slot_of.emplace(slots[i].object_id, i);
+  int max_id = -1;
+  for (const StreamedPull& p : pulls) max_id = std::max(max_id, p.object_id);
+  const std::vector<const PoolSlotLayout*> slot_of = slots_by_object(decode_layout, size_t(max_id + 1));
   for (StreamedPull& p : pulls) {
     p.promote_in_place = false;
-    const auto it = slot_of.find(p.object_id);
-    if (it == slot_of.end()) continue;  // (a) not decode-resident
-    const PoolSlotLayout& s = slots[it->second];
-    if (p.arena_offset != s.offset || p.piece_offset != 0 || p.bytes < s.bytes) continue;  // (b)
-    const Latest& l = latest[it->second];  // (c); p.object_id is the slot's object
+    const PoolSlotLayout* s = p.object_id >= 0 ? slot_of[size_t(p.object_id)] : nullptr;
+    if (!s) continue;  // (a) not decode-resident
+    if (p.arena_offset != s->offset || p.piece_offset != 0 || p.bytes < s->bytes) continue;  // (b)
+    const Latest& l = latest[size_t(s - slots.data())];  // (c); p.object_id is the slot's object
     const bool overwritten = (l.has_any && l.any > p.step) || (l.has_other && l.other >= p.step);
     p.promote_in_place = !overwritten;
   }
+}
+
+void BoundPool::seal() {
+  const auto before = [](const Slot& a, const Slot& b) {
+    return a.offset != b.offset ? a.offset < b.offset : a.key < b.key;
+  };
+  if (!std::is_sorted(slots.begin(), slots.end(), before)) std::sort(slots.begin(), slots.end(), before);
+  hash = 0;
+  if (slots.empty()) return;
+  // splitmix64 finalizer of each word, folded in order.
+  const auto mix = [](uint64_t h, uint64_t v) {
+    v += 0x9e3779b97f4a7c15ull;
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+    v ^= v >> 31;
+    return (h ^ v) * 0x100000001b3ull + (h >> 29);
+  };
+  uint64_t h = 0xD3C0DE9001A7051ull;
+  for (const Slot& s : slots) {
+    h = mix(h, s.key);
+    h = mix(h, s.offset);
+    h = mix(h, s.bytes);
+    h = mix(h, s.dual_copy ? 1ull : 0ull);
+  }
+  hash = h ? h : 1ull;
+}
+
+void bound_pool_on(const interfaces::ResourceManifest& manifest, const BoundPool& pool, PoolLayout* known,
+                   PoolLayout* taken) {
+  *known = PoolLayout{};
+  *taken = PoolLayout{};
+  std::unordered_map<uint64_t, int> by_key;
+  by_key.reserve(manifest.objects.size());
+  for (const interfaces::ResourceObject& o : manifest.objects)
+    if (is_weight_object_kind(o.kind)) by_key.emplace(object_key_of(o), o.id);
+  known->slots.reserve(pool.slots.size());
+  taken->slots.reserve(pool.slots.size());
+  uint64_t prev_end = 0;
+  for (const BoundPool::Slot& s : pool.slots) {
+    int id = -1;
+    const bool hinted = s.object >= 0 && size_t(s.object) < manifest.objects.size() &&
+                        object_key_of(manifest.objects[size_t(s.object)]) == s.key;
+    if (hinted) {
+      id = s.object;
+    } else if (const auto it = by_key.find(s.key); it != by_key.end()) {
+      id = it->second;
+    }
+    if (id >= 0) {
+      const interfaces::ResourceObject& o = manifest.objects[size_t(id)];
+      if (!is_weight_object_kind(o.kind) || o.bytes == 0 || o.bytes != s.bytes || s.offset < prev_end) id = -1;
+    }
+    taken->slots.push_back({id, s.offset, s.bytes, s.dual_copy});
+    if (id < 0) continue;
+    known->slots.push_back(taken->slots.back());
+    prev_end = s.offset + s.bytes;
+    if (s.dual_copy) {
+      known->dual_copy_bytes += s.bytes;
+      known->dual_copy_boundary = prev_end;
+    }
+  }
+  known->end_bytes = prev_end;
+  taken->end_bytes = std::max(pool.end_bytes, prev_end);
 }
 
 }  // namespace flyx::plan

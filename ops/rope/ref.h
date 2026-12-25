@@ -136,22 +136,29 @@ inline void rope_3d(double* x, int pt, int ph, int pw, double theta, int rot_dim
   }
 }
 
-// 2D axial Vision RoPE (Qwen3-VL / Qwen3.5 / Qwen3.8): spatial_dim = head_dim / 2,
-// quarter = head_dim / 4 frequency pairs for H (dims 0..quarter-1 paired with half..half+quarter-1)
-// and quarter pairs for W (dims quarter..half-1 paired with half+quarter..head_dim-1).
-// Pairwise WH rotates adjacent channels, one-based patches and zero for the class row (coordinate -1).
-inline void rope_2d_axial(double* x, int ph, int pw, double theta, int head_dim, bool pairwise_wh = false) {
+// 2D Vision RoPE of a head at patch (ph, pw), by mode (flyx_vrope_kind); half = head_dim / 2 pairs, the first
+// quarter = head_dim / 4 of them on one axis and the rest on the other.
+// AXIAL_2D (Qwen3-VL / Qwen3.5 / Qwen3.8): pair i is dims (i, i + half); the first quarter turn by the row, the
+// rest by the column, both at the frequencies theta^(-2j / half).
+// PAIRWISE_WH: pair i is dims (2i, 2i + 1); the first quarter turn by the column, the rest by the row, one-based
+// (zero for the class row, coordinate -1), at the same frequencies.
+// PAIRWISE_HW_INTERLEAVED (Pixtral): pair i is dims (2i, 2i + 1); the first quarter turn by the zero-based row at the
+// even frequencies theta^(-2j / half), the rest by the zero-based column at the odd ones theta^(-(2j + 1) / half).
+inline void rope_2d_axial(double* x, int ph, int pw, double theta, int head_dim, int mode) {
   const int half = head_dim / 2;
-  const int spatial_dim = half;
-  const int quarter = spatial_dim / 2;
+  const int quarter = half / 2;
+  const bool pairwise = mode == FLYX_VROPE_PAIRWISE_WH || mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED;
   for (int i = 0; i < half; ++i) {
     const bool second_axis = i >= quarter;
     const int j = second_axis ? i - quarter : i;
-    const int coord = pairwise_wh ? (second_axis ? ph : pw) + 1 : (second_axis ? pw : ph);
-    const double inv = 1.0 / std::pow(theta, (2.0 * j) / spatial_dim);
+    int coord = second_axis ? pw : ph;
+    double exponent = 2.0 * j;
+    if (mode == FLYX_VROPE_PAIRWISE_WH) coord = (second_axis ? ph : pw) + 1;
+    if (mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED && second_axis) exponent += 1.0;
+    const double inv = 1.0 / std::pow(theta, exponent / half);
     const double a = coord * inv, c = std::cos(a), s = std::sin(a);
-    const int a0 = pairwise_wh ? 2 * i : i;
-    const int a1 = pairwise_wh ? a0 + 1 : i + half;
+    const int a0 = pairwise ? 2 * i : i;
+    const int a1 = pairwise ? a0 + 1 : i + half;
     const double x1 = x[a0], x2 = x[a1];
     x[a0] = x1 * c - x2 * s;
     x[a1] = x2 * c + x1 * s;

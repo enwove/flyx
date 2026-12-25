@@ -3,8 +3,8 @@
 
 #include <map>
 #include <unordered_map>
-#include <unordered_set>
 
+#include "core/plan/key_set.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/unified_planner.h"
 
@@ -25,17 +25,17 @@ struct HandLoadPlacement {
   int pull_ahead = 0;
   int stage_ahead = 0;
   std::unordered_map<uint64_t, uint8_t> pageable;
-  std::unordered_set<uint64_t> resident;
+  KeySet resident;
 };
 
 HandLoadPlacement hand_load_placement(const interfaces::ResourceManifest& manifest, const WalkPlan& walk,
-                                      bool decode_known, const std::unordered_set<uint64_t>& decode_off_gpu);
+                                      bool decode_known, const KeySet& decode_off_gpu);
 
 struct LoadPlacementInput {
   const interfaces::ResourceManifest& manifest;
   const std::unordered_map<uint64_t, uint64_t>& capacity;
-  const std::unordered_set<uint64_t>& decode_off_gpu;
-  const std::unordered_set<uint64_t>& pinned;
+  const KeySet& decode_off_gpu;
+  const KeySet& pinned;
   const ExpertHeatTable& heat;
   const std::map<int, int>& expert_count;
   WalkOptions options{};
@@ -51,10 +51,10 @@ struct LoadPlacement {
   WalkPlan plan;
   WalkResult walk;
   PoolLayout pool_layout;
-  std::unordered_set<uint64_t> pinned;
-  std::unordered_set<uint64_t> pageable;
-  std::unordered_set<uint64_t> dual_copy_keys;    // [0 .. D_dual): resident in GPU pool + pinned host mirror (0 D2H)
-  std::unordered_set<uint64_t> single_copy_keys;  // [D_dual .. End]: resident in GPU pool only (0 host RAM)
+  KeySet pinned;
+  KeySet pageable;
+  KeySet dual_copy_keys;    // [0 .. D_dual): resident in GPU pool + pinned host mirror (0 D2H)
+  KeySet single_copy_keys;  // [D_dual .. End]: resident in GPU pool only (0 host RAM)
   bool single_copy_experts = false;
   size_t direct_weights = 0;
   size_t dual_copy_weights = 0;
@@ -70,7 +70,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
 // Stamp Stage 1's dual-copy prefix [0 .. D_dual) and single-copy suffix [D_dual .. End] onto a solved decode WalkPlan
 // so PlanAllocator's ActiveWeightLayout and PagedRuntime agree per object.
 void apply_load_ownership(const interfaces::ResourceManifest& manifest,
-                          const std::unordered_set<uint64_t>& dual_copy_keys,
-                          const std::unordered_set<uint64_t>& single_copy_keys, WalkPlan* walk_plan);
+                          const KeySet& dual_copy_keys,
+                          const KeySet& single_copy_keys, WalkPlan* walk_plan);
 
 }  // namespace flyx::plan

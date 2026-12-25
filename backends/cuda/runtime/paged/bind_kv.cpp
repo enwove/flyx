@@ -839,7 +839,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
   PagedRuntime& rt = *m->paged;
   const int64_t target_end = std::min<int64_t>(std::max<int64_t>(s->cap, 1), std::max<int64_t>(active_end, 1));
   if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
-  std::unique_lock<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu, std::defer_lock);
+  std::unique_lock plock(const_cast<flyx_bmodel*>(m)->prefill_mu, std::defer_lock);
   if (lock_prefill) plock.lock();
   if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
   if (rt.executor().in_pass()) return false;
@@ -895,7 +895,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
 bool commit_paged_kv(const flyx_bmodel* m, const flyx_seq* s, int64_t positions, size_t granules) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;
-  std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu);
+  std::lock_guard plock(const_cast<flyx_bmodel*>(m)->prefill_mu);
   if (rt.executor().in_pass()) throw std::logic_error("commit_paged_kv: a pass is running");
   const ObjectTable& table = rt.objects();
   const size_t granule = rt.device_pool().granule();
@@ -1140,7 +1140,7 @@ void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
   PagedRuntime& rt = *m->paged;
   // Nothing of this class pinned (load/prefill publishes): the executor's lists own the mapping then.
   bool any = false;
-  for (const StepPiece& piece : rt.resident_pieces()) {
+  for (const StepPiece& piece : rt.fixed_resident_pieces()) {
     const ObjectClass kind = rt.objects().get(piece.object).kind;
     if (kind == ObjectClass::kv_exact || kind == ObjectClass::recurrent_state) any = true;
   }
@@ -1154,7 +1154,7 @@ void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
   try {
     std::vector<std::pair<int, std::pair<size_t, size_t>>> reloaded_ranges;
     std::unordered_set<int> seen_tids;
-    for (const StepPiece& piece : rt.resident_pieces()) {
+    for (const StepPiece& piece : rt.fixed_resident_pieces()) {
       if (!seen_tids.insert(piece.object).second) continue;
       const ObjectRecord& rec = rt.objects().get(piece.object);
       if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;

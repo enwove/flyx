@@ -18,7 +18,7 @@ template <class T>
 std::vector<uint8_t> bytes_of(const T* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint8_t> v(n * sizeof(T));
-  CK(cudaMemcpy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
   return v;
 }
 
@@ -47,13 +47,13 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         for (auto& c : v8) c = uint8_t(rng() % 96u);
         uint8_t* dk = dev<uint8_t>(k8.size());
         uint8_t* dv = dev<uint8_t>(v8.size());
-        CK(cudaMemcpy(dk, k8.data(), k8.size(), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dv, v8.data(), v8.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dk, k8.data(), k8.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dv, v8.data(), v8.size(), cudaMemcpyHostToDevice));
         std::vector<float> s(pos * nkv, 0.015f);
         float* ks = dev<float>(s.size());
         float* vs = dev<float>(s.size());
-        CK(cudaMemcpy(ks, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(vs, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(ks, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(vs, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
         const KvRef kv{dk, dv, ks, vs};
         DevParams* P = params(ctx);
         float* out = dev<float>(size_t(rows) * q_dim);
@@ -147,7 +147,7 @@ void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratc
   {
     const Vec rows = randv(size_t(most) * K);
     bf16* x = up_bf16(rows);
-    CK(cudaMemcpy(scratch.abuf, x, rows.size() * sizeof(bf16), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(scratch.abuf, x, rows.size() * sizeof(bf16), cudaMemcpyDeviceToDevice));
     CK(cudaFree(x));
   }
   float* y = dev<float>(size_t(most) * N);
@@ -219,7 +219,7 @@ void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch)
         L.scratch = &scratch;
         L.opt = &o;
         auto run = [&](bool ruled) {
-          CK(cudaMemcpy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
           blocks_stage(x, K, K, rows, L, true);
           if (ruled) gemm_blocks_staged(W, K, y, N, rows, accumulate, L);
           else gemm_blocks_q8_cfg(gemm_blocks_q8_default(tuned, bt.dtype, N, rows), W, K, y, N, rows, accumulate, L, -1,
@@ -266,7 +266,7 @@ void test_packed_pass(int tuned, int dtype, const char* label, std::initializer_
         L.scratch = &scratch;
         L.opt = &o;
         auto run = [&](bool ruled) {
-          CK(cudaMemcpy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
           blocks_stage(x, K, K, rows, L, true);
           if (ruled) gemm_blocks_staged(W, K, y, N, rows, accumulate, L);
           else gemm_blocks_q8_cfg(gemm_blocks_q8_default(tuned, bt.dtype, N, rows), W, K, y, N, rows, accumulate, L, -1,

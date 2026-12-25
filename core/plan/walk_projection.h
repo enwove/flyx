@@ -32,11 +32,11 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/key_set.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -50,6 +50,7 @@ struct PassWalkContract {
   uint64_t held_granule_bytes = 2ull << 20;  // the granule when `vmm` names none
   bool include_lent_in_arena = true;         // prefill passes only (a decode round never packs lent rows)
   uint64_t carried_prefill_bytes = 0;        // prefill passes only (reserved [0, carried) arena prefix)
+  uint64_t stage_ring_floor_bytes = 0;       // prefill passes only (WalkOptions::stage_ring_floor_bytes)
 };
 
 uint64_t contract_granule_bytes(const PassWalkContract& c);
@@ -75,10 +76,10 @@ struct WalkSource {
   uint32_t hashed_classes_mask = ~0u;
   bool kv_indexed = false;
   // The plan's placements by stable key (UnifiedPlan's key sets); nullptr: empty.
-  const std::unordered_set<uint64_t>* resident_keys = nullptr;
-  const std::unordered_set<uint64_t>* host_read_keys = nullptr;
-  const std::unordered_set<uint64_t>* host_compute_keys = nullptr;
-  const std::unordered_set<uint64_t>* off_gpu_keys = nullptr;
+  const KeySet* resident_keys = nullptr;
+  const KeySet* host_read_keys = nullptr;
+  const KeySet* host_compute_keys = nullptr;
+  const KeySet* off_gpu_keys = nullptr;
   // A manual plan's rules (nullptr: not a manual plan; a solve's reconstructed HandPlan is not one). Placements use
   // them only without a source manifest; with one, they mark the plan's moves_off as open to completion by key.
   const HandPlan* hand_plan = nullptr;
@@ -86,10 +87,10 @@ struct WalkSource {
 
 // The session's host-tier facts a pass binds against (allocator-owned compile inputs); nullptr sets are empty.
 struct HostTierFacts {
-  const std::unordered_set<uint64_t>* session_pinned_keys = nullptr;       // read in place by another phase
-  const std::unordered_set<uint64_t>* other_phase_off_gpu_keys = nullptr;  // moved off the device by another phase
-  bool fixed = false;                                                      // host tiers fixed at load
-  const std::unordered_set<uint64_t>* fixed_pageable_keys = nullptr;       // ... these in pageable RAM
+  const KeySet* session_pinned_keys = nullptr;       // read in place by another phase
+  const KeySet* other_phase_off_gpu_keys = nullptr;  // moved off the device by another phase
+  bool fixed = false;                                // host tiers fixed at load
+  const KeySet* fixed_pageable_keys = nullptr;       // ... these in pageable RAM
 };
 
 enum class ProjectionSource : uint8_t { own, by_key, hand_rules, key_sets };

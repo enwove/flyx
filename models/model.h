@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/model.h"
@@ -113,15 +114,25 @@ struct AttnBlockSpec {
   int kv_from = -1;
 };
 
-// A LoRA adapter given beside the model (--lora; core/modelfile/peft_dir.cpp): one rank and scale on the linears its
-// description names ("attn.q", "mlp.down", "gdn.qkv": the target's, layer by layer), its tensors under the
-// companion's names (ModelFile::companion_name), "target.L<i>.<linear>.lora_a" [rank, in] and ".lora_b" [out, rank],
-// stored bf16, f16 or f32, their rows in Hugging Face's order.
+// A LoRA adapter given beside the model (--lora; core/modelfile/peft_dir.cpp): global rank and scale plus optional
+// per-linear overrides (rank_pattern / alpha_pattern) on the linears its description names ("attn.q", "mlp.down",
+// "gdn.qkv": the target's, layer by layer), its tensors under the companion's names (ModelFile::companion_name),
+// "target.L<i>.<linear>.lora_a" [rank, in] and ".lora_b" [out, rank], stored bf16, f16 or f32, their rows in Hugging
+// Face's order.
 struct CompanionLora {
+  struct Entry {
+    int rank = 0;
+    float scale = 1.f;
+  };
   int companion = -1;  // -1: none
   int rank = 0;
   float scale = 1.f;
   int layers = 0;  // the layers it adapts: the last one's index + 1
+  std::unordered_map<std::string, Entry> modules;
+  Entry for_linear(const std::string& name) const {
+    if (const auto it = modules.find(name); it != modules.end()) return it->second;
+    return {rank, scale};
+  }
   explicit operator bool() const { return companion >= 0; }
 };
 // The file's LoRA companion (none: companion -1).  Throws for more than one, an adapter on a linear not in `linears`
@@ -170,7 +181,8 @@ class Tables {
   }
   // Linear `name`'s adapter from `l` ("target.L3.attn.q": [out, in]), rank 0 where it has none (CompanionLora).
   flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
-    return lora(l, name, {l.rank, in}, {out, l.rank});
+    const int r = l.for_linear(name).rank;
+    return lora(l, name, {r, in}, {out, r});
   }
   // The same with its lora_a and lora_b of these shapes: a routed expert stack's ("target.L3.moe.gate": a [rank, H]
   // the experts share and b [E, I, rank]; "moe.down": a [E, rank, I] and b [H, rank]).

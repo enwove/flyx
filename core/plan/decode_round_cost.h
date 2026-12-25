@@ -7,6 +7,12 @@
 //     share of the layer's routes is `share` is touched by a row with p = top_k * share / experts and by a round of R
 //     rows with 1 - (1 - p)^R, so only its distinct touched bytes are read (a skewed router reads far fewer distinct
 //     bytes than the uniform touch share a hand-rolled roofline assumes);
+//   * a layer whose rounds bring the experts they route to onto the device (DecodeRoundModel::cache_layers, the
+//     backend's expert cache) without heat or a prior: its routed experts read from device memory.  Uniform shares say
+//     nothing of which experts its slots come to hold, and priced on them its rounds read half their experts over the
+//     bus where the cache finds nine in ten on the device (NemoChonk Nano on an RTX 5090); a round priced above its
+//     cost is not chosen, so the clock never corrects it (RoundCosts), and one priced below is chosen and corrected in
+//     its first rounds;
 //   * cold experts where the placement put them: run on the CPU (ObjectLocation::host_compute) at the CPU/GPU split's
 //     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
 //     not their serial sum), read in place over PCIe from pinned RAM (price_cold_moe_ms: the faster of mapped reads
@@ -21,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
@@ -38,6 +45,28 @@ namespace flyx::plan {
 inline constexpr double kKvHostGatherCallbackMs = 0.005;
 inline constexpr double kExpertPageableLaunchMs = 0.015;
 
+// A manifest's routed-expert groups' shares of their layers' routes (the rounds' prices here, a prompt pass's on a
+// bound decode layout in the planner): measured heat where the layer has a signal, else the model's prior over the
+// layer's groups, else each group's count of the layer's experts.
+class ExpertGroupShares {
+ public:
+  ExpertGroupShares(const interfaces::ResourceManifest& manifest, const ExpertHeatTable* heat);
+  // The routed experts a layer's groups hold; 0 where the manifest has no group of it.
+  int total(int layer) const;
+  // Whether the model gives a routing prior over the layer's groups.
+  bool has_prior(int layer) const;
+  // Group o's share of its layer's routes.
+  double share(const interfaces::ResourceObject& o) const;
+
+ private:
+  struct Layer {
+    int total = 0;
+    double prior_sum = 0.0;  // 0: no prior
+  };
+  const ExpertHeatTable* heat_;
+  std::unordered_map<int, Layer> layers_;
+};
+
 struct DecodeRoundModel {
   const interfaces::ResourceManifest* manifest = nullptr;
   // The decode placement (UnifiedPlan::walk_plan / object_locations); null or short: every object on the device.
@@ -47,7 +76,18 @@ struct DecodeRoundModel {
   const ExpertHeatTable* heat = nullptr;     // null or no signal at a layer: the manifest's prior, else uniform
   const HardwareSpeeds* speeds = nullptr;    // must be valid()
   const std::vector<DenseCpuFit>* dense_cpu = nullptr;  // the MLPs the CPU can run (PlanRequest::dense_cpu_fits)
+  // Physical layers whose rounds replace their resident experts by the ones they route to (a live expert cache,
+  // PlanAllocator::expert_cache_live_layers; before a publish, those the solve gave it,
+  // UnifiedPlan::expert_cache_layers); null: none.
+  const std::vector<int>* cache_layers = nullptr;
+  // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k); a layer it
+  // states none for (or null) prices none of those experts.
+  const interfaces::ModuleNode* tree = nullptr;
 };
+
+// The experts one row routes to in a physical layer's MoE, as the model tree's MoE node of that layer states it (a
+// drafter's own expert layer's too: an MTP's); 0: no tree, or no such node.
+int tree_routed_top_k(const interfaces::ModuleNode* tree, int physical_layer);
 
 struct DecodeRoundPrice {
   double ms = 0.0;               // the round's time through the target's layers, embed and head
@@ -66,6 +106,13 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
 // rate, in place from pinned host memory at the rate a GEMV reads there (DenseRates::mapped_bytes_per_ms), copied over
 // the link from pageable memory or where streamed.  A sparse lookup part (DFlash2's selector codebooks) by what its
 // uses state a round reads of it.
+//
+// A drafter's own routed experts (an expert layer no layer step reads, which its draft round reads: an MTP's,
+// drafters::mtp_routed_experts) are read by each draft step, a MoE call of its own over the draft round step's rows
+// (one, an MTP's) routing to the layer's top_k as the model tree states it (tree_routed_top_k).  One step's reads are
+// priced as price_decode_round prices a layer's groups: each group's distinct touched bytes by its share of the routes
+// (measured heat, else the prior, else uniform), from device memory; those in pinned host memory read in place; a
+// pageable group copied whole, with its staging launch, in a step that hits it.
 struct DrafterReadPrice {
   double context_ms = 0.0;    // the parts the drafters' context step reads (ResourceObject::read_by_context): every
                               // round, a plain one too
@@ -73,7 +120,10 @@ struct DrafterReadPrice {
                               // (ResourceObject::context_may_wait)
   double draft_ms = 0.0;      // every part, as a drafter's draft step reads them (StepKind::drafter_round)
   double draft_hbm_ms = 0.0;  // ... from device memory
-  double bytes = 0.0;         // the drafters' weights in the manifest
+  double experts_ms = 0.0;    // one draft step's reads of a drafter's own routed experts, not in draft_ms (a round of
+                              // w sequential drafts reads them w times)
+  bool own_experts = false;   // a drafter's routed experts are an expert layer of their own (none of its parts)
+  double bytes = 0.0;         // the drafters' weights in the manifest, their own routed experts too
 };
 DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model);
 

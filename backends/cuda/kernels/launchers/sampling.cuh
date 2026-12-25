@@ -90,7 +90,7 @@ void child_logits(const float* logits, int ld, int from, int rows, const int* dr
 void prefill_done(DevParams* P, int n, const int* choice, int sample, flyx_round_result* ring, const DevGen* G,
                   Reply reply, cudaStream_t st);
 
-// Exact row-wise log_softmax + deterministic top-K extraction without modifying `logits` (ABI 144).
+// Exact row-wise log_softmax + deterministic top-K extraction without modifying `logits` (ABI 145).
 // When G != nullptr: returns immediately if !G->want_logprobs and reads top_k from G->top_logprobs.
 // When G == nullptr && target_ids != nullptr: skips rows where target_ids[r] < 0 (teacher-forcing scoring).
 void logprobs_rows(const float* logits, int ld, int V, int rows, const int32_t* target_ids, int top_k,

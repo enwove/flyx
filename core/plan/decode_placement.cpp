@@ -220,7 +220,8 @@ struct Buffers {
 };
 
 // The segments of G(k) = visits x (C(0) - C(k)): its upper concave hull over the bytes held, from (0, 0).
-void add_group_segments(const Group& g, int item, int rows, const Rates& r, Buffers& b, std::vector<Segment>& out) {
+void add_group_segments(const Group& g, int item, int rows, double draft_share, const Rates& r, Buffers& b,
+                        std::vector<Segment>& out) {
   cold_experts(g, rows, r, b.cold);
   const double all = b.cold[0].bytes;
   const double compute_ms = double(rows) * g.routes_per_row * g.flops_per_route / r.gemm_flops_per_ms;
@@ -233,7 +234,7 @@ void add_group_segments(const Group& g, int item, int rows, const Rates& r, Buff
   b.hull.assign(1, 0);
   const auto at = [&](int k) { return double(g.packed[size_t(k)]); };
   for (int k = 1; k <= n; ++k) {
-    b.gain.push_back(double(g.visits) * (none_held - visit_ms(b.cold[size_t(k)])));
+    b.gain.push_back((g.drafter ? draft_share : 1.0) * double(g.visits) * (none_held - visit_ms(b.cold[size_t(k)])));
     const std::vector<double>& gain = b.gain;
     if (!(gain[size_t(k)] > gain[size_t(b.hull.back())])) continue;
     while (b.hull.size() >= 2) {
@@ -262,7 +263,8 @@ void price_segments(PlacementIndex& index) {
   }
   Buffers buffers;
   for (size_t g = 0; g < index.groups.size(); ++g)
-    add_group_segments(index.groups[g], ~int(g), index.priced_rows, index.priced_rates, buffers, out);
+    add_group_segments(index.groups[g], ~int(g), index.priced_rows, index.priced_draft_share, index.priced_rates,
+                       buffers, out);
   std::stable_sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
     const bool na = std::isnan(a.density), nb = std::isnan(b.density);
     if (na != nb) return !na;
@@ -360,6 +362,7 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
       g.top_k = std::max(moe.top_k, 1);
       g.flops_per_route = std::max(moe.flops_per_route, 0.0);
       g.experts = std::move(layer_experts[layer]);
+      g.drafter = st.kind == interfaces::StepKind::drafter_round;
       // Until a step gives its shares the group keeps the order of the manifest's prior ones.
       double sum = 0.0;
       for (const Expert& e : g.experts) {
@@ -375,7 +378,9 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
       sort_experts(g);
       out.groups.push_back(std::move(g));
     }
-    ++out.groups[size_t(it->second)].visits;
+    Group& g = out.groups[size_t(it->second)];
+    ++g.visits;
+    g.drafter = g.drafter && st.kind == interfaces::StepKind::drafter_round;
   }
   for (const ResourceObject& o : m.objects)
     if (placed(o) && !routed_expert(o)) weight(o);
@@ -425,9 +430,12 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
     }
   }
   const Rates rates = round_rates(*step.speeds, rows, pageable_experts);
-  if (rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads) {
+  const double draft_share = std::clamp(step.draft_share, 0.0, 1.0);
+  if (rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads ||
+      draft_share != index.priced_draft_share) {
     index.priced_rates = rates;
     index.priced_rows = rows;
+    index.priced_draft_share = draft_share;
     index.priced_reads = std::move(reads);
     price_segments(index);
   }
@@ -445,6 +453,10 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
   }
   if (pageable_experts) {
     for (size_t g = 0; g < index.groups.size(); ++g) {
+      // At share 0 a drafter's own routed experts stay in host memory: a round that drafts stages the pageable ones it
+      // routes to, as a target layer's cold pageable experts are staged (in rounds no graph captures), and no target
+      // round waits on them.
+      if (index.groups[g].drafter && draft_share <= 0.0) continue;
       bool cold = false, read = false;
       for (size_t j = size_t(best.experts_held[g]); j < index.groups[g].experts.size(); ++j) {
         cold = cold || pageable(index.groups[g].experts[j].id);

@@ -243,9 +243,11 @@ bool holds_reply_marker(std::string_view name) {
 ojson call_section(const ojson& fn) {
   const std::string name = fn_name(fn);
   const std::string quoted = dump_safe(ojson(name));
+  // Tool arguments do not depend on key order; forcing declaration order stalls models that emit a later field first.
   return {{"type", "tag"},
           {"begin", "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":" + quoted + ",\"args\":"},
-          {"content", {{"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", "json"}}},
+          {"content",
+           {{"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", "json"}, {"any_order", true}}},
           {"end", "}<|end_message|>"}};
 }
 

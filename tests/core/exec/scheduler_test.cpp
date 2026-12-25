@@ -12,12 +12,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/exec/fused_batch_launch.h"
@@ -1231,6 +1234,400 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
+// Runtime OOM recovery and fail-closed circuit breaker (pure CPU mock backend):
+// 1. Transient rewind FLYX_ERR_OOM: request gets unavailable=true (503), failed + idle sessions are freed via
+//    seq_free, SnapshotStore RAM/spare buffers are released via host_free, device_failure() stays empty, and the
+//    next request succeeds and resets consecutive_oom_ (verified by a second transient OOM recovering again).
+// 2. Persistent OOM after reclaim: consecutive_oom_ >= 2 latches device_failure_ with the underlying error; queued
+//    and subsequent incoming requests fail immediately with unavailable=true (503).
+// 3. Rewind OOM followed by fresh seq_new_in OOM after reclaim also latches device_failure_.
+void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+
+  static std::atomic<int> oom_live_seqs{0}, oom_freed_seqs{0};
+  static std::atomic<uint64_t> oom_live_host_bytes{0};
+  static std::atomic<int> oom_host_frees{0};
+  static std::atomic<int> oom_rewind_fail_count{0};
+  static std::atomic<bool> oom_rewind_persist{false};
+  static std::atomic<bool> oom_prefill_persist{false};
+  static std::atomic<bool> oom_seq_new_persist{false};
+  static std::atomic<bool> oom_snap_load_persist{false};
+  static std::atomic<bool> oom_checkpoint_persist{false};
+  static std::atomic<bool> oom_slow_read{false};
+  static std::atomic<bool> oom_last_was_oom{false};
+  static std::mutex oom_gate_mu;
+  static std::condition_variable oom_gate_cv;
+  static bool oom_gate_armed = false, oom_gate_entered = false, oom_gate_release = false;
+  static bool oom_gate_once = false;
+  static std::mutex oom_alloc_mu;
+  static std::unordered_map<void*, uint64_t> oom_alloc_sizes;
+  constexpr const char* kRewindOomMsg = "cudaEventRecord(s->idle_ev, s->st): out of memory";
+
+  auto reset_mock = [&] {
+    oom_live_seqs = 0;
+    oom_freed_seqs = 0;
+    oom_live_host_bytes = 0;
+    oom_host_frees = 0;
+    oom_rewind_fail_count = 0;
+    oom_rewind_persist = false;
+    oom_prefill_persist = false;
+    oom_seq_new_persist = false;
+    oom_snap_load_persist = false;
+    oom_checkpoint_persist = false;
+    oom_slow_read = false;
+    oom_last_was_oom = false;
+    {
+      std::lock_guard<std::mutex> lock(oom_gate_mu);
+      oom_gate_armed = oom_gate_entered = oom_gate_release = oom_gate_once = false;
+    }
+    std::lock_guard<std::mutex> lock(oom_alloc_mu);
+    oom_alloc_sizes.clear();
+  };
+
+  auto mock = *cpu;
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
+    if (oom_seq_new_persist.load()) {
+      oom_last_was_oom = true;
+      *out = nullptr;
+      return FLYX_ERR_OOM;
+    }
+    oom_last_was_oom = false;
+    const int rc = cpu->seq_new_in(m, l, out);
+    if (rc == 0) ++oom_live_seqs;
+    return rc;
+  };
+  mock.seq_new = [](flyx_bmodel* m, int n, flyx_seq** out) {
+    oom_last_was_oom = false;
+    const int rc = cpu->seq_new(m, n, out);
+    if (rc == 0) ++oom_live_seqs;
+    return rc;
+  };
+  mock.seq_free = [](flyx_seq* s) {
+    --oom_live_seqs;
+    ++oom_freed_seqs;
+    cpu->seq_free(s);
+  };
+  mock.host_alloc = [](uint64_t bytes) -> void* {
+    void* p = new uint8_t[bytes];
+    {
+      std::lock_guard<std::mutex> lock(oom_alloc_mu);
+      oom_alloc_sizes[p] = bytes;
+    }
+    oom_live_host_bytes.fetch_add(bytes);
+    return p;
+  };
+  mock.host_free = [](void* p) {
+    uint64_t bytes = 0;
+    {
+      std::lock_guard<std::mutex> lock(oom_alloc_mu);
+      if (auto it = oom_alloc_sizes.find(p); it != oom_alloc_sizes.end()) {
+        bytes = it->second;
+        oom_alloc_sizes.erase(it);
+      }
+    }
+    oom_live_host_bytes.fetch_sub(bytes);
+    ++oom_host_frees;
+    delete[] static_cast<uint8_t*>(p);
+  };
+  mock.rewind = [](flyx_seq* s, int32_t pos, int32_t anchor) {
+    if (oom_rewind_persist.load()) {
+      oom_last_was_oom = true;
+      return FLYX_ERR_OOM;
+    }
+    int left = oom_rewind_fail_count.load();
+    while (left > 0 && !oom_rewind_fail_count.compare_exchange_weak(left, left - 1)) {}
+    if (left > 0) {
+      oom_last_was_oom = true;
+      return FLYX_ERR_OOM;
+    }
+    oom_last_was_oom = false;
+    return cpu->rewind(s, pos, anchor);
+  };
+  mock.snapshot_load = [](flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
+    if (oom_snap_load_persist.load()) {
+      oom_last_was_oom = true;
+      return FLYX_ERR_OOM;
+    }
+    oom_last_was_oom = false;
+    return cpu->snapshot_load(s, src, bytes, anchor);
+  };
+  mock.checkpoint = [](flyx_seq* s, int32_t slot) {
+    if (oom_checkpoint_persist.load()) {
+      oom_last_was_oom = true;
+      return FLYX_ERR_OOM;
+    }
+    oom_last_was_oom = false;
+    return cpu->checkpoint(s, slot);
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (oom_slow_read.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return cpu->read(s, r);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    {
+      std::unique_lock<std::mutex> lock(oom_gate_mu);
+      if (oom_gate_armed) {
+        if (oom_gate_once) oom_gate_armed = false;
+        oom_gate_entered = true;
+        oom_gate_cv.notify_all();
+        oom_gate_cv.wait_for(lock, std::chrono::seconds(10), [] { return oom_gate_release; });
+      }
+    }
+    if (oom_prefill_persist.load()) {
+      oom_last_was_oom = true;
+      return FLYX_ERR_OOM;
+    }
+    oom_last_was_oom = false;
+    return cpu->prefill_ex(p, s, in, g);
+  };
+  mock.last_error = [] { return oom_last_was_oom.load() ? kRewindOomMsg : cpu->last_error(); };
+
+  flyx_test_delegate(&mock);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  so.max_sessions = 2;
+  so.host_cache_bytes = 4 * SnapshotStore::kPieceBytes;
+
+  auto slots = [](const Scheduler& sched) {
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool ok = false;
+    sched.telemetry(&t, &d, &ok);
+    return t.sessions;
+  };
+
+  // 1. Transient rewind OOM: active reclaim + 503 + full recovery + consecutive_oom_ reset.
+  {
+    reset_mock();
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery transient load: " + err);
+    const std::string c1 = "First long conversation: " + words("apples and pears", 100);
+    const std::string c2 = "Second long conversation: " + words("rivers and lakes", 100);
+    const std::string c3 = "Third long conversation: " + words("stars and planets", 100);
+    auto r1 = send(sched, raw(sched, "c1", c1, 8));
+    r1->wait();
+    auto r2 = send(sched, raw(sched, "c2", c2, 8));
+    r2->wait();
+    auto r3 = send(sched, raw(sched, "c3", c3, 8));  // displaces c1 into SnapshotStore RAM
+    r3->wait();
+    const int freed_before = oom_freed_seqs.load();
+    const uint64_t store_bytes_before = oom_live_host_bytes.load();
+    check(r1->done && r2->done && r3->done && slots(sched).size() == 2 && oom_live_seqs.load() == 2 &&
+              store_bytes_before > 0,
+          "transient OOM setup: 2 resident sessions and non-empty SnapshotStore host RAM (" +
+              std::to_string(store_bytes_before) + " bytes)");
+
+    // Share >50% of c3's text so PrefixCache routes to c3's slot and Session::prepare() invokes api->rewind() ->
+    // FLYX_ERR_OOM. Fail twice: once in prepare(), once in reset_after_error()'s rewind(0, 0).
+    oom_rewind_fail_count = 2;
+    auto failed_req = send(
+        sched, raw(sched, "oom1", "Third long conversation: " + words("stars and planets", 70) + words("comets", 20), 6));
+    failed_req->wait();
+    check(!failed_req->done && failed_req->unavailable &&
+              failed_req->error.find("rewind:") != std::string::npos &&
+              failed_req->error.find("out of memory") != std::string::npos,
+          "transient rewind OOM reports unavailable=true (503) with rewind OOM error (" + failed_req->error + ")");
+    check(oom_freed_seqs.load() >= freed_before + 2 && oom_live_seqs.load() == 0 && slots(sched).empty(),
+          "transient rewind OOM discards failed and idle sessions via seq_free (live=" +
+              std::to_string(oom_live_seqs.load()) + ", freed=" + std::to_string(oom_freed_seqs.load() - freed_before) +
+              ")");
+    check(oom_live_host_bytes.load() == 0 && oom_host_frees.load() > 0,
+          "transient rewind OOM releases SnapshotStore RAM/spare via host_free (remaining=" +
+              std::to_string(oom_live_host_bytes.load()) + ")");
+    check(sched.device_failure().empty(), "single transient OOM does not latch device_failure");
+
+    // Next request starts fresh and succeeds cleanly, resetting consecutive_oom_ to 0.
+    oom_rewind_fail_count = 0;
+    auto recovered = send(sched, raw(sched, "recovered", c2, 8));
+    recovered->wait();
+    check(recovered->done && !recovered->text.empty() && sched.device_failure().empty(),
+          "request after transient OOM reclaim succeeds cleanly (" + recovered->error + ")");
+
+    // A second isolated transient OOM after a clean success also recovers without latching (proves reset to 0).
+    // Share >50% of c2's text so PrefixCache routes to the same resident session and triggers Session::prepare() rewind.
+    oom_rewind_fail_count = 2;
+    const std::string c2_diverge = "Second long conversation: " + words("rivers and lakes", 70) + words("glaciers", 20);
+    auto failed_again = send(sched, raw(sched, "oom2_isolated", c2_diverge, 6));
+    failed_again->wait();
+    oom_rewind_fail_count = 0;
+    auto recovered2 = send(sched, raw(sched, "recovered2", c3, 6));
+    recovered2->wait();
+    check(!failed_again->done && failed_again->unavailable &&
+              failed_again->error.find("rewind:") != std::string::npos && sched.device_failure().empty() &&
+              recovered2->done,
+          "clean success resets consecutive_oom_ so a later isolated transient OOM also recovers cleanly (" +
+              failed_again->error + "; " + recovered2->error + ")");
+  }
+
+  // 2. Persistent OOM across consecutive requests: latches device_failure_ and rejects queued + new jobs with 503.
+  {
+    reset_mock();
+    so.max_sessions = 1;  // single slot so Request 3 sits in queue_ while Request 2 runs
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery persistent load: " + err);
+    const std::string warm_prompt = "Warmup conversation: " + words("oak and pine", 40);
+    auto warm = send(sched, raw(sched, "warm", warm_prompt, 8));
+    warm->wait();
+    check(warm->done && sched.device_failure().empty(), "persistent OOM setup: warmup succeeded");
+
+    // Enable persistent OOM on rewind and prefill_ex (post-reclaim requests continue hitting OOM).
+    oom_rewind_persist = true;
+    oom_prefill_persist = true;
+    auto first_oom = send(sched, raw(sched, "persist1", "Warmup conversation: " + words("birch", 12), 6));
+    first_oom->wait();
+    check(!first_oom->done && first_oom->unavailable && sched.device_failure().empty() && oom_live_seqs.load() == 0,
+          "first OOM reclaims session and stays unlatched (" + first_oom->error + ")");
+
+    // Gate Request 2 inside prefill_ex so Request 3 is queued before Request 2 returns FLYX_ERR_OOM.
+    {
+      std::lock_guard<std::mutex> lock(oom_gate_mu);
+      oom_gate_armed = true;
+      oom_gate_entered = false;
+      oom_gate_release = false;
+    }
+    auto second_oom = send(sched, raw(sched, "persist2", "Fresh prompt after reclaim " + words("cedar", 10), 6));
+    {
+      std::unique_lock<std::mutex> lock(oom_gate_mu);
+      check(oom_gate_cv.wait_for(lock, std::chrono::seconds(10), [] { return oom_gate_entered; }),
+            "second OOM request reached backend prefill_ex");
+    }
+    auto queued_req = send(sched, raw(sched, "queued3", "Waiting in queue behind second OOM", 6));
+    {
+      std::lock_guard<std::mutex> lock(oom_gate_mu);
+      oom_gate_release = true;
+      oom_gate_armed = false;
+    }
+    oom_gate_cv.notify_all();
+    second_oom->wait();
+    queued_req->wait();
+    const std::string latched = sched.device_failure();
+    check(!second_oom->done && second_oom->unavailable && !latched.empty() &&
+              latched.find("out of memory") != std::string::npos,
+          "second consecutive OOM latches device_failure with underlying error (" + latched + ")");
+    check(!queued_req->done && queued_req->unavailable && queued_req->error == latched,
+          "queued request immediately fails with unavailable=true (503) and latched message (" + queued_req->error + ")");
+    int status = 0;
+    std::string sub_err;
+    auto after_latch = sched.submit(raw(sched, "after_latch", "Incoming after latch", 6), &sub_err, &status);
+    check(!after_latch && status == 503 && sub_err == latched,
+          "incoming submit after OOM latch immediately returns 503 with latched message (" + std::to_string(status) +
+              ": " + sub_err + ")");
+  }
+
+  // 3. Rewind OOM followed by fresh seq_new_in OOM after reclaim also latches device_failure_.
+  {
+    reset_mock();
+    so.max_sessions = 2;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery seq_new latch load: " + err);
+    auto warm = send(sched, raw(sched, "warm_sn", "Warmup seq_new: " + words("maple", 40), 8));
+    warm->wait();
+    oom_rewind_persist = true;
+    oom_seq_new_persist = true;
+    // Share >50% of warm_sn's text so PrefixCache routes to the same slot and hits rewind OOM first.
+    auto r1 = send(sched, raw(sched, "sn1", "Warmup seq_new: " + words("maple", 30) + words("willow", 12), 6));
+    r1->wait();
+    check(!r1->done && r1->unavailable && r1->error.find("rewind:") != std::string::npos &&
+              sched.device_failure().empty(),
+          "rewind OOM reclaims and leaves consecutive_oom_ at 1 (" + r1->error + ")");
+    auto r2 = send(sched, raw(sched, "sn2", "Fresh session refused after reclaim", 6));
+    r2->wait();
+    check(!r2->done && r2->unavailable && r2->error.find("no session:") != std::string::npos &&
+              !sched.device_failure().empty(),
+          "post-reclaim seq_new_in OOM trips circuit breaker and latches device_failure (" + sched.device_failure() +
+              ")");
+  }
+
+  // 4. SnapshotStore::load() -> Session::load_snapshot() propagates FLYX_ERR_OOM cleanly (not swallowed by rewind(0)).
+  {
+    reset_mock();
+    so.max_sessions = 2;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery snapshot_load load: " + err);
+    const std::string c1 = "Snap conversation one: " + words("alpha beta", 100);
+    const std::string c2 = "Snap conversation two: " + words("gamma delta", 100);
+    const std::string c3 = "Snap conversation three: " + words("epsilon zeta", 100);
+    auto r1 = send(sched, raw(sched, "snap_c1", c1, 8));
+    r1->wait();
+    auto r2 = send(sched, raw(sched, "snap_c2", c2, 8));
+    r2->wait();
+    auto r3 = send(sched, raw(sched, "snap_c3", c3, 8));  // parks c1 into SnapshotStore RAM
+    r3->wait();
+    check(r1->done && r2->done && r3->done && oom_live_host_bytes.load() > 0,
+          "snapshot_load OOM setup: c1 parked in SnapshotStore RAM");
+    oom_snap_load_persist = true;
+    auto r_snap_oom = send(sched, raw(sched, "snap_oom", c1 + " followup question", 6));
+    r_snap_oom->wait();
+    check(!r_snap_oom->done && r_snap_oom->unavailable &&
+              r_snap_oom->error.find("snapshot_load:") != std::string::npos &&
+              r_snap_oom->error.find("out of memory") != std::string::npos && sched.device_failure().empty() &&
+              oom_live_seqs.load() == 0 && oom_live_host_bytes.load() == 0,
+          "snapshot_load FLYX_ERR_OOM propagates through Session::load_snapshot as 503 with active reclaim (" +
+              r_snap_oom->error + ")");
+    oom_snap_load_persist = false;
+    auto r_after = send(sched, raw(sched, "snap_recovered", c2, 6));
+    r_after->wait();
+    check(r_after->done && sched.device_failure().empty(),
+          "request after snapshot_load OOM reclaim succeeds cleanly (" + r_after->error + ")");
+  }
+
+  // 5. Concurrent OOMs alongside a healthy active peer session do NOT permanently latch device_failure_.
+  {
+    reset_mock();
+    so.max_sessions = 2;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery active-peer load: " + err);
+    // Keep healthy_peer actively decoding in running_ while two concurrent requests fail in prefill_ex -> finish() ->
+    // handle_oom() (and one via seq_new_in -> start() -> handle_oom()).
+    oom_slow_read = true;
+    auto healthy = send(sched, raw(sched, "healthy_peer", "Active peer conversation: " + words("granite", 20), 600));
+    healthy->wait_started();
+    check(!healthy->job->finished(), "active-peer setup: healthy peer is actively decoding");
+    oom_prefill_persist = true;
+    auto p_oom1 = send(sched, raw(sched, "peer_oom1", "Concurrent request one: " + words("quartz", 20), 6));
+    p_oom1->wait();
+    auto p_oom2 = send(sched, raw(sched, "peer_oom2", "Concurrent request two: " + words("marble", 20), 6));
+    p_oom2->wait();
+    oom_prefill_persist = false;
+    const bool peer_still_running = !healthy->job->finished();
+    oom_slow_read = false;
+    check(peer_still_running && !p_oom1->done && p_oom1->unavailable && !p_oom2->done && p_oom2->unavailable &&
+              sched.device_failure().empty(),
+          "two concurrent prefill_ex OOMs while a healthy peer is active do NOT latch device_failure (" +
+              sched.device_failure() + ")");
+    healthy->wait();
+    check(healthy->done && sched.device_failure().empty(),
+          "healthy active peer finishes cleanly after concurrent OOMs (" + healthy->error + ")");
+    auto after_peer = send(sched, raw(sched, "after_peer", "Follow-up after peer finished", 6));
+    after_peer->wait();
+    check(after_peer->done && sched.device_failure().empty(),
+          "server stays healthy after concurrent peer OOMs (" + after_peer->error + ")");
+  }
+
+  // 6. prefill_only checkpoint_prompt_end() OOM propagates as unavailable=true (503) with active reclaim.
+  {
+    reset_mock();
+    so.max_sessions = 1;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "oom-recovery prefill_only checkpoint load: " + err);
+    oom_checkpoint_persist = true;
+    Request pre_req = raw(sched, "prefill_ckpt_oom", "Prefill only prompt: " + words("basalt", 20), 1);
+    pre_req.gen.prefill_only = true;
+    auto pre = send(sched, pre_req);
+    pre->wait();
+    oom_checkpoint_persist = false;
+    check(!pre->done && pre->unavailable && oom_live_seqs.load() == 0 && sched.device_failure().empty(),
+          "prefill_only checkpoint FLYX_ERR_OOM reports unavailable=true (503) and reclaims session (" + pre->error +
+              ")");
+  }
+
+  reset_mock();
+  flyx_test_delegate(nullptr);
+}
+
 // Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
@@ -1328,6 +1725,10 @@ int main(int argc, char** argv) {
   if (mode == "seq-refused") {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
+  }
+  if (mode == "oom-recovery") {
+    check_oom_recovery(argv[1], eo, so);
+    return flyx::test::finish("scheduler oom recovery");
   }
   if (mode == "made-ahead") {
     check_made_ahead(argv[1], eo, so);

@@ -1443,7 +1443,7 @@ __global__ void k_prefill_done(DevParams* P, int n, const int* choice, int sampl
   }
 }
 
-// ---- exact logprobs + deterministic top-K (ABI 144) --------------------------------------------------
+// ---- exact logprobs + deterministic top-K (ABI 145) --------------------------------------------------
 constexpr int kLogprobsThreads = 256;
 static_assert(sizeof(flyx_token_logprob) % sizeof(uint32_t) == 0,
               "flyx_token_logprob size must be a multiple of 4 bytes");

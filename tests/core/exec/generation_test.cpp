@@ -2028,7 +2028,8 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   g_pass_seq_limits_calls = 0;
 
   // Part 1: 40-token prompt with prefill_chunk=32 and seq_limits.max_rows=8: passes of more than a round's rows,
-  // [23, 17] (plan::first_long_pass), never [8, 8, 8, 8, 8], and no seq_limits call where no message cut is crossed.
+  // [23, 17] (plan::first_long_pass), never [8, 8, 8, 8, 8], and seq_limits asked once, when the prompt starts (the
+  // widest pass its workspace takes on a bound decode layout), never on every pass.
   std::vector<int32_t> prompt(40, 1);
   GenerateRequest rq;
   rq.prompt = prompt;
@@ -2039,8 +2040,8 @@ void test_pass_prefill_and_loan_geometry(const char* model, const flyx_backend_a
   check(rc == 0, "a 40-token prompt generates cleanly (err=" + err + ")");
   check(g_pass_prefill_rows == std::vector<int32_t>({23, 17}),
         "a prompt without a cut submits [23, 17], never capped by seq_limits.max_rows=8");
-  check(g_pass_seq_limits_calls == 0,
-        "a prompt without a cut never calls seq_limits on every pass");
+  check(g_pass_seq_limits_calls == 1,
+        "a prompt without a cut asks seq_limits once, when it starts, never on every pass");
 
   // Part 2: Cut inside pass with aligned backend (n=24, align=16, cut=16 ->
   // end/align*align == 16 == c): seq_limits governs only snapshot retention

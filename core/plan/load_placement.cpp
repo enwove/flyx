@@ -128,7 +128,7 @@ class ExpertOrder {
 };
 
 bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& index, const ExpertOrder& order,
-                             uint64_t pin_cap, uint64_t lbl_headroom, LoadPlacement& out) {
+                             PinnedCap pin_cap, uint64_t lbl_headroom, LoadPlacement& out) {
   const auto& m = index.manifest();
   std::vector<int> priority, protected_ids;
   for (const auto& o : m.objects) {
@@ -163,12 +163,12 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
     // objects (e.g., feature_tap) never coexist with LBL's own pinned objects inside reserve_lbl.
     const uint64_t need_pbp = result.host_peak_bytes;
     const uint64_t need_lbl = pinned_weight_bytes(m, trial) + std::max(result.stage_ring_bytes, reserve_lbl);
-    if (pin_cap > 0 && (need_pbp > pin_cap || need_lbl > pin_cap)) return false;
+    if (!pin_cap.holds(need_pbp) || !pin_cap.holds(need_lbl)) return false;
     best = std::move(trial);
     best_walk = std::move(result);
     return true;
   };
-  uint64_t active_lbl = (pin_cap > 0 && lbl_headroom > 0 && lbl_headroom < pin_cap) ? lbl_headroom : 0;
+  uint64_t active_lbl = (pin_cap.capped() && lbl_headroom > 0 && lbl_headroom < pin_cap.bytes()) ? lbl_headroom : 0;
   auto fits = [&](size_t keep) { return fits_with(keep, active_lbl); };
   size_t lo = 0, hi = priority.size();
   if (!fits(0)) {
@@ -195,7 +195,7 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
 }  // namespace
 
 HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const WalkPlan& walk, bool decode_known,
-                                      const std::unordered_set<uint64_t>& decode_off_gpu) {
+                                      const KeySet& decode_off_gpu) {
   HandLoadPlacement hand;
   hand.pull_ahead = walk.pull_ahead;
   hand.stage_ahead = walk.stage_ahead;
@@ -378,7 +378,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   }
 
   // 3. Size host tiers & dynamic dual-copy prefix D_dual = min(remaining pinned, remaining RAM, optional W_max cap).
-  const uint64_t pin_cap = in.budgets.pinned_bytes;
+  const PinnedCap pin_cap = in.budgets.pinned_cap();
   const uint64_t ram_cap = in.budgets.ram_bytes;
   if (in.explicit_pinned_mb == 0) {
     tag_dual_copy(out.pool_layout, 0);
@@ -399,16 +399,16 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     const HostHeadroom h = manifest_host_headroom(in, walk_opts);
     const uint64_t headroom = h.effective();
     uint64_t d_dual = UINT64_MAX;
-    if (pin_cap > 0) {
+    if (pin_cap.capped()) {
       const uint64_t need = host_only_bytes > UINT64_MAX - headroom ? UINT64_MAX : host_only_bytes + headroom;
-      d_dual = std::min(d_dual, pin_cap > need ? (pin_cap - need) : 0);
+      d_dual = std::min(d_dual, pin_cap.less(need).bytes());
     }
     if (ram_cap > 0) {
       const uint64_t need = host_only_bytes > UINT64_MAX - headroom ? UINT64_MAX : host_only_bytes + headroom;
       d_dual = std::min(d_dual, ram_cap > need ? (ram_cap - need) : 0);
     }
     if (in.dual_copy_cap_bytes > 0) d_dual = std::min(d_dual, in.dual_copy_cap_bytes);
-    if (pin_cap == 0 && ram_cap == 0 && in.dual_copy_cap_bytes == 0) d_dual = UINT64_MAX;
+    if (!pin_cap.capped() && ram_cap == 0 && in.dual_copy_cap_bytes == 0) d_dual = UINT64_MAX;
 
     tag_dual_copy(out.pool_layout, d_dual);
     std::vector<int> dual_assigned;
@@ -422,12 +422,13 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     }
 
     out.walk = walk(index, out.plan, walk_opts);
-    const uint64_t active_lbl = (pin_cap > 0 && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap) ? h.lbl_pinned : 0;
+    const uint64_t active_lbl =
+        (pin_cap.capped() && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap.bytes()) ? h.lbl_pinned : 0;
     auto pin_over = [&](const WalkPlan& wp, const WalkResult& wr) {
       if (!wr.valid) return true;
-      if (pin_cap == 0) return false;
+      if (!pin_cap.capped()) return false;
       const uint64_t lbl_need = pinned_weight_bytes(m, wp) + std::max(wr.stage_ring_bytes, active_lbl);
-      return wr.host_peak_bytes > pin_cap || lbl_need > pin_cap;
+      return !pin_cap.holds(wr.host_peak_bytes) || !pin_cap.holds(lbl_need);
     };
     auto host_over = [&](const WalkPlan& wp, const WalkResult& wr) {
       if (pin_over(wp, wr)) return true;
@@ -473,7 +474,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
       }
     }
-    if (pin_cap > 0 && pin_over(out.plan, out.walk)) {
+    if (pin_cap.capped() && pin_over(out.plan, out.walk)) {
       (void)spill_host_only_weights(in, index, order, pin_cap, active_lbl, out);
     }
   }
@@ -516,8 +517,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   return out;
 }
 
-void apply_load_ownership(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& dual_copy_keys,
-                          const std::unordered_set<uint64_t>& single_copy_keys, WalkPlan* walk_plan) {
+void apply_load_ownership(const ResourceManifest& manifest, const KeySet& dual_copy_keys,
+                          const KeySet& single_copy_keys, WalkPlan* walk_plan) {
   if (!walk_plan || (dual_copy_keys.empty() && single_copy_keys.empty())) return;
   const size_t N = manifest.objects.size();
   if (walk_plan->keep.size() != N) return;

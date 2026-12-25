@@ -828,7 +828,7 @@ bool ModelHost::work(const Want& w, std::string* err) {
   }
   const std::string name = !w.name.empty() ? w.name : f.name;
   auto sampling = std::make_shared<const apps::SamplingDefaults>(
-      apps::sampling_defaults(sched->model_header(), sampling_cli_, !f.lora.empty()));
+      apps::sampling_defaults(sched->model_header(), sampling_cli_));
   log_loaded(*sched, name, load_s);
   std::fprintf(stderr, "flyx-server: sampling_defaults %s\n", sampling->log_text().c_str());
   std::fflush(stderr);

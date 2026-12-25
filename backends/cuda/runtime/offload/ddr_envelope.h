@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <vector>
 
 namespace flyx::cuda {
@@ -16,4 +17,17 @@ struct DdrEnvelope {
 // The machine's envelope, measured once and kept in the profile folder: the CPU as `o` gives it (the core ledger's
 // brand and quota).
 DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose);
+
+// The most CPU threads reading host memory beside which the GPU's reads of it keep `keep` of their rate alone (the
+// first point), at every count measured up to them: how many threads a staging copy may take while the GPU's DMA reads
+// the staged bytes.  0 where the envelope does not say (fewer than two points, or no rate alone).
+inline int threads_beside_gpu_reads(const DdrEnvelope& e, double keep = 0.95) {
+  if (e.points.size() < 2 || !(e.points[0].gpu_read > 0)) return 0;
+  int threads = 0;
+  for (size_t i = 1; i < e.points.size(); ++i) {
+    if (!(e.points[i].gpu_read >= keep * e.points[0].gpu_read)) break;
+    threads = std::max(threads, e.points[i].cpu_threads);
+  }
+  return threads;
+}
 }  // namespace flyx::cuda

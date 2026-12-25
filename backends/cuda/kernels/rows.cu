@@ -435,7 +435,7 @@ __device__ __forceinline__ float lora_dot(const float* u, const bf16* b, int ran
 // them to the rows (y + its sum).
 template <int G>
 __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, const LoraGlu& lg,
-                                           int row, int i, int act, bool exact) {
+                                           int row, int i, int act, bool exact, float limit) {
   const float* r = gu + size_t(row) * ld;
   auto adapt = [&](float& g, float& u, int at) {
     if constexpr (G > 0) {
@@ -448,7 +448,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   if (i + 1 >= I) {
     float g = r[i], u = gated ? r[I + i] : 0.f;
     adapt(g, u, i);
-    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, gated ? eval_glu_act(act, exact, g, u) : relu2(g));
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i,
+              gated ? eval_glu_act(act, exact, g, u) : relu2(g, limit));
     return;
   }
   float g0, g1, u0, u1;
@@ -463,8 +464,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
   adapt(g0, u0, i);
   adapt(g1, u1, i + 1);
-  const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0);
-  const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1);
+  const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0, limit);
+  const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1, limit);
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
     o.also[size_t(row) * I + i] = a;
     o.also[size_t(row) * I + i + 1] = b;
@@ -491,15 +492,29 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
 // pair of values a thread a row.
 template <int G = 0, int RT = 1>
 __global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {},
-                         int act = FLYX_MOE_SWIGLU, bool exact = false) {
+                         int act = FLYX_MOE_SWIGLU, bool exact = false, float limit = 0.f) {
   pdl_trigger();
   const int i = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
   if (i >= I) return;
   for (int t = 0; t < RT; ++t) {
     const int row = int(blockIdx.x) * RT + t;
     if (row >= rows) break;
-    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act, exact);
+    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act, exact, limit);
   }
+}
+
+// swiglu_row's RELU2 values and rows (the same bits) for I % 4 == 0 and rows aligned in fours: up's rows of I values
+// (ungated), a thread four consecutive ones, the output form a constant.  grid (rows, fours / 128).
+template <NormStage STAGE>
+__global__ void __launch_bounds__(128) k_relu2_4(const float* u, int ld, int I, float limit, Out o, int ld_out) {
+  const int row = int(blockIdx.x), i = 4 * int(blockIdx.y * blockDim.x + threadIdx.x);
+  const bool active = i < I;
+  pdl_wait();
+  pdl_trigger();
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (active) v = *reinterpret_cast<const float4*>(u + size_t(row) * ld + i);
+  store_norm_vec4<STAGE>(o, row, ld_out, I, i, relu2(v.x, limit), relu2(v.y, limit), relu2(v.z, limit),
+                         relu2(v.w, limit), active);
 }
 
 // x = (x + rmsnorm(y) (offset + w)) * scale, scale null: 1 (Gemma's norms after attention and the MLP, its layer
@@ -985,12 +1000,19 @@ __global__ void k_scale_rows(float* x, int ld, int n, float s) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) r[i] = __fmul_rn(r[i], s);
 }
 
-__global__ void k_round_rows_bf16(float* x, int ld, int n, const float* y, int ldy) {
+// x (+ y, the sum not contracted), rounded to bf16 where BF16 (round_rows_bf16, add_rows_bf16), else kept in float32
+// (add_rows).  grid (column blocks, row blocks): a block's rows y, y + gridDim.y, ... (a pass's rows past 65,535).
+template <bool BF16>
+__global__ void k_add_rows(float* x, int ld, int n, const float* y, int ldy, int rows) {
   pdl_trigger();
-  float* r = x + size_t(blockIdx.y) * ld;
-  const float* a = y ? y + size_t(blockIdx.y) * ldy : nullptr;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-    r[i] = __bfloat162float(__float2bfloat16_rn(a ? __fadd_rn(r[i], a[i]) : r[i]));  // the sum not contracted
+  for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+    float* r = x + size_t(row) * ld;
+    const float* a = y ? y + size_t(row) * ldy : nullptr;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+      const float v = a ? __fadd_rn(r[i], a[i]) : r[i];
+      r[i] = BF16 ? __bfloat162float(__float2bfloat16_rn(v)) : v;
+    }
+  }
 }
 
 // ---- softcap_rows -------------------------------------------------------------------------
@@ -1171,9 +1193,35 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
   k_build_rows<<<1, 32, 0, st>>>(P, drafts, fill, tokens, rows);
 }
 
-void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act, bool exact) {
+namespace {
+// RELU2's rows by k_relu2_4 where they and o are aligned in fours (false: not taken, k_swiglu's), a programmatic
+// dependent of the kernel before where `dependent`.
+bool relu2_rows4(const float* u, int ld, int I, float limit, const Out& o, int ld_out, int rows, bool dependent,
+                 cudaStream_t st) {
+  const NormStage stage = norm_stage_of(o);
+  if (ld % 4 != 0 || !norm_aligned(u, 16) || !norm_out_aligned_vec4(o, stage, ld_out, I)) return false;
+  norm_stage_visit(stage, [&](auto s) {
+    launch_dependent_if(dependent, k_relu2_4<decltype(s)::value>, dim3(rows, ceil_div(I, 512)), dim3(128), 0, -1, st,
+                        u, ld, I, limit, o, ld_out);
+  });
+  return true;
+}
+}  // namespace
+
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act, bool exact,
+            float limit) {
+  if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, false, st))
+    return;
   k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows,
-                                                            LoraGlu{}, act, exact);
+                                                            LoraGlu{}, act, exact, limit);
+}
+
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, const Launch& L, int act, bool exact,
+            float limit) {
+  if (act == FLYX_MOE_RELU2 &&
+      relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, opts(L).pdl, L.st))
+    return;
+  swiglu(gu, ld, I, out, ld_out, rows, L.st, act, exact, limit);
 }
 
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -1265,28 +1313,35 @@ void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L) {
     launch_dependent(k_scale_rows, dim3(std::min(ceil_div(n, 256), 32), rows), dim3(256), L, x, ld, n, s);
 }
 
-// A row a block in grid.y, which holds 65,535: longer calls (a prompt pass's expert pairs, its rows times top_k) go
-// in parts of that many rows.  Each value is its own, so the parts change no bit.
+// A row a block in grid.y, which holds 65,535: longer calls (a prompt pass's expert pairs, its rows times top_k) take
+// the rows past it in strides of the grid (k_add_rows).  Each value is its own, so the stride changes no bit.
 constexpr int kRoundRowsGridY = 65535;
 
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {
-  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
-        x + size_t(r0) * ld, ld, n, nullptr, 0);
+  if (rows > 0 && n > 0)
+    k_add_rows<true><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, nullptr, 0, rows);
 }
 
 void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st) {
-  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
-        x + size_t(r0) * ld, ld, n, y + size_t(r0) * ldy, ldy);
+  if (rows > 0 && n > 0)
+    k_add_rows<true><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, y, ldy, rows);
+}
+
+void add_rows(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st) {
+  if (rows > 0 && n > 0)
+    k_add_rows<false><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, y, ldy, rows);
 }
 
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8, float* also,
-                  const LoraGlu& lora, int act, bool exact) {
+                  const LoraGlu& lora, int act, bool exact, float limit) {
   Out o = split_out(L, rows, I, q8);
   o.also = also;
   if (!lora.rank) {
-    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act, exact);
+    if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, o, I, rows, opts(L).pdl, L.st)) return;
+    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act, exact, limit);
     return;
   }
   if (act != FLYX_MOE_SWIGLU)
