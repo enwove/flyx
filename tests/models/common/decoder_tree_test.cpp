@@ -1485,6 +1485,39 @@ int main() {
             "a rank-4 adapter's workspace: a rank-8 one's, at " + std::to_string(rows) + " rows");
   }
 
+  // FLYX_GATE_SEPARATE with gate_lora-only vs full 4-input adapters: active-only adapter_sizing carve in dense
+  // weights and exact padded in_rank workspace sizing (gate_lora-only bills 1 active input linear; q+gate+k+v bills 4).
+  {
+    Model sep_plain, sep_gate, sep_all_in;
+    make(&sep_plain, 0, false);
+    make(&sep_gate, 0, false);
+    make(&sep_all_in, 0, false);
+    for (Model* m : {&sep_plain, &sep_gate, &sep_all_in}) {
+      auto& a = m->d.blocks[size_t(m->global_attn)].attn;
+      a.gate = FLYX_GATE_SEPARATE;
+      a.q = m->d.w({kHeads * kHd, H});
+      a.gate_w = m->d.w({kHeads * kHd, H});
+    }
+    auto& ga = sep_gate.d.blocks[size_t(sep_gate.global_attn)].attn;
+    ga.gate_lora = {sep_gate.d.w({4, H}), sep_gate.d.w({kHeads * kHd, 4}), 4, 2.0f};
+    auto& fa = sep_all_in.d.blocks[size_t(sep_all_in.global_attn)].attn;
+    fa.lora[FLYX_LIN_Q] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f};
+    fa.gate_lora = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f};
+    fa.lora[FLYX_LIN_K] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f};
+    fa.lora[FLYX_LIN_V] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f};
+    const ModuleNode tp = tree(sep_plain), tg = tree(sep_gate), tf = tree(sep_all_in);
+    const uint64_t plain_bytes = tp.children[1].children[1].children[0].weights.at(0).bytes;
+    const uint64_t gate_bytes = tg.children[1].children[1].children[0].weights.at(0).bytes;
+    const uint64_t expected_adapter = interfaces::adapter_sizing::block_bytes(sep_gate.d.view(), sep_gate.global_attn);
+    check(expected_adapter > 0 && gate_bytes == plain_bytes + expected_adapter,
+          "FLYX_GATE_SEPARATE gate_lora-only: dense weights bill active gate_lora adapter carve");
+    const uint64_t ws_plain = ws(tp.children[1].children[1].children[0], 64, true);
+    const uint64_t ws_gate = ws(tg.children[1].children[1].children[0], 64, true);
+    const uint64_t ws_all = ws(tf.children[1].children[1].children[0], 64, true);
+    check(ws_gate > ws_plain && ws_all > ws_gate,
+          "FLYX_GATE_SEPARATE: gate_lora-only widens workspace, and 4 active input linears widen it further");
+  }
+
   // gpt-oss's layers: sinks, a window, routed experts with biases.
   {
     Model oss, oss_dense;

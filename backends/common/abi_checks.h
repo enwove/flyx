@@ -357,7 +357,7 @@ inline const char* index_mode_rule(const flyx_attn_block& b) {
   if (b.sinks >= 0) return kDsaSinks;
   if (b.window != 0) return kDsaWindow;
   if (b.kv_shared) return kDsaKvShared;
-  if (any_adapter(b.lora, 4)) return kDsaAdapters;
+  if (any_adapter(b.lora, 4) || b.gate_lora.rank > 0) return kDsaAdapters;
   if (b.index_q_norm.w >= 0 || b.index_k_norm.w >= 0) return kDsaIndexNorms;
   return nullptr;
 }

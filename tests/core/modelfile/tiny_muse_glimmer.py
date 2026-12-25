@@ -173,6 +173,16 @@ def _kv16_attention():
     def attention(module, query, key, value, *args, **kwargs):
         if getattr(module, "kv16", False):
             key, value = key.to(torch.float16).to(key.dtype), value.to(torch.float16).to(value.dtype)
+        if getattr(module, "f64_softmax", False):
+            attention_mask = args[0] if args else kwargs.get("attention_mask")
+            scaling = kwargs.get("scaling", module.scaling)
+            ks = mm.repeat_kv(key, module.num_key_value_groups)
+            vs = mm.repeat_kv(value, module.num_key_value_groups)
+            w = torch.matmul(query, ks.transpose(2, 3)) * scaling
+            if attention_mask is not None:
+                w = w + attention_mask
+            w = torch.nn.functional.softmax(w, dim=-1, dtype=torch.float64)
+            return torch.matmul(w, vs).transpose(1, 2).contiguous(), w
         return eager(module, query, key, value, *args, **kwargs)
 
     attention.kv16_aware = True
@@ -322,8 +332,13 @@ def write(out: Path):
     """Skipped where the files are there, made from the same inputs (their stamp)."""
     stamp = out / "tiny_muse_glimmer.stamp"
     digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    names = ["tiny_muse_glimmer.gguf", "mmproj-tiny_muse_glimmer.gguf", "golden_muse_glimmer.json"] + \
-        [f"muse_glimmer_{h}x{w}.ppm" for h, w in IMAGES]
+    lora_dirs = ["peft_muse_full", "peft_muse_qk_sliding", "peft_muse_qk_nope", "peft_muse_gate_only",
+                 "peft_muse_head", "peft_muse_zero_b"]
+    names = ["tiny_muse_glimmer.gguf", "mmproj-tiny_muse_glimmer.gguf", "golden_muse_glimmer.json",
+             "golden_muse_glimmer_lora.json"] + \
+        [f"muse_glimmer_{h}x{w}.ppm" for h, w in IMAGES] + \
+        [f"{d}/adapter_config.json" for d in lora_dirs] + \
+        [f"{d}/adapter_model.safetensors" for d in lora_dirs]
     if stamp.exists() and stamp.read_text() == digest and all((out / n).exists() for n in names):
         return
     import torch
@@ -398,7 +413,250 @@ def write(out: Path):
                            "tokens": kept[0], "min_margin": kept[1]})
     (out / "golden_muse_glimmer.json").write_text(json.dumps({"eos": eos, "cases": cases, "images": images}),
                                                   encoding="utf-8")
+    write_lora_fixtures(out, model, cases[0]["prompt"], eos)
     stamp.write_text(digest)
+
+
+def _round_bf16_f32(a: np.ndarray) -> np.ndarray:
+    """Round float32 values to nearest-even bfloat16, stored back in float32 (exact bf16 values)."""
+    b = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    b = ((b + np.uint32(0x7FFF) + ((b >> np.uint32(16)) & np.uint32(1))) & np.uint32(0xFFFF0000)).astype(np.uint32)
+    return b.view(np.float32)
+
+
+def _write_peft_dir(out: Path, name: str, rank: int, alpha: float, tensors: dict[str, np.ndarray],
+                    targets: list[str]) -> None:
+    from safetensors.numpy import save_file
+    d = out / name
+    d.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(d / "adapter_model.safetensors"))
+    cfg = {
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "base_model_name_or_path": "tiny-muse-glimmer",
+        "r": rank,
+        "lora_alpha": alpha,
+        "use_rslora": False,
+        "target_modules": targets,
+        "bias": "none",
+    }
+    (d / "adapter_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def _model_with_lora(model, adapters: dict[str, tuple[np.ndarray, np.ndarray]], scale: float,
+                     wrong_unpermuted: bool = False):
+    """Copy `model` in float64 with exact float64 norms/RoPE/softmax (removing transformers' `.float()` casts whose
+    ~1e-7 rounding would flip bf16 input midpoints), GGUF float32 scalars, blocks_bf16 base-linear input rounding, and
+    exact float64 LoRA hooks on the named HF modules (matching cpu_ref --activations exact).  With
+    wrong_unpermuted=True, q_proj/k_proj LoRA B rows are passed through halves() to simulate adding unpermuted HF LoRA
+    onto GGUF interleaved base weights."""
+    import torch
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as mm
+
+    _kv16_attention()
+    m = copy.deepcopy(model)
+    # Match the float32 scalars written into GGUF (text_file) so float64 reference has zero scalar drift vs cpu_ref.
+    m.config.text_config.output_multiplier = float(np.float32(MULT))
+    m.config.text_config.final_logit_softcapping = float(np.float32(SOFTCAP))
+    eps_f32 = float(np.float32(EPS))
+    qk_f32 = float(np.float32(QK_SCALE))
+    for mod in m.modules():
+        if isinstance(mod, mm.MuseGlimmerTextAttention):
+            mod.qk_scale_factor = qk_f32
+            mod.qk_norm.eps = eps_f32
+            mod.f64_softmax = True
+        elif isinstance(mod, mm.MuseGlimmerRMSNorm):
+            if mod.eps == EPS:
+                mod.eps = eps_f32
+            def make_rmsnorm(nm):
+                def fwd(h):
+                    out = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + nm.eps)
+                    return out * nm.weight if nm.with_scale else out
+                return fwd
+            mod.forward = make_rmsnorm(mod)
+        elif isinstance(mod, mm.MuseGlimmerTextCenteredRMSNorm):
+            if mod.eps == EPS:
+                mod.eps = eps_f32
+            def make_centered(nm):
+                def fwd(h):
+                    out = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + nm.eps)
+                    return out * (1.0 + nm.weight)
+                return fwd
+            mod.forward = make_centered(mod)
+        elif isinstance(mod, mm.MuseGlimmerTextRotaryEmbedding):
+            inv = 1.0 / (float(np.float32(THETA)) ** (torch.arange(0, HD, 2, dtype=torch.float64) / HD))
+            def make_rope(inv_f64):
+                def fwd(x, position_ids):
+                    freqs = position_ids[..., None].to(torch.float64) * inv_f64.to(x.device)
+                    emb = torch.cat((freqs, freqs), dim=-1)
+                    return emb.cos().to(x.dtype), emb.sin().to(x.dtype)
+                return fwd
+            mod.forward = make_rope(inv)
+
+    for mod_name, mod in m.named_modules():
+        if type(mod).__name__ != "Linear":
+            continue
+        if not (mod_name == "lm_head" or mod_name.startswith("model.language_model.")):
+            continue
+        ab = adapters.get(mod_name)
+        a_t = b_t = None
+        if ab is not None:
+            a_np, b_np = ab
+            if wrong_unpermuted and mod_name.endswith(".self_attn.q_proj"):
+                b_np = halves(b_np, NH)
+            elif wrong_unpermuted and mod_name.endswith(".self_attn.k_proj"):
+                b_np = halves(b_np, NKV)
+            a_t = torch.from_numpy(np.ascontiguousarray(a_np, dtype=np.float64))
+            b_t = torch.from_numpy(np.ascontiguousarray(b_np, dtype=np.float64))
+
+        orig_fwd = mod.forward
+
+        def make_fwd(orig, at, bt, sc):
+            def fwd(x):
+                out = orig(x.to(torch.bfloat16).to(x.dtype))
+                if at is not None:
+                    u = (x @ at.T) * sc
+                    out = out + (u @ bt.T)
+                return out
+            return fwd
+
+        mod.forward = make_fwd(orig_fwd, a_t, b_t, float(scale))
+    return m
+
+
+def write_lora_fixtures(out: Path, model, base_prompt: list[int], eos: list[int]) -> None:
+    """Emit deterministic PEFT LoRA directories and exact float64 HF reference logits/tokens for tiny Muse Glimmer."""
+    import torch
+
+    # 24-token prompt (> WINDOW=8 and > FLYX_MAX_ROWS=16) so both sliding eviction and multi-chunk prefill run.
+    prompt = [int(base_prompt[i % len(base_prompt)]) for i in range(24)]
+    rank, alpha = 4, 16.0
+    scale = alpha / rank
+    rng = np.random.default_rng(20261223)
+
+    proj_dims = {
+        "self_attn.q_proj": (NH * HD, H),
+        "self_attn.gate_proj": (NH * HD, H),
+        "self_attn.k_proj": (NKV * HD, H),
+        "self_attn.v_proj": (NKV * HD, H),
+        "self_attn.o_proj": (H, NH * HD),
+        "mlp.gate_proj": (INTER, H),
+        "mlp.up_proj": (INTER, H),
+        "mlp.down_proj": (H, INTER),
+    }
+
+    def rand_ab(out_dim: int, in_dim: int, b_scale: float = 0.35, zero_b: bool = False,
+                asymmetric_heads: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        a = _round_bf16_f32(rng.normal(0.0, 0.5 / np.sqrt(in_dim), size=(rank, in_dim)))
+        if zero_b:
+            b = np.zeros((out_dim, rank), dtype=np.float32)
+        elif asymmetric_heads > 0:
+            # Put strong energy exclusively in the first half [0, HD/2) of each head and negative bias in [HD/2, HD),
+            # so misaligning split-half vs interleaved rows shifts Q.K and logits strongly.
+            b = np.zeros((out_dim, rank), dtype=np.float32)
+            half = HD // 2
+            for h in range(asymmetric_heads):
+                b[h * HD: h * HD + half] = rng.normal(0.6, 0.4, size=(half, rank)) * b_scale
+                b[h * HD + half: (h + 1) * HD] = rng.normal(-0.5, 0.2, size=(half, rank)) * b_scale
+            b = _round_bf16_f32(b)
+        else:
+            b = _round_bf16_f32(rng.normal(0.0, b_scale / np.sqrt(rank), size=(out_dim, rank)))
+        return a, b
+
+    def eval_ref(m):
+        with torch.no_grad():
+            ids = list(prompt)
+            logits0 = m(input_ids=torch.tensor([ids])).logits[0, -1].cpu().numpy().astype(np.float64)
+            toks = []
+            for _ in range(NEW_TOKENS):
+                lg = m(input_ids=torch.tensor([ids])).logits[0, -1]
+                t = int(torch.argmax(lg))
+                toks.append(t)
+                ids.append(t)
+                if t in eos:
+                    break
+            return logits0, toks
+
+    base_ref = _model_with_lora(model, {}, scale)
+    base_logits, base_tokens = eval_ref(base_ref)
+
+    lm_hf = "model.language_model."
+    peft_pfx = "base_model.model.model.language_model."
+
+    def build_and_save(dir_name: str, spec: list[tuple[int, str, dict]], include_head: bool = False,
+                       check_wrong: bool = False):
+        peft_tensors: dict[str, np.ndarray] = {}
+        hf_adapters: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        targets: set[str] = set()
+        for layer, proj, kw in spec:
+            o, i = proj_dims[proj]
+            a, b = rand_ab(o, i, **kw)
+            peft_tensors[f"{peft_pfx}layers.{layer}.{proj}.lora_A.weight"] = a
+            peft_tensors[f"{peft_pfx}layers.{layer}.{proj}.lora_B.weight"] = b
+            hf_adapters[f"{lm_hf}layers.{layer}.{proj}"] = (a, b)
+            targets.add(proj.split(".")[1])
+        if include_head:
+            a, b = rand_ab(VOCAB, H, b_scale=0.6)
+            peft_tensors["base_model.model.lm_head.lora_A.weight"] = a
+            peft_tensors["base_model.model.lm_head.lora_B.weight"] = b
+            hf_adapters["lm_head"] = (a, b)
+            targets.add("lm_head")
+        _write_peft_dir(out, dir_name, rank, alpha, peft_tensors, sorted(targets))
+        ref_m = _model_with_lora(model, hf_adapters, scale, wrong_unpermuted=False)
+        logits, tokens = eval_ref(ref_m)
+        entry = {"dir": dir_name, "logits": logits.tolist(), "tokens": tokens}
+        if check_wrong:
+            wrong_m = _model_with_lora(model, hf_adapters, scale, wrong_unpermuted=True)
+            wrong_logits, _ = eval_ref(wrong_m)
+            wrong_diff = float(np.max(np.abs(logits - wrong_logits)))
+            assert wrong_diff > 0.2, f"{dir_name}: weak RoPE permutation sensitivity ({wrong_diff})"
+            entry["wrong_logits"] = wrong_logits.tolist()
+            entry["wrong_max_diff"] = wrong_diff
+        return entry
+
+    all_projs = list(proj_dims.keys())
+    full = build_and_save("peft_muse_full", [(l, p, {}) for l in range(LAYERS) for p in all_projs])
+    qk_sliding = build_and_save(
+        "peft_muse_qk_sliding",
+        [(l, "self_attn.q_proj", {"b_scale": 1.2, "asymmetric_heads": NH}) for l in range(LAYERS) if SLIDING[l]] +
+        [(l, "self_attn.k_proj", {"b_scale": 1.2, "asymmetric_heads": NKV}) for l in range(LAYERS) if SLIDING[l]],
+        check_wrong=True,
+    )
+    qk_nope = build_and_save(
+        "peft_muse_qk_nope",
+        [(l, "self_attn.q_proj", {"b_scale": 1.5, "asymmetric_heads": NH}) for l in range(LAYERS) if not SLIDING[l]] +
+        [(l, "self_attn.k_proj", {"b_scale": 1.5, "asymmetric_heads": NKV}) for l in range(LAYERS) if not SLIDING[l]],
+        check_wrong=True,
+    )
+    gate_only = build_and_save(
+        "peft_muse_gate_only",
+        [(l, "self_attn.gate_proj", {"b_scale": 1.0}) for l in range(LAYERS)],
+    )
+    head = build_and_save(
+        "peft_muse_head",
+        [(LAYERS - 1, "self_attn.gate_proj", {"b_scale": 0.6})],
+        include_head=True,
+    )
+    zero_b = build_and_save(
+        "peft_muse_zero_b",
+        [(l, p, {"zero_b": True}) for l in range(LAYERS) for p in all_projs],
+    )
+    assert float(np.max(np.abs(np.array(zero_b["logits"]) - base_logits))) == 0.0, "zero_b must match base"
+
+    (out / "golden_muse_glimmer_lora.json").write_text(
+        json.dumps({
+            "prompt": prompt,
+            "base_logits": base_logits.tolist(),
+            "base_tokens": base_tokens,
+            "full": full,
+            "qk_sliding": qk_sliding,
+            "qk_nope": qk_nope,
+            "gate_only": gate_only,
+            "head": head,
+            "zero_b": zero_b,
+        }),
+        encoding="utf-8",
+    )
 
 
 def text_file(path: Path, tensors, special):

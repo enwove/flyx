@@ -127,7 +127,8 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
   int projector = -1;
-  for (int i : unclaimed) {  // a file beside the model that is no drafter of its: its vision projector, or refused
+  for (int i : unclaimed) {  // a file beside the model that is no drafter of its: a LoRA adapter, its vision projector, or refused
+    if (is_lora_companion(file, i)) continue;  // a PEFT adapter (--lora): find_lora
     const auto& h = file.header().at("companions").at(size_t(i));
     if (!vision::is_mmproj_header(h) || GgufMeta(h).text_or("vision.projector_type", "") != kProjector)
       return *err = "companion file " + std::to_string(i + 1) +
@@ -146,8 +147,11 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   drafters_reg_.validate_selected(file, drafters, target);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 
+  const CompanionLora peft = find_lora(
+      file, {"attn.q", "attn.gate", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down", "head"}, c.layers);
   Tables& T = tables_;
   const int H = c.hidden;
+  const int qw = c.n_heads * c.head_dim, kvw = c.n_kv * c.head_dim;
   const Tables::NameFn n(gguf_name);
   embed_ = T.embed_block(H, c.vocab, n);
   {  // the embedding's weightless RMSNorm, its weights ones
@@ -165,6 +169,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     hb.head.w = T.weight(n("target.lm_head"), {c.vocab, H});
     hb.head.softcap = float(c.softcap);
     hb.head.logit_scale = float(c.logit_scale);
+    if (peft) hb.head.lora = T.lora(peft, "target.head", c.vocab, H);
     head_ = T.block(hb);
   }
   for (int i = 0; i < c.layers; ++i) {
@@ -177,12 +182,25 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     a.rope_kind = FLYX_ROPE_INTERLEAVED;
     a.post_norm = true;
     const int attn = T.attn_block(p, a, n);
-    T.at(attn).attn.post_norm.eps = kPostNormEps;
+    flyx_attn_block& ab = T.at(attn).attn;
+    ab.post_norm.eps = kPostNormEps;
+    if (peft) {
+      ab.lora[FLYX_LIN_Q] = T.lora(peft, p + "attn.q", qw, H);
+      ab.gate_lora = T.lora(peft, p + "attn.gate", qw, H);
+      ab.lora[FLYX_LIN_K] = T.lora(peft, p + "attn.k", kvw, H);
+      ab.lora[FLYX_LIN_V] = T.lora(peft, p + "attn.v", kvw, H);
+      ab.lora[FLYX_LIN_O] = T.lora(peft, p + "attn.o", H, qw);
+    }
     layers_.push_back(attn);
     const int mlp = T.mlp_block(p, H, c.inter, 0.0, c.eps, n);
     flyx_mlp_block& f = T.at(mlp).mlp;
     f.has_post_norm = 1;
     f.post_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, kPostNormEps);
+    if (peft) {
+      f.lora[0] = T.lora(peft, p + "mlp.gate", c.inter, H);
+      f.lora[1] = T.lora(peft, p + "mlp.up", c.inter, H);
+      f.lora[2] = T.lora(peft, p + "mlp.down", H, c.inter);
+    }
     layers_.push_back(mlp);
   }
   target.embed = embed_;

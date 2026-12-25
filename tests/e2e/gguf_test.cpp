@@ -3070,6 +3070,273 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
   }
 }
 
+// Muse Glimmer PEFT LoRA (--lora, unmerged on GGUF Q8_0):
+// * Full 8-projection adapter across all 4 layers (sliding layers 0..2 + global NoPE layer 3) vs float64 HF ref.
+// * Dedicated RoPE permutation tests: sliding layers q/k AND global-NoPE-only layer 3 q/k match HF ref tightly and
+//   diverge strongly (> 0.05) from the wrongly-unpermuted reference.
+// * self_attn.gate_proj-only adapter (gate_lora standalone with q/k/v/o rank 0) and lm_head adapter vs float64 HF ref.
+// * Zero-lora_B (all 8 projections present with non-zero lora_A and all-zero lora_B): exact 0.0f bit-identical logits
+//   and identical greedy + seeded sampled tokens vs base without --lora, both plain and with DFlash2.
+// * Gate 2 (CUDA): fusion=0 vs fusion=1 bit-identical logits and greedy tokens.
+// * Gate 4 (cpu_ref + CUDA): DFlash2 drafter + LoRA reproduces plain greedy and seeded sampled tokens, and dual
+//   batched sessions match solo decode.
+// * Negative validation (cpu_ref + CUDA): gate_lora is refused on non-FLYX_GATE_SEPARATE attention blocks.
+void muse_glimmer_lora(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf";
+  const std::string draft_path = dir + "/tiny_muse_glimmer_draft.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer_lora.json");
+  if (!f) throw std::runtime_error("missing golden_muse_glimmer_lora.json in " + dir);
+  const json golden = json::parse(f);
+  const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+  const auto base_ref_logits = golden.at("base_logits").get<std::vector<float>>();
+
+  auto last_logits = [&](Engine& e, const std::vector<int32_t>& p, int chunk) {
+    Session s(&e);
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("muse_glimmer_lora Session::init: " + err);
+    GenerateRequest req;
+    req.prompt = p;
+    req.max_new_tokens = 1;
+    req.ignore_eos = true;
+    GenerateResult res;
+    if (generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      throw std::runtime_error("muse_glimmer_lora prefill: " + err);
+    const int last_pass = int((p.size() - 1) % size_t(chunk)) + 1;
+    const int row = backend == "cuda" ? 0 : last_pass - 1;
+    std::vector<float> z(size_t(e.model().desc().vocab));
+    if (e.api()->logits(s.seq(), row, z.data()) != 0)
+      throw std::runtime_error(std::string("muse_glimmer_lora logits: ") + e.api()->last_error());
+    return z;
+  };
+  auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double worst = 0.0;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+      worst = std::max(worst, double(std::fabs(double(a[i]) - double(b[i]))));
+    return worst;
+  };
+  auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.empty() || a.size() != b.size()) return 0.0;
+    double dot = 0.0, aa = 0.0, bb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double x = double(a[i]), y = double(b[i]);
+      dot += x * y;
+      aa += x * x;
+      bb += y * y;
+    }
+    return (aa > 0.0 && bb > 0.0) ? dot / (std::sqrt(aa) * std::sqrt(bb)) : 0.0;
+  };
+  auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+    return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+  };
+
+  // cpu_ref runs float64 and matches the float64 HF reference tightly. On CUDA, tiny_muse_glimmer's sharp attention
+  // (QK_SCALE ~= 3.87) with +-25 logits amplifies bf16/Q8_0/fp16-KV accumulation differences to ~0.08-0.27 (while a
+  // wrong RoPE permutation shifts logits by 3.2-15.6), so check both a 0.40 abs bound and >= 0.9995 cosine similarity.
+  const double logit_bound = backend == "cpu_ref" ? 1e-4 : 0.40;
+  const double cos_bound = 0.9995;
+
+  // 1-4. Full 8-projection, sliding q/k permutation, global-NoPE layer 3 q/k permutation, gate_proj-only, and lm_head.
+  struct Case {
+    const char* key;
+    const char* label;
+    bool check_wrong;
+  };
+  for (const Case& c : {Case{"full", "full 8-proj LoRA", false},
+                        Case{"qk_sliding", "sliding q/k RoPE permutation LoRA", true},
+                        Case{"qk_nope", "global-NoPE layer 3 q/k permutation LoRA", true},
+                        Case{"gate_only", "self_attn.gate_proj-only LoRA", false},
+                        Case{"head", "lm_head + gate_proj LoRA", false}}) {
+    const auto& entry = golden.at(c.key);
+    const std::string lora_dir = dir + "/" + entry.at("dir").get<std::string>();
+    const auto want_logits = entry.at("logits").get<std::vector<float>>();
+    const auto want_tokens = entry.at("tokens").get<std::vector<int32_t>>();
+    for (int chunk : {16, 64}) {
+      auto eng = engine(path, backend, {.prefill_chunk = chunk, .activations = "exact", .lora_file = lora_dir});
+      const auto got_logits = last_logits(*eng, prompt, chunk);
+      const double err_hf = max_abs_diff(got_logits, want_logits);
+      const double cos_hf = cosine_sim(got_logits, want_logits);
+      const double shift_base = max_abs_diff(got_logits, base_ref_logits);
+      std::printf("  muse_glimmer %s (%s, chunk=%d): max_abs_err=%.3g, cos=%.6f, shift_vs_base=%.3g\n", c.label,
+                  backend.c_str(), chunk, err_hf, cos_hf, shift_base);
+      check(err_hf <= logit_bound, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
+                                       "): logits match float64 HF ref within " + std::to_string(logit_bound) +
+                                       " (got " + std::to_string(err_hf) + ")");
+      check(cos_hf >= cos_bound, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
+                                     "): logit cosine similarity >= " + std::to_string(cos_bound) + " (got " +
+                                     std::to_string(cos_hf) + ")");
+      check(shift_base > 0.05, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
+                                   "): adapter shifts logits vs base (got " + std::to_string(shift_base) + ")");
+      if (c.check_wrong) {
+        const auto wrong_logits = entry.at("wrong_logits").get<std::vector<float>>();
+        const double diff_wrong = max_abs_diff(got_logits, wrong_logits);
+        std::printf("  muse_glimmer %s (%s, chunk=%d): diff_vs_unpermuted=%.3g\n", c.label, backend.c_str(), chunk,
+                    diff_wrong);
+        check(diff_wrong > 0.05, std::string("tiny muse_glimmer ") + c.label + " (chunk " + std::to_string(chunk) +
+                                     "): diverges from wrongly-unpermuted ref (> 0.05, got " +
+                                     std::to_string(diff_wrong) + ")");
+      }
+      if (chunk == 16) {
+        const auto got_tokens = tokens_of(*eng, prompt, int(want_tokens.size()));
+        if (backend == "cpu_ref") {
+          check(same_tokens(got_tokens, want_tokens),
+                std::string("tiny muse_glimmer ") + c.label + ": greedy tokens match float64 HF ref");
+        } else {
+          const int agree = forced_agreement(*eng, prompt, want_tokens);
+          check(agree >= int(want_tokens.size()) - 2,
+                std::string("tiny muse_glimmer ") + c.label + ": teacher-forced agreement " + std::to_string(agree) +
+                    "/" + std::to_string(want_tokens.size()) + " vs float64 HF ref");
+        }
+      }
+    }
+  }
+
+  // 5. Zero-lora_B (all 8 target projections present with valid non-zero lora_A and all-zero lora_B):
+  //    exact 0.0f bit-identical logits and identical greedy + seeded sampled tokens vs base without --lora,
+  //    both plain and with DFlash2 drafter.
+  {
+    const std::string zero_dir = dir + "/" + golden.at("zero_b").at("dir").get<std::string>();
+    for (const std::string& act : {std::string(""), std::string("exact")}) {
+      const std::string tag = act.empty() ? "default 8-bit" : "exact";
+      auto base_plain = engine(path, backend, {.prefill_chunk = 64, .activations = act});
+      auto zero_plain = engine(path, backend, {.prefill_chunk = 64, .activations = act, .lora_file = zero_dir});
+      const auto base_z = last_logits(*base_plain, prompt, 64);
+      const auto zero_z = last_logits(*zero_plain, prompt, 64);
+      double base_mag = 0.0;
+      for (float v : base_z) base_mag = std::max(base_mag, double(std::fabs(v)));
+      const double diff = max_abs_diff(base_z, zero_z);
+      std::printf("  muse_glimmer zero-lora_B (%s, %s): base_max_abs=%.3g, max_abs_diff=%.3g, bit_identical=%d\n",
+                  backend.c_str(), tag.c_str(), base_mag, diff, same_bits(base_z, zero_z) ? 1 : 0);
+      check(base_mag > 1.0 && diff == 0.0 && same_bits(base_z, zero_z),
+            "tiny muse_glimmer zero-lora_B (" + tag + "): logits are bit-identical to base without --lora (max diff " +
+                std::to_string(diff) + ")");
+      const auto base_greedy = tokens_of(*base_plain, prompt, 16);
+      const auto zero_greedy = tokens_of(*zero_plain, prompt, 16);
+      const auto base_seeded = tokens_of(*base_plain, prompt, 16, true);
+      const auto zero_seeded = tokens_of(*zero_plain, prompt, 16, true);
+      check(zero_greedy == base_greedy,
+            "tiny muse_glimmer zero-lora_B (" + tag + "): plain greedy tokens match base bit-for-bit");
+      check(zero_seeded == base_seeded,
+            "tiny muse_glimmer zero-lora_B (" + tag + "): plain seeded tokens match base bit-for-bit");
+      if (act.empty()) {
+        auto base_draft = engine(path, backend,
+                                 {.speculative = true, .prefill_chunk = 64, .drafter = "dflash2",
+                                  .drafter_files = {draft_path}});
+        auto zero_draft = engine(path, backend,
+                                 {.speculative = true, .prefill_chunk = 64, .drafter = "dflash2",
+                                  .drafter_files = {draft_path}, .lora_file = zero_dir});
+        std::vector<int32_t> base_dg, zero_dg;
+        int base_drafts = 0, zero_drafts = 0;
+        for (const auto& r : traced(*base_draft, prompt, 16, &base_dg)) base_drafts += r.n_drafts;
+        for (const auto& r : traced(*zero_draft, prompt, 16, &zero_dg)) zero_drafts += r.n_drafts;
+        check(zero_dg == base_greedy && base_dg == base_greedy && base_drafts > 0 && zero_drafts > 0,
+              "tiny muse_glimmer zero-lora_B + DFlash2: greedy tokens match base bit-for-bit (" +
+                  std::to_string(zero_drafts) + " drafts)");
+        check(tokens_of(*zero_draft, prompt, 16, true) == base_seeded,
+              "tiny muse_glimmer zero-lora_B + DFlash2: seeded tokens match base bit-for-bit");
+      }
+    }
+  }
+
+  // 6-7. Gate 2 (CUDA fusion=0 vs fusion=1) and Gate 4 (DFlash2 + LoRA, batched dual sessions).
+  {
+    const std::string full_dir = dir + "/" + golden.at("full").at("dir").get<std::string>();
+    const std::string gate_dir = dir + "/" + golden.at("gate_only").at("dir").get<std::string>();
+    auto plain = engine(path, backend, {.prefill_chunk = 64, .lora_file = full_dir});
+    auto drafted = engine(path, backend,
+                          {.speculative = true, .prefill_chunk = 64, .drafter = "dflash2",
+                           .drafter_files = {draft_path}, .lora_file = full_dir});
+    const auto want = tokens_of(*plain, prompt, 20);
+    const auto seeded = tokens_of(*plain, prompt, 20, true);
+    std::vector<int32_t> got;
+    int drafts = 0;
+    for (const auto& r : traced(*drafted, prompt, 20, &got)) drafts += r.n_drafts;
+    check(same_tokens(got, want) && drafts > 0,
+          "tiny muse_glimmer full LoRA + DFlash2: greedy matches plain (" + std::to_string(drafts) + " drafts)");
+    check(tokens_of(*drafted, prompt, 20, true) == seeded,
+          "tiny muse_glimmer full LoRA + DFlash2: seeded sampling matches plain");
+    two_sessions(*plain, *plain, prompt, "tiny muse_glimmer full LoRA");
+    if (backend != "cpu_ref") {
+      for (const auto& [label, ldir] : {std::pair{"full LoRA", full_dir}, std::pair{"gate_only LoRA", gate_dir}}) {
+        auto fused_e = engine(path, backend, {.prefill_chunk = 64, .lora_file = ldir});
+        auto unfused_e = engine(path, backend, {.prefill_chunk = 64, .options = "fusion=0", .lora_file = ldir});
+        const auto fz = last_logits(*fused_e, prompt, 64);
+        const auto uz = last_logits(*unfused_e, prompt, 64);
+        check(same_bits(fz, uz), std::string("tiny muse_glimmer ") + label + ": fusion=0 logits == fusion=1 bit-for-bit");
+        check(tokens_of(*unfused_e, prompt, 20) == tokens_of(*fused_e, prompt, 20),
+              std::string("tiny muse_glimmer ") + label + ": fusion=0 greedy tokens == fusion=1");
+      }
+    }
+  }
+
+  // 8. Negative validation: gate_lora rejected on non-FLYX_GATE_SEPARATE blocks (both cpu_ref and CUDA).
+  {
+    std::unique_ptr<os::DynLib> lib;
+    const flyx_backend_api* api = nullptr;
+    flyx_device_info dev{};
+    EngineOptions eo;
+    eo.backend = backend;
+    std::string berr;
+    if (open_backend(eo, &lib, &api, &dev, &berr)) {
+      constexpr int kH = 64, kNH = 2, kNKV = 1, kHD = 32, kR = 4;
+      for (int bad_gate : {int(FLYX_GATE_NONE), int(FLYX_GATE_AFTER_Q)}) {
+        std::vector<std::vector<float>> bufs;
+        std::vector<flyx_tensor_view> views;
+        std::vector<flyx_weight> weights;
+        auto add_t = [&](int64_t r, int64_t c = 0) {
+          bufs.emplace_back(size_t(r * (c ? c : 1)), 0.01f);
+          flyx_tensor_view v{};
+          v.name = "w";
+          v.dtype = FLYX_DT_F32;
+          v.ndim = c ? 2 : 1;
+          v.shape[0] = r;
+          v.shape[1] = c;
+          views.push_back(v);
+          return int(views.size()) - 1;
+        };
+        flyx_block blk{};
+        blk.kind = FLYX_BLOCK_ATTN;
+        auto& a = blk.attn;
+        a.hidden = kH, a.n_heads = kNH, a.n_kv = kNKV, a.head_dim = kHD, a.rot_dim = kHD;
+        a.gate = bad_gate;
+        a.theta = 10000.0;
+        a.norm = flyx_norm{add_t(kH), 0, 0.0, 1e-6};
+        a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+        const int q_rows = (bad_gate == FLYX_GATE_NONE ? 1 : 2) * kNH * kHD;
+        a.q = add_t(q_rows, kH);
+        a.k = add_t(kNKV * kHD, kH);
+        a.v = add_t(kNKV * kHD, kH);
+        a.o = add_t(kH, kNH * kHD);
+        a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = a.gate_w = -1;
+        a.kv = 0;
+        a.gate_lora = flyx_lora{add_t(kR, kH), add_t(kNH * kHD, kR), kR, 1.0f};
+        for (size_t i = 0; i < views.size(); ++i) {
+          views[i].data = bufs[i].data();
+          views[i].nbytes = bufs[i].size() * sizeof(float);
+          weights.push_back(flyx_weight{&views[i], nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+        }
+        flyx_state kv{};
+        kv.kind = FLYX_STATE_KV;
+        kv.layers = 1, kv.n_kv = kNKV, kv.head_dim = kHD;
+        flyx_model_desc desc{};
+        desc.hidden = kH, desc.vocab = 16;
+        desc.n_weights = int32_t(weights.size()), desc.weights = weights.data();
+        desc.n_states = 1, desc.states = &kv;
+        desc.n_blocks = 1, desc.blocks = &blk;
+        flyx_open_options opts{};
+        flyx_bmodel* bm = nullptr;
+        const int rc = api->open(&desc, &opts, &bm);
+        const std::string why = rc != 0 ? std::string(api->last_error()) : "(opened!)";
+        if (rc == 0 && bm) api->close(bm);
+        check(rc != 0 && why.find("FLYX_GATE_SEPARATE") != std::string::npos,
+              "tiny muse_glimmer negative (" + backend + ", gate=" + std::to_string(bad_gate) +
+                  "): gate_lora refused (" + why + ")");
+      }
+    } else {
+      check(false, "tiny muse_glimmer negative: open backend " + backend + ": " + berr);
+    }
+  }
+}
+
 // Muse Glimmer's projector (mmproj-tiny_muse_glimmer.gguf): each image's rows transformers' features (close on the
 // float64 backend, within the inputs' rounding elsewhere), and transformers' tokens after a prompt that holds them; in
 // a chat the image becomes <|image_start|>, a <|patch|> per row and <|image_end|>, the rows its encoding's.
@@ -3197,6 +3464,7 @@ int main(int argc, char** argv) {
             "tiny gemma4: --mmproj refused, as a projector (" + why + ")");
     }
     muse_glimmer(dir, backend);
+    muse_glimmer_lora(dir, backend);
     muse_glimmer_vision(dir, backend);
     gemma4_e(dir, backend);
     if (backend == "cuda") {

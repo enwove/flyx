@@ -303,7 +303,7 @@ inline const std::vector<RuleCase<LatentExperts>>& latent_experts_cases() {
          m.blocks[M::kWide].moe.mlp = M::kSwiglu;
        },
        "an MoE block's MLP beside its experts: not an MLP block of its width with its norm after down, or one with a "
-       "layer scalar or a per-layer stage",
+       "layer scalar, a per-layer stage or adapters",
        /*rules=*/false},
       // the side rows and the bias on the logits
       {"routed_from_side without a side writer before it", [](M& m) { m.blocks[M::kMoe].moe.routed_from_side = 1; },

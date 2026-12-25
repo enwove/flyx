@@ -853,7 +853,8 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
-    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (adapted(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+        (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
         (b.kind == FLYX_BLOCK_REL_ATTN && adapted(b.rel_attn.lora)) || (b.kind == FLYX_BLOCK_MOE && adapted(b.moe.lora)))
       return "adapters";
   }

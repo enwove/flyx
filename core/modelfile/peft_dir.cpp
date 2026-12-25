@@ -943,10 +943,11 @@ bool parse_name(const std::string& name, int* layer, std::string* linear, char* 
   if (name.size() > 256)
     return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
   static const std::map<std::string, std::string> linears = {
-      {"self_attn.q_proj", "attn.q"},        {"self_attn.k_proj", "attn.k"},       {"self_attn.v_proj", "attn.v"},
-      {"self_attn.o_proj", "attn.o"},        {"mlp.gate_proj", "mlp.gate"},        {"mlp.up_proj", "mlp.up"},
-      {"mlp.down_proj", "mlp.down"},         {"linear_attn.in_proj_qkv", "gdn.qkv"}, {"linear_attn.in_proj_z", "gdn.z"},
-      {"linear_attn.in_proj_b", "gdn.b"},    {"linear_attn.in_proj_a", "gdn.a"},   {"linear_attn.out_proj", "gdn.out"},
+      {"self_attn.q_proj", "attn.q"},        {"self_attn.gate_proj", "attn.gate"}, {"self_attn.k_proj", "attn.k"},
+      {"self_attn.v_proj", "attn.v"},        {"self_attn.o_proj", "attn.o"},       {"mlp.gate_proj", "mlp.gate"},
+      {"mlp.up_proj", "mlp.up"},             {"mlp.down_proj", "mlp.down"},        {"linear_attn.in_proj_qkv", "gdn.qkv"},
+      {"linear_attn.in_proj_z", "gdn.z"},    {"linear_attn.in_proj_b", "gdn.b"},   {"linear_attn.in_proj_a", "gdn.a"},
+      {"linear_attn.out_proj", "gdn.out"},
       // Inkling-2's relative attention (flyx_rel_attn_block) and routed experts (flyx_moe_block).
       {"attn.wq_du", "rel.q"},               {"attn.wk_dv", "rel.k"},              {"attn.wv_dv", "rel.v"},
       {"attn.wo_ud", "rel.o"},               {"attn.gate_attn", "rel.gate"},       {"attn.wr_du", "rel.rel"},

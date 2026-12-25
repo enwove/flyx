@@ -411,7 +411,7 @@ void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
                  int R, int ldu, const Launch& L);
 void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
-                  int ldu, const Launch& L);
+                  int ldu, const Launch& L, float* dst = nullptr);
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 // Gemma 4's E2B / E4B: every layer's input of its own into RowBufs::pli.
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);

@@ -68,7 +68,8 @@ bool runs_adapter(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if ((b.kind == FLYX_BLOCK_ATTN && any(b.attn.lora)) || (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (any(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+        (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
         (b.kind == FLYX_BLOCK_MLP && any(b.mlp.lora)) || (b.kind == FLYX_BLOCK_MOE && any(b.moe.lora)) ||
         (b.kind == FLYX_BLOCK_HEAD && b.head.lora.rank > 0))
       return true;

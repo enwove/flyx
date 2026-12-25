@@ -233,12 +233,9 @@ Adapters shape_adapters(const flyx_lora* l, int n) {
 
 namespace {
 
-// The inputs and outputs of an attention block's q, k, v, o and of an MLP block's gate, up, down.
-void attn_dims(const flyx_attn_block& b, int in[4], int out[4]) {
-  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim, qg = b.gate != FLYX_GATE_NONE ? 2 * q : q;
-  const int i[4] = {b.hidden, b.hidden, b.hidden, q}, o[4] = {qg, kv, kv, b.hidden};
-  std::copy(i, i + 4, in);
-  std::copy(o, o + 4, out);
+// The inputs, outputs and adapter list of an attention block: q, [gate if FLYX_GATE_SEPARATE], k, v, o.
+int attn_adapters_spec(const flyx_attn_block& b, flyx_lora l[5], int in[5], int out[5]) {
+  return interfaces::adapter_sizing::attn_loras(b, l, in, out);
 }
 // A gated delta net's qkv, z, b, a and out (its adapters': none beside updates > 1, abi_checks.h).
 void gdn_dims(const flyx_gdn_block& b, int in[5], int out[5]) {
@@ -536,11 +533,11 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     // interleaved: PLAIN's rotation of q's and k's rows uploaded in the halves order (q_rows and k_rows below)
     expect(b.rope_kind == FLYX_ROPE_PLAIN || b.rope_kind == FLYX_ROPE_INTERLEAVED, "unknown rotary kind");
     expect(b.rope_kind == FLYX_ROPE_PLAIN ||
-               (b.rot_dim >= 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
+               (b.rot_dim >= 0 && b.rot_dim <= b.head_dim && b.head_dim > 0 &&
+                (b.rot_dim > 0 ? b.rot_dim : b.head_dim) % 2 == 0 && b.mrope_section[0] == 0 &&
                 b.mrope_section[1] == 0 && b.mrope_section[2] == 0 && !a.yarn.active() && !b.v_from_k &&
-                !b.has_indexer && b.lora[FLYX_LIN_Q].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
-           "interleaved rotary over more dims than the head's, with 3D sections, YaRN, v from k, an indexer or "
-           "adapters on q and k");
+                !b.has_indexer),
+           "interleaved rotary over more dims than the head's, with 3D sections, YaRN, v from k or an indexer");
     rope_register(a.theta, a.rot, a.yarn);  // attn_prep's rotary factors, once
   }
   a.v_from_k = b.v_from_k != 0;
@@ -561,9 +558,11 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     return rows;
   };
   // Interleaved rotary: each head's dims of q and k in the halves order the kernels rotate (rope_halves_source), the
-  // gate's rows as stored.
-  const bool interleaved = b.rope_kind == FLYX_ROPE_INTERLEAVED && b.rot_dim > 0;
-  const auto halves = [hd = size_t(b.head_dim), rot = b.rot_dim](size_t r) {
+  // gate's rows as stored.  On NoPE layers (rot_dim == 0, e.g. Muse Glimmer global layers), llama.cpp still stores q
+  // and k interleaved across head_dim, so un-permute across head_dim to align with HF split-half LoRA rows.
+  const bool interleaved = b.rope_kind == FLYX_ROPE_INTERLEAVED;
+  const int perm_dim = b.rot_dim > 0 ? b.rot_dim : b.head_dim;
+  const auto halves = [hd = size_t(b.head_dim), rot = perm_dim](size_t r) {
     return r / hd * hd + size_t(flyx::ops::rope_halves_source(int(r % hd), rot));
   };
   WeightLoader::RowOrder q_rows = gate_rows(b.gate), k_rows;
@@ -575,14 +574,19 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     k_rows = halves;
   }
   const bool separate = b.gate == FLYX_GATE_SEPARATE;
-  expect(!separate || (b.gate_w >= 0 && !any_lora(b.lora, 4)),
-         "an attention block's gate weight of its own missing, or adapters beside it");
+  a.separate_gate = separate;
+  expect(b.gate_lora.rank >= 0, "an adapter of a negative rank");
+  expect(separate || b.gate_lora.rank == 0, "an attention block's gate_lora requires FLYX_GATE_SEPARATE");
+  expect(!separate || b.gate_w >= 0, "an attention block's gate weight of its own missing");
+  flyx_lora attn_l[5];
+  int attn_in[5], attn_out[5];
+  const int attn_n = attn_adapters_spec(b, attn_l, attn_in, attn_out);
   int rows = 0;
   expect(!a.v_from_k || (b.v < 0 && b.v_b < 0 && b.lora[FLYX_LIN_V].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
          "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
   a.kv_shared = b.kv_shared != 0;
   expect(!a.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !a.v_from_k && b.q_b < 0 &&
-                          !a.gate && b.sinks < 0 && !any_lora(b.lora, 4)),
+                          !a.gate && b.sinks < 0 && !any_lora(attn_l, attn_n)),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
   // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
   // q's rows (FLYX_GATE_SEPARATE: the layout FLYX_GATE_AFTER_Q gives the kernels)
@@ -598,8 +602,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.w_in = L.lin_stack_quant(in_ws, dq, &rows, in_rows);
   expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
   a.w_out = L.lin_quant(b.o, dq);
-  a.q_norm = interleaved ? head_norm_halves(L, b.q_norm, b.head_dim, b.rot_dim) : head_norm(L, b.q_norm);
-  a.k_norm = interleaved ? head_norm_halves(L, b.k_norm, b.head_dim, b.rot_dim) : head_norm(L, b.k_norm);
+  a.q_norm = interleaved ? head_norm_halves(L, b.q_norm, b.head_dim, perm_dim) : head_norm(L, b.q_norm);
+  a.k_norm = interleaved ? head_norm_halves(L, b.k_norm, b.head_dim, perm_dim) : head_norm(L, b.k_norm);
   a.kv = state_of(sm.kv, b.kv, "K/V");
   if (b.has_indexer) {
     expect(b.index_kv_heads == 1 && b.index_heads > 0 && b.group_size > 0 && b.token_budget >= b.group_size &&
@@ -670,14 +674,13 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.window = b.window;
   // a window's attention takes the per-head kernel, which reads binary16 caches
   if (b.window > 0) L.model()->states.kv[size_t(a.kv)].fmt = kv_storage::KvFormat::binary16;
-  int in[4], out[4];
-  attn_dims(b, in, out);
-  expect(!a.gate || b.lora[FLYX_LIN_Q].rank <= 0 || b.lora_gate == FLYX_GATE_AFTER_Q ||
+  const bool fused_gate = a.gate && !separate;
+  expect(!fused_gate || b.lora[FLYX_LIN_Q].rank <= 0 || b.lora_gate == FLYX_GATE_AFTER_Q ||
              b.lora_gate == FLYX_GATE_PER_HEAD,
          "an adapter on a gated attention's q whose gate rows' layout the block does not say");
   AdapterOrder order;
-  if (a.gate) order.b_rows = {gate_rows(b.lora_gate)};
-  a.lora = block_lora(L, b.lora, 4, in, out, carve, order);
+  if (fused_gate) order.b_rows = {gate_rows(b.lora_gate)};
+  a.lora = block_lora(L, attn_l, attn_n, attn_in, attn_out, carve, order);
   // An adapter's GEMM reads its input as the linear's bf16 or NVFP4 GEMM does (three bf16 parts, or prefill's bf16
   // rows); beside GGML block weights, whose kernels stage theirs in 8 bits or binary16 pairs, the generic producers'
   // float32 rows (regions/layers.cpp attn_layer).  Its q adapter covers the gate's rows too, uploaded as the weight's.
@@ -820,8 +823,8 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   // it too; RELU2's stages: relu2_mlp_rule)
   expect(!f.body_only || f.plain() || relu2,
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
-  expect(f.plain() || !any_lora(b.lora, 3),
-         "adapters on an MLP block of another activation, a post-norm or an out scale");
+  expect(f.takes_lora() || !any_lora(b.lora, 3),
+         "adapters on an MLP block of another activation, an out scale, a per-layer stage or a body");
   int in[3], out[3];
   mlp_dims(b, in, out);
   f.lora = block_lora(L, b.lora, 3, in, out, carve);
@@ -1329,12 +1332,13 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
            "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
            "controller, down biases or shared experts");
     // what mlp_body runs beside experts (its branch): an MLP block of this width with its norm after down, without a
-    // layer scalar or a per-layer stage
+    // layer scalar, a per-layer stage or adapters
     const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
     const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;
-    expect(g && g->hidden == b.hidden && g->has_post_norm && !g->has_out_scale && !g->has_per_layer,
+    expect(g && g->hidden == b.hidden && g->has_post_norm && !g->has_out_scale && !g->has_per_layer &&
+               !any_lora(g->lora, 3),
            "an MoE block's MLP beside its experts: not an MLP block of its width with its norm after down, or one "
-           "with a layer scalar or a per-layer stage");
+           "with a layer scalar, a per-layer stage or adapters");
     f.mlp = b.mlp;
     f.post_norm = norm(L, b.post_norm);
     f.out_norm = norm(L, b.out_norm);
@@ -2203,13 +2207,20 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         const flyx_attn_block& x = b.attn;
         const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
         AttnBlock a;
-        a.lora = shape_adapters(x.lora, 4);
+        expect(x.gate_lora.rank >= 0, "an adapter of a negative rank");
+        expect(x.gate == FLYX_GATE_SEPARATE || x.gate_lora.rank == 0,
+               "an attention block's gate_lora requires FLYX_GATE_SEPARATE");
+        flyx_lora attn_l[5];
+        int attn_in[5], attn_out[5];
+        const int attn_n = attn_adapters_spec(x, attn_l, attn_in, attn_out);
+        a.lora = shape_adapters(attn_l, attn_n);
         a.hidden = x.hidden;
         a.nh = x.n_heads;
         a.nkv = x.n_kv;
         a.hd = x.head_dim;
         a.rot = x.rot_dim;
         a.gate = x.gate != FLYX_GATE_NONE;
+        a.separate_gate = x.gate == FLYX_GATE_SEPARATE;
         a.body_only = x.body_only != 0;
         // as attention(): q alone where the block reads another's K/V, q|k where v is k's projection (n_in's rows)
         a.kv_shared = x.kv_shared != 0;
@@ -2884,8 +2895,8 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       break;
     case FLYX_BLOCK_ATTN: {
       // in the order attention() stacks them; interleaved q and k rows are read from the mapping in their upload's
-      // order (pack_rows), none of the core's reads
-      const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED && b.attn.rot_dim > 0;
+      // order (pack_rows), none of the core's reads (including rot_dim == 0 global NoPE layers)
+      const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED;
       if (!interleaved) q(b.attn.q);
       if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (!interleaved) q(b.attn.k);
@@ -3763,7 +3774,11 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
     const flyx_block& b = sd.blocks[i];
     std::vector<AdapterPiece> pieces;
     int in[kRelLoras], out[kRelLoras];
-    if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
+    if (b.kind == FLYX_BLOCK_ATTN) {
+      flyx_lora attn_l[5];
+      const int attn_n = attn_adapters_spec(b.attn, attn_l, in, out);
+      pieces = block_adapters(L, attn_l, attn_n, in, out);
+    }
     if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
     if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
     if (b.kind == FLYX_BLOCK_REL_ATTN)
