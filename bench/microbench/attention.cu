@@ -20,7 +20,8 @@ namespace {
 // streaming read of the same K/V bytes:
 //   cuda_bench attn [NH [SPLITS [CTX [NKV HD]]]]
 // NH query heads (16) over NKV KV heads (4) of HD (256), SPLITS the partials' slots (32; rounds run kRoundSplits).
-// CTX: only the short-context part, 1 row at that context (its last launch is the one a profiler takes).
+// CTX: only the short-context part, 1 row (FLYX_BENCH_ROWS=R: R rows) at that context (its last launch is the one a
+// profiler takes).
 void bench_attn(int argc, char** argv) {
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, splits = argc > 3 ? std::atoi(argv[3]) : 32;
   const int only_ctx = argc > 4 ? std::atoi(argv[4]) : 0;
@@ -101,13 +102,15 @@ void bench_attn(int argc, char** argv) {
   // Short contexts as decoding meets them: the cache comes from DRAM (a 96 MB
   // write before each layer evicts the 48 MB L2, as the weights do in a
   // round); us per layer = (write + attention) - write alone.  Rows 1 (plain
-  // decoding) and 4 (a verification round).
+  // decoding) and 4 (a verification round; FLYX_BENCH_ROWS=R: R, and with CTX the one run's rows, R a drafter's block).
+  const char* rows_asked = std::getenv("FLYX_BENCH_ROWS");
+  const int wide = rows_asked ? std::max(1, std::atoi(rows_asked)) : 4;
   const size_t flush_bytes = size_t(96) << 20;
   void* flush = mem.alloc<uint8_t>(flush_bytes);
-  float* q4 = mem.floats(size_t(4) * nh * hd, 29u, -1.f, 2.f);
-  float* out4 = mem.alloc<float>(size_t(4) * nh * hd);
-  float* part4 = mem.alloc<float>(attention_partial_floats(4, nh, hd, splits));
-  std::printf("short contexts (%s), cache from DRAM: us per layer, rows 1 | rows 4\n", kv_label);
+  float* q4 = mem.floats(size_t(wide) * nh * hd, 29u, -1.f, 2.f);
+  float* out4 = mem.alloc<float>(size_t(wide) * nh * hd);
+  float* part4 = mem.alloc<float>(attention_partial_floats(wide, nh, hd, splits));
+  std::printf("short contexts (%s), cache from DRAM: us per layer, rows 1 | rows %d\n", kv_label, wide);
   for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
@@ -127,14 +130,14 @@ void bench_attn(int argc, char** argv) {
       refs[i].fmt = kv_fmt;
     }
     DevParams hp{};
-    hp.position = ctx - 4;  // rows 4: the last row sees ctx keys
+    hp.position = ctx - wide;  // the wider rows' last row sees ctx keys
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     const double base = !flushes ? 0. : graph_us(st, [&] {
       for (int i = 0; i < layers; ++i) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
     }, 20) / layers;
     std::printf("  ctx %5d |", ctx);
-    for (int rows : {1, 4}) {
-      if (only_ctx && rows != 1) break;
+    for (int rows : {1, wide}) {
+      if (only_ctx && rows != (rows_asked ? wide : 1)) continue;
       const double t = graph_us(st, [&] {
         for (int i = 0; i < layers; ++i) {
           if (flushes) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
@@ -145,9 +148,10 @@ void bench_attn(int argc, char** argv) {
       std::printf(" %6.1f us", t - base);
     }
     std::printf("\n");
-    if (only_ctx) {  // the outputs' FNV-1a hash (rows 1 and 4 on the first layer's cache): builds compare their bits
+    if (only_ctx) {  // the outputs' FNV-1a hash (rows 1 and the wider rows on the first layer's cache): builds compare
+                     // their bits
       std::printf("  checksum");
-      for (int rows : {1, 4}) {
+      for (int rows : {1, wide}) {
         attention(q4, refs[0], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
                   BL(st), 0, window);
         std::printf(" rows %d %016llx", rows,
