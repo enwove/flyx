@@ -208,6 +208,16 @@ struct DdrContentionPoint {
   double cpu_read_bytes_per_ms = 0.0;
 };
 
+// The bytes of weights a CPU kernel reads per ms with `rows` rows.
+struct CpuWidthRate {
+  int rows = 0;
+  double bytes_per_ms = 0.0;
+  bool operator==(const CpuWidthRate&) const = default;
+};
+// flyx_plan_facts' dense_cpu_rows / dense_cpu_read: its widths with a rate, rows ascending from one; empty where it has
+// none that start at one row and ascend.
+std::vector<CpuWidthRate> dense_cpu_widths_of(const flyx_plan_facts& pf);
+
 // Measured hardware capabilities for one loaded device + host pair.
 class HardwareSpeeds final {
  public:
@@ -223,6 +233,11 @@ class HardwareSpeeds final {
   double dense_host_read_bytes_per_ms = 0.0;
   double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
   double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
+  // The dense MLP kernel the CPU runs, by round width (dense_cpu_widths_of); empty: unmeasured.
+  std::vector<CpuWidthRate> dense_cpu_widths;
+  // The bytes of an MLP's weights laid out for that kernel per ms when a layout puts it on the CPU
+  // (flyx_plan_facts::dense_cpu_repack); 0: none to lay out, or unmeasured.
+  double dense_cpu_repack_bytes_per_ms = 0.0;
   int cold_worker_threads = 0;
   double gather_overhead_ms = 0.0;          // Measured side-stream cold-expert gather fixed overhead (ms)
   double gather_save_per_cold_ms = 0.0;     // Measured side-stream gather saving per cold expert (ms)
@@ -356,6 +371,11 @@ class HardwareSpeeds final {
                                   double hot_ms);
   flyx_cold_split cold_split_costs(double expert_bytes, double route_flops, int hidden) const;
   double price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes, double cold_flops = 0.0) const;
+  // The CPU's time for `rows` rows through a dense MLP of `bytes` weights holding `flops_per_row` FLOPs a row, the
+  // rows' handoff and wake included: cpu_cold_bytes_per_ms's one-row time for its bytes, as many times longer as the
+  // kernel took at that width than at one row (dense_cpu_widths: linear in rows between two widths measured and past
+  // the widest along the last two), else price_host_compute_ms's roofline.
+  double price_dense_cpu_mlp_ms(uint64_t bytes, uint64_t row_handoff_bytes, int rows, double flops_per_row) const;
 
   // Multi-strategy cold-expert roofline comparing B1 (GPU mapped), B2 (GPU gather), A (CPU overlap), and
   // C (M4 DDR-contention hybrid split) for a layer visit at batch width `rows`.

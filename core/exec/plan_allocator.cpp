@@ -6,6 +6,7 @@
 #include <span>
 #include <utility>
 
+#include "core/plan/dense_offload.h"
 #include "core/plan/manifest_keys.h"
 
 namespace flyx::exec {
@@ -643,7 +644,7 @@ bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecut
   const interfaces::ManifestRequest mr = manifest_request(req, p);
   const CompileKey ckey = make_key(req, p, mr, /*carried_prefill_bytes=*/0);
   const uint64_t budget = device_limit(0, req.device_budget_ceiling_bytes);
-  const uint64_t limit = with_room(budget, decode_pool_fragment_bytes_);
+  const uint64_t limit = with_room(budget, decode_pool_fragment_bytes_ + p.lent_graph_bytes);
   uint64_t matched_layout_hash = 0;
   if (!matches_active(ckey, limit, &matched_layout_hash)) return false;
   ++fast_path_skips_;
@@ -687,8 +688,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // steady decode budget leaves that room out (Engine::prefill_budgets), so an expert swap that places incoming experts
   // in it, rather than moving the slots that stay, is still a layout that fits, and is neither refused below nor
   // repacked. The same room is added to the budget published to the backend, so the backend admits what the layout
-  // took.
-  const uint64_t room = p.phase == 1 ? decode_pool_fragment_bytes_ : 0;
+  // took.  So may the sessions' graph room the planner lent a decode layout whose rounds capture no graphs of it.
+  const uint64_t room = p.phase == 1 ? decode_pool_fragment_bytes_ + p.lent_graph_bytes : 0;
   const uint64_t limit = with_room(budget, room);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
@@ -802,13 +803,19 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                             p.walk_granule_bytes == wopt.held_granule_bytes &&
                             p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
                             p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
+    const std::vector<plan::DenseCpuFit> no_fits;
+    const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
       // A decode walk plan of its own (projected or re-walked) stages the groups it leaves pageable for the same
-      // rounds the planner priced; a prefill plan has none.
-      if (computed_wr.valid && p.phase == 1)
+      // rounds the planner priced, and holds its dense ring in place of the walk's arena share as the planner's walk
+      // does; a prefill plan has neither.
+      if (computed_wr.valid && p.phase == 1) {
         computed_wr.pageable_stage_bytes = plan::decode_pageable_stage_bytes(manifest, wp, p.pageable_stage_rounds);
+        computed_wr.held_peak_bytes =
+            plan::decode_ring_held_bytes(manifest, wp, computed_wr, fits, wopt.held_granule_bytes);
+      }
     }
     const plan::WalkResult& wr = reuse_walk ? p.walk_result : computed_wr;
     if (!wr.valid) {
@@ -830,13 +837,21 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
       arena_opt.decode_layout = &cur_decode_layout;
     }
-    plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
-    std::string arena_why;
-    if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
-      out.failure = PrepareFailure::rejected;
-      out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
-                  (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
-      return out;
+    plan::StreamArenaPlan arena_plan;
+    if (p.phase == 1) {
+      // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
+      // the ring's two slots, placed above its slots below, where a prompt's arena takes the same granules
+      // (prefill_arena_offset) while the decode is not bound.
+      arena_plan.arena_bytes = plan::decode_ring_bytes(manifest, wp, fits);
+    } else {
+      arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+      std::string arena_why;
+      if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+        out.failure = PrepareFailure::rejected;
+        out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
+                    (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
+        return out;
+      }
     }
 
     // Build core-owned PoolLayout for this pass's resident objects.
@@ -857,10 +872,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     plan::PoolLayout active_pool_layout;
-    const uint64_t prev_end = decode_slots_taken.end_bytes;  // the decode pool's end, or its last known slot's
-    const uint64_t floor_aligned = p.phase == 0
-        ? (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1)
-        : 0;
+    // The decode pool's end (its ring's where it has one), or its last known slot's.
+    const uint64_t prev_end = decode_slots_taken.end_bytes;
+    const uint64_t floor_aligned =
+        (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
     const uint64_t packed = round_up(floor_aligned + packable_sum);
     // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
     // Keeping old offsets spends *additional* pages on holes. Only the walk's spare granules can pay for
@@ -874,11 +889,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                                      : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
     uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
     if (p.phase == 1) {
-      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved.
-      active_pool_layout = cur_decode_layout.slots.empty()
-                               ? plan::build_pool_layout(manifest, lreq)
-                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, soft_ceil, hard_ceil);
+      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
+      // goes above the slots, inside both.
+      const auto below_ring = [&](uint64_t ceil) { return ceil - std::min(ceil, floor_aligned); };
+      active_pool_layout =
+          cur_decode_layout.slots.empty()
+              ? plan::build_pool_layout(manifest, lreq)
+              : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, below_ring(soft_ceil), below_ring(hard_ceil));
       if (active_pool_layout.valid) {
+        arena_plan.move_to((active_pool_layout.end_bytes + plan::kPoolSlotAlignment - 1) &
+                           ~(plan::kPoolSlotAlignment - 1));
         active_pool_layout.dual_copy_bytes = 0;
         active_pool_layout.dual_copy_boundary = 0;
         for (plan::PoolSlotLayout& s : active_pool_layout.slots) {
@@ -973,7 +993,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
         pool->slots.push_back(
             {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
-      pool->end_bytes = active_pool_layout.end_bytes;
+      pool->end_bytes = std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes);
       pool->seal();
       compiled.decode_pool = std::move(pool);
     }
@@ -1321,6 +1341,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   active_weights_ = std::move(next_weights);
   ++epoch_;
   guard.committed = true;
+  if (p.phase == 1 && on_decode_bound_) on_decode_bound_(cplan.round_graphs, p.lent_graph_bytes);
   out.out_active_classes_mask = out_mask;
   out.ok = true;
   return out;

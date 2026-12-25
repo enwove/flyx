@@ -3,13 +3,16 @@
 // linear cache's object declares at least its positions' slots, a ring's exactly, each of K and V on its own, whatever
 // VA the granule rounding reserves past the declaration.  An OWNER session's planes (ABI 113) in its own layout instead:
 // its own slots whatever the record declares, bound when the key's VA holds them, used only under a record that lays
-// them out the same (kv_plane_live), and that layout is the one the walk gives every manifest of its requests.  No GPU.
+// them out the same (kv_plane_live), and that layout is the one the walk gives every manifest of its requests.  And the
+// spans a cache's positions take of a plane (kv_plane_spans), each of a stacked cache's layers among them.  No GPU.
 #include "backends/cuda/runtime/paged/kv_plane_fit.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <memory>
 
@@ -341,6 +344,26 @@ void owner_degenerate() {
   check(!no_v.bound && no_v.part == 0 && has(no_v.need, "V plane"), "own: a K without a V refused");
 }
 
+// The spans a cache's first positions take of one plane object (kv_plane_spans): each stacked cache's rows from its
+// layer's start (a drafter's layers, a layer's bytes apart), then an fp8 cache's scales from its scale plane.
+void plane_spans() {
+  using Spans = std::vector<std::pair<size_t, size_t>>;
+  constexpr size_t kRow = 256, kSlots = 100, kUsed = 10;
+  Spans out{{1, 1}};
+  kv_plane_spans(3, kSlots * kRow, kUsed, kRow, 0, 0, out);
+  check(out == Spans{{0, kUsed * kRow}, {kSlots * kRow, kUsed * kRow}, {2 * kSlots * kRow, kUsed * kRow}},
+        "spans: each of three stacked caches' first positions, a layer apart");
+  kv_plane_spans(1, kSlots * kFp8.plane_row, kUsed, kFp8.plane_row, kSlots * kFp8.plane_row, kFp8.scale_row, out);
+  check(out == Spans{{0, kUsed * kFp8.plane_row}, {kSlots * kFp8.plane_row, kUsed * kFp8.scale_row}},
+        "spans: an fp8 cache's data, then its scales from the scale plane's start");
+  kv_plane_spans(2, kSlots * kRow, kUsed, kRow, 0, kFp8.scale_row, out);
+  check(out.size() == 2, "spans: no scale plane without its offset");
+  kv_plane_spans(2, kSlots * kRow, 0, kRow, 0, 0, out);
+  check(out.empty(), "spans: none for no position");
+  kv_plane_spans(2, kSlots * kRow, kUsed, 0, 0, 0, out);
+  check(out.empty(), "spans: none for a row of no bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -355,5 +378,6 @@ int main() {
   owner_ring();
   live_table();
   owner_degenerate();
+  plane_spans();
   return flyx::test::finish("kv_plane_fit_test");
 }

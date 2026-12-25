@@ -23,8 +23,7 @@ enum class DenseCpuMlpLayout { in_place, panels };
 DenseCpuMlpLayout dense_cpu_mlp_layout(Q4KPanelIsa isa);
 
 // One dense MLP layer's raw block_q4_K rows (row r of a [rows, cols] matrix at r * (cols / 256) * 144 bytes), the
-// bytes the GPU streams or reads in place, and with DenseCpuMlpLayout::panels their 16-row panels.  Moved, not copied:
-// a copied Q4KPanelMatrix points into its source's storage.
+// bytes the GPU streams or reads in place, and with DenseCpuMlpLayout::panels their 16-row panels.
 struct DenseCpuMlpLayer {
   int hidden = 0;
   int inter = 0;
@@ -87,8 +86,10 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
                        DenseCpuMlpScratch& scratch, ColdPool* pool = nullptr,
                        Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
-// End-to-end cold-DRAM calibration of dense_cpu_mlp_run() (M=1 streaming BW and M=8 effective GFLOP/s including
-// Q8 quantization, gate|up, bit-exact SwiGLU, down, and pool synchronization).
+// End-to-end cold-DRAM calibration of dense_cpu_mlp_run() (Q8 quantization, gate|up, bit-exact SwiGLU, down and pool
+// synchronization) at the round widths kDenseCpuMlpWidths: the weights read per second at each, M=1's streaming BW,
+// and the widest's effective GFLOP/s; and the rate dense_cpu_mlp_layer lays a layer's weights out at.
+inline constexpr int kDenseCpuMlpWidths[Q4KPanelRates::kWidths] = {1, 8, 16, 32};
 Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                           size_t stream_bytes = size_t(256) << 20);
 

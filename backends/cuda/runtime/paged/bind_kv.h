@@ -98,6 +98,13 @@ struct PagedKvPlanes {
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
                               size_t scale_row, bool ring, bool own_layout = false, uint64_t session_id = 0);
 
+// A drafter cache's K and V plane objects (FLYX_RES_OWNER_DRAFTER, owner index its drafter ordinal `drafter`, parts
+// core/interfaces/drafter_kv.h drafter_kv_part), bound in an OWNER session's own layout: `slots` its layers' positions
+// all together (layers x positions, layer l's from slot l x positions), binary16, no scale plane.  Unbound where the
+// manifest declares none; throws where their VA cannot hold the cache (kv_plane_fit.h fit_kv_planes_own).
+PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row,
+                                      uint64_t session_id);
+
 struct PagedKvDraft {
   int id = -1;
   int words = 0;
@@ -128,6 +135,10 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
 // arena offset during streamed prefill, fixed VA when resident). Called from PagedPassScope::begin_step.  An OWNER
 // session's own-layout planes (and an activated copy) throw when the live record lays them out otherwise.
 void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit);
+
+// The same for the drafter caches bound to their drafter's planes (KvBuf::paged_drafter): called from
+// PagedPassScope::begin_step at a drafter's context and round steps.
+void rebind_step_drafter_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
 
 // Restore every paged K/V and ShortConv pointer on `s` back to its resident/fixed VA in ObjectTable at pass exit
 // (for decode, checkpoints, reset, and direct calibration).

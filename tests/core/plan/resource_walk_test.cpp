@@ -561,7 +561,7 @@ void reload_pull_never_crosses_previous_run() {
   for (int pa : {2, 3}) {  // pull_ahead == gap and > gap both cross the previous run's last step (0)
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -582,7 +582,7 @@ void reload_pull_never_crosses_previous_run() {
   {  // pull_ahead 1 < gap 2: the re-pull at step 1 is after the write-back at step 0, so runs stay separate
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -601,7 +601,7 @@ void reload_pull_never_crosses_previous_run() {
   for (int sa : {0, 2}) {
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -689,7 +689,7 @@ void reload_pull_never_crosses_previous_run() {
   {  // Three recurrent runs at steps 0, 2, 4 with pull_ahead 3: both re-pulls cross, so all merge into one
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     m.steps.push_back(step("s0", 0, {rw512(o)}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {rw512(o)}));
@@ -738,7 +738,7 @@ void reload_pull_never_crosses_previous_run() {
      // pull and release keep their schedule; an unrelated object's pull is likewise untouched by the merge.
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 1024, 2, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.objects[size_t(o)].prior_host_valid = {{0, 512}};
     const int w = add(m, "other", ObjectKind::dense_weights, OwnerKind::layer, 7, 256);
     m.steps.push_back(step("s0", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}}));
     m.steps.push_back(step("s1", 0, {{o, 1, 512, Access::read, 0, 0, 512, 0}}));
@@ -861,7 +861,7 @@ void reload_pull_never_crosses_previous_run() {
      // [256,768) back once after step 4.
     ResourceManifest m;
     const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 768, 1, true);
-    m.objects[size_t(o)].prior_host_valid_bytes = 256;
+    m.objects[size_t(o)].prior_host_valid = {{0, 256}};
     m.steps.push_back(step("s0", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
     m.steps.push_back(step("gap", 0, {}));
     m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 512, 512}}));
@@ -890,7 +890,7 @@ void deep_depths_stay_defined() {
   const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 200);
   const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 3, 200);
   const int st = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
-  m.objects[size_t(st)].prior_host_valid_bytes = 512;
+  m.objects[size_t(st)].prior_host_valid = {{0, 512}};
   const StepUse rw{st, 0, 512, Access::read_write, 512, 0, 0, 0};
   m.steps.push_back(step("s0", 0, {{w0, 0, 200, Access::read}, rw}));
   m.steps.push_back(step("s1", 0, {}));
@@ -1945,7 +1945,7 @@ int main() {
     // slots and writes slots 0..43. Neither plane's untouched middle is a write.
     ResourceManifest m;
     const int kv = add(m, "ring", ObjectKind::kv_exact, OwnerKind::visit, 0, 9216, 1, true);
-    m.objects[size_t(kv)].prior_host_valid_bytes = 9216;
+    m.objects[size_t(kv)].prior_host_valid = {{0, 9216}};
     m.steps.push_back(step("wrap", 0,
                            {{kv, 0, 448, Access::read, 0, 0, 7744, 0},
                             {kv, 0, 2816, Access::read_write, 2816, 0, 0, 0},
@@ -2053,7 +2053,9 @@ int main() {
     check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
           "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
 
-    // The same manifest as a prefill: every object is paged, in both the walk and the sim.
+    // The same manifest as a prefill: the rows and the tap are paged, in both the walk and the sim; the state the
+    // session holds (the model's drafter K/V and state) is no piece of it whatever its Keep, and its flat plan lends it
+    // with nothing to lend.
     plan::WalkOptions popt = opt;
     popt.exclude_decode_lent_rows = false;
     popt.include_workspace_in_arena = true;  // as flatten packs a prefill's workspace
@@ -2062,13 +2064,48 @@ int main() {
     const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);
     check(pwr.valid && pwr.held_peak_bytes > wr.held_peak_bytes &&
               test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, g) == pwr.held_peak_bytes,
-          "a prefill plan holds the drafter K/V, state, rows and tap and still matches its sim");
+          "a prefill plan holds the rows and tap and still matches its sim");
+    plan::WalkPlan wp_streamed = wp;
+    wp_streamed.keep[size_t(dkv)] = plan::Keep::streamed;
+    wp_streamed.keep[size_t(mst)] = plan::Keep::streamed;
+    const auto swr = plan::walk(m, wp_streamed, popt);
+    const auto sflat = plan::flatten_resource_plan(m, swr, req, 1ull << 20, nullptr, &wp_streamed);
+    const auto no_piece = [&](const plan::WalkResult& w) {
+      bool none = true;
+      const auto scan = [&](const std::vector<plan::Piece>& ps) {
+        for (const auto& p : ps) none = none && p.object != dkv && p.object != mst;
+      };
+      scan(w.pull_before_first);
+      for (const auto& sw : w.steps) {
+        scan(sw.pull_for_next);
+        scan(sw.allocate);
+        scan(sw.release);
+        scan(sw.write_back);
+      }
+      for (const auto& p : w.resident_spans) none = none && p.object != dkv && p.object != mst;
+      return none;
+    };
+    check(swr.valid && no_piece(pwr) && no_piece(swr) && swr.held_peak_bytes == pwr.held_peak_bytes &&
+              swr.stream_arena_bytes == pwr.stream_arena_bytes && swr.h2d_total == pwr.h2d_total &&
+              swr.d2h_total == pwr.d2h_total,
+          "the session's drafter K/V and state, resident or streamed: no piece, arena, link bytes or held bytes");
+    check(sflat.objects[size_t(dkv)].keep == FLYX_RES_KEEP_LENT && sflat.objects[size_t(dkv)].resident == 0 &&
+              pflat.objects[size_t(dkv)].keep == FLYX_RES_KEEP_LENT && pflat.objects[size_t(dkv)].resident == 0 &&
+              sflat.objects[size_t(mst)].keep == FLYX_RES_KEEP_LENT,
+          "the flat plan lends the session's state with nothing to lend, never a resident slot");
     check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
               plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::visit) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
               !plan::lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
           "the decode sequence allocation holds rows, taps and non-visit K/V and state only");
+    check(!plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              plan::held_by_session(ObjectKind::kv_exact, OwnerKind::model) &&
+              plan::held_by_session(ObjectKind::recurrent_state, OwnerKind::layer) &&
+              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::visit) &&
+              !plan::held_by_session(ObjectKind::row_result, OwnerKind::model),
+          "a drafter's paged K/V planes are the plan's, like a visit's; the session holds the rest of K/V and state");
   }
   {
     // stage_ring_bytes rides on WalkResult and is charged in the pinned host peak under staging.

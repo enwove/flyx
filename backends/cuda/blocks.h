@@ -134,6 +134,9 @@ struct KvSpec {
   bool draft = false;  // only drafting reads it (the MTP layer's): on the device, never in tiers
   int window = 0;      // >0: sliding-window ring cache kept on device (never tiered)
   bool sparse = false;
+  // A drafter cache the model tree declares planes for (core/interfaces/drafter_kv.h drafter_kv_declared): its drafter
+  // ordinal, the owner index of those planes; -1 otherwise.
+  int drafter = -1;
   bool fp8() const { return fmt == kv_storage::KvFormat::fp8; }
   bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
   bool scaled() const { return fmt != kv_storage::KvFormat::binary16; }
@@ -758,6 +761,12 @@ struct KvBuf {
   void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), or e4m3 (fp8)
   float *ks = nullptr, *vs = nullptr;
   size_t layer_stride = 0;          // elements between stacked caches
+  int layers = 1;                   // stacked caches (a drafter's layers): KvSpec::layers
+  // Rows past a round's own that its drafter's block writes (draft_ref; runner.cpp round_end): the positions a round's
+  // planes must hold past its rows.  0 for a cache only the target's rows write.
+  int lead_rows = 0;
+  // Bytes between stacked caches: a stacked cache is binary16 (loader/bind.cpp), its layers layer_stride kv16 apart.
+  size_t layer_bytes() const { return layer_stride * sizeof(kv16); }
   // In tiers: positions [device_positions, cap) of k and v are page-locked host memory. vk and vv
   // are views of them, the same device memory before device_positions and past it a device staging the sequence's
   // caches share; stage() copies the host part there for the attention that reads the views next (null: one tier).
@@ -882,6 +891,9 @@ struct KvBuf {
   int paged_visit = -1;
   // The visits whose attention reads these planes and holds none (kv_shared blocks): their steps rebind them too.
   std::vector<int> paged_read_visits;
+  // A drafter cache bound to its drafter's planes (FLYX_RES_OWNER_DRAFTER): its drafter ordinal, whose steps rebind
+  // them (rebind_step_drafter_kv_pointers); -1 for a visit's planes and a cache in the sequence's own memory.
+  int paged_drafter = -1;
   int paged_k_id = -1;
   int paged_v_id = -1;
   size_t paged_k_scale_off = 0;

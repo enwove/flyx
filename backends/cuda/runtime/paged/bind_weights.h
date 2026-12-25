@@ -118,11 +118,16 @@ void on_paged_plan_cleared(flyx_bmodel* m);
 
 // Gives back the decode rounds' pageable expert stage (pageable_stage.h) before an executable publish maps its plan:
 // that plan was priced with these bytes free (memory() reports them with the paged pool), and a decode plan's own
-// bind sizes the stage again (take_pageable_stage).  Under residency_mu exclusive.
+// bind sizes the stage again (take_pageable_stage).  The decode dense ring stops with it: its slots are the bound
+// plan's pool span, which the next plan may give a prompt's arena.  Under residency_mu exclusive.
 void release_pageable_stage(flyx_bmodel* m);
 // Holds the stage the bound decode plan's rounds take (bind_paged_weights sized it), after the publish's pool gave
 // back the pages that plan does not hold: an allocation that fails fails the publish, never a round.
 void take_pageable_stage(flyx_bmodel* m);
+// Of each of `n` layout objects, the bytes of its packing the CPU's MLP reads in place, which the decode dense ring
+// leaves in host memory (DenseObject::cpu_hi - cpu_lo; 0 for any other object): flyx_res_layout's
+// out_object_cpu_mlp_bytes, after place_weights packed the objects.
+void report_cpu_mlp_bytes(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* out);
 
 // Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
 // head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step

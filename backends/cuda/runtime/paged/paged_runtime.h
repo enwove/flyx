@@ -158,6 +158,16 @@ class PagedRuntime {
   size_t shared_pool_prefill_reach_bytes() const { return prefill_pool_reach_bytes_; }
   size_t shared_pool_prefill_arena_bytes() const { return prefill_arena_end_ - prefill_arena_begin_; }
   size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
+  // The bound decode plan's stream arena: the decode dense ring's two slots (decode_dense_ring.cpp), a span of the
+  // shared phase pool beside its decode slots (null, 0: the plan has none).
+  struct PoolSpan {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+  };
+  PoolSpan decode_ring_span() const {
+    if (decode_ring_end_ <= decode_ring_begin_) return {};
+    return {table_.stream_arena_ptr() + decode_ring_begin_, decode_ring_end_ - decode_ring_begin_};
+  }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
@@ -448,6 +458,8 @@ class PagedRuntime {
   size_t prefill_pool_reach_bytes_ = 0;
   size_t prefill_arena_begin_ = 0;                          // the last prefill's arena, the pool range it overwrote
   size_t prefill_arena_end_ = 0;
+  size_t decode_ring_begin_ = 0;                            // the bound decode plan's arena: its dense ring's slots
+  size_t decode_ring_end_ = 0;
   size_t carried_prefill_bytes_ = 0;                        // the arena's first bytes, for the carried prefill bufs
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid

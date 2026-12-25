@@ -669,7 +669,7 @@ LinkPass link_pass(const std::vector<LinkStep>& steps, double kernel_ms, int pul
       ResourceObject o;
       o.name = "o" + std::to_string(p.m.objects.size());
       o.kind = kind;
-      o.owner = {OwnerKind::layer, int(s)};
+      o.owner = {kind == ObjectKind::kv_exact ? OwnerKind::visit : OwnerKind::layer, int(s)};  // K/V a plan pages
       o.part = part;
       o.bytes = mib << 20;
       o.persistent = written;

@@ -1099,8 +1099,6 @@ struct ModelAllocations {
   // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
   // when VMM is active; mirrored here for diagnostics.
   std::atomic<size_t> pageable_stage_bytes{0};
-  // Device bytes of the decode dense ring (paged/decode_dense_ring.cpp) when no DevicePool backs it (0 otherwise).
-  std::atomic<size_t> dense_ring_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
@@ -1167,6 +1165,10 @@ struct flyx_bmodel : ModelAllocations {
   // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
   bool paged_any_cpu_dense_decode = false;
   bool allows_graphs() const { return opt.graphs; }
+  // The round graphs (FLYX_ROUND_GRAPHS_*) the bound decode plan's rounds may capture, both before any decode plan is
+  // bound: a kind the core left out it priced as room for the plan's weights (flyx_res_pass_plan::round_graphs).
+  uint32_t capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
+  bool rounds_capture(uint32_t kind) const { return opt.graphs && (capturing_graphs & kind) != 0; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)
   // Tiny 2-slot pinned host ring (<= 16 MiB total) allocated lazily on first disk encode_vision() under prefill_mu.
@@ -1902,7 +1904,7 @@ struct flyx_seq {
   // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;
   // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
-  // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.
+  // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports.
   uint64_t session_id = 0;
   int paged_kv_mode = FLYX_PAGED_KV_LIVE;
   // The PagedRuntime::backing_epoch and highest active position [0, paged_backed_pos) at which every paged plane a
@@ -2836,10 +2838,12 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
-// homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
+// homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order, then the
+// drafters' (ABI 147) in state order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);
-// ABI 113: seq_size's dry build of `layout`, and the target's caches' FLYX_KV_HOME_* in homes[0, min(n, n_kv_home)).
+// ABI 113: seq_size's dry build of `layout`, and its caches' FLYX_KV_HOME_* in homes[0, min(n, n_kv_home +
+// n_draft_kv_home)): the target's, then the drafters' (ABI 147).
 int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
@@ -2882,9 +2886,21 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
-size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
-size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
+// What the session's graphs may hold (graph_keep_parts: its own rounds' graphs, its share of a batch graph; graph_keep:
+// both), and with the pool's part beside each (graph_room: what seq_bytes counts, flyx_seq_size's graph_device and
+// graph_batch_device).
+struct GraphRoom {
+  size_t own = 0, batch = 0;
+  size_t total() const { return own + batch; }
+};
+GraphRoom graph_keep_parts(const flyx_seq& s, bool count = false);
+size_t graph_keep(const flyx_seq& s, bool count = false);
+GraphRoom graph_room(const flyx_seq& s, bool count = false);
 bool make_graph_room(flyx_seq* s, size_t bytes);
+// Destroys the round graphs of `kinds` (FLYX_ROUND_GRAPHS_*) every sequence holds: their own rounds' (OWN), the batch
+// graphs (BATCH), each once its launches are done.  Under residency_mu exclusive, before the batch's lock and the
+// sequences' (the lock order).
+void drop_round_graphs(flyx_bmodel* m, uint32_t kinds);
 // A batch graph dropped (once the batch stream is done with it: *synced), its share given back to its sequences
 // (`quiet`: a CUDA error let go, not thrown, for seq_free); room for a share of a new one in each of `seqs` (the
 // batch's lock held; false: none, the batch runs without a graph).

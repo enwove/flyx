@@ -71,6 +71,7 @@ int main() {
           at + ": its own capacity: max_ctx positions, no ring bounding a pass, FLYX_MAX_ROWS rows a round");
     check(size.paged == 0, at + ": nothing bound to paged slots");
     check(size.n_kv_home == 2, at + ": two target caches (a drafter's is not the target's)");
+    check(size.n_draft_kv_home == 0, at + ": the drafter's cache is the sequence's own, no home of its own");
     check(size.device == 0 && size.unpaged_device == 0, at + ": no device bytes");
 
     flyx_seq_size count{};

@@ -217,6 +217,13 @@ Q4KPanelIsa q4k_panel_isa_limit(int simd_bits) {
   return Q4KPanelIsa::scalar;
 }
 
+void Q4KPanelMatrix::allocate_panels() {
+  storage_size = packed_bytes() + 64;
+  storage = std::make_unique_for_overwrite<uint8_t[]>(storage_size);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(storage.get());
+  panels = reinterpret_cast<Q4KPanelSB*>(storage.get() + ((64 - (addr & 63u)) & 63u));
+}
+
 Q4KPanelMatrix repack_q4k_panels_strided(const uint8_t* raw_q4k, size_t row_stride, int rows, int cols,
                                          ColdPool* pool) {
   if (rows < 0 || cols <= 0 || cols % 256 != 0)
@@ -227,11 +234,7 @@ Q4KPanelMatrix repack_q4k_panels_strided(const uint8_t* raw_q4k, size_t row_stri
   mat.n_sb = cols / 256;
   mat.n_panels = (rows + kQ4KPanelRows - 1) / kQ4KPanelRows;
   if (mat.n_panels == 0) return mat;
-  const size_t total_bytes = size_t(mat.n_panels) * size_t(mat.n_sb) * sizeof(Q4KPanelSB);
-  mat.storage.resize(total_bytes + 64);
-  const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(mat.storage.data());
-  const size_t pad = (64 - (raw_addr & 63u)) & 63u;
-  mat.panels = reinterpret_cast<Q4KPanelSB*>(mat.storage.data() + pad);
+  mat.allocate_panels();
 
   auto pack_p = [&](int p) {
     const int n_valid = std::min(kQ4KPanelRows, rows - p * kQ4KPanelRows);
@@ -432,13 +435,10 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
   mat.n_sb = kNSB;
   mat.n_panels = n_panels;
   try {
-    mat.storage.resize(size_t(n_panels) * kPanelBytes + 64);
+    mat.allocate_panels();
   } catch (const std::bad_alloc&) {
     return out;
   }
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(mat.storage.data());
-  const size_t pad = (64 - (addr & 63u)) & 63u;
-  mat.panels = reinterpret_cast<Q4KPanelSB*>(mat.storage.data() + pad);
 
   ColdPool pool(threads, 200);
   // Populate panels in parallel so pages are faulted and non-zero (avoids OS zero-page sharing).

@@ -481,8 +481,8 @@ void test_kv_slot_size_matches_backend_layout() {
           if (vs.window > 0) ++target_window_checked;
           else ++target_global_checked;
         } else if (o.name.find("drafter K/V") == 0) {
-          // Drafter KV stays binary16 regardless of req.kv_fp8 (bind.cpp:1310).
-          const uint64_t slot_bytes = 2ull * uint64_t(L.drafter.n_kv) * uint64_t(L.drafter.head_dim) * 2u;
+          // Drafter KV stays binary16 regardless of req.kv_fp8 (loader/bind.cpp): a slot of its K or V plane.
+          const uint64_t slot_bytes = uint64_t(L.drafter.n_kv) * uint64_t(L.drafter.head_dim) * 2u;
           check(slot_bytes > 0 && (o.bytes % slot_bytes) == 0,
                 std::string(tag) + " kv_fp8=" + (kv_fp8 ? "1" : "0") + " " + o.name +
                     " drafter KV stays bf16 (slot_bytes=" + std::to_string(slot_bytes) + ")");
@@ -1041,10 +1041,11 @@ void test_window_drafter_tail_taps() {
   flat_req.kv_geometry = flat;
   const auto linear = gen(windowed, flat_req);
   check(untrimmed(linear), "window taps: a flat context cache keeps every row, even with a sliding window");
-  bool full_kv = false;
+  int full_planes = 0;
   for (const auto& o : linear.objects)
-    if (o.name == "drafter K/V 0") full_kv = o.bytes == uint64_t(flat->kv_cap) * 32 * 2 * sizeof(uint16_t);
-  check(full_kv, "window taps: the flat cache is charged for all positions");
+    if (o.name == "drafter K/V 0 K" || o.name == "drafter K/V 0 V")
+      full_planes += o.bytes == uint64_t(flat->kv_cap) * 32 * sizeof(uint16_t) ? 1 : 0;
+  check(full_planes == 2, "window taps: the flat cache is charged for all positions, its K plane and its V");
 
   // The same objects and steps but the taps' bytes and the trimmed slices' uses: decoding is untouched.
   ManifestRequest dec;
@@ -1390,6 +1391,7 @@ void test_inkling2_drafter_tree_delegation() {
     std::deque<flyx_tensor_view> tensors;
     std::vector<flyx_weight> weights;
     std::vector<flyx_block> blocks;
+    std::vector<flyx_state> states;  // the drafters' K/V caches alone
     int w(std::initializer_list<int64_t> shape, flyx_dtype dt = FLYX_DT_BF16) {
       flyx_tensor_view t{};
       t.dtype = dt;
@@ -1405,13 +1407,22 @@ void test_inkling2_drafter_tree_delegation() {
       blocks.push_back(b);
       return int(blocks.size()) - 1;
     }
+    int draft_kv(int layers, int n_kv, int head_dim, int window) {
+      flyx_state st{};
+      st.kind = FLYX_STATE_KV, st.draft = 1, st.layers = layers, st.n_kv = n_kv, st.head_dim = head_dim;
+      st.window = window;
+      states.push_back(st);
+      return int(states.size()) - 1;
+    }
     flyx_model_desc view() const {
       flyx_model_desc d{};
       d.hidden = hidden;
       d.vocab = vocab;
       d.n_weights = int(weights.size());
+      d.n_states = int(states.size());
       d.n_blocks = int(blocks.size());
       d.weights = weights.data();
+      d.states = states.data();
       d.blocks = blocks.data();
       return d;
     }
@@ -1463,7 +1474,7 @@ void test_inkling2_drafter_tree_delegation() {
       flyx_block lb{};
       lb.kind = FLYX_BLOCK_DSPARK_LAYER;
       auto& y = lb.dspark_layer;
-      y.window = i == 0 ? 0 : 16, y.kv = -1;
+      y.window = i == 0 ? 0 : 16, y.kv = dspark_d.draft_kv(1, x.n_kv, x.head_dim, y.window);
       y.norm = dspark_d.norm(64), y.post_norm = dspark_d.norm(64);
       y.q_norm = no_norm, y.k_norm = no_norm, y.k_ctx_norm = dspark_d.norm(16), y.ctx_norm = dspark_d.norm(64);
       y.q = dspark_d.w({64, 64}), y.k = dspark_d.w({32, 64}), y.v = dspark_d.w({32, 64}), y.o = dspark_d.w({64, 64});
@@ -1500,6 +1511,7 @@ void test_inkling2_drafter_tree_delegation() {
     x.hidden_norm = df_d.norm(64), x.norm = df_d.norm(64), x.fc = df_d.w({64, 256});
     x.sel_pred = x.sel_succ = x.sel_hid = -1;
     x.first_layer = int(df_d.blocks.size()) + 1, x.layers = 2;
+    x.kv = df_d.draft_kv(x.layers, x.n_kv, x.head_dim, x.window);
     df_d.add(fb);
     for (int i = 0; i < 2; ++i) {
       flyx_block lb{};
@@ -1516,7 +1528,8 @@ void test_inkling2_drafter_tree_delegation() {
   const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, df_view);
   const ModuleNode* df_dr = find_kind_node(df_tree, ModuleKind::drafter);
   check(df_dr != nullptr && df_dr->dims.sliding_window == 16 && df_dr->dims.shared_inter == 100 &&
-            df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 2,
+            df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 1 &&
+            std::get<KvCache>(df_dr->states[0].data).layers == 2,
         "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window, shared_inter, and stage_taps");
   check(df_tree.dims.hc && df_tree.dims.qsa_index_dim == 256 && df_tree.dims.gdn_nk == 64 &&
             df_tree.dims.gdn_nv == 128,

@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 
+#include "flyx/backend_types.h"
+
 namespace flyx::plan {
 
 namespace {
@@ -50,7 +52,7 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
   if (has_cpu_path(o)) {
     // The rows each way in float32: the normed input down, the MLP's output back.
     const uint64_t handoff = uint64_t(2) * uint64_t(R) * uint64_t(o.cpu.hidden) * sizeof(float);
-    const double cpu = speeds.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row);
+    const double cpu = speeds.price_dense_cpu_mlp_ms(o.cpu.mlp_bytes, handoff, R, o.cpu.mlp_flops_per_row);
     const double rest_flops = std::max(0.0, o.flops_per_row - o.cpu.mlp_flops_per_row);
     const double rest = double(o.bytes - o.cpu.mlp_bytes);
     p.cpu_ms = visits * (cpu + gpu_of(rest, rest_flops));
@@ -148,11 +150,13 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     const double gl = (streams || cpu) ? graph_loss_ms : 0.0;
     return dense_ring_round_ms(pieces) + room + gl;
   };
-  const int S = std::max(req.decode_sessions, 1);
-  // When S > 1 concurrent sessions share a pinned host_read sweep (batching S * R rows over one PCIe weight read),
-  // eager streamed or CPU-offloaded decode disables batching and executes S rounds serially.  A pinned off-GPU
-  // candidate must therefore beat the per-session amortized batched host_read baseline (when any object is pageable,
-  // host_read is infeasible and streaming always runs).
+  // The sessions one launch holds at R rows each, of those decoding together: a round of a session as wide as a launch
+  // (a block drafter's verify) shares its sweep with none.
+  const int S = std::min(std::max(req.decode_sessions, 1), std::max(1, FLYX_MAX_ROWS / std::max(req.rows, 1)));
+  // When S > 1 sessions share a pinned host_read sweep (batching S * R rows over one PCIe weight read), eager streamed
+  // or CPU-offloaded decode disables batching and executes S rounds serially.  A pinned off-GPU candidate must
+  // therefore beat the per-session amortized batched host_read baseline (when any object is pageable, host_read is
+  // infeasible and streaming always runs).
   double batched_hr_total = kInf;
   if (!any_pageable && S > 1) {
     const int batch_rows =
@@ -261,6 +265,37 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   }
   out.round_ms = chosen.round_ms;
   return out;
+}
+
+uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const WalkPlan& wp,
+                                   const std::vector<DenseCpuFit>& fits) {
+  const size_t id = size_t(o.id);
+  if (o.kind != interfaces::ObjectKind::dense_weights || id >= wp.keep.size()) return 0;
+  if (wp.keep[id] == Keep::streamed) return o.bytes;
+  if (wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
+      wp.compute_target[id] != FLYX_RES_COMPUTE_CPU || o.owner.kind != interfaces::OwnerKind::layer)
+    return 0;
+  for (const DenseCpuFit& f : fits)
+    if (f.physical_layer == o.owner.index) return o.bytes - std::min(o.bytes, f.mlp_bytes);
+  return 0;
+}
+
+uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                           const std::vector<DenseCpuFit>& fits) {
+  uint64_t largest = 0;
+  for (const interfaces::ResourceObject& o : m.objects) largest = std::max(largest, decode_ring_carried_bytes(o, wp, fits));
+  return 2 * ((largest + 255) / 256 * 256);
+}
+
+uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,
+                                const std::vector<DenseCpuFit>& fits, uint64_t granule) {
+  const uint64_t g = std::max<uint64_t>(granule, 1);
+  const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+  const uint64_t ring = (decode_ring_bytes(m, wp, fits) + g - 1) / g * g;
+  if (ring == 0) return held;
+  const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;
+  const uint64_t share = arena > g ? (arena - g) / g * g : 0;
+  return held - std::min(held, share) + ring;
 }
 
 }  // namespace flyx::plan

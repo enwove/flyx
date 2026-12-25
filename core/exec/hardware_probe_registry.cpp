@@ -350,6 +350,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       if (active_cpu_flops > 0.0) {
         out.cpu_cold_flops_per_ms = active_cpu_flops / 1000.0;
       }
+      out.dense_cpu_widths = plan::dense_cpu_widths_of(pf);
+      out.dense_cpu_repack_bytes_per_ms = std::max(0.0, pf.dense_cpu_repack / 1000.0);
       if (pf.gather_overhead_ms > 0.0) out.gather_overhead_ms = pf.gather_overhead_ms;
       if (pf.gather_save_per_cold_ms > 0.0) out.gather_save_per_cold_ms = pf.gather_save_per_cold_ms;
       out.cold_worker_threads = pf.cold_worker_threads;

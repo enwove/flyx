@@ -41,7 +41,10 @@ enum class ObjectKind {
   graph,            // a region's or a round's CUDA graph
 };
 
-enum class OwnerKind { model, layer, visit, region, mover };
+// FLYX_RES_OWNER_*'s values.  drafter: a drafter's K/V cache in the paged slots, its index the cache's place among the
+// description's drafter caches (drafter_kv_ordinal in core/interfaces/drafter_kv.h); a drafter cache the session keeps
+// in its own memory is the model's.
+enum class OwnerKind { model, layer, visit, region, mover, drafter };
 
 // Lifecycle & ownership scope of a resource object declared on a ModelTree node:
 //   shared  - model-global immutable weights & compiled graphs (shared across all sessions)
@@ -72,7 +75,8 @@ inline ObjectScope default_object_scope(ObjectKind kind) {
 
 struct ObjectOwner {
   OwnerKind kind = OwnerKind::model;
-  int index = 0;  // layer: the physical layer; visit: the logical visit (0..47 on Inkling); region: its first visit
+  int index = 0;  // layer: the physical layer; visit: the logical visit (0..47 on Inkling); region: its first visit;
+                  // drafter: the cache's drafter ordinal
 };
 
 // These model-wide stores have a single home for the load's lifetime. The backend owns
@@ -100,9 +104,10 @@ struct ResourceObject {
   uint32_t expert_count = 0;
   // Model-declared routing prior weight summed over [expert_first, expert_first + expert_count) (0 = uniform/unknown).
   double prior_heat = 0.0;
-  // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
-  // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
-  uint64_t prior_host_valid_bytes = 0;
+  // Byte ranges [begin, end) already valid in host memory before step 0 of this manifest: persistent K/V and recurrent
+  // state written back by earlier chunks or decode turns before a continuation prefill pass, each plane's and each
+  // stacked layer's rows before the pass apart, so a pass pulls those rows alone.
+  std::vector<std::pair<uint64_t, uint64_t>> prior_host_valid;
   // Fixed objects stay out of the paging walk. A session state's bytes are its minimum
   // footprint in the backend quote. A model store names the source once across all sessions.
   bool fixed = false;
@@ -306,6 +311,10 @@ struct SessionKvGeometry {
   // One entry per K/V cache the target reads, in the ABI 90 per-cache order (flyx_seq_layout's per-cache arrays).  An
   // index is a cache, never a physical layer or a visit.
   std::vector<KvHome> cache_home;
+  // One entry per drafter K/V cache, by its drafter ordinal (core/interfaces/drafter_kv.h): paged where it binds the
+  // FLYX_RES_OWNER_DRAFTER planes, arena where the session keeps it in its own memory.  Empty: every drafter cache is
+  // the session's own (a backend without the slots).
+  std::vector<KvHome> draft_home;
   // The slots mode the successful FLYX_PAGED_KV_OFF dry quote settled (see PagedKvMode); unknown keeps the legacy
   // behaviour (visit objects published).  Part of the geometry's identity (core/plan/kv_geometry_key.h).
   PagedKvMode paged_kv_mode = PagedKvMode::unknown;
@@ -346,13 +355,14 @@ struct SessionKvGeometry {
 // own memory (arena, hosted QSA cells or tiers), never in the slots, so a paged home contradicts the quote.
 inline std::string paged_kv_off_refusal(const SessionKvGeometry& g) {
   if (!g.paged_kv_off()) return "";
-  for (size_t i = 0; i < g.cache_home.size(); ++i) {
-    if (g.cache_home[i] == KvHome::paged) {
-      return "bound K/V geometry: cache " + std::to_string(i) +
-             " is paged, contradicting the FLYX_PAGED_KV_OFF quote that settled this session (it never takes the "
-             "slots)";
-    }
-  }
+  const auto refusal = [](const std::string& cache) {
+    return "bound K/V geometry: " + cache +
+           " is paged, contradicting the FLYX_PAGED_KV_OFF quote that settled this session (it never takes the slots)";
+  };
+  for (size_t i = 0; i < g.cache_home.size(); ++i)
+    if (g.cache_home[i] == KvHome::paged) return refusal("cache " + std::to_string(i));
+  for (size_t i = 0; i < g.draft_home.size(); ++i)
+    if (g.draft_home[i] == KvHome::paged) return refusal("drafter cache " + std::to_string(i));
   return "";
 }
 

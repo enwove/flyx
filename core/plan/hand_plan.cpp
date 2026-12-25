@@ -528,6 +528,7 @@ const char* owner_word(OwnerKind k) {
     case OwnerKind::visit: return "visit";
     case OwnerKind::region: return "region";
     case OwnerKind::mover: return "mover";
+    case OwnerKind::drafter: return "drafter";
   }
   return "owner";
 }

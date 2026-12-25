@@ -100,6 +100,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.prefill_pool_end_bytes_ = 0;
   rt.prefill_pool_reach_bytes_ = 0;
   rt.prefill_arena_begin_ = rt.prefill_arena_end_ = 0;
+  rt.decode_ring_begin_ = rt.decode_ring_end_ = 0;
   rt.carried_prefill_bytes_ = 0;
   rt.pool_valid_va_base_ = 0;
   rt.clear_pool_valid_contents();
@@ -911,9 +912,9 @@ void PhaseSwitch::reserve_and_evict() {
   }
 
   std::vector<StepPiece> relocated_persistent;
-  std::vector<PoolD2dReloc> dual_copy_d2d;
-  size_t single_d2d_bytes = 0;
-  size_t dual_d2d_bytes = 0;
+  // Every slot that moves within the pool is copied there on the device.  A weight held twice is copied only where all
+  // of it is valid at its previous slot in the pool's mapped range; elsewhere, and where the relocation below finds its
+  // destination taken and no free range to set it aside in, it is dropped and copied from host memory again.
   const bool arena_va_valid =
       (rt_.table_.stream_arena_ptr() != nullptr && uintptr_t(rt_.table_.stream_arena_ptr()) == rt_.pool_valid_va_base_);
   for (const auto& sp : tp_.resident) {
@@ -938,19 +939,12 @@ void PhaseSwitch::reserve_and_evict() {
               vit->second.offset != pit->second.offset || vit->second.bytes != move_len) {
             continue;
           }
-          dual_copy_d2d.push_back({sp.object, pit->second.offset, nslot->offset, move_len, false, true});
-          dual_d2d_bytes += move_len;
-        } else {
-          d2d_reloc.push_back({sp.object, pit->second.offset, nslot->offset, move_len, kv_state, false});
-          single_d2d_bytes += move_len;
         }
+        d2d_reloc.push_back({sp.object, pit->second.offset, nslot->offset, move_len, kv_state, dual_copy_weight});
       } else if (kv_state || single_copy_weight) {
         relocated_persistent.push_back({sp.object, 0, move_len, 0});
       }
     }
-  }
-  if (!dual_copy_d2d.empty() && single_d2d_bytes + dual_d2d_bytes <= tp_.prev_arena_mapped / 2u) {
-    d2d_reloc.insert(d2d_reloc.end(), dual_copy_d2d.begin(), dual_copy_d2d.end());
   }
   if (!relocated_persistent.empty()) {
     const auto t_rel0 = vmm::Clock::now();
@@ -1678,6 +1672,8 @@ void PhaseSwitch::commit_bindings() {
       rt_.prefill_arena_begin_ = tp_.arena_end > 0 ? tp_.arena_begin : 0;
       rt_.prefill_arena_end_ = tp_.arena_end;
     }
+    rt_.decode_ring_begin_ = plan_.phase == 1u && tp_.arena_end > 0 ? tp_.arena_begin : 0;
+    rt_.decode_ring_end_ = plan_.phase == 1u ? tp_.arena_end : 0;
 
     const uintptr_t cur_va = uintptr_t(rt_.table_.stream_arena_ptr());
     if (cur_va != rt_.pool_valid_va_base_) {

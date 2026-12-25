@@ -522,9 +522,10 @@ int main() {
               count_state(off_m, ObjectKind::kv_draft) == 0 && count_state(off_m, ObjectKind::recurrent_state) == 0 &&
               uses_in_range(owner_m) && state_uses(owner_m) > 0 && uses_in_range(off_m) && state_uses(off_m) == 0 &&
               model_kv(off_m) == model_kv(owner_m) &&
-              model_kv(owner_m) == 2 && weights_bytes(off_m) == weights_bytes(owner_m) &&
+              model_kv(owner_m) == 4 && weights_bytes(off_m) == weights_bytes(owner_m) &&
               off_m.steps.size() == owner_m.steps.size(),
-          "OFF Inkling: no visit K/V, draft or ShortConv object or use; drafter K/V, weights and steps stand");
+          "OFF Inkling: no visit K/V, draft or ShortConv object or use; drafter K/V (both caches' K and V planes), "
+          "weights and steps stand");
     std::set<uint64_t> want_keys = keys_of(owner_m);
     uint64_t state_bytes = 0, total_owner = 0, total_off = 0;
     for (const auto& o : owner_m.objects) {

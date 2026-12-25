@@ -26,6 +26,7 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
@@ -9731,6 +9732,106 @@ void test_exchange_contents_between_decode_plans() {
   rt.clear();
 }
 
+// A decode layout that moves every slot of the pool keeps the weights it holds twice where they land: a chain of slots
+// each moved one place up, then pairs that trade places (through a free range of the pool), each copied on the device
+// and none from its host copy again.
+void test_decode_moves_keep_dual_copy_weights() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  constexpr int kWeights = 4;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+
+  ResourceManifest m;
+  int w[kWeights];
+  for (int i = 0; i < kWeights; ++i) {
+    ResourceObject o;
+    o.name = "w" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = g;
+    o.key = default_object_key(o.kind, o.owner, 0);
+    w[i] = m.add_object(o);
+  }
+  m.visits = 1;
+  for (int i = 0; i < kWeights; ++i) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.physical_layer = i;
+    st.rows = 1;
+    st.uses.push_back({w[i], 0, g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+
+  // Everything read in place first, for the host copies: each weight's bytes its own pattern.
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 1;
+  WalkPlan wp = floor_plan(m);
+  wp.keep.assign(m.objects.size(), Keep::host_read);
+  FlatResourcePlan load = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  load.header.stream_arena_bytes = 8 * g;
+  place_flat(rt, load);
+  auto tid_of = [&](int id) { return rt.find_object_by_key(m.objects[size_t(id)].key); };
+  std::vector<uint8_t> want[kWeights];
+  for (int i = 0; i < kWeights; ++i) {
+    const int t = tid_of(w[i]);
+    rt.objects().ensure_host_backing_range(t, 0, g, HostTier::pinned);
+    want[i].resize(g);
+    for (size_t b = 0; b < g; ++b) want[i][b] = uint8_t(size_t(i) * 41 + b * 5 + (b >> 9) * 11);
+    std::memcpy(rt.objects().get(t).host_ptr(), want[i].data(), g);
+    rt.objects().add_host_valid_range(t, 0, g);
+  }
+
+  // Decode plans holding every weight at the given slots, each keeping its host copy.
+  req.phase = ManifestPhase::decode;
+  auto decode_plan = [&](const std::array<int, kWeights>& at) {
+    WalkPlan d = floor_plan(m);
+    d.keep.assign(m.objects.size(), Keep::resident);
+    d.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    d.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    FlatResourcePlan f = flatten_resource_plan(m, walk(m, d), req, 0, nullptr, &d);
+    for (auto& s : f.resident_slots)
+      for (int i = 0; i < kWeights; ++i)
+        if (s.object == w[i]) s.pool_offset = size_t(at[size_t(i)]) * g;
+    f.rebind_pointers();
+    return f;
+  };
+  // Publishes a plan and fills the slots whose contents the publish left invalid from their host copies, as
+  // bind_paged_weights does: the bytes copied from host memory.
+  auto bind = [&](const FlatResourcePlan& f) {
+    publish_flat(rt, f);
+    size_t refilled = 0;
+    for (const auto& slot : f.resident_slots) {
+      const int t = tid_of(slot.object);
+      if (rt.is_pool_contents_valid(t, g)) continue;
+      load_resident(rt, t, static_cast<const uint8_t*>(rt.objects().get(t).host_ptr()), g, nullptr);
+      rt.lanes().sync(FenceStream::kH2DCritical);
+      rt.mark_pool_contents_valid(t, rt.objects().get(t).resident_pool_offset, g);
+      refilled += g;
+    }
+    return refilled;
+  };
+  auto all_held = [&](const std::array<int, kWeights>& at) {
+    for (int i = 0; i < kWeights; ++i) {
+      const int t = tid_of(w[i]);
+      std::vector<uint8_t> b(g);
+      CK(cudaMemcpy(b.data(), rt.resident_device_ptr(t), g, cudaMemcpyDeviceToHost));
+      if (b != want[i] || rt.objects().get(t).resident_pool_offset != size_t(at[size_t(i)]) * g) return false;
+    }
+    return true;
+  };
+
+  const std::array<int, kWeights> first = {0, 1, 2, 3}, up = {1, 2, 3, 4}, traded = {2, 1, 4, 3};
+  EXPECT(bind(decode_plan(first)) == kWeights * g && all_held(first));
+  EXPECT(bind(decode_plan(up)) == 0);
+  EXPECT(rt.last_load_diag().reloc_bytes == kWeights * g && all_held(up));
+  EXPECT(bind(decode_plan(traded)) == 0);
+  EXPECT(rt.last_load_diag().reloc_bytes == kWeights * g && all_held(traded));
+  rt.clear();
+}
+
 // Rounds of several sequences run on streams of their own, and while an expert cache is live each may move the experts
 // the next one reads: what a stream launches inside an ExpertCacheTurn runs after all that the last stream launched in
 // its own, also when that stream is given up since.  The first stream's work here is a host function that waits.
@@ -10525,7 +10626,6 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
     auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
-    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
     flat_dec.rebind_pointers();
     place_flat(rt, flat_dec);
     publish_flat(rt, flat_dec);
@@ -10759,7 +10859,6 @@ void test_final_pass_inplace_promotion() {
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
     auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
-    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
     publish_flat(rt, flat_dec);
 
     std::vector<int> tids(5, -1);
@@ -11856,6 +11955,105 @@ void test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind() {
   EXPECT(seq.n_tree_kv == -1);
 }
 
+// A drafter cache's planes (FLYX_RES_OWNER_DRAFTER, parts 2 x ordinal + side, its two layers stacked in each) beside a
+// visit's: paged_drafter_kv_planes binds them by owner in the session's own layout (unbound for a drafter the manifest
+// declares none of, refused where their VA cannot hold the cache), a visit's steps rebind the visit's cache alone and a
+// drafter's steps the drafter's alone, each to its objects' bases.
+void test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps() {
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.opened_epoch.store(1, std::memory_order_relaxed);
+  bm.wide_rows = 8;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  constexpr int kCap = 1024, kLayers = 2, kNkv = 2, kHd = 64;
+  const size_t row = size_t(kNkv) * kHd * sizeof(uint16_t);  // binary16
+  const size_t plane = size_t(kLayers) * kCap * row;
+  ResourceManifest m;
+  auto add = [&](const char* name, OwnerKind owner, int part, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::kv_exact;
+    o.owner = {owner, 0};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = true;
+    return m.add_object(o);
+  };
+  const int vk = add("visit K", OwnerKind::visit, 0, size_t(kCap) * row);
+  const int vv = add("visit V", OwnerKind::visit, 1, size_t(kCap) * row);
+  const int dk = add("drafter K/V 0 K", OwnerKind::drafter, drafter_kv_part(0, 0), plane);
+  const int dv = add("drafter K/V 0 V", OwnerKind::drafter, drafter_kv_part(0, 1), plane);
+  m.visits = 1;
+  ResourceStep layer;
+  layer.kind = StepKind::layer;
+  layer.visit = 0;
+  layer.physical_layer = 0;
+  layer.rows = 1;
+  layer.uses = {{vk, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0},
+                {vv, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0}};
+  ResourceStep round;
+  round.kind = StepKind::drafter_round;
+  round.rows = 1;
+  for (const int id : {dk, dv})
+    for (int l = 0; l < kLayers; ++l)
+      round.uses.push_back({id, 0, size_t(kCap) * row, Access::read_write, 0, 0, l * size_t(kCap) * row, 0});
+  m.steps = {layer, round};
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
+  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::decode;
+  req.rows = req.pass_rows = 1;
+  place_flat(rt, flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp));
+
+  const PagedKvPlanes planes = paged_drafter_kv_planes(&bm, 0, int64_t(kLayers) * kCap, row, 0);
+  EXPECT(planes.bound && planes.k_id >= 0 && planes.v_id >= 0 && planes.k_id != planes.v_id);
+  EXPECT(planes.bound && rt.objects().get(planes.k_id).owner_kind == FLYX_RES_OWNER_DRAFTER &&
+         rt.objects().get(planes.k_id).part == 0 && rt.objects().get(planes.v_id).part == 1);
+  EXPECT(planes.k == rt.objects().current_device_base_ptr(planes.k_id) && planes.ks == nullptr);
+  EXPECT(!paged_drafter_kv_planes(&bm, 1, int64_t(kLayers) * kCap, row, 0).bound);
+  const size_t va = rt.objects().get(planes.k_id).va_bytes;
+  EXPECT(throws_type<std::runtime_error>(
+      [&] { (void)paged_drafter_kv_planes(&bm, 0, int64_t(va / row) + 1, row, 0); }));
+  const PagedKvPlanes visit = paged_kv_planes(&bm, 0, kCap, row, false, 0, false, /*own_layout=*/true, 0);
+  EXPECT(visit.bound);
+
+  flyx_seq seq;
+  seq.m = &bm;
+  seq.cap = kCap;
+  seq.paged_kv_mode = FLYX_PAGED_KV_OWNER;
+  auto cache = [&](const PagedKvPlanes& p, int layers) {
+    KvBuf kb;
+    kb.paged_k_id = p.k_id;
+    kb.paged_v_id = p.v_id;
+    kb.layers = layers;
+    kb.layer_stride = size_t(kCap) * kNkv * kHd;
+    kb.nkv = kNkv;
+    kb.row = row;
+    kb.cap = kCap;
+    kb.paged_kv_hd = kHd;
+    return kb;
+  };
+  KvBuf target = cache(visit, 1);
+  target.paged_visit = 0;
+  KvBuf draft = cache(planes, kLayers);
+  draft.paged_drafter = 0;
+  draft.lead_rows = bm.wide_rows;
+  seq.kv = {target, draft};
+
+  rebind_step_kv_pointers(&bm, &seq, 0);
+  EXPECT(seq.kv[0].k == visit.k && seq.kv[0].v == visit.v);
+  EXPECT(seq.kv[1].k == nullptr && seq.kv[1].v == nullptr);  // a visit's step leaves the drafter's cache
+  seq.kv[0].k = seq.kv[0].v = nullptr;
+  rebind_step_drafter_kv_pointers(&bm, &seq);
+  EXPECT(seq.kv[1].k == planes.k && seq.kv[1].v == planes.v);
+  EXPECT(seq.kv[0].k == nullptr && seq.kv[0].v == nullptr);  // a drafter's step leaves the visit's cache
+  EXPECT(seq.binds_paged_slots());
+}
+
 // Reclaiming single-copy host spans freed after bind_active_class_objects() releases dead load-staging
 // granules right at load (session_id == 0) instead of stalling Request 1's phase=0 publish with cuMemUnmap.
 static void test_post_bind_single_copy_host_pool_reclaim() {
@@ -12083,6 +12281,7 @@ int main() {
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
+  run("test_decode_moves_keep_dual_copy_weights", test_decode_moves_keep_dual_copy_weights);
   run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
   run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
   run("test_expert_cache_beside_forks", test_expert_cache_beside_forks);
@@ -12106,6 +12305,8 @@ int main() {
   run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",
       test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind);
   run("test_post_bind_single_copy_host_pool_reclaim", test_post_bind_single_copy_host_pool_reclaim);
+  run("test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps",
+      test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

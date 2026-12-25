@@ -313,6 +313,21 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                    DEPENDS ${FLYX_DASHBOARD_DEPS} ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
+# Build version header (FLYX_BUILD_VERSION): pure "${PROJECT_VERSION}" on clean tag v${PROJECT_VERSION} or outside git,
+# "${PROJECT_VERSION}+<shortsha>[-dirty]" otherwise. Generated once at configure time and refreshed on every build via
+# copy_if_different so only translation units including apps/common/version.h recompile when HEAD changes.
+set(FLYX_VERSION_H ${CMAKE_BINARY_DIR}/generated/flyx_version.h)
+execute_process(COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_SOURCE_DIR}" "-DVERSION=${PROJECT_VERSION}"
+                        "-DOUT=${FLYX_VERSION_H}" -P "${CMAKE_SOURCE_DIR}/cmake/git_version.cmake"
+                RESULT_VARIABLE FLYX_VERSION_RC)
+if(NOT FLYX_VERSION_RC EQUAL 0)
+  message(FATAL_ERROR "git_version.cmake failed (${FLYX_VERSION_RC})")
+endif()
+add_custom_target(flyx_version
+                  COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_SOURCE_DIR}" "-DVERSION=${PROJECT_VERSION}"
+                          "-DOUT=${FLYX_VERSION_H}" -P "${CMAKE_SOURCE_DIR}/cmake/git_version.cmake"
+                  BYPRODUCTS "${FLYX_VERSION_H}"
+                  VERBATIM)
 # Reusable app/server support library shared by flyx-cli, flyx-standalone, and app/server unit tests so these
 # translation units (which include nlohmann/json and cpp-httplib) compile once with PCH instead of per test target.
 add_library(flyx_app_support STATIC
@@ -327,6 +342,8 @@ set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
                       FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
                       FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
+target_include_directories(flyx_app_support PRIVATE ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(flyx_app_support flyx_version)
 # Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
@@ -338,6 +355,8 @@ add_library(flyx_cli_objects OBJECT
     ${FLYX_DASHBOARD_CPP})
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
+target_include_directories(flyx_cli_objects PRIVATE ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(flyx_cli_objects flyx_version)
 if(WIN32)
   target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
   target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)

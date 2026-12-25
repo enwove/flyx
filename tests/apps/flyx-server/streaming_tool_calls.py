@@ -22,14 +22,13 @@ WEATHER_SCHEMA = {
 
 
 def valid_weather_args(args):
-    # Tool-call grammars set any_order: true, which enforces property count >= len(required)
-    # without tracking distinct keys, so the random-weight tiny model may repeat one declared
-    # property instead of emitting both.
-    if not isinstance(args, dict) or not args or not set(args).issubset({"location", "days"}):
+    # Tool-call grammars set any_order: true and enforce all required keys (R=2, maxProperties=2),
+    # so both "location" and "days" are guaranteed in either order.
+    if not isinstance(args, dict) or set(args) != {"location", "days"}:
         return False
-    if "location" in args and (not isinstance(args["location"], str) or args["location"].strip() != "San Francisco"):
+    if not isinstance(args["location"], str) or args["location"].strip() != "San Francisco":
         return False
-    if "days" in args and (isinstance(args["days"], bool) or args["days"] != 3):
+    if isinstance(args["days"], bool) or args["days"] != 3:
         return False
     return True
 

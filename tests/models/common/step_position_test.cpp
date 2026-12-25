@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
@@ -322,7 +323,7 @@ void test_hardware_path_reads_positions(const ModuleNode& tree) {
 constexpr int64_t kGeoCtx = 131072;              // the session's max_ctx
 constexpr uint64_t kPlaneRow = kNkv * kHeadDim;  // an FP8 data row of one K (or V) plane
 constexpr uint64_t kScaleRow = kNkv * 4;         // its per-head float scales
-constexpr uint64_t kDrafterRow = 2ull * kNkv * kHeadDim * 2;  // the drafter's binary16 K+V row (one object)
+constexpr uint64_t kDrafterRow = uint64_t(kNkv) * kHeadDim * 2;  // a drafter cache's binary16 row of its K or V plane
 constexpr int kWin1 = 1024, kWin2 = 512, kSink2 = 4, kDrafterWin = 16;
 
 std::shared_ptr<const SessionKvGeometry> geometry(int64_t kv_cap, int rows_cap, int wide_rows, size_t caches,
@@ -390,11 +391,17 @@ void check_bound_sizes(const ResourceManifest& m, const SessionKvGeometry& g, co
   const ResourceObject* d0 = find_object(m, ObjectKind::kv_draft, OwnerKind::visit, 0, 0);
   const ResourceObject* d3 = find_object(m, ObjectKind::kv_draft, OwnerKind::visit, 3, 0);
   check(d0 && d3 && d0->bytes == draft && d3->bytes == draft, tag + ": the packed 2-bit drafts are kv_draft_layout(kv_cap)");
-  const ResourceObject* dk0 = find_object(m, ObjectKind::kv_exact, OwnerKind::model, 0, 0);
-  const ResourceObject* dk1 = find_object(m, ObjectKind::kv_exact, OwnerKind::model, 0, 1);
-  check(dk0 && dk1 && dk0->bytes == uint64_t(g.kv_cap) * kDrafterRow &&
-            dk1->bytes == uint64_t(dring > 0 ? dring : g.kv_cap) * kDrafterRow,
-        tag + ": the drafter's global cache holds kv_cap positions, its window cache the same ring formula");
+  bool drafter = true;
+  for (int side = 0; side < 2; ++side) {
+    const ResourceObject* dk0 =
+        find_object(m, ObjectKind::kv_exact, OwnerKind::model, 0, interfaces::drafter_kv_part(0, side));
+    const ResourceObject* dk1 =
+        find_object(m, ObjectKind::kv_exact, OwnerKind::model, 0, interfaces::drafter_kv_part(1, side));
+    drafter = drafter && dk0 && dk1 && dk0->bytes == uint64_t(g.kv_cap) * kDrafterRow &&
+              dk1->bytes == uint64_t(dring > 0 ? dring : g.kv_cap) * kDrafterRow;
+  }
+  check(drafter, tag + ": the drafter's global cache holds kv_cap positions, its window cache the same ring formula, "
+                       "each in its K and its V plane");
 }
 
 // Every use of a visit's K/V and draft objects by its layer steps, in order: (key, offset, bytes, write offset,
@@ -463,7 +470,7 @@ void test_bound_geometry_same_objects(const ModuleNode& tree) {
       check_bound_sizes(gm.manifest, *g, at + ", " + cases[i].name);
       const auto sig = kv_signature(gm.manifest);
       if (i == 0) first = sig;
-      same = same && sig == first && sig.size() == 4 * 2 + 2 + 2;
+      same = same && sig == first && sig.size() == 4 * 2 + 2 + 2 * 2;
       draft_planes = draft_planes && draft_offsets_follow(gm.manifest, 0, g->kv_cap);
     }
     check(none_refused, at + ": no request of the session is refused");
@@ -658,7 +665,7 @@ void test_inkling_bound_geometry() {
   ManifestGenOptions mode_a;
   mode_a.expert_group_size = 8;
   constexpr int64_t ctx = 33280;
-  const uint64_t prow = 2 * 16, srow = 2 * 4, drow = 2 * 2 * 16 * 2;
+  const uint64_t prow = 2 * 16, srow = 2 * 4, drow = 2 * 16 * 2;  // drow: a drafter cache's K or V plane row
   for (const int wide : {FLYX_MAX_ROWS, 64}) {
     const auto g = geometry(ctx + std::max(32, wide), 8192, wide, L.visits.size());
     SessionBinding sb = geometry_binding(g);
@@ -691,9 +698,14 @@ void test_inkling_bound_geometry() {
         sizes = sizes && k && k->bytes == uint64_t(swa ? ring8 : g->kv_cap) * (prow + srow);
         sizes = sizes && (swa ? d == nullptr : d != nullptr && d->bytes == draft);
       }
-      const ResourceObject* dk0 = find_object(gm.manifest, ObjectKind::kv_exact, OwnerKind::model, 0, 0);
-      const ResourceObject* dk1 = find_object(gm.manifest, ObjectKind::kv_exact, OwnerKind::model, 0, 1);
-      sizes = sizes && dk0 && dk1 && dk0->bytes == uint64_t(g->kv_cap) * drow && dk1->bytes == uint64_t(ring16) * drow;
+      for (int side = 0; side < 2; ++side) {
+        const ResourceObject* dk0 =
+            find_object(gm.manifest, ObjectKind::kv_exact, OwnerKind::model, 0, interfaces::drafter_kv_part(0, side));
+        const ResourceObject* dk1 =
+            find_object(gm.manifest, ObjectKind::kv_exact, OwnerKind::model, 0, interfaces::drafter_kv_part(1, side));
+        sizes = sizes && dk0 && dk1 && dk0->bytes == uint64_t(g->kv_cap) * drow &&
+                dk1->bytes == uint64_t(ring16) * drow;
+      }
     }
     check(ring8 > 0 && ring8 < g->kv_cap && ring16 > 0, at + ": its windows stay rings under the bound geometry");
     check(sizes, at + ": every visit's planes, drafts and the drafter's caches are sized from the geometry");
