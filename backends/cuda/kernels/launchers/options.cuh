@@ -64,7 +64,7 @@ struct KernelOptions {
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
-  bool lora_glu = true;       // the SwiGLU takes gate's and up's adapter products, for ranks of one lane (LoraGlu)
+  bool lora_glu = true;       // the SwiGLU takes gate's and/or up's adapter products, for ranks <= 32 (LoraGlu)
   bool log_shapes = false;    // the backend prints every GEMM shape once
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option

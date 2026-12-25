@@ -487,7 +487,7 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename Q8Loca
         const float up_v = s[r * 64 + 32 + lane];
         const float act_v = (glu.exact && glu.act == FLYX_MOE_SWIGLU) ? situ_exact::situ(gate, up_v, 0.f, 0.f)
                                                                       : glu_act(glu.act, gate) * up_v;
-        put_q8(glu.o, r, g, act_v);
+        put_q8<false, true>(glu.o, r, g, act_v);
       }
     }
   }
@@ -2117,6 +2117,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   g.o.q8_d = sc.q8_glu_scale;
   g.o.q8_sums = sc.q8_glu_sums;
   g.o.q8_k = u.I;
+  g.o.also = u.also;
   return g;
 }
 

@@ -69,6 +69,11 @@ struct Adapters {
   int max_rank = 0;           // max(rank[0 .. n_in])
   bf16 *a_in = nullptr, *a_out = nullptr;
   bf16* b[6] = {};  // each linear's b (nullptr when rank[i] == 0): q, [gate], k, v, o; gate, up, down; GDN; RelAttn
+  LoraDownMat down_in() const { return LoraDownMat{a_in}; }
+  LoraDownMat down_out() const { return LoraDownMat{a_out}; }
+  LoraDownMat down_in_at(int lin, int K) const {
+    return LoraDownMat{a_in ? a_in + size_t(u_off[lin]) * size_t(K) : nullptr};
+  }
   explicit operator bool() const { return max_rank > 0; }
 };
 

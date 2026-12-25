@@ -151,14 +151,21 @@ struct NormRows {
   float offset = 0.f, eps = 0.f;
 };
 void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L);
-// An MLP's adapters' second products on gate and up (lora_up's, the same bits) taken by the SwiGLU as it reads them:
-// u [rows][ldu] (gate's at 0, up's at rank, unscaled), gate and up their b's [I, rank].  rank 0: none.
+// An MLP's adapters' second products on gate and/or up (lora_up's, the same bits) taken by SwiGLU/GeGLU as it reads
+// them: u [rows][ldu] (unscaled), with independent gate and up halves (either half may have rank == 0 to skip that
+// half; each active half uses its own b [I, rank], rank, scale, and u_col offset in u).
 struct LoraGlu {
   const float* u = nullptr;
   int ldu = 0;
-  const bf16 *gate = nullptr, *up = nullptr;
-  int rank = 0;
-  float scale = 1.f;
+  const bf16* gate_b = nullptr;
+  int gate_rank = 0;
+  float gate_scale = 1.f;
+  int gate_u_col = 0;
+  const bf16* up_b = nullptr;
+  int up_rank = 0;
+  float up_scale = 1.f;
+  int up_u_col = 0;
+  __host__ __device__ bool active() const { return gate_rank > 0 || up_rank > 0; }
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
                   const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false,
