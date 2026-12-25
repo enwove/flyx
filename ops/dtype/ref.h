@@ -33,6 +33,34 @@ inline double e4m3_to_double(uint8_t b) {
   return (b & 0x80) ? -v : v;
 }
 
+// Packed LoRA element decoding (ABI 146, patch-packed-1): exact double(q) * bf16_to_double(scale) for a [rows, cols]
+// FLYX_DT_LORA_Q4_64 (signed 4-bit two's complement, low nibble first) or FLYX_DT_LORA_Q8_64 (int8_t) table.
+inline double load_lora_packed(int32_t dtype, const uint8_t* data, int64_t cols, size_t row, size_t col) {
+  const int64_t blocks = flyx_lora_packed_scale_blocks(cols);
+  const int64_t row_bytes = flyx_lora_packed_row_bytes(dtype, cols);
+  if (row_bytes <= 0) return 0.0;
+  const uint8_t* rp = data + row * size_t(row_bytes);
+  uint16_t sb = 0;
+  std::memcpy(&sb, rp + (col / 64) * 2, 2);
+  const double scale = bf16_to_double(sb);
+  const uint8_t* body = rp + size_t(blocks) * 2;
+  if (dtype == FLYX_DT_LORA_Q8_64) return double(static_cast<int8_t>(body[col])) * scale;
+  const uint8_t byte = body[col / 2];
+  const uint8_t nib = (col & 1) ? static_cast<uint8_t>(byte >> 4) : static_cast<uint8_t>(byte & 0xFu);
+  const int q = nib > 7 ? int(nib) - 16 : int(nib);
+  return double(q) * scale;
+}
+
+inline std::vector<double> dequant_lora_packed(const flyx_tensor_view* t) {
+  if (!t || t->ndim != 2 || t->shape[0] < 0 || t->shape[1] <= 0 || !flyx_dtype_is_lora_packed(t->dtype)) return {};
+  const size_t R = size_t(t->shape[0]), C = size_t(t->shape[1]);
+  const auto* p = static_cast<const uint8_t*>(t->data);
+  std::vector<double> out(R * C);
+  for (size_t r = 0; r < R; ++r)
+    for (size_t c = 0; c < C; ++c) out[r * C + c] = load_lora_packed(t->dtype, p, t->shape[1], r, c);
+  return out;
+}
+
 // Element i of a stored tensor, as double (0 for types that are not numbers on their own).
 inline double load(const flyx_tensor_view* t, size_t i) {
   const auto* p = static_cast<const uint8_t*>(t->data);
@@ -60,7 +88,9 @@ inline double load(const flyx_tensor_view* t, size_t i) {
     // A GGUF's F8_E4M3 weights (their ".scale" applies on top) here, not as a case: with FMA, GCC builds a switch of
     // one case more so that a sum of load()s rounds unlike linear()'s (tests/ops/sums_test.cpp).
     default:
-      return t->dtype == FLYX_DT_F8E4M3       ? e4m3_to_double(p[i])
+      return t->dtype == FLYX_DT_F8E4M3                                          ? e4m3_to_double(p[i])
+             : flyx_dtype_is_lora_packed(t->dtype) && t->ndim == 2 && t->shape[1] > 0
+                 ? load_lora_packed(t->dtype, p, t->shape[1], i / size_t(t->shape[1]), i % size_t(t->shape[1]))
              : flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i)
                                            : 0.0;
   }

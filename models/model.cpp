@@ -287,6 +287,7 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
     l.rank = d.at("rank").get<int>();
     l.scale = d.at("scale").get<float>();
     l.layers = d.at("layers").get<int>();
+    l.packed = d.value("packed", false);
     if (d.value("layout", "") != "hf") throw std::runtime_error("lora: an adapter in a row order other than hf's");
     if (d.contains("modules") && !d.at("modules").is_null()) {
       const nlohmann::json& mods = d.at("modules");
@@ -294,12 +295,15 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
       for (auto it = mods.begin(); it != mods.end(); ++it) {
         if (!it.value().is_object()) throw std::runtime_error("lora: module entry must be a JSON object");
         const int r = it.value().at("rank").get<int>();
+        const int r8 = it.value().value("rank8", 0);
         const float sc = it.value().at("scale").get<float>();
-        if (r < 1 || r > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-          throw std::runtime_error("lora: module " + it.key() + " has rank " + std::to_string(r) + ", scale " +
-                                   std::to_string(sc) + " (a rank of 1 to " + std::to_string(kMaxHeadDim) +
-                                   ", a finite scale other than 0)");
-        l.modules.emplace(it.key(), CompanionLora::Entry{r, sc});
+        if (!l.packed && r8 != 0)
+          throw std::runtime_error("lora: module " + it.key() + " has rank8 without packed format");
+        if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
+          throw std::runtime_error("lora: module " + it.key() + " has rank " + std::to_string(r) + ", rank8 " +
+                                   std::to_string(r8) + ", scale " + std::to_string(sc) + " (total rank 1 to " +
+                                   std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
+        l.modules.emplace(it.key(), CompanionLora::Entry{r, r8, sc});
       }
     }
     const bool global_ok = l.rank >= 1 && l.rank <= kMaxHeadDim && std::isfinite(l.scale) && l.scale != 0.f;
@@ -320,13 +324,39 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
 
 flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a_shape,
                        std::vector<int64_t> b_shape) {
-  if (!l) return flyx_lora{-1, -1, 0, l.scale};
+  if (!l) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
   const std::string c = ModelFile::companion_name(l.companion, name);
-  if (!has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale};
-  const auto [r, sc] = l.for_linear(name);
-  if (r < 1 || r > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-    throw std::runtime_error(name + ": invalid adapter rank " + std::to_string(r) + " or scale " + std::to_string(sc));
-  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), r, sc};
+  if (!has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
+  const auto [r, r8, sc] = l.for_linear(name);
+  if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
+    throw std::runtime_error(name + ": invalid adapter rank " + std::to_string(r) + " (rank8 " + std::to_string(r8) +
+                             ") or scale " + std::to_string(sc));
+  if (l.packed) {
+    if (a_shape.size() != 2 || b_shape.size() != 2)
+      throw std::runtime_error(name + ": packed LoRA adapters support 2D linears only");
+    const int64_t in_dim = a_shape[1], out_dim = b_shape[1];
+    const int wa = weight(c + ".lora_a", std::move(a_shape));
+    const int wb = weight(c + ".lora_b", std::move(b_shape));
+    const int dta = weights[size_t(wa)].t->dtype, dtb = weights[size_t(wb)].t->dtype;
+    if (!flyx_dtype_is_lora_packed(dta) || dta != dtb)
+      throw std::runtime_error(std::string(weights[size_t(wa)].t->name) +
+                               ": packed adapter must use matching FLYX_DT_LORA_Q4_64 or FLYX_DT_LORA_Q8_64");
+    int wa8 = -1, wb8 = -1;
+    if (r8 > 0) {
+      if (dta != FLYX_DT_LORA_Q4_64)
+        throw std::runtime_error(name + ": rank8 anchor requires 4-bit primary adapter");
+      wa8 = weight(c + ".lora_a8", {r8, in_dim});
+      wb8 = weight(c + ".lora_b8", {r8, out_dim});
+      if (weights[size_t(wa8)].t->dtype != FLYX_DT_LORA_Q8_64 ||
+          weights[size_t(wb8)].t->dtype != FLYX_DT_LORA_Q8_64)
+        throw std::runtime_error(name + ": anchor adapter must use FLYX_DT_LORA_Q8_64");
+    } else if (has(c + ".lora_a8") || has(c + ".lora_b8")) {
+      throw std::runtime_error(name + ": unexpected .lora_a8 / .lora_b8 with rank8 == 0");
+    }
+    return flyx_lora{wa, wb, r, sc, wa8, wb8, r8, 0};
+  }
+  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), r, sc,
+                    -1, -1, 0, 0};
   for (int w : {a.a, a.b}) {
     const int dt = weights[size_t(w)].t->dtype;
     if (dt != FLYX_DT_BF16 && dt != FLYX_DT_F16 && dt != FLYX_DT_F32)

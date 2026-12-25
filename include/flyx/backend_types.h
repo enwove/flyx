@@ -83,8 +83,35 @@ typedef enum {
   /* GGML's MXFP4 (ABI 45, GGML type 39): 32 e2m1 values with one E8M0 scale. */
   FLYX_DT_GGML_MXFP4 = 30,
   /* GGML's Q2_0 (ABI 45, GGML type 42): 64 2-bit values (q - 1) with one binary16 scale. */
-  FLYX_DT_GGML_Q2_0 = 31
+  FLYX_DT_GGML_Q2_0 = 31,
+  /* Packed low-rank adapter matrices (ABI 146, patch-packed-1): logical shape [rows, cols], each row storing
+   * ceil(cols / 64) little-endian uint16_t bfloat16 block scales followed by ceil(cols * bits / 8) bytes of signed
+   * two's-complement codes (4-bit: two nibbles per byte, low nibble first; 8-bit: int8_t).  Exact in float32:
+   * float(q) * bf16_to_float(scale). */
+  FLYX_DT_LORA_Q4_64 = 32,
+  FLYX_DT_LORA_Q8_64 = 33
 } flyx_dtype;
+
+/* Whether `dtype` is one of the packed LoRA adapter formats (ABI 146). */
+FLYX_ABI_INLINE int flyx_dtype_is_lora_packed(int32_t dtype) {
+  return dtype == FLYX_DT_LORA_Q4_64 || dtype == FLYX_DT_LORA_Q8_64;
+}
+/* 64-element scale blocks per row for a packed LoRA matrix of width `cols`. */
+FLYX_ABI_INLINE int64_t flyx_lora_packed_scale_blocks(int64_t cols) {
+  return cols > 0 ? (cols + 63) / 64 : 0;
+}
+/* Code-plane bytes per row for a packed LoRA matrix of width `cols` (0 for non-packed dtypes or cols <= 0). */
+FLYX_ABI_INLINE int64_t flyx_lora_packed_code_bytes(int32_t dtype, int64_t cols) {
+  if (cols <= 0) return 0;
+  if (dtype == FLYX_DT_LORA_Q4_64) return (cols + 1) / 2;
+  if (dtype == FLYX_DT_LORA_Q8_64) return cols;
+  return 0;
+}
+/* Serialized patch-packed-1 row bytes for a packed LoRA matrix of width `cols` (scales + codes; 0 otherwise). */
+FLYX_ABI_INLINE int64_t flyx_lora_packed_row_bytes(int32_t dtype, int64_t cols) {
+  if (!flyx_dtype_is_lora_packed(dtype) || cols <= 0) return 0;
+  return 2 * flyx_lora_packed_scale_blocks(cols) + flyx_lora_packed_code_bytes(dtype, cols);
+}
 
 /* A GGML block type's weights per block and bytes per block; 0 for any other dtype. */
 static inline int32_t flyx_block_values(int32_t dtype) {

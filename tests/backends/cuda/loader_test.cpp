@@ -1996,7 +1996,7 @@ void variable_rank_adapters_sizing() {
   using flyx::interfaces::adapter_sizing::out_padded_rank;
   using flyx::interfaces::op_sizing::lora_down_part_floats;
 
-  auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s}; };
+  auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
 
   // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
   const flyx_lora attn_l[4] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
@@ -2056,10 +2056,93 @@ void variable_rank_adapters_sizing() {
   // Negative rank rejected.
   bool neg_threw = false;
   try {
-    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f}, mk(0, 0.f)};
+    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f, -1, -1, 0, 0}, mk(0, 0.f)};
     (void)shape_adapters(bad, 3);
   } catch (const std::exception&) { neg_threw = true; }
   require(neg_threw, "shape_adapters rejects negative rank");
+
+  // Packed 4-bit + 8-bit anchor shape_adapters(d, ...) (ABI 146): exact unpadded ranks, 8-bit-only, mixed r4+r8,
+  // head n=1, align4 row_needs, and validation refusals.
+  {
+    std::deque<flyx_tensor_view> tvs;
+    std::vector<flyx_weight> ws;
+    auto add_w = [&](int32_t dt, int r, int cols) {
+      flyx_tensor_view tv{};
+      tv.dtype = dt;
+      tv.ndim = 2;
+      tv.shape[0] = r;
+      tv.shape[1] = cols;
+      tv.nbytes = flyx_dtype_is_lora_packed(dt) ? uint64_t(r) * uint64_t(flyx_lora_packed_row_bytes(dt, cols))
+                                                : uint64_t(r) * uint64_t(cols) * 2ull;
+      tvs.push_back(tv);
+      ws.push_back({&tvs.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int(ws.size()) - 1;
+    };
+    auto mk_p = [&](int in, int out, int r4, int r8, float s) -> flyx_lora {
+      if (r4 == 0 && r8 == 0) return {-1, -1, 0, 0.f, -1, -1, 0, 0};
+      if (r4 == 0)
+        return {add_w(FLYX_DT_LORA_Q8_64, r8, in), add_w(FLYX_DT_LORA_Q8_64, r8, out), r8, s, -1, -1, 0, 0};
+      const int a4 = add_w(FLYX_DT_LORA_Q4_64, r4, in), b4 = add_w(FLYX_DT_LORA_Q4_64, r4, out);
+      if (r8 == 0) return {a4, b4, r4, s, -1, -1, 0, 0};
+      return {a4, b4, r4, s, add_w(FLYX_DT_LORA_Q8_64, r8, in), add_w(FLYX_DT_LORA_Q8_64, r8, out), r8, 0};
+    };
+    const flyx_lora pl[4] = {
+        mk_p(256, 256, 3, 1, 2.0f),   // q: r4=3, r8=1
+        mk_p(256, 128, 0, 0, 0.0f),   // k: skipped
+        mk_p(256, 128, 0, 2, 0.5f),   // v: 8-bit-only r8=2
+        mk_p(256, 256, 7, 1, 1.5f),   // o: r4=7, r8=1
+    };
+    const flyx_lora phead = mk_p(256, 1024, 3, 1, 1.0f);
+    const flyx_lora dense_w = {add_w(FLYX_DT_BF16, 4, 256), add_w(FLYX_DT_BF16, 256, 4), 4, 1.0f, -1, -1, 0, 0};
+    flyx_model_desc pd{};
+    pd.n_weights = int32_t(ws.size());
+    pd.weights = ws.data();
+
+    const Adapters pa = shape_adapters(pd, pl, 4);
+    require(pa.packed && pa.n_in == 3 && pa.in_rank4 == 3 && pa.in_rank8 == 3 && pa.in_rank == 6 &&
+                pa.out_rank4 == 7 && pa.out_rank8 == 1 && pa.out_rank == 8 && pa.max_rank == 8 &&
+                pa.rank4[0] == 3 && pa.rank8[0] == 1 && pa.rank[0] == 4 && pa.u_off4[0] == 0 && pa.u_off8[0] == 0 &&
+                pa.rank[1] == 0 && pa.u_off4[1] == 3 && pa.u_off8[1] == 1 &&
+                pa.rank4[2] == 0 && pa.rank8[2] == 2 && pa.rank[2] == 2 && pa.u_off4[2] == 3 && pa.u_off8[2] == 1 &&
+                pa.rank4[3] == 7 && pa.rank8[3] == 1 && pa.rank[3] == 8,
+            "shape_adapters(packed attn): exact unpadded rank4/rank8/u_off4/u_off8");
+    const Adapters ph = shape_adapters(pd, &phead, 1);
+    require(ph.packed && ph.n_in == 0 && ph.in_rank == 0 && ph.out_rank4 == 3 && ph.out_rank8 == 1 &&
+                ph.out_rank == 4 && ph.max_rank == 4,
+            "shape_adapters(packed head): n=1 lands in out_rank4/out_rank8");
+
+    // row_needs aligns unpadded packed n.lora up to a multiple of 4 floats (5 -> 8) while sizing lora_part exactly.
+    {
+      flyx_bmodel m;
+      m.hidden = 256;
+      MlpBlock mlp;
+      mlp.hidden = 256;
+      mlp.inter = 512;
+      const flyx_lora pmlp[3] = {mk_p(256, 512, 3, 1, 1.0f), mk_p(256, 512, 1, 0, 1.0f), mk_p(512, 256, 3, 0, 1.0f)};
+      pd.n_weights = int32_t(ws.size());
+      pd.weights = ws.data();
+      mlp.lora = shape_adapters(pd, pmlp, 3);  // in_rank=5 (4+1), out_rank=3
+      m.blocks = {mlp};
+      const RowNeeds n = row_needs(&m);
+      const int want_part = std::max(lora_down_part_floats(5, 256, 1), lora_down_part_floats(3, 512, 1));
+      require(n.lora == 8 && n.lora_part == want_part,
+              "row_needs(packed mlp): n.lora aligned to 4 floats (5->8), lora_part exact");
+    }
+
+    // Refusals: mixed dense + packed, rank==0 && rank8>0, rank8>0 on Q8_64 primary.
+    auto throws_sa = [&](const flyx_lora* arr, int n) {
+      try {
+        (void)shape_adapters(pd, arr, n);
+        return false;
+      } catch (const std::exception&) { return true; }
+    };
+    const flyx_lora mix_bad[2] = {pl[0], dense_w};
+    const flyx_lora r8_only_bad[1] = {{-1, -1, 0, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
+    const flyx_lora q8_plus_r8_bad[1] = {{pl[2].a, pl[2].b, 2, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
+    require(throws_sa(mix_bad, 2), "shape_adapters refuses mixing dense and packed LoRA in one block");
+    require(throws_sa(r8_only_bad, 1), "shape_adapters refuses rank=0 with rank8>0");
+    require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
+  }
 
   // row_needs parity with adapter_sizing + op_sizing on heterogeneous blocks (down-only MLP + asymmetric MoE).
   {

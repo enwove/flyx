@@ -184,7 +184,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   auto adapter = [&](const std::string& linear, int64_t out, int64_t in) {
     if (peft) return T.lora(peft, linear, out, in);
     const flyx_lora l{T.weight(linear + ".lora_a", {lora.rank, in}), T.weight(linear + ".lora_b", {out, lora.rank}),
-                      lora.rank, lora.scale};
+                      lora.rank, lora.scale, -1, -1, 0, 0};
     for (int w : {l.a, l.b})
       if (T.weights[size_t(w)].t->dtype != FLYX_DT_BF16)
         throw std::runtime_error(std::string(T.weights[size_t(w)].t->name) + ": an adapter that is not bf16");

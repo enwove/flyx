@@ -53,9 +53,18 @@ inline bool plain_tensor_nbytes(int dtype, const std::vector<int64_t>& shape, ui
   return true;
 }
 
-// Byte size of a tensor of any dtype a file may hold: plain_tensor_nbytes's, or GGML blocks whose rows (the last
-// dimension) are whole blocks.
+// Byte size of a tensor of any dtype a file may hold: plain_tensor_nbytes's, packed LoRA (patch-packed-1), or GGML
+// blocks whose rows (the last dimension) are whole blocks.
 inline bool tensor_nbytes(int dtype, const std::vector<int64_t>& shape, uint64_t* out) {
+  if (flyx_dtype_is_lora_packed(dtype)) {
+    if (shape.size() != 2 || shape[0] < 0 || shape[1] <= 0) return false;
+    const int64_t rb = flyx_lora_packed_row_bytes(dtype, shape[1]);
+    if (rb <= 0) return false;
+    const uint64_t rows = static_cast<uint64_t>(shape[0]), urb = static_cast<uint64_t>(rb);
+    if (rows != 0 && rows > std::numeric_limits<uint64_t>::max() / urb) return false;
+    *out = rows * urb;
+    return true;
+  }
   const int64_t per = flyx_block_values(dtype);
   if (!per) return plain_tensor_nbytes(dtype, shape, out);
   if (shape.empty() || shape.back() % per) return false;
@@ -173,6 +182,12 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
 bool is_peft_dir(const std::string& path, const PathAllowFn& allow_path = {});
 bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::MappedFile>>* maps,
                    ModelFile::Contents* out, std::string* err, const PathAllowFn& allow_path = {});
+// A 4-bit (+ optional 8-bit anchor) packed LoRA adapter (patch-packed-1 safetensors): either a standalone
+// .safetensors file or a directory holding a single patch-packed-1 .safetensors file, zero-copy mapped with
+// FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 tensor views in logical shapes [r, in] / [r, out].
+bool is_packed_lora(const std::string& path, const PathAllowFn& allow_path = {});
+bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::MappedFile>>* maps,
+                      ModelFile::Contents* out, std::string* err, const PathAllowFn& allow_path = {});
 // The most an adapter_config.json, and a safetensors file's header (its JSON), may hold: 16 MiB each, where PEFT
 // writes a few hundred bytes and a few KiB.  read_peft_dir refuses past them before it reads or parses either, a
 // fetch of an adapter from the Hub before it downloads either file, the Hub's read of a header

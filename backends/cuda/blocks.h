@@ -53,27 +53,75 @@ struct LayerNormW {
   float eps = 0.f;
 };
 
-// A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA, or PEFT --lora with optional per-linear
-// rank_pattern / alpha_pattern), y = W x + scale_i b_i (a_i x) on each adapted linear: each active linear's rank
-// padded individually to a multiple of 8 (rank[i] == 0: none on linear i, omitted from upload); the active a's of the
-// n_in input-side linears stacked in a_in (column offset u_off[i], total in_rank), the output-side linear's a in a_out
-// (out_rank), and each active linear's b in b[i].  max_rank == 0: none.  A relative attention's, a sparse MoE's and
-// the head's (ABI 92) as their blocks below say.
+// Split-plane device pointers for a packed 4-bit (+ optional 8-bit anchor) LoRA tensor (ABI 146).
+struct PackedPlane {
+  const uint8_t* q4 = nullptr;
+  const uint16_t* s4 = nullptr;
+  const int8_t* q8 = nullptr;
+  const uint16_t* s8 = nullptr;
+};
+
+// A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43 / ABI 146 packed: a V-LoRA, PEFT --lora, or
+// patch-packed-1 4-bit/8-bit), y = W x + scale_i b_i (a_i x) on each adapted linear:
+// - Dense BF16 (packed == false): each active linear's rank padded individually to a multiple of 8 (rank[i] == 0:
+//   omitted); active a's of the n_in input-side linears stacked in a_in (column offset u_off[i]), output-side in
+//   a_out, each active b in b[i].
+// - Packed (packed == true): exact unpadded rank[i] = rank4[i] + rank8[i]; active input-side 4-bit rows stacked in
+//   a_in_p.{q4,s4} (offset u_off4[i], total in_rank4) and 8-bit rows in a_in_p.{q8,s8} (offset u_off8[i], total
+//   in_rank8); output-side in a_out_p; each linear's transposed B^T [r, out] in b_p[i].
+// max_rank == 0: none.
 struct Adapters {
   int n_in = 0;               // input-side linears stacked in a_in (0 for head, 2 mlp/moe, 3/4 attn, 4 gdn, 5 rel_attn)
-  int rank[6] = {};           // per-linear padded rank (multiple of 8; 0: none on this linear)
+  int rank[6] = {};           // per-linear active rank (BF16: multiple of 8; packed: exact rank4 + rank8; 0: none)
   float scale[6] = {};        // per-linear float32 scale
-  int u_off[6] = {};          // column offset in a_in / u for input-side linears (0 for output-side)
+  int u_off[6] = {};          // BF16: column offset in a_in / u for input-side linears (0 for output-side)
   int in_rank = 0;            // sum of rank[0 .. n_in - 1]
   int out_rank = 0;           // rank[n_in] (output-side linear, or linear 0 for head)
   int max_rank = 0;           // max(rank[0 .. n_in])
   bf16 *a_in = nullptr, *a_out = nullptr;
-  bf16* b[6] = {};  // each linear's b (nullptr when rank[i] == 0): q, [gate], k, v, o; gate, up, down; GDN; RelAttn
-  LoraDownMat down_in() const { return LoraDownMat{a_in}; }
-  LoraDownMat down_out() const { return LoraDownMat{a_out}; }
-  LoraDownMat down_in_at(int lin, int K) const {
-    return LoraDownMat{a_in ? a_in + size_t(u_off[lin]) * size_t(K) : nullptr};
+  bf16* b[6] = {};            // BF16: each linear's b (nullptr when rank[i] == 0)
+  bool packed = false;
+  int rank4[6] = {};
+  int rank8[6] = {};
+  int u_off4[6] = {};
+  int u_off8[6] = {};
+  int in_rank4 = 0, in_rank8 = 0;
+  int out_rank4 = 0, out_rank8 = 0;
+  PackedPlane a_in_p{};
+  PackedPlane a_out_p{};
+  PackedPlane b_p[6]{};
+
+  LoraDownMat down_in() const {
+    if (packed) return LoraDownMat{nullptr, a_in_p.q4, a_in_p.s4, a_in_p.q8, a_in_p.s8, in_rank4, in_rank8, true};
+    return LoraDownMat{a_in};
   }
+  LoraDownMat down_out() const {
+    if (packed)
+      return LoraDownMat{nullptr, a_out_p.q4, a_out_p.s4, a_out_p.q8, a_out_p.s8, out_rank4, out_rank8, true};
+    return LoraDownMat{a_out};
+  }
+  LoraDownMat down_in_slice(int first, int count, int K) const {
+    if (!packed) return LoraDownMat{a_in ? a_in + size_t(u_off[first]) * size_t(K) : nullptr};
+    int n4 = 0, n8 = 0;
+    for (int i = 0; i < count; ++i) n4 += rank4[first + i], n8 += rank8[first + i];
+    const size_t cb4 = size_t(flyx_lora_packed_code_bytes(FLYX_DT_LORA_Q4_64, K));
+    const size_t cb8 = size_t(flyx_lora_packed_code_bytes(FLYX_DT_LORA_Q8_64, K));
+    const size_t nb = size_t(flyx_lora_packed_scale_blocks(K));
+    LoraDownMat m;
+    m.packed = true;
+    m.n4 = n4;
+    m.n8 = n8;
+    if (n4 > 0 && a_in_p.q4) {
+      m.q4 = a_in_p.q4 + size_t(u_off4[first]) * cb4;
+      m.s4 = a_in_p.s4 + size_t(u_off4[first]) * nb;
+    }
+    if (n8 > 0 && a_in_p.q8) {
+      m.q8 = a_in_p.q8 + size_t(u_off8[first]) * cb8;
+      m.s8 = a_in_p.s8 + size_t(u_off8[first]) * nb;
+    }
+    return m;
+  }
+  LoraDownMat down_in_at(int lin, int K) const { return down_in_slice(lin, 1, K); }
   explicit operator bool() const { return max_rank > 0; }
 };
 
@@ -279,6 +327,7 @@ struct PerLayerInputBlock {
 // Final norm -> logits -> the token choice per row.
 struct HeadBlock {
   int hidden = 0, vocab = 0;   // vocab is vocab_out (unpadded) when vocab_out > 0
+  int lora_vocab = 0;          // padded vocab width of head.lora's B^T rows (flyx_head_block::vocab)
   float softcap = 0.f;         // >0: z = softcap * tanh(z / softcap)
   float logit_scale = 1.f;     // every logit times this before the softcap (flyx_head_block::logit_scale)
   Norm norm;

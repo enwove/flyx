@@ -50,7 +50,9 @@ inline double dtype_element_bytes(flyx_dtype dtype) {
     case FLYX_DT_I64: return 8.0;
     case FLYX_DT_U8:
     case FLYX_DT_F8E4M3: return 1.0;
-    case FLYX_DT_NVFP4: return 0.5 + 1.0 / 16.0;  // 4-bit E2M1 codes + 1-byte E4M3 scale per 16 values
+    case FLYX_DT_NVFP4: return 0.5 + 1.0 / 16.0;       // 4-bit E2M1 codes + 1-byte E4M3 scale per 16 values
+    case FLYX_DT_LORA_Q4_64: return 0.5 + 2.0 / 64.0;  // 4-bit signed codes + 2-byte BF16 scale per 64 values
+    case FLYX_DT_LORA_Q8_64: return 1.0 + 2.0 / 64.0;  // 8-bit signed codes + 2-byte BF16 scale per 64 values
     default: return 0.0;
   }
 }

@@ -53,14 +53,12 @@ uint64_t node_bytes(const flyx_model_desc& d, std::initializer_list<int> weights
   return b + interfaces::adapter_sizing::block_bytes(d, block);
 }
 
-// An adapter's rank as uploaded (adapter_sizing::padded_rank), 0 for none.
-int uploaded_rank(int stored) { return stored > 0 ? interfaces::adapter_sizing::padded_rank(stored) : 0; }
-
-// A block's adapters run stacked input-side down-projections (`in_rank` padded floats over `in_dim`) and an optional
-// output-side down-projection (`out_rank` padded floats over `last_in`); `max_rank` is the block's widest padded rank.
+// A block's adapters run stacked input-side down-projections (`in_rank` floats over `in_dim`) and an optional
+// output-side down-projection (`out_rank` floats over `last_in`); `max_rank` is the block's widest uploaded rank.
+// `ws.lora` aligns `ldu` to 4 floats (16 bytes) matching CUDA state.cpp row_needs without padding packed weights.
 void add_lora_part(GenericWorkspaceDims& ws, int in_rank, int out_rank, int max_rank, int in_dim, int last_in) {
   if (in_rank <= 0 && out_rank <= 0) return;
-  ws.lora = std::max({ws.lora, in_rank, out_rank});
+  ws.lora = interfaces::adapter_sizing::align4(std::max({ws.lora, in_rank, out_rank}));
   if (in_rank > 0 && in_dim > 0)
     ws.lora_part = std::max(ws.lora_part, op_sizing::lora_down_part_floats(in_rank, in_dim, 1));
   if (out_rank > 0 && last_in > 0)
@@ -142,8 +140,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       flyx_lora attn_l[5];
       int attn_in[5], attn_out[5];
       const int attn_n = as::attn_loras(a, attn_l, attn_in, attn_out);
-      add_lora_part(ws, as::in_padded_rank(attn_l, attn_n - 1), as::out_padded_rank(attn_l[attn_n - 1]),
-                    as::max_padded_rank(attn_l, attn_n), a.hidden, q_dim);
+      add_lora_part(ws, as::in_rank(d, attn_l, attn_n - 1), as::out_rank(d, attn_l[attn_n - 1]),
+                    as::max_rank(d, attn_l, attn_n), a.hidden, q_dim);
       if (dsa) {
         // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
         // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
@@ -174,8 +172,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
         add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
       add_decode_once(ws, d, {g.out}, vw);
       namespace as = interfaces::adapter_sizing;
-      add_lora_part(ws, as::in_padded_rank(g.lora, 4), as::out_padded_rank(g.lora[4]), as::max_padded_rank(g.lora, 5),
-                    g.hidden, vw);
+      add_lora_part(ws, as::in_rank(d, g.lora, 4), as::out_rank(d, g.lora[4]), as::max_rank(d, g.lora, 5), g.hidden,
+                    vw);
     } else if (blk.kind == FLYX_BLOCK_MLP) {
       const auto& f = blk.mlp;
       // FLYX_MOE_RELU2 has no gate: up's rows alone, no gate half.
@@ -192,8 +190,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       add_decode_once(ws, d, {f.gate, f.up}, f.hidden);
       add_decode_once(ws, d, {f.down}, f.inter);
       namespace as = interfaces::adapter_sizing;
-      add_lora_part(ws, as::in_padded_rank(f.lora, 2), as::out_padded_rank(f.lora[2]), as::max_padded_rank(f.lora, 3),
-                    f.hidden, f.inter);
+      add_lora_part(ws, as::in_rank(d, f.lora, 2), as::out_rank(d, f.lora[2]), as::max_rank(d, f.lora, 3), f.hidden,
+                    f.inter);
     } else if (blk.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
       // Every layer's input of a row at once: the embedded rows' projection into them, in the projection slot.
       const auto& q = blk.per_layer_input;
@@ -238,8 +236,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       add_lora_part(ws, in_rank, out_rank, max_rank, e.hidden, 0);
     } else if (blk.kind == FLYX_BLOCK_HEAD) {
       const auto& h = blk.head;
-      if (const int rank = uploaded_rank(h.lora.rank); rank > 0) {
-        ws.lora = std::max(ws.lora, rank);
+      if (const int rank = interfaces::adapter_sizing::out_rank(d, h.lora); rank > 0) {
+        ws.lora = interfaces::adapter_sizing::align4(std::max(ws.lora, rank));
         ws.k_max = std::max(ws.k_max, rank);
       }
       // The backend stages a GGML head's inputs once with the layers' (for_each_decode_once_candidate).
@@ -324,7 +322,7 @@ uint64_t norm_vector_bytes(const flyx_tensor_view* t) {
 
 int max_lora_rank(std::span<const flyx_lora> loras) {
   int r = 0;
-  for (const auto& l : loras) r = std::max(r, l.rank);
+  for (const auto& l : loras) r = std::max(r, l.rank + (l.rank8 > 0 ? l.rank8 : 0));
   return r;
 }
 
@@ -370,7 +368,9 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   if (has_head && d.blocks[head].head.norm.w >= 0) {
     head_norm_bytes = norm_vector_bytes(d.weights[d.blocks[head].head.norm.w].t);
   }
-  const int head_lora_rank = has_head ? uploaded_rank(d.blocks[head].head.lora.rank) : 0;
+  const int head_lora_rank =
+      has_head ? interfaces::adapter_sizing::align4(interfaces::adapter_sizing::out_rank(d, d.blocks[head].head.lora))
+               : 0;
 
   ModelTreeBuilder tb;
   ModuleNode root = tb.make_node(spec.name, ModuleKind::model);

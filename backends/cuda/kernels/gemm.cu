@@ -362,6 +362,11 @@ void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, boo
 
 void lora_down(const float* x, int ldx, LoraDownMat a, int n, int K, float scale, float* u, int ldu, int rows,
                const Launch& L) {
+  if (a.packed) {
+    lora_down_rows(x, ldx, a, n, K, u, ldu, rows, nullptr, 0, L.st);
+    scale_rows(u, ldu, n, scale, rows, L);  // none at scale 1
+    return;
+  }
   gemm(x, ldx, a.w, n, K, u, ldu, rows, false, L);
   scale_rows(u, ldu, n, scale, rows, L);  // none at scale 1
 }
@@ -495,6 +500,10 @@ void lora_down_round(const float* x, int ldx, LoraDownMat a, int n, int K, float
                      cudaStream_t st) {
   if (K % 8) throw std::logic_error("lora_down_round: K is no multiple of 8");
   if (rows <= 0 || n <= 0) return;
+  if (a.packed) {
+    lora_down_rows(x, ldx, a, n, K, u, ldu, rows, nullptr, 0, st);
+    return;
+  }
   const bool vec4 = (ldx % 4) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
   if (vec4)
     k_lora_down<true><<<dim3(n, ceil_div(rows, kLoraDownBlockRows)), 256, 0, st>>>(x, ldx, a.w, K, u, ldu, rows);
@@ -502,8 +511,8 @@ void lora_down_round(const float* x, int ldx, LoraDownMat a, int n, int K, float
     k_lora_down<false><<<dim3(n, ceil_div(rows, kLoraDownBlockRows)), 256, 0, st>>>(x, ldx, a.w, K, u, ldu, rows);
 }
 
-// Weight reader for k_lora_down_split (Wave 159 seam: future 4-bit Q4Q8Row drops straight in).
-// Kept in a named namespace (external linkage) so NVCC allows it as a __global__ template argument.
+// Weight readers for k_lora_down_split (dense BF16 and packed 4-bit + 8-bit anchor split-plane).
+// Kept in a named namespace (external linkage) so NVCC allows them as __global__ template arguments.
 namespace lora_detail {
 struct Bf16Row {
   const bf16* a;
@@ -515,6 +524,41 @@ struct Bf16Row {
     for (int e = 0; e < 4; ++e) {
       av[2 * e] = __uint_as_float(p[e] << 16);
       av[2 * e + 1] = __uint_as_float(p[e] & 0xffff0000u);
+    }
+  }
+};
+
+// Packed 4-bit + optional 8-bit anchor down-projection reader: kLoraSliceK = 256 = 4 * 64 blocks, so lane `lane`
+// reads 8 consecutive elements from 1 exact 64-element block (blk = (k0 >> 6) + (lane >> 3)); warp-uniform `j < n4`
+// dispatches mixed 4-bit + 8-bit rows in a single launch with zero warp divergence and exact float32 dequant.
+struct Q4Q8Row {
+  const uint8_t* q4;   // [n4, K / 2]
+  const uint16_t* s4;  // [n4, nb]
+  const int8_t* q8;    // [n8, K]
+  const uint16_t* s8;  // [n8, nb]
+  int n4;
+  int K;
+  int nb;              // (K + 63) / 64
+  __device__ __forceinline__ void load8(int j, int k0, int lane, float av[8]) const {
+    const int blk = (k0 >> 6) + (lane >> 3);
+    if (j < n4) {  // warp-uniform: all 32 lanes share j
+      const float sc = __uint_as_float(uint32_t(s4[size_t(j) * nb + blk]) << 16);
+      const uint32_t packed =
+          *reinterpret_cast<const uint32_t*>(q4 + size_t(j) * size_t(K >> 1) + (k0 >> 1) + (lane << 2));
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        av[e] = __fmul_rn(__int2float_rn(bfe_s32(packed, uint32_t(e * 4), 4u)), sc);
+    } else {
+      const int j8 = j - n4;
+      const float sc = __uint_as_float(uint32_t(s8[size_t(j8) * nb + blk]) << 16);
+      const uint2 raw = *reinterpret_cast<const uint2*>(q8 + size_t(j8) * size_t(K) + k0 + (lane << 3));
+      const uint32_t w[2] = {raw.x, raw.y};
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          av[4 * p + e] = __fmul_rn(__int2float_rn(bfe_s32(w[p], uint32_t(e * 8), 8u)), sc);
+      }
     }
   }
 };
@@ -629,31 +673,269 @@ void lora_down_rows(const float* x, int ldx, LoraDownMat a, int n, int K, float*
   if (rows <= 0 || n <= 0) return;
   const int slices = ceil_div(K, kLoraSliceK), tiles = ceil_div(rows, kLoraTileRows), groups = ceil_div(n, kLoraBlockOut);
   const bool vec4 = (ldx % 4) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
-  const lora_detail::Bf16Row weight{a.w, K};
-  // Split over K while the tiles are too few to fill the GPU (0-ULP bit-identical to single-pass).
-  if (part && rows <= part_rows && slices > 1 && tiles * groups < 128) {
-    if (vec4)
-      k_lora_down_split<lora_detail::Bf16Row, true, true>
-          <<<dim3(slices, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, part, 0, rows);
-    else
-      k_lora_down_split<lora_detail::Bf16Row, true, false>
-          <<<dim3(slices, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, part, 0, rows);
-    k_lora_down_sum<<<ceil_div(rows * n, 256), 256, 0, st>>>(part, slices, n, u, ldu, rows);
+  const bool split = part && rows <= part_rows && slices > 1 && tiles * groups < 128;
+  auto launch = [&](auto weight) {
+    using W = decltype(weight);
+    // Split over K while the tiles are too few to fill the GPU (0-ULP bit-identical to single-pass).
+    if (split) {
+      if (vec4)
+        k_lora_down_split<W, true, true>
+            <<<dim3(slices, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, part, 0, rows);
+      else
+        k_lora_down_split<W, true, false>
+            <<<dim3(slices, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, part, 0, rows);
+      k_lora_down_sum<<<ceil_div(rows * n, 256), 256, 0, st>>>(part, slices, n, u, ldu, rows);
+    } else {
+      if (vec4)
+        k_lora_down_split<W, false, true>
+            <<<dim3(1, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, u, ldu, rows);
+      else
+        k_lora_down_split<W, false, false>
+            <<<dim3(1, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, u, ldu, rows);
+    }
+  };
+  if (a.packed) {
+    if (a.n4 < 0 || a.n8 < 0 || a.n4 + a.n8 != n)
+      throw std::logic_error("lora_down_rows: packed n4 + n8 != n");
+    if ((a.n4 > 0 && (!a.q4 || !a.s4 || (reinterpret_cast<uintptr_t>(a.q4) & 3))) ||
+        (a.n8 > 0 && (!a.q8 || !a.s8 || (reinterpret_cast<uintptr_t>(a.q8) & 7))))
+      throw std::logic_error("lora_down_rows: invalid packed weight planes or alignment");
+    launch(lora_detail::Q4Q8Row{a.q4, a.s4, a.q8, a.s8, a.n4, K, (K + 63) / 64});
   } else {
-    if (vec4)
-      k_lora_down_split<lora_detail::Bf16Row, false, true>
-          <<<dim3(1, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, u, ldu, rows);
-    else
-      k_lora_down_split<lora_detail::Bf16Row, false, false>
-          <<<dim3(1, tiles, groups), 256, 0, st>>>(x, ldx, weight, n, K, u, ldu, rows);
+    if (!a.w) throw std::logic_error("lora_down_rows: null BF16 weight");
+    launch(lora_detail::Bf16Row{a.w, K});
   }
 }
 
 namespace {
+// Packed B^T [r, b_cols] round up-projection: 1 CTA = 32 outputs (1 half of a 64-output quantization block), 128
+// threads = 4 warps = 8 half-warps (m = 0..7) of 16 lanes (l = 0..15, 2 outputs/lane).  Each half-warp m accumulates
+// its congruence class k = m, m + 8, ... over rank4 then rank8, followed by one warp-shuffle + single-barrier
+// canonical binary-tree reduction (((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))).  Bit-identical (0 ULP) across
+// RT = 1 vs RT = 8 (Gate 4), multi-segment vs per-linear, k_lora_up_tile_packed, and k_swiglu_lora_packed (Gate 2).
+template <int RT>
+__global__ void __launch_bounds__(128) k_lora_up_packed(const float* u, int ldu, LoraUp up, float* y, int ldy,
+                                                        int rows) {
+  pdl_trigger();
+  __shared__ float sm[4][RT][2][16];
+  int local_half = int(blockIdx.x), seg = 0;
+  while (seg < up.linears) {
+    const int seg_halves = (up.n[seg] + 31) >> 5;
+    if (local_half < seg_halves) break;
+    local_half -= seg_halves;
+    ++seg;
+  }
+  const int r0 = int(blockIdx.y) * RT;
+  pdl_wait();
+  if (seg >= up.linears || r0 >= rows) return;  // CTA-uniform early exit
+  [[maybe_unused]] const int nr = (RT == 1) ? 1 : min(RT, rows - r0);
+  const int n_out = up.n[seg];
+  const int cols = up.b_cols[seg] > 0 ? up.b_cols[seg] : n_out;
+  const int blk = local_half >> 1;
+  const int half = local_half & 1;
+  const int warp = int(threadIdx.x >> 5);
+  const int half_w = int((threadIdx.x >> 4) & 1);
+  const int m = (warp << 1) | half_w;
+  const int l = int(threadIdx.x & 15);
+  const int c0 = (blk << 6) + (half << 5) + (l << 1);
+  const int c1 = c0 + 1;
+  const bool live0 = c0 < n_out;
+  const bool live1 = c1 < n_out;
+  const int nb = (cols + 63) >> 6;
+  const int r4 = up.rank4[seg], r8 = up.rank8[seg];
+  const int u_col4 = up.u_col4[seg], u_col8 = up.u_col8[seg];
+  const int y_col = up.y_col[seg];
+  const float sc = up.scale[seg];
+  const int code_stride4 = (cols + 1) >> 1;
+
+  float acc0[RT], acc1[RT];
+#pragma unroll
+  for (int r = 0; r < RT; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
+
+  // Never early-return on !live0 before __shfl_xor_sync and __syncthreads; gate global loads and stores instead.
+  if (live0) {
+    if (r4 > 0) {
+      const float* u4 = u + size_t(r0) * ldu + u_col4;
+      const uint8_t* q4 = up.q4[seg] + (c0 >> 1);
+      const uint16_t* s4 = up.s4[seg] + blk;
+#pragma unroll 2
+      for (int k = m; k < r4; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s4[size_t(k) * nb]) << 16);
+        const uint32_t byte = q4[size_t(k) * code_stride4];
+        const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
+#pragma unroll
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u4[size_t(r) * ldu + k], sc);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
+      }
+    }
+    if (r8 > 0) {
+      const float* u8 = u + size_t(r0) * ldu + u_col8;
+      const int8_t* q8 = up.q8[seg] + c0;
+      const uint16_t* s8 = up.s8[seg] + blk;
+      for (int k = m; k < r8; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s8[size_t(k) * nb]) << 16);
+        const int8_t* qr = q8 + size_t(k) * cols;
+        const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
+#pragma unroll
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u8[size_t(r) * ldu + k], sc);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    if constexpr (RT > 1) {
+      if (r >= nr) break;
+    }
+    const float p0 = __fadd_rn(acc0[r], __shfl_xor_sync(0xffffffffu, acc0[r], 16));
+    const float p1 = __fadd_rn(acc1[r], __shfl_xor_sync(0xffffffffu, acc1[r], 16));
+    if (half_w == 0) {
+      sm[warp][r][0][l] = p0;
+      sm[warp][r][1][l] = p1;
+    }
+  }
+  __syncthreads();
+  if (half_w == 0 && live0) {
+    if constexpr (RT == 1) {
+      if (warp == 0) {
+        const float tot0 = __fadd_rn(__fadd_rn(sm[0][0][0][l], sm[1][0][0][l]),
+                                     __fadd_rn(sm[2][0][0][l], sm[3][0][0][l]));
+        float* yr = y + size_t(r0) * ldy + y_col;
+        yr[c0] = __fadd_rn(yr[c0], tot0);
+        if (live1) {
+          const float tot1 = __fadd_rn(__fadd_rn(sm[0][0][1][l], sm[1][0][1][l]),
+                                       __fadd_rn(sm[2][0][1][l], sm[3][0][1][l]));
+          yr[c1] = __fadd_rn(yr[c1], tot1);
+        }
+      }
+    } else {
+      for (int r = warp; r < nr; r += 4) {
+        const float tot0 = __fadd_rn(__fadd_rn(sm[0][r][0][l], sm[1][r][0][l]),
+                                     __fadd_rn(sm[2][r][0][l], sm[3][r][0][l]));
+        float* yr = y + size_t(r0 + r) * ldy + y_col;
+        yr[c0] = __fadd_rn(yr[c0], tot0);
+        if (live1) {
+          const float tot1 = __fadd_rn(__fadd_rn(sm[0][r][1][l], sm[1][r][1][l]),
+                                       __fadd_rn(sm[2][r][1][l], sm[3][r][1][l]));
+          yr[c1] = __fadd_rn(yr[c1], tot1);
+        }
+      }
+    }
+  }
+}
+
 // A prefill pass's second product, one linear: grid (ceil(n / 64), ceil(rows / 64)); block 256 (16 x 16 threads, each 4
 // rows by 4 outputs), u (scaled, as lora_up rounds it) and b through shared memory 32 of k at a time; each output's sum
 // in k's order.
 constexpr int kUpTile = 64, kUpChunk = 32;
+
+// Packed B^T [r, b_cols] tiled prefill up-projection: 8 rows x 64 outputs (= 1 exact quantization block per CTA),
+// 8 warps (m = 0..7, 32 lanes = 2 outputs/lane).  Runs the identical canonical 8-way congruence-class FMA over rank4
+// then rank8 and fixed binary-tree reduction as k_lora_up_packed and k_swiglu_lora_packed (0-ULP Gate 2 & Gate 4).
+__global__ void __launch_bounds__(256)
+    k_lora_up_tile_packed(const float* u, int ldu, int u_col4, int r4, const uint8_t* q4, const uint16_t* s4,
+                          int u_col8, int r8, const int8_t* q8, const uint16_t* s8, float scale, int n, int b_cols,
+                          float* y, int ldy, int y_col, int rows) {
+  pdl_trigger();
+  // Row-first [8][8][64] keeps all 8 warps' partials for each row contiguous in a 2 KB slice and avoids a CUDA 13
+  // cicc use-before-def codegen bug on warp-major [8][8][2][32] reassociation (warp * 2048 vs warp * 256).
+  __shared__ float sm[8][8][64];
+  const int r0 = int(blockIdx.y) * 8;
+  const int blk = int(blockIdx.x);
+  const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+  const int c0 = (blk << 6) + (lane << 1);
+  const int c1 = c0 + 1;
+  const bool live0 = c0 < n;
+  const bool live1 = c1 < n;
+  const int cols = b_cols > 0 ? b_cols : n;
+  const int nb = (cols + 63) >> 6;
+  const int code_stride4 = (cols + 1) >> 1;
+  pdl_wait();
+  if (r0 >= rows) return;  // CTA-uniform early exit
+  const int nr = min(8, rows - r0);
+  float acc0[8], acc1[8];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
+  if (live0) {
+    if (r4 > 0) {
+      const float* u4 = u + size_t(r0) * ldu + u_col4;
+      const uint8_t* q4p = q4 + (c0 >> 1);
+      const uint16_t* s4p = s4 + blk;
+#pragma unroll 2
+      for (int k = warp; k < r4; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s4p[size_t(k) * nb]) << 16);
+        const uint32_t byte = q4p[size_t(k) * code_stride4];
+        const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          if (r >= nr) break;
+          const float us = __fmul_rn(u4[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
+      }
+    }
+    if (r8 > 0) {
+      const float* u8 = u + size_t(r0) * ldu + u_col8;
+      const int8_t* q8p = q8 + c0;
+      const uint16_t* s8p = s8 + blk;
+      for (int k = warp; k < r8; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s8p[size_t(k) * nb]) << 16);
+        const int8_t* qr = q8p + size_t(k) * cols;
+        const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          if (r >= nr) break;
+          const float us = __fmul_rn(u8[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    if (r >= nr) break;
+    sm[r][warp][lane] = acc0[r];
+    sm[r][warp][32 + lane] = acc1[r];
+  }
+  __syncthreads();
+  if (warp < nr && live0) {
+    const float q0_0 = __fadd_rn(sm[warp][0][lane], sm[warp][1][lane]);
+    const float q1_0 = __fadd_rn(sm[warp][2][lane], sm[warp][3][lane]);
+    const float q2_0 = __fadd_rn(sm[warp][4][lane], sm[warp][5][lane]);
+    const float q3_0 = __fadd_rn(sm[warp][6][lane], sm[warp][7][lane]);
+    const float tot0 = __fadd_rn(__fadd_rn(q0_0, q1_0), __fadd_rn(q2_0, q3_0));
+    float* yr = y + size_t(r0 + warp) * ldy + y_col;
+    yr[c0] = __fadd_rn(yr[c0], tot0);
+    if (live1) {
+      const float q0_1 = __fadd_rn(sm[warp][0][32 + lane], sm[warp][1][32 + lane]);
+      const float q1_1 = __fadd_rn(sm[warp][2][32 + lane], sm[warp][3][32 + lane]);
+      const float q2_1 = __fadd_rn(sm[warp][4][32 + lane], sm[warp][5][32 + lane]);
+      const float q3_1 = __fadd_rn(sm[warp][6][32 + lane], sm[warp][7][32 + lane]);
+      const float tot1 = __fadd_rn(__fadd_rn(q0_1, q1_1), __fadd_rn(q2_1, q3_1));
+      yr[c1] = __fadd_rn(yr[c1], tot1);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(256) k_lora_up_tile(const float* u, int ldu, int u_col, int rank, float scale,
                                                       const bf16* b, int n, float* y, int ldy, int y_col, int rows) {
   pdl_trigger();
@@ -699,9 +981,23 @@ __global__ void __launch_bounds__(256) k_lora_up_tile(const float* u, int ldu, i
 }  // namespace
 
 void lora_up_rows(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int rows, const Launch& L) {
-  if (up.linears < 1 || up.linears > 5)
-    throw std::logic_error("lora_up_rows: expects 1 to 5 linears");
+  if (up.linears < 1 || up.linears > 5 || !u)
+    throw std::logic_error("lora_up_rows: expects 1 to 5 linears and non-null u");
   if (rows <= 0) return;
+  if (up.packed) {
+    for (int i = 0; i < up.linears; ++i) {
+      if (up.n[i] < 0 || (up.b_cols[i] != 0 && up.b_cols[i] < up.n[i]) || up.rank4[i] < 0 || up.rank8[i] < 0 ||
+          up.rank4[i] + up.rank8[i] <= 0 ||
+          (up.rank4[i] > 0 && (!up.q4[i] || !up.s4[i])) || (up.rank8[i] > 0 && (!up.q8[i] || !up.s8[i])))
+        throw std::logic_error("lora_up_rows: invalid packed LoraUp segment");
+      if (up.n[i] <= 0) continue;
+      const int cols = up.b_cols[i] > 0 ? up.b_cols[i] : up.n[i];
+      launch_dependent(k_lora_up_tile_packed, dim3(ceil_div(up.n[i], 64), ceil_div(rows, 8)), dim3(256), L, u, ldu,
+                       up.u_col4[i], up.rank4[i], up.q4[i], up.s4[i], up.u_col8[i], up.rank8[i], up.q8[i], up.s8[i],
+                       up.scale[i], up.n[i], cols, y, ldy, up.y_col[i], rows);
+    }
+    return;
+  }
   for (int i = 0; i < up.linears; ++i) {
     if (up.rank[i] <= 0 || up.rank[i] % 8 || !up.b[i])
       throw std::logic_error("lora_up_rows: each linear needs positive rank % 8 == 0 and non-null b");
@@ -712,6 +1008,27 @@ void lora_up_rows(const float* u, int ldu, const LoraUp& up, float* y, int ldy, 
 }
 
 void lora_up(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int rows, const Launch& L) {
+  if (up.packed) {
+    if (up.linears < 1 || up.linears > 5 || !u)
+      throw std::logic_error("lora_up: packed requires 1 to 5 linears and non-null u");
+    if (rows <= 0) return;
+    int total_halves = 0;
+    for (int i = 0; i < up.linears; ++i) {
+      if (up.n[i] < 0 || (up.b_cols[i] != 0 && up.b_cols[i] < up.n[i]) || up.rank4[i] < 0 || up.rank8[i] < 0 ||
+          up.rank4[i] + up.rank8[i] <= 0 ||
+          (up.rank4[i] > 0 && (!up.q4[i] || !up.s4[i])) || (up.rank8[i] > 0 && (!up.q8[i] || !up.s8[i])))
+        throw std::logic_error("lora_up: invalid packed LoraUp segment");
+      total_halves += (up.n[i] + 31) >> 5;
+    }
+    if (total_halves <= 0) return;
+    if (rows == 1) {
+      launch_dependent(k_lora_up_packed<1>, dim3(total_halves, 1), dim3(128), L, u, ldu, up, y, ldy, rows);
+    } else {
+      launch_dependent(k_lora_up_packed<8>, dim3(total_halves, ceil_div(rows, 8)), dim3(128), L, u, ldu, up, y, ldy,
+                       rows);
+    }
+    return;
+  }
   if (up.linears < 1 || up.linears > 5 || ldu % 4 || reinterpret_cast<uintptr_t>(u) % 16)
     throw std::logic_error("lora_up: 1 to 5 linears, or u rows not on 16 bytes");
   if (rows <= 0) return;
