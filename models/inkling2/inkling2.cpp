@@ -638,12 +638,12 @@ void Inkling2::ensure_model_tree() const {
       ls.inter = m.inter;
       ls.has_q8_dense = false;
       namespace as = interfaces::adapter_sizing;
-      const int rq = as::padded_rank(a.lora[FLYX_REL_LIN_Q].rank);
-      const int rg = as::padded_rank(a.lora[FLYX_REL_LIN_GATE].rank);
-      const int rr = as::padded_rank(a.lora[FLYX_REL_LIN_REL].rank);
-      const int rk = as::padded_rank(a.lora[FLYX_REL_LIN_K].rank);
-      const int rv = as::padded_rank(a.lora[FLYX_REL_LIN_V].rank);
-      const int ro = as::padded_rank(a.lora[FLYX_REL_LIN_O].rank);
+      const int rq = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_Q]);
+      const int rg = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_GATE]);
+      const int rr = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_REL]);
+      const int rk = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_K]);
+      const int rv = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_V]);
+      const int ro = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_O]);
       ls.lora_rank = std::max({rq, rg, rr, rk, rv, ro});
       ls.lora_in_floats = std::max({rq + rg + rr, rk, rv});
       ls.lora_out_rank = ro;
@@ -677,7 +677,8 @@ void Inkling2::ensure_model_tree() const {
     spec.head_tied = layers.tied;
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
-      spec.head_lora_rank = interfaces::adapter_sizing::padded_rank(d.blocks[head_].head.lora.rank);
+      spec.head_lora_rank =
+          interfaces::adapter_sizing::align4(interfaces::adapter_sizing::out_rank(d, d.blocks[head_].head.lora));
       // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);

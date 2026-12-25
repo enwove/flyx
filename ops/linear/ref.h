@@ -87,4 +87,32 @@ inline void linear_lora(const double* x, int rows, int K, const flyx_tensor_view
   for (size_t i = 0; i < d.size(); ++i) y[i] += d[i];
 }
 
+// A packed low-rank adapter (ABI 146, FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64, or decoded F64 B^T):
+// y += scale * ((x a^T) b_t + (x a8^T) b8_t), with a [rank, K], b_t [rank, N] (transposed B^T), and optional
+// anchor a8 [rank8, K], b8_t [rank8, N] (nullptr / 0 when absent).  No bf16 rounding on weights.
+inline void linear_lora_packed(const double* x, int rows, int K, const flyx_tensor_view* a,
+                               const flyx_tensor_view* b_t, int rank, const flyx_tensor_view* a8,
+                               const flyx_tensor_view* b8_t, int rank8, double scale, int N, double* y) {
+  if (rows <= 0 || N <= 0 || (rank <= 0 && rank8 <= 0)) return;
+  std::vector<double> d(size_t(rows) * size_t(N), 0.0);
+  std::vector<double> bt_row(size_t(N));
+  auto accum = [&](const flyx_tensor_view* aw, const flyx_tensor_view* bt, int r) {
+    if (r <= 0 || !aw || !bt) return;
+    std::vector<double> u(size_t(rows) * size_t(r), 0.0);
+    linear(x, rows, K, aw, r, u.data());
+    for (double& v : u) v *= scale;
+    for (int k = 0; k < r; ++k) {
+      load_run(bt, size_t(k) * size_t(N), N, bt_row.data());
+      for (int row = 0; row < rows; ++row) {
+        const double uk = u[size_t(row) * size_t(r) + size_t(k)];
+        double* dr = d.data() + size_t(row) * size_t(N);
+        for (int n = 0; n < N; ++n) dr[n] += uk * bt_row[size_t(n)];
+      }
+    }
+  };
+  accum(a, b_t, rank);
+  accum(a8, b8_t, rank8);
+  for (size_t i = 0; i < d.size(); ++i) y[i] += d[i];
+}
+
 }  // namespace flyx::ops

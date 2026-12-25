@@ -64,7 +64,9 @@ class Reader {
   }
   bool claim_lora(const flyx_lora& l, std::vector<int>* into, uint64_t* sum, const std::string& what) {
     if (l.rank <= 0) return true;
-    return claim(l.a, into, sum, what) && claim(l.b, into, sum, what);
+    if (!claim(l.a, into, sum, what) || !claim(l.b, into, sum, what)) return false;
+    if (l.rank8 > 0 && (!claim(l.a8, into, sum, what) || !claim(l.b8, into, sum, what))) return false;
+    return true;
   }
   int rows(int w) const { return valid(w) && d_.weights[w].t->ndim >= 1 ? int(d_.weights[w].t->shape[0]) : 0; }
   flyx_dtype dtype(int w) const { return valid(w) ? flyx_dtype(d_.weights[w].t->dtype) : FLYX_DT_F32; }

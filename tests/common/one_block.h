@@ -48,7 +48,7 @@ struct OneBlock {
   }
 
   flyx_norm norm() { return flyx_norm{tensor(kHidden), 0, 0.0, 1e-6}; }
-  flyx_lora adapter(int in, int out) { return flyx_lora{tensor(kRank, in), tensor(out, kRank), kRank, 0.5f}; }
+  flyx_lora adapter(int in, int out) { return flyx_lora{tensor(kRank, in), tensor(out, kRank), kRank, 0.5f, -1, -1, 0, 0}; }
 
   static flyx_state kv_state(bool draft = false) {
     flyx_state s{};

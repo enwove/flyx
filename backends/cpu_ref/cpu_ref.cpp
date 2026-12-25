@@ -70,6 +70,7 @@ struct RefModel {
   std::unordered_set<const flyx_tensor_view*> a4;    // NVFP4 weights whose inputs are NVFP4 in those passes
   std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
   std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
+  std::unordered_set<int> packed_lora;  // weight indices decoded from FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 (B^T)
   mutable std::unordered_map<int, Vec> cache;
   // A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, by weight: checked at open.
   std::unordered_map<int, std::vector<int32_t>> token_orders;
@@ -170,20 +171,26 @@ void lin_expert(const RefModel* M, int wi, int e, const double* x, int K, int N,
   else flyx::ops::linear(x, 1, K, &slice, N, y);
 }
 
-// A linear's adapter (ABI 43, flyx_lora; rank 0: none): y += scale b (a x) over the same rows, in float64.
+// A linear's adapter (ABI 43 / ABI 146 packed, flyx_lora; rank 0: none): y += scale b (a x) over the same rows, in float64.
 void lora(const RefModel* M, const flyx_lora& l, const double* x, int rows, int K, int N, double* y) {
-  if (l.rank > 0) flyx::ops::linear_lora(x, rows, K, M->w(l.a), M->w(l.b), l.rank, l.scale, N, y);
+  if (l.rank <= 0) return;
+  if (M->packed_lora.count(l.a)) {
+    flyx::ops::linear_lora_packed(x, rows, K, M->w(l.a), M->w(l.b), l.rank, l.rank8 > 0 ? M->w(l.a8) : nullptr,
+                                  l.rank8 > 0 ? M->w(l.b8) : nullptr, l.rank8, l.scale, N, y);
+  } else {
+    flyx::ops::linear_lora(x, rows, K, M->w(l.a), M->w(l.b), l.rank, l.scale, N, y);
+  }
 }
 
 // Whether a block has an adapter on any of its n linears.
 bool any_adapter(const flyx_lora* l, int n) {
   for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0) return true;
+    if (l[i].rank > 0 || l[i].rank8 > 0) return true;
   return false;
 }
 
 bool attn_has_adapter(const flyx_attn_block& a) {
-  return any_adapter(a.lora, 4) || a.gate_lora.rank > 0;
+  return any_adapter(a.lora, 4) || a.gate_lora.rank > 0 || a.gate_lora.rank8 > 0;
 }
 
 // An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
@@ -2900,8 +2907,25 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // F8_E4M3: a GGUF's FP8 matrices, their ".scale" (scale2) applied below
       const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32 || dt == FLYX_DT_F64 ||
                           dt == FLYX_DT_F8E4M3;
-      if (!blocks && !nvfp4 && !floats) {
+      const bool lora_packed = flyx_dtype_is_lora_packed(dt) != 0;
+      if (!blocks && !nvfp4 && !floats && !lora_packed) {
         m->W.push_back(w.t);
+        continue;
+      }
+      if (lora_packed) {
+        if (w.t->ndim != 2 || w.t->shape[0] <= 0 || w.t->shape[1] <= 0 ||
+            w.t->nbytes != uint64_t(w.t->shape[0]) * uint64_t(flyx_lora_packed_row_bytes(dt, w.t->shape[1])))
+          throw std::runtime_error(std::string(w.t->name ? w.t->name : "packed lora") +
+                                   ": invalid packed LoRA shape or byte size");
+        auto data = std::make_unique<std::vector<double>>(flyx::ops::dequant_lora_packed(w.t));
+        auto v = std::make_unique<flyx_tensor_view>(*w.t);
+        v->dtype = FLYX_DT_F64;
+        v->data = data->data();
+        v->nbytes = data->size() * sizeof(double);
+        m->W.push_back(v.get());
+        m->packed_lora.insert(i);
+        m->owned.push_back(std::move(data));
+        m->owned_views.push_back(std::move(v));
         continue;
       }
       if (nvfp4 && !ggml_fp4 && (!w.scale || !w.scale2))
@@ -3030,9 +3054,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error("an attention block reading another's K/V with a k, v or adapter of its own");
       if (k == FLYX_BLOCK_ATTN && b.attn.body_only && b.attn.has_post_norm)
         throw std::runtime_error("an attention body (body_only) with a norm after o");
-      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank < 0)
+      if (k == FLYX_BLOCK_ATTN && (b.attn.gate_lora.rank < 0 || b.attn.gate_lora.rank8 < 0))
         throw std::runtime_error("block " + std::to_string(i) + ": an adapter of a negative rank");
-      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank > 0 && b.attn.gate != FLYX_GATE_SEPARATE)
+      if (k == FLYX_BLOCK_ATTN && (b.attn.gate_lora.rank > 0 || b.attn.gate_lora.rank8 > 0) &&
+          b.attn.gate != FLYX_GATE_SEPARATE)
         throw std::runtime_error("block " + std::to_string(i) +
                                  ": an attention block's gate_lora requires FLYX_GATE_SEPARATE");
       // The squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
@@ -3143,15 +3168,63 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           for (size_t r = 0; r < R; ++r)
             for (size_t c = 0; c < K; ++c) data(w)[r * K + c] = old[r * K + src(c)];
         };
-        bool any = false;
+        int in_dims[6]{}, out_dims[6]{};
+        if (k == FLYX_BLOCK_ATTN) {
+          for (int j = 0; j < attn_n; ++j) in_dims[j] = attn_in[j], out_dims[j] = attn_out[j];
+        } else if (k == FLYX_BLOCK_MLP) {
+          in_dims[0] = b.mlp.hidden, in_dims[1] = b.mlp.hidden, in_dims[2] = b.mlp.inter;
+          out_dims[0] = b.mlp.inter, out_dims[1] = b.mlp.inter, out_dims[2] = b.mlp.hidden;
+        } else if (k == FLYX_BLOCK_GDN) {
+          const int v = b.gdn.nv * b.gdn.dv, C = flyx_gdn_channels(&b.gdn);
+          in_dims[0] = in_dims[1] = in_dims[2] = in_dims[3] = b.gdn.hidden, in_dims[4] = v;
+          out_dims[0] = C, out_dims[1] = v, out_dims[2] = b.gdn.nv, out_dims[3] = b.gdn.nv, out_dims[4] = b.gdn.hidden;
+        } else if (k == FLYX_BLOCK_REL_ATTN) {
+          const int q = b.rel_attn.n_heads * b.rel_attn.head_dim, kv = b.rel_attn.n_kv * b.rel_attn.head_dim;
+          const int H = b.rel_attn.hidden;
+          in_dims[FLYX_REL_LIN_Q] = H, out_dims[FLYX_REL_LIN_Q] = q;
+          in_dims[FLYX_REL_LIN_K] = H, out_dims[FLYX_REL_LIN_K] = kv;
+          in_dims[FLYX_REL_LIN_V] = H, out_dims[FLYX_REL_LIN_V] = kv;
+          in_dims[FLYX_REL_LIN_O] = q, out_dims[FLYX_REL_LIN_O] = H;
+          in_dims[FLYX_REL_LIN_GATE] = H, out_dims[FLYX_REL_LIN_GATE] = q;
+          in_dims[FLYX_REL_LIN_REL] = H, out_dims[FLYX_REL_LIN_REL] = b.rel_attn.n_heads * b.rel_attn.d_rel;
+        } else if (k == FLYX_BLOCK_HEAD) {
+          in_dims[0] = b.head.hidden, out_dims[0] = b.head.vocab;
+        }
+        bool any = false, saw_dense = false, saw_packed = false;
         for (int j = 0; j < n; ++j) {
-          if (l[j].rank < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
+          if (l[j].rank < 0 || l[j].rank8 < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
+          if (l[j].rank == 0 && l[j].rank8 > 0)
+            throw std::runtime_error(blk + ": a packed adapter must bind 8-bit-only directions in (a, b, rank)");
           if (!l[j].rank) continue;  // none on this linear
           if (!std::isfinite(l[j].scale)) throw std::runtime_error(blk + ": an adapter's scale is not finite");
           any = true;
           if (l[j].a < 0 || l[j].a >= desc->n_weights || l[j].b < 0 || l[j].b >= desc->n_weights)
             throw std::runtime_error(blk + ": an adapter names a weight out of range");
           const flyx_tensor_view *ta = desc->weights[l[j].a].t, *tb = desc->weights[l[j].b].t;
+          if (ta && flyx_dtype_is_lora_packed(ta->dtype)) {
+            saw_packed = true;
+            if (k == FLYX_BLOCK_MOE)
+              throw std::runtime_error(blk + ": routed expert stack adapters do not support packed dtypes");
+            if (!tb || tb->dtype != ta->dtype)
+              throw std::runtime_error(blk + ": packed adapter a and b must share the same packed dtype");
+            if (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != l[j].rank || ta->shape[1] != in_dims[j] ||
+                tb->shape[0] != l[j].rank || tb->shape[1] != out_dims[j])
+              throw std::runtime_error(blk + ": a packed adapter whose shape does not match its linear");
+            if (l[j].rank8 > 0) {
+              if (ta->dtype != FLYX_DT_LORA_Q4_64)
+                throw std::runtime_error(blk + ": rank8 anchor requires 4-bit primary adapter");
+              if (l[j].a8 < 0 || l[j].a8 >= desc->n_weights || l[j].b8 < 0 || l[j].b8 >= desc->n_weights)
+                throw std::runtime_error(blk + ": an adapter's rank8 anchor names a weight out of range");
+              const flyx_tensor_view *ta8 = desc->weights[l[j].a8].t, *tb8 = desc->weights[l[j].b8].t;
+              if (!ta8 || !tb8 || ta8->dtype != FLYX_DT_LORA_Q8_64 || tb8->dtype != FLYX_DT_LORA_Q8_64 ||
+                  ta8->ndim != 2 || tb8->ndim != 2 || ta8->shape[0] != l[j].rank8 || ta8->shape[1] != in_dims[j] ||
+                  tb8->shape[0] != l[j].rank8 || tb8->shape[1] != out_dims[j])
+                throw std::runtime_error(blk + ": invalid rank8 anchor adapter dtype or shape");
+            }
+            continue;  // packed weights keep exact float64 dequant values (no round_bf16)
+          }
+          saw_dense = true;
+          if (l[j].rank8 > 0) throw std::runtime_error(blk + ": rank8 requires packed LoRA dtypes");
           auto floats = [](const flyx_tensor_view* t) {
             return t && (t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32);
           };
@@ -3166,6 +3239,21 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
               for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);
         }
+        if (saw_dense && saw_packed)
+          throw std::runtime_error(blk + ": cannot mix dense and packed LoRA adapters in the same block");
+        // Packed B is stored transposed as B^T [r, out], so permuting output rows permutes columns of b (and b8).
+        auto permute_b = [&](const flyx_lora& lr, const std::function<size_t(size_t)>& src) {
+          if (m->packed_lora.count(lr.b)) {
+            cols(lr.b, src);
+            if (lr.rank8 > 0) cols(lr.b8, src);
+          } else {
+            rows(lr.b, src);
+          }
+        };
+        auto permute_a_cols = [&](const flyx_lora& lr, const std::function<size_t(size_t)>& src) {
+          cols(lr.a, src);
+          if (lr.rank8 > 0) cols(lr.a8, src);
+        };
         if (k == FLYX_BLOCK_ATTN && (b.attn.gate == FLYX_GATE_AFTER_Q || b.attn.gate == FLYX_GATE_PER_HEAD) &&
             b.attn.lora[FLYX_LIN_Q].rank) {
           const flyx_attn_block& A = b.attn;
@@ -3175,7 +3263,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           if (A.lora_gate != A.gate) {  // the weight's row r: head hh's q or gate row e -> the adapter's
             const size_t hd = size_t(A.head_dim), q = size_t(A.n_heads) * hd;
             const bool per_head = A.gate == FLYX_GATE_PER_HEAD;
-            rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) {
+            permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) {
               const size_t hh = per_head ? r / (2 * hd) : r % q / hd, gate = per_head ? r / hd % 2 : r / q;
               return (per_head ? gate * q + hh * hd : (2 * hh + gate) * hd) + r % hd;
             });
@@ -3198,15 +3286,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           };
           if (A.lora[FLYX_LIN_Q].rank > 0) {
             if (A.gate == FLYX_GATE_NONE || A.gate == FLYX_GATE_SEPARATE) {
-              rows(A.lora[FLYX_LIN_Q].b, to_interleaved);
+              permute_b(A.lora[FLYX_LIN_Q], to_interleaved);
             } else if (A.gate == FLYX_GATE_AFTER_Q) {
               const size_t q = size_t(A.n_heads) * hd;
-              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return r < q ? to_interleaved(r) : r; });
+              permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) { return r < q ? to_interleaved(r) : r; });
             } else {  // FLYX_GATE_PER_HEAD
-              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return (r / hd) % 2 == 0 ? to_interleaved(r) : r; });
+              permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) { return (r / hd) % 2 == 0 ? to_interleaved(r) : r; });
             }
           }
-          if (A.lora[FLYX_LIN_K].rank > 0) rows(A.lora[FLYX_LIN_K].b, to_interleaved);
+          if (A.lora[FLYX_LIN_K].rank > 0) permute_b(A.lora[FLYX_LIN_K], to_interleaved);
         }
         if (k == FLYX_BLOCK_GDN && any) {
           const flyx_gdn_block& G = b.gdn;
@@ -3221,11 +3309,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             };
             const std::function<size_t(size_t)> vrows = [=](size_t r) { return head(r / dv) * dv + r % dv; };
             if (l[FLYX_GDN_LIN_QKV].rank)
-              rows(l[FLYX_GDN_LIN_QKV].b, [=](size_t r) { return r < keys ? r : keys + vrows(r - keys); });
-            if (l[FLYX_GDN_LIN_Z].rank) rows(l[FLYX_GDN_LIN_Z].b, vrows);
-            if (l[FLYX_GDN_LIN_B].rank) rows(l[FLYX_GDN_LIN_B].b, head);
-            if (l[FLYX_GDN_LIN_A].rank) rows(l[FLYX_GDN_LIN_A].b, head);
-            if (l[FLYX_GDN_LIN_OUT].rank) cols(l[FLYX_GDN_LIN_OUT].a, vrows);
+              permute_b(l[FLYX_GDN_LIN_QKV], [=](size_t r) { return r < keys ? r : keys + vrows(r - keys); });
+            if (l[FLYX_GDN_LIN_Z].rank) permute_b(l[FLYX_GDN_LIN_Z], vrows);
+            if (l[FLYX_GDN_LIN_B].rank) permute_b(l[FLYX_GDN_LIN_B], head);
+            if (l[FLYX_GDN_LIN_A].rank) permute_b(l[FLYX_GDN_LIN_A], head);
+            if (l[FLYX_GDN_LIN_OUT].rank) permute_a_cols(l[FLYX_GDN_LIN_OUT], vrows);
           }
         }
       }
@@ -3234,13 +3322,12 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (desc->blocks[i].kind != FLYX_BLOCK_MTP) continue;
       const flyx_mtp_block& t = desc->blocks[i].mtp;
       bool any = attn_has_adapter(desc->blocks[t.attn].attn);
-      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
-        for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
+      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP) any = any || any_adapter(desc->blocks[t.mlp].mlp.lora, 3);
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE) {
         const flyx_moe_block& e = desc->blocks[t.mlp].moe;
-        for (int j = 0; j < 3; ++j) any = any || e.lora[j].rank;
+        any = any || any_adapter(e.lora, 3);
         if (e.has_mlp)  // the MLP beside its experts (checked above: an MLP block)
-          for (int j = 0; j < 3; ++j) any = any || desc->blocks[e.mlp].mlp.lora[j].rank;
+          any = any || any_adapter(desc->blocks[e.mlp].mlp.lora, 3);
       }
       if (any)
         throw std::runtime_error("an MTP layer with adapters");

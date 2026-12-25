@@ -523,16 +523,29 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
-  if (h.lora.out_rank > 0) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone
+  if (h.lora.out_rank > 0) {  // its adapter (ABI 92 / ABI 146 packed): logits += b (scale a x) before the softcap
     const int r = h.lora.out_rank;
-    lora_down_round(x, H, h.lora.down_out(), r, H, v.b.lora, r, n, v.L.st);
+    const int ldu = (r + 3) / 4 * 4;
+    lora_down_round(x, H, h.lora.down_out(), r, H, v.b.lora, ldu, n, v.L.st);
     LoraUp up;
-    up.b[0] = h.lora.b[0];
     up.n[0] = V;
     up.rank[0] = r;
     up.scale[0] = h.lora.scale[0];
     up.linears = 1;
-    lora_up(v.b.lora, r, up, v.logits, V, n, v.L);
+    if (h.lora.packed) {
+      up.packed = true;
+      up.q4[0] = h.lora.b_p[0].q4;
+      up.s4[0] = h.lora.b_p[0].s4;
+      up.rank4[0] = h.lora.rank4[0];
+      up.u_col4[0] = 0;
+      up.q8[0] = h.lora.b_p[0].q8;
+      up.s8[0] = h.lora.b_p[0].s8;
+      up.rank8[0] = h.lora.rank8[0];
+      up.u_col8[0] = h.lora.rank4[0];
+    } else {
+      up.b[0] = h.lora.b[0];
+    }
+    lora_up(v.b.lora, ldu, up, v.logits, V, n, v.L);
   }
 }
 
@@ -1973,11 +1986,40 @@ void lora_up_any(const RowView& rv, const LoraUp& up, float* y, int ldy, int R, 
   if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, up, y, ldy, R, L);
   else lora_up_rows(rv.b.lora, ldu, up, y, ldy, R, L);
 }
-// Groups active linears in [first, first + count) ONLY by lane count G = lora_lanes(rank_i, want) so heterogeneous
-// (rank, scale) blocks sharing G fuse into one k_lora_up<G> launch while keeping each linear's exact reduction tree
-// (0-ULP Gate 2 identical to fusion=0).
+// Groups active linears in [first, first + count):
+// - Packed (ABI 146): ALL active linears in [first, first + count) fuse into ONE single LoraUp launch with exact
+//   unpadded (rank4, rank8) per segment (0-ULP Gate 2 identical to fusion=0).
+// - Dense BF16: grouped ONLY by lane count G = lora_lanes(rank_i, want) so heterogeneous (rank, scale) blocks sharing
+//   G fuse into one k_lora_up<G> launch while keeping each linear's exact reduction tree.
 void lora_up_grouped(const RowView& rv, const Adapters& l, int first, int count, const int* out, const int* y_col,
                      float* y, int ldy, int R, int ldu, const Launch& L) {
+  if (l.packed) {
+    int sub_n4 = 0;
+    for (int i = 0; i < count; ++i) sub_n4 += l.rank4[first + i];
+    const int base4 = l.u_off4[first];
+    const int base8 = l.u_off8[first];
+    LoraUp up;
+    up.packed = true;
+    for (int i = 0; i < count; ++i) {
+      const int idx = first + i;
+      if (l.rank[idx] <= 0) continue;
+      const int slot = up.linears++;
+      up.n[slot] = out[i];
+      up.y_col[slot] = y_col[i];
+      up.rank[slot] = l.rank[idx];
+      up.scale[slot] = l.scale[idx];
+      up.q4[slot] = l.b_p[idx].q4;
+      up.s4[slot] = l.b_p[idx].s4;
+      up.rank4[slot] = l.rank4[idx];
+      up.u_col4[slot] = l.u_off4[idx] - base4;
+      up.q8[slot] = l.b_p[idx].q8;
+      up.s8[slot] = l.b_p[idx].s8;
+      up.rank8[slot] = l.rank8[idx];
+      up.u_col8[slot] = sub_n4 + (l.u_off8[idx] - base8);
+    }
+    if (up.linears > 0) lora_up_any(rv, up, y, ldy, R, ldu, L);
+    return;
+  }
   const int u_base = l.u_off[first];
   const int want = opts(L).lora_lanes;
   bool done[6] = {};
@@ -2051,10 +2093,22 @@ void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float*
   lora_ready(rv, l.down_out(), l.out_rank, x, ldx, K, R, ldu, L);
   LoraUp up;
   up.linears = 1;
-  up.b[0] = l.b[linear];
   up.n[0] = H;
   up.rank[0] = l.out_rank;
   up.scale[0] = l.scale[linear];
+  if (l.packed) {
+    up.packed = true;
+    up.q4[0] = l.b_p[linear].q4;
+    up.s4[0] = l.b_p[linear].s4;
+    up.rank4[0] = l.rank4[linear];
+    up.u_col4[0] = 0;
+    up.q8[0] = l.b_p[linear].q8;
+    up.s8[0] = l.b_p[linear].s8;
+    up.rank8[0] = l.rank8[linear];
+    up.u_col8[0] = l.rank4[linear];
+  } else {
+    up.b[0] = l.b[linear];
+  }
   lora_up_any(rv, up, dst ? dst : rv.b.x, H, R, ldu, L);
 }
 
@@ -2976,29 +3030,55 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   // the SwiGLU rows: I apart beside staged ones, rv.ld_act apart from the generic producer
   const int lda = fused_down ? I : rv.ld_act;
   const float* act = rv.b.act;  // the SwiGLU's float32 rows (beside the staged ones), the adapters' (attn_layer)
-  // LoraGlu fuses gate and/or up LoRA into SwiGLU/GeGLU for ranks <= 32 (G in {1, 2, 4}, including heterogeneous
-  // (rank, scale), one-sided adapters, and exact_glu).  Larger ranks (> 32, G = 8) stay on coalesced k_lora_up<8>.
-  // Prefill passes (not round_adapters) run lora_up_rows (G = 1 k-order) under fusion=0, so Gate 2 restricts prefill
-  // LoraGlu to G <= 1 on both halves.
+  // LoraGlu fuses gate and/or up LoRA into SwiGLU/GeGLU:
+  // - Packed (ABI 146): ALL ranks (no rank cap!) for rounds and short prefill (R <= 64), 0-ULP identical to
+  //   k_lora_up_packed / k_lora_up_tile_packed + swiglu_split; larger prefills (> 64 rows) stay on tiled
+  //   k_lora_up_tile_packed (64-row B^T reuse) + swiglu_split.
+  // - Dense BF16: ranks <= 32 (G in {1, 2, 4}, including heterogeneous (rank, scale), one-sided adapters, and
+  //   exact_glu).  Larger ranks (> 32, G = 8) stay on coalesced k_lora_up<8>; prefill restricted to G <= 1 (Gate 2).
   const int max_in_r = std::max(f.lora.rank[0], f.lora.rank[1]);
   const int want_lanes = L.opt ? L.opt->lora_lanes : 0;
   const bool glu = !L.opt || L.opt->lora_glu;
-  const bool glu_ok = fused_down && glu && f.lora.in_rank > 0 && f.act != FLYX_MOE_RELU2 && max_in_r <= 32 &&
-                      (round_adapters(R, L) ||
-                       (lora_lanes(f.lora.rank[0], want_lanes) <= 1 && lora_lanes(f.lora.rank[1], want_lanes) <= 1));
+  const bool glu_ok =
+      fused_down && glu && f.lora.in_rank > 0 && f.act != FLYX_MOE_RELU2 &&
+      (f.lora.packed
+           ? (round_adapters(R, L) || R <= 64)
+           : (max_in_r <= 32 &&
+              (round_adapters(R, L) ||
+               (lora_lanes(f.lora.rank[0], want_lanes) <= 1 && lora_lanes(f.lora.rank[1], want_lanes) <= 1))));
   if (glu_ok) {
     lora_ready(rv, f.lora.down_in(), f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
     LoraGlu lg;
     lg.u = rv.b.lora;
     lg.ldu = ldu;
-    lg.gate_b = f.lora.b[0];
-    lg.gate_rank = f.lora.rank[0];
     lg.gate_scale = f.lora.scale[0];
-    lg.gate_u_col = f.lora.u_off[0];
-    lg.up_b = f.lora.b[1];
-    lg.up_rank = f.lora.rank[1];
     lg.up_scale = f.lora.scale[1];
-    lg.up_u_col = f.lora.u_off[1];
+    if (f.lora.packed) {
+      lg.packed = true;
+      lg.gate_q4 = f.lora.b_p[0].q4;
+      lg.gate_s4 = f.lora.b_p[0].s4;
+      lg.gate_rank4 = f.lora.rank4[0];
+      lg.gate_u_col4 = f.lora.u_off4[0];
+      lg.gate_q8 = f.lora.b_p[0].q8;
+      lg.gate_s8 = f.lora.b_p[0].s8;
+      lg.gate_rank8 = f.lora.rank8[0];
+      lg.gate_u_col8 = f.lora.in_rank4 + f.lora.u_off8[0];
+      lg.up_q4 = f.lora.b_p[1].q4;
+      lg.up_s4 = f.lora.b_p[1].s4;
+      lg.up_rank4 = f.lora.rank4[1];
+      lg.up_u_col4 = f.lora.u_off4[1];
+      lg.up_q8 = f.lora.b_p[1].q8;
+      lg.up_s8 = f.lora.b_p[1].s8;
+      lg.up_rank8 = f.lora.rank8[1];
+      lg.up_u_col8 = f.lora.in_rank4 + f.lora.u_off8[1];
+    } else {
+      lg.gate_b = f.lora.b[0];
+      lg.gate_rank = f.lora.rank[0];
+      lg.gate_u_col = f.lora.u_off[0];
+      lg.up_b = f.lora.b[1];
+      lg.up_rank = f.lora.rank[1];
+      lg.up_u_col = f.lora.u_off[1];
+    }
     swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, lg, f.act, exact_glu);
   } else {
     if (f.lora.in_rank > 0) lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
@@ -3729,7 +3809,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   if (a.lora.rank[kRelLoraQ] + a.lora.rank[kRelLoraGate] + a.lora.rank[kRelLoraRel] > 0) {
     // q's, gate's and rel's adapters on the q input's normed rows (rv.b.h: the generic layer's)
     const int out[3] = {q_dim, q_dim, nh * dr}, col[3] = {0, q_dim, 2 * q_dim};
-    lora_after(rv, a.lora, a.lora.down_in(), kRelLoraQ, 3, out, col, rv.b.h, H, rv.b.proj, rv.ld_proj, R, ldu);
+    lora_after(rv, a.lora, a.lora.down_in_slice(kRelLoraQ, 3, H), kRelLoraQ, 3, out, col, rv.b.h, H, rv.b.proj,
+               rv.ld_proj, R, ldu);
   }
 
   // A sliding-window block's q, k and v read one input through one norm: q's 8-bit rows serve k and v too.  The

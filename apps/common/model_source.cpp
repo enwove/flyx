@@ -1230,6 +1230,11 @@ bool fetch_lora(const std::string& spec, const hub::ProgressFn& progress, const 
     std::error_code ec;
     std::string resolved = p;
     if (!fs::is_directory(to_path(p), ec)) {
+      if (modelfile::is_packed_lora(p, allow_path)) {
+        if (!check_allowed(allow_path, p, err)) return false;
+        *path = p;
+        return true;
+      }
       const fs::path file = to_path(p);
       const fs::path dir = file.has_parent_path() ? file.parent_path() : fs::path(".");
       // The file itself is one of the two, by the file system's identity (ADAPTER_CONFIG.JSON on a volume that

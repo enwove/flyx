@@ -32,7 +32,10 @@ struct Desc {
     t.dtype = dtype;
     uint64_t n = 1;
     for (int64_t s : shape) n *= uint64_t(t.shape[t.ndim++] = s);
-    t.nbytes = (dtype == FLYX_DT_F32 ? 4 : 2) * n;
+    if (flyx_dtype_is_lora_packed(dtype) && t.ndim == 2)
+      t.nbytes = uint64_t(t.shape[0]) * uint64_t(flyx_lora_packed_row_bytes(dtype, t.shape[1]));
+    else
+      t.nbytes = (dtype == FLYX_DT_F32 ? 4 : 2) * n;
     tensors.push_back(t);
     weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
     return int(weights.size()) - 1;
@@ -63,11 +66,11 @@ int qwen3_attention(Desc& d, int rank, bool adapt) {
   a.q = a.k = a.v = a.o = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
   a.norm.w = a.q_norm.w = a.k_norm.w = -1;
   if (adapt) {
-    a.lora[FLYX_LIN_Q] = {d.w({rank, H}), d.w({Q, rank}), rank, 2.0f};
-    a.lora[FLYX_LIN_V] = {d.w({rank, H}), d.w({KV, rank}), rank, 2.0f};
-    for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) a.lora[i] = {-1, -1, 0, 0.0f};
+    a.lora[FLYX_LIN_Q] = {d.w({rank, H}), d.w({Q, rank}), rank, 2.0f, -1, -1, 0, 0};
+    a.lora[FLYX_LIN_V] = {d.w({rank, H}), d.w({KV, rank}), rank, 2.0f, -1, -1, 0, 0};
+    for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) a.lora[i] = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
   } else {
-    for (auto& l : a.lora) l = {-1, -1, 0, 0.0f};
+    for (auto& l : a.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
   }
   return d.add(b);
 }
@@ -100,7 +103,7 @@ void unpadded_and_none() {
   Desc z;
   z.w({1, 1});  // weight 0
   const int zb = qwen3_attention(z, 8, true);
-  for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) z.blocks[size_t(zb)].attn.lora[i] = {0, 0, 0, 0.0f};
+  for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) z.blocks[size_t(zb)].attn.lora[i] = {0, 0, 0, 0.0f, -1, -1, 0, 0};
   check(as::block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is omitted");
 }
 
@@ -110,9 +113,9 @@ void moe_stack() {
   flyx_block b{};
   b.kind = FLYX_BLOCK_MOE;
   b.moe.hidden = H, b.moe.inter = I, b.moe.n_experts = E, b.moe.top_k = 2;
-  b.moe.lora[0] = {dd.w({rg, H}), dd.w({E, I, rg}, FLYX_DT_F32), rg, 1.0f};  // gate: 3 -> 8
-  b.moe.lora[1] = {-1, -1, 0, 0.0f};                                         // up: none (omitted)
-  b.moe.lora[2] = {dd.w({E, rd, I}), dd.w({H, rd}), rd, 2.0f};               // down: 10 -> 16
+  b.moe.lora[0] = {dd.w({rg, H}), dd.w({E, I, rg}, FLYX_DT_F32), rg, 1.0f, -1, -1, 0, 0};  // gate: 3 -> 8
+  b.moe.lora[1] = {-1, -1, 0, 0.0f, -1, -1, 0, 0};                                         // up: none (omitted)
+  b.moe.lora[2] = {dd.w({E, rd, I}), dd.w({H, rd}), rd, 2.0f, -1, -1, 0, 0};               // down: 10 -> 16
   const int blk = dd.add(b);
   const flyx_model_desc d = dd.view();
   constexpr uint64_t RG = 8, RD = 16;
@@ -134,24 +137,24 @@ void heterogeneous_and_output_only_blocks() {
   flyx_block ao{};
   ao.kind = FLYX_BLOCK_ATTN;
   ao.attn.hidden = H, ao.attn.n_heads = 4, ao.attn.n_kv = 2, ao.attn.head_dim = 64;
-  for (auto& l : ao.attn.lora) l = {-1, -1, 0, 0.0f};
-  ao.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.5f};  // 5 -> 8
+  for (auto& l : ao.attn.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  ao.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.5f, -1, -1, 0, 0};  // 5 -> 8
   const int ao_blk = dd.add(ao);
 
   // 2. Attention: heterogeneous q=3 (->8), k=0, v=16 (->16), o=9 (->16).
   flyx_block ah = ao;
-  ah.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f};
-  ah.attn.lora[FLYX_LIN_K] = {-1, -1, 0, 0.0f};
-  ah.attn.lora[FLYX_LIN_V] = {dd.w({16, H}), dd.w({KV, 16}), 16, 0.5f};
-  ah.attn.lora[FLYX_LIN_O] = {dd.w({9, Q}), dd.w({H, 9}), 9, 1.0f};
+  ah.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f, -1, -1, 0, 0};
+  ah.attn.lora[FLYX_LIN_K] = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  ah.attn.lora[FLYX_LIN_V] = {dd.w({16, H}), dd.w({KV, 16}), 16, 0.5f, -1, -1, 0, 0};
+  ah.attn.lora[FLYX_LIN_O] = {dd.w({9, Q}), dd.w({H, 9}), 9, 1.0f, -1, -1, 0, 0};
   const int ah_blk = dd.add(ah);
 
   // 3. MLP: down-only (a_in omitted, only a_out + b[2]).
   flyx_block md{};
   md.kind = FLYX_BLOCK_MLP;
   md.mlp.hidden = H, md.mlp.inter = I;
-  for (auto& l : md.mlp.lora) l = {-1, -1, 0, 0.0f};
-  md.mlp.lora[2] = {dd.w({12, I}), dd.w({H, 12}), 12, 0.75f};  // 12 -> 16
+  for (auto& l : md.mlp.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  md.mlp.lora[2] = {dd.w({12, I}), dd.w({H, 12}), 12, 0.75f, -1, -1, 0, 0};  // 12 -> 16
   const int md_blk = dd.add(md);
 
   // 4. GDN: heterogeneous qkv=4 (->8), z=0, b=16 (->16), a=0, out=3 (->8).
@@ -159,20 +162,20 @@ void heterogeneous_and_output_only_blocks() {
   g.kind = FLYX_BLOCK_GDN;
   g.gdn.hidden = H, g.gdn.nk = 2, g.gdn.nv = 4, g.gdn.dk = 32, g.gdn.dv = 32;
   const int v = 4 * 32, C = 2 * 2 * 32 + v;
-  for (auto& l : g.gdn.lora) l = {-1, -1, 0, 0.0f};
-  g.gdn.lora[FLYX_GDN_LIN_QKV] = {dd.w({4, H}), dd.w({C, 4}), 4, 2.0f};
-  g.gdn.lora[FLYX_GDN_LIN_B] = {dd.w({16, H}), dd.w({4, 16}), 16, 1.0f};
-  g.gdn.lora[FLYX_GDN_LIN_OUT] = {dd.w({3, v}), dd.w({H, 3}), 3, 1.5f};
+  for (auto& l : g.gdn.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  g.gdn.lora[FLYX_GDN_LIN_QKV] = {dd.w({4, H}), dd.w({C, 4}), 4, 2.0f, -1, -1, 0, 0};
+  g.gdn.lora[FLYX_GDN_LIN_B] = {dd.w({16, H}), dd.w({4, 16}), 16, 1.0f, -1, -1, 0, 0};
+  g.gdn.lora[FLYX_GDN_LIN_OUT] = {dd.w({3, v}), dd.w({H, 3}), 3, 1.5f, -1, -1, 0, 0};
   const int g_blk = dd.add(g);
 
   // 5. RelAttn: q=6 (->8), gate=0, rel=12 (->16), k=0, v=4 (->8), o=0.
   flyx_block r{};
   r.kind = FLYX_BLOCK_REL_ATTN;
   r.rel_attn.hidden = H, r.rel_attn.n_heads = 4, r.rel_attn.n_kv = 2, r.rel_attn.head_dim = 64, r.rel_attn.d_rel = 16;
-  for (auto& l : r.rel_attn.lora) l = {-1, -1, 0, 0.0f};
-  r.rel_attn.lora[FLYX_REL_LIN_Q] = {dd.w({6, H}), dd.w({Q, 6}), 6, 1.0f};
-  r.rel_attn.lora[FLYX_REL_LIN_REL] = {dd.w({12, H}), dd.w({4 * 16, 12}), 12, 2.0f};
-  r.rel_attn.lora[FLYX_REL_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f};
+  for (auto& l : r.rel_attn.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  r.rel_attn.lora[FLYX_REL_LIN_Q] = {dd.w({6, H}), dd.w({Q, 6}), 6, 1.0f, -1, -1, 0, 0};
+  r.rel_attn.lora[FLYX_REL_LIN_REL] = {dd.w({12, H}), dd.w({4 * 16, 12}), 12, 2.0f, -1, -1, 0, 0};
+  r.rel_attn.lora[FLYX_REL_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f, -1, -1, 0, 0};
   const int r_blk = dd.add(r);
 
   const flyx_model_desc d = dd.view();
@@ -201,14 +204,14 @@ void head_and_visits() {
   flyx_block h{};
   h.kind = FLYX_BLOCK_HEAD;
   h.head.hidden = H, h.head.vocab = Vpad, h.head.vocab_out = 1000, h.head.w = -1, h.head.norm.w = -1;
-  h.head.lora = {dd.w({r, H}), dd.w({Vpad, r}), r, 1.0f};
+  h.head.lora = {dd.w({r, H}), dd.w({Vpad, r}), r, 1.0f, -1, -1, 0, 0};
   const int head = dd.add(h);
   // Two visits of one looped attention layer: the same adapter weights.
   flyx_block a{};
   a.kind = FLYX_BLOCK_ATTN;
   a.attn.hidden = H, a.attn.n_heads = 2, a.attn.n_kv = 1, a.attn.head_dim = 64, a.attn.gate = FLYX_GATE_NONE;
-  for (auto& l : a.attn.lora) l = {-1, -1, 0, 0.0f};
-  a.attn.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({128, r}), r, 1.0f};
+  for (auto& l : a.attn.lora) l = {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+  a.attn.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({128, r}), r, 1.0f, -1, -1, 0, 0};
   const int v0 = dd.add(a), v1 = dd.add(a);
   const flyx_model_desc d = dd.view();
   check(as::block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
@@ -231,12 +234,12 @@ void attention_separate_gate() {
     a.q = a.gate_w = a.k = a.v = a.o = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
     a.norm.w = a.q_norm.w = a.k_norm.w = -1;
     if (!only_gate) {
-      a.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
-      a.lora[FLYX_LIN_K] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
-      a.lora[FLYX_LIN_V] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
-      a.lora[FLYX_LIN_O] = {dd.w({r, Q}), dd.w({H, r}), r, 2.0f};
+      a.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f, -1, -1, 0, 0};
+      a.lora[FLYX_LIN_K] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f, -1, -1, 0, 0};
+      a.lora[FLYX_LIN_V] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f, -1, -1, 0, 0};
+      a.lora[FLYX_LIN_O] = {dd.w({r, Q}), dd.w({H, r}), r, 2.0f, -1, -1, 0, 0};
     }
-    a.gate_lora = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
+    a.gate_lora = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f, -1, -1, 0, 0};
     return dd.add(b);
   };
   const int full = make_sep(false), gate_only = make_sep(true);
@@ -248,10 +251,10 @@ void attention_separate_gate() {
   mb.attn.q = mb.attn.gate_w = mb.attn.k = mb.attn.v = mb.attn.o = mb.attn.q_b = mb.attn.k_b = mb.attn.v_b =
       mb.attn.o_b = mb.attn.sinks = -1;
   mb.attn.norm.w = mb.attn.q_norm.w = mb.attn.k_norm.w = -1;
-  mb.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f};
-  mb.attn.gate_lora = {dd.w({12, H}), dd.w({Q, 12}), 12, 1.5f};
-  mb.attn.lora[FLYX_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f};
-  mb.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.0f};
+  mb.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f, -1, -1, 0, 0};
+  mb.attn.gate_lora = {dd.w({12, H}), dd.w({Q, 12}), 12, 1.5f, -1, -1, 0, 0};
+  mb.attn.lora[FLYX_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f, -1, -1, 0, 0};
+  mb.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.0f, -1, -1, 0, 0};
   const int mixed = dd.add(mb);
   const flyx_model_desc d = dd.view();
   const uint64_t expected_full = round128(4 * R * H)  // q | gate | k | v a's stacked
@@ -276,6 +279,72 @@ void attention_separate_gate() {
         "separate gate heterogeneous: omits rank-0 k and pads q=8, gate=16, v=8, o=8 individually");
 }
 
+void packed_split_plane_sizing() {
+  Desc dd;
+  auto mk_packed = [&](int in, int out, int r4, int r8, float s = 1.0f) -> flyx_lora {
+    if (r4 == 0 && r8 == 0) return {-1, -1, 0, 0.0f, -1, -1, 0, 0};
+    if (r4 == 0) {
+      return {dd.w({r8, in}, FLYX_DT_LORA_Q8_64), dd.w({r8, out}, FLYX_DT_LORA_Q8_64), r8, s, -1, -1, 0, 0};
+    }
+    const int a4 = dd.w({r4, in}, FLYX_DT_LORA_Q4_64), b4 = dd.w({r4, out}, FLYX_DT_LORA_Q4_64);
+    if (r8 == 0) return {a4, b4, r4, s, -1, -1, 0, 0};
+    return {a4, b4, r4, s, dd.w({r8, in}, FLYX_DT_LORA_Q8_64), dd.w({r8, out}, FLYX_DT_LORA_Q8_64), r8, 0};
+  };
+  auto plane_bytes = [](int rows, int32_t dt, int cols) -> uint64_t {
+    if (rows <= 0) return 0;
+    const uint64_t cb = uint64_t(rows) * uint64_t(flyx_lora_packed_code_bytes(dt, cols));
+    const uint64_t sb = uint64_t(rows) * 2ull * uint64_t(flyx_lora_packed_scale_blocks(cols));
+    return as::align256(cb) + as::align256(sb);
+  };
+
+  // Qwen3.5-shaped GDN block: H=5120, nk=16, nv=32, dk=128, dv=128 (C=8192, v=4096, out_a=out_b=32).
+  // qkv: r4=29, r8=1; z: r4=7, r8=0; b: r4=0, r8=3 (8-bit-only, out=32); a: inactive; out: r4=19, r8=1.
+  constexpr int H = 5120, NK = 16, NV = 32, DK = 128, DV = 128, V = NV * DV, C = 2 * NK * DK + V;
+  flyx_block g{};
+  g.kind = FLYX_BLOCK_GDN;
+  g.gdn.hidden = H, g.gdn.nk = NK, g.gdn.nv = NV, g.gdn.dk = DK, g.gdn.dv = DV;
+  g.gdn.lora[FLYX_GDN_LIN_QKV] = mk_packed(H, C, 29, 1);
+  g.gdn.lora[FLYX_GDN_LIN_Z] = mk_packed(H, V, 7, 0);
+  g.gdn.lora[FLYX_GDN_LIN_B] = mk_packed(H, NV, 0, 3);
+  g.gdn.lora[FLYX_GDN_LIN_A] = mk_packed(H, NV, 0, 0);
+  g.gdn.lora[FLYX_GDN_LIN_OUT] = mk_packed(V, H, 19, 1);
+  const int g_blk = dd.add(g);
+
+  // MLP with large unpadded rank: gate r4=200, r8=1; up r4=1, r8=0; down r4=13, r8=1.
+  constexpr int I = 17408;
+  flyx_block m{};
+  m.kind = FLYX_BLOCK_MLP;
+  m.mlp.hidden = H, m.mlp.inter = I;
+  m.mlp.lora[0] = mk_packed(H, I, 200, 1);
+  m.mlp.lora[1] = mk_packed(H, I, 1, 0);
+  m.mlp.lora[2] = mk_packed(I, H, 13, 1);
+  const int m_blk = dd.add(m);
+
+  const flyx_model_desc d = dd.view();
+  check(as::block_is_packed(d, d.blocks[size_t(g_blk)].gdn.lora, 5), "packed GDN detected by block_is_packed");
+  check(as::in_rank(d, d.blocks[size_t(g_blk)].gdn.lora, 4) == 40 &&
+            as::out_rank(d, d.blocks[size_t(g_blk)].gdn.lora[4]) == 20 &&
+            as::max_rank(d, d.blocks[size_t(g_blk)].gdn.lora, 5) == 30,
+        "packed GDN exact unpadded ranks: in=30+7+3=40, out=20, max=30");
+  check(as::align4(0) == 0 && as::align4(1) == 4 && as::align4(4) == 4 && as::align4(201) == 204,
+        "align4 aligns LoRA scratch row stride to 4 floats");
+  const uint64_t want_g = plane_bytes(29 + 7, FLYX_DT_LORA_Q4_64, H) + plane_bytes(1 + 3, FLYX_DT_LORA_Q8_64, H) +
+                          plane_bytes(19, FLYX_DT_LORA_Q4_64, V) + plane_bytes(1, FLYX_DT_LORA_Q8_64, V) +
+                          plane_bytes(29, FLYX_DT_LORA_Q4_64, C) + plane_bytes(1, FLYX_DT_LORA_Q8_64, C) +
+                          plane_bytes(7, FLYX_DT_LORA_Q4_64, V) + plane_bytes(3, FLYX_DT_LORA_Q8_64, NV) +
+                          plane_bytes(19, FLYX_DT_LORA_Q4_64, H) + plane_bytes(1, FLYX_DT_LORA_Q8_64, H);
+  check(as::block_bytes(d, g_blk) == want_g, "packed GDN split-plane 256B-aligned VRAM bytes exact");
+
+  const uint64_t want_m = plane_bytes(201, FLYX_DT_LORA_Q4_64, H) + plane_bytes(1, FLYX_DT_LORA_Q8_64, H) +
+                          plane_bytes(13, FLYX_DT_LORA_Q4_64, I) + plane_bytes(1, FLYX_DT_LORA_Q8_64, I) +
+                          plane_bytes(200, FLYX_DT_LORA_Q4_64, I) + plane_bytes(1, FLYX_DT_LORA_Q8_64, I) +
+                          plane_bytes(1, FLYX_DT_LORA_Q4_64, I) + plane_bytes(13, FLYX_DT_LORA_Q4_64, H) +
+                          plane_bytes(1, FLYX_DT_LORA_Q8_64, H);
+  check(as::in_rank(d, d.blocks[size_t(m_blk)].mlp.lora, 2) == 202 &&
+            as::out_rank(d, d.blocks[size_t(m_blk)].mlp.lora[2]) == 14 && as::block_bytes(d, m_blk) == want_m,
+        "packed MLP (r4=200+1, r4=1, r4=13+1): exact unpadded split-plane bytes (~4x smaller than BF16)");
+}
+
 }  // namespace
 
 int main() {
@@ -285,5 +354,6 @@ int main() {
   heterogeneous_and_output_only_blocks();
   head_and_visits();
   attention_separate_gate();
+  packed_split_plane_sizing();
   return flyx::test::finish("adapter_sizing_test");
 }
