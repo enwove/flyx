@@ -178,6 +178,11 @@ void flush_pending_moe_sum(const Pass& ps);
 // model and its fused program alone, so the same with and without a drafter.
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
+// A round's latent MoE routed from side rows (MoeBlock::from_side) whose expert cache copies beside (expert_overlap),
+// as soon as those rows are written, ahead of the mixer before it in its layer: its router, its routing and the cache's
+// plan, the copies forked onto the gather stream, so that they run beside the mixer too.  Whether it launched them,
+// which moe_layer then takes as they are (Pass::routed_ahead): the launches it makes itself, on the same rows.
+bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a

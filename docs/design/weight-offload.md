@@ -477,7 +477,10 @@ slots, gives each missing one the slot whose expert was routed to longest ago, n
 rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
 for all of them. In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
 on a second stream (32 blocks) beside the block's `latent_down` and the MLP beside its experts, which read none of
-what they write; the experts' first GEMM waits for them (`expert_overlap=0`: in line, before it). Both are nodes of
+what they write. A block that routes from its layer's side rows, on a router that reads them as they are
+(`router_f32`) and a routing that writes nothing the mixer reads, launches its router, its routing and the plan as
+soon as those rows are written (the layer's side READ, the MTP layer's side norm), so that its copies run beside the
+layer's mixer too. The experts' first GEMM waits for them (`expert_overlap=0`: in line, before it). Both are nodes of
 the round's captured graph, whose addresses do not change; the room kept for the round graphs counts them, and the
 two branches a latent block's copies add (the plan's to them, theirs to the next block's), for every MoE block whose
 layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold

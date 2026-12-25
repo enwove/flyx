@@ -1847,6 +1847,9 @@ void close_model(flyx_bmodel* m) {
   if (const uint64_t copied = m->late_copies.load(); m->verbose && copied)
     std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them\n",
                  static_cast<unsigned long long>(copied));
+  // (tests/e2e/expert_cache_test.cpp reads this line)
+  if (const long ahead = m->routed_ahead.load(); m->verbose && ahead)
+    std::fprintf(stderr, "flyx-cuda: %ld latent MoE blocks routed ahead of their mixers\n", ahead);
   // (tests/e2e/pass_gather_test.cpp reads this line: the prompt pass slices that copied their cold experts)
   if (m->verbose && (m->pass_gathers.load() || m->pass_gather_refusals.load() || m->pass_ring_bytes.load()))
     std::fprintf(stderr,

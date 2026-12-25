@@ -542,6 +542,9 @@ void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, c
 // rows (router_f32).  False where gemm reads W otherwise and for 128 outputs or fewer (linear_f32's kernel of eight
 // warps an output, whose order of sums is not router_f32's): nothing is launched.
 bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L);
+// Whether gemm_router launches router_f32 for these arguments (which reads x's float32 rows and nothing L.scratch
+// holds).
+bool gemm_router_takes(const Lin& W, int N, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with the GLU, act(g) u, in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -1358,6 +1361,9 @@ struct flyx_bmodel : ModelAllocations {
   // Prompt passes' looped attention blocks by how their three loop gate controllers ran (the verbose report as the
   // model closes): together (option loop_ctrl_stack), and a controller a launch.
   std::atomic<long> loop_together{0}, loop_each{0};
+  // Latent MoE blocks a round routed from their side rows ahead of the mixer (moe_route_ahead; the verbose report as
+  // the model closes), counted as they launch or are captured.
+  std::atomic<long> routed_ahead{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
@@ -2685,6 +2691,9 @@ struct Pass {
   const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
   bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 145)
   int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
+  // A latent MoE whose router, routing and expert-cache copies this pass launched as its side rows were written
+  // (moe_route_ahead), before the mixer that comes first in its layer: its moe_layer takes them as they are.
+  const MoeBlock* routed_ahead = nullptr;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

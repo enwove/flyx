@@ -16,6 +16,11 @@ indexer top_k of 8, and every block kind (M- M *E ME, a GDP block just before an
   over a latent of 96; the bias on the router's logits; ssm.decay_min -20 (one GDP head a block decays past it); the
   MTP layer routes from its FFN norm's output.
 
+And a third, wide: the nano's blocks and sizes but 512 experts of 64 (4 used), as many as the real models' routers
+score, in the MXFP4 set alone (nemochonk-wide-MXFP4.gguf and its mtp- sidecar) and no golden: expert_cache_test holds
+its replies to its own with every expert on the device, its rounds routing their latent experts from the side rows
+ahead of the mixer as the real models' do (a router of more than 128 experts, more than 256 in rounds of several rows).
+
 Each flavour in three sets of files holding the same values (every weight drawn on the grid of the narrowest type
 that stores it: matrices q 2^k with |q| <= 127 a block of 32 (Q8_0 with a power-of-two scale, BF16, F32 alike),
 experts E2M1 codes times a power of two (MXFP4), stream retentions of 8 bits (BF16)):
@@ -184,6 +189,7 @@ FLAVOURS = {
                      bias_space="logit", decay_min=-20.0, mtp_shortcut=False,
                      ssm_a=((0.02, 0.1), (0.3, 1.0), (2.0, 6.0), (300.0, 1000.0)), router_bias=1.0, seed=6),
 }
+WIDE = replace(FLAVOURS["nano"], n_expert=512, expert_ffn=64, seed=7)
 
 F32, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.Q8_0,
                           gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.MXFP4)
@@ -403,10 +409,11 @@ def file_parts(cfg: nc.Config, weights) -> tuple[list[str], list[str], list[str]
             [n for n in names if n.startswith(mtp_prefix) or n in ("output.weight", "token_embd.weight")])
 
 
-def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights) -> dict[str, list[str]]:
+def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights,
+                columns=("F32", "BF16", "MXFP4")) -> dict[str, list[str]]:
     whole, trunk, sidecar = file_parts(cfg, weights)
     files = {}
-    for column in ("F32", "BF16", "MXFP4"):
+    for column in columns:
         model = f"nemochonk-{flavour}-{column}.gguf"
         embedded = column == "F32"
         write_gguf(out / model, model_keys(flavour, fl, cfg, column, embedded),
@@ -928,9 +935,13 @@ def main(out: Path):
              for prefix in ("", "mtp-") if prefix == "" or c != "F32"]
     made += [out / f"mmproj-nemochonk-{f}.gguf" for f in FLAVOURS] + [out / IMAGE_FILE]
     made += [out / "bad" / name for name in (*BAD_FILES, BAD_PROJECTOR)]
+    made += [out / f"{prefix}nemochonk-wide-MXFP4.gguf" for prefix in ("", "mtp-")]
     if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
         return
     stamp.unlink(missing_ok=True)
+    cfg = config(WIDE)
+    weights = draw_weights(cfg, WIDE)
+    check_files(out, write_files(out, "wide", WIDE, cfg, weights, columns=("MXFP4",)), cfg, weights)
     rgb = write_image(out)
     for flavour, fl in FLAVOURS.items():
         cfg = config(fl)

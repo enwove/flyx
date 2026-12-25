@@ -1093,8 +1093,10 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
                b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
     gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
-    if (b.has_side)
+    if (b.has_side) {
       rmsnorm(own.mx, H, b.side_norm.w, b.side_norm.offset, b.side_norm.eps, own.side, H, 1, H, st);
+      if (f_moe && moe_route_ahead(mp, *f_moe, fused)) mp.routed_ahead = f_moe;  // its copies beside the attention
+    }
     norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
     if (a.dsa()) dsa_inputs(mp.v, a, own.mx, 1);
     mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
@@ -1103,6 +1105,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     if (f_moe) moe_layer(mp, *f_moe, fused);
     else mlp_body(own.mx, *f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    mp.routed_ahead = nullptr;
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
     // target's noise
@@ -5156,9 +5159,10 @@ struct MoeRun {
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
   // The layer's expert cache (paged_experts).  In a round of a latent block, its copies run beside what this stream
-  // does between the router and the experts' GEMMs (latent_down, and the MLP beside the experts): the plan right after
-  // the router (route), the copies on the gather stream, which paged_experts waits for.  The same kernels in the same
-  // order on the cache's tables; the work beside them reads none of what they write.
+  // does between the router and the experts' GEMMs (latent_down, and the MLP beside the experts; from the side rows'
+  // READ on, the mixer too: routes_ahead): the plan right after the router (route_experts), the copies on the gather
+  // stream, which paged_experts waits for.  The same kernels in the same order on the cache's tables; the work beside
+  // them reads none of what they write.
   const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
   const bool cache_beside = cache_runs && latent && ps.round && !ps.batch && s->m->opt.expert_overlap &&
                             s->gather_side.st && st == s->st;
@@ -5206,6 +5210,26 @@ struct MoeRun {
 
   // route: each row's experts and their weights (moe_idx, moe_w).
   void route();
+  // Its first part, on the rows the router reads (r_rows), through the expert cache's plan and the copies beside: what
+  // a round's READ of the side rows launches ahead of the layer's mixer where routes_ahead (moe_route_ahead).
+  void route_experts(const float* r_rows);
+  // A round's latent experts routed from the side rows, whose copies run beside (cache_beside), on a router that reads
+  // those rows as they are (router_f32: the READ's 8-bit rows staged for the mixer stay in L.scratch) and a routing
+  // that leaves nothing in the MoE scratch (routes_grouped): nothing route_experts launches reads or writes what the
+  // mixer, its HC WRITE and the FFN READ between them do.
+  bool routes_ahead() const {
+    return cache_beside && f.from_side && !f.router_in && !f.lora && gemm_router_takes(f.router, E, R, L) &&
+           !routes_grouped();
+  }
+  // Whether the routing groups the pairs in the MoE scratch too (moe_route_counted's group_sc, route_pregrouped).
+  bool routes_grouped() const {
+    return routes_counted() && ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks &&
+           !f.paged_any_cpu_compute && !f.lora && !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+  }
+  bool routes_counted() const {
+    return fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b &&
+           !f.router_bias_on_logits && E <= 512;
+  }
   bool route_pass256 = false;
   int route_pregrouped = 0;
   MoeScratch msc16;
@@ -5513,6 +5537,26 @@ void MoeRun::route() {
   // read, or an MTP's side norm, written before this block in its layer: open's rule), else the experts' rows
   if (f.from_side && !rv.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
   const float* const r_rows = f.from_side ? rv.b.side : moe_in;
+  if (ps.routed_ahead != &f) route_experts(r_rows);
+  if (latent) {
+    // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
+    // into x (mlp_into_x: the router and latent_down have read x)
+    gemm(r_rows, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, L);
+    moe_in = rv.b.latent_in;
+    if (mlp_into_x) {
+      if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
+      mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
+                    fused, false, nullptr, nullptr, 0, false, nullptr, false);
+    }
+  }
+  // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
+  // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
+  // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
+  // binary16 pairs add no biases (moe.cu launch_weighted_sum).
+  msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
+}
+
+void MoeRun::route_experts(const float* r_rows) {
   const float* router_x = r_rows;
   if (f.router_in) {  // the router's own input (act: free here)
     rmsnorm(cur, H, f.router_in, 0.f, f.router_eps, rv.b.act, H, R, H, st);
@@ -5539,12 +5583,8 @@ void MoeRun::route() {
     else if (router_presplit || router_staged()) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
     else if (!gemm_router(router_x, H, f.router, E, H, rv.b.proj, E, R, L))
       gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
-    const bool route_counted = fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram &&
-                               !f.router_logit_b && !f.router_bias_on_logits && E <= 512;
-    if (route_counted) {
-      const bool can_group =
-          ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks && !f.paged_any_cpu_compute && !f.lora &&
-          !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+    if (routes_counted()) {
+      const bool can_group = routes_grouped();
       if (moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                             f.route_scale, rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L,
                             can_group ? msc : nullptr, can_group ? 4 : 0, f.expert_scale))
@@ -5564,22 +5604,6 @@ void MoeRun::route() {
   if (cache_beside)
     expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
                         s->gather_side.join);
-  if (latent) {
-    // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
-    // into x (mlp_into_x: the router and latent_down have read x)
-    gemm(r_rows, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, L);
-    moe_in = rv.b.latent_in;
-    if (mlp_into_x) {
-      if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
-      mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
-                    fused, false, nullptr, nullptr, 0, false, nullptr, false);
-    }
-  }
-  // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
-  // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
-  // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
-  // binary16 pairs add no biases (moe.cu launch_weighted_sum).
-  msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
 }
 
 void MoeRun::place_shared_expert() {
@@ -6423,6 +6447,15 @@ void MoeRun::latent_tail() {
 }  // namespace
 
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) { MoeRun{ps, f, fused}.run(); }
+
+bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused) {
+  MoeRun ahead{ps, f, fused};
+  if (!ahead.routes_ahead()) return false;
+  if (!ps.v.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
+  ahead.route_experts(ps.v.b.side);
+  ps.s->m->routed_ahead.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
 
 void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
                            const float* const* taps, const std::function<void()>& ring,

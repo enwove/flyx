@@ -1143,6 +1143,34 @@ size_t next_run(const Pass& ps, size_t i, size_t end) {
 
 namespace {
 
+// A round's HC READ with side rows at node i: the MoE of its layer that routes from them (MoeBlock::from_side), the
+// first MoE after it before the next such READ and before `end` (the part of the round that runs), with its node's
+// implementation; none where its weights are streamed in at its own node (bind_weights.h decode_dense_*), and none in
+// an audited round (Pass::audit), whose bus bill charges a visit what it launches and fences each visit's edges: the
+// MoE's copies launched at the READ would be billed to the READ's class and overlap nothing.
+const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused) {
+  const flyx_plan* p = ps.p;
+  const flyx_bmodel* m = ps.s->m;
+  const auto run_block = [&](size_t k) { return p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr; };
+  const auto side_read = [](const Block* b) {
+    const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
+    return hc && hc->phase == FLYX_HC_READ && hc->has_side;
+  };
+  if (!ps.round || ps.audit || !side_read(run_block(i))) return nullptr;
+  for (size_t k = i + 1; k < end; ++k) {
+    const Block* b = run_block(k);
+    if (!b || side_read(b)) return nullptr;
+    const auto* f = std::get_if<MoeBlock>(b);
+    if (!f) continue;
+    if (!f->from_side ||
+        (paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, p->nodes[k].block)))
+      return nullptr;
+    *fused = p->impl[k] != &kGeneric;
+    return f;
+  }
+  return nullptr;
+}
+
 // carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
 // forward_target_head.  Null: a pass of its own.
 void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry = nullptr,
@@ -1431,6 +1459,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     if (at.capture && residual16_pass(at)) run_node(at, nd, blk);
     else ps.p->impl[i]->fn(at, nd, blk);
     at.cur_block = -1;
+    if (blk && at.routed_ahead == std::get_if<MoeBlock>(blk)) at.routed_ahead = nullptr;
+    bool moe_fused = false;
+    if (const MoeBlock* moe = side_rows_moe(at, i, end, &moe_fused))
+      if (moe_route_ahead(at, *moe, moe_fused)) at.routed_ahead = moe;
     if (lasts) {
       s->position = pass_at.position;
       s->P = pass_at.P;
