@@ -4343,7 +4343,6 @@ void test_lora_rank_alpha_pattern(const std::filesystem::path& dir, const TinySp
   auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
   double room = 0;
   const auto want = reply_with_room(*ref, prompt, 24, &room);
-  const auto want_sampled = fresh_gen(*ref, prompt, 24, true);
   check(want.size() == 24 && room >= 2 * kLoraRoom,
         "rank_pattern: float64 cpu_ref reply keeps top1-top2 margin >= 2*kLoraRoom (" + std::to_string(room) + ")");
   check(want != fresh_gen(*load_engine(bf16_gguf.string(), "cpu_ref"), prompt, 24),
@@ -4351,12 +4350,15 @@ void test_lora_rank_alpha_pattern(const std::filesystem::path& dir, const TinySp
   auto cu = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .lora = lora});
   const auto got = fresh_gen(*cu, prompt, 24);
   const auto got_sampled = fresh_gen(*cu, prompt, 24, true);
+  // Like test_lora_part, CUDA vs float64 cpu_ref checks greedy (reply_with_room >= 2 * kLoraRoom); sampled+penalties
+  // (top_k=20, top_p=0.9, T=0.75) checks bit-identical CUDA paths (fusion=0, graphs=0, DSpark) and merged float64.
   check(same_tokens(got, want), "cuda --lora (rank_pattern) greedy == float64 cpu_ref");
-  check(same_tokens(got_sampled, want_sampled), "cuda --lora (rank_pattern) sampled+penalties == float64 cpu_ref");
   for (const char* opts : {"fusion=0", "graphs=0"}) {
     auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
     check(same_tokens(fresh_gen(*e, prompt, 24), got),
           std::string("cuda --lora (rank_pattern), ") + opts + ": identical tokens");
+    check(same_tokens(fresh_gen(*e, prompt, 24, true), got_sampled),
+          std::string("cuda --lora (rank_pattern), ") + opts + ": identical sampled+penalties tokens");
   }
   check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
                     got),
