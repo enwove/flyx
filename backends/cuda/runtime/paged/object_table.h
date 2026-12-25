@@ -12,6 +12,7 @@
 //   before calling release_device_range, map_device (shrink), unmap_device, release_all_device, or destroying the table.
 #pragma once
 
+#include "flyx/backend_abi.h"
 #include "backends/cuda/runtime/paged/host_span_pool.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
@@ -62,13 +63,28 @@ inline bool is_weight_object_class(ObjectClass k) {
          k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
 }
 
+// A state object the sequence keeps in its own memory, never a plane of the paged slots: K/V or recurrent state owned
+// neither by a target visit (FLYX_RES_OWNER_VISIT) nor by a drafter's planes (FLYX_RES_OWNER_DRAFTER).  No binding maps
+// its pieces, and no pass pulls, writes back or rebinds them.
+inline bool held_by_sequence(ObjectClass kind, int owner_kind) {
+  return (kind == ObjectClass::kv_exact || kind == ObjectClass::recurrent_state) &&
+         owner_kind != FLYX_RES_OWNER_VISIT && owner_kind != FLYX_RES_OWNER_DRAFTER;
+}
+
+// What a decode plan leaves in the sequence's own allocation (fixed addresses its round graphs hold, paid by seq_size's
+// unpaged_device): its rows, its taps and the state it holds.  The core's walk states the same rule
+// (core/plan/resource_walk.h lives_in_decode_seq_allocation).
+inline bool lives_in_decode_seq_allocation(ObjectClass kind, int owner_kind) {
+  return kind == ObjectClass::row_result || kind == ObjectClass::feature_tap || held_by_sequence(kind, owner_kind);
+}
+
 const char* object_class_scope(ObjectClass kind);
 
 struct ObjectDesc {
   int id = -1;            // manifest object id (-1: assign next sequential id)
   std::string name;
   ObjectClass kind = ObjectClass::dense_weights;
-  int owner_kind = 0;     // 0=model, 1=layer, 2=visit, 3=region, 4=mover
+  int owner_kind = 0;     // flyx_res_owner_kind: 0=model, 1=layer, 2=visit, 3=region, 4=mover, 5=drafter
   int owner_index = 0;
   int part = 0;
   uint32_t expert_first = 0;  // expert_group: first routed expert id declared by manifest

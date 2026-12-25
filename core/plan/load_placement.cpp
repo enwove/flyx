@@ -284,7 +284,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   for (const auto& o : m.objects) {
     const size_t id = size_t(o.id);
     const uint64_t k = unscoped_object_key_of(o);
-    if (o.kind == ObjectKind::recurrent_state) {
+    if (o.kind == ObjectKind::recurrent_state || always_resident(o.kind, o.owner.kind)) {
       out.plan.keep[id] = Keep::resident;
     } else if (o.kind == ObjectKind::kv_exact) {
       if (in.full_device_kv && (!have_decode || decode_plan->resident_keys.count(k) != 0)) {

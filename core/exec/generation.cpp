@@ -39,7 +39,10 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 Generation::~Generation() {
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  e_->note_decoded(emitted_);
+  decoded_.tokens = double(emitted_);
+  decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
+  decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
+  e_->note_decoded(decoded_);
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -1086,6 +1089,9 @@ bool Generation::finish_prefill() {
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
+  decode_alone_ = e_->generations() == 1;
+  decode_generation_epoch_ = e_->generation_epoch();
+  decode_prices_epoch_ = e_->round_prices_epoch();
 
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
@@ -1380,6 +1386,9 @@ bool Generation::round(bool wait, bool* busy) {
     if (was.lookup) {
       ++result_.lookup_rounds;
       result_.lookup_accepted += r.n_accepted;
+      if (decoded_.lookup_rounds.size() <= was.index) decoded_.lookup_rounds.resize(was.index + 1, 0.0);
+      ++decoded_.lookup_rounds[was.index];
+      decoded_.lookup_tokens += r.n_tokens;
     } else {
       if (was.drafter >= 0) {
         if (result_.drafter_rounds.size() <= size_t(was.drafter)) result_.drafter_rounds.resize(size_t(was.drafter) + 1);
@@ -1392,6 +1401,9 @@ bool Generation::round(bool wait, bool* busy) {
       }
       ++result_.round_choices[choice_idx];
       result_.round_accepted[choice_idx] += r.n_accepted;
+      if (decoded_.rounds.size() <= choice_idx) decoded_.rounds.resize(choice_idx + 1, 0.0);
+      ++decoded_.rounds[choice_idx];
+      decoded_.round_tokens += r.n_tokens;
     }
   }
   // A tree's trunk (its first drafts that are the drafter's chain: tree_chain_rows) accepted the accepted tokens it
@@ -1477,6 +1489,11 @@ bool Generation::finish_up() {
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;
   u.decode_ms = os::now_ms() - decoding_ms_;
+  // The rounds' wall time where this generation decoded them alone (no other began or ended meanwhile) in the layout it
+  // began them in: what they took there, all of them, the clock's untimed rounds too.
+  if (decode_alone_ && u.rounds > 0 && e_->generation_epoch() == decode_generation_epoch_ &&
+      e_->round_prices_epoch() == decode_prices_epoch_)
+    decoded_.ms = u.decode_ms;
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
   if (unified_active_ && result_.usage.rounds > 0) {
@@ -1566,11 +1583,15 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  // Alone on the engine, the session may move the drafters' weights to their other decode layout
-  // (Engine::choose_draft_layout); the work below is then solved for it.
-  if (e_->generations() <= 1) e_->choose_draft_layout();
+  // Alone on the engine, the session may move to another decode layout (Engine::weigh_decode_layouts: the one for the
+  // sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never taken
+  // from the bound layout's, which the bound launch knows by its rounds' width alone.
+  const bool moved =
+      e_->generations() <= 1 &&
+      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+                               std::max(0, max_new_ - emitted_));
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  if (std::exchange(unified_prefill_on_bound_, false)) {
+  if (std::exchange(unified_prefill_on_bound_, false) && !moved) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;
@@ -1619,14 +1640,15 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     if (min_exp == INT32_MAX) min_exp = 0;
     const auto& lays = prep.plan.layers;
     log::info("flyx: unified decode layout (pos=%lld, kv=%s, cold=%s): %d/%d dense, embed %s, head %s, "
-              "experts/layer %d..%d, held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
+              "experts/layer %d..%d, held=%.1f MiB (sessions' graph room %.1f MiB of it), plan=%.1f ms, alloc=%.1f ms",
               (long long)live_pos,
               unified_decode_kv_label(prep.plan.kv_indexed,
                                       unified_loop_.bound_model().session.kv_geometry.get()),
               cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers,
               lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
-              double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
+              double(prep.plan.held_peak_bytes) / double(1ull << 20),
+              double(prep.plan.lent_graph_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
   }
   return true;
 }

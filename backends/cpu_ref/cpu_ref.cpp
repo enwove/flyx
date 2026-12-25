@@ -4307,6 +4307,7 @@ int seq_size(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out)
   out->draft_ring_slots = 0;
   out->paged = 0;
   out->n_kv_home = target_kv_caches(as_m(bm));
+  out->n_draft_kv_home = 0;  // a drafter's caches are the sequence's own, priced with it: no home of their own
   return 0;
 }
 

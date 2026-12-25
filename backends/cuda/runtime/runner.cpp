@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
+#include "backends/cuda/runtime/paged/kv_plane_fit.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
+#include "core/interfaces/drafter_kv.h"
 
 namespace flyx::cuda {
 
@@ -517,9 +519,9 @@ void late_flush(flyx_seq* s) {
 
 // One past the last row a round of `rows` rows launched now may write: its rows past the position the host last read
 // and the rounds in flight, and the rows its drafter's block writes past them for the next round (DSpark's block
-// attention: KvBuf::draft_ref).
+// attention: KvBuf::draft_ref; the manifest's drafter_kv_lead_rows).
 long long round_end(const flyx_seq* s, int rows) {
-  return (long long)s->position + s->in_flight_rows() + rows + std::max(FLYX_MAX_ROWS, s->m->wide_rows);
+  return (long long)s->position + s->in_flight_rows() + rows + interfaces::drafter_kv_lead_rows(s->m->wide_rows);
 }
 
 // Ahead of a launch of `rows` rows of a sequence: a round's, or a prompt pass's from its position.
@@ -2715,7 +2717,8 @@ std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
 }  // namespace
 
 bool prewarm_round_graph(flyx_seq* s) {
-  if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->allows_graphs()) return false;
+  if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN))
+    return false;
   flyx_bmodel* m = s->m;
   if (m->skeleton != nullptr) return false;
   if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode ||
@@ -2899,9 +2902,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too.
+    // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too, as is any
+    // round of a plan whose rounds the core priced without graphs of their own.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
-                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
+                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode ||
+                            !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
     const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2928,7 +2933,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool missing = it == s->graph.end();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
-    if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
+    if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
@@ -3353,8 +3358,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         it = B.graphs.end();
       }
     }
-    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode &&
-        !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
+    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->rounds_capture(FLYX_ROUND_GRAPHS_BATCH) &&
+        !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
@@ -4109,14 +4114,14 @@ struct SnapshotProbe {
   std::vector<PagedSpan> windows;  // the routed ShortConv round slots a load writes (their windows: paged_fill_host_window)
 };
 
-// The K/V cache's planes are its visit's ObjectTable objects bound as the sequence's own layout, at the object's live
-// base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object (paged::paged_move), so a plane without
-// device pages is read from, or restored into, the host copy the passes pull.  Not routed (copied through their pointers
-// as before, refused when unmapped): host_read planes, sparse staging (pageable), hosted QSA, split FP8 scales, a cache
-// whose pointers are not the objects' bases.
+// The K/V cache's planes are its visit's (or its drafter's) ObjectTable objects bound as the sequence's own layout, at
+// the object's live base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object
+// (paged::paged_move), so a plane without device pages is read from, or restored into, the host copy the passes pull.
+// Not routed (copied through their pointers, refused when unmapped): host_read planes, sparse staging (pageable),
+// hosted QSA, split FP8 scales, a cache whose pointers are not the objects' bases.
 bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
   if (!s->m->paged || b.paged_k_id < 0 || b.paged_v_id < 0 || b.pageable || b.qsa_host() || b.paged_kv_host_read ||
-      b.ks_host || b.vk || k.layers != 1)
+      b.ks_host || b.vk)
     return false;
   const paged::ObjectTable& objs = s->m->paged->objects();
   uint8_t* kb = objs.current_device_base_ptr(b.paged_k_id);
@@ -4523,17 +4528,18 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
           const KvBuf& b = s->kv[i];
           const KvSpec& k = s->m->states.kv[i];
           if (b.ring || !kv_routed(s, b, k)) continue;
-          const size_t data = size_t(h.begin) * b.row, sc = size_t(h.begin) * size_t(k.nkv) * sizeof(float);
-          const PagedSpan prefix[] = {{b.paged_k_id, 0, data},
-                                      {b.paged_v_id, 0, data},
-                                      {b.paged_k_id, b.paged_k_scale_off, k.scaled() ? sc : 0},
-                                      {b.paged_v_id, b.paged_v_scale_off, k.scaled() ? sc : 0}};
-          for (const PagedSpan& p : prefix)
-            if (p.bytes && paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
-              return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
-                          s->m->paged->objects().get(p.tid).name + "' range [" + std::to_string(p.offset) + ", " +
-                          std::to_string(p.offset + p.bytes) +
-                          "), which has neither device pages nor a committed host copy; load a whole snapshot");
+          const size_t scale_row = k.scaled() ? size_t(k.nkv) * sizeof(float) : 0;
+          std::vector<std::pair<size_t, size_t>> prefix;  // each stacked cache's, then the scales'
+          for (const auto& [tid, scale_off] : {std::pair{b.paged_k_id, b.paged_k_scale_off},
+                                               std::pair{b.paged_v_id, b.paged_v_scale_off}}) {
+            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix);
+            for (const auto& [offset, bytes] : prefix)
+              if (paged::paged_range_home(s->m, tid, offset, bytes) == paged::PagedHome::none)
+                return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
+                            s->m->paged->objects().get(tid).name + "' range [" + std::to_string(offset) + ", " +
+                            std::to_string(offset + bytes) +
+                            "), which has neither device pages nor a committed host copy; load a whole snapshot");
+          }
         }
       }
       // The host pages the routed writes need, before any of them: a refusal for want of host memory leaves every byte

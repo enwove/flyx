@@ -162,7 +162,8 @@ inline interfaces::ModuleNode inkling_tree(const InklingLayout& L) {
   dr.dims.top_k = d.block;
   dr.dims.shared_inter = d.vocab_out;
   Builder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
-  for (const int window : d.window) Builder::add_drafter_kv_state(dr, d.n_kv, d.head_dim, window);
+  int ordinal = 0;  // a DSpark-like drafter: a cache a layer, each the description's next drafter cache
+  for (const int window : d.window) Builder::add_drafter_kv_state(dr, d.n_kv, d.head_dim, window, 1, ordinal++);
   for (size_t t = 0; t < L.taps.size(); ++t)
     Builder::add_feature_tap_input(dr, "tap_" + std::to_string(t), L.hidden, L.taps[t].after_visits, L.taps[t].normed);
   dr.outputs.push_back({"draft_tokens", interfaces::TokenIds{d.block, FLYX_DT_I32}, interfaces::ObjectKind::row_result,

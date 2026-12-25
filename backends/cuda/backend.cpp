@@ -2096,6 +2096,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     }
     paged::bind_active_class_objects(m, effective.cold_splits, effective.n_cold_splits);
     m->paged->fill_live_host_tier(effective.objects, effective.n_objects, effective.out_object_host_tier);
+    paged::report_cpu_mlp_bytes(m, layout->objects, layout->n_objects, layout->out_object_cpu_mlp_bytes);
     if (layout->out_object_bytes && !probed_objects.empty()) {
       for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
     }
@@ -2120,6 +2121,18 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   // Both locks are held through the handler, as in reserve_resources: it clears the plan or, with paged weights,
   // reclaims pinned memory, trims the device pool and reports the objects' live host tiers.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  // The round graphs this decode plan's rounds do not capture: the core gave their room to the plan's weights.  They
+  // go before the weights move in (and before prefill_mu: the lock order), and no round captures one from here on;
+  // a kind the plan adds is captured once the plan is bound.
+  const uint32_t dropped_graphs = is_decode ? m->capturing_graphs & ~plan->round_graphs : 0u;
+  if (dropped_graphs) {
+    try {
+      drop_round_graphs(m, dropped_graphs);
+    } catch (const std::exception& e) {
+      return fail_exception(e, std::string(op) + ": ");
+    }
+    m->capturing_graphs &= ~dropped_graphs;
+  }
   std::lock_guard lock(m->prefill_mu);
   m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // published, or left unknown where it fails (reserve_resources)
   try {
@@ -2255,6 +2268,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       }
     }
     const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
+    if (is_decode) m->capturing_graphs = plan->round_graphs & (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH);
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose) {
       const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

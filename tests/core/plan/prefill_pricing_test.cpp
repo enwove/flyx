@@ -95,7 +95,7 @@ ResourceManifest pass_manifest(int64_t pos, int rows, bool extra = false, Ids* i
       o.expert_first = uint32_t(part);
       o.expert_count = 1;
     }
-    if (kind == ObjectKind::kv_exact) o.prior_host_valid_bytes = uint64_t(pos) * kKvRow;
+    if (kind == ObjectKind::kv_exact && pos > 0) o.prior_host_valid = {{0, uint64_t(pos) * kKvRow}};
     return m.add_object(std::move(o));
   };
   if (extra) add("tap", ObjectKind::feature_tap, {OwnerKind::region, 9}, kMiB);

@@ -648,6 +648,11 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
+    if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
+      int decoding = 0;
+      for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
+      engine_->note_decoding(os::now_ms(), decoding);
+    }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
       lock.unlock();

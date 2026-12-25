@@ -83,16 +83,18 @@ std::vector<PagedObjectRange> paged_direct_ranges(const PrefixEnds& prefix_end, 
 }
 
 // Whether a prefill pass of one sequence keeps a plan's piece of `object` in its executor lists
-// (PagedPassScope::active_lists).  `visit_kv`: the object is a visit's K/V plane or 2-bit draft (kv_exact / kv_draft,
-// FLYX_RES_OWNER_VISIT) and the pass is a sequence's; `bound`: the objects that sequence's caches bind (KvBuf
-// paged_k_id / paged_v_id / paged_draft_id).  The manifest states every visit's planes whatever its cache's home
-// (model_tree_builder: homes change nothing), but a cache in tiers (positions in host memory read through staging
-// windows; alloc_state's slot_eligible) never takes the slots: no kernel of the sequence reads or writes those planes,
-// and a pass with no matching plan maps only the bound ones (ensure_direct_kv_mapped).  A plan's pull of such a plane's
-// prior range would rest on bytes no kernel wrote -- after a planned pass, its write-back of unwritten pages; after a
-// direct one, on no host copy at all ("no valid host copy for K/V visit 1 (L1) K").  Every other object stays.
-inline bool paged_pass_keeps_visit_kv(bool visit_kv, int object, const std::vector<int>& bound) {
-  return !visit_kv || std::find(bound.begin(), bound.end(), object) != bound.end();
+// (PagedPassScope::active_lists).  `cache_plane`: the object is a cache's plane -- a visit's K/V plane or 2-bit draft
+// (kv_exact / kv_draft, FLYX_RES_OWNER_VISIT) or a drafter cache's K/V plane (FLYX_RES_OWNER_DRAFTER) -- and the pass
+// is a sequence's; `bound`: the objects that sequence's caches bind (KvBuf paged_k_id / paged_v_id / paged_draft_id).
+// The manifest states every visit's planes whatever its cache's home (model_tree_builder: homes change nothing), but a
+// cache in tiers (positions in host memory read through staging windows; alloc_state's slot_eligible) never takes the
+// slots, nor a drafter cache its sequence keeps in its own memory: no kernel of the sequence reads or writes those
+// planes, and a pass with no matching plan maps only the bound ones (ensure_direct_kv_mapped).  A plan's pull of such
+// a plane's prior range would rest on bytes no kernel wrote -- after a planned pass, its write-back of unwritten
+// pages; after a direct one, on no host copy at all ("no valid host copy for K/V visit 1 (L1) K").  Every other
+// object stays.
+inline bool paged_pass_keeps_cache_plane(bool cache_plane, int object, const std::vector<int>& bound) {
+  return !cache_plane || std::find(bound.begin(), bound.end(), object) != bound.end();
 }
 
 }  // namespace flyx::cuda::paged

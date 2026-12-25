@@ -136,6 +136,7 @@ class KvCache {
   int window = 0;   // 0: global full-context attention; > 0: sliding window
   int sink = 0;     // leading positions pinned before the ring wrap (KvRef::sink)
   int ring_pad = 0; // optional VMM granule gap between sink and ring start (KvRef::ring_pad)
+  int layers = 1;   // caches stacked in one plane, each total_slots positions (a DFlash2's or DSpine's drafter layers)
   // The rows_cap the unbound sizing assumes for a ring (the backend session's default before plan lowering).  A bound
   // request ignores it: the session's own rows_cap and wide_rows size the ring.
   int64_t ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
@@ -198,7 +199,7 @@ class KvCache {
 
   uint64_t capacity_bytes(const ManifestRequest& req) const {
     if (is_draft_2bit) return draft_layout(req).total_bytes;
-    return uint64_t(std::max<int64_t>(total_slots(req), 0)) * row_bytes(req);
+    return uint64_t(std::max(layers, 1)) * uint64_t(std::max<int64_t>(total_slots(req), 0)) * row_bytes(req);
   }
 
   // Exact non-overlapping physical slot spans touched by `step` ([read_lo, pos_end) read, [pos_begin, pos_end) written),

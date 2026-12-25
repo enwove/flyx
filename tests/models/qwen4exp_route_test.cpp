@@ -199,9 +199,9 @@ std::string differ(const ResourceManifest& a, const ResourceManifest& b) {
   for (size_t i = 0; i < a.objects.size(); ++i) {
     const auto &x = a.objects[i], &y = b.objects[i];
     if (std::tie(x.id, x.name, x.kind, x.owner.kind, x.owner.index, x.scope, x.session_id, x.bytes, x.part, x.slices,
-                 x.persistent, x.key, x.expert_first, x.expert_count, x.prior_heat, x.prior_host_valid_bytes) !=
+                 x.persistent, x.key, x.expert_first, x.expert_count, x.prior_heat, x.prior_host_valid) !=
         std::tie(y.id, y.name, y.kind, y.owner.kind, y.owner.index, y.scope, y.session_id, y.bytes, y.part, y.slices,
-                 y.persistent, y.key, y.expert_first, y.expert_count, y.prior_heat, y.prior_host_valid_bytes))
+                 y.persistent, y.key, y.expert_first, y.expert_count, y.prior_heat, y.prior_host_valid))
       return "object " + std::to_string(i) + " (" + x.name + " vs " + y.name + ")";
   }
   if (a.steps.size() != b.steps.size())

@@ -144,6 +144,10 @@ class UnifiedExecutionLoop {
   PreparedStep prepare_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits = {},
                             PrefillPreview* preview = nullptr);
 
+  // The planner's request for `work` on the bound session with the runtime state as it is now: what a solve of a decode
+  // layout other than the active one starts from (Engine::weigh_decode_layouts).
+  plan::PlanRequest plan_request(const plan::WorkBatch& work) const;
+
   // Bind an existing solve without copying its key sets or step lists.
   PreparedExecution prepare_decode_launch(const plan::WorkBatch& work);
   // Zero-publish steady-decode fast path (no full UnifiedPlan copy, no snapshot_state when decode_state_epoch

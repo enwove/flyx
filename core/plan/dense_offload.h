@@ -34,7 +34,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
 
@@ -103,13 +105,31 @@ struct DenseRingPiece {
 };
 double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces);
 
+// What the decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) carries of object `o` under decode walk
+// plan `wp`: a streamed dense object whole, one whose MLP the CPU computes less the MLP's bytes (`fits`, its layer's:
+// the packing's own split once placed), any other object nothing.
+uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const WalkPlan& wp,
+                                   const std::vector<DenseCpuFit>& fits);
+// The ring's two slots under `wp`, the bytes its stream arena spans: each the largest it carries, in 256-byte strides.
+// 0: the plan streams no dense object and runs no MLP on the CPU.
+uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                           const std::vector<DenseCpuFit>& fits);
+// The device decode walk `r` of `wp` holds with the ring in place of its arena share: a decode plan streams no other
+// class and keeps its workspace out of the arena, so the ring (in `granule`s, the walk's held granule) takes the arena
+// share of the held peak (ceil_g(arena + packed residents) - ceil_g(packed residents), counted as the arena less a
+// granule: never more than the walk held for it).  The walk's own held peak where the plan has no ring.  Every decode
+// walk of a layout states this held peak, whoever walks it (the planner, the plan allocator's walk of its pass).
+uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,
+                                const std::vector<DenseCpuFit>& fits, uint64_t granule);
+
 // The choice for a layout's overflow dense objects at `rows` rows.
 struct DenseChoiceRequest {
   std::vector<DenseOffloadObject> objects;
   int rows = 1;
-  // Concurrent decode sessions the scheduler may batch over a single host_read sweep.  When > 1 and every overflow
-  // object fits in pinned host memory, eager streamed decode disables batching (paying S rounds and S weight copies
-  // per batch) while batched host_read shares one PCIe weight read across S * R rows.
+  // The sessions decoding together (RuntimeStateSnapshot::decode_sessions).  As many of them as a launch of
+  // FLYX_MAX_ROWS rows holds at `rows` rows each share one host_read sweep; when that is more than one and every
+  // overflow object fits in pinned host memory, eager streamed decode disables batching (paying a round and a weight
+  // copy per session) while batched host_read shares one PCIe weight read across their rows.
   int decode_sessions = 1;
   // The round's serial time without the objects' own terms (its GPU work, other in-place reads): each object's
   // serial_before_ms of it lies before that object, the rest after the last.

@@ -22,7 +22,7 @@ namespace {
 // 7: prune unread CPU-visit (cpu_*_r1/r4) and concurrent hybrid (hybrid_link_*/hybrid_exact_*) probe fields.
 constexpr unsigned kVersion = 7;
 constexpr const char* kMagic = "flyx expert path rates";
-constexpr unsigned kQ4KCacheVersion = 1;
+constexpr unsigned kQ4KCacheVersion = 2;
 constexpr const char* kQ4KMagic = "flyx q4k panel rates";
 // Upper bound for plausible GB/s rates (1 PB/s): orders of magnitude above hardware, well below binary64 overflow.
 constexpr double kMaxPlausibleRateGBs = 1e6;
@@ -321,21 +321,33 @@ std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, 
 }
 
 std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r) {
-  if (!rate_valid(r.bw_gbs) || !rate_valid(r.gflops)) return {};
-  char body[256];
-  const int nb = std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nq4k %.4f %.4f\n", kQ4KMagic,
-                               kQ4KCacheVersion, static_cast<unsigned long long>(key), r.bw_gbs, r.gflops);
+  if (!rate_valid(r.bw_gbs) || !rate_valid(r.gflops) || !rate_valid(r.repack_gbs)) return {};
+  for (const double read : r.width_read_gbs)
+    if (!rate_valid(read)) return {};
+  static_assert(Q4KPanelRates::kWidths == 4, "one width and its rate a pair below");
+  char body[384];
+  const int nb = std::snprintf(
+      body, sizeof(body), "%s %u\nkey %016llx\nq4k %.4f %.4f %d %.4f %d %.4f %d %.4f %d %.4f %.4f\n", kQ4KMagic,
+      kQ4KCacheVersion, static_cast<unsigned long long>(key), r.bw_gbs, r.gflops, r.widths[0], r.width_read_gbs[0],
+      r.widths[1], r.width_read_gbs[1], r.widths[2], r.width_read_gbs[2], r.widths[3], r.width_read_gbs[3],
+      r.repack_gbs);
   return seal_record(body, nb, sizeof(body));
 }
 
 bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* out) {
   std::string_view lines[3];
   if (!open_record(text, kQ4KMagic, kQ4KCacheVersion, key, lines)) return false;
-  std::string_view tok[5];
+  constexpr size_t kTokens = 4 + 2 * Q4KPanelRates::kWidths;
+  std::string_view tok[kTokens];
   Q4KPanelRates r;
-  if (!split_line_tokens(lines[2], tok, 3) || tok[0] != "q4k" || !parse_strict_double(tok[1], &r.bw_gbs) ||
+  if (!split_line_tokens(lines[2], tok, kTokens) || tok[0] != "q4k" || !parse_strict_double(tok[1], &r.bw_gbs) ||
       !parse_strict_double(tok[2], &r.gflops))
     return false;
+  for (int k = 0; k < Q4KPanelRates::kWidths; ++k)
+    if (!parse_strict_int(tok[3 + 2 * k], &r.widths[k]) || r.widths[k] < 0 ||
+        !parse_strict_double(tok[4 + 2 * k], &r.width_read_gbs[k]))
+      return false;
+  if (!parse_strict_double(tok[kTokens - 1], &r.repack_gbs)) return false;
   if (out) *out = r;
   return true;
 }

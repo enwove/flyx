@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
@@ -2517,7 +2518,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t lazy_device = 0;
-  size_t room = 0;  // for its round graphs: the device memory the driver takes for them
+  GraphRoom room;  // for its round graphs: the device memory the driver takes for them
   try {
     {
       std::lock_guard lock(m->prefill_mu);
@@ -2535,7 +2536,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   size_t arena_pad = 0;
   if (vmm_supported() && (s.arena_dev_bytes || s.page_spill_vram))
     arena_pad = arena_padding(s.arena_dev_bytes, s.page_spill_vram, vmm_granularity());
-  out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room + lazy_device;
+  out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
   out->host = s.dry_host_bytes + s.page_spill_host;
   out->host_mapped = s.dry_mapped_bytes;
   // What the session pins past the room the process may still pin: its host bytes but the K/V's pageable layers (the
@@ -2551,22 +2552,27 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->pinned = locked;
   out->demand_device = s.dry_demand_bytes;
-  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room + lazy_device;
+  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
+  out->graph_device = room.own;
+  out->graph_batch_device = room.batch;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
-  // ABI 113: the capacity the build gave it, whether it bound the slots' objects, and its target caches' homes.
+  // ABI 113: the capacity the build gave it, whether it bound the slots' objects, and its caches' homes: the target's,
+  // then the drafters' (ABI 147), each list in state order, which for the drafters' is their drafter ordinal.
   out->kv_cap = s.cap;
   out->rows_cap = s.rows_cap;
   out->wide_rows = m->wide_rows;
   out->draft_ring_slots = s.dring.slots();
   out->paged = s.binds_paged_slots() ? 1 : 0;
   out->n_kv_home = target_kv_count(m);
+  out->n_draft_kv_home = int32_t(m->states.kv.size()) - out->n_kv_home;
   if (homes) {
     homes->clear();
     if (s.kv_home.size() != m->states.kv.size()) return fail("seq_kv_geometry: a cache the build placed nowhere");
-    for (size_t i = 0; i < s.kv_home.size(); ++i)
-      if (!m->states.kv[i].draft) homes->push_back(s.kv_home[i]);
+    for (bool draft : {false, true})
+      for (size_t i = 0; i < s.kv_home.size(); ++i)
+        if (m->states.kv[i].draft == draft) homes->push_back(s.kv_home[i]);
   }
   qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;
@@ -2619,8 +2625,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   const size_t paged_dev = m->paged_dev_bytes.load(std::memory_order_relaxed);
   const size_t ext_dev = m->external_pool_bytes();
   out->paged_device = (paged_dev > ext_dev ? (paged_dev - ext_dev) : 0) +
-                      m->pageable_stage_bytes.load(std::memory_order_relaxed) +
-                      m->dense_ring_bytes.load(std::memory_order_relaxed);
+                      m->pageable_stage_bytes.load(std::memory_order_relaxed);
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
                                   uint64_t(m->paged->transfer_engine().total_accounted_pinned_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
@@ -3478,6 +3483,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
+    b.layers = k.layers;
+    if (k.draft) b.lead_rows = interfaces::drafter_kv_lead_rows(m->wide_rows);  // runner.cpp round_end
     const size_t plane_row = kv_row_bytes(k);
     // A drafter's cache takes its draft tree's nodes past the round's rows (EAGLE-4's, at P->position - 1 + node:
     // eagle4_draft_tree): its demand planes map tree_slots() slots past a round's end, as s->cap keeps them past the
@@ -3485,27 +3492,35 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     const int tree_pad = k.draft ? m->drafters.tree_slots() : 0;
     b.fmt = k.fmt;
     b.row = plane_row;
-    // Class 2 (paged K/V): a target visit's planes are ObjectTable objects (bind_kv.h); the cache's
-    // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
-    // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
-    // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
-    const bool slot_eligible = s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
-                               !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
+    // Class 2 (paged K/V): a target visit's planes, and a drafter cache's, are ObjectTable objects (bind_kv.h); the
+    // cache's pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does not
+    // cover (an MTP layer's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
     // OWNER (ABI 113): the planes in the session's own layout, `positions` (s->cap, or swa_ring_slots' ring) the slots
     // every manifest of its requests declares, whatever the record states now: dry and real builds bind one layout,
     // and a longer owner after a shorter one binds the VA its key reserved (bind_kv.h own_layout).
     const bool own_layout = s->paged_kv_mode == FLYX_PAGED_KV_OWNER;
-    const paged::PagedKvPlanes planes =
-        slot_eligible
-            ? paged::paged_kv_planes(m, paged_v, positions, plane_row, k.scaled(),
-                                     k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout,
-                                     s->session_id)
-            : paged::PagedKvPlanes{};
+    // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
+    // A target cache binds its visit's.  A drafter cache binds its drafter's planes, the cache's layers stacked in
+    // each, where the model tree declares them (KvSpec::drafter) and they hold it as its kernels lay it out: an OWNER
+    // session's, binary16, a slot a position (no ring) and no draft tree's nodes past the positions (tree_pad).
+    const bool drafter_planes = k.drafter >= 0;
+    const bool slot_eligible =
+        drafter_planes ? s->allow_paged_kv && own_layout && !k.scaled() && b.ring == 0 && tree_pad == 0
+                       : s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
+                             !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
+    paged::PagedKvPlanes planes;
+    if (slot_eligible && drafter_planes)
+      planes = paged::paged_drafter_kv_planes(m, k.drafter, int64_t(k.layers) * positions, plane_row, s->session_id);
+    else if (slot_eligible)
+      planes = paged::paged_kv_planes(m, paged_v, positions, plane_row, k.scaled(),
+                                      k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout,
+                                      s->session_id);
     if (planes.bound) {
       b.k = planes.k;
       b.v = planes.v;
       b.paged_visit = paged_v;
       b.paged_read_visits = kv_visit.readers[size_t(kv_idx)];
+      if (drafter_planes) b.paged_drafter = k.drafter;
       b.paged_k_id = planes.k_id;
       b.paged_v_id = planes.v_id;
       b.paged_k_scale_off = planes.k_scale_off;
@@ -3513,7 +3528,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.paged_kv_hd = k.hd;
       b.device_positions = positions;
       b.cap = s->cap;
-      if (use_paged_draft && k.window == 0) {
+      if (use_paged_draft && !k.draft && k.window == 0) {
         const paged::PagedKvDraft draft =
             paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
         if (draft.bound) {
@@ -3527,7 +3542,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
       if (s->dry) {  // the paged pool owns these bytes; seq_size still prices the cache whole
-        const size_t plane_bytes = size_t(positions) * b.row;
+        const size_t plane_bytes = size_t(k.layers) * size_t(positions) * b.row;
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(plane_bytes));
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(plane_bytes));
       }
@@ -4553,7 +4568,7 @@ void seq_free(flyx_seq* s) {
     std::fprintf(stderr, "flyx-cuda: a session's rounds: %llu from a graph, %llu without; %llu graphs made, %.2f MiB "
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
-                 double(s->graph_held) / 1048576.0, graph_room(*s) / 1048576.0);
+                 double(s->graph_held) / 1048576.0, graph_room(*s).total() / 1048576.0);
   // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.  The wait
   // for the batch's seq_sides is here too, under the batch's mutex (drain_seq_sides) and not under prefill_mu: a
   // round takes graph_mu under the batch's mutex (target_class, make_batch_room), and seq_size's count of the round

@@ -13,7 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
 
 #include "backends/cuda/runtime/offload/expert_store.h"
 
@@ -53,13 +53,17 @@ struct Q4KPanelMatrix {
   int cols = 0;
   int n_panels = 0;
   int n_sb = 0;
-  std::vector<uint8_t> storage;
+  std::unique_ptr<uint8_t[]> storage;
+  size_t storage_size = 0;
   Q4KPanelSB* panels = nullptr;
 
   const Q4KPanelSB* panel(int p) const { return panels + size_t(p) * size_t(n_sb); }
   size_t packed_bytes() const { return size_t(n_panels) * size_t(n_sb) * sizeof(Q4KPanelSB); }
   size_t raw_bytes() const { return size_t(rows) * size_t(n_sb) * 144; }
-  size_t storage_bytes() const { return storage.size(); }
+  size_t storage_bytes() const { return storage_size; }
+  // Room for n_panels x n_sb panels, left unwritten: whoever fills the panels touches their pages first, so a repack
+  // spread over threads takes its page faults on all of them.
+  void allocate_panels();
 };
 
 enum class Q4KPanelIsa { auto_best, scalar, avx2, avx_vnni, avx512, avx512_vnni };
@@ -137,6 +141,14 @@ void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const
 struct Q4KPanelRates {
   double bw_gbs = 0.0;
   double gflops = 0.0;
+  // The weights read per second (GB/s) with widths[i] rows, widths ascending from one (0: no width); only
+  // measure_dense_cpu_mlp_rates measures them.
+  static constexpr int kWidths = 4;
+  int widths[kWidths] = {};
+  double width_read_gbs[kWidths] = {};
+  // GB/s of weights a layer is laid out for the kernel at when the CPU takes it (0: read in place); only
+  // measure_dense_cpu_mlp_rates measures it.
+  double repack_gbs = 0.0;
 };
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);

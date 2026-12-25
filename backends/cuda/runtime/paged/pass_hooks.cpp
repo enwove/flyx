@@ -118,8 +118,9 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   if (!map_state)
     mask &= ~(object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft) |
               object_class_bit(ObjectClass::recurrent_state));
-  // The visit planes this sequence's caches bind: a cache in tiers binds none, and its visit's planes, which the plan
-  // still states, hold nothing of the sequence (paged_pass_keeps_visit_kv).
+  // The cache planes this sequence's caches bind: a cache in tiers binds none, and its visit's planes, which the plan
+  // still states, hold nothing of the sequence; nor do a drafter's planes it keeps in its own memory
+  // (paged_pass_keeps_cache_plane).
   std::vector<int> bound_kv;
   if (seq)
     for (const KvBuf& kb : seq->kv)
@@ -130,12 +131,11 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
     for (const auto& p : in) {
       if (p.object < 0) continue;
       const ObjectRecord& rec = objs.get(p.object);
-      // bind_kv.cpp binds only target visit K/V planes (FLYX_RES_OWNER_VISIT); drafter K/V stays in the
-      // session's own arena and has no host backing in ObjectTable.
-      if (rec.kind == ObjectClass::kv_exact && rec.owner_kind != FLYX_RES_OWNER_VISIT) continue;
-      const bool visit_kv = seq != nullptr && rec.owner_kind == FLYX_RES_OWNER_VISIT &&
-                            (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft);
-      if (!paged_pass_keeps_visit_kv(visit_kv, p.object, bound_kv)) continue;
+      if (held_by_sequence(rec.kind, rec.owner_kind)) continue;  // in the sequence's own memory: nothing to map
+      const bool cache_plane =
+          seq != nullptr && (rec.owner_kind == FLYX_RES_OWNER_VISIT || rec.owner_kind == FLYX_RES_OWNER_DRAFTER) &&
+          (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft);
+      if (!paged_pass_keeps_cache_plane(cache_plane, p.object, bound_kv)) continue;
       if ((mask & object_class_bit(rec.kind)) != 0) {
         out->push_back(p);
       }
@@ -449,6 +449,9 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
       // active streaming-arena addresses (or fixed VA when resident).
       if (seq_ && kind == FLYX_RES_STEP_LAYER && visit >= 0) {
         rebind_step_kv_pointers(m_, seq_, visit);
+      }
+      if (seq_ && (kind == FLYX_RES_STEP_DRAFTER_CONTEXT || kind == FLYX_RES_STEP_DRAFTER_ROUND)) {
+        rebind_step_drafter_kv_pointers(m_, seq_);
       }
       if (has_paged_weights(m_)) {
         const int phys = steps[step_idx].physical_layer >= 0 ? steps[step_idx].physical_layer : visit;

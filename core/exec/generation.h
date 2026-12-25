@@ -387,6 +387,13 @@ class Generation {
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
+  // The rounds by round plan and the lookup rounds by width, with their tokens and the rounds' wall time; emitted_ at
+  // the end (Engine::note_decoded).
+  plan::DecodedMix decoded_;
+  // As the rounds began: whether this was the engine's only generation, its generation epoch and round prices (the
+  // rounds' time is the layout's where both stay: DecodedMix::ms).
+  bool decode_alone_ = false;
+  uint64_t decode_generation_epoch_ = 0, decode_prices_epoch_ = 0;
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};
   bool score_first_ready_ = false;

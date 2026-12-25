@@ -17,13 +17,15 @@
 // bytes before and after its MLP's gate|up and down blocks (DenseObject::cpu_lo, cpu_hi), one after the other, and
 // binds those blocks to the host copy the CPU reads them from.  The GPU then reads the layer's attention from device
 // memory rather than in place over the link.  The slots are the largest of what they carry (a streamed layer, else a
-// rest), as the plan prices them (core/plan/dense_offload.h).
+// rest), as the plan prices them (core/plan/dense_offload.h), in the span of the shared phase pool the core's decode
+// plan gives them: a prompt's arena reuses those granules, and no publish maps or unmaps the ring.
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/kernels/block_layout.h"
-#include "backends/cuda/runtime/cuda_alloc.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/plan_translate.h"
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -40,7 +43,11 @@ namespace flyx::cuda::paged {
 namespace {
 
 constexpr size_t kSlotAlign = 256;
-constexpr size_t kRoundEndMark = 2;  // PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 a round's end
+// PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 a round's end, 3 and 4 the critical H2D and the D2H
+// lanes at the publish that bound the ring.
+constexpr size_t kRoundEndMark = 2;
+constexpr size_t kBindH2dMark = 3;
+constexpr size_t kBindD2hMark = 4;
 
 size_t slot_stride(const DecodeDenseRing& r) { return (r.slot_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign; }
 
@@ -89,6 +96,10 @@ void fill_slot(flyx_bmodel* m, PagedWeightsState& st, size_t idx, int slot, cuda
   part.report = false;
   part.after.push_back(dev.mark(PassMark::kDecodeRing, size_t(slot), compute));
   if (r.round_marked) part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kRoundEndMark));
+  if (r.fresh) {
+    part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindH2dMark));
+    part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindD2hMark));
+  }
   uint8_t* const dst = r.base + size_t(slot) * slot_stride(r);
   std::vector<RestoreJob> jobs;
   // Bytes [from, to) of the host copy, to `at` in the slot.
@@ -105,6 +116,8 @@ void fill_slot(flyx_bmodel* m, PagedWeightsState& st, size_t idx, int slot, cuda
   } else {
     copy(0, obj.packed_bytes, 0);
   }
+  // The bind's copies stay ahead of the ring's first copy that runs.
+  if (!jobs.empty()) r.fresh = false;
   lane_of(m).submit(std::move(jobs));
   r.queued = true;
   r.slot_obj[slot] = int(idx);
@@ -172,6 +185,8 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
   r.objs.clear();
   r.member.clear();
   r.slot_bytes = 0;
+  r.base = nullptr;
+  r.fresh = false;
   for (DenseObject& obj : st.dense_objs) obj.cpu_split = false;
   if (m->paged && m->paged->plan_phase() == 1u) {
     for (size_t i = 0; i < st.dense_objs.size(); ++i) {
@@ -189,53 +204,65 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
     }
   }
   m->paged_streamed_dense_decode = !r.objs.empty();
-  r.planned_bytes = r.objs.empty() ? 0 : 2 * slot_stride(r);
-}
-
-void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
-  DecodeDenseRing& r = st.dense_ring;
-  if (r.held_bytes == bytes && (bytes == 0 || r.base)) return;
-  if (r.base && m->paged) {
-    // Nothing reads or writes the slots once they go: the lane's copies issued and complete, the last round's nodes
-    // complete.
-    r.queued = false;
-    std::exception_ptr err = lane_of(m).wait_idle();
-    device_of(m).bg_sync();
-    if (r.round_marked) CK(cudaEventSynchronize(device_of(m).mark_event(PassMark::kDecodeRing, kRoundEndMark)));
-    if (err) std::rethrow_exception(err);
-    if (m->verbose && r.copies)
-      std::fprintf(stderr,
-                   "flyx-cuda: decode dense ring released: %llu layer copies (%llu pageable), %.2f GiB through the "
-                   "transfer engine's background lane\n",
-                   static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.pageable_copies),
-                   double(r.copied_bytes) / double(1ull << 30));
-  }
-  r.vmm.release();
-  if (r.raw) {
-    CK(cudaFree(r.raw));
-    r.raw = nullptr;
-  }
-  r.base = nullptr;
-  r.held_bytes = 0;
+  if (r.objs.empty()) return;
+  // The core sized the span from the same packing (flyx_res_layout::out_object_cpu_mlp_bytes): a plan whose slots it
+  // cannot hold fails its publish, never a round.
+  const PagedRuntime::PoolSpan span = m->paged->decode_ring_span();
+  if (2 * slot_stride(r) > span.bytes)
+    throw std::logic_error("paged decode dense ring: the plan's span holds " + std::to_string(span.bytes) +
+                           " B, its two slots take " + std::to_string(2 * slot_stride(r)) + " B");
+  r.base = span.ptr;
+  r.fresh = true;
   r.slot_obj[0] = r.slot_obj[1] = -1;
-  r.round_marked = false;  // the slots are new: no round read them
+  r.round_marked = false;  // no round of this plan read the slots yet
   r.copies = r.pageable_copies = r.copied_bytes = 0;
-  m->dense_ring_bytes.store(0, std::memory_order_relaxed);
-  if (bytes == 0) return;
-  if (m->paged && vmm_supported()) {
-    r.vmm.allocate(&m->paged->device_pool(), bytes);
-    r.base = r.vmm.bytes_ptr();  // accounted inside m->paged_dev_bytes through the pool
-  } else {
-    r.raw = device_malloc(bytes);
-    r.base = static_cast<uint8_t*>(r.raw);
-    m->dense_ring_bytes.store(bytes, std::memory_order_relaxed);
-  }
-  r.held_bytes = bytes;
+  // The publish's own copies over the span (an eviction's read, a promotion, the switch's scratch) are issued: the
+  // ring's first copy follows both lanes past them.
+  CudaTransferBackend& dev = device_of(m);
+  dev.mark(PassMark::kDecodeRing, kBindH2dMark, dev.stream(FenceStream::kH2DCritical));
+  dev.mark(PassMark::kDecodeRing, kBindD2hMark, dev.stream(FenceStream::kD2H));
   if (m->verbose) {
     size_t rests = 0;
     for (size_t idx : r.objs) rests += st.dense_objs[idx].cpu_split ? 1 : 0;
-    std::fprintf(stderr, "flyx-cuda: decode dense ring %zu streamed layers and %zu CPU layers' rests, 2 x %.1f MiB\n",
-                 r.objs.size() - rests, rests, double(slot_stride(r)) / double(1 << 20));
+    std::fprintf(stderr,
+                 "flyx-cuda: decode dense ring %zu streamed layers and %zu CPU layers' rests, 2 x %.1f MiB at pool "
+                 "offset %zu\n",
+                 r.objs.size() - rests, rests, double(slot_stride(r)) / double(1 << 20),
+                 size_t(span.ptr - m->paged->objects().stream_arena_ptr()));
+  }
+}
+
+void quiesce_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
+  DecodeDenseRing& r = st.dense_ring;
+  if (!r.base) return;  // set by plan_decode_dense_ring alone, from the paged runtime's span
+  // Nothing reads or writes the slots once the publish starts: the lane's copies issued and complete, the last round's
+  // nodes complete.
+  r.queued = false;
+  std::exception_ptr err = lane_of(m).wait_idle();
+  device_of(m).bg_sync();
+  if (r.round_marked) CK(cudaEventSynchronize(device_of(m).mark_event(PassMark::kDecodeRing, kRoundEndMark)));
+  r.base = nullptr;  // the next plan's ring starts its own slots and counts (plan_decode_dense_ring)
+  r.fresh = false;
+  if (err) std::rethrow_exception(err);
+  if (m->verbose && r.copies)
+    std::fprintf(stderr,
+                 "flyx-cuda: decode dense ring stopped: %llu layer copies (%llu pageable), %.2f GiB through the "
+                 "transfer engine's background lane\n",
+                 static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.pageable_copies),
+                 double(r.copied_bytes) / double(1ull << 30));
+}
+
+void report_cpu_mlp_bytes(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* out) {
+  if (!out) return;
+  std::fill(out, out + n, uint64_t(0));
+  if (!m->paged_weights) return;
+  std::unordered_map<int, const DenseObject*> by_tid;
+  for (const DenseObject& obj : m->paged_weights->dense_objs)
+    if (obj.kind == ObjectClass::dense_weights && obj.cpu_hi > obj.cpu_lo) by_tid.emplace(obj.tid, &obj);
+  for (uint32_t i = 0; i < n; ++i) {
+    const flyx_res_object& fo = objects[i];
+    const auto it = by_tid.find(m->paged->objects().find_by_key(fo.key ? fo.key : fallback_object_key(fo)));
+    if (it != by_tid.end()) out[i] = it->second->cpu_hi - it->second->cpu_lo;
   }
 }
 
@@ -243,7 +270,7 @@ void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, 
   if (!m->paged_streamed_dense_decode || !has_paged_weights(m)) return;
   PagedWeightsState& wst = *m->paged_weights;
   DecodeDenseRing& r = wst.dense_ring;
-  if (!r.base || r.held_bytes < r.planned_bytes)
+  if (!r.base)
     throw std::logic_error("paged decode dense ring: a round of a plan streaming dense weights without its ring");
   r.order.clear();
   for (size_t i = begin; i < end && i < p->nodes.size(); ++i) {

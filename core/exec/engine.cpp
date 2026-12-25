@@ -253,7 +253,18 @@ void Engine::close_model() {
   draft_layouts_[0] = draft_layouts_[1] = {};
   layout_solve_ms_ = 0.0;
   draft_rental_ = {};
-  draft_rental_at_ = decoded_tokens_.load();
+  decode_sessions_ = 1;
+  sessions_rental_ = {};
+  {
+    std::lock_guard<std::mutex> lock(concurrency_mu_);
+    concurrency_ = {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(decoded_mu_);
+    decoded_ = timed_ = {};
+    generation_tokens_ = 0.0;
+    generations_decoded_ = 0;
+  }
   active_resource_phase_ = -1;
   load_kv_geometry_.clear();
   active_draft_weights_.clear();
@@ -539,6 +550,12 @@ void Engine::refresh_cold_layer_caps() {
         const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
         if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
       }
+      // A table the decode layout key reads through the version.
+      if (auto widths = plan::dense_cpu_widths_of(pf); widths != hardware_speeds_.dense_cpu_widths) {
+        hardware_speeds_.dense_cpu_widths = std::move(widths);
+        ++hardware_speeds_.version;
+      }
+      hardware_speeds_.dense_cpu_repack_bytes_per_ms = std::max(0.0, pf.dense_cpu_repack / 1000.0);
       // The pass rate needs the bound experts: read here, once they are bound, never by the load's probe.
       const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
       if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
@@ -633,7 +650,13 @@ void Engine::rebuild_dense_cpu_fits() {
     const uint32_t c = caps[size_t(p)];
     if ((c & FLYX_COLD_CAP_DENSE_MLP_CPU) == 0) continue;
     const auto& f = blk.mlp;
-    const uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    // Once placed, the bytes its packing gives the MLP, which the decode dense ring leaves on the host
+    // (flyx_res_layout::out_object_cpu_mlp_bytes): a layer whose packing has no such span has no CPU path.
+    if (!packed_cpu_mlp_bytes_.empty()) {
+      const auto packed = packed_cpu_mlp_bytes_.find(p);
+      mlp_bytes = packed == packed_cpu_mlp_bytes_.end() ? 0 : packed->second;
+    }
     if (mlp_bytes == 0 || f.hidden <= 0 || f.inter <= 0) continue;
     plan::DenseCpuFit fit;
     fit.physical_layer = p;
@@ -660,16 +683,16 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
                                       const interfaces::ResourceManifest& manifest) {
   begin_round_prices(/*context=*/64);
   // The drafter layout entered and the other one both on the layers the published cache serves, so that what
-  // choose_draft_layout weighs between them is where the drafter's weights are, not two sets of cache layers.
+  // weigh_draft_layout weighs between them is where the drafter's weights are, not two sets of cache layers.
   const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
   const LayoutRoundPrices seeded = price_layout_rounds(decode_plan, manifest, prices_.at, cache_layers);
   install_round_prices(seeded);
   if (draft_layouts_apart_) {
     const int here = draft_share_ > 0.0 ? 1 : 0;
-    draft_layouts_[here].prices = seeded;
+    price_draft_layout(draft_layouts_[here], decode_plan, manifest, prices_.at, cache_layers, &seeded);
     // The layout not entered is held until now, for this price alone.
     if (const plan::UnifiedPlan other = std::exchange(draft_layouts_[1 - here].plan, {}); other.ok && other.manifest)
-      draft_layouts_[1 - here].prices = price_layout_rounds(other, *other.manifest, prices_.at, cache_layers);
+      price_draft_layout(draft_layouts_[1 - here], other, *other.manifest, prices_.at, cache_layers);
   }
   if (opt_.verbose) {
     const size_t plain = plain_round();
@@ -682,7 +705,7 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
 
 Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& decode_plan,
                                                       const interfaces::ResourceManifest& manifest, int context,
-                                                      const std::vector<int>& cache_layers) const {
+                                                      const std::vector<int>& cache_layers, int sessions) const {
   // The target's share of a round: the decode placement's layers priced as the planner prices them
   // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
   // RoundCosts::observe() learns any context growth online.
@@ -708,6 +731,17 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
     const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, context);
     if (near.ok) ms = std::max(0.05, near.ms);
     return target_prices.emplace(r, ms).first->second;
+  };
+  // Every one of `sessions` sessions' rounds of `rows` rows once: where the layout's rounds share a launch, as many as
+  // a launch of FLYX_MAX_ROWS rows holds go out together, the weights read once for them; else one after another.
+  const int together = sessions;
+  const bool shared = together > 1 && plan::rounds_share_launch(decode_plan);
+  const auto target_all = [&](int rows) -> double {
+    const int r = std::max(1, rows);
+    if (!shared) return double(together) * target(r);
+    const int per_launch = std::max(1, FLYX_MAX_ROWS / r);
+    const int full = together / per_launch, rest = together % per_launch;
+    return double(full) * target(per_launch * r) + (rest > 0 ? target(rest * r) : 0.0);
   };
 
   // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
@@ -754,9 +788,11 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
     const int w = plans_.widths[i];
     const bool drafts = plans_.drafters[i] >= 0 && w > 0;
     const double context_ms = drafts ? drafter.context_ms : undrafted_context_ms(w + 1);
-    out.ms.push_back(std::max(0.05, target(w + 1) + context_ms + predict_draft_ms(plans_.drafters[i], w)));
+    out.ms.push_back(std::max(0.05, target_all(w + 1) +
+                                        double(together) * (context_ms + predict_draft_ms(plans_.drafters[i], w))));
   }
-  for (const int k : plans_.given_widths) out.lookup_ms.push_back(target(k + 1) + undrafted_context_ms(k + 1));
+  for (const int k : plans_.given_widths)
+    out.lookup_ms.push_back(target_all(k + 1) + double(together) * undrafted_context_ms(k + 1));
   return out;
 }
 
@@ -768,30 +804,123 @@ void Engine::install_round_prices(const LayoutRoundPrices& p) {
   round_prices_epoch_.fetch_add(1);
 }
 
-double Engine::layout_rate(const std::vector<double>& ms) const {
-  double best = 0.0;
-  for (size_t i = 0; i < ms.size(); ++i) {
+double Engine::layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions) const {
+  double chain = 0.0;
+  for (size_t i = 0; i < p.ms.size(); ++i) {
     if (plans_.drafter_trees[i]) continue;
-    best = std::max(best, SpecController::layout_tokens(prices_.tokens, plans_.drafters[i], plans_.widths[i]) / ms[i]);
+    chain = std::max(chain, SpecController::layout_tokens(prices_.tokens, plans_.drafters[i], plans_.widths[i]) / p.ms[i]);
   }
-  return best;
+  return plan::mixed_rate(mix, double(sessions) * chain, p.ms, p.lookup_ms, sessions);
 }
 
-bool Engine::choose_draft_layout() {
-  if (!draft_layouts_apart_) return false;
-  const int64_t decoded = decoded_tokens_.load();
-  if (decoded == draft_rental_at_) return false;  // no generation has ended since the last weighing
-  const double tokens = double(decoded - draft_rental_at_);
-  draft_rental_at_ = decoded;
-  const int here = draft_share_ > 0.0 ? 1 : 0, there = 1 - here;
-  const double rate = layout_rate(draft_layouts_[here].prices.ms);
-  const double other = layout_rate(draft_layouts_[there].prices.ms);
-  const double move_ms = draft_layouts_[here].move_ms + layout_solve_ms_;
-  const bool move = draft_rental_.leave(tokens, rate, other, move_ms);
+void Engine::price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan,
+                                const interfaces::ResourceManifest& manifest, int context,
+                                const std::vector<int>& cache_layers, const LayoutRoundPrices* one) const {
+  d.sessions = decode_sessions_.load();
+  d.prices = one ? *one : price_layout_rounds(plan, manifest, context, cache_layers);
+  d.together = d.sessions > 1 ? price_layout_rounds(plan, manifest, context, cache_layers, d.sessions) : d.prices;
+}
+
+double Engine::draft_layout_rate(const DraftLayout& d, const plan::DecodedMix& mix) const {
+  return layout_rate(d.together, mix, d.sessions);
+}
+
+void Engine::note_decoded(const plan::DecodedMix& mix) const {
+  std::lock_guard<std::mutex> lock(decoded_mu_);
+  decoded_.add(mix);
+  if (mix.ms > 0.0) timed_.add(mix);
+  generation_tokens_ += mix.tokens;
+  ++generations_decoded_;
+}
+
+double Engine::tokens_per_generation() const {
+  std::lock_guard<std::mutex> lock(decoded_mu_);
+  return generations_decoded_ > 0 ? generation_tokens_ / double(generations_decoded_) : 0.0;
+}
+
+void Engine::note_decoding(double now_ms, int decoding) {
+  std::lock_guard<std::mutex> lock(concurrency_mu_);
+  concurrency_.note(now_ms, decoding);
+}
+
+bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget) {
+  plan::DecodedMix mix, timed;
+  {
+    std::lock_guard<std::mutex> lock(decoded_mu_);
+    std::swap(mix, decoded_);
+    std::swap(timed, timed_);
+  }
+  if (mix.tokens <= 0.0) return false;  // nothing decoded since the last weighing
+  const double ahead = std::min(tokens_per_generation(), double(std::max(budget, 0)));
+  int together = 0;
+  {
+    std::lock_guard<std::mutex> lock(concurrency_mu_);
+    together = concurrency_.take();
+  }
+  // The sessions first: a move there weighs the drafters' layouts again for them.  None measured (no scheduler counts
+  // them: the C API's generations): the layouts stay solved for one.
+  if (together > 0 && together != decode_sessions_.load()) {
+    if (weigh_decode_sessions(request(), together, mix, ahead)) return true;
+  } else {
+    sessions_rental_.forget();  // the current layout is the one for them
+  }
+  return weigh_draft_layout(mix, timed, ahead);
+}
+
+bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
+                                   double ahead) {
+  const int current = decode_sessions_.load();
+  plan::PlanRequest here = request, there = request;
+  here.state.decode_sessions = current;
+  there.state.decode_sessions = together;
+  const int64_t post_ctx = request.work.post_ctx();
+  const plan::UnifiedPlan from = unified_planner_.solve_decode_layout(here, post_ctx);
+  plan::UnifiedPlan to = unified_planner_.solve_decode_layout(there, post_ctx);
+  if (!from.ok || !to.ok || !from.manifest || !to.manifest) return false;
+  // Both for the sessions that decoded together (the tokens a millisecond of all of them), on the layers the published
+  // expert cache serves (seed_unified_round_costs').
+  const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
+  const double rate = layout_rate(price_layout_rounds(from, *from.manifest, 64, cache_layers, together), mix, together);
+  const double other = layout_rate(price_layout_rounds(to, *to.manifest, 64, cache_layers, together), mix, together);
+  const double move_ms = plan::layout_move_ms(from, to, hardware_speeds_, dense_cpu_fits_) + layout_solve_ms_;
+  const bool move = sessions_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
-    log::info("flyx: drafter weights %s (%.1f tokens/s), else %s (%.1f tokens/s): lost %.1f of a %.1f ms move%s",
-              here ? "held" : "in host memory", 1000.0 * rate, here ? "in host memory" : "held", 1000.0 * other,
-              move ? move_ms : draft_rental_.lost_ms(), move_ms, move ? ": moving" : "");
+    log::info("flyx: %d session%s decoding together: the layout for %d %.1f tokens/s, for %d %.1f tokens/s: lost %.1f "
+              "of a %.1f ms move, %.0f tokens ahead%s",
+              together, together == 1 ? "" : "s", current, 1000.0 * rate, together, 1000.0 * other,
+              move ? move_ms : sessions_rental_.lost_ms(), move_ms, ahead, move ? ": moving" : "");
+  if (!move) return false;
+  decode_sessions_ = together;
+  bump_decode_state_epoch();
+  // The drafters' two layouts for that many sessions, the one to decode in chosen as the load chose it, and the
+  // rounds priced as that layout's.
+  draft_rental_ = {};
+  if (has_drafter()) choose_draft_layouts(there, post_ctx, &to, &cache_layers);
+  if (draft_layouts_apart_) {
+    install_round_prices(draft_layouts_[draft_share_ > 0.0 ? 1 : 0].prices);
+  } else {
+    install_round_prices(price_layout_rounds(to, *to.manifest, prices_.at, cache_layers));
+  }
+  return true;
+}
+
+bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead) {
+  if (!draft_layouts_apart_) return false;
+  const int here = draft_share_ > 0.0 ? 1 : 0, there = 1 - here;
+  DraftLayout& in = draft_layouts_[here];
+  const DraftLayout& out = draft_layouts_[there];
+  // A generation timed decoded alone: its rounds at a session's prices of them.
+  in.times.note(timed.ms, plan::rounds_ms(timed, in.prices.ms, in.prices.lookup_ms, 1));
+  const double rate = in.times.rate(draft_layout_rate(in, mix));
+  const double other = out.times.rate(draft_layout_rate(out, mix));
+  const double move_ms = in.move_ms + layout_solve_ms_;
+  const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
+  if (opt_.verbose)
+    log::info("flyx: drafter weights %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
+              "of a %.1f ms move, %.0f tokens ahead%s",
+              here ? "held" : "in host memory", 1000.0 * rate, in.times.factor(), here ? "in host memory" : "held",
+              1000.0 * other, out.times.factor(), move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
+              move ? ": moving" : "");
   if (!move) return false;
   draft_share_ = double(there);
   install_round_prices(draft_layouts_[there].prices);
@@ -878,6 +1007,13 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   close_model();
   dense_cpu_fits_.clear();
+  packed_cpu_mlp_bytes_.clear();
+  bound_round_graphs_.store(FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH);
+  bound_lent_graph_bytes_.store(0);
+  graph_own_sessions_most_.store(0);
+  graph_batch_sessions_most_.store(0);
+  plan_allocator_.set_on_decode_bound(
+      [this](uint32_t round_graphs, uint64_t lent_graph_bytes) { note_decode_bound(round_graphs, lent_graph_bytes); });
   unified_manifest_load_ = false;
   resource_vmm_cost_.reset();
   hand_plan_.reset();
@@ -1130,8 +1266,10 @@ static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const
   if (!layout.manifest || !walk.valid)
     return ContextFit::unsized(layout.error.empty() ? "cannot size the full decode layout" : layout.error);
   const uint64_t device = plan::walk_device_need(walk), pinned = walk.host_peak_bytes;
-  if (budget.device_bytes && device > budget.device_bytes)
-    return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, budget.device_bytes);
+  // With the sessions' graph room the solve lent it: its rounds capture no graphs of it.
+  const uint64_t device_budget = budget.device_bytes ? budget.device_bytes + layout.lent_graph_bytes : 0;
+  if (device_budget && device > device_budget)
+    return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, device_budget);
   if (!layout.ok) return ContextFit::unsized(layout.error.empty() ? "cannot solve decode layout" : layout.error);
   if (budget.pinned_bytes && pinned > budget.pinned_bytes)
     return ContextFit::shortage(CtxLimit::kHost, "pinned decode RAM", pinned, budget.pinned_bytes);
@@ -1211,10 +1349,9 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
     add(held.ram_bytes, difference(r.pages.ram_bytes, pinned + pageable));
   }
   auto budget = *steady_decode_budgets_;
-  debit_extra_arenas(budget, full_session_.size,
-                     std::max(running.size() + 1, size_t(ledger_.reservations("session")) - change.leaving.size() +
-                                                      size_t(change.made)),
-                     sessions_.committed());
+  const size_t sessions = std::max(running.size() + 1, size_t(ledger_.reservations("session")) -
+                                                           change.leaving.size() + size_t(change.made));
+  debit_extra_arenas(budget, full_session_.size, sessions, sessions_.committed());
   auto debit = [](uint64_t& room, uint64_t bytes) {
     if (!room) return true;  // unbounded
     if (bytes >= room) return false;
@@ -1234,6 +1371,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
   request.state = exec::snapshot_runtime_state(loop, work);
   request.state.budgets = budget;
   request.state.decode_budgets = budget;
+  request.state.graph_room = graph_room_state(sessions);
   const auto candidate = unified_planner_.solve_decode_layout(request, end, /*use_cache=*/false);
   if (auto fit = decode_layout_fit(candidate, budget); !fit.fits()) return fit;
 
@@ -1522,8 +1660,43 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
   sessions_.build_began();  // the caller's build ends it (Session)
+  note_graph_sessions();
   bump_decode_state_epoch();
   return true;
+}
+
+void Engine::note_decode_bound(uint32_t round_graphs, uint64_t lent_graph_bytes) {
+  bound_round_graphs_.store(round_graphs);
+  bound_lent_graph_bytes_.store(lent_graph_bytes);
+  note_graph_sessions();
+}
+
+void Engine::note_graph_sessions() {
+  // Read after the write it follows (a publish's bits, an admission's lease): of a publish and an admission side by
+  // side, one reads the other's.
+  const uint32_t round_graphs = bound_round_graphs_.load();
+  if (round_graphs == 0) return;
+  const int leased = int(ledger_.reservations("session"));
+  const auto raise = [leased](std::atomic<int>& most_of) {
+    int most = most_of.load();
+    while (leased > most && !most_of.compare_exchange_weak(most, leased)) {
+    }
+    return leased > most;
+  };
+  const bool own = (round_graphs & FLYX_ROUND_GRAPHS_OWN) && raise(graph_own_sessions_most_);
+  const bool batch = (round_graphs & FLYX_ROUND_GRAPHS_BATCH) && raise(graph_batch_sessions_most_);
+  if (own || batch) bump_decode_state_epoch();
+}
+
+plan::RuntimeStateSnapshot::GraphRoom Engine::graph_room_state(size_t sessions) const {
+  const flyx_seq_size& size = full_session_.size;
+  const uint64_t n = std::max<uint64_t>(sessions, uint64_t(std::max(1, sessions_.committed())));
+  plan::RuntimeStateSnapshot::GraphRoom room;
+  room.own = n * size.graph_device;
+  room.batch = n * size.graph_batch_device;
+  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * size.graph_device;
+  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * size.graph_batch_device;
+  return room;
 }
 
 namespace {
@@ -2320,17 +2493,28 @@ struct Engine::LayoutReport {
   flyx_res_vmm_cost vmm{};
   uint32_t active_classes = ~0u;
   std::vector<uint64_t> object_bytes;
+  std::vector<uint64_t> cpu_mlp_bytes;  // place_weights alone fills them
 
-  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0) {
+  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0), cpu_mlp_bytes(objects, 0) {
     layout->out_vmm_cost = &vmm;
     layout->out_active_classes_mask = &active_classes;
     layout->out_object_bytes = objects ? object_bytes.data() : nullptr;
+    layout->out_object_cpu_mlp_bytes = objects ? cpu_mlp_bytes.data() : nullptr;
   }
   LayoutReport(const LayoutReport&) = delete;
 };
 
 void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase) {
   record_backend_object_bytes(flat, report.object_bytes);
+  if (phase == 2) {
+    // The packing's own split of each layer's dense object, which rebuild_dense_cpu_fits takes for its MLP's bytes.
+    packed_cpu_mlp_bytes_.clear();
+    for (size_t i = 0; i < flat.objects.size(); ++i) {
+      const flyx_res_object& fo = flat.objects[i];
+      if (fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS && fo.owner_kind == FLYX_RES_OWNER_LAYER)
+        packed_cpu_mlp_bytes_[fo.owner_index] = report.cpu_mlp_bytes[i];
+    }
+  }
   resource_active_classes_mask_ = report.active_classes;
   active_resource_phase_ = phase;
   plan::VmmCostModel vmm;
@@ -2453,10 +2637,19 @@ exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
   base.total = live.total;
   // Less the unspent room the decode pool may still grow into past `live.paged_device` (bytes already held past
   // `decode_budget` have already reduced `live.free`): an expert swap's, not a session's.
-  const uint64_t decode_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  // The bound decode layout's pool may also hold the sessions' graph room its weights took (its rounds capture no graphs
+  // of it).  As far as the pool holds it past the steady budget now and the sessions leased now hold that room, their
+  // leases count it and free has it less: it is added back once.
+  const uint64_t lent = bound_lent_graph_bytes_.load();
+  const uint64_t steady = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
+  const uint64_t pool_past_steady = steady && live.paged_device > steady ? live.paged_device - steady : 0;
+  const uint64_t leased_lent =
+      std::min({lent, pool_past_steady,
+                graph_room_state(ledger_.reservations("session")).lent(bound_round_graphs_.load())});
+  const uint64_t decode_budget = steady ? steady + lent : 0;
   const uint64_t rem_frag =
       plan::remaining_decode_pool_fragment_room(decode_pool_fragment_room(), live.paged_device, decode_budget);
-  base.free = live.free - std::min(live.free, rem_frag);
+  base.free = live.free - std::min(live.free, rem_frag) + leased_lent;
   base.reserve =
       session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity).session;
   base.leased = ledger_.used();
@@ -2603,6 +2796,7 @@ exec::AllocateRequest Engine::load_allocate_request(const plan::UnifiedPlan& pla
   request.plan = &plan;
   request.work = work;
   request.include_lent_in_arena = plan.phase == 0;
+  request.dense_cpu_fits = &dense_cpu_fits_;
   if (steady_decode_budgets_) request.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
   if (plan.phase == 1 && steady_decode_budgets_) request.decode_budgets = *steady_decode_budgets_;
   request.active_classes_mask = resource_active_classes_mask_;
@@ -2676,14 +2870,16 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
     const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
     const auto& lays = decode.layers;
     log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
-              "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
+              "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB, sessions' graph room %.1f MiB "
+              "past it)",
               decode.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
               dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
               double(decode.held_peak_bytes) / double(1ull << 20),
               double(solve_budget) / double(1ull << 20),
               double(solve_budget > decode.held_peak_bytes ? solve_budget - decode.held_peak_bytes : 0) /
-                  double(1ull << 20));
+                  double(1ull << 20),
+              double(decode.lent_graph_bytes) / double(1ull << 20));
   }
 }
 
@@ -2711,7 +2907,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   // The drafters' layouts are weighed where the load decides where the weights go and again once they lie there: the
   // backend says which dense layers the CPU runs only of weights it holds (refresh_cold_layer_caps), and a layout
   // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
-  plan::UnifiedPlan other = choose_load_draft_layout(request, &decode);
+  plan::UnifiedPlan other = choose_draft_layouts(request, /*post_ctx=*/1, &decode, /*cache_layers=*/nullptr);
   work->draft_share = draft_share_.load();
   work->round_width = layout_round_width(work->draft_share);
   if (decode.ok || !weights_on_disk) steady_decode_budgets_ = request.state.budgets;
@@ -2721,7 +2917,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     decode.update_pinned_reads(session_pinned_keys_);
     decode_off_gpu_keys_.insert(decode.off_gpu_keys.begin(), decode.off_gpu_keys.end());
     // The other drafters' layout: every weight it leaves off the device keeps its host copy too, and stays pinned where
-    // it reads it in place, so a move to it (choose_draft_layout) finds it there.
+    // it reads it in place, so a move to it (weigh_draft_layout) finds it there.
     if (other.ok) {
       plan::KeySet pinned;
       other.update_pinned_reads(pinned);
@@ -2732,15 +2928,17 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   return decode;
 }
 
-plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& request, plan::UnifiedPlan* decode) {
+plan::UnifiedPlan Engine::choose_draft_layouts(const plan::PlanRequest& request, int64_t post_ctx,
+                                               plan::UnifiedPlan* decode, const std::vector<int>* cache_layers) {
   draft_layouts_apart_ = false;
   draft_layouts_[0].plan = draft_layouts_[1].plan = {};
+  draft_layouts_[0].times = draft_layouts_[1].times = {};  // solved anew: what replies took in the last ones tells none
   if (!decode->ok || !has_drafter()) return {};
   const int here = request.work.draft_share > 0.0 ? 1 : 0;
   plan::PlanRequest there = request;
   there.work.draft_share = double(1 - here);
   there.work.round_width = layout_round_width(there.work.draft_share);
-  plan::UnifiedPlan other = unified_planner_.solve_decode_layout(there, /*post_ctx=*/1);
+  plan::UnifiedPlan other = unified_planner_.solve_decode_layout(there, post_ctx);
   if (!other.ok) return {};
   // Where the held one keeps on the device all the other keeps there, it serves every round as well or better: one.
   const plan::UnifiedPlan& held_plan = here ? *decode : other;
@@ -2750,15 +2948,16 @@ plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& requ
     draft_layouts_apart_ = true;
     DraftLayout& held = draft_layouts_[1];
     DraftLayout& in_host = draft_layouts_[0];
-    // No layout is published yet: each on the layers its solve gave the expert cache.  Priced without them, a fresh
+    // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
     // load's rounds read every cold expert they route to over the bus, a cost both layouts share that hides what the
     // drafter's place makes them differ by.
-    held.prices = price_layout_rounds(held_plan, *held_plan.manifest, /*context=*/64, held_plan.expert_cache_layers);
-    in_host.prices =
-        price_layout_rounds(in_host_plan, *in_host_plan.manifest, /*context=*/64, in_host_plan.expert_cache_layers);
-    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_);
-    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_);
-    const double held_rate = layout_rate(held.prices.ms), read_rate = layout_rate(in_host.prices.ms);
+    price_draft_layout(held, held_plan, *held_plan.manifest, /*context=*/64,
+                       cache_layers ? *cache_layers : held_plan.expert_cache_layers);
+    price_draft_layout(in_host, in_host_plan, *in_host_plan.manifest, /*context=*/64,
+                       cache_layers ? *cache_layers : in_host_plan.expert_cache_layers);
+    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_, dense_cpu_fits_);
+    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_, dense_cpu_fits_);
+    const double held_rate = draft_layout_rate(held, {}), read_rate = draft_layout_rate(in_host, {});
     best = read_rate > held_rate ? 0 : 1;
     if (opt_.verbose)
       log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a "
@@ -2771,7 +2970,8 @@ plan::UnifiedPlan Engine::choose_load_draft_layout(const plan::PlanRequest& requ
     std::swap(*decode, other);
   }
   if (!draft_layouts_apart_) return {};
-  draft_layouts_[1 - best].plan = other;  // priced again once a layout is published (seed_unified_round_costs)
+  // Priced on its own solve's layers, it is priced again once a layout is published (seed_unified_round_costs).
+  if (!cache_layers) draft_layouts_[1 - best].plan = other;
   return other;
 }
 
@@ -3581,7 +3781,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.expert_cache = expert_cache_;
     st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
-    st.decode_sessions = sessions_.limit() == 0 ? 2 : std::max(1, sessions_.limit());
+    st.decode_sessions = decode_sessions_.load();
+    st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;

@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 
+#include "core/interfaces/drafter_kv.h"
 #include "models/common/decoder_tree.h"
 
 namespace flyx::models::drafters {
@@ -403,8 +404,11 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
   // keeps only the last ring of a prefill pass's rows, so the manifest may size the pass's taps by that ring.
   bool window_ctx_only = true;
   int window_ctx = 0;
-  auto add_kv = [&](int n_kv, int head_dim, int window) {
-    common::ModelTreeBuilder::add_drafter_kv_state(dr, n_kv, head_dim, window);
+  // A drafter cache as the description states it: DFlash2's and DSpine's layers stacked in one state, a DSpark layer's
+  // its own; its part the state's drafter ordinal, the owner index of its paged planes.
+  auto add_kv = [&](int state, int n_kv, int head_dim, int window, int layers) {
+    common::ModelTreeBuilder::add_drafter_kv_state(dr, n_kv, head_dim, window, layers,
+                                                   interfaces::drafter_kv_ordinal(d, state));
   };
   auto merge_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int layers, int top_k, int vocab) {
     any = true;
@@ -423,7 +427,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       const auto& df = blk.dflash2;
       merge_dims(df.hidden, df.n_heads, df.n_kv, df.head_dim, df.inter, df.layers, df.block, vocab_out);
       stage_taps = std::max(stage_taps, df.n_taps);
-      for (int i = 0; i < df.layers; ++i) add_kv(df.n_kv, df.head_dim, df.window);
+      add_kv(df.kv, df.n_kv, df.head_dim, df.window, df.layers);
       if (df.window > 0 && df.layers > 0) window_ctx = std::max(window_ctx, df.window);
       else window_ctx_only = false;
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
@@ -431,7 +435,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       window_ctx_only = false;
       merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block, vocab_out);
       stage_taps = std::max(stage_taps, sp.n_taps);
-      for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, sp.window);
+      add_kv(sp.kv, sp.n_kv, sp.head_dim, sp.window, sp.layers);
     } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
       const auto& e = blk.eagle4;
       window_ctx_only = false;
@@ -485,7 +489,10 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block,
                  sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
       dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
-      for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, d.blocks[sp.first_layer + i].dspark_layer.window);
+      for (int i = 0; i < sp.layers; ++i) {
+        const flyx_dspark_layer_block& y = d.blocks[sp.first_layer + i].dspark_layer;
+        add_kv(y.kv, sp.n_kv, sp.head_dim, y.window, 1);
+      }
     }
   }
   if (!any) return false;

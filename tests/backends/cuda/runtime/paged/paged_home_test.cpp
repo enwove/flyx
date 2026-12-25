@@ -733,7 +733,7 @@ void tiered_visit_kv_left_out() {
   for (int v = 0; v < kVisits; v += 2) bound.insert(bound.end(), {k_of(v), v_of(v)});
   struct Piece {
     int object;
-    bool visit_kv;
+    bool cache_plane;
     size_t lo, hi;
   };
   std::vector<Piece> pulls;
@@ -750,7 +750,7 @@ void tiered_visit_kv_left_out() {
   const auto missing = [&](bool filtered) {
     std::vector<int> out;
     for (const Piece& p : pulls) {
-      if (filtered && !paged_pass_keeps_visit_kv(p.visit_kv, p.object, bound)) continue;
+      if (filtered && !paged_pass_keeps_cache_plane(p.cache_plane, p.object, bound)) continue;
       if (!covered(host_valid[p.object], p.lo, p.hi)) out.push_back(p.object);
     }
     return out;
@@ -760,12 +760,12 @@ void tiered_visit_kv_left_out() {
                                             k_of(9), v_of(9)}),
         "tiered visits: the lists kept whole pull the global planes no pass wrote (visit 1's K first)");
   for (int v = 0; v < kVisits; ++v)
-    check(paged_pass_keeps_visit_kv(true, k_of(v), bound) == (v % 2 == 0) &&
-              paged_pass_keeps_visit_kv(true, v_of(v), bound) == (v % 2 == 0),
+    check(paged_pass_keeps_cache_plane(true, k_of(v), bound) == (v % 2 == 0) &&
+              paged_pass_keeps_cache_plane(true, v_of(v), bound) == (v % 2 == 0),
           "tiered visits: visit " + std::to_string(v) + "'s planes kept exactly when bound");
-  check(paged_pass_keeps_visit_kv(false, shortconv, bound) && paged_pass_keeps_visit_kv(false, weights, {}),
+  check(paged_pass_keeps_cache_plane(false, shortconv, bound) && paged_pass_keeps_cache_plane(false, weights, {}),
         "tiered visits: objects of other kinds, or no sequence's pass, keep every piece");
-  check(!paged_pass_keeps_visit_kv(true, k_of(0), {}), "tiered visits: a sequence binding nothing keeps no visit plane");
+  check(!paged_pass_keeps_cache_plane(true, k_of(0), {}), "tiered visits: a sequence binding nothing keeps no visit plane");
 }
 
 // KvIndexerTraits: which indexer a home serves, whether its index can be rebuilt from the exact K/V (Strata) or must be

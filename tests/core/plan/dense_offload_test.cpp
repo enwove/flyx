@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,7 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
+#include "flyx/backend_types.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 
@@ -99,6 +101,54 @@ DenseOffloadObject layer_object(int id, int layer, bool bit_exact = true) {
   o.cpu.executable = true;
   o.cpu.bit_exact = bit_exact;
   return o;
+}
+
+// The dense MLP the CPU runs, priced by the widths the backend measured: at each width its weights' bytes at that
+// width's rate, linear in rows between two widths and past the widest along the last two, the level set by the one-row
+// rate the machine runs at; the facts' widths start at one row and ascend, and a wider one is never faster.
+void test_cpu_price_follows_measured_widths() {
+  flyx_plan_facts pf{};
+  const int rows[FLYX_DENSE_CPU_WIDTHS] = {1, 8, 16, 32};
+  const double gbs[FLYX_DENSE_CPU_WIDTHS] = {92.0, 86.0, 64.0, 34.0};
+  for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k) pf.dense_cpu_rows[k] = rows[k], pf.dense_cpu_read[k] = gbs[k] * 1e9;
+  const std::vector<CpuWidthRate> widths = dense_cpu_widths_of(pf);
+  check(widths.size() == 4 && widths[0].rows == 1 && widths[3].rows == 32 && near(widths[2].bytes_per_ms, 64.0e6),
+        "the facts' widths, in bytes per ms");
+  {
+    flyx_plan_facts bad = pf;
+    bad.dense_cpu_read[2] = 90.0e9;
+    const std::vector<CpuWidthRate> held = dense_cpu_widths_of(bad);
+    check(held.size() == 4 && near(held[2].bytes_per_ms, 86.0e6), "a width timed faster than a narrower one: its rate");
+    bad = pf;
+    bad.dense_cpu_rows[0] = 2;
+    check(dense_cpu_widths_of(bad).empty(), "widths that do not start at one row: none");
+    bad = pf;
+    bad.dense_cpu_rows[2] = 8;
+    check(dense_cpu_widths_of(bad).empty(), "widths that do not ascend: none");
+    bad = flyx_plan_facts{};
+    bad.dense_cpu_rows[0] = 1, bad.dense_cpu_read[0] = 92.0e9;
+    check(dense_cpu_widths_of(bad).empty() && dense_cpu_widths_of(flyx_plan_facts{}).empty(),
+          "one width or none: none");
+  }
+
+  HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 400.0);
+  sp.cpu_cold_bytes_per_ms = 92.0e6;
+  const uint64_t bytes = 224 * kMiB, handoff = 2ull * 16ull * 5120ull * 4ull;
+  const double hand = sp.price_host_compute_ms(bytes, handoff) - double(bytes) / sp.cpu_cold_bytes_per_ms;
+  const double roofline16 = sp.price_dense_cpu_mlp_ms(bytes, handoff, 16, 6.0 * 5120.0 * 17408.0);
+  check(near(roofline16, sp.price_host_compute_ms(bytes, handoff, 16.0 * 6.0 * 5120.0 * 17408.0)),
+        "no widths: the roofline");
+  sp.dense_cpu_widths = widths;
+  const auto at = [&](int r) { return sp.price_dense_cpu_mlp_ms(bytes, handoff, r, 6.0 * 5120.0 * 17408.0) - hand; };
+  for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k)
+    check(near(at(rows[k]), double(bytes) / (gbs[k] * 1e6), 1e-9),
+          "a measured width: its rate at " + std::to_string(rows[k]));
+  check(near(at(12), 0.5 * (at(8) + at(16)), 1e-9), "between two widths: linear in rows");
+  check(near(at(64), at(32) + 2.0 * (at(32) - at(16)), 1e-9), "past the widest: along the last two");
+  check(at(16) < 2.0 * at(8), "sixteen rows cost less than twice eight (the M=8 roofline's price)");
+  sp.cpu_cold_bytes_per_ms = 46.0e6;
+  check(near(at(16), 2.0 * double(bytes) / (gbs[2] * 1e6), 1e-9),
+        "the one-row rate the machine runs at sets the level");
 }
 
 void test_prices_follow_formulas() {
@@ -697,11 +747,15 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   for (const auto& o : p.manifest->objects)
     if (o.kind == ObjectKind::dense_weights && p.walk_plan.compute_target[size_t(o.id)] == FLYX_RES_COMPUTE_CPU)
       largest = std::max(largest, o.bytes - mlp_bytes);
+  std::vector<DenseCpuFit> fits;
+  if (mlp_bytes > 0)
+    for (int l = 0; l < 52; ++l) fits.push_back({l, mlp_bytes, 0.0, 6656, true, true});
+  const uint64_t ring = decode_ring_bytes(*p.manifest, p.walk_plan, fits);
   std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, ring 2 x %.0f MiB, held "
               "%.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
               what.c_str(), c.resident, c.host_read, c.streamed, c.cpu, c.pageable,
               double(p.walk_result.stream_arena_bytes) / double(kMiB), double(largest) / double(kMiB),
-              double(p.held_peak_bytes) / double(kGiB), double(p.decode_ring_bytes) / double(kMiB),
+              double(p.held_peak_bytes) / double(kGiB), double(ring) / double(kMiB),
               double(p.walk_result.host_peak_bytes) / double(kGiB), p.exec_ms);
   check(c.pageable_not_streamed == 0, what + ": no pageable copy is read in place (dense or head)");
   check(p.walk_result.host_peak_bytes <= pinned, what + ": the pinned peak fits the pinned budget");
@@ -710,14 +764,14 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   check(walk_device_need(p.walk_result) <= device && p.walk_result.held_peak_bytes == p.held_peak_bytes,
         what + ": the walk the engine admits a context with says the same device need");
   if (largest > 0) {
-    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, one
-    // allocation in pool granules.
+    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, the decode
+    // plan's span of the pool.
     const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-    check(p.decode_ring_bytes >= slots && p.decode_ring_bytes < slots + 2 * kMiB && p.held_peak_bytes >= p.decode_ring_bytes,
+    check(ring == slots && p.held_peak_bytes >= ring,
           what + ": the decode dense ring's two slots of the largest object it carries are in the device peak (" +
-              std::to_string(p.decode_ring_bytes >> 20) + " MiB)");
+              std::to_string(ring >> 20) + " MiB)");
   } else {
-    check(p.decode_ring_bytes == 0, what + ": no streamed layer nor CPU layer, no ring");
+    check(ring == 0, what + ": no streamed layer nor CPU layer, no ring");
   }
   for (const auto& o : p.manifest->objects) {
     if (o.kind != ObjectKind::head_weights && o.kind != ObjectKind::embed_weights) continue;
@@ -934,6 +988,90 @@ void test_short_prompt_streams_cpu_layers() {
   }
 }
 
+// The decode pool as it is bound, not as a fresh layout would lay it: an update that gave up a layer left a hole above
+// the head, and the layers above it sit a layer higher, so the room past the pool's end is a layer shorter.  A prompt on
+// the decode layout gives up the layers its arena needs in that pool, so that PlanAllocator places the arena with the
+// decode's other slots in place (prefill_arena_keeps_slots over bound_pool_on's slots, its rule) rather than repacking
+// every weight twice; on a pool bound as a fresh layout lays it, the plan is the one the planner makes with none bound.
+void test_short_prompt_arena_in_bound_pool() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  DenseRig rig(muse, sp);
+  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+  const UnifiedPlan home = rig.solve();
+  check(home.ok, "Muse-30B Q4_K 8GB: the decode layout solves: " + home.error);
+  if (!home.ok) return;
+  PoolLayoutRequest lreq;
+  for (const auto& o : home.manifest->objects)
+    if (home.walk_plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_object_kind(o.kind))
+      lreq.objects.push_back(o.id);
+  const PoolLayout laid = build_pool_layout(*home.manifest, lreq);
+  auto laid_bound = std::make_shared<BoundPool>(), holed = std::make_shared<BoundPool>();
+  uint64_t hole_at = UINT64_MAX;
+  for (const PoolSlotLayout& sl : laid.slots)
+    if (home.manifest->objects[size_t(sl.object_id)].kind == ObjectKind::dense_weights)
+      hole_at = std::min(hole_at, sl.offset);
+  check(hole_at != UINT64_MAX, "the decode pool holds dense layers");
+  const uint64_t hole = muse.layer_bytes;
+  for (const PoolSlotLayout& sl : laid.slots) {
+    const uint64_t key = object_key_of(home.manifest->objects[size_t(sl.object_id)]);
+    laid_bound->slots.push_back({key, sl.offset, sl.bytes, sl.object_id, sl.dual_copy});
+    holed->slots.push_back({key, sl.offset + (sl.offset >= hole_at ? hole : 0), sl.bytes, sl.object_id, sl.dual_copy});
+  }
+  laid_bound->end_bytes = laid.end_bytes;
+  holed->end_bytes = laid.end_bytes + hole;
+  laid_bound->seal();
+  holed->seal();
+  const auto dense_resident = [](const UnifiedPlan& p) {
+    int n = 0;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == Keep::resident) ++n;
+    return n;
+  };
+  // PlanAllocator's rule: the arena lies in the pool as bound with every other slot the pass keeps in place.
+  const auto keeps_slots = [&](const UnifiedPlan& p, const BoundPool& bound) {
+    std::vector<uint8_t> kept(p.manifest->objects.size(), 0);
+    for (const auto& o : p.manifest->objects) kept[size_t(o.id)] = p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+    // The pool may end as high as the pass's arena and weights with what the device budget leaves past its need.
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    uint64_t ceiling = p.walk_result.stream_arena_bytes + (budget - std::min(budget, need));
+    for (const auto& o : p.manifest->objects)
+      if (p.walk_plan.keep[size_t(o.id)] == Keep::resident && is_weight_object_kind(o.kind)) ceiling += o.bytes;
+    PoolLayout known, taken;
+    bound_pool_on(*p.manifest, bound, &known, &taken);
+    return need <= budget && prefill_arena_keeps_slots(taken, kept, p.walk_result.stream_arena_bytes, ceiling);
+  };
+  int laid_plans_repack = 0;
+  for (const int rows : {176, FLYX_MAX_ROWS}) {
+    PlanRequest pf = rig.req;
+    pf.work.rows = rows;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    const UnifiedPlan none = UnifiedPlanner().plan(pf);
+    pf.state.decode_pool = laid_bound;
+    const UnifiedPlan as_laid = UnifiedPlanner().plan(pf);
+    pf.state.decode_pool = holed;
+    const UnifiedPlan p = UnifiedPlanner().plan(pf);
+    const std::string what = std::to_string(rows) + "-row prompt on a decode pool with a hole";
+    check(none.ok && as_laid.ok && p.ok && p.phase == 0 && p.manifest, what + ": prefill plans: " + p.error);
+    if (!none.ok || !as_laid.ok || !p.ok || !p.manifest) continue;
+    std::printf("%s: dense resident %d (bound as laid %d, none bound %d)\n", what.c_str(), dense_resident(p),
+                dense_resident(as_laid), dense_resident(none));
+    check(as_laid.walk_plan.keep == none.walk_plan.keep,
+          what + ": a pool bound as a fresh layout lays it plans as none bound");
+    check(keeps_slots(p, *holed), what + ": its arena leaves the decode's other slots in place in the pool as bound");
+    laid_plans_repack += !keeps_slots(as_laid, *holed);
+  }
+  check(laid_plans_repack > 0, "a plan made for the pool a fresh layout lays would move slots of the pool as bound");
+}
+
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
@@ -1002,6 +1140,24 @@ void test_multi_session_keeps_batched_host_read() {
   const DenseChoice s2_pg = choose_dense_paths(pg_req, fast_dma);
   check(s2_pg.any_streamed && s2_pg.path[1] == DensePath::streamed && std::isfinite(s2_pg.round_ms),
         "multi-session pricing: pageable overflow still streams at S=2");
+
+  // A launch holds FLYX_MAX_ROWS rows: two sessions' rounds of 8 rows share one sweep, of FLYX_MAX_ROWS rows (a block
+  // drafter's verify) none, whatever the sessions decoding together.
+  DenseChoiceRequest half = req;
+  half.rows = FLYX_MAX_ROWS / 2;
+  half.decode_sessions = 1;
+  const bool half_alone_streams = choose_dense_paths(half, fast_dma).any_streamed;
+  half.decode_sessions = 2;
+  check(half_alone_streams && !choose_dense_paths(half, fast_dma).any_streamed,
+        "multi-session pricing: two sessions' rounds of half a launch share one host_read sweep");
+  DenseChoiceRequest wide = req;
+  wide.rows = FLYX_MAX_ROWS;
+  wide.decode_sessions = 1;
+  const DenseChoice wide_alone = choose_dense_paths(wide, fast_dma);
+  wide.decode_sessions = 8;
+  const DenseChoice wide_eight = choose_dense_paths(wide, fast_dma);
+  check(wide_alone.any_streamed && wide_eight.path == wide_alone.path && wide_eight.round_ms == wide_alone.round_ms,
+        "multi-session pricing: rounds as wide as a launch share no sweep, priced as one session's");
 
   // force_streamed (FLYX_DECODE_STREAM=all) still streams all objects at S=2 for tests.
   DenseChoiceRequest forced_req = req;
@@ -1272,8 +1428,109 @@ void test_graph_loss_and_pure_stream_sweep() {
   }
 }
 
+// The sessions' room for round graphs, lent to a decode layout whose rounds capture none: the 30B on an 8 GB budget
+// streams dense layers either way, and with 700 MiB of room keeps more of them on the device, its pool past the budget
+// by no more than the room, the plan naming what it took of it, and its rounds still capturing no graph.  What graphs
+// of a kind took of that kind's room is not lent, and takes nothing of the other kind's.  A budget that holds every
+// layer captures graphs and is lent nothing.
+void test_graph_room_lent() {
+  const HardwareSpeeds hw = machine(25.0, 20.0, 60.0, 200.0);
+  const auto solve = [&](uint64_t device, const RuntimeStateSnapshot::GraphRoom& room) {
+    DenseRig rig(shape30b(280 * kMiB), hw);
+    rig.budgets(device, 13 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    rig.req.state.graph_room = room;
+    return rig.solve();
+  };
+  const UnifiedPlan base = solve(7 * kGiB, {});
+  check(base.ok && round_graph_bits(base) == 0 && base.lent_graph_bytes == 0 && census(base).streamed > 0,
+        "8 GB: dense layers stream, the rounds capture no graph, nothing to lend");
+  RuntimeStateSnapshot::GraphRoom room;
+  room.own = 600 * kMiB;
+  room.batch = 100 * kMiB;
+  const UnifiedPlan lent = solve(7 * kGiB, room);
+  std::printf("graph room lent: streamed %d -> %d, held %.0f -> %.0f MiB (budget %.0f MiB, lent %.0f MiB)\n",
+              census(base).streamed, census(lent).streamed, double(base.held_peak_bytes) / double(kMiB),
+              double(lent.held_peak_bytes) / double(kMiB), double(7 * kGiB) / double(kMiB),
+              double(lent.lent_graph_bytes) / double(kMiB));
+  const auto past_budget = [](const UnifiedPlan& p) {
+    const uint64_t need = walk_device_need(p.walk_result);
+    return need > 7 * kGiB ? need - 7 * kGiB : 0;
+  };
+  check(lent.ok && round_graph_bits(lent) == 0 && lent.lent_graph_bytes > 0 && lent.lent_graph_bytes <= 700 * kMiB &&
+            lent.lent_graph_bytes == past_budget(lent),
+        "a layout whose rounds capture no graph takes of the room what its pool needs past the budget");
+  check(census(lent).streamed < census(base).streamed && lent.held_peak_bytes > 7 * kGiB &&
+            lent.held_peak_bytes <= 7 * kGiB + 700 * kMiB,
+        "it keeps more layers on the device, past the budget by no more than the room");
+  room.own_taken = 600 * kMiB;
+  room.batch_taken = 50 * kMiB;
+  const UnifiedPlan taken = solve(7 * kGiB, room);
+  check(taken.ok && taken.lent_graph_bytes <= 50 * kMiB && taken.lent_graph_bytes == past_budget(taken) &&
+            walk_device_need(taken.walk_result) <= 7 * kGiB + 50 * kMiB,
+        "what graphs took of the room is not lent");
+  room.own_taken = 600 * kMiB;
+  room.batch_taken = 0;
+  const UnifiedPlan own_taken = solve(7 * kGiB, room);
+  check(room.lent(0) == 100 * kMiB && room.lent(FLYX_ROUND_GRAPHS_BATCH) == 0 && own_taken.ok &&
+            own_taken.lent_graph_bytes == past_budget(own_taken) &&
+            walk_device_need(own_taken.walk_result) <= 7 * kGiB + 100 * kMiB,
+        "the sessions' own graphs took their room alone: the batch graphs' is lent (" +
+            std::to_string(own_taken.lent_graph_bytes / kMiB) + " MiB)");
+  room.own_taken = room.batch_taken = 0;
+  const UnifiedPlan whole = solve(20 * kGiB, room);
+  check(whole.ok && round_graph_bits(whole) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH) &&
+            whole.lent_graph_bytes == 0 && whole.held_peak_bytes <= 20 * kGiB,
+        "a budget that holds every layer: the rounds capture graphs, the budget its own");
+}
+
+// What the decode dense ring carries of each object, and its two slots: a streamed dense object whole, a CPU-MLP
+// layer's rest (its bytes less its MLP's), nothing of a resident one, of a host-read layer without a fit, of another
+// kind or of a dense object no layer owns.
+void test_decode_ring_bytes_table() {
+  interfaces::ResourceManifest m;
+  WalkPlan wp;
+  auto add = [&](ObjectKind kind, interfaces::OwnerKind owner, int layer, uint64_t bytes, Keep keep, uint8_t target) {
+    interfaces::ResourceObject o;
+    o.id = int(m.objects.size());
+    o.kind = kind;
+    o.owner.kind = owner;
+    o.owner.index = layer;
+    o.bytes = bytes;
+    m.objects.push_back(o);
+    wp.keep.push_back(keep);
+    wp.compute_target.push_back(target);
+    return o.id;
+  };
+  using interfaces::OwnerKind;
+  const int streamed = add(ObjectKind::dense_weights, OwnerKind::layer, 0, 100 * kMiB + 7, Keep::streamed,
+                           FLYX_RES_COMPUTE_GPU);
+  const int cpu = add(ObjectKind::dense_weights, OwnerKind::layer, 1, 200 * kMiB, Keep::host_read, FLYX_RES_COMPUTE_CPU);
+  const int resident = add(ObjectKind::dense_weights, OwnerKind::layer, 2, 300 * kMiB, Keep::resident,
+                           FLYX_RES_COMPUTE_GPU);
+  const int unfit = add(ObjectKind::dense_weights, OwnerKind::layer, 3, 120 * kMiB, Keep::host_read,
+                        FLYX_RES_COMPUTE_CPU);
+  const int experts = add(ObjectKind::expert_group, OwnerKind::layer, 4, 500 * kMiB, Keep::streamed,
+                          FLYX_RES_COMPUTE_GPU);
+  const int unowned = add(ObjectKind::dense_weights, OwnerKind::model, 0, 400 * kMiB, Keep::host_read,
+                          FLYX_RES_COMPUTE_CPU);
+  std::vector<DenseCpuFit> fits(1);
+  fits[0].physical_layer = 1;
+  fits[0].mlp_bytes = 150 * kMiB;
+  auto carried = [&](int id) { return decode_ring_carried_bytes(m.objects[size_t(id)], wp, fits); };
+  check(carried(streamed) == 100 * kMiB + 7 && carried(cpu) == 50 * kMiB && carried(resident) == 0 &&
+            carried(unfit) == 0 && carried(experts) == 0 && carried(unowned) == 0,
+        "the ring carries a streamed dense object whole, a CPU-MLP layer's rest, nothing else");
+  check(decode_ring_bytes(m, wp, fits) == 2 * (100 * kMiB + 256), "two slots of the largest, in 256-byte strides");
+  wp.keep[size_t(streamed)] = Keep::resident;
+  check(decode_ring_bytes(m, wp, fits) == 2 * 50 * kMiB, "without the streamed layer: two slots of the CPU rest");
+  wp.compute_target[size_t(cpu)] = FLYX_RES_COMPUTE_GPU;
+  check(decode_ring_bytes(m, wp, fits) == 0, "nothing streamed, no MLP on the CPU: no ring");
+}
+
 int main() {
   test_prices_follow_formulas();
+  test_cpu_price_follows_measured_widths();
   test_ring_round();
   test_extreme_ratios_and_crossover();
   test_gate4();
@@ -1282,6 +1539,7 @@ int main() {
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
   test_short_prompt_streams_cpu_layers();
+  test_short_prompt_arena_in_bound_pool();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();
@@ -1293,5 +1551,7 @@ int main() {
   test_multi_session_keeps_batched_host_read();
   test_muse_30b_mixed_cpu_streamed_overlap();
   test_graph_loss_and_pure_stream_sweep();
+  test_decode_ring_bytes_table();
+  test_graph_room_lent();
   return flyx::test::finish("dense_offload_test");
 }
