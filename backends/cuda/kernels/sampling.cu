@@ -1278,7 +1278,10 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
 // both).  ops::accepted_drafts' count from every draft's test at once (lane i drafts i and i + 32: a ballot, its first
 // miss), the entry new_entry's (zeroed, then its fields), and on lane 0 what goes in order: the reply's counts
 // (count_token), then the parameters (fold_due: P->fold_due, a round that accepts leaving its fold to the next round's
-// start).  The bytes of P, the ring and the reply are those one thread gives.
+// start).  The bytes of P, the ring and the reply are those one thread gives.  The reads that wait on nothing go out
+// together before the entry's first store (P's fields, the request's, the first kAcceptThreads choices (the round's
+// width + 1) and drafts a lane each, the drafts' confidences): the accept is a few round trips to memory, not one a
+// field.
 constexpr int kAcceptThreads = 32;
 __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
                                              int width, flyx_round_result* ring, Reply reply,
@@ -1286,6 +1289,12 @@ __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, cons
   const int lane = int(threadIdx.x);
   const unsigned long long seq = P->seq_no + 1;
   const int stopped = P->stopped, position = P->position, round = P->round;
+  const int n_stop = G->n_stop, limit = G->limit, max_ctx = G->max_ctx;
+  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
+  static_assert(FLYX_MAX_ROWS <= kAcceptThreads, "a lane a draft's confidence");
+  const int c0 = lane <= width ? choice[lane] : 0, d0 = lane < width ? drafts[lane] : 0;
+  const float prob = draft_prob && lane < nc ? draft_prob[lane] : 0.f;
+  const float margin = draft_margin && lane < nc ? draft_margin[lane] : 0.f;
   flyx_round_result* e = ring + (seq % kRing);
   uint32_t* words = reinterpret_cast<uint32_t*>(e);
   for (int i = lane; i < int(sizeof(flyx_round_result) / sizeof(uint32_t)); i += kAcceptThreads) words[i] = 0;
@@ -1300,14 +1309,13 @@ __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, cons
     }
     return;
   }
-  const int n_stop = G->n_stop;
   int n = width;
   for (int base = 0; base < width; base += kAcceptThreads) {
     const int i = base + lane;
     bool miss = false;
     if (i < width) {
-      const int c = choice[i];
-      miss = drafts[i] != c || ops::stop_token(G->stop, n_stop, c);
+      const int c = base == 0 ? c0 : choice[i];
+      miss = (base == 0 ? d0 : drafts[i]) != c || ops::stop_token(G->stop, n_stop, c);
     }
     const unsigned misses = __ballot_sync(0xffffffffu, miss);
     if (misses) {
@@ -1315,20 +1323,20 @@ __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, cons
       break;
     }
   }
-  for (int i = lane; i <= n; i += kAcceptThreads) e->tokens[i] = choice[i];
-  for (int i = lane; i < width; i += kAcceptThreads) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
-  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
-  static_assert(FLYX_MAX_ROWS <= kAcceptThreads, "a lane a draft's confidence");
-  if (draft_prob && lane < nc) e->draft_prob[lane] = draft_prob[lane];
-  if (draft_margin && lane < nc) e->draft_margin[lane] = draft_margin[lane];
+  for (int i = lane; i <= n; i += kAcceptThreads) e->tokens[i] = i < kAcceptThreads ? c0 : choice[i];
+  for (int i = lane; i < width; i += kAcceptThreads)
+    e->drafts[i] = i < kAcceptThreads ? d0 : drafts[i], e->parents[i] = i - 1;
+  if (draft_prob && lane < nc) e->draft_prob[lane] = prob;
+  if (draft_margin && lane < nc) e->draft_margin[lane] = margin;
+  const int held = __shfl_sync(0xffffffffu, c0, n % kAcceptThreads);  // choice[n] where n < kAcceptThreads
   if (lane != 0) return;
   e->seq_no = seq;
   e->n_tokens = n + 1;
   e->n_accepted = n;
   e->n_drafts = width;
   for (int i = 0; i <= n; ++i) count_token(G, reply, choice[i]);
-  const int last = choice[n], at = position + n + 1;
-  const int ends = ops::reply_ends(last, at, G->limit, G->max_ctx, G->stop, n_stop);
+  const int last = n < kAcceptThreads ? held : choice[n], at = position + n + 1;
+  const int ends = ops::reply_ends(last, at, limit, max_ctx, G->stop, n_stop);
   P->seq_no = seq;
   P->noop = 0;
   P->last_n = n;
