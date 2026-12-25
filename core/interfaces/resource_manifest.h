@@ -121,9 +121,12 @@ struct ResourceObject {
   // where the backend keeps a round's taps for it (flyx_backend_abilities::context_kept_rows), the rounds that draft
   // read them, and the rounds of no drafts once in so many of their rows (flyx_backend_abilities::context_read_rows).
   bool context_may_wait = false;
-  // > 0 on a part of a drafter that drafts a step at a time (an MTP's, EAGLE-4's): what each of a round's draft steps
-  // reads of it (WeightBlock::draft_step_bytes), its first step priced in the drafter's round step beside every other
-  // part, each further one by these bytes (WorkBatch::draft_steps).  0: a block drafter's part, read by its one pass.
+  // > 0 on a part of a drafter that drafts a step at a time (an MTP's, EAGLE-4's), and on the target's head where such
+  // a drafter picks its drafts through it (WeightBlock::draft_reads_target_head): what each of a round's draft steps
+  // reads of it (WeightBlock::draft_step_bytes, a pick's head reads as the backend binds them), its first step priced
+  // in the drafter's round step beside every other part, each further one by these bytes (WorkBatch::draft_steps).
+  // Scaled with bytes where the backend binds the object at another size.  0: a block drafter's part, read by its one
+  // pass.
   uint64_t draft_step_bytes = 0;
 };
 
