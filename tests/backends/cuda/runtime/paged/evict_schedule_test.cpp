@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A pass's evictions (backends/cuda/runtime/paged/evict_schedule.h): Decision 3's tier route, segments of at least
-// 64 MiB fenced at their earliest write, the translate-time fence check (early writes, unwaited preloads and host
-// reads), segments in flight across passes, and a phase switch's in-place swaps as TransferEngine's online batches
+// A pass's evictions (backends/cuda/runtime/paged/evict_schedule.h): each one's first write step from the pass's
+// writes into the bytes its object holds, Decision 3's tier route, segments of at least 64 MiB fenced at their
+// earliest write, segments in flight across passes, and a phase switch's in-place swaps as TransferEngine's online
+// batches
 // (transfer_engine.h: cross-lane waits, deferred host work, recovery after a failure, every completion order of a
 // sole-copy swap with a shared pinned span), on a backend whose completions the test decides.  No GPU.
 #include "backends/cuda/runtime/paged/evict_schedule.h"
@@ -21,12 +22,10 @@
 
 using flyx::test::check;
 namespace paged = flyx::cuda::paged;
-using paged::EvictAccess;
-using paged::EvictAccessKind;
 using paged::EvictClobber;
-using paged::EvictFenceError;
 using paged::EvictSegment;
 using paged::EvictTier;
+using paged::StepSpan;
 using paged::ArenaAccess;
 using paged::FenceRef;
 using paged::FenceStream;
@@ -36,37 +35,27 @@ namespace {
 constexpr size_t MiB = size_t(1) << 20;
 
 EvictClobber evict(int id, size_t offset_mib, size_t mib, int step, EvictTier tier = EvictTier::pinned) {
-  return EvictClobber{id, offset_mib * MiB, mib * MiB, step, true, tier};
-}
-
-bool has(const std::vector<paged::EvictFenceViolation>& v, EvictFenceError e, size_t access) {
-  for (const auto& x : v) {
-    if (x.error == e && x.access_index == access) return true;
-  }
-  return false;
+  return EvictClobber{id, offset_mib * MiB, mib * MiB, step, tier};
 }
 
 void test_assign_tiers() {
   std::vector<EvictClobber> c = {evict(1, 0, 40, 3), evict(2, 40, 30, 1), evict(3, 70, 20, 2), evict(4, 90, 8, 5)};
-  c.push_back(EvictClobber{5, 100 * MiB, 4 * MiB, 0, false, EvictTier::pageable});
   const size_t used = paged::assign_evict_tiers(&c, 64 * MiB);
   // Earliest first: 2 (30, step 1) pinned, 3 (20, step 2) pinned, 1 (40, step 3) does not fit, 4 (8) fits.
   check(c[1].dst_tier == EvictTier::pinned && c[2].dst_tier == EvictTier::pinned, "the earliest writes go pinned");
   check(c[0].dst_tier == EvictTier::pageable, "an eviction past the pinned room goes pageable");
   check(c[3].dst_tier == EvictTier::pinned, "a later smaller one still fits the room");
   check(used == 58 * MiB, "the pinned bytes given out");
-  check(c[4].dst_tier == EvictTier::pageable, "a clobber that is not an eviction is left alone");
   check(paged::assign_evict_tiers(&c, 0) == 0 && c[1].dst_tier == EvictTier::pageable, "no pinned room: all pageable");
 }
 
 void test_segments() {
-  // Pinned evictions of 16 MiB each, steps out of order, plus a non-eviction and a pageable one.
+  // Pinned evictions of 16 MiB each, steps out of order, plus a pageable one.
   std::vector<EvictClobber> c = {
       evict(1, 0, 16, 4),   evict(2, 16, 16, 2),  evict(3, 32, 16, 2), evict(4, 48, 16, 7),
       evict(5, 64, 16, 1),  evict(6, 80, 16, 9),  evict(7, 96, 16, 9), evict(8, 112, 16, 3),
       evict(9, 128, 16, 12), evict(10, 400, 32, 5, EvictTier::pageable),
   };
-  c.push_back(EvictClobber{11, 200 * MiB, 64 * MiB, 0, false, EvictTier::pinned});
   const auto segs = paged::build_evict_segments(c);
   // Pinned order by (step, offset): 5(1) 2(2) 3(2) 8(3) | 1(4) 4(7) 6(9) 7(9) | 9(12) -> joins the second.
   check(segs.size() == 3, "two pinned segments and one pageable");
@@ -86,7 +75,7 @@ void test_segments() {
     check(s.fence_step == min_step, "a segment's fence is its earliest first write");
   }
   check(pinned == 2, "two pinned segments");
-  check(ids.count(11) == 0 && ids.size() == 10, "every eviction once, the non-eviction left out");
+  check(ids.size() == 10, "every eviction in one segment");
   check(segs[0].fence_step == 1 && segs[0].items.size() == 4 && segs[0].dst_tier == EvictTier::pinned,
         "the first segment: steps 1-3, fenced at 1");
   check(segs[0].runs.size() == 3 && segs[0].runs[0].lo == 16 * MiB && segs[0].runs[0].hi == 48 * MiB &&
@@ -98,7 +87,6 @@ void test_segments() {
         "a tier below 64 MiB in all is one segment");
   // Ordered by fence step.
   for (size_t i = 1; i < segs.size(); ++i) check(segs[i - 1].fence_step <= segs[i].fence_step, "ordered by fence");
-  check(paged::validate_evict_fences(segs, {}).empty(), "built segments are well-formed");
 
   // A smaller minimum makes more segments; each fence never later than its items' writes.
   paged::EvictGroupingParams small;
@@ -122,46 +110,72 @@ void test_index_queries() {
   check(index.overlapping(5 * MiB, 5 * MiB).empty(), "an empty range meets nothing");
 }
 
-void test_validator() {
-  std::vector<EvictClobber> c = {evict(1, 0, 32, 3), evict(2, 32, 32, 5), evict(3, 128, 64, 6, EvictTier::pageable)};
-  const auto segs = paged::build_evict_segments(c);  // pinned [0,64) fence 3; pageable [128,192) fence 6
-  check(segs.size() == 2 && segs[0].fence_step == 3 && segs[1].fence_step == 6, "two segments");
-  std::vector<EvictAccess> a;
-  a.push_back({EvictAccessKind::step_write, 3, 0, 1 * MiB, 1, {}});           // 0: at the fence: fine
-  a.push_back({EvictAccessKind::step_write, 2, 40 * MiB, 41 * MiB, 2, {}});   // 1: before the fence: violation
-  a.push_back({EvictAccessKind::step_write, 2, 64 * MiB, 128 * MiB, 9, {}});  // 2: the gap: fine
-  a.push_back({EvictAccessKind::step_write, 1, 10 * MiB, 11 * MiB, 9, {0}});  // 3: early, waits explicitly: fine
-  a.push_back({EvictAccessKind::preload_write, 9, 150 * MiB, 151 * MiB, 3, {}});  // 4: preload unwaited
-  a.push_back({EvictAccessKind::preload_write, 9, 150 * MiB, 151 * MiB, 3, {1}});  // 5: preload waited: fine
-  a.push_back({EvictAccessKind::host_read, 0, 0, 0, 2, {}});   // 6: host read of an evicted object, unwaited
-  a.push_back({EvictAccessKind::host_read, 0, 0, 0, 2, {0}});  // 7: waited: fine
-  a.push_back({EvictAccessKind::host_read, 0, 0, 0, 42, {}});  // 8: not evicted: fine
-  a.push_back({EvictAccessKind::step_write, 5, 60 * MiB, 130 * MiB, 9, {}});  // 9: meets both; early for the second
-  a.push_back({EvictAccessKind::host_read, 0, 0, 0, 3, {0}});  // 10: waits on the wrong segment
-  const auto v = paged::validate_evict_fences(segs, a);
-  check(has(v, EvictFenceError::write_before_fence, 1), "a write before its segment's fence is caught");
-  check(has(v, EvictFenceError::preload_not_waited, 4), "a preload that does not wait is caught");
-  check(has(v, EvictFenceError::host_read_not_waited, 6), "an unwaited host read of an evicted object is caught");
-  check(has(v, EvictFenceError::write_before_fence, 9), "a write spanning two segments, early for one, is caught");
-  check(has(v, EvictFenceError::host_read_not_waited, 10), "waiting on the wrong segment is caught");
-  size_t from9 = 0;
-  for (const auto& x : v) from9 += x.access_index == 9 ? 1 : 0;
-  check(from9 == 1, "only the segment it is early for");
-  check(v.size() == 5, "nothing else flagged");
+StepSpan step_write(int step, size_t lo_mib, size_t hi_mib) { return {lo_mib * MiB, hi_mib * MiB, step}; }
 
-  // A malformed segment, and two segments evicting the same bytes.
-  auto bad = segs;
-  bad[0].fence_step = 4;  // item 1's first write is step 3
-  bad.push_back(bad[1]);
-  const auto vb = paged::validate_evict_fences(bad, {});
-  bool before = false;
-  bool overlap = false;
-  for (const auto& x : vb) {
-    before = before || x.error == EvictFenceError::item_before_fence;
-    overlap = overlap || x.error == EvictFenceError::segments_overlap;
+void test_first_write_steps() {
+  // A pass whose carried buffers take [100, 300) at step 0, with two steps' workspaces above them.
+  const std::vector<StepSpan> writes = {step_write(2, 300, 364), step_write(0, 100, 300), step_write(5, 340, 420)};
+  // Objects where the pass before left them: 1 inside the carried buffers, 2 across their end into step 2's
+  // workspace, 3 under both workspaces, 4 under step 5's alone, 5 past every write, 6 ending where the carried
+  // buffers begin.
+  std::vector<EvictClobber> c = {evict(1, 200, 64, 7), evict(2, 296, 8, 7),  evict(3, 300, 44, 7),
+                                 evict(4, 364, 36, 7), evict(5, 420, 64, 7), evict(6, 50, 50, 7)};
+  paged::set_first_write_steps(&c, writes, 9);
+  check(c[0].first_write_step == 0, "an object inside the carried buffers is first written at step 0");
+  check(c[1].first_write_step == 0 && c[2].first_write_step == 2, "the earliest of the writes that reach a slot");
+  check(c[3].first_write_step == 5, "a slot only a later step reaches");
+  check(c[4].first_write_step == 9 && c[5].first_write_step == 9, "a slot no write reaches: past the last step");
+
+  // A long slot that starts first is found behind the shorter ones a write passes.
+  std::vector<EvictClobber> wide = {evict(1, 20, 4, 7), evict(2, 0, 310, 7), evict(3, 40, 4, 7)};
+  paged::set_first_write_steps(&wide, {step_write(3, 305, 308)}, 9);
+  check(wide[1].first_write_step == 3 && wide[0].first_write_step == 9 && wide[2].first_write_step == 9,
+        "overlapping slots: each by its own bytes");
+  paged::set_first_write_steps(&wide, {}, 4);
+  check(wide[0].first_write_step == 4 && wide[1].first_write_step == 4, "no writes: every slot past the last step");
+
+  // Random disjoint slots and writes against brute force, and the segments built from them: no write reaches a
+  // segment's bytes before its fence step.
+  uint64_t state = 0x2545f4914f6cdd1dull;
+  auto rnd = [&]() {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+  bool exact = true, fenced = true;
+  for (int trial = 0; trial < 200; ++trial) {
+    std::vector<EvictClobber> slots;
+    for (size_t at = rnd() % 8, id = 0; at < 480; ++id) {
+      const size_t mib = 1 + rnd() % 24;
+      const EvictTier tier = rnd() % 3 == 0 ? EvictTier::pageable : EvictTier::pinned;
+      slots.push_back(evict(int(id), at, mib, int(rnd() % 12), tier));
+      at += mib + rnd() % 6;
+    }
+    for (size_t i = slots.size(); i > 1; --i) std::swap(slots[i - 1], slots[rnd() % i]);
+    std::vector<StepSpan> pass;
+    for (int k = 0, n = int(rnd() % 40); k < n; ++k) {
+      const size_t lo = rnd() % 500;
+      pass.push_back(step_write(int(rnd() % 12), lo, lo + 1 + rnd() % 64));
+    }
+    paged::set_first_write_steps(&slots, pass, 12);
+    for (const EvictClobber& s : slots) {
+      int first = 12;
+      for (const StepSpan& w : pass) {
+        if (w.lo < s.slot_offset + s.slot_bytes && s.slot_offset < w.hi) first = std::min(first, w.step);
+      }
+      exact = exact && s.first_write_step == first;
+    }
+    paged::EvictGroupingParams grouping;
+    grouping.min_segment_bytes = (size_t(1) + rnd() % 96) * MiB;
+    for (const EvictSegment& seg : paged::build_evict_segments(slots, grouping)) {
+      for (const paged::EvictRun& r : seg.runs) {
+        for (const StepSpan& w : pass) fenced = fenced && !(w.lo < r.hi && r.lo < w.hi && w.step < seg.fence_step);
+      }
+    }
   }
-  check(before, "an item written before its segment's fence is caught");
-  check(overlap, "two segments evicting the same bytes are caught");
+  check(exact, "random slots and writes: each slot's first write step is the earliest write that meets it");
+  check(fenced, "random slots and writes: no segment is written before its fence");
 }
 
 void test_tracker_multi_pass() {
@@ -540,7 +554,7 @@ int main() {
   test_assign_tiers();
   test_segments();
   test_index_queries();
-  test_validator();
+  test_first_write_steps();
   test_tracker_multi_pass();
   test_lane_waits();
   test_lane_deferred_work();

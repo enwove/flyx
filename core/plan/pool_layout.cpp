@@ -9,7 +9,6 @@
 #include <optional>
 #include <set>
 #include <span>
-#include <stdexcept>
 #include <tuple>
 #include <unordered_map>
 
@@ -1132,29 +1131,22 @@ void tag_dual_copy(PoolLayout& layout, uint64_t boundary) {
   }
 }
 
-std::vector<ClobberEntry> clobber_list(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes) {
+std::vector<int> clobber_list(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes) {
   const auto& slots = decode_layout.slots;
-  std::vector<int> first_step(slots.size(), -1);
+  std::vector<uint8_t> written(slots.size(), 0);
   for (const StepArenaWrite& w : writes) {
-    if (w.step < 0) throw std::invalid_argument("clobber_list: a write has a negative step");
     if (w.hi <= w.lo) continue;
     // Slots are ascending and disjoint: the first one that ends past w.lo is the first that can overlap.
     auto it = std::upper_bound(slots.begin(), slots.end(), w.lo,
                                [](uint64_t lo, const PoolSlotLayout& s) { return lo < s.offset + s.bytes; });
     for (; it != slots.end() && it->offset < w.hi; ++it) {
-      if (!overlaps(w.lo, w.hi, *it)) continue;
-      int& f = first_step[size_t(it - slots.begin())];
-      if (f < 0 || w.step < f) f = w.step;
+      if (overlaps(w.lo, w.hi, *it)) written[size_t(it - slots.begin())] = 1;
     }
   }
-  std::vector<std::pair<int, size_t>> hit;  // (first step, slot index): slot index orders by offset
-  for (size_t i = 0; i < slots.size(); ++i)
-    if (first_step[i] >= 0) hit.push_back({first_step[i], i});
-  std::sort(hit.begin(), hit.end());
-  std::vector<ClobberEntry> out;
-  out.reserve(hit.size());
-  for (const auto& [step, i] : hit)
-    out.push_back({slots[i].object_id, step, slots[i].dual_copy ? ClobberAction::drop : ClobberAction::evict});
+  std::vector<int> out;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    if (written[i]) out.push_back(slots[i].object_id);
+  }
   return out;
 }
 

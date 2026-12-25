@@ -3,7 +3,6 @@
 // preparation for PagedRuntime (internal to backends/cuda/runtime/paged/).
 #pragma once
 
-#include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/settled_weights.h"
 #include "flyx/backend_abi.h"
@@ -38,7 +37,7 @@ struct PlanInput {
   uint32_t n_stage_before_first = 0;
   const flyx_res_slot* resident = nullptr;
   uint32_t n_resident = 0;
-  const flyx_res_clobber* clobbers = nullptr;
+  const int32_t* clobbers = nullptr;
   uint32_t n_clobbers = 0;
   const flyx_res_piece* resident_spans = nullptr;
   uint32_t n_resident_spans = 0;
@@ -92,7 +91,7 @@ struct TranslatedPlan {
   std::unordered_set<int> first_pack_cands;
   std::unordered_map<int, PagedRuntime::PoolSlot> first_pack_slots;
   std::unordered_set<int> dual_copy_tids;
-  std::vector<EvictClobber> clobbers;
+  std::unordered_set<int> clobbered_tids;  // phase 0: the objects whose decode slots core lists as overwritten
 
   bool next_shared_pool_enabled = false;
   // True when this plan changes the decode pool layout; only then is next_decode_layout filled and committed (the

@@ -10800,10 +10800,7 @@ void test_settled_weights_fall_back_to_the_whole_publish() {
     evict.steps[0].release_offset = uint32_t(evict.pieces.size());
     evict.steps[0].release_count = 1;
     evict.pieces.push_back(hand_piece(SettledModel::kHead, m.g, 0, slot));
-    flyx_res_clobber c{};
-    c.object = SettledModel::kHead;
-    c.action = FLYX_RES_CLOBBER_EVICT;
-    evict.clobbers.push_back(c);
+    evict.clobbers.push_back(SettledModel::kHead);
     evict.header.stream_arena_offset = slot;
     evict.header.stream_arena_bytes = m.g;
     evict.rebind_pointers();
@@ -10981,7 +10978,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   const uint32_t mask = object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::head_weights) |
                         object_class_bit(ObjectClass::workspace);
 
-  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes) {
+  // `moved`: L3 and L1 sit in each other's slots of the layout core plans the pass against, as after a pass of the
+  // prompt that left them away from their decode slots, and the pass first writes the two slots at different steps.
+  // L3 goes to pinned memory, alone in its segment: it leaves from the bytes it holds, ahead of the first write there.
+  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes, bool moved = false) {
     PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
     const size_t ws_bytes = g;
 
@@ -11008,7 +11008,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       s.visit = l;
       s.physical_layer = l;
       s.rows = 8;
-      s.workspace_ops.push_back({"ws", ws_bytes, {}});
+      // `moved`: layer 2's workspace takes arena bytes the steps before it leave alone.
+      s.workspace_ops.push_back({"ws", moved && l == 2 ? 2 * w_bytes : ws_bytes, {}});
       s.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(s));
     }
@@ -11099,6 +11100,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     wp_pre.host_pageable[size_t(o_head)] = 0;
     wp_pre.host_tier.assign(m.objects.size(), int8_t(force_pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED));
     wp_pre.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
+    if (moved) {
+      wp_pre.host_pageable[size_t(o_l3)] = 0;
+      wp_pre.host_tier[size_t(o_l3)] = int8_t(FLYX_RES_HOST_PINNED);
+    }
     wp_pre.pull_ahead = 1;
     wp_pre.stage_ahead = force_pageable ? 1 : 0;
     const WalkResult wr_pre = walk(m, wp_pre);
@@ -11113,8 +11118,14 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     req_pre.phase = ManifestPhase::prefill;
     req_pre.rows = 8;
     req_pre.pass_rows = 8;
-    auto flat_pre =
-        flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &dlay, /*emit_promotions=*/false);
+    PoolLayout core_layout = dlay;
+    if (moved) {
+      for (PoolSlotLayout& s : core_layout.slots) {
+        if (s.object_id == o_l3 || s.object_id == o_l1) s.object_id = s.object_id == o_l3 ? o_l1 : o_l3;
+      }
+    }
+    auto flat_pre = flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &core_layout,
+                                          /*emit_promotions=*/false);
     EXPECT(!flat_pre.clobbers.empty());
 
     // Enter prefill: async eviction must arm without upfront sync!
@@ -11122,7 +11133,29 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     const auto& diag = rt.last_load_diag();
     EXPECT(diag.async_evict_count >= 1);
     EXPECT(diag.async_evict_segments >= 1);
-    if (force_pageable) {
+    if (moved) {
+      EXPECT(diag.async_evict_pinned_count == 1 && diag.async_evict_segments == 2);
+      // The first step of the pass that writes into the bytes a weight holds.
+      auto first_write = [&](int obj) {
+        const PoolSlotLayout* held = flyx::test::slot_of(dlay, obj);
+        auto meets = [&](size_t at, size_t bytes) {
+          return at != kNoArenaOffset && bytes > 0 && at < held->offset + held->bytes && held->offset < at + bytes;
+        };
+        const StepLists& lists = rt.lists();
+        for (const auto& p : lists.pull_before_first) {
+          if (meets(p.arena_offset, p.bytes)) return size_t(0);
+        }
+        for (size_t si = 0; si < lists.steps.size(); ++si) {
+          const auto& st = lists.steps[si];
+          bool written = meets(st.workspace_arena_offset, st.workspace_bytes);
+          for (const auto& p : st.allocate) written = written || meets(p.arena_offset, p.bytes);
+          for (const auto& p : st.pull_for_next) written = written || meets(p.arena_offset, p.bytes);
+          if (written) return si;
+        }
+        return lists.steps.size();
+      };
+      EXPECT(first_write(o_l3) < first_write(o_l1) && first_write(o_l1) < rt.lists().steps.size());
+    } else if (force_pageable) {
       EXPECT(diag.async_evict_pageable_count == diag.async_evict_count);
       EXPECT(rt.transfer_engine().d2h_ring_bytes() ==
              size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes);
@@ -11177,7 +11210,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       const int tid = tids[size_t(idx)];
       const auto& rec = rt.objects().get(tid);
       EXPECT(rec.has_host_backing() && rec.host_range_valid(0, w_bytes));
-      EXPECT(rec.host_tier == (force_pageable ? HostTier::pageable : HostTier::pinned));
+      const bool pageable = force_pageable && !(moved && idx == o_l3);
+      EXPECT(rec.host_tier == (pageable ? HostTier::pageable : HostTier::pinned));
       EXPECT(crc32_buf(rec.host_ptr(), w_bytes) == want_crc[size_t(idx)]);
     }
     for (int idx : survivor_objs) {
@@ -11198,6 +11232,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   // Part 3: abort_pass() drains single-copy evictions losslessly (both pinned and pageable!).
   run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/true, 2 * g);
   run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/true, 10 * g);
+  // Part 4: weights away from the slots core's layout gives them (issue 638).
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, 2 * g, /*moved=*/true);
 }
 
 // Cut 3d: final-pass in-place promotion (FLYX_RES_PIECE_PROMOTE).

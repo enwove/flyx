@@ -1579,7 +1579,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     }
   }
 
-  // Emit prefill clobber schedule and final-pass in-place promotion flags against `decode_layout`.
+  // Emit the prefill clobber list and final-pass in-place promotion flags against `decode_layout`.
   if (req.phase == interfaces::ManifestPhase::prefill && decode_layout && decode_layout->valid &&
       !decode_layout->slots.empty()) {
     std::vector<StepArenaWrite> writes;
@@ -1618,16 +1618,8 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
         }
       }
     }
-    const std::vector<ClobberEntry> clobs = clobber_list(*decode_layout, writes);
-    out.clobbers.reserve(clobs.size());
-    for (const ClobberEntry& ce : clobs) {
-      flyx_res_clobber fc{};
-      fc.object = ce.object_id;
-      fc.first_write_step = ce.first_write_step;
-      fc.action = (ce.action == ClobberAction::drop) ? uint8_t(FLYX_RES_CLOBBER_DROP)
-                                                     : uint8_t(FLYX_RES_CLOBBER_EVICT);
-      out.clobbers.push_back(fc);
-    }
+    const std::vector<int> clobbered = clobber_list(*decode_layout, writes);
+    out.clobbers.assign(clobbered.begin(), clobbered.end());
     if (emit_promotions) {
       std::vector<StreamedPull> pulls;
       std::vector<flyx_res_piece*> pull_ptrs;

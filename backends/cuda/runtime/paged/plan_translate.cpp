@@ -935,31 +935,17 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     }
   }
 
-  // Translate core's clobber list (for async eviction scheduling in prefill).
+  // Translate core's clobber list (the candidates for async eviction in prefill).
   if (plan.phase == 0u && plan.n_clobbers > 0 && plan.clobbers) {
-    tp.clobbers.reserve(plan.n_clobbers);
+    tp.clobbered_tids.reserve(plan.n_clobbers);
     for (uint32_t i = 0; i < plan.n_clobbers; ++i) {
-      const flyx_res_clobber& fc = plan.clobbers[i];
-      if (fc.object < 0 || size_t(fc.object) >= tp.manifest_to_table.size() ||
-          tp.manifest_to_table[size_t(fc.object)] < 0) {
+      const int32_t object = plan.clobbers[i];
+      if (object < 0 || size_t(object) >= tp.manifest_to_table.size() || tp.manifest_to_table[size_t(object)] < 0) {
         throw std::out_of_range("paged PagedRuntime::load_plan: clobber references invalid object id " +
-                                std::to_string(fc.object));
+                                std::to_string(object));
       }
-      if (fc.action != FLYX_RES_CLOBBER_DROP && fc.action != FLYX_RES_CLOBBER_EVICT) {
-        throw std::invalid_argument("paged PagedRuntime::load_plan: invalid clobber action " +
-                                    std::to_string(fc.action));
-      }
-      const int tid = tp.manifest_to_table[size_t(fc.object)];
-      if (!is_active(tid)) continue;
-      const auto pit = tp.prev_pool_by_tid.find(tid);
-      if (pit == tp.prev_pool_by_tid.end() || pit->second.bytes == 0) continue;
-      EvictClobber ec;
-      ec.object_id = tid;
-      ec.slot_offset = pit->second.offset;
-      ec.slot_bytes = pit->second.bytes;
-      ec.first_write_step = std::max(0, fc.first_write_step);
-      ec.is_evict = (fc.action == FLYX_RES_CLOBBER_EVICT);
-      tp.clobbers.push_back(ec);
+      const int tid = tp.manifest_to_table[size_t(object)];
+      if (is_active(tid)) tp.clobbered_tids.insert(tid);
     }
   }
 
