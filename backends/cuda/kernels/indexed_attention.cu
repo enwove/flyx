@@ -1391,9 +1391,9 @@ struct DsaKey {
 };
 
 // Steps a sweep reads at once where a row's keys do not fit in registers: kSweepBatch, or kSweepBatchLong in
-// k_select_long (one block an SM, its rows' sweeps four times the reads in flight).
+// k_select_long (one block an SM, its rows' sweeps twice the reads in flight).
 constexpr int kSweepBatch = 8;
-constexpr int kSweepBatchLong = 32;
+constexpr int kSweepBatchLong = 16;
 
 // Select the `want` largest of `n` keys (fetch(i): key i, of Key's encoding), ties to the earliest index, and emit
 // them in ascending index order: emit(out_i, i) for the out_i-th kept index i.
@@ -1853,27 +1853,41 @@ __global__ void __launch_bounds__(kLongThreads, 1)
 #pragma unroll
       for (int u = 0; u < kSweepBatchLong; ++u) {
         const int i = first_i + 32 * (j0 + u);
-        if (j0 + u < steps) body(i, i < n ? batch[u] : Key::kNoKey, i < n);
+        if (j0 + u < steps) body(i, i < n ? batch[u] : Key::kNoKey);
       }
     }
   };
+  // The count and gather sweep: a batch's keys in the bracket take one atomic a warp.
   unsigned above_hi = 0;
-  sweep([&](int i, unsigned key, bool real) {
-    const bool up = real && has_hi && key_above<Key>(key, hi);
-    const bool mid = real && !up && (!has_lo || !key_above<Key>(lo, key));
-    above_hi += __popc(__ballot_sync(kAll, up));
-    const unsigned mb = __ballot_sync(kAll, mid);
-    if (mb) {
-      unsigned base = 0u;
-      if (!lane) base = atomicAdd(&s_count, unsigned(__popc(mb)));
-      base = __shfl_sync(kAll, base, 0);
-      const unsigned at = base + __popc(mb & lower);
-      if (mid && at < unsigned(kLongGather)) {
-        gkeys[at] = key;
-        gidx[at] = unsigned(i);
+  for (int j0 = 0; j0 < steps; j0 += kSweepBatchLong) {
+    unsigned batch[kSweepBatchLong], mid_lanes[kSweepBatchLong];
+#pragma unroll
+    for (int u = 0; u < kSweepBatchLong; ++u) batch[u] = fetch(min(first_i + 32 * (j0 + u), n - 1));
+    unsigned mids = 0u;
+#pragma unroll
+    for (int u = 0; u < kSweepBatchLong; ++u) {
+      const bool real = j0 + u < steps && first_i + 32 * (j0 + u) < n;
+      const bool up = real && has_hi && key_above<Key>(batch[u], hi);
+      const bool mid = real && !up && (!has_lo || !key_above<Key>(lo, batch[u]));
+      above_hi += __popc(__ballot_sync(kAll, up));
+      mid_lanes[u] = __ballot_sync(kAll, mid);
+      mids += __popc(mid_lanes[u]);
+    }
+    if (mids) {
+      unsigned at = 0u;
+      if (!lane) at = atomicAdd(&s_count, mids);
+      at = __shfl_sync(kAll, at, 0);
+#pragma unroll
+      for (int u = 0; u < kSweepBatchLong; ++u) {
+        const unsigned mine = at + __popc(mid_lanes[u] & lower);
+        if ((mid_lanes[u] >> lane & 1u) && mine < unsigned(kLongGather)) {
+          gkeys[mine] = batch[u];
+          gidx[mine] = unsigned(first_i + 32 * (j0 + u));
+        }
+        at += __popc(mid_lanes[u]);
       }
     }
-  });
+  }
   if (!lane) s_above[warp] = above_hi;
   __syncthreads();
   unsigned total_above = 0;
@@ -1904,7 +1918,7 @@ __global__ void __launch_bounds__(kLongThreads, 1)
   }
   const unsigned a_prev = __shfl_sync(kAll, a, (warp + 31) & 31), b_prev = __shfl_sync(kAll, b, (warp + 31) & 31);
   int above_before = warp ? int(a_prev) : 0, ties_before = warp ? int(b_prev) : 0;
-  sweep([&](int i, unsigned key, bool) {
+  sweep([&](int i, unsigned key) {
     const bool gt = key_above<Key>(key, kth_key), eq = key == kth_key;
     const unsigned bg = __ballot_sync(kAll, gt), be = __ballot_sync(kAll, eq);
     const int a_at = above_before + __popc(bg & lower), t_at = ties_before + __popc(be & lower);
