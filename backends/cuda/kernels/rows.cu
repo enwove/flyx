@@ -525,7 +525,7 @@ __device__ __forceinline__ void accum_half_packed(const float* u, int ldu, int I
                                                   int r0, [[maybe_unused]] int nr, int warp, int lane,
                                                   const uint8_t* q4, const uint16_t* s4, int r4, int u_col4,
                                                   const int8_t* q8, const uint16_t* s8, int r8, int u_col8, float scale,
-                                                  float (&sm)[8][RT][2][32]) {
+                                                  float (&sm)[RT][8][64]) {
   float acc0[RT], acc1[RT];
 #pragma unroll
   for (int r = 0; r < RT; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
@@ -579,24 +579,24 @@ __device__ __forceinline__ void accum_half_packed(const float* u, int ldu, int I
     if constexpr (RT > 1) {
       if (r >= nr) break;
     }
-    sm[warp][r][0][lane] = acc0[r];
-    sm[warp][r][1][lane] = acc1[r];
+    sm[r][warp][lane] = acc0[r];
+    sm[r][warp][32 + lane] = acc1[r];
   }
 }
 
 template <int RT>
-__device__ __forceinline__ void reduce_sm_packed(const float (&sm)[8][RT][2][32], int r, int lane, bool two, float* d0,
+__device__ __forceinline__ void reduce_sm_packed(const float (&sm)[RT][8][64], int r, int lane, bool two, float* d0,
                                                  float* d1) {
-  const float q0_0 = __fadd_rn(sm[0][r][0][lane], sm[1][r][0][lane]);
-  const float q1_0 = __fadd_rn(sm[2][r][0][lane], sm[3][r][0][lane]);
-  const float q2_0 = __fadd_rn(sm[4][r][0][lane], sm[5][r][0][lane]);
-  const float q3_0 = __fadd_rn(sm[6][r][0][lane], sm[7][r][0][lane]);
+  const float q0_0 = __fadd_rn(sm[r][0][lane], sm[r][1][lane]);
+  const float q1_0 = __fadd_rn(sm[r][2][lane], sm[r][3][lane]);
+  const float q2_0 = __fadd_rn(sm[r][4][lane], sm[r][5][lane]);
+  const float q3_0 = __fadd_rn(sm[r][6][lane], sm[r][7][lane]);
   *d0 = __fadd_rn(__fadd_rn(q0_0, q1_0), __fadd_rn(q2_0, q3_0));
   if (two) {
-    const float q0_1 = __fadd_rn(sm[0][r][1][lane], sm[1][r][1][lane]);
-    const float q1_1 = __fadd_rn(sm[2][r][1][lane], sm[3][r][1][lane]);
-    const float q2_1 = __fadd_rn(sm[4][r][1][lane], sm[5][r][1][lane]);
-    const float q3_1 = __fadd_rn(sm[6][r][1][lane], sm[7][r][1][lane]);
+    const float q0_1 = __fadd_rn(sm[r][0][32 + lane], sm[r][1][32 + lane]);
+    const float q1_1 = __fadd_rn(sm[r][2][32 + lane], sm[r][3][32 + lane]);
+    const float q2_1 = __fadd_rn(sm[r][4][32 + lane], sm[r][5][32 + lane]);
+    const float q3_1 = __fadd_rn(sm[r][6][32 + lane], sm[r][7][32 + lane]);
     *d1 = __fadd_rn(__fadd_rn(q0_1, q1_1), __fadd_rn(q2_1, q3_1));
   }
 }
@@ -738,7 +738,9 @@ __global__ void __launch_bounds__(256)
     k_swiglu_lora_packed(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg, int act,
                          bool exact) {
   pdl_trigger();
-  __shared__ float sm[8][RT][2][32];
+  // Row-first [RT][8][64] keeps all 8 warps' partials for each row contiguous in a 2 KB slice and avoids a CUDA 13
+  // cicc use-before-def codegen bug on warp-major [8][8][2][32] reassociation (warp * 2048 vs warp * 256).
+  __shared__ float sm[RT][8][64];
   const int blk = int(blockIdx.y);
   const int warp = int(threadIdx.x >> 5);
   const int lane = int(threadIdx.x & 31);

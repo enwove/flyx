@@ -852,7 +852,9 @@ __global__ void __launch_bounds__(256)
                           int u_col8, int r8, const int8_t* q8, const uint16_t* s8, float scale, int n, int b_cols,
                           float* y, int ldy, int y_col, int rows) {
   pdl_trigger();
-  __shared__ float sm[8][8][2][32];
+  // Row-first [8][8][64] keeps all 8 warps' partials for each row contiguous in a 2 KB slice and avoids a CUDA 13
+  // cicc use-before-def codegen bug on warp-major [8][8][2][32] reassociation (warp * 2048 vs warp * 256).
+  __shared__ float sm[8][8][64];
   const int r0 = int(blockIdx.y) * 8;
   const int blk = int(blockIdx.x);
   const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
@@ -911,23 +913,23 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     if (r >= nr) break;
-    sm[warp][r][0][lane] = acc0[r];
-    sm[warp][r][1][lane] = acc1[r];
+    sm[r][warp][lane] = acc0[r];
+    sm[r][warp][32 + lane] = acc1[r];
   }
   __syncthreads();
   if (warp < nr && live0) {
-    const float q0_0 = __fadd_rn(sm[0][warp][0][lane], sm[1][warp][0][lane]);
-    const float q1_0 = __fadd_rn(sm[2][warp][0][lane], sm[3][warp][0][lane]);
-    const float q2_0 = __fadd_rn(sm[4][warp][0][lane], sm[5][warp][0][lane]);
-    const float q3_0 = __fadd_rn(sm[6][warp][0][lane], sm[7][warp][0][lane]);
+    const float q0_0 = __fadd_rn(sm[warp][0][lane], sm[warp][1][lane]);
+    const float q1_0 = __fadd_rn(sm[warp][2][lane], sm[warp][3][lane]);
+    const float q2_0 = __fadd_rn(sm[warp][4][lane], sm[warp][5][lane]);
+    const float q3_0 = __fadd_rn(sm[warp][6][lane], sm[warp][7][lane]);
     const float tot0 = __fadd_rn(__fadd_rn(q0_0, q1_0), __fadd_rn(q2_0, q3_0));
     float* yr = y + size_t(r0 + warp) * ldy + y_col;
     yr[c0] = __fadd_rn(yr[c0], tot0);
     if (live1) {
-      const float q0_1 = __fadd_rn(sm[0][warp][1][lane], sm[1][warp][1][lane]);
-      const float q1_1 = __fadd_rn(sm[2][warp][1][lane], sm[3][warp][1][lane]);
-      const float q2_1 = __fadd_rn(sm[4][warp][1][lane], sm[5][warp][1][lane]);
-      const float q3_1 = __fadd_rn(sm[6][warp][1][lane], sm[7][warp][1][lane]);
+      const float q0_1 = __fadd_rn(sm[warp][0][32 + lane], sm[warp][1][32 + lane]);
+      const float q1_1 = __fadd_rn(sm[warp][2][32 + lane], sm[warp][3][32 + lane]);
+      const float q2_1 = __fadd_rn(sm[warp][4][32 + lane], sm[warp][5][32 + lane]);
+      const float q3_1 = __fadd_rn(sm[warp][6][32 + lane], sm[warp][7][32 + lane]);
       const float tot1 = __fadd_rn(__fadd_rn(q0_1, q1_1), __fadd_rn(q2_1, q3_1));
       yr[c1] = __fadd_rn(yr[c1], tot1);
     }
