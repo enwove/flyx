@@ -573,9 +573,10 @@ struct AdapterCarve {
       std::vector<uint8_t> read_buf;
       const uint8_t* src = static_cast<const uint8_t*>(t->data);
       if (!src) {
-        expect(t->read_at != nullptr, std::string(t->name) + ": packed LoRA tensor has no data or reader");
+        expect(t->read_at != nullptr && t->file != nullptr,
+               std::string(t->name) + ": packed LoRA tensor has no data or reader");
         read_buf.resize(size_t(t->nbytes));
-        expect(t->read_at(t->read_ctx, 0, read_buf.data(), read_buf.size()) == 0,
+        expect(t->read_at(t->file, t->file_offset, read_buf.data(), read_buf.size()) == 0,
                std::string(t->name) + ": failed to read packed LoRA tensor");
         src = read_buf.data();
       }

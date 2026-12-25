@@ -25,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "backends/common/abi_checks.h"
@@ -364,11 +365,14 @@ int main() {
   {  // Packed 4-bit + 8-bit anchor LoRA (ABI 146) open validation and refusals.
     struct PackedLoraAttn : OneBlock {
       std::deque<std::vector<uint8_t>> pbufs;
+      std::vector<std::pair<size_t, size_t>> packed_views;
       int packed_tensor(int rows, int cols, int32_t dt, int64_t override_bytes = -1) {
         const size_t nbytes = override_bytes >= 0
                                   ? size_t(override_bytes)
                                   : size_t(rows) * size_t(flyx_lora_packed_row_bytes(dt, cols));
+        const size_t pb_idx = pbufs.size();
         pbufs.emplace_back(nbytes, 0);
+        data.emplace_back();
         flyx_tensor_view v{};
         v.name = "packed";
         v.data = pbufs.back().data();
@@ -377,8 +381,10 @@ int main() {
         v.ndim = 2;
         v.shape[0] = rows;
         v.shape[1] = cols;
+        const size_t v_idx = views.size();
         views.push_back(v);
-        return int(views.size()) - 1;
+        packed_views.emplace_back(v_idx, pb_idx);
+        return int(v_idx);
       }
       flyx_lora mk_p(int in, int out, int r4, int r8, float s = 1.0f) {
         if (r4 == 0 && r8 == 0) return {-1, -1, 0, 0.f, -1, -1, 0, 0};
@@ -413,21 +419,37 @@ int main() {
                                 packed_tensor(2, 2 * kHead, FLYX_DT_LORA_Q8_64), 2, 1.0f,
                                 packed_tensor(1, kHidden, FLYX_DT_LORA_Q8_64),
                                 packed_tensor(1, 2 * kHead, FLYX_DT_LORA_Q8_64), 1, 0};
+        } else if (mode == 5) {  // wrong byte size -> refused
+          a.lora[FLYX_LIN_Q] = {packed_tensor(3, kHidden, FLYX_DT_LORA_Q4_64, 16),
+                                packed_tensor(3, 2 * kHead, FLYX_DT_LORA_Q4_64), 3, 1.0f, -1, -1, 0, 0};
         }
         states.push_back(kv_state());
         done();
+        for (const auto& pv : packed_views) {
+          views[pv.first].data = pbufs[pv.second].data();
+          views[pv.first].nbytes = pbufs[pv.second].size();
+        }
       }
     };
-    check(refusal(PackedLoraAttn(0)).empty(),
-          "cpu_ref opens packed LoRA attention (mixed 4+8, 8-bit-only, 4-bit-only, unpadded ranks)");
-    check(!refusal(PackedLoraAttn(1)).empty(),
-          "cpu_ref refuses mixing dense and packed LoRA in one block: " + refusal(PackedLoraAttn(1)));
-    check(!refusal(PackedLoraAttn(2)).empty(),
-          "cpu_ref refuses packed LoRA with rank=0 and rank8>0: " + refusal(PackedLoraAttn(2)));
-    check(!refusal(PackedLoraAttn(3)).empty(),
-          "cpu_ref refuses packed LoRA with non-transposed B shape: " + refusal(PackedLoraAttn(3)));
-    check(!refusal(PackedLoraAttn(4)).empty(),
-          "cpu_ref refuses packed LoRA with rank8>0 on Q8_64 primary: " + refusal(PackedLoraAttn(4)));
+    const std::string why0 = refusal(PackedLoraAttn(0));
+    check(why0.empty(),
+          "cpu_ref opens packed LoRA attention (mixed 4+8, 8-bit-only, 4-bit-only, unpadded ranks)" +
+              (why0.empty() ? std::string() : ": " + why0));
+    const std::string why1 = refusal(PackedLoraAttn(1));
+    check(why1.find("cannot mix dense and packed") != std::string::npos,
+          "cpu_ref refuses mixing dense and packed LoRA in one block: " + why1);
+    const std::string why2 = refusal(PackedLoraAttn(2));
+    check(why2.find("8-bit-only directions") != std::string::npos,
+          "cpu_ref refuses packed LoRA with rank=0 and rank8>0: " + why2);
+    const std::string why3 = refusal(PackedLoraAttn(3));
+    check(why3.find("shape does not match") != std::string::npos,
+          "cpu_ref refuses packed LoRA with non-transposed B shape: " + why3);
+    const std::string why4 = refusal(PackedLoraAttn(4));
+    check(why4.find("rank8 anchor requires 4-bit primary") != std::string::npos,
+          "cpu_ref refuses packed LoRA with rank8>0 on Q8_64 primary: " + why4);
+    const std::string why5 = refusal(PackedLoraAttn(5));
+    check(why5.find("invalid packed LoRA shape or byte size") != std::string::npos,
+          "cpu_ref refuses packed LoRA with wrong byte size: " + why5);
   }
   {
     const BesideExpertsModel model;
