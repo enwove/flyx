@@ -162,6 +162,8 @@ struct Scheduler::Running {
   RequestRecord rec;
   PreparedRequest prepared;
   Engine::KvForecast growth;
+  std::vector<TokenLogprobEntry> pending_lps;  // non-parser path: logprobs queued for the next kContent event
+  ContentLogprobAligner lp_aligner;            // parser path: aligns content slices to raw token logprobs
   std::unique_ptr<Generation> gen;
 };
 
@@ -560,8 +562,16 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     *status = 400;
     return nullptr;
   }
+  // PrefixCache routes slots by decoded prompt text (matching Session::history_text_); keep render_request()
+  // unchanged for callers passing token IDs directly, and populate the routing text for Scheduler here.
+  if (!in.chat && !in.tokens.empty() && job->prompt_.text.empty()) {
+    job->prompt_.text = tok_.decode(in.tokens);
+    job->prompt_.conversation_end = job->prompt_.text.size();
+  }
   job->in_ = std::move(in);
-  const bool prewarm = job->in_.gen.prefill_only;
+  const bool is_capture = job->in_.capture.has_value();
+  const bool is_score = job->in_.score.has_value();
+  const bool prewarm = job->in_.gen.prefill_only && !is_capture && !is_score;
   // The reply's grammar, compiled on the caller, outside the thread serving other requests' rounds.  Whether a reply
   // has one is its format's to say (tools, a JSON answer, thinking switched off where only a grammar keeps it out):
   // warm_request asks it, and compiles nothing for a reply that has none.
@@ -569,7 +579,7 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
     return engine_ ? warm_request(*engine_, job->in_, job->prompt_) : GrammarWarmup{};
   };
-  if (!prewarm) job->grammar_warmup_ = warm();
+  if (!prewarm && !is_capture && !is_score) job->grammar_warmup_ = warm();
   job->queued_at_ = os::now_ms();
   {
     std::unique_lock<std::mutex> lock(mu_);
@@ -581,8 +591,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
       *status = 503;
       return nullptr;
     };
-    if (closed_) return unavailable("the server is changing models");
     if (!device_failure_.empty()) return unavailable(device_failure_);
+    if (closed_) return unavailable("the server is changing models");
     if (static_cast<int>(queue_.size()) >= opt_.queue_limit)
       return unavailable("server busy: " + std::to_string(queue_.size()) + " requests waiting");
     // The same conversation again (a retry, or a follow-up sent without
@@ -592,6 +602,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     auto same = [&](const std::shared_ptr<Job>& other) {
       const Request& a = other->in_;
       const Request& b = job->in_;
+      // Activation capture and scoring jobs never cancel or get cancelled by other jobs.
+      if (a.capture.has_value() || b.capture.has_value() || a.score.has_value() || b.score.has_value()) return false;
       const bool identified = !a.conversation_id.empty() && !b.conversation_id.empty();
       if (identified && a.conversation_id != b.conversation_id) return false;
       if (b.gen.prefill_only && !a.gen.prefill_only) return false;
@@ -745,13 +757,15 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     const bool device_failed = !device_failure_.empty();
     if (cancelled || device_failed || waited_ms > opt_.queue_timeout_ms) {
       // A time limit says what the job waited for (it waited without a thread turning: loop()).
-      const std::string reason = job->closed_.load() ? "the server is changing models"
-                                 : cancelled         ? "cancelled"
-                                 : device_failed     ? device_failure_
+      const bool closed_after_failure = device_failed && job->closed_.load();
+      const std::string reason = closed_after_failure  ? device_failure_
+                                 : job->closed_.load() ? "the server is changing models"
+                                 : cancelled           ? "cancelled"
+                                 : device_failed       ? device_failure_
                                  : job->waits_for_.empty()
                                      ? "timed out waiting in the queue"
                                      : "timed out waiting in the queue for " + job->waits_for_;
-      refuse(i, job, reason, cancelled, waited_ms);
+      refuse(i, job, reason, cancelled && !closed_after_failure, waited_ms);
       continue;
     }
     if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
@@ -775,7 +789,8 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     if (how == Start::kWaits || how == Start::kPressure) {
       // A busy history blocks only its continuations. Once a request needs memory,
       // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
-      waiting_for_bytes = how == Start::kPressure && !job->in_.gen.prefill_only;
+      waiting_for_bytes =
+          how == Start::kPressure && (!job->in_.gen.prefill_only || job->in_.capture.has_value() || job->in_.score.has_value());
       if (stop_) return;
       ++i;
       continue;
@@ -789,20 +804,40 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   }
 }
 
+std::string Scheduler::latch_device_failure(const std::string& reason) {
+  std::string latched;
+  bool newly_latched = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_failure_.empty()) {
+      device_failure_ = reason;
+      admit_due_ = true;
+      newly_latched = true;
+    }
+    latched = device_failure_;
+  }
+  if (newly_latched) log::error("flyx: %s", latched.c_str());
+  return latched;
+}
+
+void Scheduler::notify_device_failure() {
+  if (device_failure_notified_) return;
+  std::string latched;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_failure_.empty()) return;
+    latched = device_failure_;
+  }
+  device_failure_notified_ = true;
+  if (opt_.on_device_failure) opt_.on_device_failure(latched);
+}
+
 void Scheduler::failed(Running& r, JobEvent ev) {
   // A device whose context failed fails this request and every later one the same way: say so, once, and refuse the
   // rest (submit, admit) rather than let each fail on its own.
   std::string why;
   if (engine_ && engine_->device_failed(&why)) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (device_failure_.empty()) {
-        device_failure_ = why;
-        admit_due_ = true;
-        log::error("flyx: %s", why.c_str());
-      }
-    }
-    ev.text = why;
+    ev.text = latch_device_failure(why);
     ev.unavailable = true;
   }
   r.rec.finished_at = os::unix_seconds();
@@ -811,10 +846,12 @@ void Scheduler::failed(Running& r, JobEvent ev) {
   r.rec.error = ev.text;
   r.job->push(std::move(ev));
   telemetry_->finish(r.telemetry_id, r.rec);
+  notify_device_failure();
 }
 
-void Scheduler::forward(Job& job, std::vector<OutputEvent> events) {
-  for (auto& e : events) {
+void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogprobAligner* aligner) {
+  for (size_t idx = 0; idx < events.size(); ++idx) {
+    auto& e = events[idx];
     JobEvent je{};
     switch (e.kind) {
       case OutputEvent::kReasoning: je.kind = JobEvent::kReasoning; break;
@@ -822,6 +859,28 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events) {
       case OutputEvent::kToolCallStart: je.kind = JobEvent::kToolCallStart; break;
       case OutputEvent::kToolCallDelta: je.kind = JobEvent::kToolCallDelta; break;
       case OutputEvent::kToolCall: je.kind = JobEvent::kToolCall; break;
+    }
+    if (aligner) {
+      if (e.kind == OutputEvent::kContent) {
+        je.logprobs = aligner->match_slice(e.text, /*collect=*/true);
+      } else if (e.kind == OutputEvent::kReasoning) {
+        (void)aligner->match_slice(e.text, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCallDelta) {
+        if (!e.text.empty()) (void)aligner->match_slice(e.text, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCallStart) {
+        if (!e.call.name.empty()) (void)aligner->match_slice(e.call.name, /*collect=*/false);
+      } else if (e.kind == OutputEvent::kToolCall) {
+        std::string_view next_slice;
+        for (size_t j = idx + 1; j < events.size(); ++j) {
+          if ((events[j].kind == OutputEvent::kContent || events[j].kind == OutputEvent::kReasoning) &&
+              !events[j].text.empty()) {
+            next_slice = events[j].text;
+            break;
+          }
+        }
+        if (next_slice.empty()) aligner->skip_to_end();
+        else aligner->skip_before_tail(next_slice);
+      }
     }
     je.text = std::move(e.text);
     je.call = std::move(e.call);
@@ -987,10 +1046,27 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   };
   gen.on_round = [this, id](int drafted, int accepted) { telemetry_->round(id, drafted, accepted); };
   Running* self = r.get();
+  if (gen.logprobs) {
+    gen.on_logprobs = [this, self](std::string_view text, const int32_t* toks, const flyx_token_logprob* lps, int n) {
+      if (self->prepared.parser) {
+        self->lp_aligner.feed(tok_, text, toks, lps, n);
+      } else if (toks && lps && n > 0) {
+        self->pending_lps.reserve(self->pending_lps.size() + size_t(n));
+        for (int i = 0; i < n; ++i) self->pending_lps.push_back({toks[i], lps[i]});
+      }
+    };
+  }
   TextSink sink = [this, self](std::string_view text, const int32_t*, int n) {
     if (n > 0) telemetry_->tokens(self->telemetry_id, n);
-    if (self->prepared.parser) forward(*self->job, self->prepared.parser->feed(text));
-    else if (!text.empty()) self->job->push({JobEvent::kContent, std::string(text), {}, {}, 0});
+    if (self->prepared.parser) {
+      forward(*self->job, self->prepared.parser->feed(text),
+              self->prepared.gen.logprobs ? &self->lp_aligner : nullptr);
+    } else if (!text.empty() || !self->pending_lps.empty()) {
+      JobEvent je{JobEvent::kContent, std::string(text), {}, {}, 0};
+      je.logprobs = std::move(self->pending_lps);
+      self->pending_lps.clear();
+      self->job->push(std::move(je));
+    }
     return !self->job->cancelled_.load();
   };
   r->gen = std::make_unique<Generation>(s, gen, std::move(sink));
@@ -1209,13 +1285,7 @@ std::string Scheduler::handle_oom(Session* failed_session, uint64_t started_oom_
     const std::string latch =
         "persistent out-of-memory after reclaiming sessions and host cache (" + err +
         "): free memory or restart flyx";
-    std::lock_guard<std::mutex> lock(mu_);
-    if (device_failure_.empty()) {
-      device_failure_ = latch;
-      admit_due_ = true;
-      log::error("flyx: %s", device_failure_.c_str());
-    }
-    return device_failure_;
+    return latch_device_failure(latch);
   }
   return err;
 }
@@ -1248,7 +1318,7 @@ void Scheduler::finish(Running& r) {
   if (res.usage.finish_reason != FLYX_FINISH_CANCEL || res.output_tokens() > 0) consecutive_oom_ = 0;
   if (!res.parked.empty()) r.why += "; its conversation: " + res.parked;
   OutputParser* parser = r.prepared.parser.get();
-  if (parser) forward(*r.job, parser->finish());
+  if (parser) forward(*r.job, parser->finish(), r.prepared.gen.logprobs ? &r.lp_aligner : nullptr);
   const int tool_calls = parser ? parser->tool_calls() : 0;
   const auto& u = res.usage;
   const std::string looked_up = res.lookup_rounds ? " (" + std::to_string(res.lookup_rounds) + " lookup rounds, " +

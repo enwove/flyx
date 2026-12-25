@@ -1,20 +1,22 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the float64 reference backend refuses at open of an MLP or attention block, as the CUDA backend refuses it
-// (backends/cuda/loader/bind.cpp mlp(); regions/plan.cpp supported() for the MLP beside an MoE block's experts and
-// for an attention block's adapters), so that the reference never runs a file the engine turns away: adapters (ABI
-// 43) on any MLP but a plain one (SwiGLU added as it is) and on an attention block with a norm after o, and a layer
-// scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
-// MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
-// own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel); and NemoChonk's modes and fields: blocks built zeroed of the kinds they extend
-// open (one_block.h ExtendedKinds), and each mode is held to its rules: a wide residual of HC READ and WRITE opens,
-// and each rule broken alone is refused in backends/common/abi_checks.h's words (one_block.h WideResidual,
-// hc_rule_cases);
-// the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
-// broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases);
-// latent_experts.h's (NemoChonk's squared-ReLU MLP and latent experts, the bias on the logits, FLYX_ACT_F32), each
-// refused alone in those words; and an MTP layer over an MoE without hyper-connections, its experts routed from the
-// layer's side rows or not, each of its rules refused alone in those words (one_block.h mtp_cases).
+// What the float64 reference backend opens and refuses at open of an MLP or attention block, matching the CUDA backend
+// (backends/cuda/loader/bind.cpp attention()/mlp(); regions/plan.cpp supported() for the MLP beside an MoE block's
+// experts and for an attention block's adapters), so that the reference never runs a file the engine turns away:
+// adapters (ABI 43, ABI 143) are allowed on SwiGLU MLPs (with or without a norm after down) and on attention blocks
+// (including with a norm after o, separate gate_lora, and interleaved RoPE), while refused on an MLP with another
+// activation, an out scale, a per-layer stage, body_only, or beside an MoE block's experts; gate_lora is refused
+// without FLYX_GATE_SEPARATE; body_only is refused with a norm after o; and a layer scalar or per-layer stage is
+// refused without the norm after down.  Each descriptor is made here: one block in float32, an MLP of 64 over 96 or an
+// attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its own), an adapter of rank 4
+// on each of its linears where asked.  And what it reports of a model of several blocks once open (BesideExpertsModel);
+// and NemoChonk's modes and fields: blocks built zeroed of the kinds they extend open (one_block.h ExtendedKinds), and
+// each mode is held to its rules: a wide residual of HC READ and WRITE opens, and each rule broken alone is refused in
+// backends/common/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases); the gated delta product (one_block.h
+// GatedDeltaProduct): what opens, its state's width, and each of its rules broken alone, refused in those words; DSA's,
+// each rule in those words (one_block.h dsa_cases); latent_experts.h's (NemoChonk's squared-ReLU MLP and latent
+// experts, the bias on the logits, FLYX_ACT_F32), each refused alone in those words; and an MTP layer over an MoE
+// without hyper-connections, its experts routed from the layer's side rows or not, each of its rules refused alone in
+// those words (one_block.h mtp_cases).
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -62,15 +64,29 @@ struct MlpModel : OneBlock {
   }
 };
 
-// adapters: one on q, k, v and o; post_norm: a norm after o (Gemma's).
+// adapters: one on q, k, v and o; post_norm: a norm after o (Gemma's / Muse Glimmer's); separate_gate / gate_lora /
+// interleaved / rot_dim: Muse Glimmer's separate gate weight, gate_lora, and interleaved RoPE (including NoPE rot_dim 0).
 struct AttnModel : OneBlock {
-  AttnModel(bool adapters, bool post_norm) {
+  AttnModel(bool adapters, bool post_norm, int gate = FLYX_GATE_NONE, bool with_gate_lora = false,
+            int rope_kind = FLYX_ROPE_PLAIN, int rot_dim = kHead, bool body_only = false) {
     block = make_attn();
     flyx_attn_block& a = block.attn;
+    a.gate = gate;
+    a.rope_kind = rope_kind;
+    a.rot_dim = rot_dim;
+    a.body_only = body_only;
+    if (gate == FLYX_GATE_SEPARATE) {
+      a.gate_w = tensor(2 * kHead, kHidden);
+    } else if (gate != FLYX_GATE_NONE) {
+      a.q = tensor(4 * kHead, kHidden);
+      a.lora_gate = gate;
+    }
     if (adapters) {
-      const int in[4] = {kHidden, kHidden, kHidden, 2 * kHead}, out[4] = {2 * kHead, kHead, kHead, kHidden};
+      const int q_out = (gate == FLYX_GATE_AFTER_Q || gate == FLYX_GATE_PER_HEAD) ? 4 * kHead : 2 * kHead;
+      const int in[4] = {kHidden, kHidden, kHidden, 2 * kHead}, out[4] = {q_out, kHead, kHead, kHidden};
       for (int j = 0; j < 4; ++j) a.lora[j] = adapter(in[j], out[j]);
     }
+    if (with_gate_lora) a.gate_lora = adapter(kHidden, 2 * kHead);
     a.has_post_norm = post_norm;
     if (post_norm) a.post_norm = norm();
     states.push_back(kv_state());
@@ -121,7 +137,7 @@ struct BesideExpertsModel : OneBlock {
     b.head.w = tensor(kVocab, kHidden);
     return b;
   }
-  BesideExpertsModel() {
+  explicit BesideExpertsModel(bool adapt_beside = false) {
     blocks.resize(kBlocks);
     blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
     blocks[kEmbed].embed.hidden = kHidden;
@@ -129,6 +145,12 @@ struct BesideExpertsModel : OneBlock {
     blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
     blocks[kAttn] = attention(false);
     blocks[kMlp] = mlp();
+    if (adapt_beside) {
+      auto& bf = blocks[kMlp].mlp;
+      bf.act = FLYX_MOE_SWIGLU;
+      const int in[3] = {kHidden, kHidden, kInter}, out[3] = {kInter, kInter, kHidden};
+      for (int j = 0; j < 3; ++j) bf.lora[j] = adapter(in[j], out[j]);
+    }
     blocks[kMoe].kind = FLYX_BLOCK_MOE;
     flyx_moe_block& e = blocks[kMoe].moe;  // what open reads of it
     e.hidden = kHidden;
@@ -218,14 +240,16 @@ int main() {
       check(got == c.refusal, std::string(c.what) + (got.empty() ? ": opens" : ": refused (" + got + ")"));
     }
   };
-  const std::string adapters = "adapters on an MLP block of another activation, a post-norm or an out scale";
+  const std::string adapters =
+      "adapters on an MLP block of another activation, an out scale, a per-layer stage or a body";
   const Case<MlpModel> mlps[] = {
       {"a SwiGLU MLP with adapters (Qwen's, Llama's)", MlpModel(FLYX_MOE_SWIGLU, true), ""},
       {"Gemma's MLP (GELU, normed after down, a layer scalar) without adapters",
        MlpModel(FLYX_MOE_GELU_TANH, false, true, true), ""},
       {"a GELU MLP with adapters", MlpModel(FLYX_MOE_GELU_TANH, true), adapters},
-      {"a SwiGLU MLP normed after down with adapters (as the MLP beside an MoE block's experts)",
-       MlpModel(FLYX_MOE_SWIGLU, true, true), adapters},
+      {"a SwiGLU MLP normed after down with adapters (Muse Glimmer's)", MlpModel(FLYX_MOE_SWIGLU, true, true), ""},
+      {"a SwiGLU MLP normed after down with an out scale and adapters", MlpModel(FLYX_MOE_SWIGLU, true, true, true),
+       adapters},
       {"Gemma's MLP with adapters", MlpModel(FLYX_MOE_GELU_TANH, true, true, true), adapters},
       {"a layer scalar without the norm after down", MlpModel(FLYX_MOE_GELU_TANH, false, false, true),
        "an MLP block's layer scalar or per-layer stage without its norm after down"},
@@ -234,12 +258,27 @@ int main() {
   const Case<AttnModel> attns[] = {
       {"an attention block with adapters (Qwen's, Llama's)", AttnModel(true, false), ""},
       {"an attention block normed after o (Gemma's) without adapters", AttnModel(false, true), ""},
-      {"an attention block normed after o with adapters", AttnModel(true, true),
-       "adapters on an attention block with a norm after o"},
+      {"an attention block normed after o with adapters (Muse Glimmer's)", AttnModel(true, true), ""},
+      {"an attention body (body_only) normed after o", AttnModel(false, true, FLYX_GATE_NONE, false, FLYX_ROPE_PLAIN, kHead, true),
+       "an attention body (body_only) with a norm after o"},
+      {"separate gate + gate_lora + interleaved RoPE (sliding)",
+       AttnModel(true, true, FLYX_GATE_SEPARATE, true, FLYX_ROPE_INTERLEAVED, kHead), ""},
+      {"separate gate + gate_lora-only + interleaved RoPE (global NoPE rot_dim=0)",
+       AttnModel(false, true, FLYX_GATE_SEPARATE, true, FLYX_ROPE_INTERLEAVED, 0), ""},
+      {"gate_lora on ungated attention", AttnModel(false, false, FLYX_GATE_NONE, true),
+       "gate_lora requires FLYX_GATE_SEPARATE"},
+      {"gate_lora on fused-gate attention", AttnModel(false, false, FLYX_GATE_AFTER_Q, true),
+       "gate_lora requires FLYX_GATE_SEPARATE"},
   };
   run(attns);
+  {  // BesideExpertsModel with adapters on its beside-MLP: refused (MoE beside-MLP runs without adapters).
+    const BesideExpertsModel adapted_beside(/*adapt_beside=*/true);
+    const std::string why = refusal(adapted_beside);
+    check(why.find("MLP beside its experts") != std::string::npos,
+          "an MoE block's beside-MLP with adapters: refused (" + why + ")");
+  }
   {  // Per-linear variable ranks and scales within one block (Design A): accepted when finite and non-negative,
-     // refused on negative rank or non-finite scale.
+     // refused on negative rank or non-finite scale (including separate gate_lora and interleaved RoPE).
     struct MixedLoraAttn : OneBlock {
       MixedLoraAttn(int r_q, float s_q, int r_v, float s_v, int r_o, float s_o) {
         block = make_attn();
@@ -250,6 +289,30 @@ int main() {
         };
         a.lora[FLYX_LIN_Q] = mk(kHidden, 2 * kHead, r_q, s_q);
         a.lora[FLYX_LIN_K] = {-1, -1, 0, 0.f};
+        a.lora[FLYX_LIN_V] = mk(kHidden, kHead, r_v, s_v);
+        a.lora[FLYX_LIN_O] = mk(2 * kHead, kHidden, r_o, s_o);
+        states.push_back(kv_state());
+        done();
+      }
+    };
+    struct MixedLoraSepGateAttn : OneBlock {
+      MixedLoraSepGateAttn(int r_q, float s_q, int r_g, float s_g, int r_k, float s_k, int r_v, float s_v, int r_o,
+                           float s_o) {
+        block = make_attn();
+        auto& a = block.attn;
+        a.gate = FLYX_GATE_SEPARATE;
+        a.gate_w = tensor(2 * kHead, kHidden);
+        a.rope_kind = FLYX_ROPE_INTERLEAVED;
+        a.rot_dim = kHead;
+        a.has_post_norm = 1;
+        a.post_norm = norm();
+        auto mk = [&](int in, int out, int r, float s) -> flyx_lora {
+          if (r <= 0) return {-1, -1, r, s};
+          return {tensor(r, in), tensor(out, r), r, s};
+        };
+        a.lora[FLYX_LIN_Q] = mk(kHidden, 2 * kHead, r_q, s_q);
+        a.gate_lora = mk(kHidden, 2 * kHead, r_g, s_g);
+        a.lora[FLYX_LIN_K] = mk(kHidden, kHead, r_k, s_k);
         a.lora[FLYX_LIN_V] = mk(kHidden, kHead, r_v, s_v);
         a.lora[FLYX_LIN_O] = mk(2 * kHead, kHidden, r_o, s_o);
         states.push_back(kv_state());
@@ -279,6 +342,12 @@ int main() {
     };
     const MixedLoraAttn ok_attn(3, 2.0f, 8, 0.5f, 5, 1.5f);
     check(refusal(ok_attn).empty(), "cpu_ref opens attention block with mixed per-linear ranks and scales");
+    const MixedLoraSepGateAttn ok_sep(3, 2.0f, 5, 1.5f, 0, 0.f, 8, 0.5f, 6, 1.25f);
+    check(refusal(ok_sep).empty(),
+          "cpu_ref opens separate-gate interleaved-RoPE attention with mixed per-linear ranks/scales and gate_lora");
+    const MixedLoraSepGateAttn ok_sep_k_only(0, 0.f, 4, 2.0f, 7, 1.0f, 0, 0.f, 0, 0.f);
+    check(refusal(ok_sep_k_only).empty(),
+          "cpu_ref opens separate-gate interleaved-RoPE attention with rank-0 q, non-zero k and gate_lora");
     const MixedLoraMlp ok_mlp(0, 0.f, 6, 1.25f, 16, 0.75f);
     check(refusal(ok_mlp).empty(), "cpu_ref opens MLP block with rank-0 gate and mixed up/down ranks and scales");
     const MixedLoraAttn neg_rank(-1, 1.0f, 4, 1.0f, 0, 0.f);

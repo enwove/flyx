@@ -131,6 +131,11 @@ class Inkling2 final : public Model {
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
+  int target_layers() const override { return static_cast<int>(visits_.size()); }
+  interfaces::LayerBlocks layer_blocks(int layer) const override {
+    if (layer < 0 || static_cast<size_t>(layer) >= visits_.size()) return {};
+    return {visits_[static_cast<size_t>(layer)].attn, visits_[static_cast<size_t>(layer)].moe};
+  }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                        const interfaces::ManifestGenOptions& opts = {}) const override;
 

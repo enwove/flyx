@@ -394,6 +394,13 @@ void rel_accept(SharedRows& sr) {
                kept ? s->draft_margin : nullptr, q.width()};
   }
   accept_seqs(seqs.data(), int(seqs.size()), bp.v.L.st);
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& q = bp.seq[i];
+    if (!q.want_logprobs) continue;
+    flyx_seq* s = q.s;
+    gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev, s->lp_ring_host_dev,
+                             FLYX_MAX_WIDE_ROWS, false, bp.v.L.st);
+  }
 }
 
 // The sequences' commits in one launch (shortconv_fold_seqs for the sequences that drafted: a plain round wrote its

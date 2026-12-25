@@ -64,6 +64,8 @@ struct JobEvent {
   // kError because the server stopped serving (the model unloaded or switched, a shutdown) or the request waited in
   // the queue past its limit: one to send again, neither the request's fault nor a failure of the server.
   bool unavailable = false;
+  // Per-token logprobs belonging to this kContent event (empty when logprobs disabled).
+  std::vector<TokenLogprobEntry> logprobs;
 };
 
 class Scheduler;
@@ -135,6 +137,9 @@ struct SchedulerOptions {
   int queue_timeout_ms = 600000;
   // Every request decoded, with its record (status: stop, length, tool_calls or cancelled), on the scheduler thread.
   std::function<void(const RequestRecord&)> on_finished;
+  // Invoked once on the scheduler thread when device_failure_ latches (fatal device error or persistent OOM after
+  // reclaim), after the triggering job's terminal error event has been pushed and outside Scheduler::mu_.
+  std::function<void(const std::string&)> on_device_failure;
   int idle_unload_ms = 0;            // free the sessions after this long idle; 0 = never
   int keep_alive_ms = 0;             // unload the model after this long idle; 0 = never
   int verbose = 0;
@@ -160,11 +165,15 @@ class Scheduler {
   int count_text_tokens(const std::string& text) const { return static_cast<int>(tok_.encode(text).size()); }
   // The immutable target header used for HTTP tokenization, also available while idle-unloaded.
   const nlohmann::json& model_header() const { return file_.header(); }
+  // Immutable tokenizer (valid even while idle-unloaded), used by HTTP handlers to decode token bytes for logprobs.
+  const Tokenizer& tokenizer() const { return tok_; }
   // The chat template's output language ("none" when the file has no usable template).
   const char* chat_format() const { return chat_.format(); }
   // The loaded engine, or nullptr while unloaded.  For start-up reports only:
   // the scheduler thread owns it.
   Engine* engine() const { return engine_.get(); }
+  // The startup LoRA path configured for this scheduler (empty if none; immutable after construction).
+  const std::string& lora_file() const { return eo_.lora_file; }
   // Thread-safe check of whether the engine is currently loaded.
   bool is_loaded() const {
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
@@ -226,11 +235,13 @@ class Scheduler {
   // cancels pre-warming, and latches `device_failure_` once consecutive OOMs persist after reclaim.
   std::string handle_oom(Session* failed_session, uint64_t started_oom_epoch, const std::string& err);
   // The last events, the log line and the record of a request that ended.
+  std::string latch_device_failure(const std::string& reason);
+  void notify_device_failure();
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
   void failed(Running& r, const std::string& msg) { failed(r, JobEvent{JobEvent::kError, msg, {}, {}, 0}); }
   // A reply's pieces as the job's events.
-  static void forward(Job& job, std::vector<OutputEvent> events);
+  static void forward(Job& job, std::vector<OutputEvent> events, ContentLogprobAligner* aligner = nullptr);
   void cancel(Job* job);
   void cancel_all_locked(bool closing = false);  // mu_ held: marks all queued and running jobs cancelled and cancels running sessions
   bool load(std::string* err);  // scheduler thread (or the constructor)
@@ -294,6 +305,7 @@ class Scheduler {
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on
+  bool device_failure_notified_ = false;  // scheduler thread only: fires opt_.on_device_failure at most once
   int consecutive_oom_ = 0;     // scheduler thread only: reset on clean completion; >= 2 latches device_failure_
   uint64_t oom_reclaim_epoch_ = 0;  // scheduler thread only: bumped on each new reclaim cycle
   double admitted_at_ = 0;

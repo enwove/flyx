@@ -50,6 +50,79 @@ bool ready(Engine& e, const Session& s, const Request& rq, RenderedChat* rc, Pre
   return render_request(e.chat(), e.tokenizer(), rq, rc, err) && prepare_request(e, s, rq, *rc, p, err);
 }
 
+void check_logprobs_validation(Engine& e, Session& s) {
+  const std::string want_relaxed = "logprobs cannot be combined with accept_min_p or accept_typical";
+  auto check_prepare_refused = [&](const Request& rq, const std::string& want_err, const char* label) {
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string err;
+    const bool ok = ready(e, s, rq, &rc, &p, &err);
+    check(!ok && p.invalid && err == want_err, std::string(label) + " (err=" + err + ")");
+  };
+
+  Request base;
+  base.chat = false;
+  base.tokens = {5, 6, 7, 8};
+
+  Request top_without = base;
+  top_without.gen.top_logprobs = 5;
+  check_prepare_refused(top_without, "top_logprobs requires logprobs=true",
+                        "prepare_request rejects top_logprobs without logprobs");
+
+  Request with_min_p = base;
+  with_min_p.gen.logprobs = true;
+  with_min_p.gen.sampling.accept_min_p = 0.2f;
+  check_prepare_refused(with_min_p, want_relaxed, "prepare_request rejects logprobs with accept_min_p > 0");
+
+  Request with_typical = base;
+  with_typical.gen.logprobs = true;
+  with_typical.gen.sampling.accept_typical = 0.2f;
+  check_prepare_refused(with_typical, want_relaxed, "prepare_request rejects logprobs with accept_typical > 0");
+
+  // prefill_only ignores logprobs and relaxed acceptance; exact acceptance (0) allows logprobs.
+  {
+    Request prefill_only = with_min_p;
+    prefill_only.gen.prefill_only = true;
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string err;
+    check(ready(e, s, prefill_only, &rc, &p, &err),
+          "prepare_request allows prefill_only even with logprobs + accept_min_p: " + err);
+  }
+  {
+    Request exact = base;
+    exact.gen.logprobs = true;
+    exact.gen.top_logprobs = 3;
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string err;
+    check(ready(e, s, exact, &rc, &p, &err),
+          "prepare_request allows logprobs with exact acceptance (0): " + err);
+  }
+
+  // Direct generate() callers (bypassing prepare_request) get the identical refusal in Generation::start.
+  auto check_generate_refused = [&](const GenerateRequest& g, const std::string& want_err, const char* label) {
+    GenerateResult res;
+    std::string err;
+    const int rc = generate(s, g, TextSink(), &res, &err);
+    check(rc != 0 && err == want_err, std::string(label) + " (err=" + err + ")");
+  };
+
+  GenerateRequest g_base;
+  g_base.prompt = {5, 6, 7, 8};
+  g_base.max_new_tokens = 2;
+
+  GenerateRequest g_min_p = g_base;
+  g_min_p.logprobs = true;
+  g_min_p.sampling.accept_min_p = 0.2f;
+  check_generate_refused(g_min_p, want_relaxed, "generate rejects logprobs with accept_min_p > 0");
+
+  GenerateRequest g_typical = g_base;
+  g_typical.logprobs = true;
+  g_typical.sampling.accept_typical = 0.2f;
+  check_generate_refused(g_typical, want_relaxed, "generate rejects logprobs with accept_typical > 0");
+}
+
 // A tokenizer whose post-processor puts <s> before a text (MiniCPM5's; the tiny Llama's): a raw prompt is fed after
 // it, as transformers feeds it, and text that continues what the session has shown (the client never saw the <s>)
 // keeps the session's tokens.
@@ -892,6 +965,7 @@ int main(int argc, char** argv) {
   Request empty;
   empty.chat = false;
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
+  check_logprobs_validation(e, s);
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
   if (argc > 4) harmony_budget(argv[4]);

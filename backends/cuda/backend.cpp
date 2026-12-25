@@ -2537,6 +2537,8 @@ const flyx_backend_api kApi = {
     expert_cache_moves,
     expert_cache_stats,
     expert_cache_layers,
+    read_logprobs,        // ABI 145: runtime/runner.cpp
+    score_head,           // ABI 145: runtime/runner.cpp
     batch_rows,
 };
 

@@ -68,7 +68,8 @@ bool runs_adapter(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if ((b.kind == FLYX_BLOCK_ATTN && any(b.attn.lora)) || (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (any(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+        (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
         (b.kind == FLYX_BLOCK_MLP && any(b.mlp.lora)) || (b.kind == FLYX_BLOCK_MOE && any(b.moe.lora)) ||
         (b.kind == FLYX_BLOCK_HEAD && b.head.lora.rank > 0))
       return true;
@@ -204,6 +205,11 @@ class Decoder final : public Model {
     return p;
   }
   const interfaces::ModuleNode* model_tree() const override;
+  int target_layers() const override { return static_cast<int>(layer_blocks_.size()); }
+  interfaces::LayerBlocks layer_blocks(int layer) const override {
+    if (layer < 0 || static_cast<size_t>(layer) >= layer_blocks_.size()) return {};
+    return layer_blocks_[static_cast<size_t>(layer)];
+  }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                        const interfaces::ManifestGenOptions& opts = {}) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
@@ -236,6 +242,7 @@ class Decoder final : public Model {
   double eps_ = 0;
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
   std::vector<flyx_node> trunk_;
+  std::vector<interfaces::LayerBlocks> layer_blocks_;
   drafters::DrafterRegistry drafters_reg_;
   bool tree_route_ = false;
   Qwen4Trunk tree_trunk_;
@@ -750,6 +757,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 
   const int hc_expand = hc_ ? hc_block(FLYX_HC_EXPAND, "", rank_, eps_) : -1;
   std::vector<LayerBlocks> layers(static_cast<size_t>(n));
+  layer_blocks_.assign(static_cast<size_t>(n), {});
   for (int i = 0; i < n; ++i) {
     const auto p = "blk." + std::to_string(i) + ".";
     LayerBlocks& L = layers[size_t(i)];
@@ -768,6 +776,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     }
     L.ffn = ffn_block(p, meta_, eps_);
     if (hc_) L.hc_ffn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
+    layer_blocks_[size_t(i)] = {L.mixer, L.ffn};
   }
   // The head's input: the streams' collapse (its norm the collapse's), or the residual normed by output_norm.
   const int output_hc = hc_ ? hc_block(FLYX_HC_COLLAPSE, "output_hc_", rank_, eps_) : -1;

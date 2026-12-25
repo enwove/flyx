@@ -40,12 +40,15 @@
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
 #include "core/ascii.h"
+#include "core/exec/activations.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
+#include "core/exec/score.h"
 #include "core/exec/telemetry.h"
 #include "core/hub/hub.h"
 #include "core/modelfile/modelfile.h"
+#include "core/modelfile/safetensors_write.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/residency_solver.h"
@@ -75,7 +78,13 @@ struct Args {
   std::vector<std::string> images;   // run --image FILE (repeatable)
   std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
   std::vector<std::string> command;  // the command line, for a prompt set's record
-  std::string out_file;       // solve-plan --out FILE
+  std::string out_file;       // solve-plan --out FILE, capture -o FILE
+  std::string cap_tokens, cap_messages, cap_tools;
+  std::string cap_layers, cap_projections, cap_sides, cap_positions;
+  bool cap_prompt_given = false, cap_no_prefix_reuse = false;
+  std::string score_continuation, score_cont_tokens;
+  bool score_cont_given = false;
+  int score_top_logprobs = 0;
   int solve_rows = 32768;     // solve-plan --rows N
   int solve_max_sub_rows = 0; // solve-plan --max-sub-rows N
   int solve_pass_rows = 0;    // solve-plan --solve-pass-rows N (optional single-shape filter)
@@ -94,7 +103,14 @@ constexpr int kPromptSetMaxNew = 512;
 // no command or model, to stderr with status 2.
 [[noreturn]] void usage(bool asked = false) {
   std::fprintf(asked ? stdout : stderr,
-               "usage: flyx {run|chat|bench|tokenize|template} MODEL [options]\n"
+               "usage: flyx {run|chat|bench|capture|score|tokenize|template} MODEL [options]\n"
+               "       flyx capture MODEL [--lora DIR] (-p TEXT | --prompt-file F | --tokens 1,2,3 |\n"
+               "                          --messages FILE [--tools FILE]) --layers 0,3\n"
+               "                          --projections gdn.out,attn.o,mlp.down [--sides in,out]\n"
+               "                          [--positions -1] [--no-prefix-reuse] -o OUT.safetensors\n"
+               "       flyx score MODEL [--lora DIR] (-p TEXT | -f FILE | --prompt-file F | --tokens 1,2,3 |\n"
+               "                        --messages FILE [--tools FILE]) (--continuation TEXT |\n"
+               "                        --continuation-tokens 1,2,3) [--top-logprobs K] [--no-prefix-reuse] [--json]\n"
                "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"
                "                       Preview a fresh prefill with the runtime planner and export its JSON plan.\n"
                "                       Optional constraints: --max-sub-rows N, --solve-order lbl|pbp,\n"
@@ -162,7 +178,8 @@ Args parse(int argc, char** argv) {
   if (argc >= 2 && (asks_help(argv[1]) || std::strcmp(argv[1], "help") == 0)) usage(true);
   if (argc < 2) usage();
   a.cmd = argv[1];
-  static const char* const kCommands[] = {"run", "chat", "bench", "tokenize", "template", "solve-plan"};
+  static const char* const kCommands[] = {"run", "chat", "bench", "capture", "score", "tokenize", "template",
+                                          "solve-plan"};
   if (std::none_of(std::begin(kCommands), std::end(kCommands), [&](const char* c) { return a.cmd == c; }))
     bad_usage("unknown command '" + a.cmd + "'");
   if (argc < 3) bad_usage(a.cmd + " needs a model: a .gguf or .flyx file, or a Hugging Face name");
@@ -178,20 +195,41 @@ Args parse(int argc, char** argv) {
       return argv[++i];
     };
     if (asks_help(s)) usage(true);
-    if (s == "-p") a.prompt = next();
-    else if (s == "-f") {
+    if (s == "-p") {
+      a.prompt = next();
+      a.cap_prompt_given = true;
+    } else if (s == "-f" || ((a.cmd == "capture" || a.cmd == "score") && s == "--prompt-file")) {
       const std::string path = next();
       a.read_files.push_back(path);
       if (!apps::read_text_file(path, &a.prompt))
         std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
+      a.cap_prompt_given = true;
     } else if (s == "--chat") a.chat = true;
     else if (s == "--image") a.images.push_back(next());
     else if (s == "--no-think") no_think = true;
     else if (s == "--chat-template-kwargs") {
-      if (a.cmd != "run" && a.cmd != "chat" && a.cmd != "template")
-        bad_usage("--chat-template-kwargs applies to run, chat and template");
+      if (a.cmd != "run" && a.cmd != "chat" && a.cmd != "template" && a.cmd != "capture" && a.cmd != "score")
+        bad_usage("--chat-template-kwargs applies to run, chat, capture, score and template");
       chat_defaults = apps::chat_template_kwargs_flag(next());
-    }
+    } else if ((a.cmd == "capture" || a.cmd == "score") && s == "--tokens") a.cap_tokens = next();
+    else if ((a.cmd == "capture" || a.cmd == "score") && s == "--messages") {
+      a.cap_messages = next();
+      a.read_files.push_back(a.cap_messages);
+    } else if ((a.cmd == "capture" || a.cmd == "score") && s == "--tools") {
+      a.cap_tools = next();
+      a.read_files.push_back(a.cap_tools);
+    } else if ((a.cmd == "capture" || a.cmd == "score") && s == "--no-prefix-reuse") a.cap_no_prefix_reuse = true;
+    else if (a.cmd == "score" && s == "--continuation") {
+      a.score_continuation = next();
+      a.score_cont_given = true;
+    } else if (a.cmd == "score" && s == "--continuation-tokens") a.score_cont_tokens = next();
+    else if (a.cmd == "score" && s == "--top-logprobs")
+      a.score_top_logprobs = apps::whole_flag("--top-logprobs", next(), 0, FLYX_MAX_TOP_LOGPROBS);
+    else if (a.cmd == "capture" && s == "--layers") a.cap_layers = next();
+    else if (a.cmd == "capture" && s == "--projections") a.cap_projections = next();
+    else if (a.cmd == "capture" && s == "--sides") a.cap_sides = next();
+    else if (a.cmd == "capture" && s == "--positions") a.cap_positions = next();
+    else if (a.cmd == "capture" && (s == "-o" || s == "--out")) a.out_file = next();
     else if (s == "-n") a.n = apps::whole_flag("-n", next(), 0, INT_MAX), a.n_given = true;
     else if (s == "--ignore-eos") a.ignore_eos = true;
     else if (s == "--sampling-profile" && a.cmd == "chat")
@@ -235,6 +273,21 @@ Args parse(int argc, char** argv) {
   if (a.cmd == "template" && a.extra.empty()) bad_usage("template needs a MESSAGES.json path after the model");
   if (a.cmd == "run" && a.prompt.empty() && !a.chat && a.images.empty())
     bad_usage("run needs a prompt: -p TEXT or -f FILE (with --chat, an empty one is a user message)");
+  if (a.cmd == "capture") {
+    const int n_in = int(a.cap_prompt_given) + int(!a.cap_tokens.empty()) + int(!a.cap_messages.empty());
+    if (n_in != 1) bad_usage("capture needs exactly one of -p/--prompt-file/-f, --tokens, or --messages");
+    if (!a.cap_tools.empty() && a.cap_messages.empty()) bad_usage("capture: --tools requires --messages");
+    if (a.cap_layers.empty()) bad_usage("capture requires --layers (e.g. --layers 0,3)");
+    if (a.cap_projections.empty()) bad_usage("capture requires --projections (e.g. --projections gdn.out,attn.o,mlp.down)");
+    if (a.out_file.empty()) bad_usage("capture requires -o FILE.safetensors");
+  }
+  if (a.cmd == "score") {
+    const int n_in = int(a.cap_prompt_given) + int(!a.cap_tokens.empty()) + int(!a.cap_messages.empty());
+    if (n_in != 1) bad_usage("score needs exactly one of -p/--prompt-file/-f, --tokens, or --messages");
+    if (!a.cap_tools.empty() && a.cap_messages.empty()) bad_usage("score: --tools requires --messages");
+    const int n_cont = int(a.score_cont_given) + int(!a.score_cont_tokens.empty());
+    if (n_cont != 1) bad_usage("score needs exactly one of --continuation or --continuation-tokens");
+  }
   return a;
 }
 
@@ -1027,6 +1080,361 @@ int cmd_bench(const Args& a) {
   return 0;
 }
 
+int cmd_capture(const Args& a) {
+  auto split_csv = [](const std::string& csv) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+      const size_t comma = csv.find(',', pos);
+      const size_t end = comma == std::string::npos ? csv.size() : comma;
+      std::string item = csv.substr(pos, end - pos);
+      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+      if (!item.empty()) out.push_back(std::move(item));
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    return out;
+  };
+  auto parse_i32 = [](const std::string& s, int32_t* out) {
+    long long v = 0;
+    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
+    *out = static_cast<int32_t>(v);
+    return true;
+  };
+
+  std::vector<int32_t> layers;
+  for (const std::string& tok : split_csv(a.cap_layers)) {
+    const size_t dash = tok.find('-', 1);
+    if (dash != std::string::npos) {
+      int32_t lo = 0, hi = 0;
+      if (!parse_i32(tok.substr(0, dash), &lo) || !parse_i32(tok.substr(dash + 1), &hi) || lo < 0 || hi < lo ||
+          (int64_t(hi) - int64_t(lo)) >= 4096) {
+        std::fprintf(stderr, "error: invalid --layers range '%s'\n", tok.c_str());
+        return 2;
+      }
+      for (int64_t l = lo; l <= hi; ++l) layers.push_back(static_cast<int32_t>(l));
+    } else {
+      int32_t l = 0;
+      if (!parse_i32(tok, &l)) {
+        std::fprintf(stderr, "error: invalid --layers entry '%s'\n", tok.c_str());
+        return 2;
+      }
+      layers.push_back(l);
+    }
+    if (layers.size() > kMaxCaptureHooks) {
+      std::fprintf(stderr, "error: --layers exceeds maximum count of %zu\n", kMaxCaptureHooks);
+      return 2;
+    }
+  }
+  const std::vector<std::string> projs = split_csv(a.cap_projections);
+  if (layers.empty() || projs.empty()) {
+    std::fprintf(stderr, "error: --layers and --projections must be non-empty\n");
+    return 2;
+  }
+
+  bool want_in = true, want_out = true;
+  if (!a.cap_sides.empty()) {
+    want_in = false;
+    want_out = false;
+    const std::vector<std::string> sides = split_csv(a.cap_sides);
+    if (sides.empty()) {
+      std::fprintf(stderr, "error: --sides must be non-empty\n");
+      return 2;
+    }
+    for (const std::string& s : sides) {
+      if (s == "in" || s == "input") want_in = true;
+      else if (s == "out" || s == "output") want_out = true;
+      else {
+        std::fprintf(stderr, "error: unknown --sides entry '%s' (expected in/input/out/output)\n", s.c_str());
+        return 2;
+      }
+    }
+  }
+
+  ActivationCaptureSpec spec;
+  spec.no_prefix_reuse = a.cap_no_prefix_reuse;
+  for (int32_t layer : layers) {
+    for (const std::string& proj : projs) {
+      spec.hooks.push_back({layer, proj, want_in, want_out, true});
+    }
+  }
+  if (!a.cap_positions.empty()) {
+    const std::vector<std::string> pts = split_csv(a.cap_positions);
+    if (pts.empty()) {
+      std::fprintf(stderr, "error: --positions must be non-empty\n");
+      return 2;
+    }
+    for (const std::string& p : pts) {
+      int32_t v = 0;
+      if (!parse_i32(p, &v)) {
+        std::fprintf(stderr, "error: invalid --positions entry '%s'\n", p.c_str());
+        return 2;
+      }
+      spec.positions.push_back(v);
+    }
+  }
+
+  Request rq;
+  rq.split_output = false;
+  rq.prefix_reuse = !a.cap_no_prefix_reuse;
+  rq.chat_options = a.chat_options;
+  rq.gen.prefill_only = true;
+  rq.gen.max_new_tokens = 0;
+
+  std::string err;
+  if (!a.cap_tokens.empty()) {
+    rq.chat = false;
+    for (const std::string& t : split_csv(a.cap_tokens)) {
+      int32_t id = 0;
+      if (!parse_i32(t, &id) || id < 0) {
+        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
+        return 2;
+      }
+      rq.tokens.push_back(id);
+    }
+    if (rq.tokens.empty()) {
+      std::fprintf(stderr, "error: --tokens must be non-empty\n");
+      return 2;
+    }
+  } else if (!a.cap_messages.empty()) {
+    rq.chat = true;
+    std::ifstream mf(os::to_path(a.cap_messages));
+    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
+    const ojson jm = ojson::parse(mf, nullptr, false);
+    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
+      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
+    }
+    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (!a.cap_tools.empty()) {
+      std::ifstream tf(os::to_path(a.cap_tools));
+      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
+      const ojson jt = ojson::parse(tf, nullptr, false);
+      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
+        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
+      }
+    }
+  } else {
+    rq.chat = a.chat;
+    if (a.chat) rq.messages = {msg("user", a.prompt)};
+    else rq.text = a.prompt;
+  }
+  rq.capture = std::move(spec);
+
+  auto e = load(a);
+  Session s(e.get());
+  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  PreparedRequest p = prepare(*e, s, rq, false);
+  p.gen.on_prefill = prefill_progress();
+  GenerateResult res;
+  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
+    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  }
+  if (!res.capture) return std::fprintf(stderr, "error: activation capture produced no result\n"), 1;
+
+  const ActivationCapturePlan& plan = *res.capture;
+  const std::vector<CapturedTensorView> views = plan.views();
+  std::vector<modelfile::SafetensorsF32Tensor> st_tensors;
+  st_tensors.reserve(views.size());
+  for (const CapturedTensorView& v : views) {
+    st_tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
+  }
+  std::map<std::string, std::string> meta;
+  meta["prompt_tokens"] = std::to_string(res.usage.prompt_tokens);
+  meta["reused_tokens"] = std::to_string(res.usage.reused_tokens);
+  meta["positions"] = ojson(plan.positions).dump();
+  meta["model"] = a.model;
+  meta["lora"] = a.engine.lora_file;
+  std::string bytes;
+  if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &bytes, &err)) {
+    return std::fprintf(stderr, "error: %s\n", err.empty() ? "failed to serialize safetensors" : err.c_str()), 1;
+  }
+
+  std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
+  ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  ofs.close();
+  if (!ofs) return std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str()), 1;
+  std::fprintf(stderr, "captured %zu tensors (%zu positions, %d prompt tokens, %d reused) -> %s\n",
+               views.size(), plan.positions.size(), res.usage.prompt_tokens, res.usage.reused_tokens,
+               a.out_file.c_str());
+  return 0;
+}
+
+int cmd_score(const Args& a) {
+  auto split_csv = [](const std::string& csv) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+      const size_t comma = csv.find(',', pos);
+      const size_t end = comma == std::string::npos ? csv.size() : comma;
+      std::string item = csv.substr(pos, end - pos);
+      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+      if (!item.empty()) out.push_back(std::move(item));
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    return out;
+  };
+  auto parse_i32 = [](const std::string& s, int32_t* out) {
+    long long v = 0;
+    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
+    *out = static_cast<int32_t>(v);
+    return true;
+  };
+
+  Request rq;
+  rq.split_output = false;
+  rq.prefix_reuse = !a.cap_no_prefix_reuse;
+  rq.chat_options = a.chat_options;
+  rq.gen.prefill_only = true;
+  rq.gen.max_new_tokens = 0;
+
+  std::string err;
+  if (!a.cap_tokens.empty()) {
+    rq.chat = false;
+    for (const std::string& t : split_csv(a.cap_tokens)) {
+      int32_t id = 0;
+      if (!parse_i32(t, &id) || id < 0) {
+        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
+        return 2;
+      }
+      rq.tokens.push_back(id);
+    }
+    if (rq.tokens.empty()) return std::fprintf(stderr, "error: --tokens must be non-empty\n"), 2;
+  } else if (!a.cap_messages.empty()) {
+    rq.chat = true;
+    std::ifstream mf(os::to_path(a.cap_messages));
+    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
+    const ojson jm = ojson::parse(mf, nullptr, false);
+    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
+      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
+    }
+    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (!a.cap_tools.empty()) {
+      std::ifstream tf(os::to_path(a.cap_tools));
+      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
+      const ojson jt = ojson::parse(tf, nullptr, false);
+      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
+        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
+      }
+    }
+  } else {
+    rq.chat = a.chat;
+    if (a.chat) rq.messages = {msg("user", a.prompt)};
+    else rq.text = a.prompt;
+  }
+
+  ScoreSpec spec;
+  spec.top_logprobs = a.score_top_logprobs;
+  spec.no_prefix_reuse = a.cap_no_prefix_reuse;
+  if (!a.score_cont_tokens.empty()) {
+    std::vector<int32_t> c;
+    for (const std::string& t : split_csv(a.score_cont_tokens)) {
+      int32_t id = 0;
+      if (!parse_i32(t, &id) || id < 0) {
+        std::fprintf(stderr, "error: invalid --continuation-tokens entry '%s'\n", t.c_str());
+        return 2;
+      }
+      c.push_back(id);
+    }
+    if (c.empty()) return std::fprintf(stderr, "error: --continuation-tokens must be non-empty\n"), 2;
+    spec.continuations.push_back(std::move(c));
+  } else {
+    if (a.score_continuation.empty()) return std::fprintf(stderr, "error: --continuation must be non-empty\n"), 2;
+    rq.score_text_continuations.push_back(a.score_continuation);
+  }
+  rq.score = std::move(spec);
+
+  auto e = load(a);
+  Session s(e.get());
+  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  PreparedRequest p = prepare(*e, s, rq, false);
+  p.gen.on_prefill = prefill_progress();
+  GenerateResult res;
+  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
+    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  }
+  if (!res.score || res.score->results.empty()) return std::fprintf(stderr, "error: score produced no result\n"), 1;
+
+  const ScoreResult& sr = *res.score;
+  const ScoreContinuationResult& cr = sr.results[0];
+  const Tokenizer& tok = e->tokenizer();
+
+  auto bytes_json = [](std::string_view raw) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (char c : raw) arr.push_back(static_cast<int>(static_cast<uint8_t>(c)));
+    return arr;
+  };
+  if (a.json) {
+    nlohmann::json toks = nlohmann::json::array();
+    for (const auto& entry : cr.tokens) {
+      const std::string_view raw = tok.token_bytes(entry.token_id);
+      nlohmann::json top = nlohmann::json::array();
+      for (int k = 0; k < entry.lp.n_top && k < FLYX_MAX_TOP_LOGPROBS; ++k) {
+        const std::string_view traw = tok.token_bytes(entry.lp.top_ids[k]);
+        top.push_back({{"id", entry.lp.top_ids[k]},
+                       {"token", std::string(traw)},
+                       {"bytes", bytes_json(traw)},
+                       {"logprob", static_cast<double>(entry.lp.top_logprobs[k])}});
+      }
+      toks.push_back({{"id", entry.token_id},
+                      {"token", std::string(raw)},
+                      {"bytes", bytes_json(raw)},
+                      {"logprob", static_cast<double>(entry.lp.logprob)},
+                      {"top_logprobs", std::move(top)}});
+    }
+    nlohmann::json out = {
+        {"model", a.model},
+        {"usage",
+         {{"prompt_tokens", sr.prompt_tokens},
+          {"cached_tokens", sr.cached_tokens},
+          {"scored_tokens", sr.scored_tokens}}},
+        {"sum_logprob", cr.sum_logprob},
+        {"mean_logprob", cr.mean_logprob},
+        {"tokens", std::move(toks)},
+    };
+    const std::string dumped = out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+    if (!a.json_file.empty()) {
+      std::ofstream ofs(os::to_path(a.json_file), std::ios::binary);
+      ofs << dumped;
+      if (!ofs) return std::fprintf(stderr, "error: cannot write %s\n", a.json_file.c_str()), 1;
+    } else {
+      print(dumped);
+    }
+    return 0;
+  }
+
+  std::printf("prompt_tokens=%d cached_tokens=%d scored_tokens=%d sum_logprob=%.6f mean_logprob=%.6f\n",
+              sr.prompt_tokens, sr.cached_tokens, sr.scored_tokens, cr.sum_logprob, cr.mean_logprob);
+  for (size_t i = 0; i < cr.tokens.size(); ++i) {
+    const auto& entry = cr.tokens[i];
+    const std::string tok_str(tok.token_bytes(entry.token_id));
+    std::printf("  [%zu] id=%d logprob=%.6f token=%s", i, entry.token_id, static_cast<double>(entry.lp.logprob),
+                nlohmann::json(tok_str).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+    if (entry.lp.n_top > 0) {
+      std::printf(" top=[");
+      for (int k = 0; k < entry.lp.n_top && k < FLYX_MAX_TOP_LOGPROBS; ++k) {
+        if (k) std::printf(", ");
+        std::printf("%d:%.4f", entry.lp.top_ids[k], static_cast<double>(entry.lp.top_logprobs[k]));
+      }
+      std::printf("]");
+    }
+    std::printf("\n");
+  }
+  return 0;
+}
+
 int cmd_tokenize(const Args& a) {
   ModelFile file;
   Tokenizer tok;
@@ -1212,7 +1620,8 @@ int run_command(int argc, char** argv) {
   if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
-    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench" || a.cmd == "solve-plan";
+    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench" || a.cmd == "capture" ||
+                        a.cmd == "score" || a.cmd == "solve-plan";
     EngineOptions files_only;
     files_only.speculative = false;
     files_only.vision = false;
@@ -1227,6 +1636,8 @@ int run_command(int argc, char** argv) {
   if (a.cmd == "run") return cmd_run(a);
   if (a.cmd == "chat") return cmd_chat(a);
   if (a.cmd == "bench") return cmd_bench(a);
+  if (a.cmd == "capture") return cmd_capture(a);
+  if (a.cmd == "score") return cmd_score(a);
   if (a.cmd == "tokenize") return cmd_tokenize(a);
   if (a.cmd == "template") return cmd_template(a);
   if (a.cmd == "solve-plan") return cmd_solve_plan(a);

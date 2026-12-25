@@ -275,38 +275,47 @@ bool gemm_staged_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, bf16* y16, int ldy, int M,
                       bool accumulate, const Launch& L);
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+// An adapter's stacked down-projection matrix A [n, K] (currently BF16; wrapped so future 4-bit formats drop in
+// without changing callers in regions/).
+struct LoraDownMat {
+  const bf16* w = nullptr;
+  explicit operator bool() const { return w != nullptr; }
+};
 // A low-rank adapter's first product beside a linear (backend_abi.h flyx_lora): u [rows][ldu] = scale (x a^T), a
 // [n, K] bf16 (the a's of the linears that read x, stacked), on the float32 rows the linear read, through gemm() (a
 // prefill pass's past kLoraEarlyRows rows).  The second product, y += u b^T, is gemm() on u, or lora_up /
 // lora_up_rows.  The scale is one float32 product after the sums (none for scale 1).
-void lora_down(const float* x, int ldx, const bf16* a, int n, int K, float scale, float* u, int ldu, int rows,
+void lora_down(const float* x, int ldx, LoraDownMat a, int n, int K, float scale, float* u, int ldu, int rows,
                const Launch& L);
-// An adapter's first product for a round (any number of rows, a row's bits alone; one launch): one block an output,
-// up to 64 rows a block, each row's sum in an order K alone sets (k = 8 (t + 256 s) a thread, then the 256 sums warp
-// by warp).
-void lora_down_round(const float* x, int ldx, const bf16* a, int n, int K, float* u, int ldu, int rows,
+// An adapter's first product for a head or standalone call (any number of rows, a row's bits alone; one launch): one
+// block an output, up to 64 rows a block, each row's sum in an order K alone sets (k = 8 (t + 256 s) a thread, then
+// the 256 sums warp by warp).
+void lora_down_round(const float* x, int ldx, LoraDownMat a, int n, int K, float* u, int ldu, int rows,
                      cudaStream_t st);
-// A block's adapters' first product for a prefill pass's rows (any number: a row's bits alone), no scratch (so it may
-// run on a side stream beside the linear's own GEMM): u [rows][ldu] = x a^T, unscaled (lora_up takes the scale), a [n, K]
-// bf16, x float32, K % 8 == 0; in slices of 256 of K, each row's slice sums added in order: a row's bits whatever the
-// rows.  A few rows split over the slices (their sums in part, lora_down_part_floats of them for part_rows rows).
+// A block's adapters' first product for rounds and prefill passes up to kLoraEarlyRows (any number of rows: a row's
+// bits alone), no scratch (so it may run on a side stream beside the linear's own GEMM): u [rows][ldu] = x a^T,
+// unscaled (lora_up takes the scale), a [n, K] bf16, x float32, K % 8 == 0; in slices of 256 of K, each row's slice
+// sums added in order: a row's bits whatever the rows.  When slices > 1 and tiles * groups < 128, splits over the
+// slices (their sums in part, lora_down_part_floats of them for part_rows rows), bit-identical to single-pass.
 int lora_down_part_floats(int n, int K, int rows);
-void lora_down_rows(const float* x, int ldx, const bf16* a, int n, int K, float* u, int ldu, int rows, float* part,
+void lora_down_rows(const float* x, int ldx, LoraDownMat a, int n, int K, float* u, int ldu, int rows, float* part,
                     int part_rows, cudaStream_t st);
-// The second products of a block's adapters in one launch (any number of rows): y[r][col_i + n] += sum_k
-// (scale u[r][u_i + k]) b_i[n][k] for every linear i and output n, the products scale u[r][.] rounded to float32
-// (lora_down's scale step, done here: its u unscaled) and the sum in an order the rank alone sets, one row at a time:
-// a row's bits whatever the rows beside it.  b_i [n_i, rank] bf16, rank % 8 == 0; u's rows on 16 bytes.
+// The second products of a block's adapters in one launch (any number of rows): y[r][y_col[i] + n] += sum_k
+// (scale[i] u[r][u_col[i] + k]) b[i][n][k] for every linear i and output n, the products scale[i] u[r][.] rounded to
+// float32 (lora_down's scale step, done here: its u unscaled) and the sum in an order that linear's own rank sets
+// (lora_lanes(rank[i])), one row at a time: a row's bits whatever the rows beside it.  Every active linear in a
+// lora_up launch must share the same lane count G = lora_lanes(rank[i], opts(L).lora_lanes).  b[i] [n[i], rank[i]]
+// bf16, rank[i] % 8 == 0, u_col[i] % 4 == 0; u's rows on 16 bytes.
 struct LoraUp {
   const bf16* b[5] = {};
   int n[5] = {}, u_col[5] = {}, y_col[5] = {};
+  int rank[5] = {};
+  float scale[5] = {};
   int linears = 0;
 };
-void lora_up(const float* u, int ldu, int rank, float scale, const LoraUp& up, float* y, int ldy, int rows,
-             const Launch& L);
+void lora_up(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int rows, const Launch& L);
 // The same for a prefill pass's many rows (tiles of 64 rows by 64 outputs, a launch a linear; not a row's bits alone).
-void lora_up_rows(const float* u, int ldu, int rank, float scale, const LoraUp& up, float* y, int ldy, int rows,
-                  const Launch& L);
+void lora_up_rows(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int rows, const Launch& L);
 void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L);
 // A prefill MLP's gate|up GEMM with the gate's activation in its epilogue (rows > 16, I % 8 == 0): the

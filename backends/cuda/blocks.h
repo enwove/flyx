@@ -60,7 +60,7 @@ struct LayerNormW {
 // (out_rank), and each active linear's b in b[i].  max_rank == 0: none.  A relative attention's, a sparse MoE's and
 // the head's (ABI 92) as their blocks below say.
 struct Adapters {
-  int n_in = 0;               // input-side linears stacked in a_in (0 for head, 2 mlp/moe, 3 attn, 4 gdn, 5 rel_attn)
+  int n_in = 0;               // input-side linears stacked in a_in (0 for head, 2 mlp/moe, 3/4 attn, 4 gdn, 5 rel_attn)
   int rank[6] = {};           // per-linear padded rank (multiple of 8; 0: none on this linear)
   float scale[6] = {};        // per-linear float32 scale
   int u_off[6] = {};          // column offset in a_in / u for input-side linears (0 for output-side)
@@ -68,7 +68,12 @@ struct Adapters {
   int out_rank = 0;           // rank[n_in] (output-side linear, or linear 0 for head)
   int max_rank = 0;           // max(rank[0 .. n_in])
   bf16 *a_in = nullptr, *a_out = nullptr;
-  bf16* b[6] = {};  // each linear's b (nullptr when rank[i] == 0): q, k, v, o; gate, up, down; GDN; RelAttn
+  bf16* b[6] = {};  // each linear's b (nullptr when rank[i] == 0): q, [gate], k, v, o; gate, up, down; GDN; RelAttn
+  LoraDownMat down_in() const { return LoraDownMat{a_in}; }
+  LoraDownMat down_out() const { return LoraDownMat{a_out}; }
+  LoraDownMat down_in_at(int lin, int K) const {
+    return LoraDownMat{a_in ? a_in + size_t(u_off[lin]) * size_t(K) : nullptr};
+  }
   explicit operator bool() const { return max_rank > 0; }
 };
 
@@ -161,9 +166,10 @@ struct AttnBlock {
   RopeYaRN yarn{};
   bool body_only = false;
   bool gate = false;           // the q projection is [q (nh*hd) | gate (nh*hd)]
+  bool separate_gate = false;  // gate came from gate_w (FLYX_GATE_SEPARATE); w_in stacks q | gate | k | v
   Norm norm, q_norm, k_norm;   // q_norm and k_norm share offset and eps; w null: none (Llama's heads as projected)
   Lin w_in, w_out;             // w_in: the projections stacked as above
-  Adapters lora;               // its own adapters on q, k, v and o (never with a gate)
+  Adapters lora;               // its own adapters on q, [gate if separate_gate], k, v and o
   int kv = -1;                 // its cache (StateTable::kv)
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
@@ -191,6 +197,8 @@ struct AttnBlock {
   Norm post_norm;
   bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
+  int in_lora_count() const { return separate_gate ? 4 : 3; }
+  int out_lora_index() const { return separate_gate ? 4 : int(FLYX_LIN_O); }
   int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
   int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
@@ -250,6 +258,9 @@ struct MlpBlock {
   int paged_cpu_mlp_layer = -1;
   bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)
     return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
+  }
+  bool takes_lora() const {  // SwiGLU with or without post_norm (never body_only, out_scale, or per_layer)
+    return act == FLYX_MOE_SWIGLU && !body_only && !out_scale && per_layer < 0;
   }
 };
 

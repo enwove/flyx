@@ -952,8 +952,8 @@ __device__ __forceinline__ void attention_combine_block(const float* part, int n
   }
   float o = L > 0.f ? A / L : 0.f;
   if (gate) o *= sigm(g);
-  if (out.q8) put_q8(out, r, (h * hd + d) >> 5, o);
-  else put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
+  if (out.q8) put_q8<false, true>(out, r, (h * hd + d) >> 5, o);
+  else put<true>(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
 }
 template <bool TREE, bool SINKS>
 __global__ void k_attention_combine(const float* part, int nh, int hd, int splits, const float* gate, int ld_gate,
@@ -1179,10 +1179,10 @@ bool attention_block_head_dim(int hd) { return attention_head_dim(hd) || hd == 5
 
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-               float* partial, int splits, const Launch& L, int pos_add, int window, bool q8) {
+               float* partial, int splits, const Launch& L, int pos_add, int window, bool q8, float* also) {
   attention(q, KvRef{const_cast<kv16*>(Kc), const_cast<kv16*>(Vc), nullptr, nullptr}, nh, nkv, hd, rows, causal, extra,
             scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window, nullptr, nullptr, FlashForms{},
-            q8);
+            q8, also);
 }
 
 // The rows attention() gives the tensor-core prefill kernels: more causal rows than a round has,
@@ -1203,7 +1203,7 @@ bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const 
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add, int window, const TreeRows* tree, const float* sinks,
-               FlashForms forms, bool q8) {
+               FlashForms forms, bool q8, float* also) {
   // Prefill (more causal rows than a round has): tensor cores, unless the options ask for the float32 kernel, a
   // sliding window's too (gpt-oss's even layers at 145 rows, RTX PRO 6000: 10 us a layer, against 58 on the float32
   // kernel).
@@ -1211,7 +1211,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   one.sinks = sinks;
   one.sliding = window;
   one.ring = window > 0 ? kv.ring : 0;
-  if (!q8 && causal && attention_flash_takes(kv, hd, rows, window, L) &&
+  if (!q8 && !also && causal && attention_flash_takes(kv, hd, rows, window, L) &&
       attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one, forms))
     return;
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
@@ -1234,7 +1234,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
     return;
   }
   attention_split(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L,
-                  pos_add, window, tree, SplitWindow{}, sinks, q8);
+                  pos_add, window, tree, SplitWindow{}, sinks, q8, also);
 }
 
 template <int HD, int G, kv_storage::KvFormat F>
@@ -1379,18 +1379,21 @@ int split_rows_from(const KvRef& kv, int nh, int nkv, int hd, bool causal, int w
 
 void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                      int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out,
-                     int ld_out, float* partial, int splits, const Launch& L, int pos_add, int window, bool q8) {
+                     int ld_out, float* partial, int splits, const Launch& L, int pos_add, int window, bool q8,
+                     float* also) {
   attention_split(q, KvRef{const_cast<kv16*>(Kc), const_cast<kv16*>(Vc), nullptr, nullptr}, nh, nkv, hd, rows, causal,
                   extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window, nullptr,
-                  SplitWindow{}, nullptr, q8);
+                  SplitWindow{}, nullptr, q8, also);
 }
 
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add, int window, const TreeRows* tree,
-                     const SplitWindow& sw, const float* sinks, bool q8) {
+                     const SplitWindow& sw, const float* sinks, bool q8, float* also) {
   if (q8 && (out || hd % 32 != 0))
     throw std::logic_error("attention_split: 8-bit staged output needs null out and hd % 32 == 0");
+  if (also && out)
+    throw std::logic_error("attention_split: also requires staged output (null out)");
   const cudaStream_t st = L.st;
   const int rt = (tree || sw.state) ? 1 : 4;  // the per-head kernel's rows a block
   dim3 grid(nh, std::min(splits, kAttnCoresSplits), ceil_div(rows, rt));
@@ -1431,7 +1434,8 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     }
   }
   if (sw.state && !sw.last) return;
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
+  Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
+  if (!out) o.also = also;
   const int used_from = from == INT_MAX ? -1 : from;
   auto combine = [&](auto tree_tag, auto sinks_tag) {
     launch_dependent(k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value>, dim3(nh, rows),
@@ -1474,7 +1478,7 @@ bool attention_seqs_takes(const AttnSeq* seqs, int n, int nh, int nkv, int hd, i
 
 void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
-                    const Launch& L, int window, const float* sinks, bool q8, int pos_add) {
+                    const Launch& L, int window, const float* sinks, bool q8, int pos_add, float* also) {
   AttnSeqs t{};
   int rows = 0, from = INT_MAX;
   if (!attn_seqs_plan(seqs, n, nh, nkv, hd, window, L, &t, &rows, &from))
@@ -1483,6 +1487,7 @@ void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv,
   t.pos_add = pos_add;
   if (q8 && (out || hd % 32 != 0))
     throw std::logic_error("attention_seqs: 8-bit staged output needs null out and hd % 32 == 0");
+  if (also && out) throw std::logic_error("attention_seqs: also requires staged output (null out)");
   if (!out && rows > FLYX_MAX_ROWS)
     throw std::invalid_argument("attention_seqs: more than " + std::to_string(FLYX_MAX_ROWS) +
                                 " rows in all go to float32 rows");
@@ -1502,7 +1507,8 @@ void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv,
     case 512: k_attention_seqs<512><<<grid, 128, 0, st>>>(t, q, nh, nkv, scale, partial, window, splits, from); break;
     }
   }
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
+  Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
+  if (!out) o.also = also;
   const int used_from = from == INT_MAX ? -1 : from;
   auto combine = [&](auto sinks_tag) {
     launch_dependent(k_attention_combine_seqs<decltype(sinks_tag)::value>, dim3(nh, t.blocks(1)), dim3(hd), L, t,

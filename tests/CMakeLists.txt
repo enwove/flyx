@@ -247,6 +247,9 @@ add_dependencies(divergence_checkpoint_test flyx-cpu_ref)
 flyx_add_unit_test(positional_rewind_test core/session/positional_rewind_test.cpp flyx-test-host-kv)
 add_dependencies(positional_rewind_test flyx-cpu_ref)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
+flyx_add_unit_test(activations_unit_test core/exec/activations_test.cpp)
+flyx_register_test(activations_unit activations_unit_test)
+flyx_add_unit_test(score_unit_test core/exec/score_test.cpp)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
@@ -521,6 +524,10 @@ flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
 flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
+flyx_add_unit_test(activations_e2e_test e2e/activations_test.cpp)
+add_dependencies(activations_e2e_test flyx-cpu_ref)
+flyx_add_unit_test(logprobs_score_test e2e/logprobs_score_test.cpp)
+add_dependencies(logprobs_score_test flyx-cpu_ref)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
 if(TARGET flyx-cuda)
@@ -580,6 +587,13 @@ flyx_add_unit_test(http_util_test apps/flyx-server/http_util_test.cpp flyx_app_s
 add_library(flyx-test-host-kv SHARED core/session/backend_adapter.cpp)
 target_include_directories(flyx-test-host-kv PRIVATE ${CMAKE_SOURCE_DIR}/include)
 set_target_properties(flyx-test-host-kv PROPERTIES PREFIX "lib")
+add_library(flyx-test-fault MODULE apps/flyx-server/fault_backend.cpp)
+target_include_directories(flyx-test-fault PRIVATE ${CMAKE_SOURCE_DIR}/include)
+set_target_properties(flyx-test-fault PROPERTIES PREFIX "lib")
+if(NOT WIN32)
+  target_link_libraries(flyx-test-fault PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_dependencies(flyx-test-fault flyx-cpu_ref)
 flyx_add_unit_test(backend_errors_test core/exec/backend_errors_test.cpp flyx-test-host-kv)
 flyx_register_test(backend_errors backend_errors_test)
 set_tests_properties(backend_errors PROPERTIES TIMEOUT 30)
@@ -648,6 +662,12 @@ add_test(NAME flyx_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.flyx $
 add_test(NAME gguf_tekken_tok COMMAND tokenizer_test ${ASSETS}/tekken_tok.gguf ${ASSETS}/tekken_tok.json)
 # The tiny models from their GGUF files: the golden outputs, drafting, sampling, reuse.
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
+add_test(NAME activations_cpu_ref COMMAND activations_e2e_test ${ASSETS} cpu_ref)
+set_tests_properties(activations_cpu_ref PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
+add_test(NAME logprobs_score_cpu_ref COMMAND logprobs_score_test ${ASSETS} cpu_ref)
+set_tests_properties(logprobs_score_cpu_ref PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
+add_test(NAME score_unit COMMAND score_unit_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_llama.flyx)
+set_tests_properties(score_unit PROPERTIES FIXTURES_REQUIRED assets)
 # The tiny Nemotron-H (Mamba-2, attention and gateless experts) against transformers, lookup's rounds, sessions.
 add_test(NAME gguf_nemotron_h_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref nemotron-h)
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
@@ -701,6 +721,10 @@ flyx_add_py_test(server_lan_access ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/
 flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny_qwen3_gguf.gguf ${ASSETS}/peft_qwen3 FIXTURES gguf_assets
                  TIMEOUT 120)
+flyx_add_py_test(activations_http ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/activations_http.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} FIXTURES "assets;gguf_assets" TIMEOUT 120)
+flyx_add_py_test(logprobs_score_http ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/logprobs_score_http.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} FIXTURES "assets;gguf_assets" TIMEOUT 180)
 flyx_add_py_test(shard_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/shard_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
                  TIMEOUT 120)
@@ -712,6 +736,8 @@ flyx_add_py_test(queued_request_ttft ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-serve
 flyx_add_py_test(streaming_tool_calls ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/streaming_tool_calls.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(api_compat ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/api_compat.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
+flyx_add_py_test(server_exit_on_device_failure ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/exit_on_device_failure.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(server_hardening ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/hardening.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 120)
@@ -1417,10 +1443,18 @@ if(TARGET flyx-cuda)
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
   # GPU's table makes the default is one of the two, so neither these nor the golden tests below run it a third time.
   add_test(NAME gguf_cuda_unfused COMMAND gguf_e2e_test ${ASSETS} cuda fusion=0)
+  add_dependencies(activations_e2e_test flyx-cuda)
+  add_test(NAME activations_cuda COMMAND activations_e2e_test ${ASSETS} cuda)
+  set_tests_properties(activations_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
+  add_dependencies(logprobs_score_test flyx-cuda)
+  add_test(NAME logprobs_score_cuda COMMAND logprobs_score_test ${ASSETS} cuda)
+  set_tests_properties(logprobs_score_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
   add_test(NAME gguf_cuda_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=1)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
   # fusion=0 and the float64 backend's next tokens among its checks
   add_test(NAME gguf_nemotron_h_cuda COMMAND gguf_e2e_test ${ASSETS} cuda nemotron-h)
+  # Q8_0 weights in a pass of 700 rows, which the per-row INT8 GEMM takes: fusion=0's last-row logits (Gate 2)
+  add_test(NAME gguf_cuda_q8_fusion COMMAND gguf_e2e_test ${ASSETS} cuda q8-fusion)
   add_test(NAME ple_recovery_cuda COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cuda)
   set_tests_properties(ple_recovery_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # Input preparation on CUDA: its prefetch_inputs under the recording (PLE table and encoder on disk), the tokens of
@@ -1482,14 +1516,14 @@ if(TARGET flyx-cuda)
   # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
   flyx_add_golden_test(golden_cuda_gpt_oss_hd64 ARGS cuda gpt_oss_plain ${ASSETS}/tiny_gpt_oss_hd64.gguf
                        FIXTURES gguf_assets)
-  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda gguf_cuda_q8_fusion
                        PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
   # A family of kernels a file (op_test_*.cu), helpers in op_test.cuh, main() in op_test.cu.
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
-                 backends/cuda/op_test_vision.cu backends/cuda/op_test_draft.cu
+                 backends/cuda/op_test_rows.cu backends/cuda/op_test_vision.cu backends/cuda/op_test_draft.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
@@ -1534,6 +1568,11 @@ if(TARGET flyx-cuda)
   # (inkling2_cuda_wide is the whole run's section of that name).
   flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide_rounds cuda
                      --wide-rounds)
+  # inkling2_test's --q8-fusion: Q8_0 attention projections in a prompt pass of 700 rows, which the per-row INT8 GEMM
+  # takes under tuning=defaults, over binary16 and FP8 K/V caches, the last row's logits fusion=0's (Gate 2;
+  # test_q8_fusion)
+  flyx_register_test(inkling2_cuda_q8_fusion inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_q8_fusion cuda
+                     --q8-fusion)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
@@ -1698,7 +1737,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TEST quickstart_venv APPEND PROPERTY LABELS tools)   # tools/quickstart.sh's environment
 endif()
 if(TARGET flyx-cuda)
-  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda gguf_cuda_q8_fusion
                APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid

@@ -22,13 +22,16 @@
 // either out, and neither happens when its output is not a terminal.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +46,7 @@
 #include "apps/flyx-server/server.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
+#include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/resources/core_ledger.h"
@@ -135,6 +139,8 @@ void pause_owned_console() {
                "  --queue-timeout S    longest wait in the queue (default 600)\n"
                "  --idle-unload S      free sessions after S idle seconds (default 0 = never)\n"
                "  --keep-alive S       unload the model after S idle seconds, reload on demand (default 0 = never)\n"
+               "  --exit-on-device-failure  exit non-zero after finishing in-flight error responses if a fatal\n"
+               "                       device error or persistent OOM latches (for process supervisors)\n"
                "  --threads N          HTTP worker threads (default 64): one per request in flight, queued or running\n"
                "  --no-monitor         no dashboard on the terminal, the log as it comes (also when the output is\n"
                "                       not a terminal)\n"
@@ -210,7 +216,7 @@ struct ServeArgs {
   std::vector<std::string> models_dirs;
   std::string dashboard_dir;  // --dashboard-dir: the page's files read from here first
   int port = flyx::apps::kDefaultPort, threads = flyx::apps::kDefaultHttpThreads;
-  bool port_given = false, no_auth = false;
+  bool port_given = false, no_auth = false, exit_on_device_failure = false;
   bool monitor_wanted = true, browser_wanted = true, request_log = true, system_log = true;
   EngineOptions eo;
   SchedulerOptions so;
@@ -261,6 +267,7 @@ ServeArgs parse_args(int argc, char** argv) {
     else if (f == "--queue-timeout") a.so.queue_timeout_ms = apps::whole_flag("--queue-timeout", next(), 1, INT_MAX / 1000) * 1000;
     else if (f == "--idle-unload") a.so.idle_unload_ms = apps::whole_flag("--idle-unload", next(), 0, INT_MAX / 1000) * 1000;
     else if (f == "--keep-alive") a.so.keep_alive_ms = apps::whole_flag("--keep-alive", next(), 0, INT_MAX / 1000) * 1000;
+    else if (f == "--exit-on-device-failure") a.exit_on_device_failure = true;
     else if (f == "--threads") a.threads = apps::whole_flag("--threads", next(), 1, 4096);
     else if (f == "--no-monitor") a.monitor_wanted = false;
     else if (f == "--no-browser") a.browser_wanted = false;
@@ -376,10 +383,10 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     if (req.get_header_value("Accept").find("text/html") != std::string::npos) return page(req, res);
     const ModelHost::Served m = models.served();
     send_json(res, 200, {{"name", "flyx"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-                         {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
-                                        "/v1/messages", "/v1/messages/count_tokens", "/v1/telemetry", "/v1/load",
-                                        "/v1/unload", "/v1/hub/config", "/v1/hub/search", "/v1/hub/files",
-                                        "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
+                         {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
+                                        "/v1/models", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
+                                        "/v1/telemetry", "/v1/load", "/v1/unload", "/v1/hub/config", "/v1/hub/search",
+                                        "/v1/hub/files", "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
                                         "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health",
                                         "/dashboard"}}});
   });
@@ -403,6 +410,81 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     else send_error(res, 500, msg, "server_error");
   });
 }
+
+// Coordinates clean shutdown when --exit-on-device-failure is enabled: records the latched reason once, rejects
+// late requests with 503 immediately without letting them extend the drain, and waits for requests that were already
+// in flight to finish writing their full HTTP/SSE responses before closing the listening socket.
+class DeviceFailureShutdown {
+ public:
+  explicit DeviceFailureShutdown(bool enabled) : enabled_(enabled) {}
+
+  void trigger(const std::string& why) {
+    if (!enabled_) return;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (triggered_) return;
+      triggered_ = true;
+      reason_ = why;
+      triggered_fast_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+  }
+
+  // Returns true if this request entered before device-failure shutdown triggered (and is now tracked in in_flight_);
+  // returns false with *reason if shutdown has already triggered so the caller can return 503 immediately.
+  bool enter_request(std::string* reason) {
+    if (!enabled_) return true;
+    leave_request();  // clear any stale mark if an earlier request on a keep-alive connection aborted before logger
+    std::lock_guard<std::mutex> lock(mu_);
+    if (triggered_) {
+      if (reason) *reason = reason_;
+      return false;
+    }
+    ++in_flight_;
+    t_in_flight() = true;
+    return true;
+  }
+
+  void leave_request() {
+    if (!t_in_flight()) return;
+    t_in_flight() = false;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (in_flight_ > 0 && --in_flight_ == 0 && triggered_) cv_.notify_all();
+  }
+
+  bool triggered_fast() const { return triggered_fast_.load(std::memory_order_acquire); }
+
+  bool is_triggered(std::string* reason = nullptr) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (triggered_ && reason) *reason = reason_;
+    return triggered_;
+  }
+
+  int in_flight_count() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return in_flight_;
+  }
+
+  template <class Pred>
+  void wait_until(Pred&& pred, int poll_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    while (!pred(triggered_, in_flight_)) cv_.wait_for(lock, std::chrono::milliseconds(poll_ms));
+  }
+
+ private:
+  static bool& t_in_flight() {
+    thread_local bool active = false;
+    return active;
+  }
+
+  const bool enabled_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  bool triggered_ = false;
+  std::atomic<bool> triggered_fast_{false};
+  std::string reason_;
+  int in_flight_ = 0;
+};
 
 }  // namespace
 
@@ -476,11 +558,15 @@ int run(int argc, char** argv) {
   // page in the browser once the server answers.
   const std::string base = local_url(host, port);
   static std::atomic<bool> into_dashboard{false};
+  static std::atomic<bool> saw_device_failure_exit_log{false};
+  saw_device_failure_exit_log.store(false, std::memory_order_relaxed);
   static SystemLog system_log;  // single stderr buffer backing both GET /v1/logs and the terminal dashboard
   const bool captured = (args.system_log || (args.monitor_wanted && interactive)) &&
                         os::capture_stderr([](const std::string& line) {
                           system_log.add(line);
                           if (!into_dashboard) os::write_original_stderr(line + "\n");
+                          if (line.find("exiting due to --exit-on-device-failure") != std::string::npos)
+                            saw_device_failure_exit_log.store(true, std::memory_order_release);
                         });
   system_log.set_enabled(captured && args.system_log);
   monitor::ServeView view;
@@ -535,7 +621,12 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "flyx-server: ignoring saved hub_endpoint (%s)\n", ep_err.c_str());
     }
   }
-  ModelHost models(args.so, args.sampling);
+  auto shutdown = std::make_shared<DeviceFailureShutdown>(args.exit_on_device_failure);
+  SchedulerOptions so = args.so;
+  if (args.exit_on_device_failure) {
+    so.on_device_failure = [shutdown](const std::string& reason) { shutdown->trigger(reason); };
+  }
+  ModelHost models(so, args.sampling);
   EngineOptions start_from = eo;
   start_from.drafter_files.clear();  // the command line's model's own: a model named on the page names its drafters
   start_from.mmproj_file.clear();    // likewise: a model named on the page names its own vision projector
@@ -600,22 +691,27 @@ int run(int argc, char** argv) {
     }
   }
   // Connections past the workers wait for one, as many again at most: more are closed at once, not left to hang.
-  // Wrap each connection task so an aborted body read or exception cannot leave a CoreLedger lease on the worker.
+  // Wrap each connection task so an aborted body read or exception cannot leave a CoreLedger lease or in-flight mark.
   struct ReleasingTaskQueue final : httplib::TaskQueue {
     httplib::ThreadPool pool;
-    explicit ReleasingTaskQueue(size_t n) : pool(n, n) {}
+    std::shared_ptr<DeviceFailureShutdown> gate;
+    ReleasingTaskQueue(size_t n, std::shared_ptr<DeviceFailureShutdown> g) : pool(n, n), gate(std::move(g)) {}
     bool enqueue(std::function<void()> fn) override {
-      return pool.enqueue([f = std::move(fn)]() mutable {
+      return pool.enqueue([f = std::move(fn), g = gate]() mutable {
         struct Guard {
-          ~Guard() { release_request_core(); }
-        } guard;
+          std::shared_ptr<DeviceFailureShutdown> gate;
+          ~Guard() {
+            if (gate) gate->leave_request();
+            release_request_core();
+          }
+        } guard{std::move(g)};
         f();
       });
     }
     void shutdown() override { pool.shutdown(); }
     void on_idle() override { pool.on_idle(); }
   };
-  http.new_task_queue = [threads = args.threads] { return new ReleasingTaskQueue(threads); };
+  http.new_task_queue = [threads = args.threads, shutdown] { return new ReleasingTaskQueue(threads, shutdown); };
   http.set_payload_max_length(flyx::apps::kHttpMaxPayloadBytes);
   // What httplib answers itself (no route, a body past the limit, a request it cannot read) in the error body the
   // API's clients read, as the handlers' own errors are: Anthropic's on its paths, OpenAI's elsewhere.  A response
@@ -654,15 +750,42 @@ int run(int argc, char** argv) {
   // parsing and submitting it: the thread holds a core of the process's ledger (core/resources/core_ledger.h) until it
   // either waits on the scheduler (admit_job / collect_events), finishes routing, or exits the connection task, so
   // under a CPU quota the backend's CPU pools give one up while the body is parsed without losing a core while asleep.
-  http.set_pre_routing_handler([&srv](const httplib::Request& req, httplib::Response& res) {
+  http.set_pre_routing_handler([&srv, &models, shutdown](const httplib::Request& req, httplib::Response& res) {
+    shutdown->leave_request();
     release_request_core();
     if (!admit_browser_request(srv, req, res)) return httplib::Server::HandlerResponse::Handled;
+    std::string why;
+    if (!shutdown->enter_request(&why)) {
+      res.set_header("Connection", "close");
+      if (req.path == "/health") {
+        const ModelHost::Served m = models.served();
+        send_json(res, 503, {{"status", "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
+                             {"queued", m.sched ? m.sched->queued() : 0},
+                             {"loaded", m.sched && m.sched->is_loaded()},
+                             {"load", models.status().value("state", "none")}, {"error", why}});
+      } else {
+        const bool anthropic = req.path.starts_with("/v1/messages");
+        if (!require_auth(srv, req, res, anthropic)) return httplib::Server::HandlerResponse::Handled;
+        if (anthropic) send_anthropic_error(res, 503, why, "overloaded_error");
+        else send_openai_error(res, 503, why, "server_error");
+      }
+      return httplib::Server::HandlerResponse::Handled;
+    }
     if (req.get_header_value_u64("Content-Length") >= kLeasedBody) acquire_request_core();
     return httplib::Server::HandlerResponse::Unhandled;
   });
-  http.set_post_routing_handler([](const httplib::Request&, httplib::Response&) { release_request_core(); });
+  http.set_post_routing_handler([shutdown](const httplib::Request&, httplib::Response& res) {
+    release_request_core();
+    if (shutdown->triggered_fast()) {
+      res.set_header("Connection", "close");
+      res.headers.erase("Keep-Alive");
+    }
+  });
+  http.set_logger([shutdown](const httplib::Request&, const httplib::Response&) { shutdown->leave_request(); });
   add_base_routes(http, models, args.dashboard_dir);
   add_openai_chat_routes(http, &srv);
+  add_activations_routes(http, &srv);
+  add_score_routes(http, &srv);
   add_anthropic_messages_routes(http, &srv);
   add_openai_responses_routes(http, &srv);
   add_telemetry_routes(http, &srv);
@@ -693,9 +816,36 @@ int run(int argc, char** argv) {
     http.listen_after_bind();
     listener_done = true;
   });
+  while (!http.is_running() && !listener_done) os::sleep_ms(1);
   view.listening = true;
-  while (!listener_done && !view.quit && !g_stop_signal) os::sleep_ms(50);
+  shutdown->wait_until([&](bool failed, int) {
+    return listener_done.load() || view.quit.load() || g_stop_signal != 0 || failed;
+  }, 50);
+  std::string failure_reason;
+  const bool exit_on_failure = !g_stop_signal && !view.quit && shutdown->is_triggered(&failure_reason);
   end_dashboard();
+  if (exit_on_failure) {
+    log::error("flyx-server: exiting due to --exit-on-device-failure: %s", failure_reason.c_str());
+    std::fflush(stderr);
+    models.cancel();
+    // Wait for every request already in flight when the failure latched to finish writing its complete HTTP/SSE error
+    // response before http.stop() closes svr_sock_ (httplib's chunked writer aborts once svr_sock_ is invalid).
+    constexpr double kDrainTimeoutMs = 5000.0;
+    const double deadline = os::now_ms() + kDrainTimeoutMs;
+    shutdown->wait_until([&](bool, int in_flight) {
+      return in_flight == 0 || listener_done.load() || g_stop_signal != 0 || os::now_ms() >= deadline;
+    }, 50);
+    if (shutdown->in_flight_count() > 0) {
+      if (auto sched = models.served().sched) sched->close();
+    }
+    if (!listener_done) http.stop();
+    serving_thread.join();
+    if (auto sched = models.served().sched) sched->close();
+    if (captured) {
+      for (int i = 0; i < 40 && !saw_device_failure_exit_log.load(std::memory_order_acquire); ++i) os::sleep_ms(5);
+    }
+    return 1;
+  }
   models.cancel();
   if (auto sched = models.served().sched) sched->close();
   if (!listener_done) http.stop();

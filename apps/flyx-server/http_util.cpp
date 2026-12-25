@@ -373,7 +373,8 @@ namespace {
 // The inference API: what a page of an allowed origin may call.  Not the model panel, the request log, the logs,
 // the telemetry or the dashboard's own files: those stay this origin's.
 bool inference_path(const std::string& path) {
-  for (const std::string_view api : {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/models"})
+  for (const std::string_view api : {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
+                                     "/v1/responses", "/v1/messages", "/v1/models"})
     if (path.compare(0, api.size(), api) == 0 && (path.size() == api.size() || path[api.size()] == '/')) return true;
   return path == "/health";
 }
@@ -481,7 +482,8 @@ bool admit_browser_request(const Server& s, const httplib::Request& req, httplib
     // it to another's.
     res.set_header("Access-Control-Allow-Origin", origin);
     res.set_header("Vary", "Origin");
-    res.set_header("Access-Control-Expose-Headers", "Retry-After, x-should-retry");
+    res.set_header("Access-Control-Expose-Headers",
+                   "Retry-After, x-should-retry, X-Flyx-Prompt-Tokens, X-Flyx-Reused-Tokens");
   }
   auto refuse = [&] {
     std::string why = "cross-origin or unrecognized Host header rejected";
@@ -1127,8 +1129,10 @@ Collected collect(const std::shared_ptr<Job>& job, const httplib::Request& req, 
   Collected c;
   auto end = collect_events(job, req, rec, [&](JobEvent& ev) {
     if (ev.kind == JobEvent::kReasoning) c.reasoning += ev.text;
-    else if (ev.kind == JobEvent::kContent) c.content += ev.text;
-    else if (ev.kind == JobEvent::kToolCall) c.calls.push_back(std::move(ev.call));
+    else if (ev.kind == JobEvent::kContent) {
+      c.content += ev.text;
+      if (!ev.logprobs.empty()) c.logprobs.insert(c.logprobs.end(), ev.logprobs.begin(), ev.logprobs.end());
+    } else if (ev.kind == JobEvent::kToolCall) c.calls.push_back(std::move(ev.call));
   });
   c.ok = end.kind == JobEvent::kDone;
   c.superseded = end.superseded;

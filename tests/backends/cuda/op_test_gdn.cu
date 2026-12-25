@@ -5455,6 +5455,26 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
           for (int i = 0; i < d.dv; ++i) want_gn[off + i] = tmp[i] * ops::silu(z[off + i]);
         }
       expect("gdn_gated_norm_split_o16 Q8 staged vs float64", got_q8, want_gn, 1.5e-2);
+      // The float32 rows a GEMM that reads them gets (gdn_layer's bf16 rows pass where gemm takes them to per-row
+      // INT8): on bf16 z, and on bf16 O and z, the bits of gdn_gated_norm on float32 O and z holding those values,
+      // which fusion=0 computes.
+      const size_t n = size_t(rows) * vd;
+      float *do32 = up(out_all16), *dz32 = up(z), *dy = dev<float>(3 * n);
+      gdn_gated_norm(do32, dz32, vd, dnw, 1e-6f, dy, rows, d, 0);
+      gdn_gated_norm(do32, dz16, vd, dnw, 1e-6f, dy + n, rows, d, 0);
+      gdn_gated_norm(dout16, dz16, vd, dnw, 1e-6f, dy + 2 * n, rows, d, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<float> hy(3 * n);
+      CK(cuda_copy(hy.data(), dy, hy.size() * 4, cudaMemcpyDeviceToHost));
+      const bool z16_same = std::memcmp(hy.data(), hy.data() + n, n * 4) == 0;
+      const bool o16_same = std::memcmp(hy.data(), hy.data() + 2 * n, n * 4) == 0;
+      std::printf("  %-4s gdn_gated_norm on bf16 z: float32 z's bits\n", z16_same ? "ok" : "FAIL");
+      std::printf("  %-4s gdn_gated_norm on bf16 O and z: float32 O's and z's bits\n", o16_same ? "ok" : "FAIL");
+      g_fail += !z16_same + !o16_same;
+      expect("gdn_gated_norm on bf16 O and z vs float64", Vec(hy.begin() + 2 * n, hy.end()), want_gn, 1e-5);
+      CK(cudaFree(do32));
+      CK(cudaFree(dz32));
+      CK(cudaFree(dy));
       CK(cudaFree(dz16));
       CK(cudaFree(dnw));
       CK(cudaFree(sc_mem));

@@ -857,7 +857,8 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
-    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (adapted(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+        (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
         (b.kind == FLYX_BLOCK_REL_ATTN && adapted(b.rel_attn.lora)) || (b.kind == FLYX_BLOCK_MOE && adapted(b.moe.lora)))
       return "adapters";
   }
@@ -4628,6 +4629,96 @@ void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   auto* box = allocate_hybrid_box(m, s);
   m->cpu_workers()->add(box);
   s->own.hybrid_box = box;
+}
+
+void* ensure_capture_scratch(flyx_seq* s, size_t bytes) {
+  if (!s || bytes == 0) return nullptr;
+  if (s->capture_buf && s->capture_buf_bytes >= bytes) return s->capture_buf;
+  if (s->capture_buf) {
+    CK(cudaStreamSynchronize(s->st));
+    cudaFree(s->capture_buf);
+    s->capture_buf = nullptr;
+    s->capture_buf_bytes = 0;
+  }
+  void* p = device_malloc(bytes);
+  s->capture_buf = p;
+  s->capture_buf_bytes = bytes;
+  return p;
+}
+
+void free_capture_scratch(flyx_seq* s) {
+  if (!s || !s->capture_buf) return;
+  cudaStreamSynchronize(s->st);
+  cudaFree(s->capture_buf);
+  s->capture_buf = nullptr;
+  s->capture_buf_bytes = 0;
+}
+
+void ensure_logprobs_scratch(flyx_seq* s) {
+  if (!s || s->dry || s->lp_row_dev) return;
+  const size_t row_bytes = size_t(FLYX_MAX_WIDE_ROWS) * sizeof(flyx_token_logprob);
+  const size_t ring_bytes = size_t(kRing) * row_bytes;
+  void* row_dev = device_malloc(row_bytes);
+  void* ring_dev = nullptr;
+  void* ring_host = nullptr;
+  void* ring_host_dev = nullptr;
+  try {
+    ring_dev = device_malloc(ring_bytes);
+    CK(host_alloc_mapped(&ring_host, ring_bytes));
+    CK(host_device_pointer(&ring_host_dev, ring_host));
+    std::memset(ring_host, 0, ring_bytes);
+  } catch (...) {
+    if (ring_host) cudaFreeHost(ring_host);
+    if (ring_dev) cudaFree(ring_dev);
+    cudaFree(row_dev);
+    throw;
+  }
+  s->lp_row_dev = static_cast<flyx_token_logprob*>(row_dev);
+  s->lp_ring_dev = static_cast<flyx_token_logprob*>(ring_dev);
+  s->lp_ring_host = static_cast<flyx_token_logprob*>(ring_host);
+  s->lp_ring_host_dev = static_cast<flyx_token_logprob*>(ring_host_dev);
+}
+
+void ensure_score_scratch(flyx_seq* s, size_t rows) {
+  if (!s || s->dry || rows == 0) return;
+  if (s->score_cap_rows >= rows && s->score_targets_dev && s->score_out_dev) return;
+  if (s->score_targets_dev || s->score_out_dev) {
+    CK(cudaStreamSynchronize(s->st));
+    if (s->score_targets_dev) {
+      cudaFree(s->score_targets_dev);
+      s->score_targets_dev = nullptr;
+    }
+    if (s->score_out_dev) {
+      cudaFree(s->score_out_dev);
+      s->score_out_dev = nullptr;
+    }
+    s->score_cap_rows = 0;
+  }
+  void* t_dev = device_malloc(size_mul(rows, sizeof(int32_t)));
+  void* o_dev = nullptr;
+  try {
+    o_dev = device_malloc(size_mul(rows, sizeof(flyx_token_logprob)));
+  } catch (...) {
+    cudaFree(t_dev);
+    throw;
+  }
+  s->score_targets_dev = static_cast<int32_t*>(t_dev);
+  s->score_out_dev = static_cast<flyx_token_logprob*>(o_dev);
+  s->score_cap_rows = rows;
+}
+
+void free_score_scratch(flyx_seq* s) noexcept {
+  if (!s || (!s->score_targets_dev && !s->score_out_dev)) return;
+  cudaStreamSynchronize(s->st);
+  if (s->score_targets_dev) {
+    cudaFree(s->score_targets_dev);
+    s->score_targets_dev = nullptr;
+  }
+  if (s->score_out_dev) {
+    cudaFree(s->score_out_dev);
+    s->score_out_dev = nullptr;
+  }
+  s->score_cap_rows = 0;
 }
 
 void alloc_batch(flyx_bmodel* m) {

@@ -175,6 +175,12 @@ void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P
 // y = rmsnorm(o per head, w) * silu(z)   (o: [rows, nv*dv])
 void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
                     GdnDims d, cudaStream_t st, int sku = -1);
+// z, and o too, in bf16 rows (gdn_conv's and gdn_chunk_all16's): on the converted values, the bits of float32 rows
+// holding them.  bf16 o: not a Mamba-2 block's (d.ssm).
+void gdn_gated_norm(const float* o, const bf16* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st, int sku = -1);
+void gdn_gated_norm(const bf16* o, const bf16* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st, int sku = -1);
 // A round's whole mixer between the two projections in one kernel (rows <=
 // 16): gdn_conv, gdn_prep, gdn_recur with outputs and gdn_gated_norm on the
 // proj rows [mixed | z | b | a], with the same bits (for Mamba-2, d.ssm:

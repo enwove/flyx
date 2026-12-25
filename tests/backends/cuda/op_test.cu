@@ -309,6 +309,7 @@ void test_sampling_family() {
   test_penalize();
   test_wide_rows_choice();
   test_select();
+  test_logprobs_rows();
 }
 
 int report_result() {
@@ -379,6 +380,7 @@ void run_shard_blocks() {
   test_sample();
   test_penalize();
   test_wide_rows_choice();
+  test_logprobs_rows();
   test_layernorm();
   test_add_bias();
   test_vact();
@@ -419,6 +421,7 @@ void run_shard_attention() {
 }
 
 void run_shard_models() {
+  test_gather_f32_rows();
   test_inkling2_softcap();
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
@@ -519,6 +522,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "gemm_tc") == 0) filtered_test = test_gemm_tc_units;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
+    if (std::strcmp(argv[2], "logprobs_rows") == 0) filtered_test = test_logprobs_rows;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;

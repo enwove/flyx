@@ -139,8 +139,11 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
                       {a.q, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, a.k, a.v, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       namespace as = interfaces::adapter_sizing;
-      add_lora_part(ws, as::in_padded_rank(a.lora, 3), as::out_padded_rank(a.lora[3]), as::max_padded_rank(a.lora, 4),
-                    a.hidden, q_dim);
+      flyx_lora attn_l[5];
+      int attn_in[5], attn_out[5];
+      const int attn_n = as::attn_loras(a, attn_l, attn_in, attn_out);
+      add_lora_part(ws, as::in_padded_rank(attn_l, attn_n - 1), as::out_padded_rank(attn_l[attn_n - 1]),
+                    as::max_padded_rank(attn_l, attn_n), a.hidden, q_dim);
       if (dsa) {
         // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
         // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
@@ -553,7 +556,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   // The head holds the output norm and its own matrix (ABI 109 reports the exact packed bytes from the head block);
   // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
   // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
-  // own adapter (none a decoder builds today) is carved and pinned with it, and the wide residual's READ the head's
+  // own adapter is carved and pinned with it, and the wide residual's READ the head's
   // step runs first (NemoChonk's) joins it.
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;

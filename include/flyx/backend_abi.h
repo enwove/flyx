@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 143u
+#define FLYX_BACKEND_ABI_VERSION 146u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -321,8 +321,9 @@ typedef struct {
 typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1, FLYX_ROPE_INTERLEAVED = 2 } flyx_rope_kind;
 /* INTERLEAVED (q and k rows as llama.cpp's converters store a head, e.g. Muse Glimmer's GGUF): the first
  * rot_dim dims, adjacent dims 2i and 2i + 1 rotated as pair i, at theta^(-2i / rot_dim): PLAIN's rotation of the same
- * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k, an
- * indexer or adapters on q and k. */
+ * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k or an
+ * indexer.  Adapters on q and k (lora[FLYX_LIN_Q], lora[FLYX_LIN_K]) carry b rows in Hugging Face split-half head
+ * order across rot_dim > 0 ? rot_dim : head_dim; backends align them with their stored q and k weights. */
 
 /* x += o(attention(rope(q_norm(q)), rope(k_norm(k)), v) [* sigmoid(gate)]) with
  * q, k, v projections of norm(x); per head, causal over the sequence, keys
@@ -343,9 +344,11 @@ typedef struct {
   int32_t kv;                          /* state: its K/V cache (layers 1) */
   /* the block's own adapters on q, k, v and o (flyx_linear order), in every pass that runs it (a V-LoRA,
    * python/convert --lora, or a PEFT adapter: --lora), each adapted linear with its own rank and scale (rank 0
-   * on the others, none there).  With an output gate q's covers the gate's rows too, its b's rows in lora_gate's
-   * layout, which may be another than the weight's (a PEFT adapter's are Hugging Face's, FLYX_GATE_PER_HEAD): the
-   * backend reads them as it reads the weight's. */
+   * on the others, none there).  With a fused output gate (FLYX_GATE_AFTER_Q / FLYX_GATE_PER_HEAD), q's covers the
+   * gate's rows too, its b's rows in lora_gate's layout, which may be another than the weight's (a PEFT adapter's
+   * are Hugging Face's, FLYX_GATE_PER_HEAD): the backend reads them as it reads the weight's.  With a separate gate
+   * weight (FLYX_GATE_SEPARATE), lora[FLYX_LIN_Q] adapts q alone ([n_heads * head_dim, hidden]) and gate_lora below
+   * adapts gate_w. */
   flyx_lora lora[4];
   /* 3D Multimodal RoPE (Qwen3.5/3.8). mrope_section[0..2] = (T, H, W) frequency pair counts summing to
    * rot_dim / 2 (all 0 = standard 1D RoPE). mrope_interleaved: 1 = interleaved T,H,W; 0 = contiguous chunks. */
@@ -366,11 +369,11 @@ typedef struct {
   int32_t window;
   /* Gemma 4: rope_kind, a flyx_rope_kind; scale, q.k's scale (0: 1 / sqrt(head_dim)); v_norm 1: each
    * head's v RMS-normed without a weight (k_norm's eps) before it is cached; v_from_k 1: v is k's projection (no v
-   * weight, v -1), taken before k's norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's post-attention
-   * norm) instead of x += o(...), and no adapters beside it (the CUDA backend refuses it on a body, body_only, as
-   * well); kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's, which
-   * writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's layers).
-   * Zero, as a block built zeroed has: plain rotary and none of the others. */
+   * weight, v -1), taken before k's norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's / Muse
+   * Glimmer's post-attention norm; adapters on o apply before post_norm; refused on a body, body_only) instead of
+   * x += o(...); kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's,
+   * which writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's
+   * layers).  Zero, as a block built zeroed has: plain rotary and none of the others. */
   int32_t rope_kind;
   float scale;
   int32_t v_norm, v_from_k;
@@ -378,7 +381,7 @@ typedef struct {
   int32_t kv_shared;
   flyx_norm post_norm;
   /* Muse Glimmer: gate_w, the output gate's weight [n_heads * head_dim, hidden] where gate is
-   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), without adapters beside it. */
+   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone). */
   int32_t gate_w;
   int32_t pad1;
   /* index_mode (flyx_index_mode; QSA in a block built zeroed).  DSA (has_indexer 1; the backends refuse it
@@ -394,6 +397,13 @@ typedef struct {
    * to +0; ops::qsa_positions with ratio 1), every one where there are no more.  QSA ignores index_key_bits. */
   int32_t index_mode, index_w, index_key_bits, pad2;
   flyx_vnorm index_q_in, index_k_out;  /* DSA: kind FLYX_NORM_LAYER, w and b >= 0 */
+  /* Muse Glimmer (ABI 143): gate_lora, the separate output gate's low-rank adapter
+   * [rank, hidden] / [n_heads * head_dim, rank] (rank 0: none; refused when rank > 0 and gate != FLYX_GATE_SEPARATE).
+   * Distinct from lora_gate, which describes the row layout inside a fused [2 * n_heads * head_dim, hidden] q
+   * projection's lora[FLYX_LIN_Q].  For FLYX_ROPE_INTERLEAVED blocks, lora[FLYX_LIN_Q] and lora[FLYX_LIN_K] b rows
+   * are in Hugging Face split-half head order across rot_dim > 0 ? rot_dim : head_dim; backends align them with
+   * their stored q and k weights. */
+  flyx_lora gate_lora;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -453,9 +463,10 @@ typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
-  flyx_lora lora[3];                   /* on gate, up and down, as an attention block's, of a plain block alone
-                                        * (SwiGLU, none of the stages below: the backends refuse adapters beside
-                                        * another activation, a post norm, an out scale or a per-layer stage) */
+  flyx_lora lora[3];                   /* on gate, up and down, as an attention block's, of a SwiGLU block with or
+                                        * without has_post_norm (down's adapter applies before post_norm; the backends
+                                        * refuse adapters beside another activation, an out scale, a per-layer stage,
+                                        * body_only, or an MLP beside an MoE block's experts) */
   int32_t body_only;                   /* of a plain block alone, as the adapters (the backends refuse a body
                                         * of another activation or with the stages below, which add to the
                                         * residual a body does not write) */
@@ -1119,6 +1130,11 @@ typedef struct {
   /* Optional calibration of a drafted tree's edges: read during launch() of a round whose plan's DRAFT
    * node has arg1 = FLYX_DRAFT_TREE (copied); NULL: the identity. */
   const flyx_tree_calibration* tree_calibration;
+  /* Per-token log-probabilities (ABI 145): want_logprobs != 0 computes exact log_softmax of each emitted
+   * token (plus top_logprobs in 0..FLYX_MAX_TOP_LOGPROBS) without altering token choice; read back via
+   * flyx_backend_api::read_logprobs. Zero-initialized = OFF (zero overhead). */
+  int32_t want_logprobs;
+  int32_t top_logprobs;
 } flyx_gen_params;
 
 typedef struct {
@@ -1519,8 +1535,54 @@ typedef struct {
 /* Special prefill_snapshot() argument: suppress intra-pass snapshot capture for the next pass. */
 #define FLYX_PREFILL_SNAP_NONE (-2)
 
-/* Extended prefill pass input: supports external embedding injection (vision/audio)
- * and explicit 3D MRoPE coordinates with a decode-time scalar rope_delta. */
+/* Projection kind within a target block for prefill-only intermediate activation readout (ABI 144). */
+typedef enum {
+  FLYX_PROJ_NONE = 0,
+  FLYX_PROJ_ATTN_Q = 1,
+  FLYX_PROJ_ATTN_K = 2,
+  FLYX_PROJ_ATTN_V = 3,
+  FLYX_PROJ_ATTN_O = 4,
+  FLYX_PROJ_ATTN_GATE = 5,
+  FLYX_PROJ_GDN_QKV = 6,
+  FLYX_PROJ_GDN_Z = 7,
+  FLYX_PROJ_GDN_B = 8,
+  FLYX_PROJ_GDN_A = 9,
+  FLYX_PROJ_GDN_OUT = 10,
+  FLYX_PROJ_MLP_GATE = 11,
+  FLYX_PROJ_MLP_UP = 12,
+  FLYX_PROJ_MLP_DOWN = 13
+} flyx_proj_kind;
+
+/* One hooked projection within a prefill pass.  in_dst / out_dst are caller-owned float32 host buffers
+ * laid out as [n_positions, dim]; for multi-chunk prefill, each pass fills only the rows whose absolute
+ * prompt positions fall within that pass's [seq_pos, seq_pos + n) range. */
+typedef struct {
+  int32_t block;    /* flyx_model_desc block index */
+  int32_t proj;     /* flyx_proj_kind */
+  int32_t want_in;  /* 0 or 1 */
+  int32_t want_out; /* 0 or 1 */
+  float* in_dst;    /* host buffer [n_positions * in_dim] if want_in, else NULL */
+  float* out_dst;   /* host buffer [n_positions * out_dim] if want_out, else NULL */
+} flyx_activation_hook;
+
+/* Prefill-only activation readout descriptor (NULL on flyx_prefill_input = disabled, zero overhead). */
+typedef struct {
+  const flyx_activation_hook* hooks;
+  int32_t n_hooks;
+  const int32_t* positions; /* sorted ascending unique absolute prompt positions */
+  int32_t n_positions;
+} flyx_activation_capture;
+
+/* Teacher-forcing per-row scoring descriptor for prefill_ex (ABI 145; NULL = disabled, zero overhead). */
+typedef struct {
+  const int32_t* targets;    /* [n] target token ID predicted by each row r (0 <= r < n); -1 = skip row */
+  int32_t top_logprobs;      /* 0 = target logprob only; 1..FLYX_MAX_TOP_LOGPROBS = also top-K */
+  flyx_token_logprob* out;   /* host output array [n], filled on return for rows where targets[r] >= 0 */
+} flyx_score_spec;
+
+/* Extended prefill pass input: supports external embedding injection (vision/audio),
+ * explicit 3D MRoPE coordinates with a decode-time scalar rope_delta, optional
+ * prefill-only intermediate activation readout, and optional teacher-forcing scoring. */
 typedef struct {
   const int32_t* tokens;       /* [n] token IDs */
   int32_t n;
@@ -1539,6 +1601,10 @@ typedef struct {
    * order (prev_tokens[n_prev_tokens - 1] is position pos - 1). NULL / 0 at pos == 0 or unknown. */
   const int32_t* prev_tokens;
   int32_t n_prev_tokens;
+  /* Optional prefill-only intermediate activation capture (NULL = disabled, zero overhead). */
+  const flyx_activation_capture* capture;
+  /* Optional teacher-forcing logprob scoring over prefill rows (NULL = disabled, zero overhead). */
+  const flyx_score_spec* score;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
@@ -2179,6 +2245,17 @@ typedef struct flyx_backend_api {
    * At most `capacity` into `layers` (NULL with 0); *n: the count of every such layer, which may exceed capacity.
    * Known once the experts are packed (before: none).  Does not wait for rounds.  0, negative on error. */
   int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
+  /* required (ABI 145). Read back the token logprobs recorded for the completed round whose read() result carried
+   * `seq_no` (called immediately after read() when want_logprobs != 0). Copies min(n_tokens, cap) entries into `out`
+   * and returns the count written (0 if that round ran with want_logprobs == 0, emitted 0 tokens, or `seq_no` is no
+   * longer in the ring), or negative on error (invalid arguments). Never modifies device state or waits past read(). */
+  int (*read_logprobs)(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap);
+  /* required (ABI 145). Score a single `target_id` directly from the sequence's saved prompt-end pre-head hidden
+   * vector (matching replay_head's head_h / head_pos == position, including head LoRA, logit_scale, softcap, and
+   * exact log_softmax + top_logprobs). `p` must be a prefill plan. Returns 0 on success with `*out` filled, 1 when
+   * no valid saved pre-head vector matches the current position (leaving sequence state untouched), or negative on
+   * error. Never advances sequence position or mutates reply penalty counts. */
+  int (*score_head)(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
   /* The rows a round of several sequences holds in all (launch_batch): FLYX_MAX_ROWS, or more, up to
    * FLYX_MAX_WIDE_ROWS, where the model's rounds that wide give every row the bits it has in its own sequence's round
    * alone.  The same for as long as the model is open. */

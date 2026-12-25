@@ -219,6 +219,63 @@ void head_and_visits() {
   check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
 }
 
+void attention_separate_gate() {
+  Desc dd;
+  constexpr int H = 64, NH = 4, NKV = 2, HD = 32, Q = NH * HD, KV = NKV * HD, r = 4;
+  constexpr uint64_t R = 8;  // rank 4 padded to 8
+  auto make_sep = [&](bool only_gate) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = b.attn;
+    a.hidden = H, a.n_heads = NH, a.n_kv = NKV, a.head_dim = HD, a.gate = FLYX_GATE_SEPARATE;
+    a.q = a.gate_w = a.k = a.v = a.o = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+    a.norm.w = a.q_norm.w = a.k_norm.w = -1;
+    if (!only_gate) {
+      a.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
+      a.lora[FLYX_LIN_K] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
+      a.lora[FLYX_LIN_V] = {dd.w({r, H}), dd.w({KV, r}), r, 2.0f};
+      a.lora[FLYX_LIN_O] = {dd.w({r, Q}), dd.w({H, r}), r, 2.0f};
+    }
+    a.gate_lora = {dd.w({r, H}), dd.w({Q, r}), r, 2.0f};
+    return dd.add(b);
+  };
+  const int full = make_sep(false), gate_only = make_sep(true);
+  // Heterogeneous separate-gate attention: q=3 (->8), gate=12 (->16), k=0 (omitted), v=4 (->8), o=5 (->8).
+  flyx_block mb{};
+  mb.kind = FLYX_BLOCK_ATTN;
+  mb.attn.hidden = H, mb.attn.n_heads = NH, mb.attn.n_kv = NKV, mb.attn.head_dim = HD;
+  mb.attn.gate = FLYX_GATE_SEPARATE;
+  mb.attn.q = mb.attn.gate_w = mb.attn.k = mb.attn.v = mb.attn.o = mb.attn.q_b = mb.attn.k_b = mb.attn.v_b =
+      mb.attn.o_b = mb.attn.sinks = -1;
+  mb.attn.norm.w = mb.attn.q_norm.w = mb.attn.k_norm.w = -1;
+  mb.attn.lora[FLYX_LIN_Q] = {dd.w({3, H}), dd.w({Q, 3}), 3, 2.0f};
+  mb.attn.gate_lora = {dd.w({12, H}), dd.w({Q, 12}), 12, 1.5f};
+  mb.attn.lora[FLYX_LIN_V] = {dd.w({4, H}), dd.w({KV, 4}), 4, 0.5f};
+  mb.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.0f};
+  const int mixed = dd.add(mb);
+  const flyx_model_desc d = dd.view();
+  const uint64_t expected_full = round128(4 * R * H)  // q | gate | k | v a's stacked
+                                 + round128(R * Q)    // o's a
+                                 + round128(Q * R) + round128(Q * R) + round128(KV * R) + round128(KV * R) +
+                                 round128(H * R);
+  const uint64_t expected_gate_only = round128(R * H) + round128(Q * R);
+  const uint64_t expected_mixed = round128((8ull + 16ull + 8ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
+                                  round128(16ull * Q) + round128(8ull * KV) + round128(8ull * H);
+  flyx_lora ml[5];
+  int min_d[5], mout_d[5];
+  const int mn = as::attn_loras(d.blocks[size_t(mixed)].attn, ml, min_d, mout_d);
+  check(mn == 5 && as::in_padded_rank(ml, 4) == 32 && as::out_padded_rank(ml[4]) == 8 &&
+            as::max_padded_rank(ml, 5) == 16,
+        "separate gate mixed: attn_loras(5), in_padded_rank=32, out_padded_rank=8, max_padded_rank=16");
+  check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected_full,
+        "separate gate: 5 active linears (a_in stacks 4, a_out, 5 b's)");
+  check(as::block_pieces(d, gate_only).size() == 2 && as::block_elems(d, gate_only) == expected_gate_only &&
+            as::block_bytes(d, gate_only) == 2 * expected_gate_only,
+        "separate gate_lora-only: omits rank-0 q/k/v/o and bills gate_lora a+b only");
+  check(as::block_pieces(d, mixed).size() == 6 && as::block_elems(d, mixed) == expected_mixed,
+        "separate gate heterogeneous: omits rank-0 k and pads q=8, gate=16, v=8, o=8 individually");
+}
+
 }  // namespace
 
 int main() {
@@ -227,5 +284,6 @@ int main() {
   moe_stack();
   heterogeneous_and_output_only_blocks();
   head_and_visits();
+  attention_separate_gate();
   return flyx::test::finish("adapter_sizing_test");
 }

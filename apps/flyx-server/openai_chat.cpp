@@ -4,7 +4,7 @@
 // Extensions understood (as in vLLM): top_k; chat_template_kwargs.enable_thinking
 // (or enable_thinking at the top level); the reply's thinking comes back as
 // message.reasoning_content (delta.reasoning_content when streaming).
-#include "apps/flyx-server/server.h"
+#include "apps/flyx-server/openai_chat.h"
 #include "core/render/chat_json.h"
 
 namespace flyx::server {
@@ -117,6 +117,87 @@ ojson tool_call_json(const ToolCall& c, int index, bool with_index) {
   return j;
 }
 
+bool parse_int_in_range(const ojson& v, int lo, int hi, int* out) {
+  if (v.is_boolean()) return false;
+  if (v.is_number_unsigned()) {
+    const uint64_t x = v.get<uint64_t>();
+    if (hi < 0 || x < static_cast<uint64_t>(std::max(0, lo)) || x > static_cast<uint64_t>(hi)) return false;
+    *out = static_cast<int>(x);
+    return true;
+  }
+  if (v.is_number_integer()) {
+    const int64_t x = v.get<int64_t>();
+    if (x < lo || x > hi) return false;
+    *out = static_cast<int>(x);
+    return true;
+  }
+  return false;
+}
+
+bool read_chat_logprobs(const ojson& body, Request* in, std::string* err) {
+  bool want_lp = false;
+  if (!read_optional_bool(body, "logprobs", &want_lp, err)) return false;
+  int top_k = 0;
+  bool has_top = false;
+  if (const auto it = body.find("top_logprobs"); it != body.end() && !it->is_null()) {
+    if (!parse_int_in_range(*it, 0, FLYX_MAX_TOP_LOGPROBS, &top_k)) {
+      *err = "top_logprobs must be an integer between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
+      return false;
+    }
+    has_top = true;
+  }
+  if (has_top && !want_lp) {
+    *err = "top_logprobs requires logprobs to be true";
+    return false;
+  }
+  in->gen.logprobs = want_lp;
+  in->gen.top_logprobs = want_lp ? top_k : 0;
+  return true;
+}
+
+bool read_completions_logprobs(const ojson& body, Request* in, std::string* err) {
+  const auto it = body.find("logprobs");
+  if (it == body.end() || it->is_null()) return true;
+  int top_k = 0;
+  if (!parse_int_in_range(*it, 0, FLYX_MAX_TOP_LOGPROBS, &top_k)) {
+    *err = "logprobs must be null or an integer between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
+    return false;
+  }
+  in->gen.logprobs = true;
+  in->gen.top_logprobs = top_k;
+  return true;
+}
+
+ojson chat_logprobs_json(const Tokenizer& tok, const std::vector<TokenLogprobEntry>& entries) {
+  ojson content = ojson::array();
+  for (const auto& e : entries) content.push_back(format_token_logprob_json(tok, e, /*include_id=*/false));
+  return {{"content", std::move(content)}};
+}
+
+ojson completions_logprobs_json(const Tokenizer& tok, const std::vector<TokenLogprobEntry>& entries, int* text_offset) {
+  ojson tokens = ojson::array();
+  ojson token_logprobs = ojson::array();
+  ojson top_logprobs = ojson::array();
+  ojson offsets = ojson::array();
+  for (const auto& e : entries) {
+    const std::string tok_str = utf8_lossy(tok.token_bytes(e.token_id));
+    tokens.push_back(tok_str);
+    token_logprobs.push_back(static_cast<double>(e.lp.logprob));
+    ojson top = ojson::object();
+    for (int k = 0; k < e.lp.n_top && k < FLYX_MAX_TOP_LOGPROBS; ++k) {
+      const std::string key = utf8_lossy(tok.token_bytes(e.lp.top_ids[k]));
+      if (!top.contains(key)) top[key] = static_cast<double>(e.lp.top_logprobs[k]);
+    }
+    top_logprobs.push_back(std::move(top));
+    offsets.push_back(*text_offset);
+    *text_offset += static_cast<int>(tok_str.size());
+  }
+  return {{"tokens", std::move(tokens)},
+          {"token_logprobs", std::move(token_logprobs)},
+          {"top_logprobs", std::move(top_logprobs)},
+          {"text_offset", std::move(offsets)}};
+}
+
 // Common request fields -> job input.  Returns false with an error message.
 bool read_common(const ojson& body, Request* in, bool* stream, bool* include_usage, std::string* err) {
   if (!read_optional_bool(body, "stream", stream, err)) return false;
@@ -159,24 +240,10 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kChat);
   std::string err;
   bool stream = false, include_usage = false;
-  if (!body.contains("messages") ||
-      !messages_from_openai(body["messages"], &in.messages, &err, document_options(s)))
-    return send_openai_error(res, 400, err.empty() ? "messages missing" : err);
-  if (body.contains("tools") && !tools_from_openai(body["tools"], &in.tools, &err)) return send_openai_error(res, 400, err);
-  if (!rules_from_openai(body, in.tools, &in.rules, &err)) return send_openai_error(res, 400, err);
-  if (in.rules.tools == ReplyRules::kNone) in.tools.clear();  // as if none were offered
-  ojson request_kwargs = ojson::object();
-  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
-    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, &err))
-      return send_openai_error(res, 400, err);
-  }
-  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
-    if (!it->is_boolean()) return send_openai_error(res, 400, "enable_thinking must be a boolean");
-    request_kwargs["enable_thinking"] = *it;
-  }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in.chat_options, &err))
-    return send_openai_error(res, 400, err);
+  if (!parse_openai_chat_prompt(s, body, &in, &err)) return send_openai_error(res, 400, err);
   if (!read_common(body, &in, &stream, &include_usage, &err)) return send_openai_error(res, 400, err);
+  if (!read_chat_logprobs(body, &in, &err)) return send_openai_error(res, 400, err);
+  const bool want_logprobs = in.gen.logprobs;
 
   AdmittedJob ad;
   if (!admit_job(s, res, std::move(in), "chat", "chatcmpl-", stream, body, arrival, false, true,
@@ -196,20 +263,24 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
       msg["tool_calls"] = ojson::array();
       for (size_t i = 0; i < c.calls.size(); ++i) msg["tool_calls"].push_back(tool_call_json(c.calls[i], int(i), false));
     }
+    ojson lp = want_logprobs ? chat_logprobs_json(ad.served.sched->tokenizer(), c.logprobs) : ojson(nullptr);
     ojson out = completion_object(id, "chat.completion", created, model,
                                   ojson::array({{{"index", 0},
                                                  {"message", msg},
+                                                 {"logprobs", std::move(lp)},
                                                  {"finish_reason", finish_reason(c.result, int(c.calls.size()))}}}));
     out["usage"] = usage_json(c.result);
     return send_json(res, 200, out);
   }
 
+  auto sched_for_tok = ad.served.sched;
   stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
-                [id, created, model, include_usage](httplib::DataSink& sink, auto& next) {
-                  auto chunk = [&](const ojson& delta, const ojson& finish) {
+                [id, created, model, include_usage, want_logprobs, sched_for_tok](httplib::DataSink& sink, auto& next) {
+                  auto chunk = [&](const ojson& delta, const ojson& finish, const ojson& lp = nullptr) {
                     return sse_data(sink, completion_object(id, "chat.completion.chunk", created, model,
                                                             ojson::array({{{"index", 0},
                                                                            {"delta", delta},
+                                                                           {"logprobs", lp},
                                                                            {"finish_reason", finish}}})));
                   };
                   const std::string delta_base =
@@ -217,7 +288,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                   const std::string content_prefix = delta_base + "\"content\":";
                   const std::string reasoning_prefix = delta_base + "\"reasoning_content\":";
                   const std::string call_delta_prefix = delta_base + "\"tool_calls\":[{\"index\":";
-                  constexpr std::string_view kDeltaSuffix = "},\"finish_reason\":null}]}\n\n";
+                  constexpr std::string_view kDeltaSuffix = "},\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                   std::string frame;
                   frame.reserve(call_delta_prefix.size() + 128);
                   auto text_chunk = [&](const std::string& prefix, std::string_view text) {
@@ -243,7 +314,12 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                     if (ev.kind == JobEvent::kReasoning) {
                       ok = text_chunk(reasoning_prefix, ev.text);
                     } else if (ev.kind == JobEvent::kContent) {
-                      ok = text_chunk(content_prefix, ev.text);
+                      if (want_logprobs && !ev.logprobs.empty()) {
+                        ok = chunk({{"content", ev.text}}, nullptr,
+                                   chat_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs));
+                      } else {
+                        ok = text_chunk(content_prefix, ev.text);
+                      }
                     } else if (ev.kind == JobEvent::kToolCallStart) {
                       call_open = true;
                       ok = chunk({{"tool_calls", ojson::array({{{"index", calls},
@@ -286,6 +362,8 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   in.text = body["prompt"].get<std::string>();
   in.gen.max_new_tokens = 16;  // the legacy Completions default, also used for max_tokens: null
   if (!read_common(body, &in, &stream, &include_usage, &err)) return send_openai_error(res, 400, err);
+  if (!read_completions_logprobs(body, &in, &err)) return send_openai_error(res, 400, err);
+  const bool want_logprobs = in.gen.logprobs;
 
   AdmittedJob ad;
   if (!admit_job(s, res, std::move(in), "completions", "cmpl-", stream, body, arrival, false, false,
@@ -298,21 +376,25 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   if (!stream) {
     Collected c;
     if (!collect_reply(ad, req, res, "prompt", &c)) return;
+    int text_offset = 0;
+    ojson lp = want_logprobs ? completions_logprobs_json(ad.served.sched->tokenizer(), c.logprobs, &text_offset)
+                             : ojson(nullptr);
     ojson out = completion_object(id, "text_completion", created, model,
                                   ojson::array({{{"index", 0},
                                                  {"text", c.content},
-                                                 {"logprobs", nullptr},
+                                                 {"logprobs", std::move(lp)},
                                                  {"finish_reason", finish_reason(c.result, 0)}}}));
     out["usage"] = usage_json(c.result);
     return send_json(res, 200, out);
   }
+  auto sched_for_tok = ad.served.sched;
   stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
-                [id, created, model, include_usage](httplib::DataSink& sink, auto& next) {
-                  auto chunk = [&](const std::string& text, const ojson& finish) {
+                [id, created, model, include_usage, want_logprobs, sched_for_tok](httplib::DataSink& sink, auto& next) {
+                  auto chunk = [&](const std::string& text, const ojson& finish, const ojson& lp = nullptr) {
                     return sse_data(sink, completion_object(id, "text_completion", created, model,
                                                             ojson::array({{{"index", 0},
                                                                            {"text", text},
-                                                                           {"logprobs", nullptr},
+                                                                           {"logprobs", lp},
                                                                            {"finish_reason", finish}}})));
                   };
                   const std::string text_prefix =
@@ -320,14 +402,20 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
                   constexpr std::string_view kTextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                   std::string frame;
                   frame.reserve(text_prefix.size() + 128);
+                  int text_offset = 0;
                   JobEvent ev;
                   bool ok = true;
                   while (ok && next(&ev)) {
                     if (ev.kind == JobEvent::kContent) {
-                      frame.assign(text_prefix);
-                      append_json_string(&frame, ev.text);
-                      frame.append(kTextSuffix);
-                      ok = sink.write(frame.data(), frame.size());
+                      if (want_logprobs && !ev.logprobs.empty()) {
+                        ok = chunk(ev.text, nullptr,
+                                   completions_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs, &text_offset));
+                      } else {
+                        frame.assign(text_prefix);
+                        append_json_string(&frame, ev.text);
+                        frame.append(kTextSuffix);
+                        ok = sink.write(frame.data(), frame.size());
+                      }
                     } else if (ev.kind == JobEvent::kError || ev.kind == JobEvent::kDone) {
                       return finish_openai_stream(
                           sink, ev, "prompt", "text_completion", id, created, model, include_usage,
@@ -339,6 +427,102 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
 }
 
 }  // namespace
+
+std::string utf8_lossy(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  const size_t n = raw.size();
+  for (size_t i = 0; i < n;) {
+    const uint8_t b0 = static_cast<uint8_t>(raw[i]);
+    if (b0 < 0x80u) {
+      out.push_back(static_cast<char>(b0));
+      ++i;
+      continue;
+    }
+    int len = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if ((b0 & 0xE0u) == 0xC0u) {
+      len = 2;
+      cp = b0 & 0x1Fu;
+      min_cp = 0x80u;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      len = 3;
+      cp = b0 & 0x0Fu;
+      min_cp = 0x800u;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      len = 4;
+      cp = b0 & 0x07u;
+      min_cp = 0x10000u;
+    }
+    bool ok = len >= 2 && i + size_t(len) <= n;
+    for (int k = 1; ok && k < len; ++k) {
+      const uint8_t bk = static_cast<uint8_t>(raw[i + size_t(k)]);
+      if ((bk & 0xC0u) != 0x80u) ok = false;
+      cp = (cp << 6) | (bk & 0x3Fu);
+    }
+    if (ok && cp >= min_cp && cp <= 0x10FFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+      out.append(raw.data() + i, size_t(len));
+      i += size_t(len);
+    } else {
+      out.append("\xEF\xBF\xBD", 3);
+      ++i;
+    }
+  }
+  return out;
+}
+
+ojson token_bytes_json(std::string_view raw) {
+  ojson arr = ojson::array();
+  for (char c : raw) arr.push_back(static_cast<int>(static_cast<uint8_t>(c)));
+  return arr;
+}
+
+ojson format_token_logprob_json(const Tokenizer& tok, const TokenLogprobEntry& entry, bool include_id) {
+  const std::string_view raw = tok.token_bytes(entry.token_id);
+  ojson top = ojson::array();
+  for (int k = 0; k < entry.lp.n_top && k < FLYX_MAX_TOP_LOGPROBS; ++k) {
+    const int32_t tid = entry.lp.top_ids[k];
+    const std::string_view traw = tok.token_bytes(tid);
+    ojson item = ojson::object();
+    if (include_id) item["id"] = tid;
+    item["token"] = utf8_lossy(traw);
+    item["logprob"] = static_cast<double>(entry.lp.top_logprobs[k]);
+    item["bytes"] = token_bytes_json(traw);
+    top.push_back(std::move(item));
+  }
+  ojson obj = ojson::object();
+  if (include_id) obj["id"] = entry.token_id;
+  obj["token"] = utf8_lossy(raw);
+  obj["logprob"] = static_cast<double>(entry.lp.logprob);
+  obj["bytes"] = token_bytes_json(raw);
+  obj["top_logprobs"] = std::move(top);
+  return obj;
+}
+
+bool parse_openai_chat_prompt(Server* s, const ojson& body, Request* in, std::string* err) {
+  if (!body.contains("messages") ||
+      !messages_from_openai(body["messages"], &in->messages, err, document_options(s))) {
+    if (err && err->empty()) *err = "messages missing";
+    return false;
+  }
+  if (body.contains("tools") && !tools_from_openai(body["tools"], &in->tools, err)) return false;
+  if (!rules_from_openai(body, in->tools, &in->rules, err)) return false;
+  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
+  ojson request_kwargs = ojson::object();
+  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
+    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, err)) return false;
+  }
+  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) {
+      if (err) *err = "enable_thinking must be a boolean";
+      return false;
+    }
+    request_kwargs["enable_thinking"] = *it;
+  }
+  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
+  return true;
+}
 
 void add_openai_chat_routes(httplib::Server& http, Server* s) {
   auto model_object = [](const ModelHost::Served& m) -> ojson {

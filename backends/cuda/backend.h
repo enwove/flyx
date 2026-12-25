@@ -150,9 +150,9 @@ inline void destroy_side(SideStream& s) {
 //                         launch into the code of an architecture where a GPU table that this code runs names
 //                         blocks_round_wide (tables::bucket_runs) and refuses 32 at the load on other code;
 //                         FLYX_TUNE_CANDIDATES=ON has it on every architecture.  The same bits.
-//   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
-//                         it its rank divides into), not lora_lanes' choice; other bits
-//   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
+//   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (clamped to the
+//                         rank's 8-element steps), not lora_lanes' choice; other bits
+//   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (ranks <= 32)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches, 128 rows or more): the
 //                         BlockUnion kernel on e4m3 tensor cores where its code is sm_90's, else the per-row kernels
@@ -1742,6 +1742,7 @@ struct flyx_seq {
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
+    bool want_logprobs = false;
   };
   std::deque<PendingOp> pending;
   std::atomic<int> write_hi{0};        // upper bound on position + in_flight_rows(); read across threads in copy_home
@@ -1848,6 +1849,33 @@ struct flyx_seq {
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
     ple_prefetch.release();  // its reads into the session's host buffers end before those are freed
+    if (capture_buf) {
+      cudaFree(capture_buf);
+      capture_buf = nullptr;
+      capture_buf_bytes = 0;
+    }
+    if (lp_row_dev) {
+      cudaFree(lp_row_dev);
+      lp_row_dev = nullptr;
+    }
+    if (lp_ring_dev) {
+      cudaFree(lp_ring_dev);
+      lp_ring_dev = nullptr;
+    }
+    if (lp_ring_host) {
+      cudaFreeHost(lp_ring_host);
+      lp_ring_host = nullptr;
+      lp_ring_host_dev = nullptr;
+    }
+    if (score_targets_dev) {
+      cudaFree(score_targets_dev);
+      score_targets_dev = nullptr;
+    }
+    if (score_out_dev) {
+      cudaFree(score_out_dev);
+      score_out_dev = nullptr;
+    }
+    score_cap_rows = 0;
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
@@ -2136,6 +2164,19 @@ struct flyx_seq {
   size_t index_scores_bytes = 0, index_select_scratch_bytes = 0;
   size_t qsa_spill_kv_bytes = 0, qsa_spill_scale_bytes = 0;
   size_t transient_pool_bytes = 0;                  // shared transient pool bytes without own.gathered
+  // Lazy device staging for prefill activation capture (0 bytes when unused; freed in ~flyx_seq).
+  void* capture_buf = nullptr;
+  size_t capture_buf_bytes = 0;
+  // Lazy logprobs ring & prefill scoring scratch (ABI 145; 0 bytes when unused; freed in ~flyx_seq).
+  flyx_token_logprob* lp_row_dev = nullptr;
+  flyx_token_logprob* lp_ring_dev = nullptr;
+  flyx_token_logprob* lp_ring_host = nullptr;
+  flyx_token_logprob* lp_ring_host_dev = nullptr;
+  uint64_t lp_ring_seq[flyx::cuda::kRing]{};
+  int32_t lp_ring_n[flyx::cuda::kRing]{};
+  int32_t* score_targets_dev = nullptr;
+  flyx_token_logprob* score_out_dev = nullptr;
+  size_t score_cap_rows = 0;
   std::vector<flyx::cuda::QsaCtl> qsa_seen;         // their counts as qsa_collect last added them to the model's
   // The QSA caches' reuse distances since the last call, added to the model's (flyx_bmodel::qsa_reuse).
   void qsa_collect();
@@ -2440,6 +2481,60 @@ struct ResState {
   } pending_moe{};
 };
 
+struct CaptureHookDev {
+  int32_t block = -1;
+  int32_t proj = FLYX_PROJ_NONE;
+  int32_t in_dim = 0;
+  int32_t out_dim = 0;
+  float* in_dev = nullptr;   // [n_matched, in_dim] if want_in, else nullptr
+  float* out_dev = nullptr;  // [n_matched, out_dim] if want_out, else nullptr
+  float* in_host = nullptr;  // caller in_dst + k_lo * in_dim if want_in
+  float* out_host = nullptr; // caller out_dst + k_lo * out_dim if want_out
+};
+
+struct CaptureSubSlice {
+  const int32_t* src_rows = nullptr;  // device [n_rows]: local row index within this sub-pass
+  const int32_t* dst_rows = nullptr;  // device [n_rows]: destination row index within [0, n_matched)
+  int32_t dst_off = 0;                // contiguous offset in [0, n_matched) (dst_rows[i] == dst_off + i)
+  int32_t n_rows = 0;
+};
+
+struct CaptureRun {
+  int32_t k_lo = 0;
+  int32_t n_matched = 0;
+  std::vector<CaptureHookDev> hooks;
+  std::vector<CaptureSubSlice> subs;
+  std::unordered_map<int32_t, std::vector<size_t>> by_block;
+
+  bool has_block(int32_t blk) const { return blk >= 0 && by_block.find(blk) != by_block.end(); }
+  const CaptureSubSlice& slice(int sub) const { return subs[size_t(sub >= 0 ? sub : 0)]; }
+  template <class Fn>
+  void for_each(int32_t blk, int32_t proj, Fn&& fn) const {
+    const auto it = by_block.find(blk);
+    if (it == by_block.end()) return;
+    for (size_t idx : it->second)
+      if (hooks[idx].proj == proj) fn(hooks[idx]);
+  }
+  bool wants_in(int32_t blk, int32_t proj) const {
+    bool yes = false;
+    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.in_dev != nullptr; });
+    return yes;
+  }
+  bool wants_out(int32_t blk, int32_t proj) const {
+    bool yes = false;
+    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.out_dev != nullptr; });
+    return yes;
+  }
+};
+
+struct ScoreRun {
+  const int32_t* targets_host = nullptr;  // [rows] host targets (-1 = skip row)
+  const int32_t* targets_dev = nullptr;   // [rows] device targets
+  flyx_token_logprob* out_dev = nullptr;  // [rows] device output
+  int rows = 0;
+  int top_logprobs = 0;
+};
+
 struct BatchPass;
 struct Pass {
   flyx_plan* p;
@@ -2496,6 +2591,10 @@ struct Pass {
   // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
   bool return_to_decode = false;
   uint64_t* direct_expert_epoch = nullptr;  // shared by every branch of a round graph during capture
+  const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
+  const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
+  bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 145)
+  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2726,6 +2825,15 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 int request_boundary(flyx_seq* s, int32_t begin);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
+// Temporary device staging for prefill activation capture (0 bytes when capture is off; released on prefill_ex exit
+// and in ~flyx_seq).
+void* ensure_capture_scratch(flyx_seq* s, size_t bytes);
+void free_capture_scratch(flyx_seq* s);
+// Lazy per-session logprobs ring (freed in ~flyx_seq) and temporary teacher-forcing scoring scratch (0 bytes when
+// unused; released on prefill_ex/score_head exit and in ~flyx_seq).
+void ensure_logprobs_scratch(flyx_seq* s);
+void ensure_score_scratch(flyx_seq* s, size_t rows);
+void free_score_scratch(flyx_seq* s) noexcept;
 
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
@@ -2807,9 +2915,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 // The round launch_batch hands run_batch, of n sequences of one model by their round plans and requests: the
 // sequences in the order of their addresses (order[i]: the caller's index of the round's i-th), the rows in the first
 // one's row buffers on the model's stream of such rounds, each sequence's pass on its slice of them, with what its
-// attention reads of a low-bit copy (flyx_seq::strata_phase) and whether its request has a penalty.  It reads the
-// sequences and launches nothing: what a round sends ahead of its rows on its sequences' own streams, its graphs and
-// its accounts are launch_batch's.
+// attention reads of a low-bit copy (flyx_seq::strata_phase), whether its request has a penalty and whether it asks
+// for its tokens' log-probabilities (Pass::want_logprobs).  It reads the sequences and launches nothing: what a round
+// sends ahead of its rows on its sequences' own streams, its graphs and its accounts are launch_batch's.
 BatchPass batch_pass(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
                      int* order);
 // Testing: the next round of several sequences that comes to `point` fails there, once, as a driver call refused
@@ -2861,6 +2969,8 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+int read_logprobs(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap);
+int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 // runtime/startup_probe.cpp (device timing & PCIe/HBM bandwidth probes)

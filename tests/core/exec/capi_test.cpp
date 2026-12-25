@@ -5,6 +5,7 @@
 // required together with a JSON answer is refused, the reader's words for it.
 //
 //   capi_test TINY.flyx BACKEND
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -157,7 +158,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: capi_test TINY.flyx BACKEND\n");
     return 2;
   }
-  check(flyx_api_version() == FLYX_API_VERSION, "the library answers the header's API version");
+  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 8u,
+        "the library answers the header's API version (8)");
   {
     flyx_load_options o{};
     o.max_ctx = 64;
@@ -209,5 +211,245 @@ int main(int argc, char** argv) {
   check(over.tokens > 0 && over.tokens == over.override_ids && over.tokens != own.tokens,
         "chat_template in the load options renders the request (" + std::to_string(over.tokens) +
             " prompt tokens, the override's text " + std::to_string(over.override_ids) + ") " + err);
+  // API v7: flyx_capture_activations + flyx_capture_result_free
+  {
+    flyx_load_options o{};
+    o.max_ctx = 256;
+    o.backend = argv[2];
+    o.speculative = 0;
+    flyx_error e{};
+    flyx_engine* eng = flyx_load(argv[1], &o, &e);
+    check(eng != nullptr, std::string("capture C API load: ") + e.message);
+    if (eng) {
+      flyx_session* s = flyx_session_new(eng);
+      check(s != nullptr, "capture C API session");
+      if (s) {
+        const flyx_capture_hook hooks[3] = {
+            {0, "linear_attn.out_proj", 1, 1},
+            {3, "self_attn.o_proj", 1, 1},
+            {0, "mlp.down_proj", 0, 1},
+        };
+        const int32_t positions[2] = {-2, -1};
+        flyx_capture_req cap{};
+        cap.hooks = hooks;
+        cap.n_hooks = 3;
+        cap.positions = positions;
+        cap.n_positions = 2;
+        cap.no_prefix_reuse = 0;
+
+        flyx_request rq{};
+        rq.text = "The quick brown fox jumps over the lazy dog";
+        flyx_capture_result* res = nullptr;
+        flyx_usage u{};
+        const int rc = flyx_capture_activations(s, &rq, &cap, &res, &u, &e);
+        check(rc == 0 && res != nullptr, std::string("flyx_capture_activations succeeds: ") + e.message);
+        if (res) {
+          check(res->n_tensors == 5 && res->n_positions == 2 && res->prompt_tokens >= 2 &&
+                    res->positions[0] == res->prompt_tokens - 2 && res->positions[1] == res->prompt_tokens - 1 &&
+                    u.new_tokens == 0 && u.prompt_tokens == res->prompt_tokens,
+                "capture C API returns 5 tensors at [-2,-1] with 0 decoded tokens");
+          bool all_finite = true, any_nonzero = false;
+          for (int32_t i = 0; i < res->n_tensors; ++i) {
+            const flyx_capture_tensor& t = res->tensors[i];
+            check(t.rows == 2 && t.cols > 0 && t.data != nullptr && t.name != nullptr,
+                  std::string("capture C API tensor ") + (t.name ? t.name : "<null>"));
+            for (int32_t k = 0; k < t.rows * t.cols; ++k) {
+              if (!std::isfinite(t.data[k])) all_finite = false;
+              if (t.data[k] != 0.f) any_nonzero = true;
+            }
+          }
+          check(all_finite && any_nonzero, "capture C API tensors are finite and non-zero");
+          flyx_capture_result_free(res);
+        }
+        // Invalid requests: null args, unknown projection, out-of-range position
+        flyx_capture_result* bad = nullptr;
+        check(flyx_capture_activations(nullptr, &rq, &cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects null session");
+        const flyx_capture_hook bad_hk = {0, "no_such_proj", 1, 0};
+        flyx_capture_req bad_cap{&bad_hk, 1, positions, 2, 0};
+        check(flyx_capture_activations(s, &rq, &bad_cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects unknown projection");
+        const int32_t bad_pos = 9999;
+        flyx_capture_req bad_pos_cap{hooks, 1, &bad_pos, 1, 0};
+        check(flyx_capture_activations(s, &rq, &bad_pos_cap, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_capture_activations rejects out-of-range position");
+        flyx_capture_result_free(nullptr);
+        flyx_session_free(s);
+      }
+      flyx_unload(eng);
+    }
+  }
+  // API v8: flyx_request logprobs/top_logprobs + flyx_score / flyx_score_result_free
+  {
+    flyx_load_options o{};
+    o.max_ctx = 256;
+    o.backend = argv[2];
+    o.speculative = 0;
+    flyx_error e{};
+    flyx_engine* eng = flyx_load(argv[1], &o, &e);
+    check(eng != nullptr, std::string("logprobs/score C API load: ") + e.message);
+    if (eng) {
+      flyx_session* s = flyx_session_new(eng);
+      check(s != nullptr, "logprobs/score C API session");
+      if (s) {
+        const char* prompt = "The quick brown fox jumps";
+        // 1. Plain generation with logprobs=0 -> ev->logprobs == nullptr
+        std::vector<int32_t> toks_off;
+        bool saw_non_null_lp = false;
+        auto cb_off = [](const flyx_event* ev, void* user) -> int {
+          auto* st = static_cast<std::pair<std::vector<int32_t>*, bool*>*>(user);
+          if (ev->kind == FLYX_EVENT_TEXT) {
+            if (ev->logprobs != nullptr) *st->second = true;
+            st->first->insert(st->first->end(), ev->tokens, ev->tokens + ev->n_tokens);
+          }
+          return 0;
+        };
+        flyx_request rq_off{};
+        rq_off.text = prompt;
+        rq_off.max_new_tokens = 8;
+        rq_off.ignore_eos = 1;
+        std::pair<std::vector<int32_t>*, bool*> st_off{&toks_off, &saw_non_null_lp};
+        check(flyx_generate(s, &rq_off, cb_off, &st_off, nullptr, &e) == 0 && toks_off.size() == 8 && !saw_non_null_lp,
+              "flyx_generate logprobs=0 yields ev->logprobs == nullptr");
+
+        // 2. Generation with logprobs=1, top_logprobs=5 -> exact same tokens + valid logprobs
+        struct LpCap {
+          std::vector<int32_t> toks;
+          std::vector<flyx_token_logprob> lps;
+          bool missing = false;
+        } cap_on;
+        auto cb_on = [](const flyx_event* ev, void* user) -> int {
+          auto* st = static_cast<LpCap*>(user);
+          if (ev->kind == FLYX_EVENT_TEXT && ev->n_tokens > 0) {
+            if (!ev->logprobs) {
+              st->missing = true;
+            } else {
+              st->lps.insert(st->lps.end(), ev->logprobs, ev->logprobs + ev->n_tokens);
+            }
+            st->toks.insert(st->toks.end(), ev->tokens, ev->tokens + ev->n_tokens);
+          }
+          return 0;
+        };
+        flyx_request rq_on = rq_off;
+        rq_on.logprobs = 1;
+        rq_on.top_logprobs = 5;
+        check(flyx_generate(s, &rq_on, cb_on, &cap_on, nullptr, &e) == 0 && !cap_on.missing &&
+                  cap_on.toks == toks_off && cap_on.lps.size() == toks_off.size(),
+              "flyx_generate logprobs=1 top_logprobs=5 keeps identical tokens and populates ev->logprobs");
+        bool lp_valid = true;
+        for (const auto& lp : cap_on.lps) {
+          if (!std::isfinite(lp.logprob) || lp.logprob > 1e-5f || lp.n_top != 5) lp_valid = false;
+          for (int k = 0; k < lp.n_top; ++k) {
+            if (!std::isfinite(lp.top_logprobs[k]) || lp.top_ids[k] < 0) lp_valid = false;
+            if (k > 0 && lp.top_logprobs[k] > lp.top_logprobs[k - 1] + 1e-6f) lp_valid = false;
+          }
+          if (lp.n_top > 0 && lp.logprob > lp.top_logprobs[0] + 1e-5f) lp_valid = false;
+        }
+        check(lp_valid, "flyx_generate logprobs are finite, <= 0, and top_logprobs sorted descending");
+
+        // Invalid logprobs combinations rejected
+        flyx_request rq_bad = rq_off;
+        rq_bad.logprobs = 0;
+        rq_bad.top_logprobs = 5;
+        check(flyx_generate(s, &rq_bad, nullptr, nullptr, nullptr, &e) != 0,
+              "flyx_generate rejects top_logprobs > 0 when logprobs == 0");
+        rq_bad.logprobs = 1;
+        rq_bad.top_logprobs = FLYX_MAX_TOP_LOGPROBS + 1;
+        check(flyx_generate(s, &rq_bad, nullptr, nullptr, nullptr, &e) != 0,
+              "flyx_generate rejects top_logprobs > FLYX_MAX_TOP_LOGPROBS");
+
+        // 3. flyx_score on generated tokens -> exact parity with generation logprobs + warm prefix reuse
+        flyx_request score_prompt{};
+        score_prompt.text = prompt;
+        flyx_score_req sreq{};
+        sreq.continuation_tokens = cap_on.toks.data();
+        sreq.n_continuation_tokens = int32_t(cap_on.toks.size());
+        sreq.top_logprobs = 5;
+        sreq.no_prefix_reuse = 1;
+        flyx_score_result* sres = nullptr;
+        flyx_usage su{};
+        e = {};
+        const int src = flyx_score(s, &score_prompt, &sreq, &sres, &su, &e);
+        check(src == 0 && sres != nullptr, std::string("flyx_score cold succeeds: ") + e.message);
+        if (sres) {
+          check(sres->n_tokens == int32_t(cap_on.toks.size()) && sres->reused_tokens == 0 && sres->prompt_tokens > 0 &&
+                    su.new_tokens == 0 && su.prompt_tokens == sres->prompt_tokens,
+                "flyx_score cold populates metadata and usage");
+          double sum_check = 0.0;
+          double max_diff = 0.0;
+          bool top_ok = true;
+          for (int32_t i = 0; i < sres->n_tokens; ++i) {
+            check(sres->token_ids[i] == cap_on.toks[size_t(i)], "flyx_score token_id matches");
+            sum_check += double(sres->logprobs[i].logprob);
+            max_diff = std::max(max_diff, std::fabs(double(sres->logprobs[i].logprob) -
+                                                    double(cap_on.lps[size_t(i)].logprob)));
+            if (sres->logprobs[i].n_top != cap_on.lps[size_t(i)].n_top) top_ok = false;
+            for (int k = 0; top_ok && k < sres->logprobs[i].n_top; ++k) {
+              if (sres->logprobs[i].top_ids[k] != cap_on.lps[size_t(i)].top_ids[k] ||
+                  std::fabs(double(sres->logprobs[i].top_logprobs[k]) -
+                            double(cap_on.lps[size_t(i)].top_logprobs[k])) > 1e-5)
+                top_ok = false;
+            }
+          }
+          check(max_diff < 1e-5 && top_ok,
+                "flyx_score matches generation logprobs & top_logprobs (max_diff=" + std::to_string(max_diff) + ")");
+          check(std::fabs(sres->sum_logprob - sum_check) < 1e-5 &&
+                    std::fabs(sres->mean_logprob - sum_check / double(sres->n_tokens)) < 1e-5,
+                "flyx_score sum_logprob and mean_logprob are consistent");
+          flyx_score_result_free(sres);
+        }
+
+        // Repeat with prefix reuse -> reused_tokens == prompt_tokens (exercises score_head!)
+        sreq.no_prefix_reuse = 0;
+        flyx_score_result* sres_warm = nullptr;
+        e = {};
+        check(flyx_score(s, &score_prompt, &sreq, &sres_warm, nullptr, &e) == 0 && sres_warm != nullptr,
+              std::string("flyx_score warm succeeds: ") + e.message);
+        if (sres_warm) {
+          double warm_diff = 0.0;
+          for (int32_t i = 0; i < sres_warm->n_tokens; ++i)
+            warm_diff = std::max(warm_diff, std::fabs(double(sres_warm->logprobs[i].logprob) -
+                                                      double(cap_on.lps[size_t(i)].logprob)));
+          check(sres_warm->reused_tokens == sres_warm->prompt_tokens && warm_diff < 1e-5,
+                "flyx_score warm reuses full prompt via score_head (reused=" +
+                    std::to_string(sres_warm->reused_tokens) + "/" + std::to_string(sres_warm->prompt_tokens) +
+                    ", max_diff=" + std::to_string(warm_diff) + ")");
+          flyx_score_result_free(sres_warm);
+        }
+
+        // Text continuation
+        flyx_score_req treq{};
+        treq.continuation = " over the lazy dog";
+        treq.top_logprobs = 3;
+        flyx_score_result* tres = nullptr;
+        e = {};
+        check(flyx_score(s, &score_prompt, &treq, &tres, nullptr, &e) == 0 && tres != nullptr && tres->n_tokens > 0 &&
+                  std::isfinite(tres->sum_logprob),
+              std::string("flyx_score text continuation succeeds: ") + e.message);
+        flyx_score_result_free(tres);
+
+        // Invalid flyx_score calls
+        flyx_score_result* bad = nullptr;
+        check(flyx_score(nullptr, &score_prompt, &sreq, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_score rejects null session");
+        flyx_score_req both_req{};
+        both_req.continuation = "hi";
+        both_req.continuation_tokens = cap_on.toks.data();
+        both_req.n_continuation_tokens = 1;
+        check(flyx_score(s, &score_prompt, &both_req, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_score rejects both continuation and continuation_tokens");
+        flyx_score_req none_req{};
+        check(flyx_score(s, &score_prompt, &none_req, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_score rejects missing continuation");
+        flyx_score_req bad_top = sreq;
+        bad_top.top_logprobs = FLYX_MAX_TOP_LOGPROBS + 1;
+        check(flyx_score(s, &score_prompt, &bad_top, &bad, nullptr, &e) != 0 && bad == nullptr,
+              "flyx_score rejects top_logprobs > 20");
+        flyx_score_result_free(nullptr);
+        flyx_session_free(s);
+      }
+      flyx_unload(eng);
+    }
+  }
   return flyx::test::finish("capi_test");
 }

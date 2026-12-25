@@ -56,7 +56,7 @@ void norm_project(const float* x, float* h, float* out, int ld_out, int R, const
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
 void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
-                    float* part, const Launch& L, bool split_q8 = false);
+                    float* part, const Launch& L, bool split_q8 = false, float* also = nullptr);
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
 // as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
 // bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
@@ -77,6 +77,7 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr);
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false);
+void head_score(const Pass& ps, const HeadBlock& h);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {
@@ -415,15 +416,18 @@ void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, 
 // (rv.b.h, beside a fused producer's staged ones) theirs.
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
                           const Adapters& l, int ldu);
-// The same in two steps around the linear's own GEMM: lora_begin before it (a round's u = a x, its float32 rows on the
-// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u; the join, then
-// y += b u); x, ldx and K the same to both.
-void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
+// Returns a shallow copy of L with side cleared whenever lora_begin owns L.side (avoiding double-recording
+// L.side->fork / overwriting L.side->join when the concurrent base GEMM runs gemm_blocks_staged_runs).
+Launch lora_base_launch(const Launch& L, int rank, int R);
+// The same in two steps around the linear's own GEMM: lora_begin before it (u = a x, its float32 rows on the
+// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u past
+// kLoraEarlyRows; the join, then y += b u); x, ldx and K the same to both.
+void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
                 const Launch& L);
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
                  int R, int ldu, const Launch& L);
 void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
-                  int ldu, const Launch& L);
+                  int ldu, const Launch& L, float* dst = nullptr);
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 // Gemma 4's E2B / E4B: every layer's input of its own into RowBufs::pli.
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);

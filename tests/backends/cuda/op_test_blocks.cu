@@ -1394,6 +1394,13 @@ void test_blocks_round_glu() {
   const Vec x = randv(size_t(16) * K);
   float* dx = up(x);
   float* dy = dev<float>(size_t(16) * ld);
+  float* d_act_ref = dev<float>(size_t(16) * I);
+  float* d_act_got = dev<float>(size_t(16) * I);
+  auto read_bits = [&](const float* p, size_t cnt) {
+    std::vector<uint32_t> bits(cnt);
+    CK(cuda_copy(bits.data(), p, cnt * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    return bits;
+  };
   struct Bytes {
     std::vector<int8_t> q;
     std::vector<float> d, s;
@@ -1420,6 +1427,7 @@ void test_blocks_round_glu() {
   auto start = [&](int rows, int inter) {  // the round's staged rows, the outputs unwritten
     blocks_stage(dx, K, K, rows, TL, true);
     CK(cudaMemset(dy, 0xFF, size_t(rows) * ld * 4));
+    CK(cudaMemset(d_act_got, 0xA5, size_t(rows) * inter * 4));
     CK(cudaMemset(sc.q8_glu, 0x55, size_t(rows) * inter));
     CK(cudaMemset(sc.q8_glu_scale, 0x55, size_t(rows) * inter / 32 * 4));
     CK(cudaMemset(sc.q8_glu_sums, 0x55, size_t(rows) * inter / 16 * 4));
@@ -1446,10 +1454,11 @@ void test_blocks_round_glu() {
       for (int rows : {1, 2, 3, 4}) {
         start(rows, I);
         gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, TL);
-        swiglu_split(dy, ld, I, rows, TL, true, nullptr, {}, act);
+        swiglu_split(dy, ld, I, rows, TL, true, d_act_ref, {}, act);
         CK(cudaGetLastError());
         const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, rows, I);
-        const RoundGlu glu{dy, ld, I, act};
+        const std::vector<uint32_t> want_act = read_bits(d_act_ref, size_t(rows) * I);
+        const RoundGlu glu{dy, ld, I, act, false, d_act_got};
         Launch L = TL;
         L.glu = &glu;
         for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
@@ -1464,7 +1473,8 @@ void test_blocks_round_glu() {
             gemm_blocks_round_q8_cfg(c, W[r], K, dy + n0, ld, rows, false, L);
           CK(cudaGetLastError());
           ++ran;
-          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
+          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want &&
+                          read_bits(d_act_got, size_t(rows) * I) == want_act;
           if (!ok && same) std::printf("  (first difference: %d rows, configuration %d, act %d)\n", rows, c, act);
           same = same && ok;
         }
@@ -1473,7 +1483,8 @@ void test_blocks_round_glu() {
           gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, L);
           CK(cudaGetLastError());
           ++engine;
-          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
+          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want &&
+                          read_bits(d_act_got, size_t(rows) * I) == want_act;
           if (!ok && same) std::printf("  (first difference: %d rows, as the engine runs it, act %d)\n", rows, act);
           same = same && ok;
         }
@@ -1531,6 +1542,8 @@ void test_blocks_round_glu() {
   }
   CK(cudaFree(dx));
   CK(cudaFree(dy));
+  CK(cudaFree(d_act_ref));
+  CK(cudaFree(d_act_got));
 }
 
 // A stack's narrow launches on a side stream beside its wide ones (Launch::side): the bits of one stream, with the

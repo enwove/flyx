@@ -1964,9 +1964,8 @@ void sparse_attention_head_dim() {
   require(supported(&m, a, &why), "a sparse attention block of head dim 256");
 }
 
-// An attention block with a norm after o (Gemma's) takes no adapters (its out projection's adapter adds to the
-// residual past the norm) and is no body (its normed output is added to the residual, which a body writes): each
-// refused at load, not at its first pass.
+// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add),
+// while a body (body_only: its normed output is added to the residual, which a body writes) is still refused at load.
 void post_norm_adapters() {
   flyx_bmodel m;
   m.states.kv = {KvSpec{}};
@@ -1978,8 +1977,7 @@ void post_norm_adapters() {
   std::string why;
   require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
   a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
-  require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
-          "adapters on an attention block with a norm after o are refused");
+  require(supported(&m, a, &why), "adapters on an attention block with a norm after o are accepted");
   a.lora = {};
   require(supported(&m, a, &why), "a norm after o without adapters");
   a.body_only = true;
@@ -2012,6 +2010,19 @@ void variable_rank_adapters_sizing() {
   require(attn_a.in_rank == in_padded_rank(attn_l, 3) && attn_a.out_rank == out_padded_rank(attn_l[3]) &&
               attn_a.max_rank == max_padded_rank(attn_l, 4),
           "shape_adapters(attn) matches adapter_sizing");
+
+  // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, gate, k, v, o) with mixed ranks and rank-0 k.
+  const flyx_lora sep_l[5] = {mk(3, 2.f), mk(5, 1.25f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
+  const Adapters sep_a = shape_adapters(sep_l, 5);
+  require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
+          "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
+  require(sep_a.rank[0] == 8 && sep_a.rank[1] == 8 && sep_a.rank[2] == 0 && sep_a.rank[3] == 16 && sep_a.rank[4] == 16 &&
+              sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 16 && sep_a.u_off[3] == 16 &&
+              sep_a.scale[0] == 2.f && sep_a.scale[1] == 1.25f && sep_a.scale[3] == 0.5f && sep_a.scale[4] == 1.5f,
+          "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
+  require(sep_a.in_rank == in_padded_rank(sep_l, 4) && sep_a.out_rank == out_padded_rank(sep_l[4]) &&
+              sep_a.max_rank == max_padded_rank(sep_l, 5),
+          "shape_adapters(sep_gate attn) matches adapter_sizing");
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
@@ -2092,6 +2103,23 @@ void variable_rank_adapters_sizing() {
     const int want_part = std::max(lora_down_part_floats(24, 256, 1), lora_down_part_floats(8, 256, 1));
     require(n.lora == 24 && n.lora_part == want_part,
             "row_needs(rel_attn) sizes lora from max(q+gate+rel, k, v, o)");
+  }
+  {
+    flyx_bmodel m;
+    m.hidden = 256;
+    AttnBlock sep;
+    sep.hidden = 256;
+    sep.nh = 4;
+    sep.nkv = 2;
+    sep.hd = 64;
+    sep.gate = true;
+    sep.separate_gate = true;
+    sep.lora = sep_a;  // in_rank=32 over hidden=256, out_rank=16 over q=256
+    m.blocks = {sep};
+    const RowNeeds n = row_needs(&m);
+    const int want_part = std::max(lora_down_part_floats(32, 256, 1), lora_down_part_floats(16, 256, 1));
+    require(n.lora == 32 && n.lora_part == want_part,
+            "row_needs(sep_gate attn) sizes lora and lora_part from 4-linear in_rank and out_rank");
   }
 }
 
@@ -3409,6 +3437,16 @@ void new_kinds_in_descriptor_checks() {
   const char* layered = layer_major_refusal(d);
   require(layered && std::string(layered) == "per-layer inputs",
           "layer-major passes are refused beside per-layer inputs");
+  flyx_block gate_lora_attn{};
+  gate_lora_attn.kind = FLYX_BLOCK_ATTN;
+  gate_lora_attn.attn.gate = FLYX_GATE_SEPARATE;
+  gate_lora_attn.attn.gate_lora.rank = 4;
+  flyx_model_desc g{};
+  g.blocks = &gate_lora_attn;
+  g.n_blocks = 1;
+  const char* gated = layer_major_refusal(g);
+  require(gated && std::string(gated) == "adapters",
+          "layer-major passes are refused beside a gate_lora-only attention block");
 }
 
 // An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of

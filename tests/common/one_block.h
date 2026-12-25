@@ -799,6 +799,7 @@ inline const std::vector<RuleCase<DsaModel>>& dsa_cases() {
        },
        attn(rules::kDsaKvShared)},
       {"DSA beside an adapter on q", [](M& m) { m.attn().lora[FLYX_LIN_Q] = m.q_adapter; }, attn(rules::kDsaAdapters)},
+      {"DSA beside gate_lora", [](M& m) { m.attn().gate_lora = m.q_adapter; }, attn(rules::kDsaAdapters)},
       {"DSA beside an index query norm", [](M& m) { m.attn().index_q_norm.w = m.index_norm; },
        attn(rules::kDsaIndexNorms)},
       {"DSA beside an index key norm", [](M& m) { m.attn().index_k_norm.w = m.index_norm; },

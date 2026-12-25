@@ -15,7 +15,11 @@ void ReplyText::show(std::string_view text) {
   shown_bytes_ += text.size();
   size_t k = published_;
   while (k < tokens_.size() && token_end_[k] <= shown_bytes_) ++k;
-  if (sink_ && !sink_(text, tokens_.data() + published_, static_cast<int>(k - published_))) refused_ = true;
+  const int count = static_cast<int>(k - published_);
+  if (lp_sink_)
+    lp_sink_(text, tokens_.data() + published_,
+             has_logprobs_ && k > published_ ? logprobs_.data() + published_ : nullptr, count);
+  if (sink_ && !sink_(text, tokens_.data() + published_, count)) refused_ = true;
   published_ = k;
 }
 
@@ -62,10 +66,15 @@ void ReplyText::add(const std::string& text) {
   held_.erase(0, held_.size() - keep);
 }
 
-void ReplyText::push(const int32_t* tokens, int n) {
+void ReplyText::push(const int32_t* tokens, int n, const flyx_token_logprob* logprobs) {
   if (n <= 0 || !stop_string_.empty()) return;
+  if (logprobs) {
+    has_logprobs_ = true;
+    if (logprobs_.size() < tokens_.size()) logprobs_.resize(tokens_.size());
+  }
   for (int i = 0; i < n; ++i) {
     tokens_.push_back(tokens[i]);
+    if (has_logprobs_) logprobs_.push_back(logprobs ? logprobs[i] : flyx_token_logprob{});
     bytes_ += tok_.token_bytes(tokens[i]).size();
     token_end_.push_back(bytes_);
   }
@@ -80,7 +89,10 @@ void ReplyText::end() {
   held_.clear();
   // Tokens without text (padding ids past the tokenizer) at the very end.
   if (published_ < tokens_.size()) {
-    if (sink_) sink_({}, tokens_.data() + published_, static_cast<int>(tokens_.size() - published_));
+    const int rem = static_cast<int>(tokens_.size() - published_);
+    if (lp_sink_)
+      lp_sink_({}, tokens_.data() + published_, has_logprobs_ ? logprobs_.data() + published_ : nullptr, rem);
+    if (sink_) sink_({}, tokens_.data() + published_, rem);
     published_ = tokens_.size();
   }
 }

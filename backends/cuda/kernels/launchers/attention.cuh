@@ -148,9 +148,12 @@ void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t s
 //   else:    every row sees keys [0, base + extra)
 //   window > 0: of those, row r only the keys j with |base + r - j| < window (a drafter's sliding window).
 // out[r, h*hd + d] = softmax(q k^T * scale) v, times sigmoid(gate[r, h*hd + d]) if gate.
+// also (only when out is null, staged output): also writes the float32 rows [rows][nh * hd] beside the staged form
+// (e.g. a block's output-side LoRA input beside split_q8 / split3 output).
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0, bool q8 = false);
+               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0, bool q8 = false,
+               float* also = nullptr);
 // tree (rows <= FLYX_MAX_WIDE_ROWS, causal): row r at position base + its depth, its round's keys its ancestors'
 // (TreeRows); never the prefill kernels.
 // sinks [nh] (null: none): a logit per head in the denominator of each of its rows' softmax (gpt-oss).
@@ -167,7 +170,7 @@ struct FlashForms {
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
+               const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false, float* also = nullptr);
 // Whether attention() gives a pass's causal rows to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
 // (attention_head_dim's head dims on binary16 or FP8 caches, 512 on binary16 ones; a sliding window, at every head
@@ -204,11 +207,12 @@ struct SplitWindow {
 void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                      int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out,
                      int ld_out, float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0,
-                     bool q8 = false);
+                     bool q8 = false, float* also = nullptr);
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-                     const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr, bool q8 = false);
+                     const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr, bool q8 = false,
+                     float* also = nullptr);
 bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
@@ -306,11 +310,12 @@ void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_
                     int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope = {},
                     const float* bias = nullptr, float v_eps = 0.f, const double* rope = nullptr,
                     int pos_sel = kPosPosition, bool skip_if_noop = false, int pos_add = 0);
-// out null: the rows where split_out puts them (16 rows in all at most; q8: in 8 bits), else float32 rows.  pos_add:
-// attention's.
+// out null: the rows where split_out puts them (16 rows in all at most; q8: in 8 bits), else float32 rows.  pos_add
+// and also (out null: the launch's rows [rows][nh * hd] in float32 beside the staged ones): attention's.
 void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
-                    const Launch& L, int window = 0, const float* sinks = nullptr, bool q8 = false, int pos_add = 0);
+                    const Launch& L, int window = 0, const float* sinks = nullptr, bool q8 = false, int pos_add = 0,
+                    float* also = nullptr);
 // The sequences attention_rows_mma_seqs takes: a shape and caches attention_rows_mma takes, and each sequence's rows
 // on the default warps and blocks in a launch of its own, which are the ones this launch runs.  A GPU's table may
 // give a launch of FP8 caches' rows others (KernelOptions::tuning, variants/attention_rows.h: the same bits): the

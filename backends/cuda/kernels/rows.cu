@@ -398,56 +398,131 @@ __global__ void k_build_rows(const DevParams* P, const int* drafts, int fill, in
     tokens[i] = i == 0 ? P->anchor : (fill >= 0 ? fill : drafts[i - 1]);
 }
 
-// An adapter's second product for one output, b its row, u the row's (unscaled) u: lora_up's G lanes' sums, each
-// over k = 8 (l + G c) .. + 7 in order, then added as its shuffles add them, the same bits.
-template <int G>
-__device__ __forceinline__ float lora_dot(const float* u, const bf16* b, int rank, float scale) {
-  float p[G];
-  const int chunks = rank / (8 * G);
+// An adapter's second product for one output across `nr` rows (r0 .. r0 + nr - 1, nr <= RT), reading each 8-element
+// BF16 weight chunk of b_row ONCE for all `nr` rows.  Matches k_lora_up<G> to 0 ULP for every padded rank (including
+// non-power-of-two ranks with predicated tail): lane `l` in [0, G) accumulates k8 = l, l + G, ... < rank / 8 in order,
+// then reduces across l in the identical __fadd_rn butterfly tree.  Every index into p[r][l] is compile-time constant
+// so nvcc keeps all accumulators in registers (zero local-memory spills).
+template <int G, int RT>
+__device__ __forceinline__ void lora_dot_rows(const float* u, int ldu, int u_col, const bf16* b_row, int rank,
+                                              float scale, int r0, int nr, float (&out)[RT]) {
+  float p[RT][G];
 #pragma unroll
-  for (int l = 0; l < G; ++l) {
-    p[l] = 0.f;
-    for (int c = 0; c < chunks; ++c) {
-      const int k8 = l + G * c;
-      const uint4 w = reinterpret_cast<const uint4*>(b)[k8];
-      const float4 ua = reinterpret_cast<const float4*>(u + 8 * k8)[0], ub = reinterpret_cast<const float4*>(u + 8 * k8)[1];
+  for (int r = 0; r < RT; ++r) {
+#pragma unroll
+    for (int l = 0; l < G; ++l) p[r][l] = 0.f;
+  }
+  const int k8_end = rank >> 3;
+  const uint4* b4 = reinterpret_cast<const uint4*>(b_row);
+  for (int base = 0; base < k8_end; base += G) {
+#pragma unroll
+    for (int l = 0; l < G; ++l) {
+      const int k8 = base + l;
+      if (k8 >= k8_end) break;
+      const uint4 w = b4[k8];
       const uint32_t q[4] = {w.x, w.y, w.z, w.w};
-      const float uv[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+      float bv[8];
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
-        p[l] = __fmaf_rn(__fmul_rn(uv[2 * e], scale), __uint_as_float(q[e] << 16), p[l]);
-        p[l] = __fmaf_rn(__fmul_rn(uv[2 * e + 1], scale), __uint_as_float(q[e] & 0xffff0000u), p[l]);
+        bv[2 * e] = __uint_as_float(q[e] << 16);
+        bv[2 * e + 1] = __uint_as_float(q[e] & 0xffff0000u);
+      }
+#pragma unroll
+      for (int r = 0; r < RT; ++r) {
+        if (r >= nr) break;
+        const float4* ur = reinterpret_cast<const float4*>(u + size_t(r0 + r) * ldu + u_col + 8 * k8);
+        const float4 ua = ur[0], ub = ur[1];
+        const float uv[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) p[r][l] = __fmaf_rn(__fmul_rn(uv[e], scale), bv[e], p[r][l]);
       }
     }
   }
 #pragma unroll
-  for (int o = G / 2; o > 0; o >>= 1) {
-    float n[G];
+  for (int r = 0; r < RT; ++r) {
+    if (r >= nr) break;
 #pragma unroll
-    for (int l = 0; l < G; ++l) n[l] = p[l] + p[l ^ o];
+    for (int o = G / 2; o > 0; o >>= 1) {
+      float nxt[G];
 #pragma unroll
-    for (int l = 0; l < G; ++l) p[l] = n[l];
+      for (int l = 0; l < G; ++l) nxt[l] = __fadd_rn(p[r][l], p[r][l ^ o]);
+#pragma unroll
+      for (int l = 0; l < G; ++l) p[r][l] = nxt[l];
+    }
+    out[r] = p[r][0];
   }
-  return p[0];
 }
 
-// One row's pair i, i + 1.  G > 0: the adapters' second products (LoraGlu) added to gate and up first, as lora_up adds
-// them to the rows (y + its sum).
-template <int G>
-__device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, const LoraGlu& lg,
-                                           int row, int i, int act, bool exact, float limit) {
-  const float* r = gu + size_t(row) * ld;
-  auto adapt = [&](float& g, float& u, int at) {
-    if constexpr (G > 0) {
-      const float* ur = lg.u + size_t(row) * lg.ldu;
-      g = g + lora_dot<G>(ur, lg.gate + size_t(at) * lg.rank, lg.rank, lg.scale);
-      u = u + lora_dot<G>(ur + lg.rank, lg.up + size_t(at) * lg.rank, lg.rank, lg.scale);
+template <int MAX_G, int RT>
+__device__ __forceinline__ void lora_dot_dispatch(int g, const float* u, int ldu, int u_col, const bf16* b_row,
+                                                  int rank, float scale, int r0, int nr, float (&out)[RT]) {
+  if constexpr (MAX_G >= 8) {
+    if (g == 8) {
+      lora_dot_rows<8, RT>(u, ldu, u_col, b_row, rank, scale, r0, nr, out);
+      return;
     }
-  };
+  }
+  if constexpr (MAX_G >= 4) {
+    if (g == 4) {
+      lora_dot_rows<4, RT>(u, ldu, u_col, b_row, rank, scale, r0, nr, out);
+      return;
+    }
+  }
+  if constexpr (MAX_G >= 2) {
+    if (g == 2) {
+      lora_dot_rows<2, RT>(u, ldu, u_col, b_row, rank, scale, r0, nr, out);
+      return;
+    }
+  }
+  lora_dot_rows<1, RT>(u, ldu, u_col, b_row, rank, scale, r0, nr, out);
+}
+
+// Pair-oriented LoRA addition seam (Wave 159 future-proofing): adds gate and/or up adapter products to one pair of
+// outputs (i, and i + 1 when `two`) across `nr` rows (r0 .. r0 + nr - 1), matching k_lora_up<G> to 0 ULP.
+template <int MAX_G, int RT>
+__device__ __forceinline__ void adapt_pair(const LoraGlu& lg, int g_gate, int g_up, int r0, int nr, int i, bool two,
+                                           float (&g0)[RT], float (&g1)[RT], float (&u0)[RT], float (&u1)[RT]) {
+  if (g_gate > 0) {
+    float d0[RT];
+    lora_dot_dispatch<MAX_G, RT>(g_gate, lg.u, lg.ldu, lg.gate_u_col, lg.gate_b + size_t(i) * lg.gate_rank,
+                                 lg.gate_rank, lg.gate_scale, r0, nr, d0);
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+      if (r < nr) g0[r] = __fadd_rn(g0[r], d0[r]);
+    if (two) {
+      float d1[RT];
+      lora_dot_dispatch<MAX_G, RT>(g_gate, lg.u, lg.ldu, lg.gate_u_col, lg.gate_b + size_t(i + 1) * lg.gate_rank,
+                                   lg.gate_rank, lg.gate_scale, r0, nr, d1);
+#pragma unroll
+      for (int r = 0; r < RT; ++r)
+        if (r < nr) g1[r] = __fadd_rn(g1[r], d1[r]);
+    }
+  }
+  if (g_up > 0) {
+    float d0[RT];
+    lora_dot_dispatch<MAX_G, RT>(g_up, lg.u, lg.ldu, lg.up_u_col, lg.up_b + size_t(i) * lg.up_rank, lg.up_rank,
+                                 lg.up_scale, r0, nr, d0);
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+      if (r < nr) u0[r] = __fadd_rn(u0[r], d0[r]);
+    if (two) {
+      float d1[RT];
+      lora_dot_dispatch<MAX_G, RT>(g_up, lg.u, lg.ldu, lg.up_u_col, lg.up_b + size_t(i + 1) * lg.up_rank, lg.up_rank,
+                                   lg.up_scale, r0, nr, d1);
+#pragma unroll
+      for (int r = 0; r < RT; ++r)
+        if (r < nr) u1[r] = __fadd_rn(u1[r], d1[r]);
+    }
+  }
+}
+
+// One row's pair i, i + 1 (plain SwiGLU / GeGLU / RELU2 without adapters).
+__device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, int row, int i,
+                                           int act, bool exact, float limit) {
+  const float* r = gu + size_t(row) * ld;
   const bool gated = act != FLYX_MOE_RELU2;  // RELU2: rows of I values, no second half to read
   if (i + 1 >= I) {
-    float g = r[i], u = gated ? r[I + i] : 0.f;
-    adapt(g, u, i);
+    const float g = r[i], u = gated ? r[I + i] : 0.f;
     put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i,
               gated ? eval_glu_act(act, exact, g, u) : relu2(g, limit));
     return;
@@ -462,8 +537,6 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   } else {
     g0 = r[i], g1 = r[i + 1], u0 = r[I + i], u1 = r[I + i + 1];
   }
-  adapt(g0, u0, i);
-  adapt(g1, u1, i + 1);
   const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0, limit);
   const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1, limit);
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
@@ -488,18 +561,85 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
 }
 
-// grid (ceil(rows / RT), pairs / 256): RT rows a block (an adapter's b rows read once for them, from L1 after), one
-// pair of values a thread a row.
-template <int G = 0, int RT = 1>
-__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {},
-                         int act = FLYX_MOE_SWIGLU, bool exact = false, float limit = 0.f) {
+// grid (rows, pairs / 256); block 256: plain SwiGLU / GeGLU / RELU2.
+__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, int act = FLYX_MOE_SWIGLU,
+                         bool exact = false, float limit = 0.f) {
   pdl_trigger();
-  const int i = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
-  if (i >= I) return;
-  for (int t = 0; t < RT; ++t) {
-    const int row = int(blockIdx.x) * RT + t;
-    if (row >= rows) break;
-    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act, exact, limit);
+  const int i = 2 * (int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x));
+  const int row = int(blockIdx.x);
+  if (i >= I || row >= rows) return;
+  swiglu_row(gu, ld, I, o, ld_out, row, i, act, exact, limit);
+}
+
+// Fused SwiGLU / GeGLU + LoRA up-projection across RT rows a block (grid (ceil(rows / RT), ceil(I / 256)); block
+// 128 = 256 outputs/block): reads each adapted weight row of B_gate / B_up ONCE for all RT rows, matching
+// k_lora_up<G> + swiglu_split to 0 ULP for heterogeneous (rank, scale), one-sided adapters, and exact_glu.
+template <int MAX_G, int RT>
+__global__ void __launch_bounds__(128)
+    k_swiglu_lora(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg, int g_gate, int g_up,
+                  int act, bool exact) {
+  pdl_trigger();
+  const int i = 2 * (int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x));
+  const int r0 = int(blockIdx.x) * RT;
+  const int nr = min(RT, rows - r0);
+  pdl_wait();
+  if (i >= I || nr <= 0) return;
+  const bool two = (i + 1) < I;
+  float g0[RT], g1[RT], u0[RT], u1[RT];
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    if (r >= nr) break;
+    const float* rr = gu + size_t(r0 + r) * ld;
+    if (!two) {
+      g0[r] = rr[i];
+      u0[r] = rr[I + i];
+      g1[r] = 0.f;
+      u1[r] = 0.f;
+    } else if (((reinterpret_cast<uintptr_t>(rr + i) | reinterpret_cast<uintptr_t>(rr + I + i)) & 7) == 0) {
+      const float2 gv = *reinterpret_cast<const float2*>(rr + i);
+      const float2 uv = *reinterpret_cast<const float2*>(rr + I + i);
+      g0[r] = gv.x;
+      g1[r] = gv.y;
+      u0[r] = uv.x;
+      u1[r] = uv.y;
+    } else {
+      g0[r] = rr[i];
+      g1[r] = rr[i + 1];
+      u0[r] = rr[I + i];
+      u1[r] = rr[I + i + 1];
+    }
+  }
+  adapt_pair<MAX_G, RT>(lg, g_gate, g_up, r0, nr, i, two, g0, g1, u0, u1);
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    if (r >= nr) break;
+    const int row = r0 + r;
+    if (!two) {
+      put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, eval_glu_act(act, exact, g0[r], u0[r]));
+      continue;
+    }
+    const float a = eval_glu_act(act, exact, g0[r], u0[r]);
+    const float b = eval_glu_act(act, exact, g1[r], u1[r]);
+    if (o.also && !o.q8) {
+      o.also[size_t(row) * I + i] = a;
+      o.also[size_t(row) * I + i + 1] = b;
+    }
+    if (o.q8) {
+      put_q8_pairs<true>(o, row, i >> 6, a, b);
+    } else if (o.mid) {
+      uint32_t h, m, l;
+      split3(a, b, &h, &m, &l);
+      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
+      *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
+      *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
+    } else if (o.f32) {
+      *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
+    } else if (o.hi) {
+      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = pack_bf16(a, b);
+    } else {
+      o.y[size_t(row) * ld_out + i] = a;
+      o.y[size_t(row) * ld_out + i + 1] = b;
+    }
   }
 }
 
@@ -1212,8 +1352,8 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cu
             float limit) {
   if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, false, st))
     return;
-  k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows,
-                                                            LoraGlu{}, act, exact, limit);
+  k_swiglu<<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows, act,
+                                                         exact, limit);
 }
 
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, const Launch& L, int act, bool exact,
@@ -1339,30 +1479,46 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
                   const LoraGlu& lora, int act, bool exact, float limit) {
   Out o = split_out(L, rows, I, q8);
   o.also = also;
-  if (!lora.rank) {
+  if (!lora.active()) {
     if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, o, I, rows, opts(L).pdl, L.st)) return;
-    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act, exact, limit);
+    k_swiglu<<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, act, exact, limit);
     return;
   }
-  if (act != FLYX_MOE_SWIGLU)
-    throw std::logic_error("swiglu_split: an adapter's products beside another activation than SiLU");
-  if (lora.rank % 8 || lora.ldu % 4 || reinterpret_cast<uintptr_t>(lora.u) % 16)
-    throw std::logic_error("swiglu_split: an adapter's rank no multiple of 8, or u rows not on 16 bytes");
-  // a round's rows a block each; a prefill pass's 16 a block (b's rows reused from L1)
-  constexpr int kTile = 16;
-  const bool tile = rows > 16;
-  const dim3 grid(tile ? ceil_div(rows, kTile) : rows, ceil_div(I, 512));
-  auto go = [&](auto g) {
-    constexpr int G = decltype(g)::value;
-    if (tile) k_swiglu<G, kTile><<<grid, 256, 0, L.st>>>(gu, ld, I, o, I, rows, lora);
-    else k_swiglu<G, 1><<<grid, 256, 0, L.st>>>(gu, ld, I, o, I, rows, lora);
+  if (act == FLYX_MOE_RELU2)
+    throw std::logic_error("swiglu_split: an adapter's products require a gated activation (not RELU2)");
+  if (lora.gate_rank < 0 || lora.up_rank < 0 || (lora.gate_rank % 8) != 0 || (lora.up_rank % 8) != 0 ||
+      (lora.gate_rank > 0 && (!lora.gate_b || (lora.gate_u_col % 4) != 0)) ||
+      (lora.up_rank > 0 && (!lora.up_b || (lora.up_u_col % 4) != 0)) || !lora.u || (lora.ldu % 4) != 0 ||
+      (reinterpret_cast<uintptr_t>(lora.u) % 16) != 0)
+    throw std::logic_error("swiglu_split: invalid LoraGlu ranks, offsets, pointers, or u alignment");
+  if (rows <= 0 || I <= 0) return;
+  const int want = opts(L).lora_lanes;
+  const int g_gate = lora_lanes(lora.gate_rank, want);
+  const int g_up = lora_lanes(lora.up_rank, want);
+  const int max_g = std::max(g_gate, g_up);
+  // 128 threads/block (256 outputs/block) doubles CTA parallelism at rows == 1.  For multi-row rounds (e.g. 8-way
+  // speculation), tiling RT rows per CTA reads B_gate / B_up ONCE across RT rows instead of RT times (0-ULP identical
+  // to RT = 1).  MAX_G == 8 uses RT = 4 to keep registers well below spill thresholds.
+  auto launch = [&](auto max_g_tag, auto rt_tag) {
+    constexpr int kMaxG = decltype(max_g_tag)::value;
+    constexpr int kRT = decltype(rt_tag)::value;
+    const dim3 grid(ceil_div(rows, kRT), ceil_div(I, 256));
+    launch_dependent(k_swiglu_lora<kMaxG, kRT>, grid, dim3(128), L, gu, ld, I, o, I, rows, lora, g_gate, g_up, act,
+                     exact);
   };
-  switch (lora_lanes(lora.rank, opts(L).lora_lanes)) {
-    case 8: go(std::integral_constant<int, 8>{}); break;
-    case 4: go(std::integral_constant<int, 4>{}); break;
-    case 2: go(std::integral_constant<int, 2>{}); break;
-    default: go(std::integral_constant<int, 1>{});
-  }
+  auto go_g = [&](auto max_g_tag) {
+    constexpr int kMaxG = decltype(max_g_tag)::value;
+    if (rows == 1) {
+      launch(max_g_tag, std::integral_constant<int, 1>{});
+    } else {
+      if constexpr (kMaxG <= 4) launch(max_g_tag, std::integral_constant<int, 8>{});
+      else launch(max_g_tag, std::integral_constant<int, 4>{});
+    }
+  };
+  if (max_g <= 1) go_g(std::integral_constant<int, 1>{});
+  else if (max_g <= 2) go_g(std::integral_constant<int, 2>{});
+  else if (max_g <= 4) go_g(std::integral_constant<int, 4>{});
+  else go_g(std::integral_constant<int, 8>{});
 }
 
 namespace {
@@ -1565,6 +1721,29 @@ void compact_rows(void* rows, size_t ld_words, int words, const DevParams* P, co
 void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale) {
   if ((!(cap > 0.f) && scale == 1.f) || V <= 0 || rows <= 0) return;
   k_softcap_rows<<<dim3(ceil_div(V, 256), rows), 256, 0, st>>>(logits, ld, V, cap, scale);
+}
+
+namespace {
+__global__ void k_gather_f32_rows(const float* src, int ld_src, int col_off, int cols, const int32_t* src_rows,
+                                  const int32_t* dst_rows, int n_rows, float* dst) {
+  const int r = int(blockIdx.y);
+  const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (r >= n_rows || c >= cols) return;
+  const size_t sr = size_t(src_rows[r]);
+  const size_t dr = size_t(dst_rows[r]);
+  dst[dr * size_t(cols) + size_t(c)] = src[sr * size_t(ld_src) + size_t(col_off) + size_t(c)];
+}
+}  // namespace
+
+void gather_f32_rows(const float* src, int ld_src, int col_off, int cols, const int32_t* src_rows,
+                     const int32_t* dst_rows, int n_rows, float* dst, cudaStream_t st) {
+  if (!src || !dst || !src_rows || !dst_rows || n_rows <= 0 || cols <= 0) return;
+  const int bx = ceil_div(cols, 256);
+  for (int off = 0; off < n_rows; off += 65535) {
+    const int chunk = std::min(n_rows - off, 65535);
+    k_gather_f32_rows<<<dim3(bx, chunk), 256, 0, st>>>(src, ld_src, col_off, cols, src_rows + off, dst_rows + off,
+                                                       chunk, dst);
+  }
 }
 
 }  // namespace flyx::cuda

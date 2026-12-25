@@ -40,6 +40,27 @@ inline bool has_adapters(const flyx_lora* l, int n) {
   return false;
 }
 
+// An attention block's linears in upload order: q, [gate if FLYX_GATE_SEPARATE], k, v, o (the first n - 1 read the
+// block's normed input and stack into a_in, matching w_in; the last is o).
+inline int attn_loras(const flyx_attn_block& x, flyx_lora out_l[5], int in[5], int out[5]) {
+  const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
+  if (x.gate == FLYX_GATE_SEPARATE) {
+    out_l[0] = x.lora[FLYX_LIN_Q];
+    out_l[1] = x.gate_lora;
+    out_l[2] = x.lora[FLYX_LIN_K];
+    out_l[3] = x.lora[FLYX_LIN_V];
+    out_l[4] = x.lora[FLYX_LIN_O];
+    const int ii[5] = {H, H, H, H, q}, oo[5] = {q, q, kv, kv, H};
+    for (int i = 0; i < 5; ++i) in[i] = ii[i], out[i] = oo[i];
+    return 5;
+  }
+  const int qg = x.gate != FLYX_GATE_NONE ? 2 * q : q;
+  for (int i = 0; i < 4; ++i) out_l[i] = x.lora[i];
+  const int ii[4] = {H, H, H, q}, oo[4] = {qg, kv, kv, H};
+  for (int i = 0; i < 4; ++i) in[i] = ii[i], out[i] = oo[i];
+  return 4;
+}
+
 // Sum of padded ranks across a block's `n_in` input-side linears.
 inline int in_padded_rank(const flyx_lora* l, int n_in) {
   int sum = 0;
@@ -104,10 +125,10 @@ inline std::vector<uint64_t> block_pieces(const flyx_model_desc& d, int block) {
   const flyx_block& b = d.blocks[block];
   switch (b.kind) {
     case FLYX_BLOCK_ATTN: {
-      const auto& x = b.attn;
-      const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, qg = x.gate != FLYX_GATE_NONE ? 2 * q : q;
-      const int in[4] = {x.hidden, x.hidden, x.hidden, q}, out[4] = {qg, kv, kv, x.hidden};
-      return linear_pieces(d, x.lora, 4, in, out);
+      flyx_lora l[5];
+      int in[5], out[5];
+      const int n = attn_loras(b.attn, l, in, out);
+      return linear_pieces(d, l, n, in, out);
     }
     case FLYX_BLOCK_MLP: {
       const auto& x = b.mlp;

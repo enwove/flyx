@@ -4136,6 +4136,7 @@ struct SeqsCase {
   int gap = 0;                 // rows of no sequence before the last sequence's
   int window = 0, ring = 0;
   SeqsInto into = kSeqsRows;
+  bool also = false;           // beside the split's parts or 8 bits, the rows in float32 (attention's also)
   int from = -1;               // KernelOptions::rows_mma_from (-1: as it is)
   int parts = 0;               // ... rows_mma_parts
   bool q_e4m3 = false, fp8_mma = false, per_head = false;
@@ -4251,7 +4252,7 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
   float* part = dev<float>(attention_partial_floats(total, nh, hd, splits));
   const Scratch& sc = *TL.scratch;
   const bool q8 = c.into == kSeqsEight;
-  std::vector<uint8_t> out[2];
+  std::vector<uint8_t> out[2], beside[2];  // (beside: the float32 rows of a case with also)
   bool took = true;
   for (int k = 0; k < 2; ++k) {  // a launch a sequence, then one launch
     CK(cudaMemset(dq[k], 0xff, size_t(total) * w * 4));
@@ -4260,6 +4261,7 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
       for (int i = 0; i < 3; ++i) CK(cudaMemset(sc.plane(i, total, w, "test"), 0xff, size_t(total) * w * 2));
     if (q8) poison_q8(sc, size_t(total) * w);
     float* y = c.into == kSeqsRows ? dout[k] : nullptr;
+    float* also = c.also ? dout[k] : nullptr;
     if (k == 0) {
       for (const Seq& q : seqs) {
         if (!q.rows) continue;
@@ -4273,7 +4275,8 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
         if (!y) seq_L.scratch = &own;
         attention(dq[0] + size_t(q.first) * w, q.cache[0].kv, nh, nkv, hd, q.rows, true, 0, scale, q.P,
                   dqkv + size_t(q.first) * ld + w, ld, y ? y + size_t(q.first) * w : nullptr, w, part, splits, seq_L,
-                  c.pos_add, c.window, nullptr, dsinks, FlashForms{}, q8);
+                  c.pos_add, c.window, nullptr, dsinks, FlashForms{}, q8,
+                  also ? also + size_t(q.first) * w : nullptr);
       }
     } else {
       std::vector<AttnSeq> table, prep;  // (the prep's: no cache where it makes q alone)
@@ -4287,8 +4290,9 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
                        c.q_only ? 0 : nkv, hd, dq[1], 0, mrope, dbias, c.v_eps, drope, pos_sel, c.by_start, c.pos_add);
       if (took && !c.by_start)
         attention_seqs(table.data(), n, dq[1], nh, nkv, hd, scale, dqkv + w, ld, y, w, part, splits, L, c.window,
-                       dsinks, q8, c.pos_add);
+                       dsinks, q8, c.pos_add, also);
     }
+    if (also) beside[k] = down_bytes(dout[k], size_t(total) * w * 4);
     if (c.into == kSeqsRows) {
       out[k] = down_bytes(dout[k], size_t(total) * w * 4);
     } else if (c.into == kSeqsParts) {
@@ -4310,6 +4314,7 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
   const std::vector<uint8_t> q1 = down_bytes(dq[1], size_t(total) * w * 4);
   same.add("q", q1, down_bytes(dq[0], size_t(total) * w * 4));
   same.add("the output rows", out[1], out[0]);
+  if (c.also) same.add("the float32 rows beside them", beside[1], beside[0]);
   for (int i = 0; i < n; ++i) {
     const SeqsCache &a = seqs[size_t(i)].cache[0], &b = seqs[size_t(i)].cache[1];
     const std::string of = " of sequence " + std::to_string(i);
@@ -4321,7 +4326,7 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
     }
   }
   // Every row of a sequence written, no other: q (but a skipped sequence's), and the output where the attention ran
-  // into float32 rows.
+  // into float32 rows (the ones beside staged rows too).
   bool exact = true;
   for (int r = 0, i = 0; r < total; ++r) {
     while (i < n && r >= seqs[size_t(i)].first + seqs[size_t(i)].rows) ++i;
@@ -4331,7 +4336,8 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
       return std::all_of(row, row + size_t(w) * 4, [](uint8_t b) { return b == 0xff; });
     };
     exact = exact && (held && !seqs[size_t(i)].skipped) != untouched(q1) &&
-            (c.into != kSeqsRows || (held && !c.by_start) != untouched(out[1]));
+            (c.into != kSeqsRows || (held && !c.by_start) != untouched(out[1])) &&
+            (!c.also || (held && !c.by_start) != untouched(beside[1]));
   }
   if (!exact) same.differ += std::string(same.differ.empty() ? "" : ", ") + "rows written that no sequence has";
   std::string what = "hd " + std::to_string(hd) + ", " + std::to_string(nh) + " heads over " + std::to_string(nkv) +
@@ -4342,6 +4348,7 @@ void seqs_case(const SeqsCase& c, const std::string& how) {
   if (c.window) what += ", window " + std::to_string(c.window);
   if (c.ring) what += " in a ring of " + std::to_string(c.ring);
   what += c.into == kSeqsRows ? "" : c.into == kSeqsParts ? ", bf16 parts" : ", 8 bits";
+  if (c.also) what += " and float32 rows";
   same.report(what + (how.empty() ? "" : ", " + how));
   for (const Seq& q : seqs) {
     CK(cudaFree(q.P));
@@ -4669,16 +4676,17 @@ void test_attention_seqs() {
 }
 
 // attn_prep_seqs and attention_seqs over their shapes (seqs_case; a long family of the run, test_round_seqs): 2 to 16
-// sequences of 1 to 16 rows, of none, at different positions, up to 64 rows in all; every format of cache; each kernel
-// attention_split has for a round's rows (grouped, per head, tensor cores, the latter two in one launch across
+// sequences of 1 to 16 rows, of none, at different positions, up to 64 rows in all; every format of cache; each
+// kernel attention_split has for a round's rows (grouped, per head, tensor cores, the latter two in one launch across
 // rows_mma_from) with one and two rows a block; sliding windows flat and over a ring that wraps; sinks; the split's
-// bf16 parts and 8 bits; YaRN beside the plain factors of its theta, M-RoPE sections with a sequence's own offset, a
-// layer's own rotary table, a bias, v normed; a prep that makes q alone.  Off the position: a draft step's rows (1, 2,
-// 3 and 16 sequences, a row each, at the first step and at later ones; every format; the tiny models' heads and the
-// 27B's; a sliding window flat and over a ring that wraps; every sequence's keys past kAttnMinSplitKeys by the steps
-// before its row alone, on the tensor cores and on the grouped kernel), the steps of chains of different widths on the
-// same caches (seqs_chains), and a context's prep from the round's start (1 to 16 rows a sequence, up to 64 in all, a
-// round that did nothing skipped, a sequence at position 0, a ring).
+// bf16 parts and 8 bits, alone and with the float32 rows beside them (also); YaRN beside the plain factors of its
+// theta, M-RoPE sections with a sequence's own offset, a layer's own rotary table, a bias, v normed; a prep that
+// makes q alone.  Off the position: a draft step's rows (1, 2, 3 and 16 sequences, a row each, at the first step and
+// at later ones; every format; the tiny models' heads and the 27B's; a sliding window flat and over a ring that
+// wraps; every sequence's keys past kAttnMinSplitKeys by the steps before its row alone, on the tensor cores and on
+// the grouped kernel), the steps of chains of different widths on the same caches (seqs_chains), and a context's prep
+// from the round's start (1 to 16 rows a sequence, up to 64 in all, a round that did nothing skipped, a sequence at
+// position 0, a ring).
 void test_attention_seqs_shapes() {
   std::printf("attention of several sequences in one launch, its shapes\n");
   using kv_storage::KvFormat;
@@ -4702,6 +4710,8 @@ void test_attention_seqs_shapes() {
         SeqsCase c{64, 64, 8, 2, fmt, rows, 40, 200};
         c.into = into;
         c.from = 96;
+        seqs_case(c, "tensor cores from 96 keys");
+        c.also = true;  // the rows an adapter on the out projection reads
         seqs_case(c, "tensor cores from 96 keys");
       }
     // the 27B's heads (G 6 of 256 dims: one row a block of the grouped kernel), no q/k norms

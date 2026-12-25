@@ -75,6 +75,12 @@ Generation::Progress Generation::advance(bool wait) {
 int request_kv_end(const Engine& engine, const GenerateRequest& request) {
   const int ctx = engine.options().max_ctx;
   const int prompt = int(std::min(request.prompt.size(), size_t(ctx)));
+  if (request.score) {
+    int max_extra = 0;
+    for (const auto& c : request.score->continuations)
+      max_extra = std::max(max_extra, static_cast<int>(c.size()) - 1);
+    return prompt + std::min(ctx - prompt, max_extra);
+  }
   if (request.prefill_only) return prompt;
   return prompt + std::min(ctx - prompt, output_limit(engine, request));
 }
@@ -84,7 +90,13 @@ int request_capacity(const Engine& engine, const GenerateRequest& request) {
   if (request.prompt.size() >= size_t(ctx)) return ctx;
   // A prewarm reserves the same logical output envelope as its follow-up. Bucket that envelope before
   // adding physical guard rows, so a request right at a tier boundary still gets that tier.
-  const int64_t logical = int64_t(request.prompt.size()) + output_limit(engine, request);
+  int64_t extra = output_limit(engine, request);
+  if (request.score) {
+    extra = 0;
+    for (const auto& c : request.score->continuations)
+      extra = std::max<int64_t>(extra, static_cast<int64_t>(c.size()));
+  }
+  const int64_t logical = int64_t(request.prompt.size()) + extra;
   if (logical >= ctx) return ctx;
   int64_t base = 4096;
   while (base + base / 2 < logical) base *= 2;
@@ -152,6 +164,11 @@ bool Generation::start() {
   const int max_ctx = e_->options().max_ctx;
   std::string why;
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
+  if (req_.top_logprobs < 0 || req_.top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+    return fail("top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS), false);
+  if (req_.top_logprobs > 0 && !req_.logprobs) return fail("top_logprobs requires logprobs=true", false);
+  if (req_.score && !validate_score_spec(*req_.score, e_->model().desc().vocab, n_, max_ctx, &why))
+    return fail(why, false);
   // A thinking budget of 0 in a GenerateRequest given to generate() directly (a chat Request's is refused by
   // prepare_request, the request's fault, before it comes here): the first token, which the prompt's last pass
   // chooses, is never the budget's to refuse.
@@ -164,6 +181,7 @@ bool Generation::start() {
     if (!e_->apply_per_request_prefill_chunk(rows, &why)) return fail(why, false);
   }
 
+  const bool no_decode = req_.prefill_only || req_.score != nullptr;
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
   const float temp = finite(req_.sampling.temperature);
@@ -176,7 +194,12 @@ bool Generation::start() {
   g_.frequency_penalty = finite(req_.sampling.frequency_penalty);
   g_.accept_min_p = std::max(0.f, finite(req_.sampling.accept_min_p));
   g_.accept_typical = std::max(0.f, finite(req_.sampling.accept_typical));
-  if (!req_.prefill_only && g_.temperature > 0 && g_.seed == 0)
+  if (!no_decode && req_.logprobs && (g_.accept_min_p > 0.f || g_.accept_typical > 0.f))
+    return fail("logprobs cannot be combined with accept_min_p or accept_typical", false);
+  g_.want_logprobs = (!no_decode && req_.logprobs) ? 1 : 0;
+  g_.top_logprobs = (!no_decode && req_.logprobs) ? req_.top_logprobs : 0;
+  if (req_.on_logprobs) reply_.set_logprob_sink(req_.on_logprobs);
+  if (!no_decode && g_.temperature > 0 && g_.seed == 0)
     g_.seed = (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
   auto add_stop = [&](int32_t id) {
     for (int i = 0; i < g_.n_stop_ids; ++i)
@@ -195,7 +218,7 @@ bool Generation::start() {
                              req_.thinking_inside, prompt, std::move(stops));
   // A grammar: the first token is chosen under its mask (nothing to undo before it); later tokens are checked after
   // each round.  A thinking budget, at least 1, is not spent before the first token: it has no say in it.
-  if (!req_.prefill_only && constrained()) {
+  if (!no_decode && constrained()) {
     mask_.resize(size_t((e_->model().desc().vocab + 31) / 32));
     if (req_.grammar) {
       fill_mask(false);
@@ -209,8 +232,11 @@ bool Generation::start() {
   started_ms_ = os::now_ms();
   std::string err;
   fresh_ = fresh_passes();
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse,
-                           req_.divergence_checkpoints);
+  const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
+  const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse) &&
+                           (!req_.score || !req_.score->no_prefix_reuse);
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/!req_.capture, fresh_, allow_reuse,
+                           req_.divergence_checkpoints, max_reuse);
   if (reused < 0) return fail(err, true, is_oom_rc(reused));
   if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
@@ -232,8 +258,9 @@ bool Generation::admit(bool wait) {
   request_started_ = api_->request_boundary != nullptr;
   int reused = pos_;
   const auto& prompt = req_.prompt;
+  const bool no_decode = req_.prefill_only || req_.score != nullptr;
   // Penalties count the reply's tokens, and a reply starts here with none.
-  if (!req_.prefill_only && penalized()) {
+  if (!no_decode && penalized()) {
     if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true, is_oom_rc(rc));
   }
@@ -260,7 +287,7 @@ bool Generation::admit(bool wait) {
   // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
   // that the conversation ends where the prompt does.  No pass is cut there.
   ckpts_.keeps_last_start =
-      req_.prefill_only || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
+      no_decode || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
   if (reused == n_) {
     bool replay_ok = true;
     // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
@@ -269,14 +296,26 @@ bool Generation::admit(bool wait) {
     // the allocator keys its bound state by the binding's geometry and capacity, so the same session's replay again is
     // its fast path (no publish), and finish_prefill's own ensure_decode_home then is too.
     // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
-    if ((req_.prefill_only || api_->replay_head) && e_->unified_loop_available()) {
+    if ((no_decode || api_->replay_head) && e_->unified_loop_available()) {
       unified_bind_session(n_);
       std::string home_err;
       bool home_oom = false;
       if (!ensure_decode_home(&home_err, &home_oom))
         return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false, home_oom);
     }
-    if (!req_.prefill_only) {
+    if (req_.score) {
+      const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), req_.score->continuations[0][0],
+                                      req_.score->top_logprobs, &score_first_lp_);
+      if (rc < 0) {
+        const char* detail = api_->last_error();
+        return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
+      }
+      if (rc == 0) {
+        score_first_ready_ = true;
+      } else {
+        replay_ok = false;
+      }
+    } else if (!req_.prefill_only) {
       if (!api_->replay_head) {
         replay_ok = false;
       } else {
@@ -299,18 +338,21 @@ bool Generation::admit(bool wait) {
       result_.usage.reused_tokens = n_;
       if (req_.on_prefill) req_.on_prefill(n_, n_);
       pos_ = n_;
-      if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
+      if (e_->options().lookup && !e_->lookup_widths().empty() && !no_decode &&
           !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
         s_->rounds().warm_lookup(s_->tokens());
       phase_ = Phase::kFinishPrefill;
       return true;
     }
     std::string err;
-    reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, req_.prefix_reuse,
-                         /*allow_divergence=*/false);
+    const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
+    const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse) &&
+                             (!req_.score || !req_.score->no_prefix_reuse);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, allow_reuse,
+                         /*allow_divergence=*/false, max_reuse);
     if (reused < 0) return fail(err, true, is_oom_rc(reused));
     if (!encode_held(reused)) return false;
-    if (!req_.prefill_only && penalized()) {
+    if (!no_decode && penalized()) {
       if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
         return fail(std::string("set_reply: ") + api_->last_error(), true, is_oom_rc(rc));
     }
@@ -461,6 +503,7 @@ flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int 
   // can fetch the ones on disk ahead of it.
   in.n_prev_tokens = std::min(pos, input_prep::kMaxPrevTokens);
   if (in.n_prev_tokens > 0) in.prev_tokens = in.tokens - in.n_prev_tokens;
+  in.capture = req_.capture ? &req_.capture->abi : nullptr;
 
   const auto& rows = held_from_ == SIZE_MAX ? req_.prompt_embed_rows : held_rows_;
   const auto& embeds = held_from_ == SIZE_MAX ? req_.prompt_embeds : held_embeds_;
@@ -539,11 +582,25 @@ bool Generation::prefill() {
     unified_prefill_timing_pending_ = true;
   }
   std::vector<int32_t> embed_rows;
-  const flyx_prefill_input in = prefill_input(pass, kept.at, &embed_rows);
-  const bool sample = pass.last && !req_.prefill_only;
+  flyx_prefill_input in = prefill_input(pass, kept.at, &embed_rows);
+  std::vector<int32_t> score_targets;
+  std::vector<flyx_token_logprob> score_out;
+  flyx_score_spec score_spec{};
+  if (pass.last && req_.score) {
+    score_targets.assign(size_t(pass.rows), -1);
+    score_targets.back() = req_.score->continuations[0][0];
+    score_out.resize(size_t(pass.rows));
+    score_spec = {score_targets.data(), req_.score->top_logprobs, score_out.data()};
+    in.score = &score_spec;
+  }
+  const bool sample = pass.last && !req_.prefill_only && !req_.score;
   const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, is_oom_rc(rc));
+  if (pass.last && req_.score) {
+    score_first_lp_ = score_out.back();
+    score_first_ready_ = true;
+  }
   ran_ = pass;
   s_->prefilled(pos_, int(pass.end()));
   pos_ = int(pass.end());
@@ -552,7 +609,7 @@ bool Generation::prefill() {
 
   s_->advanced(prompt, n_, media());
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
-  if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
+  if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only && !req_.score &&
       !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
     s_->rounds().warm_lookup(s_->tokens());
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
@@ -609,13 +666,26 @@ int Generation::rejected(const flyx_round_result& r, bool again) {
   return -1;
 }
 
-bool Generation::deliver(const flyx_round_result& r) {
+bool Generation::read_round_logprobs(const flyx_round_result& r, flyx_token_logprob* lps) {
+  if (!req_.logprobs || r.n_tokens <= 0) return true;
+  const int n = api_->read_logprobs(s_->seq(), r.seq_no, lps, FLYX_MAX_WIDE_ROWS);
+  if (n < r.n_tokens) {
+    const char* detail = api_->last_error();
+    return fail(std::string("read_logprobs: ") +
+                    (detail && *detail ? detail : "returned fewer logprobs than emitted tokens"),
+                true, is_oom_rc(n));
+  }
+  return true;
+}
+
+bool Generation::deliver(const flyx_round_result& r, const flyx_token_logprob* lps) {
   auto is_stop = [&](int32_t t) {
     for (int i = 0; i < g_.n_stop_ids; ++i)
       if (g_.stop_ids[i] == t) return true;
     return false;
   };
   int32_t shown[FLYX_MAX_WIDE_ROWS];
+  flyx_token_logprob shown_lp[FLYX_MAX_WIDE_ROWS];
   int n_shown = 0;
   for (int i = 0; i < r.n_tokens && !finish_; ++i) {
     const int32_t t = r.tokens[i];
@@ -624,11 +694,12 @@ bool Generation::deliver(const flyx_round_result& r) {
       result_.stop_token = t;
       break;
     }
+    if (lps) shown_lp[n_shown] = lps[i];
     shown[n_shown++] = t;
     if (++emitted_ >= max_new_) finish_ = FLYX_FINISH_LENGTH;
   }
   if (n_shown > 0) {
-    reply_.push(shown, n_shown);
+    reply_.push(shown, n_shown, lps ? shown_lp : nullptr);
     // A stop string inside these tokens ends the reply, whatever else did, at the token completing it: the tokens
     // after that one (a speculative round's) are no reply's, as a stop token's are not, so a reply's count is plain
     // decoding's whatever its rounds accepted.
@@ -675,7 +746,299 @@ bool Generation::checkpoint_prompt_end(bool* oom) {
   return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()), oom);
 }
 
+bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp) {
+  int cur = start_pos;
+  while (cur < n_) {
+    if (cancelled()) {
+      if (cur > start_pos) {
+        if (ckpts_.in_media(cur)) s_->reset_after_error();
+        else s_->advanced(req_.prompt, cur, media());
+      }
+      return false;
+    }
+    std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
+    flyx_plan* pass_plan = nullptr;
+    int chunk_rows = 0;
+    if (!unified_active_) {
+      int max_w = std::max(1, std::min(s_->pass_rows(), prefill_limits().max_rows));
+      if (const int ec = explicit_chunk(); ec > 0) max_w = std::min(max_w, ec);
+      const int align = e_->prefill_align();
+      if (align > 1 && max_w > align) max_w = max_w / align * align;
+      chunk_rows = std::min(n_ - cur, max_w);
+      pass_plan = e_->prefill_plan();
+      if (!pass_plan) return fail("score refused: no lowered prefill plan handle", true);
+    } else {
+      resource_lock.lock();
+      plan::PrefillPassInputs ppi;
+      ppi.begin = cur;
+      ppi.end = n_;
+      ppi.align = e_->prefill_align();
+      ppi.explicit_chunk = explicit_chunk();
+      ppi.base_chunk = e_->prefill_base();
+      ppi.prefill_snapshot = false;
+      ppi.keeps_any = false;
+      plan::WorkBatch work = unified_work_batch(n_ - cur, cur, false);
+      work.prefill_passes = ppi;
+      const exec::PreparedStep prep = unified_loop_.prepare_step(work, pass_limits_reader());
+      if (!prep.ok || !prep.passes)
+        return fail(prep.error.empty() ? "unified score prompt-tail plan failed" : prep.error, true,
+                    exec::is_backend_oom(prep.failure));
+      e_->note_resource_phase(prep.allocated.phase);
+      std::string low_err;
+      bool low_oom = false;
+      pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
+      if (!pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
+      chunk_rows = std::min(n_ - cur, prep.passes->first().rows);
+    }
+    plan::PrefillPass pass;
+    pass.pos = cur;
+    pass.rows = chunk_rows;
+    pass.last = (cur + chunk_rows == n_);
+    std::vector<int32_t> embed_rows;
+    flyx_prefill_input in = prefill_input(pass, -1, &embed_rows);
+    std::vector<int32_t> targets;
+    std::vector<flyx_token_logprob> lp_buf;
+    flyx_score_spec sc{};
+    if (pass.last) {
+      targets.assign(size_t(chunk_rows), -1);
+      targets.back() = target_id;
+      lp_buf.resize(size_t(chunk_rows));
+      sc = {targets.data(), top_k, lp_buf.data()};
+      in.score = &sc;
+    }
+    const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
+    if (resource_lock.owns_lock()) resource_lock.unlock();
+    if (rc != 0) return fail(std::string("prefill_ex (score prompt tail): ") + api_->last_error(), true, is_oom_rc(rc));
+    s_->prefilled(cur, cur + chunk_rows);
+    cur += chunk_rows;
+    if (pass.last) *out_lp = lp_buf.back();
+  }
+  s_->advanced(req_.prompt, n_, media());
+  return true;
+}
+
+bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,
+                                        bool return_to_decode) {
+  const int total = static_cast<int>(cont.size()) - 1;
+  if (total <= 0) return true;
+  int off = 0;
+  while (off < total) {
+    if (cancelled()) {
+      if (off > 0) {
+        std::vector<int32_t> partial = req_.prompt;
+        partial.insert(partial.end(), cont.begin(), cont.begin() + off);
+        s_->advanced(partial, static_cast<int>(partial.size()), media());
+      }
+      return false;
+    }
+    std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
+    flyx_plan* pass_plan = nullptr;
+    int chunk_rows = 0;
+    const int seq_pos = n_ + off;
+    if (!unified_active_) {
+      int max_w = std::max(1, std::min(s_->pass_rows(), prefill_limits().max_rows));
+      if (const int ec = explicit_chunk(); ec > 0) max_w = std::min(max_w, ec);
+      const int align = e_->prefill_align();
+      if (align > 1 && max_w > align) max_w = max_w / align * align;
+      chunk_rows = std::min(total - off, max_w);
+      pass_plan = e_->prefill_plan();
+      if (!pass_plan) return fail("score refused: no lowered prefill plan handle", true);
+    } else {
+      resource_lock.lock();
+      plan::PrefillPassInputs ppi;
+      ppi.begin = seq_pos;
+      ppi.end = n_ + total;
+      ppi.align = e_->prefill_align();
+      ppi.explicit_chunk = explicit_chunk();
+      ppi.base_chunk = e_->prefill_base();
+      ppi.prefill_snapshot = false;
+      ppi.keeps_any = false;
+      plan::WorkBatch work = unified_work_batch(total - off, seq_pos, false);
+      work.prefill_passes = ppi;
+      const exec::PreparedStep prep = unified_loop_.prepare_step(work, pass_limits_reader());
+      if (!prep.ok || !prep.passes)
+        return fail(prep.error.empty() ? "unified score continuation plan failed" : prep.error, true,
+                    exec::is_backend_oom(prep.failure));
+      e_->note_resource_phase(prep.allocated.phase);
+      std::string low_err;
+      bool low_oom = false;
+      pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
+      if (!pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
+      chunk_rows = std::min(total - off, prep.passes->first().rows);
+    }
+    flyx_prefill_input in{};
+    in.tokens = cont.data() + off;
+    in.n = chunk_rows;
+    in.return_to_decode = (return_to_decode && off + chunk_rows == total) ? 1 : 0;
+    int32_t prev_buf[input_prep::kMaxPrevTokens];
+    const int n_prev = std::min(seq_pos, input_prep::kMaxPrevTokens);
+    for (int i = 0; i < n_prev; ++i) {
+      const int idx = seq_pos - n_prev + i;
+      prev_buf[i] = idx < n_ ? req_.prompt[size_t(idx)] : cont[size_t(idx - n_)];
+    }
+    if (n_prev > 0) {
+      in.prev_tokens = prev_buf;
+      in.n_prev_tokens = n_prev;
+    }
+    flyx_score_spec sc{cont.data() + off + 1, top_k, out_lps + off + 1};
+    in.score = &sc;
+    const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
+    if (resource_lock.owns_lock()) resource_lock.unlock();
+    if (rc != 0) return fail(std::string("prefill_ex (score): ") + api_->last_error(), true, is_oom_rc(rc));
+    s_->prefilled(seq_pos, seq_pos + chunk_rows);
+    off += chunk_rows;
+  }
+  std::vector<int32_t> full = req_.prompt;
+  full.insert(full.end(), cont.begin(), cont.begin() + total);
+  s_->advanced(full, static_cast<int>(full.size()), media());
+  return true;
+}
+
+bool Generation::run_score() {
+  struct UnifiedScoreReplyGuard {
+    Generation* g = nullptr;
+    ~UnifiedScoreReplyGuard() {
+      if (g && g->unified_active_) {
+        std::lock_guard<std::recursive_mutex> rlock(g->e_->resource_plan_mu());
+        g->unified_loop_.reply_ended();
+      }
+    }
+  } reply_guard{this};
+  auto cancel_score = [&]() -> bool {
+    result_.usage.prefill_ms = os::now_ms() - started_ms_;
+    result_.usage.finish_reason = FLYX_FINISH_CANCEL;
+    restore_forced_width();
+    phase_ = Phase::kDone;
+    return false;
+  };
+
+  const ScoreSpec& spec = *req_.score;
+  const int top_k = spec.top_logprobs;
+  if (result_.usage.reused_tokens < n_) {
+    const int new_rows = n_ - result_.usage.reused_tokens;
+    if (unified_active_ && new_rows > 0)
+      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
+    std::string dec_err;
+    bool dec_oom = false;
+    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+  }
+  bool ckpt_oom = false;
+  if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
+
+  ScoreResult out;
+  out.prompt_tokens = n_;
+  out.cached_tokens = result_.usage.reused_tokens;
+  out.results.resize(spec.continuations.size());
+
+  const size_t M = spec.continuations.size();
+  for (size_t k = 0; k < M; ++k) {
+    if (cancelled()) return cancel_score();
+    const std::vector<int32_t>& cont = spec.continuations[k];
+    const size_t C = cont.size();
+    std::vector<flyx_token_logprob> lps(C);
+    if (k == 0) {
+      if (!score_first_ready_) return fail("score: prompt-end logprob was not computed", true);
+      lps[0] = score_first_lp_;
+    } else {
+      bool first_done = false;
+      if (s_->state_pos() == n_) {
+        std::string dec_err;
+        bool dec_oom = false;
+        if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+        const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), cont[0], top_k, &lps[0]);
+        if (rc < 0) {
+          const char* detail = api_->last_error();
+          return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
+        }
+        first_done = (rc == 0);
+      }
+      if (!first_done) {
+        if (unified_active_) {
+          std::string dec_err;
+          bool dec_oom = false;
+          if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+        }
+        std::string how, err;
+        int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
+                               /*allow_divergence=*/false, INT_MAX);
+        if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
+        if (rpos == n_) {
+          std::string dec_err;
+          bool dec_oom = false;
+          if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+          const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), cont[0], top_k, &lps[0]);
+          if (rc < 0) {
+            const char* detail = api_->last_error();
+            return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
+          }
+          if (rc == 0) {
+            first_done = true;
+          } else {
+            rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/false, fresh_, /*allow_reuse=*/true,
+                               /*allow_divergence=*/false, INT_MAX);
+            if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
+          }
+        }
+        if (!first_done) {
+          if (!encode_held(rpos)) return false;
+          if (!run_score_prompt_tail(rpos, cont[0], top_k, &lps[0])) {
+            if (failed_) return false;
+            return cancel_score();
+          }
+        }
+      }
+    }
+    if (C > 1) {
+      if (!run_score_continuation(cont, top_k, lps.data(), /*return_to_decode=*/k + 1 == M)) {
+        if (failed_) return false;
+        return cancel_score();
+      }
+    }
+    ScoreContinuationResult cr;
+    cr.tokens.reserve(C);
+    double sum = 0.0;
+    for (size_t j = 0; j < C; ++j) {
+      sum += static_cast<double>(lps[j].logprob);
+      cr.tokens.push_back({cont[j], lps[j]});
+    }
+    cr.sum_logprob = sum;
+    cr.mean_logprob = C > 0 ? sum / static_cast<double>(C) : 0.0;
+    if (C > static_cast<size_t>(INT32_MAX - out.scored_tokens))
+      return fail("score: total scored token count overflow", false);
+    out.scored_tokens += static_cast<int>(C);
+    out.results[k] = std::move(cr);
+  }
+
+  // Ensure decode KV/ShortConv pins are resident BEFORE restoring to prompt end on paged backends.
+  if (unified_active_) {
+    std::string dec_err;
+    bool dec_oom = false;
+    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+  }
+  // Leave the session cleanly positioned at prompt end so follow-up score requests reuse 100% of the prompt.
+  if (s_->state_pos() > n_) {
+    std::string how, err;
+    const int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
+                                 /*allow_divergence=*/false, INT_MAX);
+    if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
+  }
+  result_.score = std::move(out);
+  result_.usage.prefill_ms = os::now_ms() - started_ms_;
+  result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_STOP;
+  s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
+              req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
+              req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
+  restore_forced_width();
+  phase_ = Phase::kDone;
+  return false;
+}
+
 bool Generation::finish_prefill() {
+  if (req_.capture) {
+    req_.capture->canonicalize(e_->model().desc());
+    result_.capture = req_.capture;
+  }
+  if (req_.score) return run_score();
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released
@@ -699,13 +1062,15 @@ bool Generation::finish_prefill() {
   flyx_round_result r{};
   if (const int rc = api_->read(s_->seq(), &r); rc != 0)
     return fail(std::string("read: ") + api_->last_error(), true, is_oom_rc(rc));
+  flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
+  if (!read_round_logprobs(r, lps)) return false;
   end_prefill_timing();
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
   // The first token goes out before the decode home and the checkpoint: nothing is in flight until the rounds below, so
   // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
   // host memory, ~30 ms on the 27B) stay off the time to the first token.
-  const bool more = deliver(r);
+  const bool more = deliver(r, req_.logprobs ? lps : nullptr);
   {
     std::string dec_err;
     bool dec_oom = false;
@@ -970,6 +1335,8 @@ bool Generation::round(bool wait, bool* busy) {
   flyx_round_result r{};
   if (const int rc = api_->read(s_->seq(), &r); rc != 0)
     return fail(std::string("read: ") + api_->last_error(), true, is_oom_rc(rc));
+  flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
+  if (!read_round_logprobs(r, lps)) return false;
   const double read_at = os::now_ms();
   const bool again = again_;
   again_ = false;
@@ -1047,8 +1414,8 @@ bool Generation::round(bool wait, bool* busy) {
                                     r.tokens, r.n_accepted);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r, again);
-  if (bad >= 0) return choose_again(r, bad);
-  if (!deliver(r) || r.stopped) launching_ = false;
+  if (bad >= 0) return choose_again(r, bad, req_.logprobs ? lps : nullptr);
+  if (!deliver(r, req_.logprobs ? lps : nullptr) || r.stopped) launching_ = false;
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (unified_active_ && launching_) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
@@ -1062,13 +1429,13 @@ bool Generation::round(bool wait, bool* busy) {
   return true;
 }
 
-bool Generation::choose_again(const flyx_round_result& r, int bad) {
+bool Generation::choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps) {
   // Token `bad` was chosen by the row that read the token before it, at position `at`.
   const int at = r.position - r.n_tokens + bad;
   flyx_round_result head = r;
   head.n_tokens = bad;
   head.stopped = 0;
-  const bool more = deliver(head);
+  const bool more = deliver(head, lps);
   for (int k = 0; k < in_flight_; ++k) {  // the rounds behind it ran on what is now undone
     flyx_round_result behind{};
     if (const int rc = api_->read(s_->seq(), &behind); rc != 0)
@@ -1098,6 +1465,14 @@ bool Generation::finish_up() {
   if (finish_ != FLYX_FINISH_CANCEL) {
     reply_.end();  // the text still held back; it can complete a stop string
     if (!reply_.stop_string().empty()) finish_ = FLYX_FINISH_STOP;
+  }
+  if (req_.logprobs) {
+    const auto& toks = reply_.tokens();
+    const auto& lps = reply_.logprobs();
+    const size_t pub = std::min({reply_.published(), toks.size(), lps.size()});
+    result_.token_logprobs.clear();
+    result_.token_logprobs.reserve(pub);
+    for (size_t i = 0; i < pub; ++i) result_.token_logprobs.push_back({toks[i], lps[i]});
   }
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;

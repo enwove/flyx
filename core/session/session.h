@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -135,7 +136,8 @@ class Session {
   // replay_head) and prefills from token 0; the device is rewound there first.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              plan::FreshPasses fresh = {}, bool allow_reuse = true, bool allow_divergence = true);
+              plan::FreshPasses fresh = {}, bool allow_reuse = true, bool allow_divergence = true,
+              int max_reuse = INT_MAX);
   // Explicit message boundaries of the prompt currently admitted on this session (for distinguishing
   // mid-prompt divergences from ordinary message-boundary edits on the following turn).
   void set_prompt_boundaries(const std::vector<int32_t>& checkpoints, int32_t system_end);

@@ -32,6 +32,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/common/abi_checks.h"
 #include "backends/common/target_stacks.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "ops/ops.h"
@@ -181,10 +182,18 @@ bool any_adapter(const flyx_lora* l, int n) {
   return false;
 }
 
+bool attn_has_adapter(const flyx_attn_block& a) {
+  return any_adapter(a.lora, 4) || a.gate_lora.rank > 0;
+}
+
 // An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
 // no layer scalar, no per-layer stage.
 bool mlp_plain(const flyx_mlp_block& f) {
   return f.act == FLYX_MOE_SWIGLU && !f.has_post_norm && !f.has_out_scale && !f.has_per_layer;
+}
+
+bool mlp_takes_lora(const flyx_mlp_block& f) {
+  return f.act == FLYX_MOE_SWIGLU && !f.body_only && !f.has_out_scale && !f.has_per_layer;
 }
 
 void norm(const RefModel* M, const flyx_norm& n, const double* x, int len, double* y) {
@@ -309,6 +318,10 @@ struct RefSeq {
   // ABI 44: optional external embeddings & 3D positions for the current prefill pass only
   std::unordered_map<int, const float*> embed_override;
   const int32_t* pos_3d = nullptr;
+  const flyx_activation_capture* capture = nullptr;  // ABI 144: active during prefill_ex only
+  const flyx_score_spec* score = nullptr;            // ABI 145: active during prefill_ex only
+  std::vector<flyx_token_logprob> row_logprobs;      // per-row logprobs from head_rows / head_sample_one
+  std::unordered_map<uint64_t, std::vector<flyx_token_logprob>> ring_logprobs;  // keyed by seq_no (bounded)
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
   // The pass's side rows [rows, hidden], an HC READ's second read (has_side), which an MoE with
@@ -355,6 +368,7 @@ void reset_state(RefSeq* s) {
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
   s->stopped = false;
+  s->ring_logprobs.clear();
 }
 
 // What an embedding multiplies each row by (flyx_embed_block.scale, 0: 1).
@@ -569,12 +583,40 @@ void keep_gdn_rows(Slot& sl, int L, int rows, int nv, int dk, int dv, int cdim, 
   sl.mixed[L].assign(size_t(rows) * cdim, 0);
 }
 
+int capture_slot(const flyx_activation_capture* cap, int32_t abs_pos) {
+  if (!cap || cap->n_positions <= 0 || !cap->positions) return -1;
+  const int32_t* end = cap->positions + cap->n_positions;
+  const int32_t* it = std::lower_bound(cap->positions, end, abs_pos);
+  return (it != end && *it == abs_pos) ? static_cast<int>(it - cap->positions) : -1;
+}
+
+bool block_has_capture(const flyx_activation_capture* cap, int block_idx) {
+  if (!cap || block_idx < 0) return false;
+  for (int32_t i = 0; i < cap->n_hooks; ++i)
+    if (cap->hooks[i].block == block_idx) return true;
+  return false;
+}
+
+void capture_write(const flyx_activation_capture* cap, int block_idx, int proj, bool is_out, int slot,
+                   const double* src, int dim) {
+  if (!cap || slot < 0 || block_idx < 0) return;
+  for (int32_t i = 0; i < cap->n_hooks; ++i) {
+    const flyx_activation_hook& h = cap->hooks[i];
+    if (h.block != block_idx || h.proj != proj) continue;
+    float* dst = is_out ? (h.want_out ? h.out_dst : nullptr) : (h.want_in ? h.in_dst : nullptr);
+    if (!dst) continue;
+    float* row = dst + size_t(slot) * size_t(dim);
+    for (int d = 0; d < dim; ++d) row[d] = static_cast<float>(src[d]);
+  }
+}
+
 // Mamba-2's mixer (FLYX_GDN_RULE_SSM) on a gated delta net's state: the rows a round keeps are its k (the head's
 // group's B), v (x), beta (dt) and g.
-void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
+void ssm_mixer(RefSeq* s, int block_idx, const flyx_gdn_block& B, bool verify) {
   const auto* M = s->m;
   const int L = B.state, H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
   const int kd = nk * dk, vd = nv * dv, cdim = 2 * kd + vd, rep = nv / nk;
+  const flyx_activation_capture* cap = !verify && block_has_capture(s->capture, block_idx) ? s->capture : nullptr;
   Slot& sl = s->slot[cur_slot(s)];
   Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
   if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim);
@@ -582,11 +624,22 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   const Vec &cw = M->vec(B.conv_w), &alog = M->vec(B.A_log), &dtb = M->vec(B.dt_bias), &D = M->vec(B.D);
   Vec h(H), mixed(cdim), conv(cdim), z(vd), b(nv), o(vd), y(H), t(vd);
   for (int r = 0; r < s->rows; ++r) {
+    const int cslot = cap ? capture_slot(cap, s->start + r) : -1;
     double* xr = &s->x[size_t(r) * H];
     norm(M, B.norm, xr, H, h.data());
+    if (cslot >= 0) {
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_QKV, false, cslot, h.data(), H);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_Z, false, cslot, h.data(), H);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_B, false, cslot, h.data(), H);
+    }
     lin(M, B.qkv, h.data(), 1, H, cdim, mixed.data(), s->rows);
     lin(M, B.z, h.data(), 1, H, vd, z.data(), s->rows);
     lin(M, B.b, h.data(), 1, H, nv, b.data(), s->rows);
+    if (cslot >= 0) {
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_QKV, true, cslot, mixed.data(), cdim);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_Z, true, cslot, z.data(), vd);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_B, true, cslot, b.data(), nv);
+    }
     conv_row(win.data(), mixed.data(), cw.data(), cdim, ck, conv.data(), cb);
     conv_push(win.data(), mixed.data(), cdim, ck);
     for (int vh = 0; vh < nv; ++vh) {
@@ -606,7 +659,9 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
     }
     ssm_gated_norm(o.data(), z.data(), M->vec(B.out_norm.w).data(), vd, nk, B.out_norm.eps, t.data());
     if (verify) std::copy(mixed.begin(), mixed.end(), &sl.mixed[L][size_t(r) * cdim]);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_GDN_OUT, false, cslot, t.data(), vd);
     lin(M, B.out, t.data(), 1, vd, H, y.data(), s->rows);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_GDN_OUT, true, cslot, y.data(), H);
     for (int c = 0; c < H; ++c) xr[c] = residual_add(M, s->rows, xr[c], y[c]);
   }
   if (!verify) {
@@ -619,13 +674,14 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
 // gate; abi_checks.h gated_delta_product_refusal), its channels [q | k (u nk dk) | v (u nv dv)] with k's, v's and b's
 // rows update-major; q, k and v projected apart where qkv is -1; a decay floor; the gate before the norm; a norm per
 // head.  At u = 1 with none of them, the plain gated delta net, step for step.
-void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
-  if (B.rule == FLYX_GDN_RULE_SSM) return ssm_mixer(s, B, verify);
+void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify, int block_idx = -1) {
+  if (B.rule == FLYX_GDN_RULE_SSM) return ssm_mixer(s, block_idx, B, verify);
   const auto* M = s->m;
   const int L = B.state;
   const int H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
   const int u = std::max(B.updates, 1);
   const int kd = nk * dk, cdim = flyx_gdn_channels(&B), rep = nv / nk;
+  const flyx_activation_capture* cap = !verify && block_has_capture(s->capture, block_idx) ? s->capture : nullptr;
   Slot& sl = s->slot[cur_slot(s)];
   Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
   if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim, u);
@@ -636,9 +692,16 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   Vec h(H), mixed(cdim), conv(cdim), z(nv * dv), b(size_t(u) * nv), a(nv), o(nv * dv), y(H);
   Vec ks(size_t(u) * dk), vs(size_t(u) * dv), betas(u), head_w(dv);  // a value head's steps; its norm's weights
   for (int r = 0; r < s->rows; ++r) {
+    const int cslot = cap ? capture_slot(cap, s->start + r) : -1;
     double* xr = &s->x[size_t(r) * H];
     if (B.body_only) std::copy_n(xr, H, h.data());
     else norm(M, B.norm, xr, H, h.data());
+    if (cslot >= 0) {
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_QKV, false, cslot, h.data(), H);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_Z, false, cslot, h.data(), H);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_B, false, cslot, h.data(), H);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_A, false, cslot, h.data(), H);
+    }
     if (B.qkv >= 0) {
       lin(M, B.qkv, h.data(), 1, H, cdim, mixed.data(), s->rows);
     } else {  // q, k and v apart: their rows the channels' in that order
@@ -654,6 +717,12 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
     lora(M, B.lora[FLYX_GDN_LIN_Z], h.data(), 1, H, nv * dv, z.data());
     lora(M, B.lora[FLYX_GDN_LIN_B], h.data(), 1, H, nv, b.data());
     lora(M, B.lora[FLYX_GDN_LIN_A], h.data(), 1, H, nv, a.data());
+    if (cslot >= 0) {
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_QKV, true, cslot, mixed.data(), cdim);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_Z, true, cslot, z.data(), nv * dv);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_B, true, cslot, b.data(), u * nv);
+      capture_write(cap, block_idx, FLYX_PROJ_GDN_A, true, cslot, a.data(), nv);
+    }
     bool adapted = false;
     for (const flyx_lora& l : B.lora) adapted = adapted || l.rank > 0;
     // NVFP4 inputs in a pass: the engine holds the in-projection's rows in bf16 (as vLLM and SGLang do); beside
@@ -695,8 +764,10 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
       gdn_out_norm(ov, &z[size_t(vh) * dv], wv, dv, B.out_norm.eps, B.gate_first != 0, B.out_gate_act != 0, ov);
     }
     if (verify) std::copy(mixed.begin(), mixed.end(), &sl.mixed[L][size_t(r) * cdim]);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_GDN_OUT, false, cslot, o.data(), nv * dv);
     lin(M, B.out, o.data(), 1, nv * dv, H, y.data(), s->rows);
     lora(M, B.lora[FLYX_GDN_LIN_OUT], o.data(), 1, nv * dv, H, y.data());
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_GDN_OUT, true, cslot, y.data(), H);
     for (int c = 0; c < H; ++c) xr[c] = B.body_only ? y[c] : residual_add(M, s->rows, xr[c], y[c]);
   }
   if (!verify) {
@@ -817,17 +888,31 @@ void gather_rows(const Vec& KC, const Vec& VC, const std::vector<int>& selected,
   }
 }
 
-void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
+void attn_mixer(RefSeq* s, const flyx_attn_block& B, int block_idx = -1) {
   const auto* M = s->m;
   const int H = B.hidden, nh = B.n_heads, nkv = B.n_kv, hd = B.head_dim, R = s->rows;
   const int qw = (B.gate ? 2 : 1) * nh * hd;  // the q projection's rows: q, and the gate's with an output gate
+  const flyx_activation_capture* cap = block_has_capture(s->capture, block_idx) ? s->capture : nullptr;
   Vec h(size_t(R) * H), qg(size_t(R) * qw), k(size_t(R) * nkv * hd), v(size_t(R) * nkv * hd);
   if (B.body_only) h = s->x;
   else for (int r = 0; r < R; ++r) norm(M, B.norm, &s->x[size_t(r) * H], H, &h[size_t(r) * H]);
-  q_proj(M, B, h.data(), R, qg.data(), R);
+  if (B.gate == FLYX_GATE_SEPARATE) {
+    const int q = nh * hd;
+    Vec qs(size_t(R) * q), gs(size_t(R) * q);
+    lin(M, B.q, h.data(), R, H, q, qs.data(), R);
+    lin(M, B.gate_w, h.data(), R, H, q, gs.data(), R);
+    lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, q, qs.data());
+    lora(M, B.gate_lora, h.data(), R, H, q, gs.data());
+    for (int r = 0; r < R; ++r) {
+      std::copy_n(&qs[size_t(r) * q], q, qg.data() + size_t(r) * 2 * q);
+      std::copy_n(&gs[size_t(r) * q], q, qg.data() + size_t(r) * 2 * q + q);
+    }
+  } else {
+    q_proj(M, B, h.data(), R, qg.data(), R);
+    lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
+  }
   if (!B.kv_shared) lin(M, B.k, h.data(), R, H, nkv * hd, k.data(), R);
   if (!B.kv_shared && !B.v_from_k) lin(M, B.v, h.data(), R, H, nkv * hd, v.data(), R);
-  lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
   lora(M, B.lora[FLYX_LIN_K], h.data(), R, H, nkv * hd, k.data());
   if (B.v_from_k) {  // v is k's projection, before k's norm and rotary (Gemma 4's attention_k_eq_v)
     if (B.v >= 0 || B.lora[FLYX_LIN_V].rank || B.v_b >= 0) throw std::runtime_error("v from k beside a v weight");
@@ -841,6 +926,46 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       for (int r = 0; r < R; ++r)
         for (int c = 0; c < n; ++c) (*y)[size_t(r) * n + c] += b[size_t(c)];
     }
+  if (cap) {
+    const bool interleaved = B.rope_kind == FLYX_ROPE_INTERLEAVED;
+    const int perm_dim = B.rot_dim > 0 ? B.rot_dim : hd;
+    Vec q_un(size_t(nh) * hd), g_un(B.gate ? size_t(nh) * hd : 0), k_un(size_t(nkv) * hd);
+    for (int r = 0; r < R; ++r) {
+      const int cslot = capture_slot(cap, s->start + r);
+      if (cslot < 0) continue;
+      const double* hr = &h[size_t(r) * H];
+      capture_write(cap, block_idx, FLYX_PROJ_ATTN_Q, false, cslot, hr, H);
+      if (!B.kv_shared) capture_write(cap, block_idx, FLYX_PROJ_ATTN_K, false, cslot, hr, H);
+      if (!B.kv_shared && !B.v_from_k) capture_write(cap, block_idx, FLYX_PROJ_ATTN_V, false, cslot, hr, H);
+      if (B.gate) capture_write(cap, block_idx, FLYX_PROJ_ATTN_GATE, false, cslot, hr, H);
+
+      for (int hh = 0; hh < nh; ++hh) {
+        const double* qsrc = &qg[size_t(r) * qw + q_at(B, hh)];
+        for (int d = 0; d < hd; ++d) {
+          const int sd = interleaved ? flyx::ops::rope_halves_source(d, perm_dim) : d;
+          q_un[size_t(hh) * hd + d] = qsrc[sd];
+        }
+      }
+      capture_write(cap, block_idx, FLYX_PROJ_ATTN_Q, true, cslot, q_un.data(), nh * hd);
+      if (B.gate) {
+        for (int hh = 0; hh < nh; ++hh)
+          std::copy_n(&qg[size_t(r) * qw + gate_at(B, hh)], hd, &g_un[size_t(hh) * hd]);
+        capture_write(cap, block_idx, FLYX_PROJ_ATTN_GATE, true, cslot, g_un.data(), nh * hd);
+      }
+      if (!B.kv_shared) {
+        for (int hh = 0; hh < nkv; ++hh) {
+          const double* ksrc = &k[(size_t(r) * nkv + hh) * hd];
+          for (int d = 0; d < hd; ++d) {
+            const int sd = interleaved ? flyx::ops::rope_halves_source(d, perm_dim) : d;
+            k_un[size_t(hh) * hd + d] = ksrc[sd];
+          }
+        }
+        capture_write(cap, block_idx, FLYX_PROJ_ATTN_K, true, cslot, k_un.data(), nkv * hd);
+        if (!B.v_from_k)
+          capture_write(cap, block_idx, FLYX_PROJ_ATTN_V, true, cslot, &v[size_t(r) * nkv * hd], nkv * hd);
+      }
+    }
+  }
   if (B.v_norm)  // each head's v RMS-normed without a weight, at k_norm's eps
     for (int r = 0; r < R; ++r)
       for (int j = 0; j < nkv; ++j) {
@@ -870,6 +995,7 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   Vec o(size_t(nh) * hd), y(H), q(hd);
   for (int r = 0; r < R; ++r) {
     int pos = s->start + r;
+    const int cslot = cap ? capture_slot(cap, pos) : -1;
     const int32_t* p3 = s->pos_3d ? s->pos_3d + size_t(r) * 3 : nullptr;
     const int rope_pos = pos + (has_mrope(B) ? s->rope_delta : 0);
     Vec selected_k, selected_v;
@@ -893,10 +1019,12 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
         const double* gate = &qg[size_t(r) * qw + gate_at(B, hh)];
         for (int i = 0; i < hd; ++i) o[size_t(hh) * hd + i] *= sigmoid(gate[i]);
       }
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_ATTN_O, false, cslot, o.data(), nh * hd);
     lin(M, B.o, o.data(), 1, nh * hd, H, y.data(), R);
     lora(M, B.lora[FLYX_LIN_O], o.data(), 1, nh * hd, H, y.data());
     if (B.o_b >= 0)
       for (int c = 0; c < H; ++c) y[c] += M->vec(B.o_b)[size_t(c)];
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_ATTN_O, true, cslot, y.data(), H);
     if (B.has_post_norm) norm(M, B.post_norm, y.data(), H, y.data());
     for (int c = 0; c < H; ++c) {
       auto& dst = s->x[size_t(r) * H + c];
@@ -908,35 +1036,52 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
 // An MLP block's output y for one row x, before anything adds it: post_norm(down(act(gate(h)) * up(h))), h = norm(x),
 // each linear with its adapter; the engine's GEMMs take gemm_rows rows at once.  RELU2 (NemoChonk's) has no gate:
 // down(relu2(up(h))), with neither adapters nor the ABI 91 stages (refused at open).
-void mlp_out(const RefModel* M, const flyx_mlp_block& F, const double* x, int gemm_rows, double* y) {
+void mlp_out(const RefModel* M, const flyx_mlp_block& F, const double* x, int gemm_rows, double* y,
+             const flyx_activation_capture* cap = nullptr, int block_idx = -1, int cslot = -1) {
   const int H = F.hidden, I = F.inter;
   Vec h(H), g(I), u(I);
   if (F.body_only) std::copy_n(x, H, h.data());  // a hyper-connection's body: its input is mixed already
   else norm(M, F.norm, x, H, h.data());
   if (F.act == FLYX_MOE_RELU2) {
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_UP, false, cslot, h.data(), H);
     lin(M, F.up, h.data(), 1, H, I, u.data(), gemm_rows);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_UP, true, cslot, u.data(), I);
     for (int i = 0; i < I; ++i) u[i] = flyx::ops::relu2(u[i], F.act_limit);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_DOWN, false, cslot, u.data(), I);
     lin(M, F.down, u.data(), 1, I, H, y, gemm_rows);
+    if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_DOWN, true, cslot, y, H);
     return;
+  }
+  if (cslot >= 0) {
+    capture_write(cap, block_idx, FLYX_PROJ_MLP_GATE, false, cslot, h.data(), H);
+    capture_write(cap, block_idx, FLYX_PROJ_MLP_UP, false, cslot, h.data(), H);
   }
   lin(M, F.gate, h.data(), 1, H, I, g.data(), gemm_rows);
   lin(M, F.up, h.data(), 1, H, I, u.data(), gemm_rows);
   lora(M, F.lora[0], h.data(), 1, H, I, g.data());
   lora(M, F.lora[1], h.data(), 1, H, I, u.data());
+  if (cslot >= 0) {
+    capture_write(cap, block_idx, FLYX_PROJ_MLP_GATE, true, cslot, g.data(), I);
+    capture_write(cap, block_idx, FLYX_PROJ_MLP_UP, true, cslot, u.data(), I);
+  }
   for (int i = 0; i < I; ++i) g[i] = flyx::ops::glu_act(F.act, g[i]) * u[i];
   // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its activated rows in bf16 (as vLLM's and SGLang's)
   if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(M->w(F.down)))
     for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
+  if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_DOWN, false, cslot, g.data(), I);
   lin(M, F.down, g.data(), 1, I, H, y, gemm_rows);
   lora(M, F.lora[2], g.data(), 1, I, H, y);
+  if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_DOWN, true, cslot, y, H);
   if (F.has_post_norm) norm(M, F.post_norm, y, H, y);
 }
 
 // x += mlp_out(x) for R rows of x (a body, body_only: x = mlp_out(x)); then, with a per-layer stage, x +=
 // per_layer_norm(per_layer_proj(act(per_layer_gate(x)) * pli)) (pli: R rows of the pass's per-layer inputs); then
 // x *= out_scale where the block has one.
-void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec* pli = nullptr) {
+void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec* pli = nullptr,
+         const flyx_activation_capture* cap = nullptr, int block_idx = -1, int start_pos = 0) {
   const int H = B.hidden;
+  const flyx_activation_capture* blk_cap = block_has_capture(cap, block_idx) ? cap : nullptr;
   Vec y(H);
   int P = 0, W = 0;
   if (B.has_per_layer) {
@@ -948,8 +1093,9 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec
   }
   Vec pg(static_cast<size_t>(P));
   for (int r = 0; r < R; ++r) {
+    const int cslot = blk_cap ? capture_slot(blk_cap, start_pos + r) : -1;
     double* xr = &x[size_t(r) * H];
-    mlp_out(M, B, xr, R, y.data());
+    mlp_out(M, B, xr, R, y.data(), blk_cap, block_idx, cslot);
     for (int c = 0; c < H; ++c) xr[c] = B.body_only ? y[c] : residual_add(M, R, xr[c], y[c]);
     if (B.has_per_layer) {
       const double* pr = &(*pli)[size_t(r) * size_t(W) + size_t(B.per_layer_index) * size_t(P)];
@@ -1323,6 +1469,18 @@ void scale_and_cap(const flyx_head_block& B, double* logits, int V) {
   }
 }
 
+// Keep only recent seq_nos in ring_logprobs so long-lived sessions never accumulate unbounded memory.
+void record_ring_logprobs(RefSeq* s, uint64_t seq_no, std::vector<flyx_token_logprob> lps) {
+  s->ring_logprobs[seq_no] = std::move(lps);
+  constexpr uint64_t kKeep = 16;
+  if (s->ring_logprobs.size() > kKeep) {
+    for (auto it = s->ring_logprobs.begin(); it != s->ring_logprobs.end();) {
+      if (it->first + kKeep <= seq_no) it = s->ring_logprobs.erase(it);
+      else ++it;
+    }
+  }
+}
+
 // Evaluate a single post-norm pre-head hidden vector through the output head and sampler.
 int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, int dst_row, int64_t sample_pos) {
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
@@ -1332,23 +1490,36 @@ int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, i
   scale_and_cap(B, logits.data(), V);
   if (s->head_logits.size() < size_t(dst_row + 1) * V) s->head_logits.resize(size_t(dst_row + 1) * V);
   std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(dst_row) * V);
-  std::vector<int> counts;
+  const double* eval = logits.data();
+  Vec pen_logits;
   if (penalized(s->gen)) {
-    counts = s->counts;
-    counts.resize(size_t(V), 0);
+    pen_logits = logits;
+    const int n_cnt = std::min(V, int(s->counts.size()));
+    for (int v = 0; v < n_cnt; ++v)
+      if (s->counts[size_t(v)] > 0)
+        pen_logits[size_t(v)] -=
+            penalty(double(s->gen.presence_penalty), double(s->gen.frequency_penalty), s->counts[size_t(v)]);
+    eval = pen_logits.data();
   }
-  return sample_token(logits.data(), V, s->gen, sample_pos, s->gen.mask, counts.empty() ? nullptr : counts.data());
+  const int32_t chosen = sample_token(eval, V, s->gen, sample_pos, s->gen.mask, nullptr);
+  if (s->gen.want_logprobs) {
+    if (s->row_logprobs.size() <= size_t(dst_row)) s->row_logprobs.resize(size_t(dst_row + 1));
+    logprobs_ref(eval, V, chosen, s->gen.top_logprobs, &s->row_logprobs[size_t(dst_row)]);
+  }
+  return chosen;
 }
 
 // round: rows after the first read drafts, which count as the reply for the rows after them.
 void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) {
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
-  Vec hn(H), logits(V);
+  Vec hn(H), logits(V), pen_logits;
   std::vector<int> counts;
   if (penalized(s->gen)) {
     counts = s->counts;
     counts.resize(size_t(V), 0);
+    pen_logits.resize(size_t(V));
   }
+  if (s->gen.want_logprobs && int(s->row_logprobs.size()) < r1) s->row_logprobs.resize(size_t(r1));
   for (int r = r0; r < r1; ++r) {
     norm(s->m, B.norm, &s->x[size_t(r) * H], H, hn.data());
     lin(s->m, B.w, hn.data(), 1, H, V, logits.data(), r1 - r0);
@@ -1357,9 +1528,20 @@ void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) 
     if (s->head_logits.size() < size_t(r + 1) * V) s->head_logits.resize(size_t(r + 1) * V);
     std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(r) * V);
     if (round && r > 0 && !counts.empty()) ++counts[size_t(s->drafts[size_t(r) - 1])];
+    const double* eval = logits.data();
+    if (!counts.empty()) {
+      pen_logits = logits;
+      for (int v = 0; v < V; ++v)
+        if (counts[size_t(v)] > 0)
+          pen_logits[size_t(v)] -=
+              penalty(double(s->gen.presence_penalty), double(s->gen.frequency_penalty), counts[size_t(v)]);
+      eval = pen_logits.data();
+    }
     // The first row the head chooses is the token this call emits first: the mask applies there only.
-    s->choice[r] = sample_token(logits.data(), V, s->gen, int64_t(s->start) + r + 1, r == r0 ? s->gen.mask : nullptr,
-                                counts.empty() ? nullptr : counts.data());
+    s->choice[r] =
+        sample_token(eval, V, s->gen, int64_t(s->start) + r + 1, r == r0 ? s->gen.mask : nullptr, nullptr);
+    if (s->gen.want_logprobs)
+      logprobs_ref(eval, V, s->choice[r], s->gen.top_logprobs, &s->row_logprobs[size_t(r)]);
   }
 }
 
@@ -2175,7 +2357,7 @@ void open_kv_shared_mtp(RefModel* m, const flyx_model_desc& d, const flyx_kv_sha
         a.hidden != g.hidden || f.hidden != g.hidden)
       refuse("a layer of another width, or one with K/V of its own");
     if (a.gate != FLYX_GATE_NONE || a.q_b >= 0 || a.o_b >= 0 || a.sinks >= 0 || has_mrope(a) || a.has_indexer ||
-        a.body_only || !a.has_post_norm || any_adapter(a.lora, 4) || any_adapter(f.lora, 3) || f.has_per_layer)
+        a.body_only || !a.has_post_norm || attn_has_adapter(a) || any_adapter(f.lora, 3) || f.has_per_layer)
       refuse("a layer with what its draft steps do not run (an output gate, biases, sinks, 3D rotary, an indexer, "
              "adapters, a per-layer stage), or without its norm after o");
   }
@@ -2281,6 +2463,10 @@ void accept(RefSeq* s, int width) {
   r.stopped = s->stopped;
   r.position = s->position;
   s->ring.push_back(r);
+  if (g.want_logprobs && int(s->row_logprobs.size()) >= n + 1) {
+    record_ring_logprobs(s, r.seq_no,
+                         std::vector<flyx_token_logprob>(s->row_logprobs.begin(), s->row_logprobs.begin() + n + 1));
+  }
 }
 
 // New state = old slot state advanced by `rows` replayed rows, for every GDN and SHORTCONV state.
@@ -2387,8 +2573,9 @@ void run_nodes(RefPlan* p, RefSeq* s) {
     const auto t0 = std::chrono::steady_clock::now();
     switch (n.kind) {
       case FLYX_NODE_RUN:
-        // a prefill pass that samples nothing skips the blocks only the head reads
-        if ((n.arg1 & FLYX_RUN_SAMPLED) && p->phase == FLYX_PHASE_PREFILL && !s->sample_last) {
+        // a prefill pass that samples nothing skips the blocks only the head reads (unless capturing or scoring)
+        if ((n.arg1 & FLYX_RUN_SAMPLED) && p->phase == FLYX_PHASE_PREFILL && !s->sample_last && !s->capture &&
+            !s->score) {
           skipped = true;
           break;
         }
@@ -2406,17 +2593,35 @@ void run_nodes(RefPlan* p, RefSeq* s) {
             break;
           case FLYX_BLOCK_HC: hyper_connection(s, b->hc); break;
           case FLYX_BLOCK_PLE: ple_layer(s, b->ple, p->phase == FLYX_PHASE_ROUND); break;
-          case FLYX_BLOCK_GDN: gdn_mixer(s, b->gdn, p->phase == FLYX_PHASE_ROUND); break;
-          case FLYX_BLOCK_ATTN: attn_mixer(s, b->attn); break;
-          case FLYX_BLOCK_MLP: mlp(M, b->mlp, s->x.data(), s->rows, &s->pli); break;
+          case FLYX_BLOCK_GDN: gdn_mixer(s, b->gdn, p->phase == FLYX_PHASE_ROUND, n.block); break;
+          case FLYX_BLOCK_ATTN: attn_mixer(s, b->attn, n.block); break;
+          case FLYX_BLOCK_MLP:
+            mlp(M, b->mlp, s->x.data(), s->rows, &s->pli, p->phase == FLYX_PHASE_PREFILL ? s->capture : nullptr,
+                n.block, s->start);
+            break;
           case FLYX_BLOCK_PER_LAYER_INPUT: per_layer_inputs(s, b->per_layer_input); break;
           case FLYX_BLOCK_REL_ATTN: rel_attn_mixer(s, b->rel_attn, p->phase == FLYX_PHASE_ROUND); break;
           case FLYX_BLOCK_MOE: moe_ffn(s, b->moe, p->phase == FLYX_PHASE_ROUND); break;
           case FLYX_BLOCK_HEAD:
             if (n.arg0) {
+              const int Hh = b->head.hidden;
+              const int Vh = b->head.vocab_out > 0 ? b->head.vocab_out : b->head.vocab;
+              if (s->score) {
+                Vec shn(static_cast<size_t>(Hh));
+                Vec slog(static_cast<size_t>(Vh));
+                for (int sr = 0; sr < s->rows; ++sr) {
+                  const int32_t target = s->score->targets[sr];
+                  if (target < 0) continue;
+                  norm(s->m, b->head.norm, &s->x[size_t(sr) * size_t(Hh)], Hh, shn.data());
+                  lin(s->m, b->head.w, shn.data(), 1, Hh, Vh, slog.data(), 1);
+                  lora(s->m, b->head.lora, shn.data(), 1, Hh, Vh, slog.data());
+                  scale_and_cap(b->head, slog.data(), Vh);
+                  logprobs_ref(slog.data(), Vh, target, s->score->top_logprobs, &s->score->out[sr]);
+                }
+              }
               const int r = s->rows - 1;
-              s->head_h.resize(size_t(b->head.hidden));
-              norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(b->head.hidden)], b->head.hidden, s->head_h.data());
+              s->head_h.resize(size_t(Hh));
+              norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(Hh)], Hh, s->head_h.data());
               // replay_head's pre-head vector: none from a pass that skipped blocks, whose row is not the head's input
               if (!skipped) s->head_pos = s->start + s->rows;
               if (s->sample_last)
@@ -2820,8 +3025,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
       if (const char* why = k == FLYX_BLOCK_ATTN ? ac::index_mode_rule(b.attn) : nullptr)
         throw std::runtime_error(ac::block_refusal(k, i, why));
-      if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
-        throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
+      if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared &&
+          (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k || attn_has_adapter(b.attn)))
+        throw std::runtime_error("an attention block reading another's K/V with a k, v or adapter of its own");
+      if (k == FLYX_BLOCK_ATTN && b.attn.body_only && b.attn.has_post_norm)
+        throw std::runtime_error("an attention body (body_only) with a norm after o");
+      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank < 0)
+        throw std::runtime_error("block " + std::to_string(i) + ": an adapter of a negative rank");
+      if (k == FLYX_BLOCK_ATTN && b.attn.gate_lora.rank > 0 && b.attn.gate != FLYX_GATE_SEPARATE)
+        throw std::runtime_error("block " + std::to_string(i) +
+                                 ": an attention block's gate_lora requires FLYX_GATE_SEPARATE");
       // The squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
       if (const char* why = k == FLYX_BLOCK_MLP   ? ac::relu2_mlp_rule(b.mlp)
                             : k == FLYX_BLOCK_MOE ? ac::moe_experts_rule(*desc, i)
@@ -2839,28 +3052,25 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // down adds to the residual, which a body does not write
       if (k == FLYX_BLOCK_MLP && b.mlp.body_only && !mlp_plain(b.mlp) && b.mlp.act != FLYX_MOE_RELU2)
         throw std::runtime_error("an MLP body (body_only) of another activation, a post-norm or an out scale");
-      // adapters on a plain MLP alone (backend_abi.h), as the CUDA bind takes them: never on Gemma's, nor on the MLP
-      // beside an MoE block's experts (normed after down)
-      if (k == FLYX_BLOCK_MLP && !mlp_plain(b.mlp) && any_adapter(b.mlp.lora, 3))
-        throw std::runtime_error("adapters on an MLP block of another activation, a post-norm or an out scale");
-      // nor on an attention block with a norm after o (backend_abi.h), which the CUDA backend refuses at load
-      // (regions/plan.cpp supported()): its out projection's adapter adds to the residual past that norm there
-      if (k == FLYX_BLOCK_ATTN && b.attn.has_post_norm && any_adapter(b.attn.lora, 4))
-        throw std::runtime_error("adapters on an attention block with a norm after o");
+      // adapters on a SwiGLU MLP with or without post_norm (never GELU, out_scale, per_layer, body_only, or beside
+      // MoE experts below)
+      if (k == FLYX_BLOCK_MLP && !mlp_takes_lora(b.mlp) && any_adapter(b.mlp.lora, 3))
+        throw std::runtime_error("adapters on an MLP block of another activation, an out scale, a per-layer stage "
+                                 "or a body");
       // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
-      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage.
-      // Beside latent experts (NemoChonk's shared expert) it may come without its norm after down.
+      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar, a per-layer stage or
+      // adapters.  Beside latent experts (NemoChonk's shared expert) it may come without its norm after down.
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
         const int j = b.moe.mlp;
         const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
         const flyx_mlp_block* f = is_mlp ? &desc->blocks[j].mlp : nullptr;
         if (!f || f->hidden != b.moe.hidden || (!f->has_post_norm && b.moe.latent <= 0) || f->has_out_scale ||
-            f->has_per_layer)
+            f->has_per_layer || any_adapter(f->lora, 3))
           throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
-                                   "norm after down, or one with a layer scalar or a per-layer stage");
+                                   "norm after down, or one with a layer scalar, a per-layer stage or adapters");
       }
       if (k == FLYX_BLOCK_KV_SHARED_MTP) open_kv_shared_mtp(m.get(), *desc, b.kv_shared_mtp);
       // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
@@ -2898,16 +3108,20 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->total_taps += b.dspark.n_taps;
       }
       // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
-      // ABI 92).
+      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 143).
       if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN ||
           k == FLYX_BLOCK_MOE || k == FLYX_BLOCK_HEAD) {
-        const flyx_lora* l = k == FLYX_BLOCK_ATTN       ? b.attn.lora
+        flyx_lora attn_l[5]{};
+        int attn_in[5]{}, attn_out[5]{};
+        const int attn_n =
+            k == FLYX_BLOCK_ATTN ? flyx::interfaces::adapter_sizing::attn_loras(b.attn, attn_l, attn_in, attn_out) : 0;
+        const flyx_lora* l = k == FLYX_BLOCK_ATTN       ? attn_l
                              : k == FLYX_BLOCK_MLP      ? b.mlp.lora
                              : k == FLYX_BLOCK_GDN      ? b.gdn.lora
                              : k == FLYX_BLOCK_REL_ATTN ? b.rel_attn.lora
                              : k == FLYX_BLOCK_MOE      ? b.moe.lora
                                                         : &b.head.lora;
-        const int n = k == FLYX_BLOCK_ATTN       ? 4
+        const int n = k == FLYX_BLOCK_ATTN       ? attn_n
                       : k == FLYX_BLOCK_MLP      ? 3
                       : k == FLYX_BLOCK_GDN      ? FLYX_GDN_LINS
                       : k == FLYX_BLOCK_REL_ATTN ? FLYX_REL_LINS
@@ -2933,19 +3147,27 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         for (int j = 0; j < n; ++j) {
           if (l[j].rank < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
           if (!l[j].rank) continue;  // none on this linear
-          if (!std::isfinite(l[j].scale))
-            throw std::runtime_error(blk + ": an adapter's scale is not finite");
+          if (!std::isfinite(l[j].scale)) throw std::runtime_error(blk + ": an adapter's scale is not finite");
           any = true;
+          if (l[j].a < 0 || l[j].a >= desc->n_weights || l[j].b < 0 || l[j].b >= desc->n_weights)
+            throw std::runtime_error(blk + ": an adapter names a weight out of range");
+          const flyx_tensor_view *ta = desc->weights[l[j].a].t, *tb = desc->weights[l[j].b].t;
+          auto floats = [](const flyx_tensor_view* t) {
+            return t && (t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32);
+          };
+          if (!floats(ta) || !floats(tb))
+            throw std::runtime_error(blk + ": an adapter that is not bf16, f16 or f32");
+          if (k == FLYX_BLOCK_ATTN &&
+              (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != l[j].rank || ta->shape[1] != attn_in[j] ||
+               tb->shape[0] != attn_out[j] || tb->shape[1] != l[j].rank))
+            throw std::runtime_error(blk + ": an attention adapter whose shape does not match its linear");
           // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/bind.cpp block_lora): the same rounding.
           for (int w : {l[j].a, l[j].b})
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
               for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);
         }
-        if (k == FLYX_BLOCK_ATTN && (l[FLYX_LIN_Q].rank || l[FLYX_LIN_K].rank) &&
-            (b.attn.gate == FLYX_GATE_SEPARATE || b.attn.rope_kind == FLYX_ROPE_INTERLEAVED))
-          throw std::runtime_error(blk + ": an adapter on q or k beside a gate weight of its own or interleaved "
-                                   "rotary");
-        if (k == FLYX_BLOCK_ATTN && b.attn.gate != FLYX_GATE_NONE && l[FLYX_LIN_Q].rank) {
+        if (k == FLYX_BLOCK_ATTN && (b.attn.gate == FLYX_GATE_AFTER_Q || b.attn.gate == FLYX_GATE_PER_HEAD) &&
+            b.attn.lora[FLYX_LIN_Q].rank) {
           const flyx_attn_block& A = b.attn;
           if (A.lora_gate != FLYX_GATE_AFTER_Q && A.lora_gate != FLYX_GATE_PER_HEAD)
             throw std::runtime_error(blk + ": an adapter on a gated attention's q whose gate rows' layout it does "
@@ -2953,11 +3175,38 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           if (A.lora_gate != A.gate) {  // the weight's row r: head hh's q or gate row e -> the adapter's
             const size_t hd = size_t(A.head_dim), q = size_t(A.n_heads) * hd;
             const bool per_head = A.gate == FLYX_GATE_PER_HEAD;
-            rows(l[FLYX_LIN_Q].b, [=](size_t r) {
+            rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) {
               const size_t hh = per_head ? r / (2 * hd) : r % q / hd, gate = per_head ? r / hd % 2 : r / q;
               return (per_head ? gate * q + hh * hd : (2 * hh + gate) * hd) + r % hd;
             });
           }
+        }
+        // Interleaved RoPE (FLYX_ROPE_INTERLEAVED): q and k weights stay in GGUF interleaved order on cpu_ref, while
+        // PEFT adapters carry b rows in HF split-half order across perm = rot_dim > 0 ? rot_dim : head_dim; permute
+        // lora[Q].b and lora[K].b to match GGUF interleaved order.
+        if (k == FLYX_BLOCK_ATTN && b.attn.rope_kind == FLYX_ROPE_INTERLEAVED) {
+          const flyx_attn_block& A = b.attn;
+          if (A.rot_dim < 0 || A.rot_dim > A.head_dim || A.rot_dim % 2 || A.head_dim <= 0 || A.head_dim % 2)
+            throw std::runtime_error(blk + ": interleaved rotary with odd or out-of-range head/rot dim");
+          const size_t hd = size_t(A.head_dim);
+          const size_t perm = size_t(A.rot_dim > 0 ? A.rot_dim : A.head_dim);
+          const size_t half = perm / 2;
+          const auto to_interleaved = [=](size_t r) {
+            const size_t d = r % hd;
+            if (d >= perm) return r;
+            return (r / hd) * hd + (d % 2 == 0 ? d / 2 : half + d / 2);
+          };
+          if (A.lora[FLYX_LIN_Q].rank > 0) {
+            if (A.gate == FLYX_GATE_NONE || A.gate == FLYX_GATE_SEPARATE) {
+              rows(A.lora[FLYX_LIN_Q].b, to_interleaved);
+            } else if (A.gate == FLYX_GATE_AFTER_Q) {
+              const size_t q = size_t(A.n_heads) * hd;
+              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return r < q ? to_interleaved(r) : r; });
+            } else {  // FLYX_GATE_PER_HEAD
+              rows(A.lora[FLYX_LIN_Q].b, [=](size_t r) { return (r / hd) % 2 == 0 ? to_interleaved(r) : r; });
+            }
+          }
+          if (A.lora[FLYX_LIN_K].rank > 0) rows(A.lora[FLYX_LIN_K].b, to_interleaved);
         }
         if (k == FLYX_BLOCK_GDN && any) {
           const flyx_gdn_block& G = b.gdn;
@@ -2984,8 +3233,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     for (int i = 0; i < desc->n_blocks; ++i) {  // an MTP layer's draft steps run its blocks without adapters
       if (desc->blocks[i].kind != FLYX_BLOCK_MTP) continue;
       const flyx_mtp_block& t = desc->blocks[i].mtp;
-      bool any = false;
-      for (int j = 0; j < 4; ++j) any = any || desc->blocks[t.attn].attn.lora[j].rank;
+      bool any = attn_has_adapter(desc->blocks[t.attn].attn);
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
         for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE) {
@@ -3053,7 +3301,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS) && b.gdn.updates <= 1 &&
                !b.gdn.gate_first && !b.gdn.out_norm_heads;
         else if (b.kind == FLYX_BLOCK_ATTN)  // a QSA indexer reads the float32 rows (CUDA's attn_layer)
-          ok = m->a4.count(m->w(b.attn.o)) > 0 && !any_adapter(b.attn.lora, 4) && !b.attn.has_indexer &&
+          ok = m->a4.count(m->w(b.attn.o)) > 0 && !attn_has_adapter(b.attn) && !b.attn.has_indexer &&
                !b.attn.has_post_norm;
         else if (b.kind == FLYX_BLOCK_MLP)
           ok = m->a4.count(m->w(b.mlp.down)) > 0 && !any_adapter(b.mlp.lora, 3) && !b.mlp.body_only && mlp_plain(b.mlp);
@@ -3209,6 +3457,51 @@ int seq_new(flyx_bmodel* bm, int32_t max_ctx, flyx_seq** out) {
 
 void seq_free(flyx_seq* s) { delete as_s(s); }
 
+bool validate_capture(const RefModel* m, const flyx_activation_capture* cap, std::string* err) {
+  if (!cap) return true;
+  if (cap->n_hooks < 0 || (cap->n_hooks > 0 && !cap->hooks))
+    return *err = "prefill_ex: invalid activation capture hooks", false;
+  if (cap->n_positions < 0 || (cap->n_positions > 0 && !cap->positions))
+    return *err = "prefill_ex: invalid activation capture positions", false;
+  for (int32_t i = 0; i < cap->n_positions; ++i) {
+    if (cap->positions[i] < 0 || (i > 0 && cap->positions[i] <= cap->positions[i - 1]))
+      return *err = "prefill_ex: capture positions must be non-negative and strictly ascending", false;
+  }
+  for (int32_t i = 0; i < cap->n_hooks; ++i) {
+    const flyx_activation_hook& h = cap->hooks[i];
+    if (h.block < 0 || h.block >= int(m->blocks.size()))
+      return *err = "prefill_ex: capture hook block out of range", false;
+    if ((h.want_in != 0 && h.want_in != 1) || (h.want_out != 0 && h.want_out != 1) || (!h.want_in && !h.want_out))
+      return *err = "prefill_ex: capture hook want_in/want_out invalid", false;
+    if ((h.want_in && !h.in_dst) || (h.want_out && !h.out_dst))
+      return *err = "prefill_ex: capture hook missing destination buffer", false;
+    const flyx_block& blk = m->blocks[size_t(h.block)];
+    if (blk.kind == FLYX_BLOCK_ATTN) {
+      if (h.proj < FLYX_PROJ_ATTN_Q || h.proj > FLYX_PROJ_ATTN_GATE)
+        return *err = "prefill_ex: non-attention projection hooked on attention block", false;
+      if (h.proj == FLYX_PROJ_ATTN_GATE && blk.attn.gate == FLYX_GATE_NONE)
+        return *err = "prefill_ex: attn.gate hooked on ungated attention block", false;
+      if (h.proj == FLYX_PROJ_ATTN_K && blk.attn.kv_shared)
+        return *err = "prefill_ex: attn.k hooked on kv_shared attention block", false;
+      if (h.proj == FLYX_PROJ_ATTN_V && (blk.attn.kv_shared || blk.attn.v_from_k))
+        return *err = "prefill_ex: attn.v hooked on kv_shared/v_from_k attention block", false;
+    } else if (blk.kind == FLYX_BLOCK_GDN) {
+      if (h.proj < FLYX_PROJ_GDN_QKV || h.proj > FLYX_PROJ_GDN_OUT)
+        return *err = "prefill_ex: non-GDN projection hooked on GDN block", false;
+      if (h.proj == FLYX_PROJ_GDN_A && (blk.gdn.rule == FLYX_GDN_RULE_SSM || blk.gdn.a < 0))
+        return *err = "prefill_ex: gdn.a hooked on GDN/SSM block without 'a' projection", false;
+    } else if (blk.kind == FLYX_BLOCK_MLP) {
+      if (h.proj < FLYX_PROJ_MLP_GATE || h.proj > FLYX_PROJ_MLP_DOWN)
+        return *err = "prefill_ex: non-MLP projection hooked on MLP block", false;
+      if (h.proj == FLYX_PROJ_MLP_GATE && (blk.mlp.act == FLYX_MOE_RELU2 || blk.mlp.gate < 0))
+        return *err = "prefill_ex: mlp.gate hooked on gateless MLP block", false;
+    } else {
+      return *err = "prefill_ex: activation capture unsupported on block kind " + std::to_string(blk.kind), false;
+    }
+  }
+  return true;
+}
+
 int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   RefPlan* p = as_p(bp);
   RefSeq* s = as_s(bs);
@@ -3219,6 +3512,25 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
   if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
   if (in->n_embeds < 0 || (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)))
     return fail("prefill_ex: invalid external embeddings");
+  std::string cap_err;
+  if (!validate_capture(s->m, in->capture, &cap_err)) return fail(cap_err);
+  if (in->score) {
+    if (!in->score->targets || !in->score->out) return fail("prefill_ex: score requires non-null targets and out");
+    if (in->score->top_logprobs < 0 || in->score->top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+      return fail("prefill_ex: score top_logprobs out of range");
+    int head_vocab = s->m->vocab;
+    for (const flyx_node& nd : p->nodes) {
+      if (nd.kind == FLYX_NODE_RUN && nd.arg0 && s->m->block(nd.block).kind == FLYX_BLOCK_HEAD) {
+        const auto& hb = s->m->block(nd.block).head;
+        head_vocab = hb.vocab_out > 0 ? hb.vocab_out : hb.vocab;
+        break;
+      }
+    }
+    for (int32_t r = 0; r < n; ++r) {
+      const int32_t tid = in->score->targets[r];
+      if (tid < -1 || tid >= head_vocab) return fail("prefill_ex: score target token out of range");
+    }
+  }
   try {
     s->tok.assign(in->tokens, in->tokens + n);
     s->embed_override.clear();
@@ -3228,6 +3540,8 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
       s->embed_override[r] = in->embeds + size_t(i) * size_t(s->m->hidden);
     }
     s->pos_3d = in->pos_3d;
+    s->capture = (in->capture && in->capture->n_hooks > 0 && in->capture->n_positions > 0) ? in->capture : nullptr;
+    s->score = in->score;
     s->rows = n;
     s->start = s->position;
     s->sample_last = sample != nullptr;
@@ -3238,6 +3552,8 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
     s->slot[cur_slot(s)].replay_valid = false;
     s->head_pos = -1;
     run_nodes(p, s);
+    s->capture = nullptr;
+    s->score = nullptr;
     if (in->pos_3d) {
       s->prev_pos3d[0] = in->pos_3d[size_t(n - 1) * 3 + 0];
       s->prev_pos3d[1] = in->pos_3d[size_t(n - 1) * 3 + 1];
@@ -3260,11 +3576,15 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
       r.tokens[0] = s->anchor;
       r.position = s->position;
       s->ring.push_back(r);
+      if (sample->want_logprobs && int(s->row_logprobs.size()) >= n)
+        record_ring_logprobs(s, r.seq_no, {s->row_logprobs[size_t(n - 1)]});
     }
   } catch (const std::exception& e) {
     s->head_pos = -1;
     s->embed_override.clear();
     s->pos_3d = nullptr;
+    s->capture = nullptr;
+    s->score = nullptr;
     return fail(e.what());
   }
   return 0;
@@ -3716,6 +4036,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
@@ -3794,6 +4115,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   return s->position;
 }
@@ -4067,6 +4389,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->ring_logprobs.clear();
   s->failed_launch.clear();
   return s->position;
 }
@@ -4098,6 +4421,47 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
     r.tokens[0] = s->anchor;
     r.position = s->position;
     s->ring.push_back(r);
+    if (sample->want_logprobs && !s->row_logprobs.empty())
+      record_ring_logprobs(s, r.seq_no, {s->row_logprobs[0]});
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+  return 0;
+}
+
+int read_logprobs(flyx_seq* bs, uint64_t seq_no, flyx_token_logprob* out, int32_t cap) {
+  if (!bs || cap < 0 || (cap > 0 && !out)) return fail("read_logprobs: invalid arguments");
+  RefSeq* s = as_s(bs);
+  auto it = s->ring_logprobs.find(seq_no);
+  if (it == s->ring_logprobs.end()) return 0;
+  const int32_t n = std::min<int32_t>(int32_t(it->second.size()), cap);
+  if (n > 0) std::copy_n(it->second.data(), size_t(n), out);
+  return n;
+}
+
+int score_head(flyx_plan* bp, flyx_seq* bs, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out) {
+  if (!bp || !bs || !out) return fail("score_head: null argument");
+  RefPlan* p = as_p(bp);
+  RefSeq* s = as_s(bs);
+  if (p->phase != FLYX_PHASE_PREFILL) return fail("score_head: not a prefill plan");
+  if (top_logprobs < 0 || top_logprobs > FLYX_MAX_TOP_LOGPROBS) return fail("score_head: top_logprobs out of range");
+  if (s->head_pos <= 0 || s->head_pos != s->position || int(s->head_h.size()) != s->m->hidden) return 1;
+  const flyx_head_block* hb = nullptr;
+  for (const flyx_node& n : p->nodes) {
+    if (n.kind == FLYX_NODE_RUN && n.arg0 && s->m->block(n.block).kind == FLYX_BLOCK_HEAD) {
+      hb = &s->m->block(n.block).head;
+      break;
+    }
+  }
+  if (!hb) return 1;
+  const int H = hb->hidden, V = hb->vocab_out > 0 ? hb->vocab_out : hb->vocab;
+  if (target_id < 0 || target_id >= V) return fail("score_head: target_id out of range");
+  try {
+    Vec logits(static_cast<size_t>(V));
+    lin(s->m, hb->w, s->head_h.data(), 1, H, V, logits.data(), 1);
+    lora(s->m, hb->lora, s->head_h.data(), 1, H, V, logits.data());
+    scale_and_cap(*hb, logits.data(), V);
+    logprobs_ref(logits.data(), V, target_id, top_logprobs, out);
   } catch (const std::exception& e) {
     return fail(e.what());
   }
@@ -4307,6 +4671,8 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_cache_moves: no expert leaves its place
     nullptr,  // expert_cache_stats
     nullptr,  // expert_cache_layers
+    read_logprobs,
+    score_head,
     batch_rows,
 };
 
