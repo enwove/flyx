@@ -371,6 +371,9 @@ struct TinySpec {
   bool gguf_experts = false;  // every layer's experts GGUF NVFP4 (even layers) or Q8_0 (odd): the CPU path's GPU order
   bool nvfp4_gate_q8_down = false;  // every layer's gate|up GGUF NVFP4 (>50% bytes) and down GGUF Q8_0
   bool q8_attn = false;  // every attention projection, the sink and a global layer's taps Q8_0 (a mixed-quant file's)
+  // With q8_attn: q, gate, rel and the sink in Q2_0 (8-bit inputs, not the per-row INT8 GEMM's Q8_0) beside k, v and
+  // out in Q8_0, so that a sliding-window block's q rows are staged in 8 bits where k's and v's GEMMs take float32 ones
+  bool q2_q = false;
   // The linears an adapter reaches (q, k, v, o, gate, rel, the experts' stacks, the head) in F32, and `merge` (when
   // set) called on each one's values before it is written ([N, K], an expert stack [E, N, K]): an adapter merged in.
   bool f32_linears = false;
@@ -550,16 +553,17 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
                              : c.q8_attn   ? kGgmlQ8_0
                              : mixed_quant ? (i % 3 == 0 ? kGgmlQ8_0 : i % 3 == 1 ? kGgmlMXFP4 : kGgmlQ2_0)
                                            : kGgmlBF16;
-    add_mat(b + "attn_q.weight", q_dim, c.H, attn_dt);
+    const uint32_t q_dt = c.q2_q ? kGgmlQ2_0 : attn_dt;
+    add_mat(b + "attn_q.weight", q_dim, c.H, q_dt);
     add_mat(b + "attn_k.weight", kv_dim, c.H, attn_dt);
     add_mat(b + "attn_v.weight", kv_dim, c.H, attn_dt);
     add_mat(b + "attn_output.weight", c.H, q_dim, attn_dt);
-    add_mat(b + "attn_gate.weight", q_dim, c.H, attn_dt);
-    add_mat(b + "attn_rel.weight", c.d_rel * c.nh, c.H, attn_dt);
+    add_mat(b + "attn_gate.weight", q_dim, c.H, q_dt);
+    add_mat(b + "attn_rel.weight", c.d_rel * c.nh, c.H, q_dt);
     add_vec(b + "attn_rel_bias.weight", {uint64_t(extent), uint64_t(c.d_rel)}, 0.f, 0.2f);
     add_vec(b + "attn_q_clip.weight", {uint64_t(c.nh), uint64_t(c.hd)}, 1.f, 0.1f);
     add_vec(b + "attn_rel_clip.weight", {uint64_t(c.nh), uint64_t(c.d_rel)}, 1.f, 0.1f);
-    add_mat(b + "attn_sink_proj.weight", c.nh, c.H, companion_dt, 0.1f);
+    add_mat(b + "attn_sink_proj.weight", c.nh, c.H, c.q2_q ? kGgmlQ2_0 : companion_dt, 0.1f);
     add_vec(b + "attn_k_conv.weight", {uint64_t(kv_dim), uint64_t(c.conv)}, 0.f, 0.15f);
     add_vec(b + "attn_v_conv.weight", {uint64_t(kv_dim), uint64_t(c.conv)}, 0.f, 0.15f);
     add_vec(b + "attn_post_conv.weight", {uint64_t(c.H), uint64_t(c.conv)}, 0.f, 0.15f);
@@ -2694,15 +2698,18 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // inkling2_cuda_q8_fusion), from 512 of which the per-row INT8 GEMM takes a GEMM's float32 rows under tuning=defaults,
 // whatever rules the GPU's table names (try_gemm_i8_row_tma_f32): the last row's logits fusion=0's bits.  Gate rank
 // 16: a projection and its companion behind one norm (proj_norm_q8); 32: a looped block's controllers together, q's
-// applied rows the norm's (loop_up_fused).  Over binary16 and FP8 K/V caches: on FP8 the attention writes its out
-// projection's 8-bit rows where that GEMM reads them (attn_out_q8).
+// applied rows the norm's (loop_up_fused); and gate rank 16 with q, gate, rel and the sink in Q2_0 (q2_q): a
+// sliding-window block's q rows staged in 8 bits while k's and v's GEMMs take float32 ones, which then project their
+// own rows (reuse_q).  Over binary16 and FP8 K/V caches: on FP8 the attention writes its out projection's 8-bit rows
+// where that GEMM reads them (attn_out_q8).
 void test_q8_fusion(const std::filesystem::path& dir, const TinySpec& spec) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(10 + (i * 37 + i / 7) % 240);
-  for (const int rank : {16, 32}) {
+  for (const auto& [rank, q2] : {std::pair{16, false}, std::pair{32, false}, std::pair{16, true}}) {
     TinySpec packed = spec;
-    packed.gate_rank = rank, packed.gguf_experts = true, packed.q8_attn = true;
-    const auto path = dir / ("tiny_inkling2_q8_attn_rank" + std::to_string(rank) + ".gguf");
+    packed.gate_rank = rank, packed.gguf_experts = true, packed.q8_attn = true, packed.q2_q = q2;
+    const auto path =
+        dir / ("tiny_inkling2_q8_attn_rank" + std::to_string(rank) + (q2 ? "_q2_q" : "") + ".gguf");
     write_tiny_inkling2(path, packed, true, 2011);
     for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
       std::vector<float> logits[2];
@@ -2722,7 +2729,8 @@ void test_q8_fusion(const std::filesystem::path& dir, const TinySpec& spec) {
       }
       size_t differ = 0;
       for (size_t i = 0; i < logits[0].size(); ++i) differ += std::memcmp(&logits[0][i], &logits[1][i], 4) != 0;
-      const std::string what = "Q8_0 attention, gate rank " + std::to_string(rank) +
+      const std::string what = std::string(q2 ? "Q8_0 k, v and out beside Q2_0 q" : "Q8_0 attention") +
+                               ", gate rank " + std::to_string(rank) +
                                (kv == FLYX_KV_FP8 ? ", FP8 K/V" : ", binary16 K/V");
       check(differ == 0, what + ": a pass of 700 rows, the last row's logits fusion=0's bits (" +
                              std::to_string(differ) + " of " + std::to_string(logits[0].size()) + " differ)");

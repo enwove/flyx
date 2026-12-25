@@ -1764,11 +1764,14 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
 // its last row's logits bit for bit with fusion=0.  From 512 rows the per-row INT8 GEMM takes a GEMM's float32 rows
 // under tuning=defaults, whatever rules the GPU's table names (try_gemm_i8_row_tma_f32), which fusion=0's GEMMs read:
 // the tiny Qwen3 (attention and a SwiGLU MLP, every matrix Q8_0), the tiny Qwen3.5 quantized (gated delta nets, gated
-// attention), Gemma 4 dense, Nemotron-H and Muse Glimmer.
+// attention), Gemma 4 dense and with experts, gpt-oss (Q8_0 attention with biases; with float32 experts, which stay
+// resident, before it: their weighted sum's norm for its in-projection, MoeRun::resident_down's then_norm), Nemotron-H
+// and Muse Glimmer.
 void q8_fusion(const std::string& dir, const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
-  for (const char* stem : {"quant_Q8_0", "tiny_q8", "tiny_gemma4", "tiny_nemotron_h", "tiny_muse_glimmer"}) {
+  for (const char* stem : {"quant_Q8_0", "tiny_q8", "tiny_gemma4", "tiny_gemma4_moe", "tiny_gpt_oss",
+                           "tiny_gpt_oss_f32_experts", "tiny_nemotron_h", "tiny_muse_glimmer"}) {
     const std::string path = dir + "/" + stem + ".gguf";
     std::string why;
     auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "tuning=defaults"}, &why);
