@@ -60,6 +60,12 @@ struct DrafterWeightPart {
   // > 0 for sparse-lookup drafter parts (e.g. DFlash2 selector codebooks: 1 pred row + sel_topk succ rows per step):
   // bytes read in place per draft step (0: whole object read in place).
   uint64_t sparse_read_bytes_per_step = 0;
+  // > 0 on a part of a drafter that drafts a step at a time (MTP, KV-shared MTP, EAGLE-4): what one of its draft steps
+  // reads of the part, so a round of w drafts reads it w times.  The part whole, but the routed experts it holds by
+  // the share of them a row routes to, its own embedding table a row, a head whose candidates it scores (a KV-shared
+  // MTP's clusters, EAGLE-4's) by their rows, and none of what only its context step reads (EAGLE-4's tap projection).
+  // 0: a block drafter's part, read once a round by its pass.
+  uint64_t draft_step_bytes = 0;
 };
 
 // Why the MTP block `b` of `d` is malformed and cannot produce weight parts ("" for every valid MTP block, with or
