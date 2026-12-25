@@ -12,17 +12,23 @@ stream).  Per set and over all: decode tok/s (tokens after the first over the de
 and the throughput (every new token over the wall time of the timed pass).  --warm 1 runs every request once untimed
 first (--warm-first N: a set's first N only).  --tag TAG starts every timed question with "[run TAG] " and every warm
 one with "[warm TAG] ", so that no request shares a prefix with another beyond the chat template's (a server's prefix
-cache would otherwise serve the timed pass's prompts from the warm pass).
+cache would otherwise serve the timed pass's prompts from the warm pass).  The requests are
+bench/replay/http_api.py's (FLYX_KEY: a bearer token), a stream read to its [DONE]; a request that fails, ends without
+a finish reason or gives no usage is an error, counted and left out of every sum.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay"))
+from http_api import api_request, chat_events  # noqa: E402
 
 
 def chat_one(url, model, question, max_new, temp, top_p, top_k, seed):
@@ -32,21 +38,12 @@ def chat_one(url, model, question, max_new, temp, top_p, top_k, seed):
             "seed": seed}
     if top_k > 0:
         body["top_k"] = top_k
-    req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+    req = api_request(url, "/v1/chat/completions", body)
     t0 = time.perf_counter()
-    first = None
-    usage = {}
+    first = usage = None
     text = []
     with urllib.request.urlopen(req, timeout=1200) as r:
-        for raw in r:
-            line = raw.strip()
-            if not line.startswith(b"data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == b"[DONE]":
-                break
-            j = json.loads(payload)
+        for j in chat_events(r):
             usage = j.get("usage") or usage
             ch = j.get("choices") or []
             if ch and (ch[0].get("delta") or {}).get("content"):
@@ -54,7 +51,9 @@ def chat_one(url, model, question, max_new, temp, top_p, top_k, seed):
                 if first is None:
                     first = time.perf_counter()
     end = time.perf_counter()
-    return {"new": usage.get("completion_tokens", 0), "prompt_tokens": usage.get("prompt_tokens", 0),
+    if not usage:
+        raise RuntimeError("the server gave no usage: its token counts are what every rate is computed from")
+    return {"new": usage["completion_tokens"], "prompt_tokens": usage["prompt_tokens"],
             "ttft": (first or end) - t0, "decode_s": end - (first or end), "text": "".join(text), "t0": t0,
             "end": end}
 
