@@ -165,6 +165,8 @@ class Scheduler {
   // The loaded engine, or nullptr while unloaded.  For start-up reports only:
   // the scheduler thread owns it.
   Engine* engine() const { return engine_.get(); }
+  // The startup LoRA path configured for this scheduler (empty if none; immutable after construction).
+  const std::string& lora_file() const { return eo_.lora_file; }
   // Thread-safe check of whether the engine is currently loaded.
   bool is_loaded() const {
     std::shared_lock<std::shared_mutex> lock(engine_mu_);

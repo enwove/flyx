@@ -20,9 +20,11 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "core/exec/activations.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/grammar/grammar.h"
@@ -65,6 +67,7 @@ struct Request {
   // the replacement rule reads.
   std::string session_key;
   std::string response_id;           // optional public response identifier to correlate telemetry with its caller
+  std::optional<ActivationCaptureSpec> capture;  // optional prefill-only intermediate activation readout
 };
 
 // The prompt of a request: the chat template's rendering, or the raw text

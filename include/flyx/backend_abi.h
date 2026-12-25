@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 143u
+#define FLYX_BACKEND_ABI_VERSION 144u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1530,8 +1530,47 @@ typedef struct {
 /* Special prefill_snapshot() argument: suppress intra-pass snapshot capture for the next pass. */
 #define FLYX_PREFILL_SNAP_NONE (-2)
 
-/* Extended prefill pass input: supports external embedding injection (vision/audio)
- * and explicit 3D MRoPE coordinates with a decode-time scalar rope_delta. */
+/* Projection kind within a target block for prefill-only intermediate activation readout (ABI 144). */
+typedef enum {
+  FLYX_PROJ_NONE = 0,
+  FLYX_PROJ_ATTN_Q = 1,
+  FLYX_PROJ_ATTN_K = 2,
+  FLYX_PROJ_ATTN_V = 3,
+  FLYX_PROJ_ATTN_O = 4,
+  FLYX_PROJ_ATTN_GATE = 5,
+  FLYX_PROJ_GDN_QKV = 6,
+  FLYX_PROJ_GDN_Z = 7,
+  FLYX_PROJ_GDN_B = 8,
+  FLYX_PROJ_GDN_A = 9,
+  FLYX_PROJ_GDN_OUT = 10,
+  FLYX_PROJ_MLP_GATE = 11,
+  FLYX_PROJ_MLP_UP = 12,
+  FLYX_PROJ_MLP_DOWN = 13
+} flyx_proj_kind;
+
+/* One hooked projection within a prefill pass.  in_dst / out_dst are caller-owned float32 host buffers
+ * laid out as [n_positions, dim]; for multi-chunk prefill, each pass fills only the rows whose absolute
+ * prompt positions fall within that pass's [seq_pos, seq_pos + n) range. */
+typedef struct {
+  int32_t block;    /* flyx_model_desc block index */
+  int32_t proj;     /* flyx_proj_kind */
+  int32_t want_in;  /* 0 or 1 */
+  int32_t want_out; /* 0 or 1 */
+  float* in_dst;    /* host buffer [n_positions * in_dim] if want_in, else NULL */
+  float* out_dst;   /* host buffer [n_positions * out_dim] if want_out, else NULL */
+} flyx_activation_hook;
+
+/* Prefill-only activation readout descriptor (NULL on flyx_prefill_input = disabled, zero overhead). */
+typedef struct {
+  const flyx_activation_hook* hooks;
+  int32_t n_hooks;
+  const int32_t* positions; /* sorted ascending unique absolute prompt positions */
+  int32_t n_positions;
+} flyx_activation_capture;
+
+/* Extended prefill pass input: supports external embedding injection (vision/audio),
+ * explicit 3D MRoPE coordinates with a decode-time scalar rope_delta, and optional
+ * prefill-only intermediate activation readout. */
 typedef struct {
   const int32_t* tokens;       /* [n] token IDs */
   int32_t n;
@@ -1550,6 +1589,8 @@ typedef struct {
    * order (prev_tokens[n_prev_tokens - 1] is position pos - 1). NULL / 0 at pos == 0 or unknown. */
   const int32_t* prev_tokens;
   int32_t n_prev_tokens;
+  /* Optional prefill-only intermediate activation capture (NULL = disabled, zero overhead). */
+  const flyx_activation_capture* capture;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure

@@ -17,6 +17,13 @@ class DecoderTreeModel : public Model {
  public:
   using Model::Model;
 
+  int target_layers() const override { return static_cast<int>(tree_mixers_.size()); }
+  interfaces::LayerBlocks layer_blocks(int layer) const override {
+    if (layer < 0 || static_cast<size_t>(layer) >= tree_mixers_.size()) return {};
+    const int32_t ffn = static_cast<size_t>(layer) < tree_ffns_.size() ? tree_ffns_[static_cast<size_t>(layer)] : -1;
+    return {tree_mixers_[static_cast<size_t>(layer)], ffn};
+  }
+
   const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                        const interfaces::ManifestGenOptions& opts = {}) const override {

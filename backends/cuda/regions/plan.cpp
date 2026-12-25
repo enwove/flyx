@@ -585,8 +585,9 @@ namespace {
 bool keeps_context_row(const flyx_seq* s) { return s->ring_snap && s->pass_snap > s->position; }
 
 // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless a drafter's ring
-// keeps a row of it.
+// keeps a row of it or activation capture is active.
 bool skipped_node(const Pass& ps, size_t i) {
+  if (ps.capture) return false;
   const flyx_node& nd = ps.p->nodes[i];
   return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
          !keeps_context_row(ps.s);
@@ -605,8 +606,9 @@ constexpr int kSampledRows = FLYX_MAX_ROWS + 1;
 std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
   const flyx_seq* s = ps.s;
   const flyx_bmodel* m = s->m;
-  if (ps.round || !ps.sample_last || ps.rows <= kSampledRows || ps.sub >= 0 || ps.batch || keeps_context_row(s) ||
-      !m->opt.sampled_last || m->need.max_bank > 0 || m->need.hc_streams > 0 || residual16_pass(ps))
+  if (ps.round || !ps.sample_last || ps.capture || ps.rows <= kSampledRows || ps.sub >= 0 || ps.batch ||
+      keeps_context_row(s) || !m->opt.sampled_last || m->need.max_bank > 0 || m->need.hc_streams > 0 ||
+      residual16_pass(ps))
     return {};
   std::vector<char> last(end - begin, 0);
   bool any = false;
@@ -1386,7 +1388,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       s->position = pass_at.position + last_first;
       s->P = s->P_shift;
     }
-    ps.p->impl[i]->fn(at, nd, blk);
+    at.cur_block = nd.block;
+    if (at.capture && residual16_pass(at)) run_node(at, nd, blk);
+    else ps.p->impl[i]->fn(at, nd, blk);
+    at.cur_block = -1;
     if (lasts) {
       s->position = pass_at.position;
       s->P = pass_at.P;
@@ -1588,7 +1593,10 @@ void forward_layer_major(const Pass& ps) {
       before(cur, i, j, /*allow_same_span=*/false);
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
-      ps.p->impl[i]->fn(cur, nd, blk);
+      cur.cur_block = nd.block;
+      if (cur.capture && residual16_pass(cur)) run_node(cur, nd, blk);
+      else ps.p->impl[i]->fn(cur, nd, blk);
+      cur.cur_block = -1;
       flush_pending_hc_write(cur);  // the next sub-pass's rows run next
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
@@ -1630,7 +1638,10 @@ void forward_layer_major(const Pass& ps) {
           if (nd.kind == FLYX_NODE_TAP) audit::step("tap", nd.block, cur.rows);
           else if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         }
-        ps.p->impl[i]->fn(cur, nd, blk);
+        cur.cur_block = nd.block;
+        if (cur.capture && residual16_pass(cur)) run_node(cur, nd, blk);
+        else ps.p->impl[i]->fn(cur, nd, blk);
+        cur.cur_block = -1;
         if (const int kv = pageable ? kv_of(i) : -1; kv >= 0) s->flush_page_layer(kv, s->position, cur.rows);
         if (i == pull_after) paged_pass.issue_next_pull();
       }

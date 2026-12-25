@@ -247,6 +247,8 @@ add_dependencies(divergence_checkpoint_test flyx-cpu_ref)
 flyx_add_unit_test(positional_rewind_test core/session/positional_rewind_test.cpp flyx-test-host-kv)
 add_dependencies(positional_rewind_test flyx-cpu_ref)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
+flyx_add_unit_test(activations_unit_test core/exec/activations_test.cpp)
+flyx_register_test(activations_unit activations_unit_test)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
@@ -521,6 +523,8 @@ flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
 flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
+flyx_add_unit_test(activations_e2e_test e2e/activations_test.cpp)
+add_dependencies(activations_e2e_test flyx-cpu_ref)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
 if(TARGET flyx-cuda)
@@ -646,6 +650,8 @@ add_test(NAME flyx_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.flyx $
 add_test(NAME gguf_tekken_tok COMMAND tokenizer_test ${ASSETS}/tekken_tok.gguf ${ASSETS}/tekken_tok.json)
 # The tiny models from their GGUF files: the golden outputs, drafting, sampling, reuse.
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
+add_test(NAME activations_cpu_ref COMMAND activations_e2e_test ${ASSETS} cpu_ref)
+set_tests_properties(activations_cpu_ref PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
 # The tiny Nemotron-H (Mamba-2, attention and gateless experts) against transformers, lookup's rounds, sessions.
 add_test(NAME gguf_nemotron_h_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref nemotron-h)
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
@@ -699,6 +705,8 @@ flyx_add_py_test(server_lan_access ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/
 flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny_qwen3_gguf.gguf ${ASSETS}/peft_qwen3 FIXTURES gguf_assets
                  TIMEOUT 120)
+flyx_add_py_test(activations_http ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/activations_http.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} FIXTURES "assets;gguf_assets" TIMEOUT 120)
 flyx_add_py_test(shard_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/shard_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
                  TIMEOUT 120)
@@ -1345,6 +1353,9 @@ if(TARGET flyx-cuda)
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
   # GPU's table makes the default is one of the two, so neither these nor the golden tests below run it a third time.
   add_test(NAME gguf_cuda_unfused COMMAND gguf_e2e_test ${ASSETS} cuda fusion=0)
+  add_dependencies(activations_e2e_test flyx-cuda)
+  add_test(NAME activations_cuda COMMAND activations_e2e_test ${ASSETS} cuda)
+  set_tests_properties(activations_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets" LABELS golden)
   add_test(NAME gguf_cuda_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=1)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
   # fusion=0 and the float64 backend's next tokens among its checks
@@ -1417,7 +1428,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
-                 backends/cuda/op_test_vision.cu
+                 backends/cuda/op_test_rows.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu

@@ -4627,6 +4627,29 @@ void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   s->own.hybrid_box = box;
 }
 
+void* ensure_capture_scratch(flyx_seq* s, size_t bytes) {
+  if (!s || bytes == 0) return nullptr;
+  if (s->capture_buf && s->capture_buf_bytes >= bytes) return s->capture_buf;
+  if (s->capture_buf) {
+    CK(cudaStreamSynchronize(s->st));
+    cudaFree(s->capture_buf);
+    s->capture_buf = nullptr;
+    s->capture_buf_bytes = 0;
+  }
+  void* p = device_malloc(bytes);
+  s->capture_buf = p;
+  s->capture_buf_bytes = bytes;
+  return p;
+}
+
+void free_capture_scratch(flyx_seq* s) {
+  if (!s || !s->capture_buf) return;
+  cudaStreamSynchronize(s->st);
+  cudaFree(s->capture_buf);
+  s->capture_buf = nullptr;
+  s->capture_buf_bytes = 0;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {

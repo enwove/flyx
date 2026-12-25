@@ -4,7 +4,7 @@
 // Extensions understood (as in vLLM): top_k; chat_template_kwargs.enable_thinking
 // (or enable_thinking at the top level); the reply's thinking comes back as
 // message.reasoning_content (delta.reasoning_content when streaming).
-#include "apps/flyx-server/server.h"
+#include "apps/flyx-server/openai_chat.h"
 #include "core/render/chat_json.h"
 
 namespace flyx::server {
@@ -159,23 +159,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kChat);
   std::string err;
   bool stream = false, include_usage = false;
-  if (!body.contains("messages") ||
-      !messages_from_openai(body["messages"], &in.messages, &err, document_options(s)))
-    return send_openai_error(res, 400, err.empty() ? "messages missing" : err);
-  if (body.contains("tools") && !tools_from_openai(body["tools"], &in.tools, &err)) return send_openai_error(res, 400, err);
-  if (!rules_from_openai(body, in.tools, &in.rules, &err)) return send_openai_error(res, 400, err);
-  if (in.rules.tools == ReplyRules::kNone) in.tools.clear();  // as if none were offered
-  ojson request_kwargs = ojson::object();
-  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
-    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, &err))
-      return send_openai_error(res, 400, err);
-  }
-  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
-    if (!it->is_boolean()) return send_openai_error(res, 400, "enable_thinking must be a boolean");
-    request_kwargs["enable_thinking"] = *it;
-  }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in.chat_options, &err))
-    return send_openai_error(res, 400, err);
+  if (!parse_openai_chat_prompt(s, body, &in, &err)) return send_openai_error(res, 400, err);
   if (!read_common(body, &in, &stream, &include_usage, &err)) return send_openai_error(res, 400, err);
 
   AdmittedJob ad;
@@ -339,6 +323,30 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
 }
 
 }  // namespace
+
+bool parse_openai_chat_prompt(Server* s, const ojson& body, Request* in, std::string* err) {
+  if (!body.contains("messages") ||
+      !messages_from_openai(body["messages"], &in->messages, err, document_options(s))) {
+    if (err && err->empty()) *err = "messages missing";
+    return false;
+  }
+  if (body.contains("tools") && !tools_from_openai(body["tools"], &in->tools, err)) return false;
+  if (!rules_from_openai(body, in->tools, &in->rules, err)) return false;
+  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
+  ojson request_kwargs = ojson::object();
+  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
+    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, err)) return false;
+  }
+  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) {
+      if (err) *err = "enable_thinking must be a boolean";
+      return false;
+    }
+    request_kwargs["enable_thinking"] = *it;
+  }
+  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
+  return true;
+}
 
 void add_openai_chat_routes(httplib::Server& http, Server* s) {
   auto model_object = [](const ModelHost::Served& m) -> ojson {

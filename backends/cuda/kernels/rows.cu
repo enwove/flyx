@@ -1567,4 +1567,27 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
   k_softcap_rows<<<dim3(ceil_div(V, 256), rows), 256, 0, st>>>(logits, ld, V, cap, scale);
 }
 
+namespace {
+__global__ void k_gather_f32_rows(const float* src, int ld_src, int col_off, int cols, const int32_t* src_rows,
+                                  const int32_t* dst_rows, int n_rows, float* dst) {
+  const int r = int(blockIdx.y);
+  const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (r >= n_rows || c >= cols) return;
+  const size_t sr = size_t(src_rows[r]);
+  const size_t dr = size_t(dst_rows[r]);
+  dst[dr * size_t(cols) + size_t(c)] = src[sr * size_t(ld_src) + size_t(col_off) + size_t(c)];
+}
+}  // namespace
+
+void gather_f32_rows(const float* src, int ld_src, int col_off, int cols, const int32_t* src_rows,
+                     const int32_t* dst_rows, int n_rows, float* dst, cudaStream_t st) {
+  if (!src || !dst || !src_rows || !dst_rows || n_rows <= 0 || cols <= 0) return;
+  const int bx = ceil_div(cols, 256);
+  for (int off = 0; off < n_rows; off += 65535) {
+    const int chunk = std::min(n_rows - off, 65535);
+    k_gather_f32_rows<<<dim3(bx, chunk), 256, 0, st>>>(src, ld_src, col_off, cols, src_rows + off, dst_rows + off,
+                                                       chunk, dst);
+  }
+}
+
 }  // namespace flyx::cuda

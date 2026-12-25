@@ -28,7 +28,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 6
+_API_VERSION = 7
 
 FLYX_EVENT_TEXT = 1
 FLYX_EVENT_DONE = 2
@@ -93,6 +93,26 @@ class _Event(C.Structure):
                 ("tokens", C.POINTER(C.c_int32)), ("n_tokens", C.c_int32), ("usage", C.POINTER(Usage))]
 
 
+class _CaptureHook(C.Structure):
+    _fields_ = [("layer", C.c_int32), ("proj", C.c_char_p), ("want_in", C.c_int32), ("want_out", C.c_int32)]
+
+
+class _CaptureReq(C.Structure):
+    _fields_ = [("hooks", C.POINTER(_CaptureHook)), ("n_hooks", C.c_int32),
+                ("positions", C.POINTER(C.c_int32)), ("n_positions", C.c_int32),
+                ("no_prefix_reuse", C.c_int32)]
+
+
+class _CaptureTensor(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("rows", C.c_int32), ("cols", C.c_int32), ("data", C.POINTER(C.c_float))]
+
+
+class _CaptureResult(C.Structure):
+    _fields_ = [("tensors", C.POINTER(_CaptureTensor)), ("n_tensors", C.c_int32),
+                ("prompt_tokens", C.c_int32), ("reused_tokens", C.c_int32),
+                ("positions", C.POINTER(C.c_int32)), ("n_positions", C.c_int32)]
+
+
 _EventFn = C.CFUNCTYPE(C.c_int, C.POINTER(_Event), C.c_void_p)
 
 
@@ -146,6 +166,11 @@ def _load_lib(path: str):
     lib.flyx_cancel.argtypes = [C.c_void_p]
     lib.flyx_tokenize.restype = C.c_int
     lib.flyx_tokenize.argtypes = [C.c_void_p, C.c_char_p, C.POINTER(C.c_int32), C.c_int32]
+    lib.flyx_capture_activations.restype = C.c_int
+    lib.flyx_capture_activations.argtypes = [C.c_void_p, C.POINTER(_Req), C.POINTER(_CaptureReq),
+                                             C.POINTER(C.POINTER(_CaptureResult)), C.POINTER(Usage), C.POINTER(_Err)]
+    lib.flyx_capture_result_free.restype = None
+    lib.flyx_capture_result_free.argtypes = [C.POINTER(_CaptureResult)]
     return lib
 
 

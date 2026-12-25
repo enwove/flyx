@@ -29,8 +29,8 @@ extern "C" {
  * the structs (python/flyx/__init__.py) carries the number it was written
  * for and refuses a library that answers another, rather than reading a
  * struct laid out differently from the one it writes. */
-#define FLYX_API_VERSION 6u  /* 6: added FLYX_KV_NVFP4 (5: resource_plan_file; 4: shard_file; 3: mmproj_file,
-                                 no_vision, vision_device, vision_quant, vision_max_tokens) */
+#define FLYX_API_VERSION 7u  /* 7: added flyx_capture_activations / flyx_capture_result_free
+                                 (6: FLYX_KV_NVFP4; 5: resource_plan_file; 4: shard_file; 3: vision options) */
 FLYX_API uint32_t flyx_api_version(void);
 
 typedef struct flyx_engine flyx_engine;
@@ -193,6 +193,44 @@ FLYX_API int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_
                      flyx_usage* usage, flyx_error* err);
 /* Safe from any thread. */
 FLYX_API void flyx_cancel(flyx_session* s);
+
+/* Prefill-only intermediate activation readout (API version 7). */
+typedef struct {
+  int32_t layer;    /* target decoder layer index [0, n_layers) */
+  const char* proj; /* canonical name (e.g. "gdn.out", "attn.o", "mlp.down") or HF alias (e.g. "linear_attn.out_proj") */
+  int32_t want_in;  /* 0 or 1 */
+  int32_t want_out; /* 0 or 1 */
+} flyx_capture_hook;
+
+typedef struct {
+  const flyx_capture_hook* hooks;
+  int32_t n_hooks;
+  const int32_t* positions; /* prompt token positions; negative indices resolve from n_tokens (NULL/0 = [-1]) */
+  int32_t n_positions;
+  int32_t no_prefix_reuse;  /* 1 = force fresh prefill from position 0; 0 = allow prefix reuse up to min(positions) */
+} flyx_capture_req;
+
+typedef struct {
+  const char* name;  /* e.g. "layers.0.gdn.out.in", "layers.3.attn.o.out" */
+  int32_t rows;      /* n_positions */
+  int32_t cols;      /* feature dimension */
+  const float* data; /* row-major float32 [rows * cols], valid until flyx_capture_result_free */
+} flyx_capture_tensor;
+
+typedef struct {
+  const flyx_capture_tensor* tensors;
+  int32_t n_tensors;
+  int32_t prompt_tokens;
+  int32_t reused_tokens;
+  const int32_t* positions; /* resolved sorted ascending unique non-negative prompt positions */
+  int32_t n_positions;
+} flyx_capture_result;
+
+/* Prefill `req` on `s` and read back intermediate activations specified by `cap` without decoding new tokens.
+ * Returns 0 on success with `*out` owned by the caller (release via flyx_capture_result_free). */
+FLYX_API int flyx_capture_activations(flyx_session* s, const flyx_request* req, const flyx_capture_req* cap,
+                                      flyx_capture_result** out, flyx_usage* usage, flyx_error* err);
+FLYX_API void flyx_capture_result_free(flyx_capture_result* r);
 
 /* Tokenizer access: the tokens flyx_generate feeds for `text` as a raw prompt (the tokenizer's prefix first, such
    as MiniCPM5's <s>; special tokens read everywhere). Returns the number of tokens (may exceed cap; call again). */

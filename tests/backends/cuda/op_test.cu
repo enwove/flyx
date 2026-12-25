@@ -359,6 +359,7 @@ void run_shard_attention() {
 }
 
 void run_shard_models() {
+  test_gather_f32_rows();
   test_inkling2_softcap();
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
