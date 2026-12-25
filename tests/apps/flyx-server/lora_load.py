@@ -117,11 +117,16 @@ def main():
             st = client.load(gguf, speculative=False)
             check(st["state"] == "ready" and st["loaded"]["lora"] is None,
                   "the model alone loads; GET /v1/load says no adapter", json.dumps(st)[:300])
+            _, tm_plain = client.get("/v1/telemetry")
             plain = reply(client)
 
             st = client.load(gguf, lora=str(adapter), speculative=False)
             check(st["state"] == "ready" and st["loaded"]["lora"] == str(adapter),
                   "the model with the adapter loads; GET /v1/load names it", json.dumps(st)[:300])
+            _, tm_lora = client.get("/v1/telemetry")
+            check(tm_lora["sampling_defaults"] == tm_plain["sampling_defaults"],
+                  "attaching a LoRA adapter keeps the base model's sampling_defaults",
+                  f"{tm_plain.get('sampling_defaults')} vs {tm_lora.get('sampling_defaults')}")
             adapted = reply(client)
             check(adapted != plain, "the adapter changes what the model says", f"{plain!r} vs {adapted!r}")
 

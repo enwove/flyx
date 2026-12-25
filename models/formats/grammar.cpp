@@ -40,9 +40,11 @@ ojson call_tag(const CallSyntax& w, const ojson& fn) {
     const std::string dumped = dump_safe(ojson(name));
     if (dumped.size() >= 2) name = dumped.substr(1, dumped.size() - 2);
   }
+  // Tool arguments do not depend on key order; forcing declaration order stalls models that emit a later field first.
   return {{"type", "tag"},
           {"begin", std::string(w.begin_prefix) + name + w.begin_suffix},
-          {"content", {{"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", w.style}}},
+          {"content",
+           {{"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", w.style}, {"any_order", true}}},
           {"end", w.end}};
 }
 

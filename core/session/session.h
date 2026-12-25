@@ -201,7 +201,7 @@ class Session {
   // Returns true when the backend captured the checkpoint.
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
                        bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr,
-                       CkptKind kind = CkptKind::kOther);
+                       CkptKind kind = CkptKind::kOther, bool* oom = nullptr);
   // The position of the restore point conversations of the same instructions share (Anchor::System), -1 with none.
   int system_checkpoint() const;
   // Valid local checkpoints currently held in this session's slots as (position, kind) pairs.
@@ -225,6 +225,8 @@ class Session {
   int tail_to() const { return tail_to_; }
   // The state is unknown after a device error: start over next time.
   void reset_after_error();
+  // True when a prior error or failed reset_after_error() left the backend sequence unreset.
+  bool needs_reset() const { return needs_reset_; }
   // The reply ended.  What the client saw of it (the first `published` of
   // `reply`, and the stop token when all of it was shown) becomes, after the
   // prompt, the history the next request is compared with.  encoding: how the

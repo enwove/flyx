@@ -482,7 +482,8 @@ class Engine {
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
-  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr,
+                                          bool* oom = nullptr);
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
@@ -596,6 +597,9 @@ class Engine {
   // What this load's first session and request took of the host memory past their plan: the sessions report to it.
   exec::HostKeepMonitor& host_keep() { return host_keep_; }
   plan::HostKeepProfile host_keep_profile() const { return host_keep_.profile(); }
+  // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
+  // known (the backend failed to tell).
+  bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   std::string memory_report() const;
   // ---- a request's plan (core/exec/request_plans.cpp) -------------
   static constexpr const char* kPlannerName = "unified paged resource planner";
@@ -682,9 +686,6 @@ class Engine {
   // What qsa_auto_rounded_sink_ holds for the open model at the context it serves: the first QSA sink where the
   // backend's automatic store rounds the positions it keeps in host memory, else 0.
   int qsa_auto_rounding_sink() const;
-  // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
-  // known (the backend failed to tell).
-  bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
   // A session's layout at `ctx` tokens: its K/V reads (kv_config_) and the room it keeps for prompt passes on its bound
@@ -905,7 +906,7 @@ class Engine {
   // A temporary prefill plan of `width` rows in `order` (sub-passes of `sub_rows`), lowered only where the backend's
   // workspace quote for it fits the device's room now; false with *err otherwise.
   bool lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
-                               std::string* err);
+                               std::string* err, bool* oom = nullptr);
   mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;

@@ -1053,6 +1053,7 @@ add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
+add_test(NAME scheduler_oom_recovery COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref oom-recovery)
 # Rounds of several sessions as each session's alone: none past a request's max_new_tokens, and a reply's opening
 # round masked where its grammar allows one token there.
 add_test(NAME scheduler_batch_limits COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-limits)
@@ -1152,8 +1153,8 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused scheduler_batch_limits scheduler_batch_width
-                     scheduler_newcomer scheduler_newcomer_hold
+                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_batch_limits
+                     scheduler_batch_width scheduler_newcomer scheduler_newcomer_hold
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
