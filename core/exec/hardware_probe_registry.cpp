@@ -316,8 +316,6 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       // 0.95 * pcie_h2d below).  The dense layers' in-place read is its own rate (host_read_measured: the round GEMV's
       // many rows over mapped pages at once, not one coalesced stream).
       if (pf.host_read_measured > 0.0) out.dense_host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
-      // A prompt pass's expert GEMM reading cold experts in place where its layer does not copy them (ABI 142).
-      if (pf.pass_read_measured > 0.0) out.pass_host_read_bytes_per_ms = pf.pass_read_measured / 1000.0;
       double mapped_bpms = 0.0;
       if (pf.link_mapped > 0.0) {
         mapped_bpms = pf.link_mapped / 1000.0;
@@ -464,12 +462,12 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
 
   const double elapsed_ms = os::now_ms() - t_start;
   log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f / mapped %.1f GB/s, "
-            "stage %.1f / mt %.1f GB/s, host_read %.1f (dense %.1f, pass %.1f) / cpu_cold %.1f GB/s %.0f GFLOP/s, "
+            "stage %.1f / mt %.1f GB/s, host_read %.1f (dense %.1f) / cpu_cold %.1f GB/s %.0f GFLOP/s, "
             "HBM %.0f GB/s, compute %.1f TFLOP/s, ddr_pts=%zu)",
             elapsed_ms, cache_hit ? "cached" : "probed", out.pcie_h2d_bytes_per_ms / 1e6,
             out.pcie_d2h_bytes_per_ms / 1e6, out.pcie_mapped_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6,
             out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6,
-            out.pass_host_read_bytes_per_ms / 1e6, out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6,
+            out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6,
             out.gpu_hbm_bytes_per_ms / 1e6, out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
   return out;
 }

@@ -353,8 +353,7 @@ class ObjectTable {
   // The plans use no more than `keep_mapped_bytes` of the arena: the granules past them leave the mapped bytes and are
   // held for the device pool (PagePool::hold), still mapped, until the pool asks for them back or a publish's
   // ensure_stream_arena takes them again (a prompt's arena between two decode layouts: no mapping calls either way).
-  // A table that is not its pool's holder unmaps them.
-  void shrink_stream_arena(size_t keep_mapped_bytes, VmmStats* stats = nullptr) noexcept;
+  void shrink_stream_arena(size_t keep_mapped_bytes) noexcept;
 
   uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
   size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }
@@ -501,7 +500,6 @@ class ObjectTable {
   size_t stream_arena_live_bytes_ = 0;
   std::vector<uint64_t> stream_arena_granules_;
   // The held granules: a publish's (residency_mu exclusive) against an acquire's on a round's thread (shared).
-  bool holds_for_pool_ = false;
   mutable std::mutex stream_arena_held_mu_;
   size_t stream_arena_held_bytes_ = 0;
   std::unique_ptr<int> stream_arena_audit_token_;

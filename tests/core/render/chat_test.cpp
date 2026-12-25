@@ -33,7 +33,7 @@
 #include "core/render/chat_json.h"
 #include "core/tokenizer/tokenizer.h"
 #include "tests/common/check.h"
-#include "tests/models/formats/mistral_template.h"
+#include "tests/common/mistral_template.h"
 
 using namespace flyx;
 

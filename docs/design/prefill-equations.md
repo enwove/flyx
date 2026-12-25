@@ -173,7 +173,7 @@ retains the grouped dynamic program and residual placement.
 
 ## Gated delta product rows
 
-A gated delta product takes u = 3 delta steps a token (ABI 142). Its prefill pass
+A gated delta product takes u = 3 delta steps a token. Its prefill pass
 runs the chunked GDN recurrence on pseudo-rows: token t becomes rows 3t, 3t + 1
 and 3t + 2 of one update each. Row 3t + j holds the token's key k_j, value v_j and
 beta b_j. Row 3t holds its decay g, the others 0. Row 3t + 2 holds its q, the others 0.

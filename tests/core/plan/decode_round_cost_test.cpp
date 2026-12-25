@@ -402,11 +402,11 @@ void drafter_experts_apart() {
   check(std::fabs(price().experts_ms - 2.0 * two_rows / hbm) < 1e-9, "a step of two rows: what two rows touch");
   m.steps.back().rows = 1;
 
-  // Without a tree: the top_k whose touch at the step's rows is what the round's reads state (here a step's own).
+  // Without a tree no MoE node states the layer's routes: its experts are not priced.
   node = nullptr;
-  m.steps.back().uses[1].read_in_place_bytes = m.steps.back().uses[2].read_in_place_bytes = uint64_t(step_b);
-  check(std::fabs(price().experts_ms - held.experts_ms) < 1e-12,
-        "no MoE node: the top_k the draft round's reads state");
+  const DrafterReadPrice no_node = price();
+  check(no_node.experts_ms == 0.0 && no_node.draft_ms == held.draft_ms && no_node.own_experts,
+        "no MoE node: the drafter's own experts are not priced");
   node = &tree;
 
   wp.keep[size_t(e1)] = Keep::host_read;

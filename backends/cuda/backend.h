@@ -574,7 +574,7 @@ struct RowBufs {
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
-  // ABI 142 (NemoChonk), null (none carved) in a model without the blocks that use them.
+  // NemoChonk's blocks', null (none carved) in a model without the blocks that use them.
   // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
   // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
   // reads later in the same layer visit.  A carried row buffer, like x (a layer-major sub-pass's slice of the pass's,
@@ -651,7 +651,7 @@ struct RowNeeds {
   // the least gemm_blocks_decode_once_min_rows of any candidate matrix under the tuning table; INT_MAX where none
   // (no rule for this GPU, tuning=defaults, or no matrix of a decode-once block type).  Settled once at load.
   int decode_once_from = INT_MAX;
-  // ABI 142 (NemoChonk), false and 0 in a model without the blocks that use them: RowBufs::side (an HC READ with
+  // NemoChonk's blocks', false and 0 in a model without the blocks that use them: RowBufs::side (an HC READ with
   // has_side, or an MTP with has_side), RowBufs::latent_in and latent_out (the widest latent MoE's latent), and
   // RowBufs::gdp_pseudo and gdp_out (a GDN state with updates > 1).
   bool side = false;
@@ -748,8 +748,8 @@ constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
-  size_t cached_at_count = 0;     // MoE blocks whose rounds ran the expert cache when bytes was counted
-  size_t beside_at_count = 0;     // ... of them, latent blocks (whose rounds fork the cache's copies)
+  size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
+  size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
@@ -1076,17 +1076,6 @@ struct SkeletonData;
 struct SkeletonDataDeleter {
   void operator()(SkeletonData* p) const noexcept;
 };
-// flyx_bmodel::prefill_mu's mutex, which comes before an expert cache turn's in the lock order: asked for under a turn
-// (paged::ExpertCacheTurn::held), it throws std::logic_error.
-class PrefillMutex {
- public:
-  void lock();
-  bool try_lock();
-  void unlock() noexcept { mu_.unlock(); }
-
- private:
-  std::mutex mu_;
-};
 }  // namespace flyx::cuda
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
@@ -1201,7 +1190,7 @@ struct flyx_bmodel : ModelAllocations {
   int head_block = -1;                 // the head they read
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
-  // ABI 142: the target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
+  // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
   // residual, set at bind): float32 streams in every pass (hc_wide16_pass), and no projection, norm or inject rows.
   bool hc_static = false;
 
@@ -1289,7 +1278,7 @@ struct flyx_bmodel : ModelAllocations {
   // threads take them one pass after the other.
   // Lock order: residency_mu, batch->mu, graph_mu, prefill_mu, the expert cache's (paged::ExpertCacheTurn),
   // active_seqs_mu.
-  flyx::cuda::PrefillMutex prefill_mu;
+  std::mutex prefill_mu;
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
   struct QsaReuse {
@@ -1308,7 +1297,6 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<long> loop_together{0}, loop_each{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
-  // Taken through lock_round_graphs.
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
@@ -1323,7 +1311,7 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> pass_count_waits{0};
   // Prompt pass slices that copied their experts off the device into their sequence's ring (regions/paged_pass_gather.h)
   // and those MoeRun admitted that paged_pass_gather_refusal refused (read in place), for close_model's verbose
-  // report, with the ring the sequence built last reserved for them (paged_pass_gather_bytes).
+  // report, with the ring the last live sequence built reserved for them (paged_pass_gather_bytes).
   std::atomic<uint64_t> pass_gathers{0}, pass_gather_refusals{0}, pass_ring_bytes{0};
   // Passes with no published plan that carved their workspace in the sequence's own memory (PagedPassScope's
   // own_ws_: prompt passes on the bound decode layout, a calibration pass or an unaligned cut as narrow), and the room
@@ -2392,7 +2380,7 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
-  // ABI 142: a mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
+  // A mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
   // same step (a round's next node), which runs both in one launch (hc_write_read).  Any other node first writes it
   // (flush_pending_hc_write: hc_write).
   struct PendingHcWrite {
@@ -2506,7 +2494,7 @@ struct Pass {
   bool reads_copy_only(const KvBuf& kb) const { return reads_copy(kb) && strata == kStrataAll; }
 };
 
-// Whether the description keeps the rules of core/interfaces/abi_checks.h (HC READ and WRITE's, the gated delta
+// Whether the description keeps the rules of backends/common/abi_checks.h (HC READ and WRITE's, the gated delta
 // product's, DSA's, squared ReLU's, the latent experts', side rows', the bias on the logits', the MTP layers' and
 // FLYX_ACT_F32's, in cpu_ref's order), which open checks before anything else reads the description; *why: the
 // refusal of the first rule it breaks.
@@ -2781,9 +2769,6 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
-// graph_mu, which comes before an expert cache turn's mutex in the lock order (flyx_bmodel::prefill_mu): asked for
-// under a turn, it throws std::logic_error.
-std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m);
 // A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
 // gather_flips as the caller read them ahead of the capture.
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);

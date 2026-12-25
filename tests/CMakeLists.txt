@@ -30,8 +30,8 @@
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
 #                        load; a session's allocation failed back to its caller; a wide residual's rules at open and
-#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one against
-#                        their composition written out (latent_moe_test.cpp, built with the backend's source)
+#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one through
+#                        the backend ABI against their composition written out (latent_moe_test.cpp)
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
 #                        tower on the backends and vs transformers (pixtral_mmproj.py writes its mmproj)
@@ -49,7 +49,8 @@
 # Labels (docs/testing.md; the test presets in CMakePresets.json select by them).  Every test has one tier, what it
 # needs and so about what it costs:
 #   unit    no fixture, no model file: seconds        tiny    the tiny models (make_assets): seconds
-#   golden  a whole golden_test or gguf_e2e_test run  tools   a bench or tools script's own test (not the engine's)
+#   golden  a whole golden_test or gguf_e2e_test run, or a fixture minutes in the making (make_nemochonk) and the
+#           tests on it                               tools   a bench or tools script's own test (not the engine's)
 # and any of these aspects: gpu (a CUDA device: every test of the CUDA block below, and the ones above it that take
 # the CUDA backend too), gpu_serial (the device's free memory measured: runs alone), smoke (a golden or GPU test the
 # quick preset runs anyway), server (starts flyx serve).  The registering functions below label what they know; flyx_finish_test_labels() (each
@@ -315,10 +316,6 @@ flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_widt
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
-# ABI 142's struct sizes, and a block built zeroed of each extended kind meaning its kind without ABI 142's fields
-# (include/flyx/backend_abi.h).
-flyx_add_unit_test(abi_defaults_test include/flyx/abi_defaults_test.cpp)
-add_test(NAME abi_defaults COMMAND abi_defaults_test)
 flyx_add_unit_test(relu2_test ops/activation/relu2_test.cpp)
 add_test(NAME relu2 COMMAND relu2_test)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -328,7 +325,7 @@ flyx_add_unit_test(route_logit_test ops/moe/route_logit_test.cpp)
 add_test(NAME route_logit COMMAND route_logit_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
-# DeepSeek's lightning indexer (DSA, ABI 142) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
+# DeepSeek's lightning indexer (DSA) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
 flyx_add_unit_test(dsa_ops_test ops/qsa/dsa_test.cpp)
 add_test(NAME dsa_ops COMMAND dsa_ops_test)
 flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
@@ -339,10 +336,10 @@ flyx_add_unit_test(kv_nvfp4_test ops/attention/kv_nvfp4_test.cpp)
 add_test(NAME kv_nvfp4 COMMAND kv_nvfp4_test)
 flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
 add_test(NAME draft_tree COMMAND draft_tree_test)
-# A wide residual's static read and write (ops/hc/ref.h, ABI 142 HC READ and WRITE).
+# A wide residual's static read and write (ops/hc/ref.h, HC READ and WRITE).
 flyx_add_unit_test(hc_ops_test ops/hc/hc_test.cpp)
 add_test(NAME hc_ops COMMAND hc_ops_test)
-# The gated delta product's float64 reference (ABI 142): u steps a token, its pseudo-rows, the floor, the gated norm.
+# The gated delta product's float64 reference: u steps a token, its pseudo-rows, the floor, the gated norm.
 flyx_add_unit_test(gdn_product_test ops/gdn/product_test.cpp)
 add_test(NAME gdn_product COMMAND gdn_product_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -351,25 +348,31 @@ flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
 add_test(NAME load_reads COMMAND load_reads_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
+# The description rules both backends check at open (backends/common/abi_checks.h): their refusals' form, the side
+# writer before routed_from_side.
+flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
+add_test(NAME abi_checks COMMAND abi_checks_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
-# The reference's gated delta product (ABI 142) through the backend ABI against its formulas: passes, rounds, folds.
+# The reference's gated delta product through the backend ABI against its formulas: passes, rounds, folds.
 flyx_add_unit_test(cpu_ref_gdp_test backends/cpu_ref/gdp_test.cpp)
 add_dependencies(cpu_ref_gdp_test flyx-cpu_ref)
 add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
-# DSA (ABI 142) on the reference: an attention block's selected positions, prefilled, as backend_abi.h says.
+# DSA on the reference: an attention block's selected positions, prefilled, as backend_abi.h says.
 flyx_add_unit_test(cpu_ref_dsa_test backends/cpu_ref/dsa_test.cpp)
 add_dependencies(cpu_ref_dsa_test flyx-cpu_ref)
 add_test(NAME cpu_ref_dsa COMMAND cpu_ref_dsa_test)
-# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts run block by block, side rows by hand.
+# NemoChonk's squared-ReLU MLP and latent experts on the reference, each in a layer of a wide residual
+# through the backend ABI, the side rows an HC READ's.
 flyx_add_unit_test(cpu_ref_latent_moe_test backends/cpu_ref/latent_moe_test.cpp)
+add_dependencies(cpu_ref_latent_moe_test flyx-cpu_ref)
 add_test(NAME cpu_ref_latent_moe COMMAND cpu_ref_latent_moe_test)
 # ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)
 add_test(NAME cpu_ref_seq_geometry COMMAND cpu_ref_seq_geometry_test)
-# ABI 142's HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
+# HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
 flyx_add_unit_test(cpu_ref_wide_residual_test backends/cpu_ref/wide_residual_test.cpp)
 add_dependencies(cpu_ref_wide_residual_test flyx-cpu_ref)
 add_test(NAME cpu_ref_wide_residual COMMAND cpu_ref_wide_residual_test)
@@ -386,8 +389,9 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
-# TIMEOUT: minutes of numpy on every core, half an hour on a busy machine.
-set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny TIMEOUT 3600)
+# Minutes of numpy on every core (half an hour on a busy machine: TIMEOUT) where its stamp is not its inputs' digest:
+# golden, as are the tests on its fixture, so that the quick preset never makes it.
+set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS golden TIMEOUT 3600)
 # NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
 # backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
@@ -397,11 +401,11 @@ set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_mo
 # NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
-set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
 # NemoChonk's tree and manifests on the fixture's file sets: every weight in one object, by its name (pure CPU).
 flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
 add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
-set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
@@ -1370,12 +1374,13 @@ if(TARGET flyx-cuda)
   add_dependencies(pass_gather_test flyx-cuda)
   add_test(NAME pass_gather_cuda COMMAND pass_gather_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
   set_tests_properties(pass_gather_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
-                       LABELS gpu)
+                       LABELS "gpu;golden")
   # A short prompt in a session whose decode layout is bound runs on it: nothing published, the tokens of its own layout.
   flyx_add_unit_test(bound_pass_test e2e/bound_pass_test.cpp)
   add_dependencies(bound_pass_test flyx-cuda)
   add_test(NAME bound_pass_cuda COMMAND bound_pass_test ${qwen4exp_assets} ${nemochonk_assets})
-  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models" LABELS gpu)
+  set_tests_properties(bound_pass_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;nemochonk_models"
+                       LABELS "gpu;golden")
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
   # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
   # groups giving the resident ones' bits.
@@ -1415,7 +1420,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
-                 backends/cuda/op_test_host.cpp
+                 backends/cuda/op_test_host.cpp backends/cuda/op_test_regions.cpp
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
                  backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
@@ -1424,7 +1429,8 @@ if(TARGET flyx-cuda)
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   endif()
   # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp).  flyx_cuda_host and the backend's
-  # objects: the stage lane a gathered prompt pass copies on (runtime/stage_lane.cpp, op_test_nemochonk_moe.cu).
+  # objects: the regions the tests run (op_test_regions.cpp) and the stage lane a gathered prompt pass copies on
+  # (runtime/stage_lane.cpp, op_test_nemochonk_moe.cu).
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_cuda_host flyx_core)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")

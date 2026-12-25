@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// DeepSeek's lightning indexer (DSA, backend ABI 142's index_mode, NemoChonk's) in float64 (ops/qsa/ref.h): a
+// DeepSeek's lightning indexer (DSA, an attention block's index_mode, NemoChonk's) in float64 (ops/qsa/ref.h): a
 // token's key is the LayerNorm of its projection, rounded to binary16 at 16 bits and kept at 32; a position's score
 // sums the head weights, signed, times the ReLU of each head's dot with the key; the selection keeps the budget best
 // positions (ties: the earlier position, -0 equal to +0; a NaN score below every number), in ascending order, and

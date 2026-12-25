@@ -2,7 +2,7 @@
 // QSA (Query-Selected Attention): materialized group_keys indexer cache, Tensor Core & vectorized scoring,
 // 1-stage / 2-stage radix selection, and GQA-grouped decode (Split-K) + prefill (Tensor Core) selected attention,
 // reading a QSA cache's cells where its K/V is in host memory (qsa_cache.cu: group_to_slot, its spill cells, the ring).
-// DeepSeek's lightning indexer (DSA, ABI 142: SparseIndex::mode) runs on the same stages at group 1: its keys
+// DeepSeek's lightning indexer (DSA: SparseIndex::mode) runs on the same stages at group 1: its keys
 // (k_dsa_write_keys), its weighted scores (the vector scorer's DSA instances) and a select over a 32-bit key (DsaKey).
 
 #include <algorithm>
@@ -161,7 +161,7 @@ __device__ void round_group_key_warp(int dim, float (&k)[E]) {
   }
 }
 
-// DSA (ABI 142): the key of position `pos` (a group of one) in one warp as compute_group_key_warp gives a QSA group's
+// DSA: the key of position `pos` (a group of one) in one warp as compute_group_key_warp gives a QSA group's
 // (lane d = lane + 32 * e), read from the raw ring, which holds it normed and rounded (k_dsa_write_keys); on a tree
 // row r's path, from the slot of its ancestor there.
 template <int E, bool TREE>
@@ -385,7 +385,7 @@ __global__ void k_write_index_pass(SparseIndex ix, float* proj, IndexCache cache
   }
 }
 
-// DSA (ABI 142): rows' index keys, a warp a row (lane d = lane + 32 * e, as a group's key in the warp kernels above).
+// DSA: rows' index keys, a warp a row (lane d = lane + 32 * e, as a group's key in the warp kernels above).
 // The row's projected key (its row of ix.key, else proj's last dim values) through a LayerNorm in float32 over fixed
 // trees: the mean, then the variance from the deviations (each lane's values in order, then warp_sum), y = (x - mean)
 // rsqrt(var + k_eps) kn + kb, rounded to binary16 (kv16_of, saturating as ops::round_kv16) where key_bits is 16.  The
@@ -662,7 +662,7 @@ __device__ __forceinline__ float warp_sum4(const float (&v)[4], int lane) {
 }
 
 // One group's score of one row, a warp: ReLU of each head's dot product (lane parts, then warp_sum), the heads' sum
-// in head order, over sqrt(dim).  DSA (ABI 142): each head's ReLU times its weight w_row[h] (w_scale's product),
+// in head order, over sqrt(dim).  DSA: each head's ReLU times its weight w_row[h] (w_scale's product),
 // fmaf'd into the sum in head order, nothing after.
 template <int E, bool CONTIG, bool DSA = false>
 __device__ __forceinline__ float score_one_vec(const SparseIndex& ix, const float* q_row, const float (&k)[E], int lane,
@@ -684,7 +684,7 @@ __device__ __forceinline__ float score_one_vec(const SparseIndex& ix, const floa
 constexpr int kScoreUnroll = 4;
 constexpr int kScoreBlockGroups = kScoreWarps * kScoreUnroll;
 
-// DSA (ABI 142): groups of one position, each head's ReLU times the row's head weight in `ws` ([rows][heads], w_scale's
+// DSA: groups of one position, each head's ReLU times the row's head weight in `ws` ([rows][heads], w_scale's
 // products) fmaf'd into the score in head order (score_one_vec's DSA sum); a tree's positions past those cached read
 // from the raw ring (dsa_raw_key_warp).
 template <int E, int PREC, bool CONTIG, bool DSA = false>
@@ -767,7 +767,7 @@ __device__ __forceinline__ void score_groups_vec_body(const SparseIndex& ix, con
 // Narrow passes and rounds: a warp scores kScoreUnroll groups for every row at once against the block's copy of the
 // rows' queries (each lane its dims' float32 products, warp_sum4's sums: the same bits for any row count, grid or
 // tree).  The grid strides over runs of kScoreBlockGroups groups; a block with none returns before reading queries.
-// Three blocks an SM without spills, two at E = 8 (its four keys take 32 registers a lane).  DSA (ABI 142) also
+// Three blocks an SM without spills, two at E = 8 (its four keys take 32 registers a lane).  DSA also
 // stages the rows' head weights times w_scale (after the tree's key exchange), and scores every pass with it.
 template <int E, int PREC, bool DSA = false>
 __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
@@ -1170,7 +1170,7 @@ struct QsaKey {
   __device__ static __forceinline__ unsigned of(float v) { return v > 0.f ? __float_as_uint(v) : 0u; }
 };
 
-// DSA (ABI 142): a signed score's 32-bit order-preserving key, of s + 0.0f (-0 takes +0's key): a negative float's
+// DSA: a signed score's 32-bit order-preserving key, of s + 0.0f (-0 takes +0's key): a negative float's
 // bits inverted, any other's with bit 31 set.  A NaN takes 0, below -inf's 0x007fffff, which is also kNoKey: a slot
 // past the row's end counts in pass 0's bin 0 beside the NaNs but is never kept, since a row selects fewer keys than
 // it has and its equal keys are kept earliest first (every slot past the end after every key).
@@ -4122,9 +4122,6 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
                      cudaStream_t st, const Launch* L) {
   if (rows <= 0) return;
   if (ix.mode == FLYX_INDEX_DSA) {
-    if (ix.group != 1 || ix.kn == nullptr || ix.kb == nullptr || (ix.key_bits != 16 && ix.key_bits != 32))
-      throw std::invalid_argument(
-          "qsa_write_index: DSA needs group 1, the key norm's weight and bias, key_bits 16 or 32");
     const int raw_lo = cache.raw_ring > 0 ? std::max(0, rows - cache.raw_ring) : rows;
     const int blocks = std::min(ceil_div(rows, kDsaWriteWarps), 1024);
     auto run = [&](auto e_tag) {
@@ -4208,8 +4205,6 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
   if (ix.mode == FLYX_INDEX_DSA) {
     // DSA: the vector kernel every pass (prefill_tc does not apply), so a row's scores are the same bits in a
     // prompt pass, a round and alone.
-    if (ix.group != 1 || ix.w == nullptr || ix.ldw < ix.heads)
-      throw std::invalid_argument("qsa_score_groups: DSA needs group 1 and the rows' head weights (ldw >= heads)");
     if (ix.dim <= 32) launch_score_vec_prec<1, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 64) launch_score_vec_prec<2, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 128) launch_score_vec_prec<4, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);

@@ -2173,8 +2173,8 @@ typedef struct flyx_backend_api {
    * and whose options leave a slot for each expert a token routes to.  A decode plan gives such a layer the cache where
    * every expert it leaves off the device is read in place by the GPU from pinned memory and its residents with a
    * pinned host copy, less fixed_percent of them and at most most_slots, are at least the experts a token routes to.
-   * At most `capacity` into `layers` (NULL with 0), their number in *n; known once the experts are packed (before:
-   * none).  Does not wait for rounds.  0, negative on error. */
+   * At most `capacity` into `layers` (NULL with 0); *n: the count of every such layer, which may exceed capacity.
+   * Known once the experts are packed (before: none).  Does not wait for rounds.  0, negative on error. */
   int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
 } flyx_backend_api;
 

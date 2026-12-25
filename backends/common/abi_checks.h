@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The open checks of backend ABI 142's modes and fields (include/flyx/backend_abi.h: NemoChonk's wide residual, gated
-// delta product, DSA indexer, squared-ReLU and latent experts, FLYX_ACT_F32), in one place for both backends, so that
-// cpu_ref and CUDA refuse a description in the same words:
+// The rules both backends check at open over a description's wide residual (HC READ and WRITE), gated delta product,
+// DSA indexer, squared-ReLU and latent experts, side rows, bias on the logits, MTP layer without hyper-connections and
+// FLYX_ACT_F32 (include/flyx/backend_abi.h), in one place, so that cpu_ref and CUDA refuse a description in the same
+// words:
 //   * the refusal's form, "<kind> block <index>: <reason>";
 //   * every rule's reason;
 //   * the rules over the description itself, which both backends check at open: each gives the first rule broken, as
@@ -18,7 +19,7 @@
 
 #include "flyx/backend_abi.h"
 
-namespace flyx::interfaces::abi_checks {
+namespace flyx::backends::abi_checks {
 
 // ---- the refusal's form -----------------------------------------------------------------------------------------
 
@@ -132,7 +133,8 @@ inline constexpr const char* kDsaIndexNorms = "DSA beside index_q_norm or index_
 inline constexpr const char* kRelu2Limit = "RELU2's act_limit below 0 or not finite";
 inline constexpr const char* kRelu2Gate = "RELU2 with a gate";
 inline constexpr const char* kRelu2Weights = "RELU2 without up and down";
-inline constexpr const char* kRelu2MlpStages = "RELU2 beside the ABI 91 stages or adapters";
+inline constexpr const char* kRelu2MlpStages =
+    "RELU2 beside a norm after down, an out scale, a per-layer stage or adapters";
 inline constexpr const char* kRelu2Experts =
     "RELU2 experts with a gate (gate_up is their up alone), biases, SiTU parameters or adapters";
 
@@ -471,4 +473,4 @@ inline const char* act_f32_rule(const flyx_model_desc& d, int w) {
   return nullptr;
 }
 
-}  // namespace flyx::interfaces::abi_checks
+}  // namespace flyx::backends::abi_checks

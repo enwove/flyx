@@ -1,11 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// ABI 142's wide residual (HC READ and WRITE) through prefill passes of the float64 reference backend: one_block.h's
+// A wide residual (HC READ and WRITE) through prefill passes of the float64 reference backend: one_block.h's
 // WideResidual on weights of varied values (each retention with entries off its diagonal, the bf16 one's values exact
 // in bf16) gives, row by row, the logits of the forward computed here by loops of its own: the embedding's row in each
 // of three streams; per body, the READ's weighted sum of the streams RMS-normed, the SwiGLU body on it and the WRITE
 // X_s = r_s X_s + w_s x, r_s the retention's diagonal; the head's READ (no norm), then the head.  The same forward
-// reading each retention whole gives other logits, so the check tells the two apart.  The side read (has_side) needs
-// an MoE that reads the side rows, which this model has not: ops/hc's test covers its arithmetic.
+// reading each retention whole gives other logits, so the check tells the two apart.  The side read (has_side), which
+// an MoE routed from the side rows reads, runs in latent_moe_test.cpp.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -18,15 +18,15 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::kInter;
-using flyx::test::cpu_ref::WideResidual;
+using flyx::test::kHidden;
+using flyx::test::kInter;
+using flyx::test::WideResidual;
 using Vec = std::vector<double>;
 using M = WideResidual;
 constexpr int H = kHidden, I = kInter, S = M::kStreams, V = M::kVocab;

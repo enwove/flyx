@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The float64 reference backend's gated delta product (ABI 142) run through the backend ABI against the formulas
+// The float64 reference backend's gated delta product run through the backend ABI against the formulas
 // written out here: an embedding, one GDN block of 3 updates (two key and two value heads, keys of 32 and values of
 // 16, q, k and v projected apart, a decay floor the decays reach, the gate before a norm per value head) and a head,
 // random weights.  A prompt prefilled in one pass and in two gives the same bits; plain rounds (each folding its row
@@ -21,16 +21,17 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/one_block.h"
-#include "tests/backends/cpu_ref/place_resident.h"
+#include "ops/dtype/ref.h"
+#include "tests/common/one_block.h"
+#include "tests/common/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::OneBlock;
-using flyx::test::cpu_ref::Placed;
+using flyx::test::kHidden;
+using flyx::test::OneBlock;
+using flyx::test::ResidentPlans;
 using Vec = std::vector<double>;
 
 constexpr int kVocab = 32, kDk = 32, kDv = 16, kConv = 4;
@@ -92,7 +93,7 @@ struct GdpModel : OneBlock {
     states.push_back(s);
     if (bf16_values)
       for (std::vector<float>& t : data)
-        for (float& e : t) e = bf16_value(e);
+        for (float& e : t) e = float(flyx::ops::round_bf16(e));
     done();
     desc.vocab = kVocab;
     desc.n_blocks = kBlocks;
@@ -101,15 +102,6 @@ struct GdpModel : OneBlock {
 
   // Element i of tensor t (row-major), as a double.
   double w(int t, size_t i) const { return double(data[size_t(t)][i]); }
-
- private:
-  static float bf16_value(float f) {  // to nearest, ties to even (the values here are finite)
-    uint32_t u;
-    std::memcpy(&u, &f, sizeof u);
-    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
-    std::memcpy(&f, &u, sizeof f);
-    return f;
-  }
 };
 
 double silu(double v) { return v / (1.0 + std::exp(-v)); }
@@ -234,8 +226,7 @@ class Run {
       return;
     }
     if (place_) {
-      error = flyx::test::cpu_ref::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext},
-                                                  &placed_);
+      error = flyx::test::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext}, &placed_);
       if (!error.empty()) return;
     }
     const flyx_node pre[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
@@ -283,7 +274,7 @@ class Run {
     g.drafts = drafts.empty() ? nullptr : drafts.data();
     g.n_drafts = int32_t(drafts.size());
     g.drafts_at = position + 1;
-    if (place_ && api_->enter_decode(bm_, placed_.round.c_pass()) != 0)
+    if (place_ && api_->enter_decode(bm_, placed_.decode.c_pass()) != 0)
       return fail("enter_decode"), flyx_round_result{};
     if (api_->launch(drafts.empty() ? plain_ : given_, seq_, &g) != 0) return fail("launch"), flyx_round_result{};
     const flyx_round_result r = read();
@@ -315,7 +306,7 @@ class Run {
 
   const flyx_backend_api* api_;
   bool place_;
-  Placed placed_;
+  ResidentPlans placed_;
   flyx_bmodel* bm_ = nullptr;
   flyx_plan *prefill_ = nullptr, *plain_ = nullptr, *given_ = nullptr;
   flyx_seq* seq_ = nullptr;

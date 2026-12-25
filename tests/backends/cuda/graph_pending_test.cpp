@@ -241,10 +241,18 @@ void cached() {
   m.graph_prices = graph_prices(120);
   cache_model(m);
   paged::ExpertCacheState& cache = m.paged_weights->expert_cache;
-  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(&m, false);
-  const paged::ExpertCacheBlocks live = paged::expert_cache_blocks(&m, true);
+  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(&m, false, 0);
+  const paged::ExpertCacheBlocks live = paged::expert_cache_blocks(&m, true, 0);
   require(cacheable.blocks == 2 && cacheable.beside == 1 && live.blocks == 0 && live.beside == 0,
           "cached: the blocks of the layers that take the cache");
+  // The second layer an MTP's: its latent block launches once a draft step.
+  const int physical = m.paged_weights->expert_layers[1].physical_layer;
+  m.paged_weights->expert_layers[1].physical_layer = 1;
+  m.paged_weights->drafter_expert_layer = 1;
+  const paged::ExpertCacheBlocks drafting = paged::expert_cache_blocks(&m, false, 3);
+  require(drafting.blocks == 1 + 3 && drafting.beside == 3, "cached: an MTP's block once a draft step");
+  m.paged_weights->drafter_expert_layer = -1;
+  m.paged_weights->expert_layers[1].physical_layer = physical;
   flyx_plan round{};
   make_round(round, &m, 10);
   plan_lowered(&m, &round);
@@ -302,7 +310,7 @@ void cached() {
     o.expert_cache_static = fixed;
     flyx_bmodel capped(o);
     cache_model(capped);
-    const paged::ExpertCacheBlocks n = paged::expert_cache_blocks(&capped, false);
+    const paged::ExpertCacheBlocks n = paged::expert_cache_blocks(&capped, false, 0);
     const std::string what =
         "cached: the options' slots against top-k (mb " + std::to_string(mb) + ", static " + std::to_string(fixed) + ")";
     require(int(n.blocks) == layers, what.c_str());

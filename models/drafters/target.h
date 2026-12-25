@@ -28,6 +28,9 @@ struct TargetSpec {
   bool dspark_taps = false;        // architecture's programs give a DSpark drafter its taps: emit_pre_visit_taps()
                                    // before every layer and emit_post_norm_taps(); without them it drafts from
                                    // rows nothing wrote, so its file is refused
+  bool block_taps = true;          // architecture's programs give a drafter of the target's taps (DFlash2's block,
+                                   // DFlash's, DSpine's, EAGLE-4) its taps: emit_taps() after the layers; without
+                                   // them its drafter, in the model file or beside it, is refused
   bool hc_taps = false;            // architecture carries multi-stream Hyper-Connection state across layers: DSpark's
                                    // pre-layer taps read the mean across streams (FLYX_TAP_HC_MEAN), and the tapped
                                    // drafter's (DFlash2's block, DSpine, EAGLE-4) are the next layer's block input,
@@ -50,6 +53,9 @@ struct MtpLayerBlocks {
   // rows after its fc (flyx_mtp_block::has_side, NemoChonk Nano's MTP).
   bool has_side = false;
   flyx_norm side_norm{-1, 0, 0.0, 0.0};
+  // Its MoE's routed experts an expert layer of their own (flyx_mtp_block::expert_layer; the models' choice:
+  // drafter_tree.h mtp_experts_apart).
+  bool expert_layer = false;
 };
 
 // Optional architecture callbacks for targets that can host an embedded or sidecar-GGUF MTP layer.

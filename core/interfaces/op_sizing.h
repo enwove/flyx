@@ -555,7 +555,7 @@ struct GenericWorkspaceDims {
   int moe_inter = 0;
   bool moe_lora = false;
   MoeStageFormats moe_stage{};
-  // ABI 142 (NemoChonk): the GDN layers' most delta steps a token (a gated delta product's, 1: the gated delta net's),
+  // The GDN layers' most delta steps a token (a gated delta product's, 1: the gated delta net's),
   // the DSA indexers' most heads and key width (0: none; size their query rows and the indexed attention's partials,
   // index_rows), and the latent MoE blocks' widest latent (0: none; sizes their latent rows, moe_kept).
   int gdn_updates = 1;

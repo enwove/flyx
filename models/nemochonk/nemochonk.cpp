@@ -8,8 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include "core/interfaces/options.h"
 #include "models/common/decoder_tree_model.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/nemochonk/config.h"
@@ -65,25 +65,12 @@ class NemoChonk final : public common::DecoderTreeModel {
   const char* load_note() const override { return note_.empty() ? nullptr : note_.c_str(); }
   interfaces::ModelPassLayers pass_layers() const override { return tree_pass(); }
 
-  // The trunk (trunk_), then the last row's logits; the MTP's context reads the pass's rows before the head, as the
-  // decoder tree's manifest states it.
-  std::vector<flyx_node> prefill_program() const override {
-    auto p = trunk_;
-    drafters_reg_.emit_contexts(&p);
-    p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-    return p;
-  }
+  // The decoder's programs: the embedding, the wide residual's EXPAND, each block's mixer and FFN between their READ
+  // and WRITE, the head's READ, then the head; the MTP's context reads the pass's rows before the head, as the decoder
+  // tree's manifest states it.
+  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    std::vector<flyx_node> p;
-    if (width > 0)
-      p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
-                        : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
-    p.insert(p.end(), trunk_.begin(), trunk_.end());
-    p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-    p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-    p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-    drafters_reg_.emit_contexts(&p);
-    return p;
+    return decoder_round_program(drafters_reg_, width, d, given);
   }
 
  private:
@@ -101,8 +88,7 @@ class NemoChonk final : public common::DecoderTreeModel {
   NemoConfig c_;
   int embed_ = -1, head_ = -1, read_head_ = -1;
   std::vector<int> mixers_, ffns_;          // a layer's mixer and FFN (-1: none), as the decoder tree takes them
-  std::vector<std::vector<int>> hc_extras_;  // a layer's READ and WRITE blocks, in block order
-  std::vector<flyx_node> trunk_;
+  std::vector<std::vector<int>> hc_extras_;  // a layer's READ and WRITE blocks: its mixer's, then its FFN's
   drafters::DrafterRegistry drafters_reg_;
   std::string note_;
 };
@@ -157,7 +143,7 @@ int NemoChonk::write_block(const std::string& weights, const std::string& retain
 // The gated delta product (a body: its READ normed the rows): q, k and v apart, k's and v's rows u updates of the heads
 // each (update-major), the gate before the per-head norm, the decay floored at decay_min.
 int NemoChonk::gdp_block(const std::string& p) {
-  const int D = c_.hidden, H = c_.ssm_heads, u = c_.updates;
+  const int D = c_.hidden, H = c_.ssm_heads, u = kUpdates;
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;
@@ -328,8 +314,9 @@ void NemoChonk::beside_experts(int moe, const std::string& p, bool mtp) {
 
 // The MTP block's layer (block `layers` of the file that holds it): its attention, then its experts and their shared
 // expert, each with its own norm.  Nano's routes from ffn_pre_exp_norm(x0), x0 the rows after eh_proj (side rows of
-// the MTP block's), Flash's (no ffn_pre_exp_norm) from its FFN norm's output, as its shared expert reads.  Its
-// embedding and head are the trunk's.
+// the MTP block's), Flash's (no ffn_pre_exp_norm) from its FFN norm's output, as its shared expert reads; its routed
+// experts an expert layer of their own where the models make them one (drafters::mtp_experts_apart).  Its embedding
+// and head are the trunk's.
 drafters::MtpLayerBlocks NemoChonk::mtp_blocks(int companion) {
   const std::string p = gguf_mtp_block(c_.layers, companion);
   drafters::MtpLayerBlocks lb{};
@@ -338,6 +325,7 @@ drafters::MtpLayerBlocks NemoChonk::mtp_blocks(int companion) {
   lb.mlp = moe_block(p, /*mtp=*/true, lb.has_side);
   beside_experts(lb.mlp, p, /*mtp=*/true);
   if (lb.has_side) lb.side_norm = tables_.norm(p + "ffn_pre_exp_norm.weight", c_.hidden, 0, c_.rms_eps);
+  lb.expert_layer = drafters::mtp_experts_apart(tables_.weights, tables_.at(lb.mlp).moe);
   return lb;
 }
 
@@ -356,6 +344,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   target.vocab = V;
   target.layers = n;
   target.gguf = true;
+  target.block_taps = false;  // its programs tap no layer: it drafts with its MTP layer or by lookup
 
   // The MTP layer: in the model file (nextn_predict_layers 1), or an mtp-*.gguf beside it, its block `layers`; a plain
   // pre-norm layer with its own final norm (shared_head_norm).
@@ -382,18 +371,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     require(projector < 0, what + "a second vision projector");
     projector = i;
   }
-  const DrafterSources& sources = drafters_reg_.sources();
-  if (sources.block != Drafter::kNone || sources.dspark_gguf) {
-    const Drafter beside = sources.block != Drafter::kNone ? sources.block : Drafter::kDSpark;
-    throw std::runtime_error(std::string("a ") + models::drafter_title(beside) +
-                             " drafter beside the model: nemochonk models draft with their MTP layer or by lookup");
-  }
-  // The drafters of the target's taps have no weights for this model: named, each is refused as such.
-  interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
-  if (o.speculative && interfaces::parse_drafter_mode(o.drafter, &mode))
-    require(mode == interfaces::DrafterMode::kAuto || mode == interfaces::DrafterMode::kMtp ||
-                mode == interfaces::DrafterMode::kAll || mode == interfaces::DrafterMode::kNone,
-            std::string("no weights for drafter ") + interfaces::drafter_mode_word(mode));
   if (const int sidecar = drafters_reg_.mtp_companion(); sidecar >= 0) {
     check_sidecar(c_, file, sidecar);
     if (!same_as_model(file, sidecar, "token_embd.weight") || !same_as_model(file, sidecar, "output.weight"))
@@ -402,7 +379,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(o, sources, &requested, &err, &passed_over_)) throw std::runtime_error(err);
+  if (!choose_drafters(o, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, &err))
     throw std::runtime_error(err);
 
@@ -411,8 +388,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   emb.embed = {D, V, tables_.weight("token_embd.weight", {V, D})};
   embed_ = tables_.block(emb);
   const int expand = expand_block();
-  trunk_ = {{FLYX_NODE_RUN, embed_, 0, 0}, {FLYX_NODE_RUN, expand, 0, 0}};
-  auto run = [this](int block) { trunk_.push_back({FLYX_NODE_RUN, block, 0, 0}); };
   // Each block: the mixer between its READ (with the MoE's side read where the block has experts) and WRITE, then the
   // FFN, where it has one, between its own.  The block order keeps a WRITE right after its body (the shared expert
   // follows its MoE's WRITE), as the backends' weight layers take it (a body with the READ before it and the WRITE
@@ -424,7 +399,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     const int read_mix = read_block(p + "hc_attn_read.weight", p + "attn_norm.weight", c_.moe(i) ? p : "");
     const int mixer = c_.attention(i) ? attention_block(p, /*mtp=*/false) : gdp_block(p);
     const int write_mix = write_block(p + "hc_attn_write.weight", p + "hc_attn_mix.weight");
-    for (int block : {read_mix, mixer, write_mix}) run(block);
     extras = {read_mix, write_mix};
     mixers_.push_back(mixer);
     int ffn = -1;
@@ -434,7 +408,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
                       : mlp_block(p + "ffn_up.weight", p + "ffn_down.weight", int(c_.ff[size_t(i)]), "");
       const int write_ffn = write_block(p + "hc_ffn_write.weight", p + "hc_ffn_mix.weight");
       if (c_.moe(i)) beside_experts(ffn, p, /*mtp=*/false);
-      for (int block : {read_ffn, ffn, write_ffn}) run(block);
       extras.insert(extras.end(), {read_ffn, write_ffn});
     }
     ffns_.push_back(ffn);
@@ -442,7 +415,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   // The head's input: the streams read with hc_head_read (no norm of its own: the head's is output_norm), every row
   // (the MTP's context reads them all).  Its logits are untied.
   read_head_ = read_block("hc_head_read.weight", "", "");
-  run(read_head_);
   flyx_block head{};
   head.kind = FLYX_BLOCK_HEAD;
   head.head.hidden = D;
@@ -458,18 +430,6 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     const int blk = drafters_reg_.attach(kind, file, tables_, target, &mtp, &reach);
     add_drafter(kind, blk, reach);
   }
-  // --activations may give MXFP4 weights bf16 or MXFP8 inputs (gpt-oss's experts), and exact gives GGML blocks
-  // binary16 ones; the squared-ReLU latent experts in GGML blocks take 8-bit inputs alone: llama.cpp's, and the only
-  // ones the CUDA backend's squared-ReLU expert paths are tested with.  Float experts, and NVFP4 ones
-  // (bf16 inputs of their own, whatever --activations says), keep theirs.
-  for (const flyx_block& b : tables_.blocks)
-    if (b.kind == FLYX_BLOCK_MOE)
-      for (int w : {b.moe.gate_up, b.moe.down}) {
-        const flyx_weight& x = tables_.weights[size_t(w)];
-        const bool blocks = flyx_block_values(x.t->dtype) && x.t->dtype != FLYX_DT_GGML_NVFP4;
-        require(!blocks || x.activations == FLYX_ACT_Q8,
-                "--activations " + o.activations + ": its RELU2 latent experts take 8-bit inputs");
-      }
 
   if (o.vision && projector >= 0) {  // --no-vision leaves a projector it was given unread
     auto tower = vision::build_pixtral_vision(file, tables_, projector, vision_target(file, D, V));
@@ -478,7 +438,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   finish(D, V);
   init_decoder_tree("nemochonk", embed_, head_, mixers_, ffns_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
-                    hc_extras_, {read_head_});
+                    hc_extras_, {read_head_}, {expand});
 }
 
 }  // namespace

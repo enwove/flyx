@@ -41,9 +41,9 @@ bool is_pixtral_mmproj(const nlohmann::json& header);
 struct PixtralConfig {
   int layers = 0, hidden = 0, inter = 0, heads = 0, head_dim = 0;
   int patch_size = 0, merge_size = 0;
-  int max_image_size = 0;  // the longest edge an image keeps (clip.vision.preproc_image_size, else image_size)
+  int max_image_size = 0;  // the longest edge an image keeps (clip.vision.preproc_image_size)
   int out_hidden = 0;      // clip.vision.projection_dim
-  double eps = 1e-5, theta = 10000;
+  double eps = 0, theta = 0;  // clip.vision.attention.layer_norm_epsilon, clip.rope.freq_base
   std::array<float, 3> mean{}, std{};
 };
 

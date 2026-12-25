@@ -396,10 +396,11 @@ class Generation {
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
   bool unified_prefill_timing_pending_ = false;
-  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's).
+  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's,
+  // as the bytes the mapped rate moves in their time: plan::mapped_equivalent_host_read_bytes).
   int64_t unified_prefill_predicted_pos_ = -1;
   int unified_prefill_predicted_rows_ = 0;
-  uint64_t unified_prefill_host_read_bytes_ = 0;
+  double unified_prefill_host_read_bytes_ = 0.0;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
@@ -426,7 +427,8 @@ class Generation {
   // The prompt's remainder as one pass on the bound decode layout, nothing solved or published: where the session holds
   // its workspace (seq_limits' bound_rows), the rules every pass is cut by leave it one pass (PrefillPassSplit), the
   // permanent prefill plan runs its rows and the planner keeps that layout for it
-  // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt.
+  // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
+  // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
   // What decides where the remaining prompt's passes end, besides their planned shape.
   plan::PrefillPassInputs prefill_pass_inputs() const;

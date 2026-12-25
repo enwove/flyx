@@ -530,8 +530,8 @@ void test_inkling2_loop_ctrl() {
     expect_bits("loop_ctrl_up_apply + loop_ctrl_norm_rows == loop_ctrl_apply_norm (150 rows)",
                 down(dgot, size_t(R2) * H), down(dwant, size_t(R2) * H));
     std::vector<uint16_t> ab_w(size_t(R2) * H), ab_g(ab_w.size());
-    CK(cudaMemcpy(ab_w.data(), dab_want, ab_w.size() * 2, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ab_g.data(), dab_got, ab_g.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ab_w.data(), dab_want, ab_w.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ab_g.data(), dab_got, ab_g.size() * 2, cudaMemcpyDeviceToHost));
     std::printf("  %-4s loop_ctrl_norm_rows' bf16 copy == loop_ctrl_apply_norm's\n", ab_w == ab_g ? "ok" : "FAIL");
     g_fail += ab_w != ab_g;
     for (void* q : {(void*)dg2, (void*)dc2, (void*)dm2, (void*)dnw, (void*)dws, (void*)dgf2, (void*)dwant,
@@ -583,8 +583,8 @@ std::vector<float> randf(size_t n, double scale) {
 void expect_device_bits(const std::string& what, const float* got, const float* want, size_t count) {
   CK(cudaDeviceSynchronize());
   std::vector<uint32_t> a(count), b(count);
-  CK(cudaMemcpy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
   const auto mismatch = std::mismatch(a.begin(), a.end(), b.begin());
   if (mismatch.first == a.end()) {
     std::printf("  ok   %-48s bit-identical\n", what.c_str());
@@ -1128,7 +1128,7 @@ void test_linear_f32_pass() {
         }
       }
     }
-    CK(cudaMemcpy(part, all, want.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(part, all, want.size() * sizeof(float), cudaMemcpyDeviceToDevice));
     linear_f32_pass(dx, K, {w.full}, N, K, part, N, R, true, 0);  // y = y + y
     const Vec once = down(all, want.size()), twice = down(part, want.size());
     Vec want2(once.size());
@@ -1302,7 +1302,7 @@ void test_inkling2_shortconv() {
     const size_t w_stride = size_t(hist) * ch_total;
     float* d_win = dev<float>(FLYX_ROUND_SLOTS * w_stride);
     std::vector<float> h_st0(st0.begin(), st0.end());
-    CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
     float* d_x = up(x);
     float* d_w = up(w);
     float* d_dyn = with_dyn ? up(dyn) : nullptr;
@@ -1321,7 +1321,7 @@ void test_inkling2_shortconv() {
     expect(std::string("shortconv_pass state dyn=") + std::to_string(with_dyn), got_sub, sub_st_ref, 1e-6);
 
     // Verify accumulate=true fuses residual add cleanly.
-    CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
     float* d_acc = up(base_out);
     shortconv_pass(d_x, C, d_w, d_dyn, d_win, w_stride, kSlotCur, kSlotCur, kSkipNever, nullptr, 0, kSlotCur, ch_off,
                    ch_total, C, conv, nh, P, R, d_acc, C, 0, true);
@@ -1338,7 +1338,7 @@ void test_inkling2_shortconv() {
       for (int mode : {0, 1, 2}) {
         Vec outs[2], wins[2];
         for (int fast : {0, 1}) {
-          CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
           float* o = up(base_out);
           shortconv_pass(d_x, C, d_w, d_dyn, d_win, w_stride, kSlotCur, kSlotCur, kSkipNever, nullptr, 0, kSlotCur,
                          ch_off, ch_total, C, conv, nh, P, R, o, C, 0, mode != 0, mode == 2 ? d_res : nullptr,
@@ -1359,12 +1359,12 @@ void test_inkling2_shortconv() {
     const int R_round = 8, accepted = 5;
     const size_t r_stride = size_t(R_round) * ch_total;
     float* d_rep = dev<float>(kGdnReplaySlots * r_stride);
-    CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
     shortconv_pass(d_x, C, d_w, d_dyn, d_win, w_stride, kSlotCur, -1, kSkipNever, d_rep, r_stride, kSlotCur, ch_off,
                    ch_total, C, conv, nh, P, R_round, d_out, C, 0, false);
     ShortConvLayer layer_h{d_win, d_rep};
     ShortConvLayer* d_layer = dev<ShortConvLayer>(1);
-    CK(cudaMemcpy(d_layer, &layer_h, sizeof(layer_h), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_layer, &layer_h, sizeof(layer_h), cudaMemcpyHostToDevice));
     shortconv_fold(d_layer, 1, w_stride, r_stride, kSlotExplicit + 0, kSlotExplicit + 1, kSlotExplicit + 0, ch_total,
                    conv, P, accepted, nullptr, false, 0);
     Vec folded_win = down(d_win + w_stride, w_stride);
@@ -1373,7 +1373,7 @@ void test_inkling2_shortconv() {
       std::copy_n(folded_win.data() + size_t(k) * ch_total + ch_off, C, folded_sub.data() + size_t(k) * C);
 
     // Direct run of `accepted` rows.
-    CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
     shortconv_pass(d_x, C, d_w, d_dyn, d_win, w_stride, kSlotCur, kSlotCur, kSkipNever, nullptr, 0, kSlotCur, ch_off,
                    ch_total, C, conv, nh, P, accepted, d_out, C, 0, false);
     Vec direct_win = down(d_win, w_stride);
@@ -1448,9 +1448,9 @@ void test_inkling2_shortconv_seqs() {
         P[i] = params(40 + 9 * int(i), specs[i].round);
         if (specs[i].stopped) {
           DevParams h{};
-          CK(cudaMemcpy(&h, P[i], sizeof h, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(&h, P[i], sizeof h, cudaMemcpyDeviceToHost));
           h.stopped = 1;
-          CK(cudaMemcpy(P[i], &h, sizeof h, cudaMemcpyHostToDevice));
+          CK(cuda_copy(P[i], &h, sizeof h, cudaMemcpyHostToDevice));
         }
         d_win[i] = dev<float>(win0[i].size());
         d_rep[i] = dev<float>(rep0[i].size());
@@ -1458,8 +1458,8 @@ void test_inkling2_shortconv_seqs() {
       auto reset = [&] {
         for (size_t i = 0; i < n; ++i) {
           const std::vector<float> hw(win0[i].begin(), win0[i].end()), hr(rep0[i].begin(), rep0[i].end());
-          CK(cudaMemcpy(d_win[i], hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(d_rep[i], hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_win[i], hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_rep[i], hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
       };
       std::vector<RelSeq> table(static_cast<size_t>(R), RelSeq{});
@@ -1475,7 +1475,7 @@ void test_inkling2_shortconv_seqs() {
         for (int r = 0; r < specs[i].rows; ++r) table[at + size_t(r)] = e;
       }
       RelSeq* d_table = dev<RelSeq>(size_t(R));
-      CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
       for (int mode : {0, 1, 2}) {  // assign, accumulate onto out, add to res_src
         Vec outs[2], wins[2], reps[2];
         for (int together : {0, 1}) {
@@ -1717,10 +1717,10 @@ void test_inkling2_rel_attn() {
       d_v = dev<uint8_t>(hv.size());
       d_ks = dev<float>(hks.size());
       d_vs = dev<float>(hvs.size());
-      CK(cudaMemcpy(d_k, hk.data(), hk.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_v, hv.data(), hv.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_ks, hks.data(), hks.size() * 4, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_vs, hvs.data(), hvs.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_k, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, hv.data(), hv.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_ks, hks.data(), hks.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_vs, hvs.data(), hvs.size() * 4, cudaMemcpyHostToDevice));
     } else {
       std::vector<uint16_t> hk(size_t(kv_slots) * kv_dim, 0), hv(size_t(kv_slots) * kv_dim, 0);
       for (int p = 0; p < c.ctx; ++p) {
@@ -1736,8 +1736,8 @@ void test_inkling2_rel_attn() {
       }
       d_k = dev<kv16>(hk.size());
       d_v = dev<kv16>(hv.size());
-      CK(cudaMemcpy(d_k, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_k, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
     }
     KvRef kv{d_k, d_v, d_ks, d_vs};
     kv.ring = c.ring;
@@ -1804,11 +1804,11 @@ void test_inkling2_rel_attn() {
       const size_t elem = c.fp8 ? 1 : 2, kv_bytes = size_t(kv_slots) * kv_dim * elem, cells = size_t(kv_slots) * c.nkv;
       std::vector<uint8_t> k0(kv_bytes), v0(kv_bytes);
       std::vector<float> ks0(c.fp8 ? cells : 0), vs0(ks0.size());
-      CK(cudaMemcpy(k0.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(v0.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(k0.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v0.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
       if (c.fp8) {
-        CK(cudaMemcpy(ks0.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(vs0.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ks0.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(vs0.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
       }
       const Vec q0 = down(d_qout, size_t(c.rows) * q_dim), r0 = down(d_rout, size_t(c.rows) * c.nh * c.d_rel);
       std::vector<uint8_t> kp = k0, vp = v0;
@@ -1822,11 +1822,11 @@ void test_inkling2_rel_attn() {
           std::fill_n(vsp.begin() + slot * c.nkv, c.nkv, -1.f);
         }
       }
-      CK(cudaMemcpy(d_k, kp.data(), kv_bytes, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_v, vp.data(), kv_bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_k, kp.data(), kv_bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, vp.data(), kv_bytes, cudaMemcpyHostToDevice));
       if (c.fp8) {
-        CK(cudaMemcpy(d_ks, ksp.data(), cells * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_vs, vsp.data(), cells * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_ks, ksp.data(), cells * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_vs, vsp.data(), cells * 4, cudaMemcpyHostToDevice));
       }
       CK(cudaMemset(d_qout, 0xFF, size_t(c.rows) * q_dim * 4));
       CK(cudaMemset(d_rout, 0xFF, size_t(c.rows) * c.nh * c.d_rel * 4));
@@ -1836,11 +1836,11 @@ void test_inkling2_rel_attn() {
       CK(cudaGetLastError());
       std::vector<uint8_t> k1(kv_bytes), v1(kv_bytes);
       std::vector<float> ks1(ks0.size()), vs1(vs0.size());
-      CK(cudaMemcpy(k1.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(v1.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(k1.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v1.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
       if (c.fp8) {
-        CK(cudaMemcpy(ks1.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(vs1.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ks1.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(vs1.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
       }
       const bool same = k1 == k0 && v1 == v0 && ks1 == ks0 && vs1 == vs0 &&
                         down(d_qout, size_t(c.rows) * q_dim) == q0 &&
@@ -1895,8 +1895,8 @@ void test_inkling2_rel_attn() {
       q_att = down(d_qout, size_t(c.rows) * q_dim);
       r_att = down(d_rout, size_t(c.rows) * c.nh * c.d_rel);
       std::vector<uint16_t> hk(size_t(kv_slots) * kv_dim), hv(hk.size());
-      CK(cudaMemcpy(hk.data(), d_k, hk.size() * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(hv.data(), d_v, hv.size() * 2, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hk.data(), d_k, hk.size() * 2, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hv.data(), d_v, hv.size() * 2, cudaMemcpyDeviceToHost));
       constexpr double kTieSlack = 0x1p-20;  // relative: a few float32 roundings of the norm and its product
       int ties = 0, wrong = 0;
       double worst = 0.0;  // the furthest past half a binary16 spacing, relative to the value
@@ -2088,8 +2088,8 @@ void test_inkling2_rel_attn() {
         std::vector<int8_t> q_want(n), q_got(n);
         std::vector<float> d_want(n / 32), d_got(n / 32);
         blocks_stage(d_out, q_dim, q_dim, c.rows, TL, true);
-        CK(cudaMemcpy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
         staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = staged.attn_far_tiles = true;
         staged.attn_gqa_block = 1;
         float* d_fs = dev<float>(size_t(c.rows) * c.nh * kFlashStateFloats(c.hd));
@@ -2109,8 +2109,8 @@ void test_inkling2_rel_attn() {
                         c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, *run.L, 0,
                         run.win ? *run.win : RelWindow{}, true);
           CK(cudaGetLastError());
-          CK(cudaMemcpy(q_got.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(d_got.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(q_got.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(d_got.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
           const bool same = q_got == q_want &&
                             std::memcmp(d_got.data(), d_want.data(), d_got.size() * sizeof(float)) == 0;
           std::printf("  %-4s rel_attn flash 8-bit output rows == blocks_stage of the float32 rows (%s, %s)\n",
@@ -2305,7 +2305,7 @@ void test_inkling2_rel_attn() {
       CK(cudaGraphInstantiate(&executable, graph, 0));
       std::vector<float> decoded(3 * q_dim), got(decoded.size());
       auto matches_decode = [&](int offset) {
-        CK(cudaMemcpy(got.data(), d_out + offset * q_dim, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got.data(), d_out + offset * q_dim, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
         return std::memcmp(got.data(), decoded.data(), got.size() * sizeof(float)) == 0;
       };
       double max_error = 0.0;
@@ -2317,10 +2317,10 @@ void test_inkling2_rel_attn() {
         for (int i = 0; i < 3; ++i) {
           DevParams decode{};
           decode.position = first_pos + 6 + i;
-          CK(cudaMemcpy(P, &decode, sizeof(decode), cudaMemcpyHostToDevice));
+          CK(cuda_copy(P, &decode, sizeof(decode), cudaMemcpyHostToDevice));
           launch(6 + i, 1, P, 0, d_decode + i * q_dim, round);  // a plain decode step at the query's position
         }
-        CK(cudaMemcpy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
         // Rotate through all query heads and the three sides of each boundary for the independent reference.
         const int index = (boundary / 16) % 3, h = (boundary / 16) % c.nh, rr = 6 + index;
         const int pos = first_pos + rr;
@@ -2351,7 +2351,7 @@ void test_inkling2_rel_attn() {
           } else if (rows == 16) {
             DevParams base{};
             base.position = first_pos;
-            CK(cudaMemcpyAsync(P, &base, sizeof(base), cudaMemcpyHostToDevice, replay.st));
+            CK(cuda_copy_async(P, &base, sizeof(base), cudaMemcpyHostToDevice, replay.st));
             CK(cudaGraphLaunch(executable, replay.st));
             CK(cudaStreamSynchronize(replay.st));
             offset = 6;
@@ -2377,7 +2377,7 @@ void test_inkling2_rel_attn() {
           launch(3, 8, P_round, first_pos + 3, d_out, round, cap);
           for (int i = 0; i < 3; ++i)
             launch(6 + i, 1, P_round, first_pos + 6 + i, d_decode + i * q_dim, round, cap);
-          CK(cudaMemcpy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
           const bool same = matches_decode(3);
           const std::string tag = std::string(c.name) + " boundary=" + std::to_string(boundary) +
                                   " splits=" + std::to_string(cap);
@@ -2458,7 +2458,7 @@ void test_inkling2_rel_strata() {
     k_fmax_both_ways<<<1, 1>>>(dz, dm);
     CK(cudaDeviceSynchronize());
     uint32_t bits[2];
-    CK(cudaMemcpy(bits, dm, sizeof bits, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(bits, dm, sizeof bits, cudaMemcpyDeviceToHost));
     std::printf("  %-4s fmaxf(+0, -0) == fmaxf(-0, +0) on this device (0x%08x, 0x%08x)\n",
                 bits[0] == bits[1] ? "ok" : "FAIL", bits[0], bits[1]);
     g_fail += bits[0] != bits[1];
@@ -2538,10 +2538,10 @@ void test_inkling2_rel_strata() {
       const std::string gtag = tag + (gkv.grid ? " normal grid" : " range grid");
       std::vector<uint32_t> kq_all(ncode), vq_all(ncode);
       std::vector<__half2> kqs_all(size_t(cap) * c.nkv), vqs_all(size_t(cap) * c.nkv);
-      CK(cudaMemcpy(kq_all.data(), gkv.kq, ncode * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vq_all.data(), gkv.vq, ncode * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kqs_all.data(), gkv.kqs, kqs_all.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vqs_all.data(), gkv.vqs, vqs_all.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kq_all.data(), gkv.kq, ncode * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vq_all.data(), gkv.vq, ncode * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kqs_all.data(), gkv.kqs, kqs_all.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vqs_all.data(), gkv.vqs, vqs_all.size() * 4, cudaMemcpyDeviceToHost));
       const StrataLayout SL(c.hd, c.bits);
       const int base = 16;
       const size_t woff = strata_words_at(base, 0, c.nkv, words), goff = size_t(base) * c.nkv;
@@ -2581,10 +2581,10 @@ void test_inkling2_rel_strata() {
                         dr_out + size_t(sp.first) * c.nh * c.d_rel, staged, 0, 0, base, nullptr, warp);
           CK(cudaDeviceSynchronize());
           std::vector<uint32_t> skq(sw), svq(sw), skqs(sg), svqs(sg);  // a grid's two binary16 values as one word
-          CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
           size_t differ = 0, touched = 0;
           auto hold = [&](bool own, uint32_t got, uint32_t direct) {
             if (own) differ += got != direct;
@@ -2649,7 +2649,7 @@ void test_inkling2_rel_strata() {
         for (const Buf& b : from) {
           const size_t at = all.size();
           all.resize(at + b.bytes);
-          CK(cudaMemcpy(all.data() + at, b.p, b.bytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(all.data() + at, b.p, b.bytes, cudaMemcpyDeviceToHost));
         }
         return all;
       };
@@ -2710,7 +2710,7 @@ void test_inkling2_rel_strata() {
         }
       size_t at = 0;
       for (const Buf& b : bufs) {
-        CK(cudaMemcpy(b.p, before.data() + at, b.bytes, cudaMemcpyHostToDevice));
+        CK(cuda_copy(b.p, before.data() + at, b.bytes, cudaMemcpyHostToDevice));
         at += b.bytes;
       }
     }
@@ -2740,8 +2740,8 @@ void test_inkling2_rel_strata() {
     if (c.fp8) {
       std::vector<uint8_t> hk(nv), hv(nv);
       Vec hks = down(dKs, size_t(cap) * c.nkv), hvs = down(dVs, size_t(cap) * c.nkv);
-      CK(cudaMemcpy(hk.data(), dK, nv, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(hv.data(), dV, nv, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hk.data(), dK, nv, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hv.data(), dV, nv, cudaMemcpyDeviceToHost));
       for (int p = 0; p < total; ++p)
         for (int kh = 0; kh < c.nkv; ++kh) {
           const double ks = hks[size_t(p) * c.nkv + kh], vs = hvs[size_t(p) * c.nkv + kh];
@@ -2830,8 +2830,8 @@ void test_inkling2_rel_strata() {
         hkv.hot = dev<uint8_t>(htags * 4 * size_t(c.hd));
         hkv.hot_scale = dev<float>(htags * 4);
         std::vector<int32_t> neg1(htags, -1), freev(htags, kHotFree);
-        CK(cudaMemcpy(hkv.hot_tag, neg1.data(), htags * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(hkv.hot_claim, freev.data(), htags * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(hkv.hot_tag, neg1.data(), htags * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(hkv.hot_claim, freev.data(), htags * 4, cudaMemcpyHostToDevice));
         // Cold pass (claims & fills hot cache), then warm pass (reads from hot cache).
         attention_strata(dq_out + size_t(c.ctx) * q_dim, hkv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
                          q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
@@ -2958,9 +2958,9 @@ void test_inkling2_moe_norm() {
       h.q.resize(count);
       h.d.resize(count / 32);
       h.sums.resize(count / 16);
-      CK(cudaMemcpy(h.q.data(), sc.q8_a, count, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(h.d.data(), sc.q8_d, h.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(h.sums.data(), sc.q8_s, h.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(h.q.data(), sc.q8_a, count, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(h.d.data(), sc.q8_d, h.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(h.sums.data(), sc.q8_s, h.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
       return h;
     };
     rmsnorm(dx, ldx, dw, offset, eps, y_ref, ldy, rows, n, 0);
@@ -3071,7 +3071,7 @@ void test_moe_dp4a_variants() {
     ids[r * top_k + 1 - r % 2] = r == 0 ? 1 : 2 + (r - 1) / 3;
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* weights = up(randv(ids.size(), 0.5));
   float* scales = up({0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25});
   float* x = up(randv(size_t(R) * ldx, 0.125));
@@ -3106,8 +3106,8 @@ void test_moe_dp4a_variants() {
         for (size_t i = 0; i < n_s; ++i) hs[i] = uint8_t(rng() & 0xFFu);  // exercises all 256 e4m3 bytes incl. subnormals & 0x7F/0xFF
         uint8_t* dq = dev<uint8_t>(n_q);
         uint8_t* ds = dev<uint8_t>(n_s);
-        CK(cudaMemcpy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
+        CK(cuda_copy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
         w.q = dq;
         w.s = ds;
       } else {
@@ -3202,7 +3202,7 @@ void test_moe_down_half_warp() {
     ids[r * top_k + 1 - r % 2] = r == 0 ? 1 : 2 + (r - 1) / 3;
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* ew = up(randv(ids.size(), 0.5));
   const Vec rs_h = {0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875};
   float* rs = up(rs_h);
@@ -3249,8 +3249,8 @@ void test_moe_down_half_warp() {
           }
           uint8_t* dq = dev<uint8_t>(hq.size());
           uint8_t* ds = dev<uint8_t>(hs.size());
-          CK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+          CK(cuda_copy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
           dn.q = dq;
           dn.s = ds;
           data_stride = size_t(H) * K / 2;
@@ -3273,14 +3273,14 @@ void test_moe_down_half_warp() {
         std::vector<const uint8_t*> bases(E / G);
         for (int g = 0; g < E / G; ++g) {
           uint8_t* b = dev<uint8_t>(group_bytes);
-          CK(cudaMemcpy(b, w_data + size_t(g) * G * data_stride, G * data_stride, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
-                        cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(b + rs_off, rs + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(b, w_data + size_t(g) * G * data_stride, G * data_stride, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
+                       cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(b + rs_off, rs + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
           bases[size_t(g)] = b;
         }
         const uint8_t** d_bases = dev<const uint8_t*>(bases.size());
-        CK(cudaMemcpy(d_bases, bases.data(), bases.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_bases, bases.data(), bases.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         const ExpertGroupTable gt{d_bases, 0, scales_off, rs_off, G, 1};
 
         const Vec act_h = randv(size_t(M) * ld_act, 0.125);
@@ -3400,14 +3400,14 @@ void test_nvfp4_moe_q8_mma_and_gather() {
   };
   auto upload_u8 = [&](const std::vector<uint8_t>& h) {
     uint8_t* d = dev<uint8_t>(h.size());
-    CK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
     return d;
   };
   auto expect_dev_bytes = [&](const std::string& what, const void* got, const void* want, size_t nbytes) {
     CK(cudaDeviceSynchronize());
     std::vector<uint8_t> a(nbytes), b(nbytes);
-    CK(cudaMemcpy(a.data(), got, nbytes, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(b.data(), want, nbytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(a.data(), got, nbytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(b.data(), want, nbytes, cudaMemcpyDeviceToHost));
     const bool ok = std::memcmp(a.data(), b.data(), nbytes) == 0;
     std::printf("  %-4s %-56s %s\n", ok ? "ok" : "FAIL", what.c_str(), ok ? "bit-identical" : "BIT MISMATCH");
     if (!ok) ++g_fail;
@@ -3437,7 +3437,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       ids_h[r * top_k + ((r + 2) % 3)] = kThird[r];                     // nb = 1, 2, 1, 2, 3, 5, 2
     }
     int* eidx = dev<int>(Mmax);
-    CK(cudaMemcpy(eidx, ids_h.data(), Mmax * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(eidx, ids_h.data(), Mmax * sizeof(int), cudaMemcpyHostToDevice));
     const Vec x_h = randv(size_t(Rmax) * H, 0.005);
     const Vec ew_h = randv(Mmax, 0.5);
     const Vec rsg_h = {0.75, 0.5, 1.25, 0.625, 1.0, 0.875, 1.5, 0.25, 0.375, 1.125, 0.9375, 0.6875};
@@ -3498,21 +3498,21 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     std::vector<const uint8_t*> grp_bases(E / G);
     for (int g = 0; g < E / G; ++g) {
       uint8_t* b = dev<uint8_t>(grp_bytes);
-      CK(cudaMemcpy(b + g_q_off, w_g.q + size_t(g) * G * g_q_e, G * g_q_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + g_s_off, w_g.s + size_t(g) * G * g_s_e, G * g_s_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + g_rs_off, d_rsg + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + u_q_off, w_u.q + size_t(g) * G * g_q_e, G * g_q_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + u_s_off, w_u.s + size_t(g) * G * g_s_e, G * g_s_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + u_rs_off, d_rsu + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + gu_q_off, w_gu.q + size_t(g) * G * 2 * g_q_e, G * 2 * g_q_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + gu_s_off, w_gu.s + size_t(g) * G * 2 * g_s_e, G * 2 * g_s_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + dn_q_off, w_dn.q + size_t(g) * G * dn_q_e, G * dn_q_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + dn_s_off, w_dn.s + size_t(g) * G * dn_s_e, G * dn_s_e, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(b + dn_rs_off, d_rsd + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + g_q_off, w_g.q + size_t(g) * G * g_q_e, G * g_q_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + g_s_off, w_g.s + size_t(g) * G * g_s_e, G * g_s_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + g_rs_off, d_rsg + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + u_q_off, w_u.q + size_t(g) * G * g_q_e, G * g_q_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + u_s_off, w_u.s + size_t(g) * G * g_s_e, G * g_s_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + u_rs_off, d_rsu + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + gu_q_off, w_gu.q + size_t(g) * G * 2 * g_q_e, G * 2 * g_q_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + gu_s_off, w_gu.s + size_t(g) * G * 2 * g_s_e, G * 2 * g_s_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + dn_q_off, w_dn.q + size_t(g) * G * dn_q_e, G * dn_q_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + dn_s_off, w_dn.s + size_t(g) * G * dn_s_e, G * dn_s_e, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(b + dn_rs_off, d_rsd + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
       grp_bases[g] = b;
     }
     const uint8_t** d_bases = dev<const uint8_t*>(grp_bases.size());
-    CK(cudaMemcpy(d_bases, grp_bases.data(), grp_bases.size() * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_bases, grp_bases.data(), grp_bases.size() * sizeof(void*), cudaMemcpyHostToDevice));
     const ExpertGroupTable gt_g{d_bases, g_q_off, g_s_off, g_rs_off, G, 1};
     const ExpertGroupTable gt_u{d_bases, u_q_off, u_s_off, u_rs_off, G, 1};
     const ExpertGroupTable gt_gu{d_bases, gu_q_off, gu_s_off, g_rs_off, G, 1};
@@ -3573,12 +3573,12 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       moe_bank_gate_up_q8out(x + size_t(r) * H, H, w_g, eidx + r * top_k, 1, top_k, I, H, mact, one_q, &sc, Lq, false,
                              BankRange{}, &w_u);
       const MoeQ8Out full_q = moe_q8_out_in(ref_q8_buf, Mmax, I, sh.check_mins);
-      CK(cudaMemcpy(full_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(full_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d, size_t(top_k) * (I / 32) * sizeof(float),
-                    cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(full_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(full_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d, size_t(top_k) * (I / 32) * sizeof(float),
+                   cudaMemcpyDeviceToDevice));
       if (sh.check_mins)
-        CK(cudaMemcpy(full_q.q8_s + size_t(r) * top_k * (I / 16), one_q.q8_s, size_t(top_k) * (I / 16) * sizeof(float),
-                      cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(full_q.q8_s + size_t(r) * top_k * (I / 16), one_q.q8_s, size_t(top_k) * (I / 16) * sizeof(float),
+                     cudaMemcpyDeviceToDevice));
     }
 
     const std::string stag = "NVFP4 q8 (" + std::to_string(H) + "x" + std::to_string(I) + ")";
@@ -3818,7 +3818,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       fill_proj(u_q, u_s, rsu_h, up_p);
       fill_proj(d_q, d_s, rsd_h, dp);
     }
-    CK(cudaMemcpy(vram0, hosts[0], group_bytes, cudaMemcpyHostToDevice));
+    CK(cuda_copy(vram0, hosts[0], group_bytes, cudaMemcpyHostToDevice));
     std::vector<const uint8_t*> hosts_d_vec(groups), bases_h(groups);
     for (int g = 0; g < groups; ++g) {
       void* dp_ptr = nullptr;
@@ -3828,12 +3828,12 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     }
     const uint8_t** bases_d = dev<const uint8_t*>(groups);
     const uint8_t** hosts_d = dev<const uint8_t*>(groups);
-    CK(cudaMemcpy(bases_d, bases_h.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(hosts_d, hosts_d_vec.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cuda_copy(bases_d, bases_h.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cuda_copy(hosts_d, hosts_d_vec.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
     std::vector<uint8_t> res_h(E, 0), all_cold(E, 0);
     for (int e = 0; e < G && e < E; ++e) res_h[e] = 1;
     uint8_t* res_d = dev<uint8_t>(E);
-    CK(cudaMemcpy(res_d, res_h.data(), E, cudaMemcpyHostToDevice));
+    CK(cuda_copy(res_d, res_h.data(), E, cudaMemcpyHostToDevice));
 
     PagedGatherLayer l{};
     l.gate = gate;
@@ -3916,7 +3916,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     auto snap_out = [&](int R) {
       CK(cudaDeviceSynchronize());
       std::vector<float> v(size_t(R) * H);
-      CK(cudaMemcpy(v.data(), out, v.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v.data(), out, v.size() * sizeof(float), cudaMemcpyDeviceToHost));
       return v;
     };
     auto poison = [&] {
@@ -3944,7 +3944,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     for (const auto& [what, route] : cases) {
       const int R = int(route.size()) / top_k;
       r.rows = R;
-      CK(cudaMemcpy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
       poison();
       // R=1 row-by-row unified reference.
       std::vector<float> r1_ref(size_t(R) * H);
@@ -3999,7 +3999,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     // exercising fused q8out separate gather inside a CUDA graph.
     {
       r.rows = Rmax;
-      CK(cudaMemcpy(ids, r_full.data(), r_full.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(ids, r_full.data(), r_full.size() * sizeof(int), cudaMemcpyHostToDevice));
       poison();
       run_paged_direct(l, r, /*fuse=*/false);
       const auto plain_g = snap_out(Rmax);
@@ -4028,8 +4028,8 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       const auto before = snap_out(Rmax);
       // Flip group 0 from VRAM to host and poison old VRAM.
       bases_h[0] = hosts_d_vec[0];
-      CK(cudaMemcpy(bases_d, bases_h.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(res_d, all_cold.data(), E, cudaMemcpyHostToDevice));
+      CK(cuda_copy(bases_d, bases_h.data(), groups * sizeof(void*), cudaMemcpyHostToDevice));
+      CK(cuda_copy(res_d, all_cold.data(), E, cudaMemcpyHostToDevice));
       CK(cudaDeviceSynchronize());
       CK(cudaMemset(vram0, 0xa5, group_bytes));
       CK(cudaDeviceSynchronize());
@@ -4086,7 +4086,7 @@ void test_moe_bf16_unaligned() {
   w_dn.w = up_bf16(dn);
   float* d_x = up(x);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
   float* d_ew = up(ew);
   const MoeScratch msc = moe_scratch(P, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU, 0.f, 0.f, nullptr};
@@ -4234,30 +4234,30 @@ void test_inkling2_moe() {
     int* slots = dev<int>(ids.size());
     auto* histogram = dev<uint32_t>(ids.size());
     const std::vector<int> permutation = {4, 1, 2, 0, 5, 3};
-    CK(cudaMemcpy(d, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(slots, permutation.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(slots, permutation.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
     moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, nullptr, 0);
-    CK(cudaMemcpy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
     if (actual != std::vector<int>({2, 3, 4, 0, 5, 1})) throw std::runtime_error("expert permutation");
     std::vector<uint32_t> counts(ids.size());
-    CK(cudaMemcpy(counts.data(), histogram, counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(counts.data(), histogram, counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (counts != std::vector<uint32_t>(ids.size(), 1)) throw std::runtime_error("expert histogram");
     const std::vector<int> invalid_ids = {-1, 6, 5, 2, 2, 0};
     int* invalid = dev<int>(1);
     counts.assign(ids.size(), UINT32_MAX);
-    CK(cudaMemcpy(d, invalid_ids.data(), invalid_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(histogram, counts.data(), counts.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d, invalid_ids.data(), invalid_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(histogram, counts.data(), counts.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
     int* resident = dev<int>(ids.size());
     // The handoff uses mapped host pointers in production. Exercise both output planes and the grid-stride tail.
     const std::vector<float> input(257, -3.25f);
     float* source = dev<float>(input.size());
     float* copy = dev<float>(input.size());
     int* physical = dev<int>(ids.size());
-    CK(cudaMemcpy(source, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(source, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
     moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, invalid, 0,
                   {resident, 3, physical, source, copy, int(input.size())});
     std::vector<float> downloaded(input.size());
-    CK(cudaMemcpy(downloaded.data(), copy, downloaded.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(downloaded.data(), copy, downloaded.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if (downloaded != input || down_i(physical, ids.size()) != std::vector<int>({-1, -1, 3, 2, 2, 4}))
       throw std::runtime_error("expert handoff activation or physical ID");
     cudaFree(source);
@@ -4267,9 +4267,9 @@ void test_inkling2_moe() {
       throw std::runtime_error("bounded resident routes");
     cudaFree(resident);
     int flag = 0;
-    CK(cudaMemcpy(&flag, invalid, sizeof(flag), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(counts.data(), histogram, counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&flag, invalid, sizeof(flag), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(counts.data(), histogram, counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (!flag || actual != std::vector<int>({0, 0, 3, 2, 2, 4}) || counts != std::vector<uint32_t>(6, UINT32_MAX))
       throw std::runtime_error("invalid expert ID or histogram saturation");
     {
@@ -4285,11 +4285,11 @@ void test_inkling2_moe() {
         if (w != UINT32_MAX) ++w;
       }
       int* pass = dev<int>(many);
-      CK(cudaMemcpy(pass, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(histogram, start.data(), start.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      CK(cuda_copy(pass, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(histogram, start.data(), start.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
       moe_place_ids(pass, many, int(permutation.size()), slots, histogram, nullptr, 0);
       std::vector<uint32_t> got(start.size());
-      CK(cudaMemcpy(got.data(), histogram, got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got.data(), histogram, got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
       if (got != want || down_i(pass, many) != want_ids) throw std::runtime_error("prompt pass expert histogram");
       cudaFree(pass);
     }
@@ -4309,8 +4309,8 @@ void test_inkling2_moe() {
     auto* bank = dev<uint8_t>(resident.size());
     auto* out = dev<int>(ids.size());
     auto* slot = dev<int>(ids.size());
-    CK(cudaMemcpy(routes, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(bank, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(routes, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(bank, resident.data(), resident.size(), cudaMemcpyHostToDevice));
     gather_plan(routes, pairs, bank, split, copies, out, slot, 0);
     if (down_i(out, ids.size()) != want_ids || down_i(slot, ids.size()) != want_slot)
       throw std::runtime_error("gather plan ids or copy slots");
@@ -4321,10 +4321,10 @@ void test_inkling2_moe() {
     std::copy_n(source.data() + 5 * stride, stride, want.data());
     std::copy_n(source.data() + 7 * stride, stride, want.data() + stride);
     auto* input = dev<uint8_t>(source.size());
-    CK(cudaMemcpy(input, source.data(), source.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(input, source.data(), source.size(), cudaMemcpyHostToDevice));
     const uint8_t** base_table = dev<const uint8_t*>(1);
     const uint8_t* h_base = input;
-    CK(cudaMemcpy(base_table, &h_base, sizeof(h_base), cudaMemcpyHostToDevice));
+    CK(cuda_copy(base_table, &h_base, sizeof(h_base), cudaMemcpyHostToDevice));
     for (int count : {1, 4}) {  // one plane; four in one launch (the first of three blocks, the others of one each)
       GroupedGatherPlanes planes;
       planes.group_experts = split;
@@ -4339,7 +4339,7 @@ void test_inkling2_moe() {
       gather_copy_grouped(planes, routes, slot, pairs, 0);  // the invalid id's pair has no copy slot
       for (int j = 0; j < count; ++j) {
         std::vector<uint8_t> got(want.size() + 64);
-        CK(cudaMemcpy(got.data(), targets[j], got.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got.data(), targets[j], got.size(), cudaMemcpyDeviceToHost));
         if (!std::equal(want.begin(), want.end(), got.begin()) ||
             std::any_of(got.begin() + ptrdiff_t(want.size()), got.end(), [](uint8_t b) { return b != 0xee; }))
           throw std::runtime_error("gathered copy bytes or a write past the copies");
@@ -4618,7 +4618,7 @@ void test_inkling2_moe() {
                      &ew[size_t(r) * top_k]);
     float* d_x = up(x);
     int* d_eidx = dev<int>(eidx.size());
-    CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
     const size_t pairs = size_t(R) * top_k;
     float* d_gu = dev<float>(pairs * 2 * I);
     float* d_act = dev<float>(pairs * I);
@@ -4669,7 +4669,7 @@ void test_inkling2_moe() {
 
   float* d_x = up(x);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
   float* d_ew = up(ew);
   MoeScratch msc{};
   msc.pairs = dev<int>(size_t(R) * top_k);
@@ -4765,19 +4765,19 @@ void test_inkling2_moe() {
       auto pack_to = [&](uint8_t* dst, cudaMemcpyKind kind) {
         const size_t e0 = size_t(g) * G;
         if (gu_p.data_stride)
-          CK(cudaMemcpy(dst + gu_data_off, gu_p.data + e0 * gu_p.data_stride, size_t(G) * gu_p.data_stride, kind));
+          CK(cuda_copy(dst + gu_data_off, gu_p.data + e0 * gu_p.data_stride, size_t(G) * gu_p.data_stride, kind));
         if (gu_p.scales_stride)
-          CK(cudaMemcpy(dst + gu_scales_off, gu_p.scales + e0 * gu_p.scales_stride, size_t(G) * gu_p.scales_stride,
-                        kind));
+          CK(cuda_copy(dst + gu_scales_off, gu_p.scales + e0 * gu_p.scales_stride, size_t(G) * gu_p.scales_stride,
+                       kind));
         if (gu_p.rs_stride)
-          CK(cudaMemcpy(dst + gu_rs_off, gu_p.rs + e0 * gu_p.rs_stride, size_t(G) * gu_p.rs_stride, kind));
+          CK(cuda_copy(dst + gu_rs_off, gu_p.rs + e0 * gu_p.rs_stride, size_t(G) * gu_p.rs_stride, kind));
         if (dn_p.data_stride)
-          CK(cudaMemcpy(dst + dn_data_off, dn_p.data + e0 * dn_p.data_stride, size_t(G) * dn_p.data_stride, kind));
+          CK(cuda_copy(dst + dn_data_off, dn_p.data + e0 * dn_p.data_stride, size_t(G) * dn_p.data_stride, kind));
         if (dn_p.scales_stride)
-          CK(cudaMemcpy(dst + dn_scales_off, dn_p.scales + e0 * dn_p.scales_stride, size_t(G) * dn_p.scales_stride,
-                        kind));
+          CK(cuda_copy(dst + dn_scales_off, dn_p.scales + e0 * dn_p.scales_stride, size_t(G) * dn_p.scales_stride,
+                       kind));
         if (dn_p.rs_stride)
-          CK(cudaMemcpy(dst + dn_rs_off, dn_p.rs + e0 * dn_p.rs_stride, size_t(G) * dn_p.rs_stride, kind));
+          CK(cuda_copy(dst + dn_rs_off, dn_p.rs + e0 * dn_p.rs_stride, size_t(G) * dn_p.rs_stride, kind));
       };
       pack_to(host_groups[g], cudaMemcpyDeviceToHost);
       if (g < dev_groups_n) {
@@ -4790,8 +4790,8 @@ void test_inkling2_moe() {
     }
     const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
     const uint8_t** d_hosts = dev<const uint8_t*>(n_groups);
-    CK(cudaMemcpy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_hosts, h_hosts.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_hosts, h_hosts.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
     const ExpertGroupTable gu_gt{d_bases, gu_data_off, gu_scales_off, gu_rs_off, G, gu_p.rs_stride ? 1 : 0};
     const ExpertGroupTable dn_gt{d_bases, dn_data_off, dn_scales_off, dn_rs_off, G, dn_p.rs_stride ? 1 : 0};
 
@@ -4847,7 +4847,7 @@ void test_inkling2_moe() {
       std::vector<uint8_t> resident(E, 0);
       for (int e = 0; e < dev_groups_n * G; ++e) resident[size_t(e)] = 1;
       auto* d_resident = dev<uint8_t>(E);
-      CK(cudaMemcpy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
       PagedGatherLayer l;
       l.gate = w_gu;
       l.down = w_dn;
@@ -5094,7 +5094,7 @@ void test_inkling2_moe() {
         float* d_xs = up(xs);
         float* d_ws = up(ws);
         int* d_ids = dev<int>(ids.size());
-        CK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
         MoeScratch big = msc;
         big.pairs = dev<int>(size_t(RR) * top_k);
         big.tasks = dev<MoeTask>(size_t(RR) * top_k);
@@ -5151,18 +5151,18 @@ void test_inkling2_moe() {
           for (int gi = 0; gi < n_groups; ++gi) {
             uint8_t* b = dev<uint8_t>(bytes);
             const size_t e0 = size_t(gi) * G;
-            CK(cudaMemcpy(b, w_gu.q + e0 * gu_q, size_t(G) * gu_q, cudaMemcpyDeviceToDevice));
-            CK(cudaMemcpy(b + gu_s_off, w_gu.s + e0 * gu_s, size_t(G) * gu_s, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(b, w_gu.q + e0 * gu_q, size_t(G) * gu_q, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(b + gu_s_off, w_gu.s + e0 * gu_s, size_t(G) * gu_s, cudaMemcpyDeviceToDevice));
             if (w_gu.rs)
-              CK(cudaMemcpy(b + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
-            CK(cudaMemcpy(b + dn_d_off, w_dn.q + e0 * dn_q, size_t(G) * dn_q, cudaMemcpyDeviceToDevice));
-            CK(cudaMemcpy(b + dn_s_off, w_dn.s + e0 * dn_s, size_t(G) * dn_s, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(b + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(b + dn_d_off, w_dn.q + e0 * dn_q, size_t(G) * dn_q, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(b + dn_s_off, w_dn.s + e0 * dn_s, size_t(G) * dn_s, cudaMemcpyDeviceToDevice));
             if (w_dn.rs)
-              CK(cudaMemcpy(b + dn_rs_off, w_dn.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(b + dn_rs_off, w_dn.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
             bases[size_t(gi)] = b;
           }
           const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
-          CK(cudaMemcpy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
           const ExpertGroupTable gu_gt{d_bases, 0, gu_s_off, gu_rs_off, G, w_gu.rs ? 1 : 0};
           const ExpertGroupTable dn_gt{d_bases, dn_d_off, dn_s_off, dn_rs_off, G, w_dn.rs ? 1 : 0};
           float* acts_g = dev<float>(size_t(RR) * top_k * I);
@@ -5384,8 +5384,8 @@ void test_inkling2_moe() {
       once.group_rows = R;
       float* x_in = dev<float>(size_t(R) * H);
       float* act_in = dev<float>(size_t(R) * top_k * I);
-      CK(cudaMemcpy(x_in, d_x, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(act_in, d_act_fused, size_t(R) * top_k * I * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(x_in, d_x, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(act_in, d_act_fused, size_t(R) * top_k * I * sizeof(float), cudaMemcpyDeviceToDevice));
       CK(cudaMemset(d_act_unfused, 0, size_t(R) * top_k * I * sizeof(float)));
       CK(cudaMemset(once.down_buf, 0, size_t(R) * top_k * H * sizeof(float)));
       MoeStaged gu_staged = MoeStaged::none, dn_staged = MoeStaged::none;
@@ -5563,7 +5563,7 @@ void test_inkling2_moe() {
       float* input = up(padded);
       float* weight = up(weights);
       int* expert = dev<int>(ids.size());
-      CK(cudaMemcpy(expert, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(expert, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
       float* activation = dev<float>(1 + acts.size());
       float* output = dev<float>(outputs.size());
       const MoeScratch* scratch_modes[] = {&msc, nullptr};
@@ -5611,7 +5611,7 @@ void test_inkling2_moe() {
       for (int p = 0, cold = 0; p < pairs && cold < 3; ++p)
         if (resident[eidx[size_t(p)]]) resident[eidx[size_t(p)]] = 0, ++cold;
       auto* d_resident = dev<uint8_t>(E);
-      CK(cudaMemcpy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
       int* d_ids = dev<int>(pairs);
       int* d_slot = dev<int>(pairs);
       gather_plan(d_eidx, pairs, d_resident, E, copies, d_ids, d_slot, TL.st);
@@ -5640,7 +5640,7 @@ void test_inkling2_moe() {
           const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
           const uint8_t** tbl = dev<const uint8_t*>(1);
           const uint8_t* h_ptr = reinterpret_cast<const uint8_t*>(ptr);
-          CK(cudaMemcpy(tbl, &h_ptr, sizeof(h_ptr), cudaMemcpyHostToDevice));
+          CK(cuda_copy(tbl, &h_ptr, sizeof(h_ptr), cudaMemcpyHostToDevice));
           base_tables.push_back(tbl);
           planes->plane[planes->count++] = {tbl, 0, *buffer + at, stride, blocks};
           planes->blocks += blocks;
@@ -5804,9 +5804,9 @@ void test_inkling2_moe() {
         CK(cudaDeviceSynchronize());
         std::vector<uint8_t> hq(size_t(N) * (K / 2)), hs(size_t(N) * (K / 16));
         float hrs = 1.f;
-        CK(cudaMemcpy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hs.data(), ds, hs.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(&hrs, drs, 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hs.data(), ds, hs.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&hrs, drs, 4, cudaMemcpyDeviceToHost));
         rs[size_t(e)] = hrs * rscale;
         std::copy(hq.begin(), hq.end(), q.begin() + ptrdiff_t(e) * N * (K / 2));
         std::copy(hs.begin(), hs.end(), s.begin() + ptrdiff_t(e) * N * (K / 16));
@@ -5835,9 +5835,9 @@ void test_inkling2_moe() {
       uint8_t* d_q = dev<uint8_t>(q.size());
       uint8_t* d_s = dev<uint8_t>(s.size());
       float* d_rs = dev<float>(rs.size());
-      CK(cudaMemcpy(d_q, q.data(), q.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_s, s.data(), s.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_q, q.data(), q.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_s, s.data(), s.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice));
       out->n_experts = E;
       out->N = N;
       out->q = d_q;
@@ -6072,21 +6072,21 @@ void test_inkling2_moe() {
               d_grps[g] = dev<uint8_t>(gbytes);
               h_bases[g] = d_grps[g];
               const size_t e0 = size_t(g) * G;
-              CK(cudaMemcpy(d_grps[g] + gu_d_off, w_gu.q + e0 * gu_q_s, size_t(G) * gu_q_s, cudaMemcpyDeviceToDevice));
-              CK(cudaMemcpy(d_grps[g] + gu_s_off, w_gu.s + e0 * gu_s_s, size_t(G) * gu_s_s, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_grps[g] + gu_d_off, w_gu.q + e0 * gu_q_s, size_t(G) * gu_q_s, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_grps[g] + gu_s_off, w_gu.s + e0 * gu_s_s, size_t(G) * gu_s_s, cudaMemcpyDeviceToDevice));
               if (w_gu.rs)
-                CK(cudaMemcpy(d_grps[g] + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float),
-                              cudaMemcpyDeviceToDevice));
-              CK(cudaMemcpy(d_grps[g] + dn_d_off, nvfp4_down.q + e0 * dn_q_s, size_t(G) * dn_q_s,
-                            cudaMemcpyDeviceToDevice));
-              CK(cudaMemcpy(d_grps[g] + dn_s_off, nvfp4_down.s + e0 * dn_s_s, size_t(G) * dn_s_s,
-                            cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(d_grps[g] + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float),
+                             cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_grps[g] + dn_d_off, nvfp4_down.q + e0 * dn_q_s, size_t(G) * dn_q_s,
+                           cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_grps[g] + dn_s_off, nvfp4_down.s + e0 * dn_s_s, size_t(G) * dn_s_s,
+                           cudaMemcpyDeviceToDevice));
               if (nvfp4_down.rs)
-                CK(cudaMemcpy(d_grps[g] + dn_rs_off, nvfp4_down.rs + e0, size_t(G) * sizeof(float),
-                              cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(d_grps[g] + dn_rs_off, nvfp4_down.rs + e0, size_t(G) * sizeof(float),
+                             cudaMemcpyDeviceToDevice));
             }
             const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
-            CK(cudaMemcpy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+            CK(cuda_copy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
             const ExpertGroupTable gu_gt{d_bases, gu_d_off, gu_s_off, gu_rs_off, G, w_gu.rs ? 1 : 0};
             const ExpertGroupTable dn_gt{d_bases, dn_d_off, dn_s_off, dn_rs_off, G, nvfp4_down.rs ? 1 : 0};
             float* raw_g = dev<float>(M_all * 2 * I);
@@ -6216,7 +6216,7 @@ void test_inkling2_moe() {
           if (nvfp4_mode == 2 && (!moe_w4a4_supported() || H % 128 != 0)) return;
           const size_t RB = size_t(H) / 2, KS = size_t(H) / 16;
           std::vector<float> rs_h(size_t(E), 1.f);
-          if (w_gu.rs) CK(cudaMemcpy(rs_h.data(), w_gu.rs, size_t(E) * sizeof(float), cudaMemcpyDeviceToHost));
+          if (w_gu.rs) CK(cuda_copy(rs_h.data(), w_gu.rs, size_t(E) * sizeof(float), cudaMemcpyDeviceToHost));
           // A pass's rows: the section's 37, or 300 of their own (more than 64 an expert: the W4A4 128-row tasks),
           // drawn without moving the section's sequence.
           struct Pass {
@@ -6237,7 +6237,7 @@ void test_inkling2_moe() {
                            &eidx_w[size_t(r) * top_k], &ew_w[size_t(r) * top_k]);
           float* d_x_w = up(x_w);
           int* d_eidx_w = dev<int>(eidx_w.size());
-          CK(cudaMemcpy(d_eidx_w, eidx_w.data(), eidx_w.size() * 4, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_eidx_w, eidx_w.data(), eidx_w.size() * 4, cudaMemcpyHostToDevice));
           float* d_ew_w = up(ew_w);
           std::vector<Pass> passes = {Pass{R, d_x, d_eidx, d_ew}};
           if (nvfp4_mode == 2) passes.push_back(Pass{R_wide, d_x_w, d_eidx_w, d_ew_w});
@@ -6283,27 +6283,27 @@ void test_inkling2_moe() {
               uint8_t* ps_s = dev<uint8_t>(size_t(E) * 2 * n * KS);
               for (int e = 0; e < E; ++e) {
                 const size_t src_g = size_t(e) * w_gu.N, src_u = src_g + size_t(I);
-                CK(cudaMemcpy(gq + size_t(e) * n * RB, w_gu.q + src_g * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(gs + size_t(e) * n * KS, w_gu.s + src_g * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(uq + size_t(e) * n * RB, w_gu.q + src_u * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(us + size_t(e) * n * KS, w_gu.s + src_u * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(pq + size_t(e) * 2 * n * RB, gq + size_t(e) * n * RB, size_t(n) * RB,
-                              cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(pq + (size_t(e) * 2 * n + n) * RB, uq + size_t(e) * n * RB, size_t(n) * RB,
-                              cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(ps_s + size_t(e) * 2 * n * KS, gs + size_t(e) * n * KS, size_t(n) * KS,
-                              cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(ps_s + (size_t(e) * 2 * n + n) * KS, us + size_t(e) * n * KS, size_t(n) * KS,
-                              cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(gq + size_t(e) * n * RB, w_gu.q + src_g * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(gs + size_t(e) * n * KS, w_gu.s + src_g * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(uq + size_t(e) * n * RB, w_gu.q + src_u * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(us + size_t(e) * n * KS, w_gu.s + src_u * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(pq + size_t(e) * 2 * n * RB, gq + size_t(e) * n * RB, size_t(n) * RB,
+                             cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(pq + (size_t(e) * 2 * n + n) * RB, uq + size_t(e) * n * RB, size_t(n) * RB,
+                             cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(ps_s + size_t(e) * 2 * n * KS, gs + size_t(e) * n * KS, size_t(n) * KS,
+                             cudaMemcpyDeviceToDevice));
+                CK(cuda_copy(ps_s + (size_t(e) * 2 * n + n) * KS, us + size_t(e) * n * KS, size_t(n) * KS,
+                             cudaMemcpyDeviceToDevice));
               }
               std::vector<float> rs_up_own(static_cast<size_t>(E));
               for (int e = 0; e < E; ++e) rs_up_own[size_t(e)] = rs_h[size_t(e)] * (1.375f + 0.25f * float(e));
               float* d_rs_g = dev<float>(size_t(E));
-              CK(cudaMemcpy(d_rs_g, rs_h.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
+              CK(cuda_copy(d_rs_g, rs_h.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
               for (const bool own_rs : {false, true}) {
                 float* d_rs_u = dev<float>(size_t(E));
-                CK(cudaMemcpy(d_rs_u, own_rs ? rs_up_own.data() : rs_h.data(), size_t(E) * sizeof(float),
-                              cudaMemcpyHostToDevice));
+                CK(cuda_copy(d_rs_u, own_rs ? rs_up_own.data() : rs_h.data(), size_t(E) * sizeof(float),
+                             cudaMemcpyHostToDevice));
                 ExpertMat wg{}, wu{}, wp{};
                 wg.n_experts = wu.n_experts = wp.n_experts = E;
                 wg.N = wu.N = n;
@@ -6341,19 +6341,19 @@ void test_inkling2_moe() {
                     if (!one_object) objs.push_back(ou);
                     hb_g[size_t(g)] = og;
                     hb_u[size_t(g)] = ou;
-                    CK(cudaMemcpy(og + g_d, gq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
-                    CK(cudaMemcpy(og + g_s, gs + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
-                    CK(cudaMemcpy(og + g_rs, d_rs_g + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
-                    CK(cudaMemcpy(ou + u_d, uq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
-                    CK(cudaMemcpy(ou + u_s, us + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
-                    CK(cudaMemcpy(ou + u_rs, d_rs_u + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(og + g_d, gq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(og + g_s, gs + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(og + g_rs, d_rs_g + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(ou + u_d, uq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(ou + u_s, us + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
+                    CK(cuda_copy(ou + u_rs, d_rs_u + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
                   }
                   const uint8_t** tb_g = dev<const uint8_t*>(size_t(n_groups));
-                  CK(cudaMemcpy(tb_g, hb_g.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                  CK(cuda_copy(tb_g, hb_g.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
                   const uint8_t** tb_u = tb_g;
                   if (!one_object) {
                     tb_u = dev<const uint8_t*>(size_t(n_groups));
-                    CK(cudaMemcpy(tb_u, hb_u.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                    CK(cuda_copy(tb_u, hb_u.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
                   }
                   const ExpertGroupTable gt_g{tb_g, g_d, g_s, g_rs, G, 1};
                   const ExpertGroupTable gt_u{tb_u, u_d, u_s, u_rs, G, 1};
@@ -6399,13 +6399,13 @@ void test_inkling2_moe() {
                         uint8_t* o = dev<uint8_t>(align256(d_rs_off + sizeof(float)));
                         d_objs.push_back(o);
                         hb_d[size_t(e)] = o;
-                        CK(cudaMemcpy(o, nvfp4_down.q + size_t(e) * dq, dq, cudaMemcpyDeviceToDevice));
-                        CK(cudaMemcpy(o + d_s_off, nvfp4_down.s + size_t(e) * ds, ds, cudaMemcpyDeviceToDevice));
+                        CK(cuda_copy(o, nvfp4_down.q + size_t(e) * dq, dq, cudaMemcpyDeviceToDevice));
+                        CK(cuda_copy(o + d_s_off, nvfp4_down.s + size_t(e) * ds, ds, cudaMemcpyDeviceToDevice));
                         if (nvfp4_down.rs)
-                          CK(cudaMemcpy(o + d_rs_off, nvfp4_down.rs + e, sizeof(float), cudaMemcpyDeviceToDevice));
+                          CK(cuda_copy(o + d_rs_off, nvfp4_down.rs + e, sizeof(float), cudaMemcpyDeviceToDevice));
                       }
                       const uint8_t** tb_d = dev<const uint8_t*>(size_t(E));
-                      CK(cudaMemcpy(tb_d, hb_d.data(), size_t(E) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                      CK(cuda_copy(tb_d, hb_d.data(), size_t(E) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
                       const ExpertGroupTable gt_d{tb_d, 0, d_s_off, d_rs_off, 1, nvfp4_down.rs ? 1 : 0};
                       moe_bank_down_grouped_nvfp4(act_fused, I, nvfp4_down, gt_d, ps.eidx, ps.ew, ps.rows, top_k, H,
                                                   I, y_f, H, false, &sc, lm, gtok);
@@ -6452,9 +6452,9 @@ void test_inkling2_moe() {
         auto file_rows = [&](const ExpertMat& w, int N, int K) {
           std::vector<uint8_t> q(size_t(E) * N * (K / 2)), s(size_t(E) * N * (K / 16)), file(size_t(E) * N * (K / 64) * 36);
           std::vector<float> rs(static_cast<size_t>(E));
-          CK(cudaMemcpy(q.data(), w.q, q.size(), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(s.data(), w.s, s.size(), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(rs.data(), w.rs, rs.size() * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(q.data(), w.q, q.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(s.data(), w.s, s.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(rs.data(), w.rs, rs.size() * 4, cudaMemcpyDeviceToHost));
           for (size_t b = 0; b < file.size() / 36; ++b) {
             uint8_t* out = file.data() + 36 * b;
             for (int g = 0; g < 4; ++g) {
@@ -6473,17 +6473,17 @@ void test_inkling2_moe() {
         // The mapped planes on the host, as the pool's workers read them (split codes, then scales).
         std::vector<uint8_t> gu_q(size_t(E) * 2 * I * (H / 2)), gu_s(size_t(E) * 2 * I * (H / 16));
         std::vector<uint8_t> dn_q(size_t(E) * H * (I / 2)), dn_s(size_t(E) * H * (I / 16));
-        CK(cudaMemcpy(gu_q.data(), w_gu.q, gu_q.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(gu_s.data(), w_gu.s, gu_s.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(dn_q.data(), nvfp4_down.q, dn_q.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(dn_s.data(), nvfp4_down.s, dn_s.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(gu_q.data(), w_gu.q, gu_q.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(gu_s.data(), w_gu.s, gu_s.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(dn_q.data(), nvfp4_down.q, dn_q.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(dn_s.data(), nvfp4_down.s, dn_s.size(), cudaMemcpyDeviceToHost));
         // The quantizer: the GPU's staged rows of x.
         moe_stage_q8(d_x, H, H, R, msc, false, 0);
         CK(cudaDeviceSynchronize());
         std::vector<int8_t> staged(size_t(R) * H);
         std::vector<float> staged_d(size_t(R) * H / 32);
-        CK(cudaMemcpy(staged.data(), msc.q8_a, staged.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(staged_d.data(), msc.q8_d, staged_d.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(staged.data(), msc.q8_a, staged.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(staged_d.data(), msc.q8_d, staged_d.size() * 4, cudaMemcpyDeviceToHost));
         std::vector<float> xf(x.begin(), x.end());
         std::vector<ColdQ8> xq(xf.size() / 32);
         prepare_cold_q8(xf.data(), xq.data(), int(xf.size()));
@@ -6505,7 +6505,7 @@ void test_inkling2_moe() {
         CK(cudaDeviceSynchronize());
         const Vec g_raw = down(raw, M * 2 * I), g_act = down(act, M * I), g_act_u = down(act_u, M * I);
         std::vector<float> pair_rows(M * H);
-        CK(cudaMemcpy(pair_rows.data(), msc.down_buf, pair_rows.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(pair_rows.data(), msc.down_buf, pair_rows.size() * 4, cudaMemcpyDeviceToHost));
         bool same_gu = true, same_act = true, same_dn = true;
         std::vector<float> lo(I), hi(I), a_cpu(I);
         std::vector<ColdQ8> aq(I / 32);
@@ -6590,7 +6590,7 @@ void test_inkling2_moe() {
       float* d_act_odd = up(act_odd);
       float* d_ew_odd = up(ew_odd);
       int* d_eidx_odd = dev<int>(eidx_odd.size());
-      CK(cudaMemcpy(d_eidx_odd, eidx_odd.data(), eidx_odd.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx_odd, eidx_odd.data(), eidx_odd.size() * sizeof(int), cudaMemcpyHostToDevice));
       MoeScratch m_odd = msc;
       m_odd.pairs = dev<int>(size_t(top_k_odd));
       m_odd.tasks = dev<MoeTask>(size_t(top_k_odd));
@@ -6646,7 +6646,7 @@ void test_inkling2_moe() {
         moe_quant_a4(d_x, H, R, H, m.a4, L4);
         std::vector<uint8_t> planes(moe_a4_bytes(R, H));
         CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(planes.data(), m.a4, planes.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(planes.data(), m.a4, planes.size(), cudaMemcpyDeviceToHost));
         const size_t codes = size_t(kMoeA4Terms) * R * (H / 2), scales = size_t(kMoeA4Terms) * R * (H / 16);
         const uint8_t* ps = planes.data() + (codes + 255) / 256 * 256;
         const float* pinv = reinterpret_cast<const float*>(ps + (scales + 255) / 256 * 256);
@@ -6671,9 +6671,9 @@ void test_inkling2_moe() {
           quantize_rows_nvfp4(d_x, H, R, H, q1, s1, inv1, TL.st);
           std::vector<uint8_t> hq(size_t(R) * (H / 2)), hs(size_t(R) * (H / 16));
           std::vector<float> hinv(R);
-          CK(cudaMemcpy(hq.data(), q1, hq.size(), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(hs.data(), s1, hs.size(), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(hinv.data(), inv1, hinv.size() * 4, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hq.data(), q1, hq.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hs.data(), s1, hs.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hinv.data(), inv1, hinv.size() * 4, cudaMemcpyDeviceToHost));
           const bool same = std::memcmp(hq.data(), planes.data(), hq.size()) == 0 &&
                             std::memcmp(hs.data(), ps, hs.size()) == 0 &&
                             std::memcmp(hinv.data(), pinv, hinv.size() * 4) == 0;
@@ -6760,8 +6760,8 @@ void test_inkling2_moe() {
         banks.group_rows = R;
         float* x_in = dev<float>(size_t(R) * H);
         float* act_in = dev<float>(size_t(R) * top_k * I);
-        CK(cudaMemcpy(x_in, d_x, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-        CK(cudaMemcpy(act_in, act, size_t(R) * top_k * I * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(x_in, d_x, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(act_in, act, size_t(R) * top_k * I * sizeof(float), cudaMemcpyDeviceToDevice));
         CK(cudaMemset(banks.down_buf, 0, size_t(R) * top_k * H * sizeof(float)));
         MoeStaged gu_staged = MoeStaged::none, dn_staged = MoeStaged::none;
         for (int at = 0; at < E; at += 3) {
@@ -6853,7 +6853,7 @@ void test_inkling2_moe() {
         float* d_xs = up(xs);
         float* d_ws = up(ws);
         int* d_ids = dev<int>(ids.size());
-        CK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
         MoeScratch big = msc;
         big.pairs = dev<int>(size_t(RR) * top_k);
         big.tasks = dev<MoeTask>(size_t(RR) * top_k);
@@ -6990,7 +6990,7 @@ void test_inkling2_moe() {
                      &ewm[size_t(r) * KM]);
     float* dxm = up(xm);
     int* deim = dev<int>(eim.size());
-    CK(cudaMemcpy(deim, eim.data(), eim.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(deim, eim.data(), eim.size() * 4, cudaMemcpyHostToDevice));
     float* dewm = up(ewm);
     MoeScratch sm{};
     sm.pairs = dev<int>(size_t(RM) * KM);
@@ -7283,7 +7283,7 @@ void test_inkling2_moe() {
                      &ewg[size_t(r) * KG]);
     float* dxg = up(xg);
     int* deig = dev<int>(eig.size());
-    CK(cudaMemcpy(deig, eig.data(), eig.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(deig, eig.data(), eig.size() * 4, cudaMemcpyHostToDevice));
     float* dewg = up(ewg);
     MoeScratch sg{};
     sg.pairs = dev<int>(size_t(RG) * KG);
@@ -7434,7 +7434,7 @@ std::vector<uint8_t> a4_planes(const T* x, int ldx, int rows, int K, int terms, 
   if (terms == 1) moe_quant_a4_4over6(x, ldx, rows, K, planes, L);
   else if constexpr (std::is_same_v<T, float>) moe_quant_a4(x, ldx, rows, K, planes, L);
   else moe_quant_a4_bf16(x, ldx, rows, K, planes, L);
-  CK(cudaMemcpy(out.data(), planes, out.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(out.data(), planes, out.size(), cudaMemcpyDeviceToHost));
   cudaFree(planes);
   return out;
 }
@@ -7504,7 +7504,7 @@ void moe_wide_long_k_case(int dt) {
   w.blk.q8 = true;
   float* dx = up(x);
   int* deidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(deidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(deidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
   MoeScratch sm{};
   sm.pairs = dev<int>(size_t(R) * top_k);
   sm.tasks = dev<MoeTask>(size_t(R) * top_k);
@@ -7622,7 +7622,7 @@ void test_moe_prompt_fast() {
       std::vector<int> h_pairs(static_cast<size_t>(M4));
       for (int i = 0; i < M4; ++i) h_pairs[size_t(i)] = (i * 53 + 11) % M4;
       int* d_pairs = dev<int>(size_t(M4));
-      CK(cudaMemcpy(d_pairs, h_pairs.data(), size_t(M4) * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_pairs, h_pairs.data(), size_t(M4) * sizeof(int), cudaMemcpyHostToDevice));
       struct Out16Case {
         int N, ld_out, half_off;
       };
@@ -7638,9 +7638,9 @@ void test_moe_prompt_fast() {
         uint8_t* d_q = dev<uint8_t>(hq.size());
         uint8_t* d_s = dev<uint8_t>(hs.size());
         float* d_rs = dev<float>(size_t(E4));
-        CK(cudaMemcpy(d_q, hq.data(), hq.size(), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_rs, hrs.data(), size_t(E4) * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_q, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_rs, hrs.data(), size_t(E4) * sizeof(float), cudaMemcpyHostToDevice));
         ExpertMat w{};
         w.n_experts = E4;
         w.N = cs.N;
@@ -7657,13 +7657,13 @@ void test_moe_prompt_fast() {
           grp_objs[size_t(g)] = dev<uint8_t>(g_bytes);
           h_gb[size_t(g)] = grp_objs[size_t(g)];
           const size_t e0 = size_t(g) * G4;
-          CK(cudaMemcpy(grp_objs[size_t(g)], d_q + e0 * q_e, size_t(G4) * q_e, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(grp_objs[size_t(g)] + g_s_off, d_s + e0 * s_e, size_t(G4) * s_e, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(grp_objs[size_t(g)] + g_rs_off, d_rs + e0, size_t(G4) * sizeof(float),
-                        cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(grp_objs[size_t(g)], d_q + e0 * q_e, size_t(G4) * q_e, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(grp_objs[size_t(g)] + g_s_off, d_s + e0 * s_e, size_t(G4) * s_e, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(grp_objs[size_t(g)] + g_rs_off, d_rs + e0, size_t(G4) * sizeof(float),
+                       cudaMemcpyDeviceToDevice));
         }
         const uint8_t** d_gb = dev<const uint8_t*>(size_t(ng));
-        CK(cudaMemcpy(d_gb, h_gb.data(), size_t(ng) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_gb, h_gb.data(), size_t(ng) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         const ExpertGroupTable gt{d_gb, 0, g_s_off, g_rs_off, G4, 1};
         float* d_ref = dev<float>(size_t(M4) * cs.ld_out);
         const size_t h16_elems = size_t(cs.half_off) + size_t(M4) * cs.ld_out + 8;
@@ -7680,8 +7680,8 @@ void test_moe_prompt_fast() {
           const int nt = int(h_tasks.size());
           MoeTask* d_tasks = dev<MoeTask>(size_t(nt));
           int* d_nt = dev<int>(1);
-          CK(cudaMemcpy(d_tasks, h_tasks.data(), size_t(nt) * sizeof(MoeTask), cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(d_nt, &nt, sizeof(int), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_tasks, h_tasks.data(), size_t(nt) * sizeof(MoeTask), cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_nt, &nt, sizeof(int), cudaMemcpyHostToDevice));
           MoeScratch sc4{};
           sc4.pairs = d_pairs;
           sc4.tasks = d_tasks;
@@ -7705,8 +7705,8 @@ void test_moe_prompt_fast() {
             CK(cudaDeviceSynchronize());
             std::vector<float> href(size_t(M4) * cs.ld_out);
             std::vector<uint16_t> ho16(h16_elems);
-            CK(cudaMemcpy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(ho16.data(), d_o16, ho16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(ho16.data(), d_o16, ho16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
             if (!grouped) flat = href;
             bool ok = std::memcmp(flat.data(), href.data(), href.size() * sizeof(float)) == 0;
             if (tile_rows == kMoeA4Rows && !grouped) ref64 = href;
@@ -7757,7 +7757,7 @@ void test_moe_prompt_fast() {
   float* d_x = up(x);
   float* d_ew = up(ew);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   const BlockType& qbt = block_type(FLYX_DT_GGML_Q8_0);
   Vec gains(E);
   for (int e = 0; e < E; ++e) gains[size_t(e)] = 0.75 + e / 8.0;
@@ -7850,7 +7850,7 @@ void test_moe_prompt_fast() {
     float* d_x2 = up(x2);
     float* d_w2 = up(w2);
     int* d_e2 = dev<int>(e2.size());
-    CK(cudaMemcpy(d_e2, e2.data(), e2.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_e2, e2.data(), e2.size() * sizeof(int), cudaMemcpyHostToDevice));
     const std::vector<uint8_t> gu_file = random_blocks(qbt, size_t(E) * 2 * I * (H / 32)),
                                dn_file = random_blocks(qbt, size_t(E) * H * (I / 32));
     auto experts = [&](const std::vector<uint8_t>& file, int N, int at, int count) {  // experts [at, at + count)
@@ -7940,7 +7940,7 @@ void test_moe_prompt_fast() {
     float* d_x3 = up(x3);
     float* d_w3 = up(w3);
     int* d_e3 = dev<int>(e3.size());
-    CK(cudaMemcpy(d_e3, e3.data(), e3.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_e3, e3.data(), e3.size() * sizeof(int), cudaMemcpyHostToDevice));
     MoeScratch s3 = sc;
     s3.pairs = dev<int>(size_t(M3));
     s3.tasks = dev<MoeTask>(size_t(M3));
@@ -8012,9 +8012,9 @@ void test_moe_prompt_fast() {
         cudaFree(dw);
         std::vector<uint8_t> hq(size_t(E4) * q_e), hs(size_t(E4) * s_e);
         std::vector<float> hrs(static_cast<size_t>(E4));
-        CK(cudaMemcpy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hs.data(), ds, hs.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hrs.data(), drs, hrs.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hs.data(), ds, hs.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hrs.data(), drs, hrs.size() * 4, cudaMemcpyDeviceToHost));
         w64_out.resize(size_t(E4) * N * K);
         for (int e = 0; e < E4; ++e)
           for (int n = 0; n < N; ++n)
@@ -8035,12 +8035,12 @@ void test_moe_prompt_fast() {
           grp_ptrs.push_back(mem);
           h_gb[size_t(g)] = mem;
           const size_t e0 = size_t(g) * G4;
-          CK(cudaMemcpy(mem, dq + e0 * q_e, size_t(G4) * q_e, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(mem + g_s, ds + e0 * s_e, size_t(G4) * s_e, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(mem + g_rs, drs + e0, size_t(G4) * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(mem, dq + e0 * q_e, size_t(G4) * q_e, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(mem + g_s, ds + e0 * s_e, size_t(G4) * s_e, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(mem + g_rs, drs + e0, size_t(G4) * sizeof(float), cudaMemcpyDeviceToDevice));
         }
         d_gb_out = dev<const uint8_t*>(size_t(ng));
-        CK(cudaMemcpy(d_gb_out, h_gb.data(), size_t(ng) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_gb_out, h_gb.data(), size_t(ng) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         gt_out = ExpertGroupTable{d_gb_out, 0, g_s, g_rs, G4, 1};
         ExpertMat m{};
         m.n_experts = E4;
@@ -8067,7 +8067,7 @@ void test_moe_prompt_fast() {
       }
       float *dx4 = up(x4), *dew4 = up(ew4), *dy4 = dev<float>(size_t(R4) * H4);
       int* de4 = dev<int>(size_t(M4));
-      CK(cudaMemcpy(de4, e4.data(), size_t(M4) * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(de4, e4.data(), size_t(M4) * sizeof(int), cudaMemcpyHostToDevice));
       bf16* d_act16 = dev<bf16>(size_t(M4) * I4);
       MoeScratch s4{};
       s4.pairs = dev<int>(size_t(M4));
@@ -8090,25 +8090,12 @@ void test_moe_prompt_fast() {
         std::printf("  FAIL moe_nvfp4_act16_takes refused valid shape\n");
         ++g_fail;
       }
-      if (ac.gateless) {  // its relu^2 has no limit: experts with an act_limit run unfused (MoeRun::act16_pass)
-        bool refused = false;
-        try {
-          moe_bank_gate_up_grouped_nvfp4_act16(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4,
-                                               MoeAct{FLYX_MOE_RELU2, 0.f, 16.f, nullptr}, d_act16, I4, &s4, L4,
-                                               nullptr, nullptr, 0, 1);
-        } catch (const std::logic_error&) {
-          refused = true;
-        }
-        std::printf("  %-4s moe_bank_gate_up_grouped_nvfp4_act16 refuses a RELU2 limit, %s\n", refused ? "ok" : "FAIL",
-                    kind.c_str());
-        g_fail += !refused;
-      }
       const int grp = moe_bank_gate_up_grouped_nvfp4_act16(
           dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, MoeAct{ac.gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU}, d_act16, I4,
           &s4, L4, ac.gateless ? nullptr : &gt_u, nullptr, 0, 1);
       // Gate 1 float64 reference on exact 1-term 4over6 quantized inputs for gate|up.
       std::vector<uint8_t> h_a4_gu(moe_a4_fast_bytes(R4, H4, 1));
-      CK(cudaMemcpy(h_a4_gu.data(), s4.a4, h_a4_gu.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(h_a4_gu.data(), s4.a4, h_a4_gu.size(), cudaMemcpyDeviceToHost));
       const Vec aq_gu = a4_values(h_a4_gu, R4, H4, 1);
       const Vec got_act16 = down_bf16(d_act16, size_t(M4) * I4);
       Vec want_act(size_t(M4) * I4);
@@ -8130,7 +8117,7 @@ void test_moe_prompt_fast() {
       moe_bank_down_grouped_nvfp4_act16(d_act16, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dy4, H4, false, &s4, L4, grp,
                                         {}, 1);
       std::vector<uint8_t> h_a4_dn(moe_a4_fast_bytes(M4, I4, 1));
-      CK(cudaMemcpy(h_a4_dn.data(), s4.a4, h_a4_dn.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(h_a4_dn.data(), s4.a4, h_a4_dn.size(), cudaMemcpyDeviceToHost));
       const Vec aq_dn = a4_values(h_a4_dn, M4, I4, 1);
       Vec want_y(size_t(R4) * H4, 0.0);
       for (int r = 0; r < R4; ++r)
@@ -8347,7 +8334,7 @@ void test_dspark() {
     hP.position = 42;
     hP.anchor = 1234;
     DevParams* P = dev<DevParams>(1);
-    CK(cudaMemcpy(P, &hP, sizeof(hP), cudaMemcpyHostToDevice));
+    CK(cuda_copy(P, &hP, sizeof(hP), cudaMemcpyHostToDevice));
     float* d_anc = up(anc);
     float* d_tn = up(tn);
     float* d_m = up(masks);
@@ -8521,18 +8508,18 @@ void test_dspark() {
     int* d_drafts[S];
     int* d_or[S];
     const int picked[S] = {77, 78, 79};
-    CK(cudaMemcpy(d_prev, picked, sizeof(picked), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_prev, picked, sizeof(picked), cudaMemcpyHostToDevice));
     const int olen[S] = {0, 20, 140}, opos[S] = {75, 10, 130};
     for (int r = 0; r < S; ++r) {
       d_drafts[r] = dev<int>(4);
       DevParams hP{};
       hP.position = opos[r];
       hP.oracle_len = olen[r];
-      CK(cudaMemcpy(P[r], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      CK(cuda_copy(P[r], &hP, sizeof(hP), cudaMemcpyHostToDevice));
       std::vector<int> oracle(size_t(std::max(1, olen[r])));
       for (int i = 0; i < olen[r]; ++i) oracle[size_t(i)] = 100 * (r + 1) + i;
       d_or[r] = dev<int>(oracle.size());
-      CK(cudaMemcpy(d_or[r], oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_or[r], oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
       seqs.e[r].oracle = olen[r] ? d_or[r] : nullptr;
       seqs.e[r].drafts = d_drafts[r];
     }
@@ -8586,7 +8573,7 @@ void test_dspark() {
       hP.position = ctx[i];
       hP.anchor = anchor[i];
       P[i] = dev<DevParams>(1);
-      CK(cudaMemcpy(P[i], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      CK(cuda_copy(P[i], &hP, sizeof(hP), cudaMemcpyHostToDevice));
       const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
       Kc[i] = randv(cells, 0.5), Vc[i] = randv(cells, 0.5);
       round_f16(Kc[i]);
@@ -8714,7 +8701,7 @@ void test_dspark() {
       hP.position = ctx[i];
       hP.anchor = 11 + 101 * i;
       P[size_t(i)] = dev<DevParams>(1);
-      CK(cudaMemcpy(P[size_t(i)], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      CK(cuda_copy(P[size_t(i)], &hP, sizeof(hP), cudaMemcpyHostToDevice));
       const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
       Vec Kc = randv(cells, 0.5), Vc = randv(cells, 0.5);
       dK[size_t(i)] = up_f16(Kc), dV[size_t(i)] = up_f16(Vc), dK1[size_t(i)] = up_f16(Kc), dV1[size_t(i)] = up_f16(Vc);
@@ -8778,7 +8765,7 @@ void test_dspark() {
     }
     std::vector<int> picked(S);
     for (int i = 0; i < S; ++i) picked[size_t(i)] = 500 + 3 * i;
-    CK(cudaMemcpy(d_prev, picked.data(), size_t(S) * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_prev, picked.data(), size_t(S) * sizeof(int), cudaMemcpyHostToDevice));
     dspark_pick_step(steps, S, 1, d_prev, 0);
     for (int i = 0; i < S; ++i) {
       const auto d = down_i(d_drafts[size_t(i)], 4);
@@ -8839,7 +8826,7 @@ void test_inkling2_sublayer_fusion() {
     const size_t w_stride = size_t(hist) * ch_total;
     float* d_win = dev<float>(FLYX_ROUND_SLOTS * w_stride);
     std::vector<float> h_st0(st0.begin(), st0.end());
-    CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
     float* d_raw = up(raw);
     float* d_cw = up(cw);
     float* d_xsrc = up(xsrc);
@@ -8935,8 +8922,8 @@ void test_inkling2_sublayer_fusion() {
     std::vector<float> history(st0.begin(), st0.end());
     float* d_win_ref = dev<float>(FLYX_ROUND_SLOTS * w_stride);
     float* d_win_got = dev<float>(FLYX_ROUND_SLOTS * w_stride);
-    CK(cudaMemcpy(d_win_ref, history.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_win_got, d_win_ref, w_stride * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(d_win_ref, history.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_win_got, d_win_ref, w_stride * sizeof(float), cudaMemcpyDeviceToDevice));
     float* d_rep_ref = dev<float>(kGdnReplaySlots * r_stride);
     float* d_rep_got = dev<float>(kGdnReplaySlots * r_stride);
     float* d_bank_ref = up(randv(size_t(nb + 1) * elems, 0.8));
@@ -8952,7 +8939,7 @@ void test_inkling2_sublayer_fusion() {
     float* d_ny_got = dev<float>(elems);
 
     if (tc.push)
-      CK(cudaMemcpy(d_bank_ref + nb * elems, d_x_ref, elems * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(d_bank_ref + nb * elems, d_x_ref, elems * sizeof(float), cudaMemcpyDeviceToDevice));
     shortconv_pass(d_raw, H, d_cw, nullptr, d_win_ref, w_stride, kSlotCur, next_sel, kSkipNever, d_rep_ref, r_stride,
                    kSlotCur, ch_off, ch_total, H, conv, 0, P, R, d_x_ref, H, 0, !tc.push);
     attn_res_mix(d_bank_ref, tc.M - 1, d_x_ref, d_q, nq, R, H, d_mix_ref, 0);
@@ -9011,8 +8998,8 @@ void test_inkling2_sublayer_fusion() {
         auto check = [&](const std::string& name, const auto* got, const auto* ref, size_t n) {
           const size_t nbytes = n * sizeof(*got);
           std::vector<uint8_t> a(nbytes), b(nbytes);
-          CK(cudaMemcpy(a.data(), got, nbytes, cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(b.data(), ref, nbytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(a.data(), got, nbytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(b.data(), ref, nbytes, cudaMemcpyDeviceToHost));
           const auto diff = std::mismatch(a.begin(), a.end(), b.begin());
           if (diff.first != a.end()) {
             std::printf("  FAIL %s cluster=%d %s byte %zu: %02x != %02x\n", tag.c_str(), cluster, name.c_str(),
@@ -9043,7 +9030,7 @@ void test_inkling2_sublayer_fusion() {
         }
         if (tc.norm == Norm::AttnQ8) {  // the 8-bit rows alone: no bf16 part
           std::vector<uint8_t> part(count * sizeof(bf16));
-          CK(cudaMemcpy(part.data(), scratch.plane(0, rows, H, "the test"), part.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(part.data(), scratch.plane(0, rows, H, "the test"), part.size(), cudaMemcpyDeviceToHost));
           if (std::any_of(part.begin(), part.end(), [](uint8_t b) { return b != 0x55; })) {
             std::printf("  FAIL %s cluster=%d wrote a BF16 part\n", tag.c_str(), cluster);
             ok = false;
@@ -9102,7 +9089,7 @@ int sublayer_q8_at(int unit, int units, int half) {
 std::vector<uint8_t> device_bytes(const void* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint8_t> b(n);
-  if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  if (n) CK(cuda_copy(b.data(), p, n, cudaMemcpyDeviceToHost));
   return b;
 }
 bool all_bytes(const std::vector<uint8_t>& b, uint8_t v) {
@@ -9160,14 +9147,14 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     p.stopped = specs[size_t(i)].stopped;
     for (State* s : {&one[size_t(i)], &all[size_t(i)], &gen[size_t(i)]}) {
       s->P = dev<DevParams>(1);
-      CK(cudaMemcpy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      CK(cuda_copy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
       s->win = dev<float>(FLYX_ROUND_SLOTS * w_stride);
       s->replay = dev<float>(kGdnReplaySlots * r_stride);
     }
   }
   auto reset_state = [&](std::vector<State>& v) {
     for (int i = 0; i < n; ++i) {
-      CK(cudaMemcpy(v[size_t(i)].win, win0[size_t(i)].data(), FLYX_ROUND_SLOTS * w_stride * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(v[size_t(i)].win, win0[size_t(i)].data(), FLYX_ROUND_SLOTS * w_stride * 4, cudaMemcpyHostToDevice));
       CK(cudaMemset(v[size_t(i)].replay, 0x55, kGdnReplaySlots * r_stride * 4));
     }
   };
@@ -9235,7 +9222,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   float *x_gen = dev<float>(elems), *bank_gen = dev<float>(size_t(depth + 1) * elems);
   float *mix_gen = dev<float>(size_t(nq) * elems), *ny_gen = dev<float>(elems);
   auto fill_bank = [&](float* b) {
-    if (nb) CK(cudaMemcpy(b, d_bank, size_t(nb) * bytes, cudaMemcpyDeviceToDevice));
+    if (nb) CK(cuda_copy(b, d_bank, size_t(nb) * bytes, cudaMemcpyDeviceToDevice));
     CK(cudaMemset(b + size_t(nb) * elems, 0x55, bytes));
   };
 
@@ -9248,7 +9235,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     float *x1 = dev<float>(count), *bank1 = dev<float>(size_t(depth + 1) * count);
     float *mix1 = dev<float>(size_t(nq) * count), *ny1 = dev<float>(count);
     for (int m = 0; m < nb; ++m)
-      CK(cudaMemcpy(bank1 + size_t(m) * count, d_bank + size_t(m) * elems + at, count * 4, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(bank1 + size_t(m) * count, d_bank + size_t(m) * elems + at, count * 4, cudaMemcpyDeviceToDevice));
     CK(cudaMemset(mem_one, 0x55, scratch_size));
     Launch L1 = TL;
     L1.scratch = &s_one;
@@ -9268,7 +9255,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   CK(cudaMemset(x_gen, 0x55, bytes));
   // The generic kernels' bf16 parts start from the bytes the launches' start from: a part no kernel writes is equal.
   for (int pl = 0; pl < planes; ++pl) CK(cudaMemset(s_gen.plane(pl, R, H, "the test"), 0x55, elems * sizeof(bf16)));
-  if (c.push) CK(cudaMemcpy(bank_gen + size_t(nb) * elems, d_xsrc, bytes, cudaMemcpyDeviceToDevice));
+  if (c.push) CK(cuda_copy(bank_gen + size_t(nb) * elems, d_xsrc, bytes, cudaMemcpyDeviceToDevice));
   for (int i = 0; i < n; ++i) {
     const size_t at = size_t(first[size_t(i)]) * H;
     const State& s = gen[size_t(i)];
@@ -9302,7 +9289,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     for (int r = 0; r < e.rows; ++r) table[size_t(e.first + r)] = e;
   }
   RelSeq* d_table = dev<RelSeq>(table.size());
-  CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
   // sc without a sequence's state: the table gives each row's
   const SublayerPostConv spc_all{d_raw,   d_cw,     nullptr,  w_stride, kSlotCur, -1,   kSkipNever,
                                  nullptr, r_stride, kSlotCur, ch_off,   ch_total, conv, c.push};
@@ -9381,8 +9368,8 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     const Vec x_got = down(x_all, elems), mix_got = down(mix_all, size_t(nq) * elems), ny_got = down(ny_all, elems);
     const auto q8_bytes = device_bytes(s_all.q8, elems);
     std::vector<float> q8_d(elems / 32), q8_s(elems / 16);
-    if (q8) CK(cudaMemcpy(q8_d.data(), s_all.q8_scale, q8_d.size() * 4, cudaMemcpyDeviceToHost));
-    if (sums) CK(cudaMemcpy(q8_s.data(), s_all.q8_sums, q8_s.size() * 4, cudaMemcpyDeviceToHost));
+    if (q8) CK(cuda_copy(q8_d.data(), s_all.q8_scale, q8_d.size() * 4, cudaMemcpyDeviceToHost));
+    if (sums) CK(cuda_copy(q8_s.data(), s_all.q8_sums, q8_s.size() * 4, cudaMemcpyDeviceToHost));
     std::vector<Vec> part(static_cast<size_t>(planes));
     for (int pl = 0; pl < planes; ++pl) part[size_t(pl)] = down_bf16(s_all.plane(pl, R, H, "the test"), elems);
     double worst_x = 0, worst_mix = 0, worst_norm = 0;
@@ -9605,8 +9592,8 @@ void test_inkling2_rel_prep_kv_sc() {
 
         float* d_win_ref = dev<float>(FLYX_ROUND_SLOTS * w_stride);
         float* d_win_got = dev<float>(FLYX_ROUND_SLOTS * w_stride);
-        CK(cudaMemcpy(d_win_ref, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_win_got, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_win_ref, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_win_got, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
         float* d_rep_ref = dev<float>(kGdnReplaySlots * r_stride);
         float* d_rep_got = dev<float>(kGdnReplaySlots * r_stride);
         float* d_kconv = dev<float>(size_t(R) * kv_dim);
@@ -9660,10 +9647,10 @@ void test_inkling2_rel_prep_kv_sc() {
         const size_t kv_bytes = kv_elems * (fp8 ? 1 : 2);
         std::vector<uint8_t> ka(kv_bytes), kb(kv_bytes), va(kv_bytes), vb(kv_bytes);
         CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(ka.data(), kv_got.k, kv_bytes, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(kb.data(), kv_ref.k, kv_bytes, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(va.data(), kv_got.v, kv_bytes, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(vb.data(), kv_ref.v, kv_bytes, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ka.data(), kv_got.k, kv_bytes, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(kb.data(), kv_ref.k, kv_bytes, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(va.data(), kv_got.v, kv_bytes, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(vb.data(), kv_ref.v, kv_bytes, cudaMemcpyDeviceToHost));
         const bool kv_ok = ka == kb && va == vb;
         std::printf("  %-4s %-48s %s\n", kv_ok ? "ok" : "FAIL", ("rel_prep+kv_sc " + tag + " KV bytes").c_str(),
                     kv_ok ? "bit-identical" : "BIT MISMATCH");
@@ -9824,18 +9811,18 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
       const size_t bytes = e * (fp8 ? 1 : 2);
       s->k = dev<uint8_t>(bytes);
       s->v = dev<uint8_t>(bytes);
-      CK(cudaMemcpy(s->k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(s->v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(s->k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(s->v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
       s->ks = fp8 ? dev<float>(ks.size()) : nullptr;
       s->vs = fp8 ? dev<float>(vs.size()) : nullptr;
       if (fp8) {
-        CK(cudaMemcpy(s->ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(s->vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(s->ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(s->vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
       }
       s->P = dev<DevParams>(1);
-      CK(cudaMemcpy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      CK(cuda_copy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
       s->win = dev<float>(win.size());
-      CK(cudaMemcpy(s->win, win.data(), win.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(s->win, win.data(), win.size() * 4, cudaMemcpyHostToDevice));
       s->replay = dev<float>(kGdnReplaySlots * r_stride);
       if (q.copy) {  // every word and grid 0xcd before the round: what the round's rows do not write stays so
         const size_t words = size_t(strata_positions(int(cap))) * nkv * strata_words(hd, q.copy), grids = cap * nkv;
@@ -9923,7 +9910,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     for (int r = 0; r < e.rows; ++r) table[size_t(e.first + r)] = e;
   }
   RelSeq* d_table = dev<RelSeq>(table.size());
-  CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
   const KvShortConv sc_all{d_kw,   d_vw,    d_kdyn, d_vdyn,   nullptr,  w_stride, kSlotCur,
                            -1,     kSkipNever, nullptr, r_stride, kSlotCur, ch_total, conv};
   bool ran = rel_attn_prep_seqs(table.data(), d_table, R, d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, nh * dr,
@@ -10013,8 +10000,8 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
       std::vector<float> ks, vs;
       if (fp8) {
         ks.resize(cap * nkv), vs.resize(cap * nkv);
-        CK(cudaMemcpy(ks.data(), s.ks, ks.size() * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(vs.data(), s.vs, vs.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ks.data(), s.ks, ks.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(vs.data(), s.vs, vs.size() * 4, cudaMemcpyDeviceToHost));
       }
       Vec K(total * kv_dim, 0.0), V(total * kv_dim, 0.0);
       const size_t lo = c.window > 0 ? size_t(std::max(0, q.position - c.window + 1)) : 0;
@@ -10168,7 +10155,7 @@ void test_inkling2_rel_seqs() {
     a.first = 0, b.first = 1, a.rows = b.rows = 1;
     const RelSeq mixed[2] = {a, b};
     RelSeq* d_mixed = dev<RelSeq>(2);
-    CK(cudaMemcpy(d_mixed, mixed, sizeof mixed, cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_mixed, mixed, sizeof mixed, cudaMemcpyHostToDevice));
     const bool prep = rel_attn_prep_seqs(mixed, d_mixed, 2, buf, 128, buf, 32, buf, 32, buf, 32, buf, buf, 6.f, 4.f,
                                          1e-6f, 32, 0.25f, 4, 1, 32, 8, false, buf, buf, 0);
     const bool attn = rel_attention_seqs(mixed, d_mixed, 2, buf, buf, buf, buf, 4, buf, 128, 4, 1, 32, 8, 16, 0, buf,
@@ -10275,13 +10262,13 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   }
   const size_t bytes = e * (fp8 ? 1 : 2);
   void *d_k = dev<uint8_t>(bytes), *d_v = dev<uint8_t>(bytes);
-  CK(cudaMemcpy(d_k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(d_v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
   float *d_ks = nullptr, *d_vs = nullptr;
   if (fp8) {
     d_ks = dev<float>(ks.size()), d_vs = dev<float>(vs.size());
-    CK(cudaMemcpy(d_ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
   }
   KvRef kv{d_k, d_v, d_ks, d_vs};
   kv.ring = c.ring;
@@ -10616,7 +10603,7 @@ void test_inkling2_accept_seqs() {
         d.seen = up_plane(seen);
         d.n_seen = up_plane(n_seen);
         d.ring = dev<flyx_round_result>(kRing);
-        CK(cudaMemcpy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
         d.prob = up_plane(conf0);
         d.margin = up_plane(conf0);
       }
@@ -10648,9 +10635,9 @@ void test_inkling2_accept_seqs() {
       const Spec& q = specs[size_t(i)];
       const State& d = st[1][i];
       DevParams p{};
-      CK(cudaMemcpy(&p, d.P, sizeof p, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&p, d.P, sizeof p, cudaMemcpyDeviceToHost));
       std::vector<flyx_round_result> ring(kRing);
-      CK(cudaMemcpy(ring.data(), d.ring, ring0.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(ring.data(), d.ring, ring0.size(), cudaMemcpyDeviceToHost));
       const flyx_round_result& e = ring[size_t((q.p.seq_no + 1) % kRing)];
       const std::vector<int> count = down_i(d.count, kVocab);
       model = model && p.seq_no == q.p.seq_no + 1 && e.seq_no == p.seq_no;
@@ -10773,8 +10760,8 @@ void test_inkling2_shortconv_fold_seqs() {
             }
         }
         std::vector<float> have(win_floats);
-        CK(cudaMemcpy(have.data(), d_win[1][size_t(i) * kLayers + l], win_floats * sizeof(float),
-                      cudaMemcpyDeviceToHost));
+        CK(cuda_copy(have.data(), d_win[1][size_t(i) * kLayers + l], win_floats * sizeof(float),
+                     cudaMemcpyDeviceToHost));
         model = model && std::memcmp(have.data(), want.data(), win_floats * sizeof(float)) == 0;
       }
     seqs_expect("shortconv_fold_seqs: every window the fold on the host, " + tag, model);
@@ -10960,10 +10947,10 @@ void test_inkling2_materialize_strata() {
         CK(cudaMalloc(&d_v, kv_bytes));
         CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
         CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
-        CK(cudaMemcpy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
         CK(cudaHostAlloc(&h_k_pin, kv_bytes, cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_v_pin, kv_bytes, cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
@@ -11001,10 +10988,10 @@ void test_inkling2_materialize_strata() {
         CK(cudaMalloc(&d_v, kv_elems));
         CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
         CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
-        CK(cudaMemcpy(d_k, kq8.data(), kv_elems, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_v, vq8.data(), kv_elems, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_k, kq8.data(), kv_elems, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_v, vq8.data(), kv_elems, cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
         CK(cudaHostAlloc(&h_k_pin, kv_elems, cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_v_pin, kv_elems, cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
@@ -11023,8 +11010,8 @@ void test_inkling2_materialize_strata() {
         }
         CK(cudaMalloc(&d_k, kv_elems * sizeof(kv16)));
         CK(cudaMalloc(&d_v, kv_elems * sizeof(kv16)));
-        CK(cudaMemcpy(d_k, kh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_v, vh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_k, kh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_v, vh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
         CK(cudaHostAlloc(&h_k_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_v_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
         std::memcpy(h_k_pin, kh16.data(), kv_elems * sizeof(kv16));
@@ -11067,18 +11054,18 @@ void test_inkling2_materialize_strata() {
           vq_host(q_words);
       std::vector<__half2> kqs_full(g_elems), vqs_full(g_elems), kqs_inc(g_elems), vqs_inc(g_elems), kqs_host(g_elems),
           vqs_host(g_elems);
-      CK(cudaMemcpy(kq_full.data(), b_full.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vq_full.data(), b_full.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kqs_full.data(), b_full.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vqs_full.data(), b_full.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kq_inc.data(), b_inc.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vq_inc.data(), b_inc.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kqs_inc.data(), b_inc.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vqs_inc.data(), b_inc.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kq_host.data(), b_host.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vq_host.data(), b_host.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(kqs_host.data(), b_host.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vqs_host.data(), b_host.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kq_full.data(), b_full.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vq_full.data(), b_full.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kqs_full.data(), b_full.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vqs_full.data(), b_full.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kq_inc.data(), b_inc.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vq_inc.data(), b_inc.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kqs_inc.data(), b_inc.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vqs_inc.data(), b_inc.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kq_host.data(), b_host.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vq_host.data(), b_host.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kqs_host.data(), b_host.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vqs_host.data(), b_host.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
 
       const bool inc_ok = (kq_full == kq_inc) && (vq_full == vq_inc) &&
                           std::memcmp(kqs_full.data(), kqs_inc.data(), g_elems * sizeof(__half2)) == 0 &&

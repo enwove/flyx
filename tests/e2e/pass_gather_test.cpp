@@ -10,7 +10,7 @@
 // wherever a layer's passes can copy (paged_pass_gather_layer, the report's ring of the last sequence built), also
 // where the decode layout keeps every expert on the device, for a prompt's layout may move them off it; none for
 // experts no pass copies (gate and up apart, NVFP4, biased).  The planner is told the same at load
-// (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER, ABI 142): the layers whose passes copy, and the rate at which the others'
+// (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER): the layers whose passes copy, and the rate at which the others'
 // passes read their experts in place, measured where one runs the prompt MMQ kernel (gate and up apart; every layer
 // with pass_gather=0).
 //   pass_gather_test <qwen4exp dir> <gguf assets dir> <nemochonk dir>

@@ -300,12 +300,6 @@ void PagedRuntime::replace_fixed_holds(int tid, const std::vector<StepPiece>& pi
   add_resident_bytes_index(pieces);
 }
 
-std::vector<StepPiece> PagedRuntime::resident_pieces() const {
-  std::vector<StepPiece> out = fixed_resident_holds_;
-  out.insert(out.end(), pool_resident_holds_.begin(), pool_resident_holds_.end());
-  return out;
-}
-
 void PagedRuntime::probe_vmm_cost() {
   const size_t gran = dev_pool_.granule();
   const int dev = dev_pool_.device();

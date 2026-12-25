@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A wide residual's static read and write (ops/hc/ref.h, ABI 142 FLYX_HC_READ and FLYX_HC_WRITE): a READ and a WRITE
+// A wide residual's static read and write (ops/hc/ref.h, FLYX_HC_READ and FLYX_HC_WRITE): a READ and a WRITE
 // of three streams of four computed by hand; a READ without a norm is the weighted sum of the streams in stream order,
 // with one the RMS norm of that sum (ops/norm/ref.h), and of the weights of one stream alone that stream (the streams
 // stream-major); a WRITE of weights 0 and retention 1 leaves the streams as they were, and one of other values is

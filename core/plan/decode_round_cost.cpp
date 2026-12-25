@@ -85,7 +85,7 @@ double add_routed_group(RoutedReads& rr, const DecodeRoundModel& model, const Ro
     *cold = true;
   } else if (keep == Keep::host_read && wp && pageable_host_read(*wp, id)) {
     // A pageable group is copied whole once per call it is hit, then read from HBM with the hot ones.
-    const double hit = 1.0 - std::pow(1.0 - sh, double(rows) * double(top_k));
+    const double hit = group_touch_probability(sh, top_k, rows);
     const double copy_ms = model.speeds->pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
     rr.staged_ms += hit * (copy_ms + kExpertPageableLaunchMs);
     rr.hot_b += distinct;
@@ -293,9 +293,9 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       extra_ms += add;
     }
     if (rr.pinned_b > 0.0) {
-      const double experts = w.moe_expert_bytes_one > 0.0 ? rr.pinned_b / w.moe_expert_bytes_one : 1.0;
-      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0, experts,
-                                                  /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
+      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0,
+                                                  rr.pinned_experts, /*row_handoff_bytes=*/0,
+                                                  /*allow_cpu_compute=*/false);
       const double add = std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
       step_ms += add;
       extra_ms += add;
@@ -347,18 +347,8 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
   }
   const RoutedShares shares(model);
   for (const auto& [layer, uses] : own) {
-    int top_k = tree_routed_top_k(model.tree, layer);
-    if (top_k <= 0) {  // the top_k whose touch at the step's rows is what the round's in-place reads state
-      double full = 0.0, read = 0.0;
-      for (const interfaces::StepUse* u : uses) {
-        full += double(u->bytes);
-        read += double(u->read_in_place_bytes > 0 ? u->read_in_place_bytes : u->bytes);
-      }
-      const int experts = std::max(shares.total(layer), 1);
-      const double touched = full > 0.0 ? std::clamp(read / full, 0.0, 1.0) : 1.0;
-      const double per_row = 1.0 - std::pow(1.0 - touched, 1.0 / double(step_rows));
-      top_k = std::clamp(int(std::llround(double(experts) * per_row)), 1, experts);
-    }
+    const int top_k = tree_routed_top_k(model.tree, layer);
+    if (top_k <= 0) continue;  // no MoE node states the layer's routes
     RoutedReads rr;
     for (const interfaces::StepUse* u : uses) {
       const ResourceObject& o = m.objects[size_t(u->object)];

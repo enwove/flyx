@@ -28,10 +28,13 @@ class DecoderTreeModel : public Model {
 
  protected:
   // The tree's blocks (DecoderTreeSpec): layer i's mixer and FFN (ffns[i] -1: none), and where the model has them,
-  // the blocks each layer runs beside those (layer_extras: empty, or one list a layer) and the head's (head_extras).
+  // the blocks each layer runs beside those (layer_extras: empty, or one list a layer: the blocks before and after its
+  // mixer, then before and after its FFN where it has one) and the head's (head_extras, run before it); `stem`: blocks
+  // the programs run after the embedding, which hold no weights.
   void init_decoder_tree(std::string name, int embed_block, int head_block, std::vector<int> mixers,
                          std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true,
-                         std::vector<std::vector<int>> layer_extras = {}, std::vector<int> head_extras = {}) {
+                         std::vector<std::vector<int>> layer_extras = {}, std::vector<int> head_extras = {},
+                         std::vector<int> stem = {}) {
     tree_name_ = std::move(name);
     tree_embed_ = embed_block;
     tree_head_ = head_block;
@@ -42,6 +45,7 @@ class DecoderTreeModel : public Model {
     tree_require_kv_geometry_ = require_kv_geometry;
     tree_layer_extras_ = std::move(layer_extras);
     tree_head_extras_ = std::move(head_extras);
+    tree_stem_ = std::move(stem);
   }
 
   void init_decoder_tree_pairs(std::string name, int embed_block, int head_block, std::span<const int> layers,
@@ -59,9 +63,9 @@ class DecoderTreeModel : public Model {
 
   const interfaces::ModelPassLayers& tree_pass() const { return tree_pass_; }
 
-  // The plain decoder's programs over the blocks init_decoder_tree took: embed, each layer's mixer then FFN with
-  // `reg`'s taps after it, head.  The prompt pass; and plain decoding (width 0), a round of given drafts (prompt
-  // lookup) or of drafter `d`'s.
+  // The plain decoder's programs over the blocks init_decoder_tree took: embed, the stem, each layer's mixer then FFN
+  // (each between its extras) with `reg`'s taps after it, the head's extras, head.  The prompt pass; and plain
+  // decoding (width 0), a round of given drafts (prompt lookup) or of drafter `d`'s.
   std::vector<flyx_node> decoder_prefill_program(const drafters::DrafterRegistry& reg) const {
     std::vector<flyx_node> p;
     p.push_back({FLYX_NODE_RUN, tree_embed_, 0, 0});
@@ -86,12 +90,23 @@ class DecoderTreeModel : public Model {
   }
 
  private:
+  // What runs between the embedding and the head.
   void add_decoder_layers(std::vector<flyx_node>* p, const drafters::DrafterRegistry& reg) const {
+    const auto run = [p](int block) { p->push_back({FLYX_NODE_RUN, block, 0, 0}); };
+    for (int b : tree_stem_) run(b);
     for (size_t i = 0; i < tree_mixers_.size(); ++i) {
-      p->push_back({FLYX_NODE_RUN, tree_mixers_[i], 0, 0});
-      if (tree_ffns_[i] >= 0) p->push_back({FLYX_NODE_RUN, tree_ffns_[i], 0, 0});
+      const std::vector<int>* around = tree_layer_extras_.empty() ? nullptr : &tree_layer_extras_[i];
+      if (around) run((*around)[0]);
+      run(tree_mixers_[i]);
+      if (around) run((*around)[1]);
+      if (tree_ffns_[i] >= 0) {
+        if (around) run((*around)[2]);
+        run(tree_ffns_[i]);
+        if (around) run((*around)[3]);
+      }
       reg.emit_taps(p, int(i) + 1);
     }
+    for (int b : tree_head_extras_) run(b);
   }
 
   DecoderTreeSpec tree_spec() const {
@@ -109,7 +124,7 @@ class DecoderTreeModel : public Model {
   int tree_embed_ = -1, tree_head_ = -1;
   std::vector<int> tree_mixers_, tree_ffns_;
   std::vector<std::vector<int>> tree_layer_extras_;
-  std::vector<int> tree_head_extras_;
+  std::vector<int> tree_head_extras_, tree_stem_;
   interfaces::ModelPassLayers tree_pass_{};
   bool tree_paged_copy_ = false;
   bool tree_require_kv_geometry_ = true;

@@ -1,9 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode expert cache (launchers/expert_cache.cuh): its device tables held to a host model of the policy plan
-// by plan, and the bytes every expert's base points at to the expert's own; and what a plan and the copies take on
-// a GPU.
+// by plan, and the bytes every expert's base points at to the expert's own (its times: cuda_bench expert_cache).
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -94,7 +92,7 @@ struct CacheRig {
     for (int i = 0; i < held + P; ++i) {
       const int e = order[size_t(i)];
       uint8_t* at = pool + size_t(i < held ? i : S + i - held) * B;
-      CK(cudaMemcpy(at, host + size_t(e) * B, B, cudaMemcpyHostToDevice));
+      CK(cuda_copy(at, host + size_t(e) * B, B, cudaMemcpyHostToDevice));
       bases[size_t(e)] = at;
       resident[size_t(e)] = 1;
       model.expert_slot[size_t(e)] = i < held ? i : kExpertCachePinned;
@@ -104,14 +102,14 @@ struct CacheRig {
     auto put = [&](auto*& at, const auto& v) {
       using T = typename std::decay_t<decltype(v)>::value_type;
       T* d = dev<T>(size_t(E));
-      CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
       at = (std::remove_reference_t<decltype(at)>)d;  // (the kernels' view of it: their experts' bytes are const)
     };
     ExpertCacheHead h{};
     h.slots = S;
     h.tick = model.tick;
     t.head = dev<ExpertCacheHead>(1);
-    CK(cudaMemcpy(t.head, &h, sizeof h, cudaMemcpyHostToDevice));
+    CK(cuda_copy(t.head, &h, sizeof h, cudaMemcpyHostToDevice));
     put(t.slot_expert, model.slot_expert);
     put(t.slot_used, model.used);
     put(t.slot_base, slot_base);
@@ -140,7 +138,7 @@ struct CacheRig {
   template <class T>
   std::vector<T> read(const T* p, size_t n) const {
     std::vector<T> v(n);
-    CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return v;
   }
 
@@ -175,7 +173,7 @@ struct CacheRig {
       if (base[size_t(e)] != want) return "expert " + std::to_string(e) + "'s base";
       if (!contents) continue;
       if (s == kExpertCacheHost) continue;  // (its base is the copy the others are held to)
-      CK(cudaMemcpy(got.data(), want, bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got.data(), want, bytes, cudaMemcpyDeviceToHost));
       if (std::memcmp(got.data(), host + size_t(e) * bytes, bytes) != 0)
         return "expert " + std::to_string(e) + "'s bytes";
     }
@@ -205,7 +203,7 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   if (bonus) {
     std::uniform_int_distribution<uint32_t> d(0, 12);
     for (auto& b : rig.model.bonus) b = d(rng);
-    CK(cudaMemcpy(rig.t.expert_bonus, rig.model.bonus.data(), size_t(E) * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(rig.t.expert_bonus, rig.model.bonus.data(), size_t(E) * 4, cudaMemcpyHostToDevice));
   }
   const int pairs = rows * std::min(top_k, E);
   int* ids = dev<int>(size_t(pairs));
@@ -225,7 +223,7 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   for (; at < plans && bad.empty(); ++at) {
     auto r = routes(E, rows, top_k, 3.0);
     if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
-    CK(cudaMemcpy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
     if (graph) {
       CK(cudaGraphLaunch(exec, st));
     } else {
@@ -247,11 +245,6 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   cudaFree(ids);
 }
 
-double median(std::vector<double> v) {
-  std::sort(v.begin(), v.end());
-  return v.empty() ? 0.0 : v[v.size() / 2];
-}
-
 }  // namespace
 
 void test_expert_cache() {
@@ -264,76 +257,6 @@ void test_expert_cache() {
   cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 1024, 64, 16, 24, false, true);
   cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false, false);
   cache_trace("33 experts, one slot", 33, 1, 0, 0, 16, 1, 4, 40, false, false);
-}
-
-// --filter expert_cache_rate: what a plan and an empty fill take in a captured graph of 28 layers (every expert found),
-// and the copies' rate by their count and the launch's blocks.
-void sweep_expert_cache() {
-  std::printf("expert cache: the time of a layer's plan, and the copies' rate\n");
-  const int E = 512, S = 256, top_k = 10, layers = 28;
-  const size_t B = 3538944;  // about a Mistral 5 Nano expert
-  seed("expert_cache_rate");
-  cudaStream_t st = nullptr;
-  CK(cudaStreamCreate(&st));
-  auto timed = [&](auto&& launch) {
-    std::vector<double> us;
-    for (int i = 0; i < 41; ++i) {
-      CK(cudaStreamSynchronize(st));
-      const auto t0 = std::chrono::steady_clock::now();
-      launch();
-      CK(cudaStreamSynchronize(st));
-      us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
-    }
-    return median(us);
-  };
-  {
-    CacheRig rig(E, S, 0, 4096, S);
-    for (int rows : {1, 4, 8}) {
-      std::vector<int> r;
-      for (int i = 0; i < rows * top_k; ++i) r.push_back(rig.model.slot_expert[size_t(i * 7 % S)]);
-      int* ids = dev<int>(r.size());
-      CK(cudaMemcpy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
-      auto graph = [&](int plans, int fills) {
-        cudaGraph_t g;
-        cudaGraphExec_t x;
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        for (int l = 0; l < layers; ++l) {
-          if (l < plans) expert_cache_plan(rig.t, ids, int(r.size()), st);
-          if (l < fills) expert_cache_fill(rig.t, st);
-          if (!plans) CK(cudaMemsetAsync(rig.t.copies, 0, 4, st));
-        }
-        CK(cudaStreamEndCapture(st, &g));
-        CK(cudaGraphInstantiate(&x, g, 0));
-        CK(cudaGraphDestroy(g));
-        return x;
-      };
-      cudaGraphExec_t none = graph(0, 0), plan = graph(layers, 0), both = graph(layers, layers);
-      const double a = timed([&] { CK(cudaGraphLaunch(none, st)); });
-      const double b = timed([&] { CK(cudaGraphLaunch(plan, st)); });
-      const double c = timed([&] { CK(cudaGraphLaunch(both, st)); });
-      std::printf("  %d rows, %d layers in a graph, all found: memset %.1f us, plan %.1f us, plan + fill %.1f us (%.2f us "
-                  "a layer)\n", rows, layers, a, b, c, c / layers);
-      for (auto x : {none, plan, both}) CK(cudaGraphExecDestroy(x));
-      cudaFree(ids);
-    }
-  }
-  CacheRig rig(24, 12, 0, B, 0);
-  for (int n : {1, 2, 4, 10}) {
-    std::vector<ExpertCacheCopy> copy(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) copy[size_t(i)] = {rig.host_dev + size_t(i) * B, rig.pool + size_t(i) * B};
-    CK(cudaMemcpy(rig.t.copy, copy.data(), copy.size() * sizeof(ExpertCacheCopy), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(rig.t.copies, &n, 4, cudaMemcpyHostToDevice));
-    std::printf("  %2d copies of %.2f MB:", n, double(B) / 1e6);
-    for (int blocks : {16, 32, 64, 128, 256}) {
-      const double us = timed([&] { expert_cache_fill(rig.t, st, blocks); });
-      std::printf("  %d blocks %.1f GB/s (%.0f us)", blocks, double(n) * double(B) / us / 1e3, us);
-    }
-    const double dma = timed([&] {
-      for (const auto& c : copy) CK(cudaMemcpyAsync(c.dst, c.src, B, cudaMemcpyHostToDevice, st));
-    });
-    std::printf("  copy engine %.1f GB/s (%.0f us)\n", double(n) * double(B) / dma / 1e3, dma);
-  }
-  CK(cudaStreamDestroy(st));
 }
 
 }  // namespace flyx::optest

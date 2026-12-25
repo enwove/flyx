@@ -26,7 +26,7 @@
 //    attention; its layer part: HC FFN mix, a dense MLP, HC head collapse), an MoE's router and experts in neither,
 //    none for a plain MTP layer or one with a head of its own; its context step reads the context part alone, its
 //    round both, the target's embedding and head counted once;
-//  * NemoChonk's blocks (ABI 142): a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
+//  * NemoChonk's blocks: a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
 //    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
 //    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
 //    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
@@ -326,7 +326,7 @@ MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
   return out;
 }
 
-// NemoChonk's blocks (ABI 142).  A wide residual's READ over kWide streams (`normed`: with its norm, else none: the
+// NemoChonk's blocks.  A wide residual's READ over kWide streams (`normed`: with its norm, else none: the
 // READ before a head, whose own norm follows; `side`: with its side read) or WRITE.  Without a side read, side_weights
 // and side_norm stay as built zeroed, naming weight 0, which the block does not read; so does a WRITE's norm.
 constexpr int kWide = 3;
@@ -933,7 +933,8 @@ int main() {
                              pb16(f16.shared_router);
       bool expert_layer = false;
       for (const auto& c : tree(moe16).children[2].children) expert_layer = expert_layer || c.kind == ModuleKind::moe;
-      check(!models::drafters::mtp_experts_apart(d16, x16.mlp), "the models bind an MTP's BF16 experts with its layer");
+      check(!models::drafters::mtp_experts_apart(moe16.d.weights, f16),
+            "the models bind an MTP's BF16 experts with its layer");
       check(!models::drafters::mtp_routed_experts(d16, x16.block) && parts16.size() == 2 &&
                 parts16[1].bytes == hc_bytes(d16, x16.hc_ffn) + hc_bytes(d16, x16.hc_head) + whole && !expert_layer,
             "an MoE body of BF16 experts: part 1 holds both HC blocks and the whole MoE FFN, no expert layer");
@@ -949,8 +950,9 @@ int main() {
       t.dtype = FLYX_DT_GGML_MXFP4;
       t.nbytes = t.nbytes / 2 / 32 * 17;
     }
-    // The MTP block records the models' choice for its experts, as DrafterRegistry::attach does.
-    const bool apart = models::drafters::mtp_experts_apart(moe.d.view(), xm.mlp);
+    // The MTP block records the models' choice for its experts, as a model's MTP layer gives it
+    // (MtpLayerBlocks::expert_layer) and DrafterRegistry::attach records it.
+    const bool apart = models::drafters::mtp_experts_apart(moe.d.weights, moe.d.blocks[size_t(xm.mlp)].moe);
     check(apart, "the models make an MTP layer's MXFP4 experts an expert layer of their own");
     moe.d.blocks[size_t(xm.block)].mtp.expert_layer = apart ? 1 : 0;
     const flyx_model_desc md = moe.d.view();
@@ -1712,7 +1714,7 @@ int main() {
     }
   }
 
-  // NemoChonk's layers (ABI 142): FFN-less layers, the wide residual's READ and WRITE blocks among each layer's dense
+  // NemoChonk's layers: FFN-less layers, the wide residual's READ and WRITE blocks among each layer's dense
   // weights and the READ before the head in the head object, a gated delta product, DSA attention, latent experts.
   {
     Model nc;
@@ -1755,9 +1757,8 @@ int main() {
           "the head object: the tied head's norm and the READ before it (its weights: no norm, no side read)");
     const flyx_gdn_block& g0 = cd.blocks[size_t(nc.mixers[0])].gdn;
     check(cl[0].children[0].weights.at(0).bytes == sum({g0.norm.w, g0.q, g0.k, g0.v, g0.z, g0.b, g0.a, g0.out,
-                                                        g0.conv_w, g0.A_log, g0.dt_bias, g0.out_norm.w}) &&
-              cl[0].children[0].dims.gdn_updates == 3,
-          "a gated delta product: q, k and v apart in its dense bytes, its 3 delta steps in its dims");
+                                                        g0.conv_w, g0.A_log, g0.dt_bias, g0.out_norm.w}),
+          "a gated delta product: q, k and v apart in its dense bytes");
     const flyx_attn_block& a64 = cd.blocks[size_t(c.dsa64)].attn;
     const LayerDims& ad = cl[1].children[0].dims;
     check(cl[1].children[0].weights.at(0).bytes ==
@@ -1773,10 +1774,9 @@ int main() {
     const uint64_t router_part = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w});
     const uint64_t beside_part = sum({bm.norm.w, bm.up, bm.down});
     check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.moe_router_bytes == double(router_part) &&
-              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I &&
-              mx.dims.moe_latent == kLatent,
+              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I,
           "latent experts: the latent projections and the routed sum's norm with the router, the ungated MLP beside "
-          "them in the shared stage, the latent width in the dims");
+          "them in the shared stage");
     bool mxfp4 = mx.children.size() == size_t(kExperts);
     uint64_t banks = 0;
     for (const auto& x : mx.children) {
@@ -1988,16 +1988,14 @@ int main() {
   }
 
   // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
-  // READ, extras for some layers alone, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
-  for (const char* what :
-       {"a MIX extra", "an MLP extra", "a WRITE before the head", "extras for some layers", "a QSA indexer"}) {
+  // READ, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
+  for (const char* what : {"a MIX extra", "an MLP extra", "a WRITE before the head", "a QSA indexer"}) {
     Model r;
     make_chonk(&r);
     const std::string w = what;
     if (w == "a MIX extra") r.extras[1].push_back(hc_block(r.d, FLYX_HC_MIX));
     else if (w == "an MLP extra") r.extras[2][0] = r.ffns[2];
     else if (w == "a WRITE before the head") r.head_extras = {r.extras[0][1]};
-    else if (w == "extras for some layers") r.extras.pop_back();
     else r.d.blocks[size_t(r.mixers[1])].attn.index_mode = FLYX_INDEX_QSA;
     bool refused = false;
     try {
@@ -2026,7 +2024,7 @@ int main() {
     t.norm_emb = d.norm(H), t.norm_hidden = d.norm(H), t.norm = d.norm(H), t.fc = d.w({H, 2 * H}), t.ring = -1;
     t.hc_attn = t.hc_ffn = t.hc_head = -1;
     if (side) t.has_side = 1, t.side_norm = d.norm(H);  // else side_norm.w 0 as built zeroed: weight 0, not read
-    t.expert_layer = models::drafters::mtp_experts_apart(d.view(), moe) ? 1 : 0;  // as DrafterRegistry::attach sets it
+    t.expert_layer = models::drafters::mtp_experts_apart(d.weights, d.blocks[size_t(moe)].moe) ? 1 : 0;  // NemoChonk's
     const int mtp = d.add(b);
     const flyx_model_desc md = d.view();
     const auto pb = [&](int w) { return models::common::packed_weight_bytes(md, w); };

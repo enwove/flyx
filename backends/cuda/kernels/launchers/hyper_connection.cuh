@@ -74,7 +74,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
-// ---- HC READ and WRITE: the wide residual's static read and write (hyper_connection.cu; ABI 142) ----
+// ---- HC READ and WRITE: the wide residual's static read and write (hyper_connection.cu) ----
 // ops/hc/ref.h's arithmetic in float32 on streams [rows][streams][hidden] (ld streams * hidden).
 // A READ: per row m = fmaf(w[s], X_s, m) for s = 0 .. streams - 1 from m = -0 (the sum's identity: each product is
 // rounded once into it), then y = rmsnorm(m) (norm_w null: y = m) with rmsnorm's sums and scale (rows.cu's rms_inv

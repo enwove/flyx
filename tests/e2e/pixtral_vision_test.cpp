@@ -228,7 +228,7 @@ struct Run {
   std::unique_ptr<os::DynLib> lib;
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bm = nullptr;
-  test::TinyVlmPlans plans;
+  test::ResidentPlans plans;
   flyx_plan *vision = nullptr, *prefill = nullptr, *plain = nullptr, *mtp = nullptr;
 
   Run() = default;

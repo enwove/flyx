@@ -44,7 +44,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/prefill_shapes.h"
-#include "core/interfaces/abi_checks.h"
+#include "backends/common/abi_checks.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
@@ -57,8 +57,8 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
-#include "tests/backends/cpu_ref/latent_experts.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/latent_experts.h"
+#include "tests/common/one_block.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -1730,7 +1730,7 @@ void nvfp4_cache_shapes_and_refusals() {
 }
 
 // Opens a description as a model's file gives it, with the backend's `options`: "" where it opens (then closed), else
-// the backend's error.
+// the backend's error (a refusal gives no model back).
 std::string open_refusal(const flyx_model_desc& desc, const char* options = nullptr) {
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
@@ -1741,19 +1741,43 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
     api->close(bm);
     return "";
   }
+  if (bm) return "(refused, yet a model given back)";
   const char* error = api->last_error();
   return error && *error ? error : "(refused without a message)";
 }
 
-// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its rules take blocks built zeroed of each kind
-// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP: tests/backends/cpu_ref/one_block.h ExtendedKinds, which
+// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
+// rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
+// false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
+template <class Model>
+void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bool opens) {
+  for (const ::flyx::test::RuleCase<Model>& c : cases) {
+    Model model;
+    c.set(model);
+    std::string why = "unset";
+    const bool passes = keeps_mode_rules(model.desc, &why);
+    const bool refused = c.rules && !c.refusal.empty();
+    if (refused) {
+      require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
+    } else {
+      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
+      if (!opens || !c.refusal.empty()) continue;
+    }
+    const std::string error = open_refusal(model.desc);
+    require(error == (refused ? c.refusal : ""),
+            (std::string(c.what) + (refused ? ": open refuses it (" : ": opens (") + error + ")").c_str());
+  }
+}
+
+// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
+// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
-// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules).
+// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
+// one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
 // Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
 // qwen4exp_cuda).
 void mode_rules_refused() {
-  using ::flyx::test::cpu_ref::ExtendedKinds;
-  namespace ac = interfaces::abi_checks;
+  using ::flyx::test::ExtendedKinds;
   {
     const ExtendedKinds zeroed;
     std::string why = "unset";
@@ -1765,353 +1789,65 @@ void mode_rules_refused() {
     require(keeps_mode_rules(moe_mtp.desc, &why) && why.empty(),
             "the rules take an MTP layer over an MoE without hyper-connections");
   }
-  // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits and of a squared-ReLU MLP and squared-ReLU
-  // experts (abi_checks.h act_f32_rule, relu2_mlp_rule, moe_experts_rule), each broken alone, refused by the rules and
-  // by open before any device work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then
-  // the blocks' in order (an attention block's DSA rules among them, as cpu_ref's block loop checks them), a block's
-  // RELU2 rules in theirs (the limit, the gate, up and down, the stages beside) before its bias on the logits; kept,
-  // the rules take them.
-  using M = ExtendedKinds;
-  struct Rule {
-    const char* what;
-    void (*set)(M&);
-    std::string refusal;
-  };
-  // FLYX_ACT_F32 on the MoE's router (F32 [experts, hidden]) as a file of `dtype` would give it
-  static constexpr auto act_f32 = [](M& m, int32_t dtype) {
-    const int router = m.blocks[M::kMoe].moe.router;
-    m.views[size_t(router)].dtype = dtype;
-    m.weights[size_t(router)].activations = FLYX_ACT_F32;
-  };
-  // the bias on the logits, its bias any vector weight (the MoE's norm's) or none (-1)
-  static constexpr auto on_logits = [](M& m, int router_bias, int gating, int logit_b) {
-    flyx_moe_block& e = m.blocks[M::kMoe].moe;
-    e.router_bias_on_logits = 1;
-    e.router_bias = router_bias, e.gating = gating, e.router_logit_b = logit_b;
-  };
-  // a squared-ReLU MLP (no gate) and squared-ReLU experts (gate_up their up alone), each with NemoChonk's limit
-  static constexpr auto relu2_mlp = [](M& m) {
-    flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-    f.act = FLYX_MOE_RELU2, f.act_limit = 16.f, f.gate = -1;
-  };
-  static constexpr auto relu2_moe = [](M& m) {
-    flyx_moe_block& e = m.blocks[M::kMoe].moe;
-    e.act = FLYX_MOE_RELU2, e.act_limit = 16.f;
-  };
-  const std::string f32_dtype = ac::weight_refusal(M().blocks[M::kMoe].moe.router, ac::kActF32Dtype);
-  const std::string mlp_limit = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Limit);
-  const std::string mlp_gate = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Gate);
-  const std::string mlp_weights = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Weights);
-  const std::string mlp_stages = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2MlpStages);
-  const std::string moe_limit = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Limit);
-  const std::string moe_weights = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Weights);
-  const std::string moe_beside = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Experts);
-  // DSA on the target's attention (block 3) or the MTP layer's (block 6), without the indexer it reads
-  static constexpr auto dsa = [](M& m, int block) { m.blocks[size_t(block)].attn.index_mode = FLYX_INDEX_DSA; };
-  const std::vector<Rule> rules = {
-      {"FLYX_ACT_F32 on an F32 weight", [](M& m) { act_f32(m, FLYX_DT_F32); }, ""},
-      {"FLYX_ACT_F32 on a BF16 weight", [](M& m) { act_f32(m, FLYX_DT_BF16); }, ""},
-      {"FLYX_ACT_F32 on an F16 weight", [](M& m) { act_f32(m, FLYX_DT_F16); }, f32_dtype},
-      {"FLYX_ACT_F32 on a Q8_0 weight", [](M& m) { act_f32(m, FLYX_DT_GGML_Q8_0); }, f32_dtype},
-      {"the bias on the logits with its bias and sigmoid gating",
-       [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, -1); }, ""},
-      {"the bias on the logits without a bias", [](M& m) { on_logits(m, -1, 1, -1); },
-       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsNeeds)},
-      {"the bias on the logits under softmax gating", [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 0, -1); },
-       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsNeeds)},
-      {"the bias on the logits beside a logit bias",
-       [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, m.blocks[M::kMoe].moe.norm.w); },
-       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsBeside)},
-      {"FLYX_ACT_F32 on an F16 weight beside the bias on the logits without a bias: the weights' rule first",
-       [](M& m) {
-         act_f32(m, FLYX_DT_F16);
-         on_logits(m, -1, 1, -1);
-       },
-       f32_dtype},
-      // DSA's rules among the others: after the weights', in block order
-      {"DSA without its indexer", [](M& m) { dsa(m, M::kAttn); },
-       ac::block_refusal(FLYX_BLOCK_ATTN, M::kAttn, ac::kDsaIndexer)},
-      {"DSA without its indexer beside FLYX_ACT_F32 on an F16 weight: the weights' rule first",
-       [](M& m) {
-         dsa(m, M::kAttn);
-         act_f32(m, FLYX_DT_F16);
-       },
-       f32_dtype},
-      {"DSA without its indexer before squared-ReLU experts of a limit below 0: the attention's rule first",
-       [](M& m) {
-         dsa(m, M::kAttn);
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = -16.f;
-       },
-       ac::block_refusal(FLYX_BLOCK_ATTN, M::kAttn, ac::kDsaIndexer)},
-      {"the MTP layer's DSA without its indexer after a squared-ReLU MLP of a limit below 0: the MLP's rule first",
-       [](M& m) {
-         dsa(m, M::kMtpAttn);
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = -16.f;
-       },
-       mlp_limit},
-      // a squared-ReLU MLP
-      {"a squared-ReLU MLP with its limit, up and down", [](M& m) { relu2_mlp(m); }, ""},
-      {"a squared-ReLU MLP of limit 0 (the plain square)",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = 0.f;
-       },
-       ""},
-      {"a squared-ReLU MLP of a limit below 0",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = -16.f;
-       },
-       mlp_limit},
-      {"a squared-ReLU MLP of an infinite limit",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::infinity();
-       },
-       mlp_limit},
-      {"a squared-ReLU MLP of a NaN limit",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::quiet_NaN();
-       },
-       mlp_limit},
-      {"a squared-ReLU MLP with a gate",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.gate = m.blocks[M::kMlp].mlp.up;
-       },
-       mlp_gate},
-      {"a squared-ReLU MLP without up",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.up = -1;
-       },
-       mlp_weights},
-      {"a squared-ReLU MLP without down",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.down = -1;
-       },
-       mlp_weights},
-      {"a squared-ReLU MLP with a norm after down",
-       [](M& m) {
-         relu2_mlp(m);
-         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.has_post_norm = 1, f.post_norm = f.norm;
-       },
-       mlp_stages},
-      {"a squared-ReLU MLP with an out scale",
-       [](M& m) {
-         relu2_mlp(m);
-         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.has_out_scale = 1, f.out_scale = f.norm.w;
-       },
-       mlp_stages},
-      {"a squared-ReLU MLP with a per-layer stage",
-       [](M& m) {
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.has_per_layer = 1;
-       },
-       mlp_stages},
-      {"a squared-ReLU MLP with an adapter on up",
-       [](M& m) {
-         relu2_mlp(m);
-         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.lora[1] = flyx_lora{f.up, f.down, 4, 0.5f};
-       },
-       mlp_stages},
-      {"a squared-ReLU MLP of a limit below 0, with a gate: the limit first",
-       [](M& m) {
-         relu2_mlp(m);
-         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.act_limit = -16.f, f.gate = f.up;
-       },
-       mlp_limit},
-      {"a squared-ReLU MLP with a gate, without up: the gate first",
-       [](M& m) {
-         relu2_mlp(m);
-         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.gate = f.down, f.up = -1;
-       },
-       mlp_gate},
-      // squared-ReLU experts (gate_up their up)
-      {"squared-ReLU experts with their limit, up and down", [](M& m) { relu2_moe(m); }, ""},
-      {"squared-ReLU experts of limit 0 (the plain square)",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = 0.f;
-       },
-       ""},
-      {"squared-ReLU experts of a limit below 0",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = -16.f;
-       },
-       moe_limit},
-      {"squared-ReLU experts of an infinite limit",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = std::numeric_limits<float>::infinity();
-       },
-       moe_limit},
-      {"squared-ReLU experts with a gate",
-       [](M& m) {
-         relu2_moe(m);
-         flyx_moe_block& e = m.blocks[M::kMoe].moe;
-         e.gate = e.gate_up;
-       },
-       moe_beside},
-      {"squared-ReLU experts with up apart",
-       [](M& m) {
-         relu2_moe(m);
-         flyx_moe_block& e = m.blocks[M::kMoe].moe;
-         e.up = e.gate_up;
-       },
-       moe_beside},
-      {"squared-ReLU experts without up (gate_up)",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.gate_up = -1;
-       },
-       moe_weights},
-      {"squared-ReLU experts without down",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.down = -1;
-       },
-       moe_weights},
-      {"squared-ReLU experts with gate biases",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.gate_b = m.blocks[M::kMoe].moe.norm.w;
-       },
-       moe_beside},
-      {"squared-ReLU experts with up biases",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.up_b = m.blocks[M::kMoe].moe.norm.w;
-       },
-       moe_beside},
-      {"squared-ReLU experts with down biases",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.down_b = m.blocks[M::kMoe].moe.norm.w;
-       },
-       moe_beside},
-      {"squared-ReLU experts with a SiTU beta",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.situ_beta = 1.f;
-       },
-       moe_beside},
-      {"squared-ReLU experts with a SiTU linear beta",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.situ_linear_beta = 0.5f;
-       },
-       moe_beside},
-      {"squared-ReLU experts with an adapter on up",
-       [](M& m) {
-         relu2_moe(m);
-         flyx_moe_block& e = m.blocks[M::kMoe].moe;
-         e.lora[1] = flyx_lora{e.router, e.gate_up, 4, 0.5f};
-       },
-       moe_beside},
-      {"squared-ReLU experts beside a gated shared expert",
-       [](M& m) {
-         relu2_moe(m);
-         flyx_moe_block& e = m.blocks[M::kMoe].moe;
-         e.has_shared = 1, e.shared_gate = e.shared_up = e.shared_down = e.router;
-       },
-       moe_beside},
-      {"squared-ReLU experts beside the bias on the logits with its bias and sigmoid gating",
-       [](M& m) {
-         relu2_moe(m);
-         on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, -1);
-       },
-       ""},
-      // the order: the weights' rule, then the blocks' in order, a block's RELU2 rules before its bias on the logits
-      {"squared-ReLU experts of a limit below 0 beside the bias on the logits without a bias: the limit first",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = -16.f;
-         on_logits(m, -1, 1, -1);
-       },
-       moe_limit},
-      {"a squared-ReLU MLP and squared-ReLU experts, both of a limit below 0: the MLP's block first",
-       [](M& m) {
-         relu2_mlp(m);
-         relu2_moe(m);
-         m.blocks[M::kMlp].mlp.act_limit = m.blocks[M::kMoe].moe.act_limit = -16.f;
-       },
-       mlp_limit},
-      {"FLYX_ACT_F32 on an F16 weight beside a squared-ReLU MLP of a limit below 0: the weights' rule first",
-       [](M& m) {
-         act_f32(m, FLYX_DT_F16);
-         relu2_mlp(m);
-         m.blocks[M::kMlp].mlp.act_limit = -16.f;
-       },
-       f32_dtype},
-      {"an MTP layer's side rows without a norm, before squared-ReLU experts of a limit below 0: the experts' block "
-       "first, then the MTP layers'",
-       [](M& m) {
-         relu2_moe(m);
-         m.blocks[M::kMoe].moe.act_limit = -16.f;
-         flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
-         t.has_side = 1, t.side_norm.w = -1;
-       },
-       moe_limit},
-  };
-  std::vector<Rule> all = rules;
-  // An MTP layer's MoE without hyper-connections and its side rows (abi_checks.h mtp_rule), as cpu_ref refuses them
-  for (const ::flyx::test::cpu_ref::MtpCase& c : ::flyx::test::cpu_ref::mtp_cases())
-    all.push_back({c.what, c.set, c.refusal});
-  for (const Rule& c : all) {
-    ExtendedKinds model;
-    c.set(model);
-    std::string why = "unset";
-    const bool passes = keeps_mode_rules(model.desc, &why);
-    if (c.refusal.empty()) {
-      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
-      continue;
+  // Two rules broken together, refused for the first in cpu_ref's order (one_block.h rule_order_cases); an MTP layer's
+  // MoE without hyper-connections and its side rows (abi_checks.h mtp_rule, mtp_cases); NemoChonk's FFN rules on
+  // cpu_ref's description of its FFN blocks (FLYX_ACT_F32's, a squared-ReLU MLP's and experts', latent experts', side
+  // rows' and the bias on the logits': tests/common/latent_experts.h), each broken alone.  An MLP beside experts on the
+  // hidden rows without its norm after down, which cpu_ref words its own way, is bind's moe(), past the rules.
+  expect_refusals(::flyx::test::rule_order_cases(), false);
+  expect_refusals(::flyx::test::mtp_cases(), false);
+  expect_refusals(::flyx::test::latent_experts_cases(), false);
+  // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
+  // squared-ReLU experts in GGML blocks other than NVFP4 on 8-bit inputs alone, after the experts' own rules;
+  // squared-ReLU experts on the hidden rows (Nemotron-H's) on every input.
+  using M = ::flyx::test::LatentExperts;
+  namespace ac = ::flyx::backends::abi_checks;
+  // block `b`'s experts in GGML blocks of `dtype` (the rule reads the type alone, not the shapes), of inputs
+  // `activations`
+  static constexpr auto relu2_blocks = [](M& m, int b, int32_t dtype, int32_t activations) {
+    const flyx_moe_block& e = m.blocks[size_t(b)].moe;
+    for (const int w : {e.gate_up, e.down}) {
+      m.views[size_t(w)].dtype = dtype;
+      m.weights[size_t(w)].activations = activations;
     }
-    require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
-    const std::string error = open_refusal(model.desc);
-    require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
-  }
-  // Latent experts and their side rows (abi_checks.h moe_experts_rule) with the rest of NemoChonk's
-  // FFN rules, on cpu_ref's description of its FFN blocks (tests/backends/cpu_ref/latent_experts.h): each broken alone
-  // refused by the rules and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
-  // weight's or a block's), in cpu_ref's order; kept, the rules take them.  A rule cpu_ref words its own way (an MLP
-  // beside experts on the hidden rows without its norm after down) is bind's moe(), past the rules.
-  auto rule_words = [](const std::string& refusal) {
-    for (const char* lead : {"weight ", "mlp block ", "moe block "})
-      if (refusal.rfind(lead, 0) == 0) return true;
-    return false;
   };
-  for (const ::flyx::test::cpu_ref::LatentExpertsCase& c : ::flyx::test::cpu_ref::latent_experts_cases()) {
-    ::flyx::test::cpu_ref::LatentExperts model;
-    c.set(model);
-    std::string why = "unset";
-    const bool passes = keeps_mode_rules(model.desc, &why);
-    if (!rule_words(c.refusal)) {
-      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
-      continue;
-    }
-    require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
-    const std::string error = open_refusal(model.desc);
-    require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
-  }
+  const std::string inputs = ac::block_refusal(
+      FLYX_BLOCK_MOE, M::kMoe,
+      "latent RELU2 experts in GGML blocks with inputs other than 8-bit ones (--activations q8), which this backend "
+      "runs them on alone");
+  const std::vector<::flyx::test::RuleCase<M>> own = {
+      {"latent squared-ReLU experts in Q8_0 blocks of 8-bit inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_Q8_0, FLYX_ACT_Q8); }, ""},
+      {"latent squared-ReLU experts in MXFP4 blocks of exact's binary16 inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of bf16 inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of MXFP8 inputs in passes, 8-bit ones in rounds",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_MXFP8_Q8); }, inputs},
+      {"latent squared-ReLU experts in NVFP4 blocks of their own inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_NVFP4, FLYX_ACT_FORMAT); }, ""},
+      {"float latent squared-ReLU experts of their own inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_BF16, FLYX_ACT_FORMAT); }, ""},
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of exact's binary16 inputs",
+       [](M& m) { relu2_blocks(m, M::kWide, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, ""},
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of bf16 inputs",
+       [](M& m) { relu2_blocks(m, M::kWide, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, ""},
+      {"latent squared-ReLU experts of a limit below 0 in MXFP4 blocks of bf16 inputs: the experts' own rules first",
+       [](M& m) {
+         relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+       },
+       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Limit)},
+  };
+  expect_refusals(own, false);
 }
 
-// HC READ and WRITE (ABI 142 flyx_hc_block), which this backend runs: the wide residual of
-// tests/backends/cpu_ref/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
-// broken alone is refused at open, before any device work, in core/interfaces/abi_checks.h's words, as cpu_ref
+// HC READ and WRITE (flyx_hc_block), which this backend runs: the wide residual of
+// tests/common/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
+// broken alone is refused at open, before any device work, in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
 void wide_residual_rules() {
-  using ::flyx::test::cpu_ref::WideResidual;
+  using ::flyx::test::WideResidual;
   {
     const WideResidual wide;
     std::string why = "unset";
@@ -2127,24 +1863,15 @@ void wide_residual_rules() {
             "a wide residual of HC READ and WRITE: no shared round");
     api->close(bm);
   }
-  for (const ::flyx::test::cpu_ref::HcRuleCase& c : ::flyx::test::cpu_ref::hc_rule_cases()) {
-    WideResidual model;
-    c.set(model);
-    std::string why;
-    const bool passes = keeps_mode_rules(model.desc, &why);
-    const std::string error = open_refusal(model.desc);
-    const std::string as_said = error.empty() ? std::string(": opens") : ": refused (" + error + ")";
-    require(passes == (*c.refusal == 0) && why == c.refusal && error == c.refusal,
-            (std::string(c.what) + as_said).c_str());
-  }
+  expect_refusals(::flyx::test::hc_rule_cases(), true);
 }
 
 // bind_skeleton's FLYX_NODE_RES_MIX vectors (vec_weights) leave alone what a block binds itself (block_owned_weights):
-// every weight an HC READ or WRITE (ABI 142) reads, its side read's included, and an MTP layer's side norm, so none
+// every weight an HC READ or WRITE reads, its side read's included, and an MTP layer's side norm, so none
 // is held twice (once in its layer's object, once resident apart).
 void owned_weights_of_side_reads() {
-  using ::flyx::test::cpu_ref::ExtendedKinds;
-  using ::flyx::test::cpu_ref::WideResidual;
+  using ::flyx::test::ExtendedKinds;
+  using ::flyx::test::WideResidual;
   WideResidual wide;
   flyx_hc_block& read = wide.blocks[WideResidual::kRead1].hc;
   flyx_hc_block& other = wide.blocks[WideResidual::kRead2].hc;
@@ -2169,13 +1896,13 @@ void owned_weights_of_side_reads() {
   require(block_owned_weights(ext.desc)[size_t(side)] == 1, "an MTP layer's side norm is the layer's");
 }
 
-// The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
+// The gated delta product, which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
 // updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
 // updates, keep the rules and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
-// broken alone (gdp_rule_cases) is refused before any device work in core/interfaces/abi_checks.h's words, as cpu_ref
+// broken alone (gdp_rule_cases) is refused before any device work in backends/common/abi_checks.h's words, as cpu_ref
 // refuses it (tests/backends/cpu_ref/open_test.cpp).
 void gated_delta_product_open() {
-  using ::flyx::test::cpu_ref::GatedDeltaProduct;
+  using ::flyx::test::GatedDeltaProduct;
   const flyx_backend_api* api = flyx_backend_get_api();
   for (const int updates : {3, 1, 0}) {
     const GatedDeltaProduct model(updates);
@@ -2198,52 +1925,20 @@ void gated_delta_product_open() {
     require(dims, (tag + ": each state's dims carry the updates, the floor and the channels").c_str());
     api->close(bm);
   }
-  for (const ::flyx::test::cpu_ref::GdpRuleCase& c : ::flyx::test::cpu_ref::gdp_rule_cases()) {
-    GatedDeltaProduct model;
-    c.set(model);
-    std::string why;
-    require(!keeps_mode_rules(model.desc, &why) && why == c.refusal,
-            (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
-    flyx_open_options opts{};
-    flyx_bmodel* bm = nullptr;
-    const int rc = api->open(&model.desc, &opts, &bm);
-    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
-    if (rc == 0) api->close(bm);
-    require(rc != 0 && !bm && error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
-  }
+  expect_refusals(::flyx::test::gdp_rule_cases(), true);
 }
 
-// DSA's open rules (backend_abi.h flyx_attn_block, ABI 142): NemoChonk's attention at test sizes (one_block.h's
+// DSA's open rules (backend_abi.h flyx_attn_block): NemoChonk's attention at test sizes (one_block.h's
 // DsaModel) opens, with index keys of 16 and of 32 bits, and each rule broken alone is refused by name before any
 // device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
 void dsa_rules() {
-  namespace rules = ::flyx::interfaces::abi_checks;
-  using ::flyx::test::cpu_ref::DsaModel;
-  const flyx_backend_api* api = flyx_backend_get_api();
-  auto open = [&](const DsaModel& model) {
-    flyx_open_options opts{};
-    flyx_bmodel* bm = nullptr;
-    const int rc = api->open(&model.desc, &opts, &bm);
-    const std::string error = rc != 0 ? (api->last_error() ? api->last_error() : "?") : "";
-    if (rc == 0) api->close(bm);
-    return error;
-  };
-  for (const ::flyx::test::cpu_ref::DsaCase& c : ::flyx::test::cpu_ref::dsa_cases()) {
-    DsaModel model;
-    c.set(model);
-    std::string why;
-    keeps_mode_rules(model.desc, &why);
-    const std::string want = c.reason ? rules::block_refusal(FLYX_BLOCK_ATTN, DsaModel::kAttn, c.reason) : "";
-    require(why == want, (std::string(c.what) + ": the rules (" + why + ")").c_str());
-    const std::string error = open(model);
-    require(error == want, (std::string(c.what) + (c.reason ? ": refused (" : ": opens (") + error + ")").c_str());
-  }
-  DsaModel qsa;
+  expect_refusals(::flyx::test::dsa_cases(), true);
+  ::flyx::test::DsaModel qsa;
   qsa.attn().index_mode = FLYX_INDEX_QSA;
   qsa.attn().index_key_bits = 8;
   qsa.attn().index_w = -1;
   qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
-  const std::string error = open(qsa);
+  const std::string error = open_refusal(qsa.desc);
   require(error.empty(), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
 }
 
@@ -3533,7 +3228,7 @@ void backend_abilities_report() {
 // refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
 // none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
 void experts_without_cpu_path() {
-  using M = ::flyx::test::cpu_ref::LatentExperts;
+  using M = ::flyx::test::LatentExperts;
   const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
   M model;
   require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");

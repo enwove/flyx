@@ -30,14 +30,18 @@ int main() {
   // nothing below zero: exact zeros
   for (double v : {-1.0, -1e4, -0.0, 0.0})
     check(relu2(v, kLimit) == 0.0 && !std::signbit(relu2(v, kLimit)), at(v, kLimit) + " is +0");
-  // (limit tanh(v / limit))^2 at 25 digits, within a few roundings
-  check(near(relu2(1.0, kLimit), 0.9974015860557066512225425, 4e-16), at(1.0, kLimit));
-  check(near(relu2(16.0, kLimit), 148.4865685468093262350088, 4e-16), at(16.0, kLimit) + " = (16 tanh 1)^2");
-  check(near(relu2(3.0, 2.0), 3.27717344430540587761024, 4e-16), at(3.0, 2.0) + ": another limit");
-  // the square for small inputs (tanh(x) = x - x^3/3 + ...: relative gap 2 v^2 / (3 limit^2)), within a few
-  // roundings too: at 1e-8 the gap is below one, and a compiler that contracts to FMA takes v * v unrounded
+  // (limit tanh(v / limit))^2 at 25 digits, within libm's tanh error and one rounding: glibc documents tanh within
+  // 2 ulp (4.4e-16 relative at most), which the square doubles, and the square rounds once more (1.1e-16); the limits
+  // here are powers of two, so the scalings by them are exact: 1e-15
+  constexpr double kTanhSquared = 1e-15;
+  check(near(relu2(1.0, kLimit), 0.9974015860557066512225425, kTanhSquared), at(1.0, kLimit));
+  check(near(relu2(16.0, kLimit), 148.4865685468093262350088, kTanhSquared), at(16.0, kLimit) + " = (16 tanh 1)^2");
+  check(near(relu2(3.0, 2.0), 3.27717344430540587761024, kTanhSquared), at(3.0, 2.0) + ": another limit");
+  // the square for small inputs (tanh(x) = x - x^3/3 + ...: relative gap 2 v^2 / (3 limit^2)), within the same
+  // error: at 1e-8 the gap is below one rounding, and a compiler that contracts to FMA takes v * v unrounded
   for (double v : {1e-8, 1e-4, 0.01})
-    check(near(relu2(v, kLimit), v * v, v * v / (kLimit * kLimit) + 4e-16), at(v, kLimit) + " is about its square");
+    check(near(relu2(v, kLimit), v * v, v * v / (kLimit * kLimit) + kTanhSquared),
+          at(v, kLimit) + " is about its square");
   // the ceiling limit^2 for large inputs, never above it
   check(std::fabs(relu2(1e4, kLimit) - kLimit * kLimit) <= 1e-12, at(1e4, kLimit) + " is within 1e-12 of 256");
   check(relu2(std::numeric_limits<double>::infinity(), kLimit) == kLimit * kLimit, "relu2(inf, 16) is 256");

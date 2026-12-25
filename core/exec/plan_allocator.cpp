@@ -258,8 +258,7 @@ std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api&
   uint32_t n = 0;
   if (!api.expert_cache_layers || api.expert_cache_layers(m, nullptr, 0, &n) != 0 || n == 0) return layers;
   layers.resize(n);
-  if (api.expert_cache_layers(m, layers.data(), n, &n) != 0) n = 0;
-  layers.resize(std::min<size_t>(n, layers.size()));
+  if (api.expert_cache_layers(m, layers.data(), n, &n) != 0) layers.clear();
   return layers;
 }
 

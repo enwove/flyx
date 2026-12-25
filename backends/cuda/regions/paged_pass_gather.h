@@ -28,8 +28,8 @@
 namespace flyx::cuda {
 
 // A layer as its paged groups hold it (paged::paged_gather_layer), with the experts the bound layout leaves off the
-// device.  A pass reads each of those from its pinned host pages through the group table (layer.group_bases:
-// paged_cold_in_place), and copies them from there.
+// device.  A pass reads each of those from its pinned host pages through the group table (layer.group_bases), and
+// copies them from there.
 struct PassGatherLayer {
   PagedGatherLayer layer;
   int cold_experts = 0;
@@ -143,11 +143,11 @@ inline void check(cudaError_t e, const char* what) {
 }
 }  // namespace pass_gather_detail
 
-// The gathered slice.  The caller has checked paged_pass_gather_refusal (null); it is checked again here, as a refusal,
-// not as a silent fallback.  The copies run in waves of S experts (pass_gather_slots) into the ring's halves in turn,
-// the gate|up planes of every wave then the down planes: a walk of the lane (StageLane) whose items are those copies
-// in the order the GEMMs read them, item c taking half c % 2 (its pair of events), so a wave's GEMM waits for its
-// copies and the copy two items later for that GEMM (the half it overwrites).  The lane forks right after the plan, so
+// The gathered slice, which the caller has checked paged_pass_gather_refusal takes (null).  The copies run in waves of
+// S experts (pass_gather_slots) into the ring's halves in turn, the gate|up planes of every wave then the down planes:
+// a walk of the lane (StageLane) whose items are those copies in the order the GEMMs read them, item c taking half
+// c % 2 (its pair of events), so a wave's GEMM waits for its copies and the copy two items later for that GEMM (the
+// half it overwrites).  The lane forks right after the plan, so
 // the first copies run beside the GEMM of the experts on the device.  How many experts the router sent off the device
 // comes back to the host (count_host) while that GEMM runs, and only the waves that hold copies are launched: a short
 // prompt touches a few of a layer's experts off the device, and every wave launched past them would still run its
@@ -158,8 +158,6 @@ inline void check(cudaError_t e, const char* what) {
 // slice that would read it is refused.
 inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSlice& r) {
   using namespace pass_gather_detail;
-  if (const char* why = paged_pass_gather_refusal(pl, r))
-    throw std::logic_error(std::string("paged pass gather: a slice it refuses (") + why + ")");
   const PagedGatherLayer& l = pl.layer;
   const int H = l.hidden, I = l.inter, E = l.n_experts, K = l.top_k, R = r.rows, M = R * K;
   const int S = pass_gather_slots(pl, M, r.ring_bytes);

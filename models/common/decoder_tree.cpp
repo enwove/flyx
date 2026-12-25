@@ -41,7 +41,7 @@ int32_t dtype(const flyx_model_desc& d, int wi) {
   return t ? t->dtype : -1;
 }
 
-// Whether an attention block's indexer is DeepSeek's lightning indexer (ABI 142, FLYX_INDEX_DSA: NemoChonk's).
+// Whether an attention block's indexer is DeepSeek's lightning indexer (FLYX_INDEX_DSA: NemoChonk's).
 bool has_dsa_indexer(const flyx_attn_block& a) { return a.has_indexer && a.index_mode == FLYX_INDEX_DSA; }
 
 // A block's node: its weights as packed, and its adapters as the backend carves them (adapter_sizing: the padded
@@ -139,7 +139,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
       if (dsa) {
-        // DSA (ABI 142): the indexer's query heads and head weights (op_sizing's index rows) and its query input's
+        // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
         // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
         ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
         ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
@@ -151,7 +151,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;
       const int vw = g.nv * g.dv;
-      const int u = std::max(g.updates, 1);  // delta steps a token (ABI 142: a gated delta product's)
+      const int u = std::max(g.updates, 1);  // delta steps a token (a gated delta product's)
       // The projections' rows: the convolved channels, z's, then b's u and a's one a value head.
       ws.proj = std::max(ws.proj, flyx_gdn_channels(&g) + vw + (u + 1) * g.nv);
       ws.act = std::max(ws.act, vw);
@@ -162,7 +162,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.gdn_dv = std::max(ws.gdn_dv, g.dv);
       ws.gdn_updates = std::max(ws.gdn_updates, u);
       ws.k_max = std::max({ws.k_max, g.hidden, vw});
-      if (g.qkv < 0)  // q, k and v apart (ABI 142), the convolved channels' rows in that order
+      if (g.qkv < 0)  // q, k and v apart, the convolved channels' rows in that order
         add_decode_once(ws, d, {g.q, g.k, g.v, g.z, g.b, g.a}, g.hidden);
       else
         add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
@@ -170,7 +170,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       add_lora_part(ws, 4, max_lora_rank(g.lora), g.hidden, vw);
     } else if (blk.kind == FLYX_BLOCK_MLP) {
       const auto& f = blk.mlp;
-      // FLYX_MOE_RELU2 (ABI 142) has no gate: up's rows alone, no gate half.
+      // FLYX_MOE_RELU2 has no gate: up's rows alone, no gate half.
       ws.proj = std::max(ws.proj, f.act == FLYX_MOE_RELU2 ? f.inter : 2 * f.inter);
       ws.act = std::max(ws.act, f.inter);
       ws.k_max = std::max({ws.k_max, f.hidden, f.inter});
@@ -204,7 +204,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
         add_decode_once(ws, d, {e.shared_down}, e.shared_inter);
       }
       if (e.latent > 0) {
-        // Latent experts (ABI 142): the routed rows projected to the latent width, the experts' sum back to hidden.
+        // Latent experts: the routed rows projected to the latent width, the experts' sum back to hidden.
         ws.moe_latent = std::max(ws.moe_latent, e.latent);
         add_decode_once(ws, d, {e.latent_down}, e.hidden);
         add_decode_once(ws, d, {e.latent_up}, e.latent);
@@ -248,7 +248,7 @@ uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block)
                     block);
 }
 
-// A wide residual's READ or WRITE block's bytes (ABI 142), as packed: a READ's weights and norm and, with has_side,
+// A wide residual's READ or WRITE block's bytes, as packed: a READ's weights and norm and, with has_side,
 // its side read's weights and norm (a READ without one has side_weights 0, which names a weight); a WRITE's weights and
 // retention.  Throws `refusal` where `block` is neither, or no READ where `read_only`.
 uint64_t wide_residual_bytes(const flyx_model_desc& d, int block, bool read_only, const std::string& refusal) {
@@ -332,8 +332,6 @@ uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {
 ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) {
   if (spec.mixers.size() != spec.ffns.size())
     throw std::invalid_argument("decoder tree: mixers and ffns differ in count");
-  if (!spec.layer_extras.empty() && spec.layer_extras.size() != spec.mixers.size())
-    throw std::invalid_argument("decoder tree: layer_extras is neither empty nor one list a layer");
   GenericWorkspaceDims ws = target_workspace(d, spec.force_q8);
   drafters::widen_workspace(d, &ws);
   auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
@@ -376,7 +374,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
     layer.dims.hidden = d.hidden;
 
-    // The wide residual's READ and WRITE blocks the layer runs (ABI 142), stated with its mixer: a layer's dense
+    // The wide residual's READ and WRITE blocks the layer runs, stated with its mixer: a layer's dense
     // weights are one object, its mixer's and FFN's, as the backends pack a layer's blocks.
     uint64_t extra_bytes = 0;
     if (!spec.layer_extras.empty())
@@ -398,8 +396,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       gn.dims.gdn_dk = g.dk;
       gn.dims.gdn_dv = g.dv;
       gn.dims.gdn_conv = g.conv;
-      gn.dims.gdn_updates = std::max(g.updates, 1);
-      const bool split = g.qkv < 0;  // q, k and v apart (ABI 142; read only then)
+      const bool split = g.qkv < 0;  // q, k and v apart (read only then)
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
                                        g.out_norm.w, g.rule == FLYX_GDN_RULE_SSM ? g.conv_b : -1,
@@ -422,7 +419,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       an.dims.head_dim = a.head_dim;
       an.dims.sliding_window = a.window;
       if (dsa) {
-        // DSA (ABI 142): one-token groups, the layer's token_budget of them kept (DecoderTree::manifest stamps the
+        // DSA: one-token groups, the layer's token_budget of them kept (DecoderTree::manifest stamps the
         // same selection on the layer's steps).
         an.dims.qsa_index_heads = a.index_heads;
         an.dims.qsa_index_dim = a.index_dim;
@@ -465,8 +462,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       body.children.push_back(std::move(layer));
       continue;
     }
-    if (spec.ffns[i] >= d.n_blocks)
-      throw std::invalid_argument("decoder tree: layer " + lp + "'s FFN is neither an MLP nor routed experts");
     const flyx_block& fb = d.blocks[spec.ffns[i]];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;
@@ -511,9 +506,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                          e.has_expert_scale ? e.expert_scale : -1, e.has_post_norm ? e.post_norm.w : -1,
                          e.has_out_norm ? e.out_norm.w : -1, e.has_out_norm ? e.out_scale : -1},
                         -1);
-      // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
+      // Latent experts: the projections to and from the latent width and the routed sum's norm.
       if (e.latent > 0) own += node_bytes(d, {e.latent_down, e.latent_up, e.latent_norm.w}, -1);
-      mn.dims.moe_latent = std::max(e.latent, 0);
       if (beside) shared += mlp_bytes(d, *beside, e.mlp);
       mn.dims.moe_router_bytes = double(own);
       mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
@@ -546,7 +540,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
   // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
   // own adapter (none a decoder builds today) is carved and pinned with it, and the wide residual's READ the head's
-  // step runs first (ABI 142: NemoChonk's) joins it.
+  // step runs first (NemoChonk's) joins it.
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;
   uint64_t head_extra_bytes = 0;

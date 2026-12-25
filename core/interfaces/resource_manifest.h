@@ -151,8 +151,7 @@ struct StepUse {
   Access access = Access::read;
   uint64_t write_bytes = 0;  // of those, what the step changes (written back when the piece lives in host memory)
   // The use reads this many bytes in place from host memory when the object is read in place (decode's experts:
-  // the routed ones only); 0: `bytes`.  Every such read is priced at the mapped rate: a prompt pass's experts read
-  // slower than that state the bytes a read at that rate moves in the time (plan::price_pass_in_place_reads).
+  // the routed ones only); 0: `bytes`.
   uint64_t read_in_place_bytes = 0;
   // Byte offset inside the object for this use's read/live span, and separate byte offset for its written span
   // (e.g. KV reads [0, seen*row) and writes [(seen-r)*row, seen*row); row_result slice s lives at begin_of(s)*H*4).

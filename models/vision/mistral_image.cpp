@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cfloat>
-#include <climits>
 #include <cmath>
 
 namespace flyx::models::vision {
@@ -228,11 +227,6 @@ bool MistralVisionAdapter::preprocess(const interfaces::RgbImage& img, int max_t
   }
   const int P = p_.patch_size, M = p_.merge_size, tile = P * M;
   const MistralGrid g = grid(img.width, img.height, max_tokens_budget);
-  if (g.cols <= 0 || g.rows <= 0 || int64_t(g.cols) * tile > INT_MAX / kChannels ||
-      int64_t(g.rows) * tile > INT_MAX / kChannels || int64_t(g.cols) * g.rows > INT_MAX / (M * M)) {
-    if (err) *err = "image token grid overflows";
-    return false;
-  }
   const int dw = g.cols * tile, dh = g.rows * tile;
   const std::vector<float> pixels = resize_area_rgb(img.rgb.data(), img.width, img.height, dw, dh);
 

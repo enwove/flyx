@@ -4,17 +4,12 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
-#include <numeric>
 #include <stdexcept>
-#include <string>
 
 namespace flyx::cuda::paged {
 
 namespace {
-
-thread_local int turns_held = 0;  // ExpertCacheTurn::held
 
 constexpr size_t kAlign = 64;
 size_t aligned(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
@@ -95,13 +90,11 @@ int64_t most_slots(const flyx_bmodel* m, const ExpertCacheState& c, const Expert
   return std::min<int64_t>(INT32_MAX, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
 }
 
-int fixed_percent(const flyx_bmodel* m) { return std::clamp(m->opt.expert_cache_static, 0, 100); }
-
 // The slots the options leave a layer with `residents` experts on the device, `candidates` of them with a host copy
 // they keep: expert_cache_static's part of the residents, the hottest, keeps its place, within most_slots.
 int64_t slots_left(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, int64_t residents,
                    int64_t candidates) {
-  return std::min(std::max<int64_t>(0, candidates - residents * fixed_percent(m) / 100), most_slots(m, c, l));
+  return std::min(std::max<int64_t>(0, candidates - residents * m->opt.expert_cache_static / 100), most_slots(m, c, l));
 }
 
 // Whether the options leave a layer top-k slots at the most residents it can have (all of its experts but one).
@@ -357,12 +350,13 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
     const ExpertCacheLayer& l = c.layers[li];
     const ExpertLayer& el = st.expert_layers[li];
     if (!l.tables.head || !layer_takes_cache(m, el) || !slots_can_serve(m, c, l, el)) continue;
-    if (*n < capacity) out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), fixed_percent(m), l.live ? 1 : 0};
+    if (*n < capacity)
+      out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), m->opt.expert_cache_static, l.live ? 1 : 0};
     ++*n;
   }
 }
 
-ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) {
   ExpertCacheBlocks n;
   if (!m || !m->paged_weights) return n;
   const PagedWeightsState& st = *m->paged_weights;
@@ -371,9 +365,11 @@ ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only) {
     const ExpertCacheLayer& l = c.layers[li];
     const ExpertLayer& el = st.expert_layers[li];
     if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el) && slots_can_serve(m, c, l, el))) continue;
+    const bool drafter = st.drafter_expert_layer >= 0 && el.physical_layer == st.drafter_expert_layer;
+    const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
     for (int b : el.moe_blocks) {
-      ++n.blocks;
-      if (std::get<MoeBlock>(m->blocks[size_t(b)]).latent > 0) ++n.beside;
+      n.blocks += launches;
+      if (std::get<MoeBlock>(m->blocks[size_t(b)]).latent > 0) n.beside += launches;
     }
   }
   return n;
@@ -389,18 +385,14 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   c.dirty = true;
   c_ = &c;
   st_ = st;
-  ++turns_held;
 }
 
 ExpertCacheTurn::~ExpertCacheTurn() {
   if (!c_) return;
-  --turns_held;
   // This turn's end, for the next one.  (It fails only where the device did, which every later call reports; a
   // destructor does not throw.)
   if (cudaEventRecord(c_->turn, st_) != cudaSuccess) (void)cudaGetLastError();
 }
-
-bool ExpertCacheTurn::held() noexcept { return turns_held > 0; }
 
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept {
   if (!m || !m->paged_weights) return;

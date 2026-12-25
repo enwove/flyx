@@ -184,6 +184,8 @@ struct Fixture {
   PlanAllocator alloc;
   MockBackend mock;
   flyx_backend_api api{};
+  PublishOverhead publish;
+  PromptTouchTable touch;
   UnifiedExecutionLoop loop;
   static constexpr int64_t kCtx = 16384;
 
@@ -202,6 +204,8 @@ struct Fixture {
     ctx.planner = &planner;
     ctx.allocator = &alloc;
     ctx.speeds = &speeds;
+    ctx.publish_overhead = &publish;
+    ctx.prompt_touch = &touch;
     ctx.model_name = "tiny_moe";
     ctx.snapshot_state = [](const WorkBatch&) {
       RuntimeStateSnapshot st;

@@ -5,8 +5,9 @@
 //    (channel-interleaved, its float32 matrix held exact) and the adapter to the text model's width, every tensor
 //    read but the [IMG_BREAK] row; the adapter Mistral's preprocessing with the file's mean and std;
 //  * what is refused, with the reason: another projector, Pixtral-12B's tower (no merger), another model's projector
-//    (another width), another merge, a feed-forward that is not gated SiLU, a tensor the tower does not read, a
-//    missing or misshapen one, token ids past the vocabulary, a std of zero.
+//    (another width), another merge, a feed-forward that is not gated SiLU, a file without its preproc_image_size,
+//    layer_norm_epsilon or rope.freq_base, a tensor the tower does not read, a missing or misshapen one, token ids
+//    past the vocabulary, a std of zero.
 //   pixtral_models_test --listing FILE.json   the same for a real file's header, listed as JSON ({"header": its
 //                                             header as flyx's GGUF reader gives it, "tensors": [{name, type, ne}]})
 #include <cstdio>
@@ -219,6 +220,12 @@ void refused() {
   m = nemochonk(3072, FLYX_DT_BF16);
   m.header["gguf"].erase("clip.use_silu");
   refusal(m, nano, "gated SiLU", "a feed-forward without use_silu");
+  for (const char* key : {"clip.vision.preproc_image_size", "clip.vision.attention.layer_norm_epsilon",
+                          "clip.rope.freq_base"}) {
+    m = nemochonk(3072, FLYX_DT_BF16);
+    m.header["gguf"].erase(key);
+    refusal(m, nano, std::string("GGUF without ") + key, std::string("an mmproj without ") + key);
+  }
   m = nemochonk(3072, FLYX_DT_BF16);
   m.add("v.blk.3.attn_q.bias", FLYX_DT_F32, {2048});
   refusal(m, nano, "is none of the tower's", "a bias");

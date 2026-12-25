@@ -34,10 +34,10 @@ struct LlamaKldRecord {
   double log_prob(size_t i) const { return double(floor) + double(scale) * double(codes[i]); }
 };
 
-// The log-probability at or below which the file does not resolve an entry (16 below the largest logit, less the
-// normalizer).  llama.cpp's own --kl-divergence sums only the entries above it; compare_position does the same, so that
-// its numbers and llama.cpp's mean the same thing.
-inline constexpr double kLlamaKldResolved = -16.0;
+// llama.cpp's --kl-divergence cut: its own sum takes the entries above log-probability -16 alone (the file resolves
+// entries down to the floor, 16 below the largest logit less the normalizer, which is -16 or lower); compare_position
+// takes the same ones, so that its numbers and llama.cpp's mean the same thing.
+inline constexpr double kLlamaKldCut = -16.0;
 
 // One position compared: llama.cpp's record (the reference) against flyx's log-probabilities over the same vocabulary.
 struct LlamaKldPosition {
@@ -65,8 +65,8 @@ class LlamaKldBase {
   int32_t first_token() const { return tokens_.front(); }
   // Chunk c's n_ctx tokens as the model read them: the file's, the first replaced by bos where bos >= 0.
   std::vector<int32_t> chunk_tokens(int32_t chunk, int32_t bos) const;
-  // The next record in the file's order (chunk after chunk, position after position); false at the end or on a
-  // record that is no distribution.
+  // The next record in the file's order (chunk after chunk, position after position), of a file open() took; false at
+  // the end or on a record that is no distribution.
   bool next(LlamaKldRecord* r, std::string* err);
 
  private:

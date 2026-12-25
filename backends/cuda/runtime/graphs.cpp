@@ -244,30 +244,12 @@ void load_graph_kernels(cudaGraph_t g) {
   cudaGetLastError();
 }
 
-std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m) {
-  if (paged::ExpertCacheTurn::held())
-    throw std::logic_error("cuda: the round graphs' lock asked for under an expert cache turn (lock order)");
-  return std::unique_lock<std::mutex>(const_cast<flyx_bmodel*>(m)->graph_mu);
-}
-
-void PrefillMutex::lock() {
-  if (paged::ExpertCacheTurn::held())
-    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
-  mu_.lock();
-}
-
-bool PrefillMutex::try_lock() {
-  if (paged::ExpertCacheTurn::held())
-    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
-  return mu_.try_lock();
-}
-
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
     if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
   // Graph captures are invalidated via opened_epoch on layout changes.
 }
@@ -300,12 +282,12 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 }  // namespace
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips) {
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips >= flips)) return;
   it->second.bytes = bytes;
   it->second.gathered_at_count = count_gathered_moe(m, p);
-  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, it->second.mtp_steps);
   it->second.cached_at_count = cached.blocks;
   it->second.beside_at_count = cached.beside;
   it->second.counted = true;
@@ -313,12 +295,12 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
 }
 
 void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   if (const auto it = m->round_graphs.find(p); it != m->round_graphs.end()) ++it->second.rounds;
 }
 
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs.erase(p);
 }
 
@@ -350,7 +332,7 @@ void count_round_graphs(flyx_bmodel* m) {
     if (!current(g)) {
       g.bytes = round_graph_size(const_cast<flyx_plan*>(plan), s).bytes;
       g.gathered_at_count = count_gathered_moe(m, plan);
-      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true);
+      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
       g.cached_at_count = cached.blocks;
       g.beside_at_count = cached.beside;
       g.counted = true;
@@ -469,13 +451,12 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     ++qsa_blocks;
     if (a->kv >= 0 && size_t(a->kv) < s.kv.size() && s.kv[size_t(a->kv)].qsa_host()) ++qsa_hosted_blocks;
   }
-  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false);
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
     others += page_n;       // cudaLaunchHostFunc node per pageable layer
   }
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   // Before the experts open deferred are packed, a plan no session counted is given a provisional estimate, not captured
   // (pending_round_graph_bytes).  Only seq_size counts (count): no sequence of the model exists until the pack.
   const bool pending = count && experts_pending(m);
@@ -531,6 +512,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
     // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it).
+    const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
     const size_t uncached =
         g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
     const size_t unforked = g.counted && cacheable.beside > g.beside_at_count

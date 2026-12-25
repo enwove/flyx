@@ -4,11 +4,12 @@ llama.cpp's binaries and the files.
 
     python tests/e2e/check_nemochonk.py --bin BUILD/bin --llama LLAMA/build/bin --work DIR \
         --model Nano-MXFP4.gguf --mtp mtp-Nano-MXFP4.gguf --mmproj mmproj-Nano-Q8_0.gguf --images DIR \
-        --texts bench/quality/texts/*.txt ... --long-texts LONG.txt ... --llama-src LLAMA \
+        --texts bench/quality/texts/*.txt --long-texts LONG.txt ... --llama-src LLAMA \
         [--steps kl chunked mtp precision speed vision scans compare] [--index32-bin BUILD32/bin] \
         [--base-bin BASE/bin] [--qwen Qwen3.5-4B.gguf --main-bin MAIN/bin] [--llama-args "-ngl 99 --n-cpu-moe 24"]
     python tests/e2e/check_nemochonk.py --bin ... --llama ... --work DIR --model Flash-MXFP4.gguf \
-        --mtp mtp-Flash-MXFP4.gguf --texts T1 T2 T3 T4 --steps flash scans
+        --mtp mtp-Flash-MXFP4.gguf --texts bench/quality/texts/{code_py,design_en,models_en,zh}.txt \
+        --steps flash scans
 
 Every command line and its output go to WORK/<step>/<name>.log.  The table has a row a number: the step, what it
 measured, the number, its bar, and ok, FAIL, recorded (no bar: the number goes to the docs) or not run (why: an input it
@@ -21,19 +22,25 @@ kl         KL against llama.cpp: for each --texts file, llama-perplexity -m MODE
            (--llama-chunks, default 2: 510 positions a text) --kl-divergence-base WORK/kl/<text>.kld -cmoe
            --no-op-offload, then one kld MODEL --ref-llama-cpp ... over them all.  Bars: mean KL D(llama.cpp || flyx)
            <= 0.01, p99 <= 0.1, the same top-1 >= 97%.  Each text at least 2 x 512 tokens long.
-chunked    passes of 16 rows against the default's: kld MODEL --text (the --texts) --start S --tokens N --save (the
-           default prefill), then the same with --prefill-chunk 16 --ref.  The gated delta product's chunks keep one
-           grid of pseudo-rows whatever the pass, so the bits are the default's: mean KL 0, the same top-1 100%.
+chunked    prefill in passes of 64 rows against the default's: kld MODEL --text (the --texts) --start S --tokens N
+           --save (the default prefill, its automatic passes), then the same with --prefill-chunk 64 --save; every
+           compared position's log-probabilities the default's bit for bit (numerics.md, class K: among passes of more
+           than 16 rows, a row's result depends neither on where its pass ends nor, where the pass starts at a multiple
+           of the prefill alignment, 32 with the chunked recurrence, on where it starts; a pass of 16 rows or fewer
+           computes as a round does, with a round's kernels and other bits).  Where positions differ, their mean KL
+           D(default || 64 rows) and the same top-1 are recorded.  S a multiple of 64.
 mtp        the MTP: flyx bench MODEL --drafter-file MTP --prompts SET --limit P -n 256 --json on chat_short and
            code_short, greedy and seeded (--temperature 0.7 --top-p 0.95 --seed 7); plain (--no-spec), then MTP chains
            (--no-draft-trees) and MTP trees (--draft-trees): every prompt's tokens must be plain decoding's; tokens a
            round recorded, below 1.5 a FAIL.
-precision  kld --save with --index32-bin's build (the model's index_key_bits set to 32) and --ref with this one, on
-           --long-texts at positions 8K and 32K: mean KL <= 1e-3.  llama.cpp's KL of binary16 K/V against float32 on the
-           same file (llama-perplexity -c 8192 --chunks 1 -ctk f32 -ctv f32 --kl-divergence-base, then the default
-           caches with --kl-divergence; a --long-texts file of 16K tokens or more): <= 1e-3.  llama.cpp's index-key
-           cache type, read from --llama-src (the indexer's cache made with the attention's type_k, the context's, and
-           that type's default): the model's 16 must be its default (GGML_TYPE_F16).
+precision  kld --save with --index32-bin's build and --ref with this one, on --long-texts at positions 8K and 32K: mean
+           KL <= 1e-3.  --index32-bin is a build of this commit with one line changed: in models/nemochonk/nemochonk.cpp
+           (NemoChonk::attention_block), `a.index_key_bits = 16;` made `a.index_key_bits = 32;` (float32 index
+           keys; no option sets it).  llama.cpp's KL of binary16 K/V against float32 on the same file
+           (llama-perplexity -c 8192 --chunks 1 -ctk f32 -ctv f32 --kl-divergence-base, then the default caches with
+           --kl-divergence; a --long-texts file of 16K tokens or more): <= 1e-3.  llama.cpp's index-key cache type,
+           read from --llama-src (the indexer's cache made with the attention's type_k, the context's, and that type's
+           default): the model's 16 must be its default (GGML_TYPE_F16).
 speed      flyx bench on moe_offload and code_short, -n 128, plain and MTP; prefill of prompt_6k.txt; llama-bench -fa 1
            -p 512 -n 128 -r 2: recorded.  --qwen with --main-bin: Qwen3.5-4B's decode with --main-bin's build and this
            one, the same flags, within 2%.
@@ -74,12 +81,18 @@ import urllib.request
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "bench" / "quality"))
+from kld_save import read_kld_save  # noqa: E402
+
 STEPS = ("kl", "chunked", "mtp", "precision", "speed", "vision", "flash", "scans", "compare")
 # llama.cpp's reference runs: the experts on the CPU, prompt batches included.  Its CUDA MXFP4 experts take 4-bit
 # activations, whose own KL against this path (0.038 on Nano) is past the kl step's bar.
 LLAMA_EXACT = ["-cmoe", "--no-op-offload"]
 GGML_MXFP4, MXFP4_BLOCK_BYTES = 39, 17  # a block: one E8M0 scale, then 32 four-bit values
 SEEDED = ["--temperature", "0.7", "--top-p", "0.95", "--seed", "7"]
+# The chunked step's passes: more than 16 rows (a prompt pass's kernels) and a multiple of the chunked recurrence's
+# alignment (32), so that the default's bits are guaranteed (numerics.md, class K)
+CHUNKED_ROWS = 64
 # kld's totals line: positions, mean KL, p90, p99, the same top-1
 KLD_ALL = re.compile(r"^all\s+(\d+) positions\s+KL mean\s+(-?[\d.]+)\s+p90\s+(-?[\d.]+)\s+p99\s+(-?[\d.]+)\s+"
                      r"same top-1\s+([\d.]+)%", re.M)
@@ -198,16 +211,29 @@ def kl_against_llama(r: Runner, a, t: Table, step: str, model: Path):
 
 def chunked(r: Runner, a, t: Table):
     step = "chunked"
+    what = f"--prefill-chunk {CHUNKED_ROWS} against the default"
     if not a.texts:
-        return t.not_run(step, "passes of 16 rows against the default's", "no --texts")
-    ref = r.dir(step) / "default.bin"
+        return t.not_run(step, what, "no --texts")
+    if a.kld_start < CHUNKED_ROWS or a.kld_start % CHUNKED_ROWS:
+        raise StepFailed(f"--kld-start {a.kld_start}: the chunked step prefills a multiple of {CHUNKED_ROWS} tokens")
     texts = [x for text in a.texts for x in ("--text", text)]
     common = [exe(a.bin, "kld"), a.model, *texts, "--start", a.kld_start, "--tokens", a.kld_tokens]
-    r.run(step, "save", [*common, "--save", ref])
-    s = kld_totals(r.run(step, "ref", [*common, "--prefill-chunk", "16", "--ref", ref]))
-    what = f"--prefill-chunk 16 against the default, {s['n']} positions"
-    t.held(step, f"the same top-1, {what}", f"{s['top1']:.2f}%", "100%", s["top1"] >= 100)
-    t.held(step, "mean KL", f"{s['mean']:.6f}", "0 (the same bits)", s["mean"] == 0)
+    default, chunks = r.dir(step) / "default.bin", r.dir(step) / f"chunk{CHUNKED_ROWS}.bin"
+    r.run(step, "default", [*common, "--save", default])
+    r.run(step, f"chunk{CHUNKED_ROWS}", [*common, "--prefill-chunk", CHUNKED_ROWS, "--save", chunks])
+    (want_tokens, want), (got_tokens, got) = read_kld_save(default), read_kld_save(chunks)
+    if not np.array_equal(want_tokens, got_tokens) or want.shape != got.shape:
+        raise StepFailed(f"{default.name} and {chunks.name} hold other tokens or positions")
+    want, got = want.reshape(-1, want.shape[-1]), got.reshape(-1, got.shape[-1])
+    same = (want.view(np.uint32) == got.view(np.uint32)).all(axis=-1)
+    t.held(step, f"{what}: positions whose log-probabilities are the default's bit for bit", f"{same.sum()} of "
+           f"{len(same)}", "all", bool(same.all()))
+    if not same.all():
+        p, q = want[~same].astype(np.float64), got[~same].astype(np.float64)
+        kl = (np.exp(p) * (p - q)).sum(axis=-1)
+        top = (p.argmax(axis=-1) == q.argmax(axis=-1)).mean()
+        t.record(step, "those positions: mean KL D(default || chunked), the same top-1", f"{kl.mean():.3g}, "
+                 f"{100 * top:.2f}%")
 
 
 # -- mtp: the MTP's output is plain decoding's
@@ -377,20 +403,6 @@ def compare(r: Runner, a, t: Table):
 # -- vision: against llama.cpp's top 20
 
 
-def read_kld_save(path: Path) -> tuple[list[int], np.ndarray]:
-    """kld --save's file: 'FLYXKLD1', int32 vocab, texts, tokens a text, the tokens, then a float32 log-probability
-    row over the vocabulary a position (the distribution after the position's token)."""
-    raw = path.read_bytes()
-    if raw[:8] != b"FLYXKLD1":
-        raise StepFailed(f"{path} is not a kld --save file")
-    vocab, texts, length = np.frombuffer(raw, dtype=np.int32, count=3, offset=8)
-    if texts != 1:
-        raise StepFailed(f"{path}: {texts} texts, one expected")
-    tokens = np.frombuffer(raw, dtype=np.int32, count=length, offset=20).tolist()
-    rows = np.frombuffer(raw, dtype=np.float32, offset=20 + 4 * length).reshape(-1, vocab)
-    return tokens, rows
-
-
 def vision_kld_command(a, image: Path, answer: Path, tokens: int, saved: Path) -> list:
     """The vision step's kld run, at llama-server's context (VISION_CTX): kld's own default (2048) shrinks an image of
     more than 888 tokens, which llama.cpp takes whole."""
@@ -479,6 +491,9 @@ def vision(r: Runner, a, t: Table):
         if taken != own:  # flyx shrank it: another image than llama.cpp's
             continue
         tokens, rows = read_kld_save(saved)
+        if len(tokens) != 1:
+            raise StepFailed(f"{saved}: {len(tokens)} texts, one expected")
+        tokens, rows = tokens[0].tolist(), rows[0]
         if tokens != ids:
             t.held(step, f"{image.name}: flyx's tokens of llama.cpp's answer", "other tokens", "llama.cpp's",
                    False)
@@ -502,7 +517,6 @@ def vision(r: Runner, a, t: Table):
         t.held(step, f"top-20 KL D(llama.cpp || flyx), {positions} positions of {len(images)} images",
                f"{mean:.5f}", "<= 0.02", mean <= 0.02)
         t.held(step, "the same top-1", f"{100 * same / positions:.2f}%", ">= 95%", same >= 0.95 * positions)
-    t.not_run(step, "[IMG_BREAK] from the mmproj's float32 row", "this build reads the text table's row only")
 
 
 # -- flash: NemoChonk Flash
@@ -617,14 +631,16 @@ def main():
     ap.add_argument("--llama-chunks", type=int, default=2, help="llama-perplexity's chunks a text (default 2)")
     ap.add_argument("--llama-src", type=Path, help="llama.cpp's source at the tested commit, for the precision step")
     ap.add_argument("--kld-start", type=int, default=384,
-                    help="the chunked step's prefilled tokens (default %(default)s)")
+                    help=f"the chunked step's prefilled tokens, a multiple of {CHUNKED_ROWS} (default %(default)s)")
     ap.add_argument("--kld-tokens", type=int, default=128,
                     help="the chunked step's compared positions (default %(default)s)")
     ap.add_argument("--mtp-prompts", type=int, default=10, help="the mtp step's prompts a set (default %(default)s)")
     ap.add_argument("--precision-tokens", type=int, default=64,
                     help="the precision step's compared positions a depth (default %(default)s)")
     ap.add_argument("--vision-prompt", default="Describe this image in detail.", help="the vision step's question")
-    ap.add_argument("--index32-bin", type=Path, help="the precision step: a build whose model sets index_key_bits 32")
+    ap.add_argument("--index32-bin", type=Path,
+                    help="the precision step: a build of this commit with a.index_key_bits = 32 in "
+                         "models/nemochonk/nemochonk.cpp's NemoChonk::attention_block (float32 index keys)")
     ap.add_argument("--base-bin", type=Path, help="the compare step: the build whose speed this one's is compared with")
     ap.add_argument("--qwen", type=Path, help="the speed step: Qwen3.5-4B's file, run with this build and --main-bin's")
     ap.add_argument("--main-bin", type=Path, help="the speed step: a build of main, for --qwen")

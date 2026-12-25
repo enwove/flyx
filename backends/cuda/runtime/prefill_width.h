@@ -11,8 +11,8 @@ inline int sequence_prefill_width(const std::multiset<int>& live_rows, int alloc
   return live_rows.empty() ? allocated_rows : *live_rows.rbegin();
 }
 
-template <typename Mutex, typename Seq, typename Build>
-void build_sequence(Mutex& prefill_mu, Seq& probe, Seq& seq, Build build) {
+template <typename Seq, typename Build>
+void build_sequence(std::mutex& prefill_mu, Seq& probe, Seq& seq, Build build) {
   // Keep the geometry the dry run priced until the live pool holds and maps its shared slab pages.
   std::lock_guard lock(prefill_mu);
   build(probe);

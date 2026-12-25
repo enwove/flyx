@@ -259,6 +259,7 @@ void Engine::close_model() {
   active_draft_weights_.clear();
   drafter_ = "none";
   decode_shape_ = {};
+  bound_pass_rows_ = 0;
   budget_ = plan::Budget{};
   ledger_.set_budget(0);
   host_ledger_.set_budget(0);
@@ -529,7 +530,7 @@ void Engine::refresh_cold_layer_caps() {
         const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
         if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
       }
-      // The pass rate needs the bound experts (ABI 142): a load that probed before binding them had none.
+      // The pass rate needs the bound experts: read here, once they are bound, never by the load's probe.
       const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
       if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
         hardware_speeds_.pass_host_read_bytes_per_ms = pass;
@@ -657,7 +658,8 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
   if (draft_layouts_apart_) {
     const int here = draft_share_ > 0.0 ? 1 : 0;
     draft_layouts_[here].prices = seeded;
-    if (const plan::UnifiedPlan& other = draft_layouts_[1 - here].plan; other.ok && other.manifest)
+    // The layout not entered is held until now, for this price alone.
+    if (const plan::UnifiedPlan other = std::exchange(draft_layouts_[1 - here].plan, {}); other.ok && other.manifest)
       draft_layouts_[1 - here].prices = price_layout_rounds(other, *other.manifest, prices_.at, cache_layers);
   }
   if (opt_.verbose) {
@@ -1426,7 +1428,17 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
 }
 
 bool Engine::keep_bound_pass_rows(int rows, std::string* err) {
-  if (rows <= 0) return true;
+  if (rows > 0) {
+    // None where the backend's sessions keep no room for such passes: a session's bill the same with it (seq_size).
+    std::lock_guard lock(session_mu_);
+    const auto bill = [&](int room) {
+      flyx_seq_layout layout = full_session_.layout;
+      layout.bound_pass_rows = room;
+      flyx_seq_size size{};
+      return api_->seq_size(bm_, &layout, &size) == 0 ? plan::session_device_bill(size, true) : 0;
+    };
+    if (bill(rows) <= bill(0)) rows = 0;
+  }
   if (rows > prefill_chunk_ && !plans_.bound &&
       plan::lower_bound_prefill(api_, bm_, *model_, rows, &plans_.bound) != 0) {
     const char* detail = api_->last_error ? api_->last_error() : nullptr;
@@ -1435,10 +1447,9 @@ bool Engine::keep_bound_pass_rows(int rows, std::string* err) {
   }
   std::lock_guard lock(session_mu_);
   if (full_session_.layout.bound_pass_rows != rows) {
-    const int was = std::exchange(kept_bound_pass_rows_, rows);
-    if (!take_context(opt_.max_ctx, err)) return kept_bound_pass_rows_ = was, false;
+    const int was = std::exchange(bound_pass_rows_, rows);
+    if (!take_context(opt_.max_ctx, err)) return bound_pass_rows_ = was, false;
   }
-  bound_pass_rows_.store(rows, std::memory_order_relaxed);
   return true;
 }
 
@@ -2155,8 +2166,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
   // prompt passes on the bound decode layout: a width the options fix, no wider than an explicit prefill_chunk; a
   // priced one is kept once the decode layout is solved (enter_load_layout).
-  kept_bound_pass_rows_ =
-      std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
+  bound_pass_rows_ = std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
   loaded_open_ = open_oo;
   loaded_open_.options = nullptr;
   loaded_open_text_ = open_text;
@@ -2932,18 +2942,18 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
   if (hardware_speeds_.valid()) {
     decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
     // The room every session keeps for prompt passes on its bound decode layout: the options' (kept since the load's
-    // start), else priced on the layout just solved; the sessions' bytes then change, and the layout is solved again
-    // with them (and with the planner's state the quotes left), its solve timed as the one of the layout decoding runs
-    // in.  A compact publish keeps the room the first one kept.
+    // start), else priced on the layout just solved.  Where the width kept changes, the sessions' bytes and the decode
+    // plans' stage change with it, and the layout is solved again with them (and with the planner's state the quotes
+    // left), its solve timed as the one of the layout decoding runs in.  A compact publish keeps the room the first one
+    // kept.
     if (!compact) {
-      const int rows = opt_.bound_pass_rows >= 0 ? kept_bound_pass_rows_
+      const int was = bound_pass_rows_;
+      const int rows = opt_.bound_pass_rows >= 0 ? was
                        : decode.ok                ? priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1)
                                                   : 0;
-      if (std::string why; !keep_bound_pass_rows(rows, &why)) {
+      if (std::string why; !keep_bound_pass_rows(rows, &why))
         log::warn("flyx: no room kept for prompt passes of %d rows on the bound decode layout: %s", rows, why.c_str());
-      } else if (opt_.bound_pass_rows < 0 && rows > 0) {
-        decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
-      }
+      if (bound_pass_rows_ != was) decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
     }
     if (opt_.verbose) log_load_decode_layout(decode, work);
   } else {
@@ -3198,8 +3208,7 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
     }
   }
   in.ram_available_bytes = os::system_memory().available;
-  in.ram_keep_bytes = opt_.ram_reserve >= 0 ? uint64_t(opt_.ram_reserve)
-                                            : plan::host_keep(os::host_memory(), host_keep_.profile());
+  in.ram_keep_bytes = plan::ram_keep(os::host_memory(), opt_.ram_reserve, host_keep_.profile());
   // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
   // the paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
   if (in.ram_available_bytes > 0 && pending_pageable_host > 0) {
@@ -3427,12 +3436,9 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
     }
   };
   take_backend_bytes(m);
-  // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier prompts of
-  // its size; where its layer does not copy them, at the rate such a pass reads them.
-  if (bound.phase == interfaces::ManifestPhase::prefill) {
-    plan::price_measured_expert_touch(&m, prompt_touch_);
-    plan::price_pass_in_place_reads(&m, hardware_speeds_);
-  }
+  // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier passes of
+  // its size.
+  if (bound.phase == interfaces::ManifestPhase::prefill) plan::price_measured_expert_touch(&m, prompt_touch_);
   return m;
 }
 
@@ -3685,7 +3691,7 @@ void Engine::clear_active_decode_heat() {
   expert_heat_.clear_active_decode();
 }
 
-bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int prompt_rows) {
+bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int pass_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
   const double ingest_t0 = os::now_ms();
@@ -3709,7 +3715,7 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int prompt_rows
     }
     if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
-    if (!is_decode && prompt_rows > 0) prompt_touch_.observe(phys, prompt_rows, delta);
+    if (!is_decode && pass_rows > 0) prompt_touch_.observe(phys, pass_rows, delta);
     const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)
                                   : (mid_decode ? expert_heat_.observe_active_decode(phys, delta)
                                                 : expert_heat_.observe_decode(phys, delta));
@@ -3743,7 +3749,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.draft_share = draft_share_.load();
   wb.round_width = layout_round_width(wb.draft_share);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
-  wb.bound_pass_rows = bound_pass_rows_.load(std::memory_order_relaxed);
+  wb.bound_pass_rows = bound_pass_rows_;
   wb.is_decode_round = is_decode_round;
   wb.kv_format = opt_.kv_format();
   wb.kv_draft = uses_kv_indexer();

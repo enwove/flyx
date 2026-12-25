@@ -39,11 +39,11 @@
 // chunk of N tokens is read as above from position 0 by a fresh session (the bos in place of its first token where
 // llama.cpp's vocabulary added one: the file then starts with it, a special token), its first N/2 prefilled, then a
 // plain round at each position N/2 .. N-2, held to llama.cpp's record of that position.  It prints, per chunk and in
-// all: the mean KL divergence D(llama.cpp || this) over the entries the file resolves (llama.cpp's own --kl-divergence
-// sums the same ones), its 90th / 99th percentiles, how often both put the same token first, and each one's perplexity
-// on the chunks' second halves (llama.cpp's read from the file as its --kl-divergence reads it: a next token below
-// the floor counts as the floor).  The two engines run the same model file at their own defaults unless told otherwise;
-// a KL number goes with llama.cpp's commit and both command lines.
+// all: the mean KL divergence D(llama.cpp || this) over the entries above log-probability -16, llama.cpp's
+// --kl-divergence cut (its own sum takes the same ones), its 90th / 99th percentiles, how often both put the same token
+// first, and each one's perplexity on the chunks' second halves (llama.cpp's read from the file as its --kl-divergence
+// reads it: a next token below the floor counts as the floor).  The two engines run the same model file at their own
+// defaults unless told otherwise; a KL number goes with llama.cpp's commit and both command lines.
 //
 // --image prints a line an image: its tokens in the prompt, its tokens at its own size (the model's resize rule with no
 // budget) and the prompt's length.  It takes fewer where its budget shrank it: the GPU's memory's, or the context's
@@ -93,12 +93,13 @@ double percentile(std::vector<double> v, double q) {
   return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
 }
 
-// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).
+// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).  The
+// engine has vision (Engine::has_vision, which main requires of --image).
 bool image_tokens_at_own_size(const Engine& e, const interfaces::ImageInput& img, int* tokens, std::string* err) {
   const interfaces::VisionAdapter* vis = e.model().vision();
   interfaces::RgbImage rgb;
   interfaces::PreparedMedia own;
-  if (!vis || !vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
+  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
       !vis->preprocess(rgb, 0, &own, err))
     return false;
   *tokens = int(own.tokens.size());

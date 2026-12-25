@@ -313,13 +313,7 @@ bool Generation::admit(bool wait) {
   // From here on: the request owns its slot (request_boundary(0) ends the reads on every way out), and they run beside
   // the session's binding, the cuts below and the prompt's planning.
   read_ahead(reused);
-  if (e_->unified_loop_available()) {
-    unified_bind_session(reused);
-    // The widest pass the sequence's workspace takes on a bound decode layout (pass_limits keeps it for the engine) is
-    // known before this prompt's layouts are solved: the decode layout it returns to stages the pageable experts such
-    // a pass routes to, and the session's next short prompt runs there (bound_pass_stage.h).
-    (void)prefill_limits();
-  }
+  if (e_->unified_loop_available()) unified_bind_session(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   ckpts_.reused = reused;
   std::vector<int>& cuts = ckpts_.cuts;
@@ -698,8 +692,10 @@ bool Generation::finish_prefill() {
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
     // prefill_ms (off the unified loop there is no resource plan to publish).
-    if (unified_active_ && result_.usage.reused_tokens < n_)
-      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, n_ - result_.usage.reused_tokens);
+    // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
+    const int new_rows = n_ - result_.usage.reused_tokens;
+    if (unified_active_ && new_rows > 0)
+      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
     if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
@@ -1134,7 +1130,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_prefill_timing_pending_ = false;
   unified_prefill_predicted_pos_ = -1;
   unified_prefill_predicted_rows_ = 0;
-  unified_prefill_host_read_bytes_ = 0;
+  unified_prefill_host_read_bytes_ = 0.0;
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
@@ -1364,6 +1360,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     recomputed = true;
   }
   if (!sched.split && unified_bound_prefill_pass(out, pass_plan)) return true;
+  if (failed_) return false;
   for (;;) {
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
@@ -1432,7 +1429,10 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     const bool one_pass = prep.passes->passes() == 1 && !prep.passes->first().narrowed;
     unified_prefill_predicted_pos_ = one_pass ? int64_t(pos_) : -1;
     unified_prefill_predicted_rows_ = one_pass ? prep.passes->first().rows : 0;
-    unified_prefill_host_read_bytes_ = one_pass ? prep.plan.walk_result.host_read_total : 0;
+    unified_prefill_host_read_bytes_ =
+        one_pass ? plan::mapped_equivalent_host_read_bytes(*prep.plan.manifest, prep.plan.walk_result,
+                                                           *unified_loop_.context().speeds)
+                 : 0.0;
     unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
     if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
@@ -1468,25 +1468,23 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
           plan::PrefillSplitStatus::ok ||
       split.passes() != 1)
     return false;
+  // The plan its rows run on, before the session joins the layout: one refused fails the request, as any pass's does.
+  std::string low_err;
+  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : e_->acquire_unified_prefill_plan(shape, &low_err);
+  if (!handle) return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, ran_.has_value());
   // A session the layout was not walked for joins it as the decode home of the round after the prompt.
   const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
   if (!unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
-  std::string low_err;
-  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : e_->acquire_unified_prefill_plan(shape, &low_err);
-  if (!handle) return false;
   plan::PrefillPassSchedule& sched = prefill_schedule_;
   sched.begin(std::move(split));
   const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
   sched.epoch = alloc ? alloc->epoch() : uint64_t(0);
-  if (!sched.next(out)) {
-    sched.clear();
-    return false;
-  }
+  sched.next(out);  // its one pass
   unified_prefill_pass_shape_ = shape;
   // No solve priced it: no sample (the bound layout's in-place reads are in its kernels).
   unified_prefill_predicted_pos_ = -1;
   unified_prefill_predicted_rows_ = 0;
-  unified_prefill_host_read_bytes_ = 0;
+  unified_prefill_host_read_bytes_ = 0.0;
   unified_prefill_on_bound_ = true;
   if (e_->options().verbose) {
     // Its pageable expert groups (bound_pass_stage.h): the routed ones staged layer by layer, as priced.
@@ -1548,7 +1546,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.cpu_in_kernels = cpu_in_kernels;
   // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
   if (pos_begin == unified_prefill_predicted_pos_ && rows == unified_prefill_predicted_rows_)
-    m.host_read_bytes = double(std::exchange(unified_prefill_host_read_bytes_, 0));
+    m.host_read_bytes = std::exchange(unified_prefill_host_read_bytes_, 0.0);
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;

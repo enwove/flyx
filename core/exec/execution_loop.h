@@ -61,9 +61,10 @@ struct LoopContext {
   plan::HardwareSpeeds* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
-  PublishOverhead* publish_overhead = nullptr;  // the engine's (null: the loop's own, reset when it binds)
-  // The measured share of experts a prompt pass touches, which build_manifest prices prompt manifests with (its
-  // version: PlanRequest::manifest_revision).
+  // Required: what a publish costs past its copies (the engine's, kept across requests), and the measured share of
+  // experts a prompt pass touches, which build_manifest prices prompt manifests with (its version:
+  // PlanRequest::manifest_revision).
+  PublishOverhead* publish_overhead = nullptr;
   const plan::PromptTouchTable* prompt_touch = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
@@ -150,7 +151,7 @@ class UnifiedExecutionLoop {
   // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
   std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
   // Whether a prompt of `work`'s rows (its whole remainder, one pass) runs on the bound decode layout as it is, with
-  // nothing solved (UnifiedPlanner::bound_decode): its pass then runs under the published plan.  With `first_round`
+  // nothing solved (UnifiedPlanner::bound_decode_pass): its pass then runs under the published plan.  With `first_round`
   // (the decode round after the prompt), a session the layout was not walked for joins it first
   // (UnifiedPlanner::join_bound_decode): the layout walked for its objects, every weight where it is, published as
   // that round's decode home where its walk is not bound already (prompt_join_ms, bound_layout_joins).
@@ -200,8 +201,9 @@ class UnifiedExecutionLoop {
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
 
   // Bring the allocator's facts up to what decode rounds left on the device (PlanAllocator::exchange_residents); waits
-  // for the rounds.  Returns whether any changed.  It reads kExpertMovesRead moves a call of expert_cache_moves and
-  // calls again while more are left.
+  // for the rounds.  Returns whether any changed; a failed expert_cache_moves forgets the bound state
+  // (PlanAllocator::invalidate), a change too.  It reads kExpertMovesRead moves a call of expert_cache_moves and calls
+  // again while more are left.
   static constexpr size_t kExpertMovesRead = 256;
   bool learn_expert_moves();
   // Stage 0 of every prepare: queued feedback into HardwareSpeeds.  Before a wide pass: everything, committing any
@@ -258,13 +260,10 @@ class UnifiedExecutionLoop {
   interfaces::BoundModelTree bound_model_;
   SteadyDecodeCache steady_decode_;
   DecodeCadenceController decode_cadence_;
-  PublishOverhead own_publish_overhead_;
   double prompt_join_ms_ = -1.0;
   uint64_t bound_layout_joins_ = 0;
-  PublishOverhead& publish_overhead() { return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_; }
-  const PublishOverhead& publish_overhead() const {
-    return ctx_.publish_overhead ? *ctx_.publish_overhead : own_publish_overhead_;
-  }
+  PublishOverhead& publish_overhead() { return *ctx_.publish_overhead; }
+  const PublishOverhead& publish_overhead() const { return *ctx_.publish_overhead; }
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   bool decode_drain_due_ = false;    // a sampled round was pushed, or the reply is over: the next drain takes it

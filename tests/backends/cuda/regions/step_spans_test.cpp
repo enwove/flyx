@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "backends/cuda/loader/weight_layout.h"
-#include "core/interfaces/abi_checks.h"
+#include "backends/common/abi_checks.h"
 #include "core/plan/step_work.h"
 #include "tests/common/check.h"
 
@@ -1164,7 +1164,7 @@ struct NemoDesc {
     next_bytes <<= 1;
     return w;
   }
-  // An HC weight of the shape open's rules take (core/interfaces/abi_checks.h): [streams] F32, or [streams, streams]
+  // An HC weight of the shape open's rules take (backends/common/abi_checks.h): [streams] F32, or [streams, streams]
   // F32 for a retention.
   int hc_weight(int ndim) {
     const int w = counted();
@@ -1322,11 +1322,11 @@ std::vector<LayerBlock> classify(const NemoDesc& n) {
 }
 
 // weight_layers() on NemoChonk's description: the layers block_weight_layers() gives over plan.cpp's classification,
-// the head's READ with the head.  The layers rest on open's rules of READ and WRITE (core/interfaces/abi_checks.h
+// the head's READ with the head.  The layers rest on open's rules of READ and WRITE (backends/common/abi_checks.h
 // hc_read_write_refusal), which take NemoChonk's description and refuse, in their words, a WRITE not right after its
 // body and a READ's side rows no single MoE of its layer reads.
 void nemochonk_weight_layers() {
-  namespace checks = flyx::interfaces::abi_checks;
+  namespace checks = flyx::backends::abi_checks;
   auto open_refusal = [](const NemoDesc& n) { return checks::hc_read_write_refusal(n.desc()); };
   {
     const NemoDesc n = nemo_desc();

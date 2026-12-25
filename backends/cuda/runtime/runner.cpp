@@ -2403,7 +2403,7 @@ namespace {
 std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   std::vector<std::tuple<uint64_t, int, int, flyx_plan*>> order;  // rounds, kind, width
   {
-    const auto lock = lock_round_graphs(s->m);
+    std::lock_guard<std::mutex> lock(s->m->graph_mu);
     for (const auto& [plan, g] : s->m->round_graphs) {
       if (plan->adaptive() && !adaptive_graph::can_stop(s, plan)) continue;
       const int kind = plan->adaptive() ? 3 : plan->drafted_tree ? 2 : !plan->has_draft ? 1 : 0;
@@ -2773,7 +2773,7 @@ namespace {
 // their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
 // model keeps no count of.
 int target_class(flyx_bmodel* m, const flyx_plan* p) {
-  const auto lock = lock_round_graphs(m);
+  std::lock_guard<std::mutex> lock(m->graph_mu);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end()) return 0;
   if (!it->second.target) {

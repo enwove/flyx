@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's wide residual (ABI 142 HC READ and WRITE) against ops/hc/ref.h: hc_read with and without its side read,
+// NemoChonk's wide residual (HC READ and WRITE) against ops/hc/ref.h: hc_read with and without its side read,
 // hc_write, and hc_write_read against the two.
 #include "backends/cuda/kernels/common/launch.h"
 #include "tests/backends/cuda/op_test.cuh"
@@ -17,7 +17,7 @@ template <class T>
 std::vector<unsigned char> bytes_of(const T* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<unsigned char> b(n * sizeof(T));
-  CK(cudaMemcpy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
   return b;
 }
 
@@ -45,29 +45,13 @@ std::vector<unsigned char> staged_bytes(int rows, int K, bool q8) {
   return all;
 }
 
-// The staged rows' bytes overwritten (no check passes on what an earlier launch left there).
-void poison_staged(int rows, int K, bool q8) {
-  const Out o = split_out(TL, rows, K, q8);
-  const size_t n = size_t(rows) * K;
-  CK(cudaDeviceSynchronize());
-  if (q8) {
-    CK(cudaMemset(o.q8, 0x5a, n));
-    CK(cudaMemset(o.q8_d, 0x5a, n / 32 * sizeof(float)));
-    if (o.q8_sums) CK(cudaMemset(o.q8_sums, 0x5a, n / 16 * sizeof(float)));
-  } else {
-    for (bf16* p : {o.hi, o.mid, o.lo})
-      if (p) CK(cudaMemset(p, 0x5a, n * sizeof(bf16)));
-    if (o.f32) CK(cudaMemset(o.f32, 0x5a, n * sizeof(float)));
-  }
-}
-
 void poison(float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   CK(cudaMemset(p, 0x5a, n * sizeof(float)));
 }
 
 void copy_on_device(float* dst, const float* src, size_t n) {
-  CK(cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cuda_copy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
 }
 
 // Every value as the device holds it (float32), so the reference reads the kernels' inputs.

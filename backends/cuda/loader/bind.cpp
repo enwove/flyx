@@ -5,19 +5,20 @@
 // stacked (q|k|v, gate|up, the GDN in-projection, every DFlash2 layer's
 // context k|v), norms as float.  Knows block
 // kinds, not models.
+#include "backends/common/abi_checks.h"
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/kernels/launchers/expert_cache.cuh"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "core/interfaces/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
@@ -163,15 +164,12 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
     }
   }
   // A GDN state's decay floor is its blocks' (one a state: abi_checks.h gated_delta_product_refusal), which gdn_prep
-  // reads from the state's dims where it runs on the state's replay rows.
-  std::vector<char> floored(m->states.gdn.size(), 0);
+  // reads from the state's dims where it runs on the state's replay rows.  A block naming no GDN state is refused when
+  // it binds (state_of).
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     if (blk.kind != FLYX_BLOCK_GDN || blk.gdn.state < 0 || blk.gdn.state >= int(sm.gdn.size())) continue;
-    const int g = sm.gdn[size_t(blk.gdn.state)];
-    if (g < 0 || floored[size_t(g)]) continue;
-    floored[size_t(g)] = 1;
-    m->states.gdn[size_t(g)].g_min = float(blk.gdn.decay_min);
+    if (const int g = sm.gdn[size_t(blk.gdn.state)]; g >= 0) m->states.gdn[size_t(g)].g_min = float(blk.gdn.decay_min);
   }
   return sm;
 }
@@ -465,12 +463,14 @@ Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve)
 LayerNormW layer_norm(WeightLoader& L, const flyx_vnorm& n) { return {L.vec(n.w), L.vec(n.b), float(n.eps)}; }
 
 // A DSA indexer's head weights (index_w [heads][hidden]): a float matrix's exact values (linear_f32's RoundWeight),
-// read on float32 inputs as the reference reads them; another format as a GEMM's weight.
+// read on float32 inputs in passes of every length as the reference reads them (f32_inputs); another format as a
+// GEMM's weight.
 Lin dsa_head_weights(WeightLoader& L, int w) {
   const int dt = L.t(w)->dtype;
   if (dt != FLYX_DT_F32 && dt != FLYX_DT_BF16 && dt != FLYX_DT_F16) return L.lin(w);
   Lin l;
   l.round = L.round_weight(w, nullptr);
+  l.f32_inputs = true;
   return l;
 }
 
@@ -677,7 +677,7 @@ AdapterOrder gdn_adapter_order(const flyx_gdn_block& b) {
   return o;
 }
 
-// A GDN block's dims: its heads, conv and gate, and the gated delta product's members (ABI 142).
+// A GDN block's dims: its heads, conv and gate, and the gated delta product's members.
 GdnDims gdn_block_dims(const flyx_gdn_block& b) {
   GdnDims gd{b.nk, b.nv, b.dk, b.dv, b.conv, b.head_order == FLYX_GDN_HEADS_TILED};
   gd.sigmoid_output = b.out_gate_act != 0;
@@ -739,8 +739,9 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
            "GDN out_norm_heads: the gated norm's weight is not [nv dv]");
   g.state = state_of(sm.gdn, b.state, "GDN");
   const GdnDims& sd = L.model()->states.gdn[size_t(g.state)];
-  expect(sd.C() == g.gd.C() && sd.updates == g.gd.updates && sd.g_min == g.gd.g_min && sd.dk == g.gd.dk &&
-             sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv && sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
+  // (its updates and decay floor: the state's, by open's gated_delta_product_refusal)
+  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv &&
+             sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
          "GDN block and its state differ in shape");
   expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
          "GDN adapters in an unknown head order");
@@ -792,8 +793,8 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
     f.pl_norm = norm(L, b.per_layer_norm);
   }
   // mlp_body's body path runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
-  // it too)
-  expect(!f.body_only || f.plain() || (relu2 && !f.post_norm.w && !f.out_scale && f.per_layer < 0),
+  // it too; RELU2's stages: relu2_mlp_rule)
+  expect(!f.body_only || f.plain() || relu2,
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
   expect(f.plain() || (!b.lora[0].rank && !b.lora[1].rank && !b.lora[2].rank),
          "adapters on an MLP block of another activation, a post-norm or an out scale");
@@ -1124,7 +1125,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   const bool gateless = b.act == FLYX_MOE_RELU2;
   const bool oai = b.act == FLYX_MOE_SWIGLU_OAI;
   f.act = MoeAct{b.act, oai ? b.act_alpha : b.situ_beta, oai ? b.act_limit : b.situ_linear_beta, nullptr};
-  if (gateless) f.act = MoeAct{b.act, 0.f, b.act_limit, nullptr};  // b: relu2's limit (ABI 142; 0: the plain square)
+  if (gateless) f.act = MoeAct{b.act, 0.f, b.act_limit, nullptr};  // b: relu2's limit (0: the plain square)
   f.latent = b.latent;
   f.body_only = b.body_only != 0;
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
@@ -1132,7 +1133,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   f.router_bias_on_logits = b.router_bias_on_logits != 0;  // open's rules: with router_bias and sigmoid gating alone
-  // ABI 142's latent experts (open's rules: RELU2's, with all three of latent_down, latent_up and latent_norm): their
+  // Latent experts (open's rules: RELU2's, with all three of latent_down, latent_up and latent_norm): their
   // input latent_down [latent, hidden] of the rows the router reads, their sum normed and projected back by
   // latent_up [hidden, latent]; gate_up their up [E, inter, latent] and down [E, latent, inter]
   // (MoeBlock::expert_in)
@@ -1282,7 +1283,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   // ABI 91: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
   // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
-  // else follows the experts).  Beside latent experts (ABI 142) the MLP alone, without those norms (open's rules: their
+  // else follows the experts).  Beside latent experts the MLP alone, without those norms (open's rules: their
   // MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their width, with or without its
   // norm after down, without a layer scalar, a per-layer stage or adapters; run as a body where both are bodies
   // (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and adapters again on the bound
@@ -1686,7 +1687,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
     if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
       continue;
     for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
-    if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
+    if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
     if (t.has_hc) {
       for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
     }
@@ -1727,7 +1728,7 @@ DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
                  (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
              "block " + std::to_string(i) + " names no MLP or MoE block");
       mtp(size_t(b.mtp.mlp));
-      if (const int beside = interfaces::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
+      if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
       if (b.mtp.has_hc) {
         mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
         mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
@@ -1926,7 +1927,7 @@ HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq) {
       if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin_quant(b.inject, dq);
     }
     hc.up = L.lin_quant(b.up, dq);
-  } else if (hc.phase == FLYX_HC_READ) {  // ABI 142: what open's rules let it read (rank, down, up, inject never)
+  } else if (hc.phase == FLYX_HC_READ) {  // what open's rules let it read (rank, down, up, inject never)
     hc.w_read = L.vec(b.weights);
     if (b.norm.w >= 0) hc.norm = norm(L, b.norm);
     hc.has_side = b.has_side == 1;
@@ -2361,7 +2362,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
             hc.inject = shape_lin_quant(d, o, {b.hc.inject}, hc_dq);
             hc.down_inject = shape_lin_quant(d, o, {b.hc.down, b.hc.inject}, hc_dq);
           }
-        } else if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) {  // ABI 142: vectors alone
+        } else if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) {  // vectors alone
           m->hc_static = true;
           hc.has_side = hc.phase == FLYX_HC_READ && b.hc.has_side == 1;
           hc.write_read = hc_write_read_index(d, int(i));
@@ -2574,14 +2575,30 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
+// This backend runs latent squared-ReLU experts (NemoChonk's) in GGML blocks other than NVFP4 on 8-bit inputs
+// (FLYX_ACT_Q8, llama.cpp's) alone; squared-ReLU experts on the hidden rows (Nemotron-H's) take every input.  The
+// reason where latent experts `e` take others (bf16, MXFP8, exact's binary16), else null (past moe_experts_rule:
+// gate_up and down named).
+const char* relu2_block_inputs_rule(const flyx_model_desc& d, const flyx_moe_block& e) {
+  if (e.act != FLYX_MOE_RELU2 || e.latent <= 0) return nullptr;
+  for (const int w : {e.gate_up, e.down}) {
+    const flyx_tensor_view* t = w < d.n_weights ? d.weights[w].t : nullptr;
+    if (t && flyx_block_values(t->dtype) && t->dtype != FLYX_DT_GGML_NVFP4 && d.weights[w].activations != FLYX_ACT_Q8)
+      return "latent RELU2 experts in GGML blocks with inputs other than 8-bit ones (--activations q8), which this "
+             "backend runs them on alone";
+  }
+  return nullptr;
+}
+
 // The rules of the modes this backend runs past HC READ and WRITE's and the gated delta product's, in cpu_ref's order
-// (the weights', then each block's in block order, then the MTP layers'): the first refusal, "" where the description
-// keeps them.  FLYX_ACT_F32 goes on F32 or BF16 weights alone (lin_f32 holds them exact), of the blocks that read it
-// (routers and the linears bound through lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16
-// inputs past FLYX_MAX_ROWS rows).  Checked on the description before anything is bound, drafters' and paged layers'
-// blocks too, so open refuses before any device work.
+// (the weights', then each block's in block order, then the MTP layers'), a block's own rules before this backend's
+// (relu2_block_inputs_rule): the first refusal, "" where the description keeps them.  FLYX_ACT_F32 goes on F32 or
+// BF16 weights alone (lin_f32 holds them exact), of the blocks that read it (routers and the linears bound through
+// lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16 inputs past FLYX_MAX_ROWS rows).
+// Checked on the description before anything is bound, drafters' and paged layers' blocks too, so open refuses before
+// any device work.
 std::string block_rules_refusal(const flyx_model_desc& d) {
-  namespace ac = interfaces::abi_checks;
+  namespace ac = flyx::backends::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i)
     if (const char* why = ac::act_f32_rule(d, i)) return ac::weight_refusal(i, why);
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
@@ -2590,6 +2607,7 @@ std::string block_rules_refusal(const flyx_model_desc& d) {
                       : b.kind == FLYX_BLOCK_MLP ? ac::relu2_mlp_rule(b.mlp)
                       : b.kind == FLYX_BLOCK_MOE ? ac::moe_experts_rule(d, i)
                                                  : nullptr;
+    if (!why && b.kind == FLYX_BLOCK_MOE) why = relu2_block_inputs_rule(d, b.moe);
     if (why) return ac::block_refusal(b.kind, i, why);
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i)
@@ -2601,8 +2619,8 @@ std::string block_rules_refusal(const flyx_model_desc& d) {
 }  // namespace
 
 bool keeps_mode_rules(const flyx_model_desc& d, std::string* why) {
-  *why = interfaces::abi_checks::hc_read_write_refusal(d);
-  if (why->empty()) *why = interfaces::abi_checks::gated_delta_product_refusal(d);
+  *why = flyx::backends::abi_checks::hc_read_write_refusal(d);
+  if (why->empty()) *why = flyx::backends::abi_checks::gated_delta_product_refusal(d);
   if (why->empty()) *why = block_rules_refusal(d);
   return why->empty();
 }
@@ -3172,19 +3190,19 @@ size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
     if (!moe || !paged_pass_gathers(m, *moe, rows, /*sizing=*/true)) continue;
-    const PagedExpertLayer& dl = *moe->described_experts;
-    const size_t per_copy = std::max(projection_copies_bytes(dl.gate_up, 1), projection_copies_bytes(dl.down, 1));
-    if (!per_copy) continue;
-    const int slots =
-        int(std::min<size_t>(size_t(moe->n_experts), std::max<size_t>(1, kPassGatherHalfBytes / per_copy)));
-    half = std::max({half, projection_copies_bytes(dl.gate_up, slots), projection_copies_bytes(dl.down, slots)});
+    // The ring as a pass lays it out (pass_gather_slots): its groups' planes an expert, which any group's geometry
+    // gives (the strides paged_gather_layer reads once the groups are packed).
+    const PagedGroupGeometry g = moe->described_experts->group(1);
+    const PagedProjectionPlanes gu{0, 0, 0, g.gu.data, g.gu.scales}, dn{0, 0, 0, g.dn.data, g.dn.scales};
+    const bool rs = g.offsets.has_rs;
+    const size_t per = std::max(g.gu.data + g.gu.scales, g.dn.data + g.dn.scales) + (rs ? sizeof(float) : 0);
+    const int slots = int(std::min<size_t>(size_t(moe->n_experts), std::max<size_t>(1, kPassGatherHalfBytes / per)));
+    half = std::max({half, pass_gather_half_bytes(gu, rs, slots), pass_gather_half_bytes(dn, rs, slots)});
     experts = std::max(experts, moe->n_experts);
     top_k = std::max(top_k, moe->top_k);
   }
   if (!half) return 0;
-  const size_t pairs = size_mul(size_t(std::min(rows, kMaxPrefillRows)), size_t(top_k));
-  return checkpoint_align(sizeof(int)) + checkpoint_align(size_mul(sizeof(int), size_t(experts))) +
-         checkpoint_align(size_mul(sizeof(int), pairs)) + 2 * half;
+  return pass_gather_header_bytes(experts, std::min(rows, kMaxPrefillRows) * top_k) + 2 * half;
 }
 
 // This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):
@@ -3233,7 +3251,7 @@ std::vector<char> block_owned_weights(const flyx_model_desc& sd) {
         break;
       case FLYX_BLOCK_HC:
         mark_w(b.hc.norm.w); mark_w(b.hc.down); mark_w(b.hc.inject); mark_w(b.hc.up);
-        if (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE) {  // ABI 142: bound with their layer's body
+        if (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE) {  // bound with their layer's body
           mark_w(b.hc.weights); mark_w(b.hc.retain);
           if (b.hc.has_side) { mark_w(b.hc.side_weights); mark_w(b.hc.side_norm.w); }
         }
