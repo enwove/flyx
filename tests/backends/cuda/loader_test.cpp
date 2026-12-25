@@ -6723,12 +6723,12 @@ void tuning_attn_far() {
           "a count of 1: every pass whose last row has a key beyond the bias extent");
 }
 
-// Whether draft_select_cands' partitioned selector keeps 16 loads of a scanner's row in flight
-// (KernelOptions::select_loads16) is a GPU's own table's switch (gemm_tuning_select_loads16, take_table_counts): the
-// RTX 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none, and
-// neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a table: there a scanner
-// keeps 2.  The option given stands on any GPU, a 0 against the table's too, and the options' line says what a load
-// runs.
+// Whether draft_select_cands' partitioned selector reads a scanner's row over 4 threads, each with up to 16 loads in
+// flight (KernelOptions::select_loads16), is a GPU's own table's switch (gemm_tuning_select_loads16,
+// take_table_counts): the RTX 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the
+// RTX 5090's take none, and neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a
+// table: there a scanner's row is read on one thread of 2.  The option given stands on any GPU, a 0 against the
+// table's too, and the options' line says what a load runs.
 void tuning_select_loads16() {
   require(!KernelOptions{}.select_loads16 && !resolved(nullptr, {}).select_loads16_given,
           "the options' own: a scanner of the partitioned selector keeps 2 loads in flight");
@@ -6857,7 +6857,7 @@ void tuning_context_beside() {
 // mixer_ahead_blocks), the kernel's rule for the loop gate's outputs (loop_gate_two, loop_gate_four), no
 // [[rel_flash_block]] entry (the prompt-pass kernel's block is a KV head's group with 64 rows of each head, as on a
 // GPU without a table), the options' own launches of a wide round (blocks_round_wide, rel_round_wide_least), a draft
-// selector's scanner 2 loads in flight (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs),
+// selector's scanner on one thread of 2 (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs),
 // the context step ahead of the drafting (context_beside).  The RTX 5090 itself, by its name, takes each of them from
 // the same table.
 void tuning_unlisted_device() {
@@ -6888,9 +6888,9 @@ void tuning_unlisted_device() {
           "an unlisted GPU: no count for the loop gate's outputs");
   require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
           "the RTX 5090: its table's counts for the loop gate's outputs");
-  // the partitioned draft selector's loads in flight
+  // the partitioned draft selector's threads a scanner and their loads in flight
   require(named.kernels.select_loads16 && !unlisted.kernels.select_loads16,
-          "an unlisted GPU: a draft selector's scanner keeps 2 loads in flight; the RTX 5090: its table's 16");
+          "an unlisted GPU: a draft selector's scanner on one thread of 2; the RTX 5090: its table's 4 threads of 16");
   // the selector walk's table of scores
   require(named.kernels.selector_pairs && !unlisted.kernels.selector_pairs,
           "an unlisted GPU: the selector walk a step at a time; the RTX 5090: its table's selector_pairs");

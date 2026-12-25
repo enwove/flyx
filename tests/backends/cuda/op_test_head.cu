@@ -169,20 +169,39 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   const Vec gv = down(dv, size_t(rows) * k);
   const Vec gp = down(dp, size_t(rows));
   const Vec gm = down(dm, size_t(rows));
-  {  // Partitioned select (with Scratch::q8) must match single-block k_draft_select (no q8) bit-for-bit.
+  {  // Partitioned select (with Scratch::q8) must match single-block k_draft_select (no q8) bit-for-bit: a scanner a
+     // thread of 2 loads in flight (TL's, the pick above), and 4 threads a scanner, each up to 16 (select_loads16),
+     // whose pool (the scratch's keys and indices between the two kernels) is the one-thread scanners' byte for byte.
+    const bool partitioned = V >= 16384 && TL.scratch->q8 && TL.scratch->q8_round_cap >= rows * kSelectPoolRowBytes;
+    const size_t pool_bytes = partitioned ? rows * kSelectPoolRowBytes : 0;
+    std::vector<uint8_t> pool(pool_bytes), pool16(pool_bytes);
+    if (partitioned) CK(cuda_copy(pool.data(), TL.scratch->q8, pool_bytes, cudaMemcpyDeviceToHost));
     Scratch no_q8 = *TL.scratch;
     no_q8.q8 = nullptr;
     no_q8.q8_round_cap = 0;
     Launch no_sc = TL;
     no_sc.scratch = &no_q8;
+    KernelOptions loads16 = *TL.opt;
+    loads16.select_loads16 = true;
+    Launch L16 = TL;
+    L16.opt = &loads16;
     int* di2 = dev<int>(size_t(rows) * k);
     float* dv2 = dev<float>(size_t(rows) * k);
     draft_pick(dx, K, h, dw, V, K, rows, k, di2, dv2, rough, no_sc, false);
     std::vector<int> gi2(size_t(rows) * k);
     CK(cuda_copy(gi2.data(), di2, gi2.size() * 4, cudaMemcpyDeviceToHost));
-    const bool sel_same = gi == gi2 && down(dv2, size_t(rows) * k) == gv;
+    const Vec gv2 = down(dv2, size_t(rows) * k);
+    const bool sel_same = gi == gi2 && gv2 == gv;
     std::printf("  %-4s %-48s\n", sel_same ? "ok" : "FAIL", "partitioned draft_select matches single-block bit-for-bit");
     g_fail += !sel_same;
+    draft_pick(dx, K, h, dw, V, K, rows, k, di2, dv2, rough, L16, false);
+    std::vector<int> gi16(size_t(rows) * k);
+    CK(cuda_copy(gi16.data(), di2, gi16.size() * 4, cudaMemcpyDeviceToHost));
+    if (partitioned) CK(cuda_copy(pool16.data(), TL.scratch->q8, pool_bytes, cudaMemcpyDeviceToHost));
+    const bool sel16_same = gi16 == gi2 && down(dv2, size_t(rows) * k) == gv2 && pool16 == pool;
+    std::printf("  %-4s %-48s\n", sel16_same ? "ok" : "FAIL",
+                partitioned ? "4 threads a scanner (select_loads16): the same pool" : "select_loads16: the same picks");
+    g_fail += !sel16_same;
     CK(cudaFree(di2));
     CK(cudaFree(dv2));
   }
@@ -706,10 +725,15 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       g_fail += !ok;
       for (void* p : std::initializer_list<void*>{room.q8, d_r, d_n}) CK(cudaFree(p));
     }
-    {  // the partitioned selector with 16 loads of a scanner's row in flight (KernelOptions::select_loads16) and with
-       // 2, at 1 to FLYX_MAX_ROWS rows: each row's pool (its keys and indices in the scratch) the same bytes, its
-       // candidates and count those of the one-block selector; rows of 248,320 scores (Qwen4-35B-A3B's head), and rows
-       // whose scan ends in single scores (151,935 of rows 151,936 apart) or reads them one at a time (151,935 apart)
+    {  // the partitioned selector with a scanner's row over 4 threads, each with up to 16 loads in flight
+       // (KernelOptions::select_loads16), and on one of 2, at 1 to FLYX_MAX_ROWS rows: each row's pool (its keys and
+       // indices in the scratch) the same bytes, its candidates and count those of the one-block selector; rows of
+       // 248,320 scores (Qwen4-35B-A3B's head), and rows whose scan ends in single scores (151,935 of rows 151,936
+       // apart) or reads them one at a time (151,935 apart).  Then the same rows with equal scores that a scanner's
+       // threads hold at the top of its share (scores a thread's next read apart): six equal, the lowest four its
+       // best; a better one after four equal, then the lowest two; +0 and -0 in a share of -inf; two equal in a share
+       // of NaN, then none.  Each of those scanners' best are those of a reference: of equal scores the lower index,
+       // no NaN and no -inf.
       seed("draft_select_cands loads in flight");
       KernelOptions o2 = *TL.opt, o16 = *TL.opt;
       o2.select_loads16 = false;
@@ -739,29 +763,82 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         v.push_back(n);
         return v;
       };
-      bool same_pools = true, same_cands = true;
+      constexpr int kScanners = 1024, kBest = 4;  // the selector's scanners, the scores each keeps (draft_head.cu)
+      static_assert(kSelectPoolRowBytes == size_t(kScanners) * kBest * (sizeof(uint32_t) + sizeof(int)));
+      // A row's scanner of token t: of float4 t / 4 while the row is read in float4s, else of t itself (a scanner's
+      // threads take its reads in turn).  The planted scanners of row r are g .. g + 3.
+      auto scanner_of = [](int t, int V, int ld) {
+        const int V4 = ld % 4 == 0 ? V / 4 : 0;
+        return t < 4 * V4 ? (t / 4) % kScanners : (t - 4 * V4) % kScanners;
+      };
+      auto first_planted = [](int r) { return (37 + 101 * r) % (kScanners - 4); };
+      auto plant = [&](float* row, int V, int ld, int r) {
+        const int g = first_planted(r);
+        const bool in4 = ld % 4 == 0;
+        auto at = [&](int s, int k) {  // the scanner's k-th read of the planted ones, each on its next thread
+          return in4 ? 4 * (s + k * kScanners) + r % 4 : s + k * kScanners;
+        };
+        for (int t = 0; t < V; ++t) {
+          const int s = scanner_of(t, V, ld);
+          if (s == g + 2) row[t] = -INFINITY;
+          if (s == g + 3) row[t] = NAN;
+        }
+        const float equal6[6] = {64.f, 64.f, 64.f, 64.f, 64.f, 64.f}, later[6] = {70.f, 60.f, 60.f, 60.f, 60.f, 65.f};
+        const float zeros[5] = {-0.f, 0.f, -0.f, 0.f, 0.f};
+        for (int k = 0; k < 6; ++k) row[at(g, k)] = equal6[k], row[at(g + 1, k)] = later[k];
+        for (int k = 0; k < 5; ++k) row[at(g + 2, k)] = zeros[k];
+        row[at(g + 3, 1)] = row[at(g + 3, 3)] = 5.f;
+      };
+      auto reference_best = [&](const float* row, int V, int ld, int s) {  // indices, best first (none: INT_MAX)
+        std::vector<std::pair<float, int>> held;
+        for (int t = 0; t < V; ++t)
+          if (scanner_of(t, V, ld) == s && row[t] > -INFINITY) held.push_back({row[t], t});  // NaN: not > -inf
+        std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) {
+          return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        std::vector<int> best(kBest, INT_MAX);
+        for (int i = 0; i < kBest && i < int(held.size()); ++i) best[i] = held[i].second;
+        return best;
+      };
+      bool same_pools = true, same_cands = true, tied_best = true;
       for (const auto& [V, ld] : {std::pair{248320, 248320}, std::pair{151935, 151936}, std::pair{151935, 151935}}) {
-        const std::vector<float> scores = as_f32(randv(size_t(FLYX_MAX_ROWS) * ld, 3.0));
-        for (int R = 1; R <= FLYX_MAX_ROWS; ++R) {
-          const std::vector<float> rows(scores.begin(), scores.begin() + std::ptrdiff_t(R) * ld);
-          float *d2 = up_raw(rows), *d16 = up_raw(rows), *dn = up_raw(rows);
-          draft_select_cands(d2, ld, V, R, L2);
-          const auto pool2 = pool_bytes(room2.q8, R);
-          draft_select_cands(d16, ld, V, R, L16);
-          same_pools = same_pools && pool_bytes(room16.q8, R) == pool2;
-          draft_select_cands(dn, ld, V, R, Ln);
-          const auto r2 = down_raw(d2, rows.size()), r16 = down_raw(d16, rows.size()), rn = down_raw(dn, rows.size());
-          for (int r = 0; r < R; ++r) {
-            const auto c2 = cands(r2, ld, r);
-            same_cands = same_cands && c2.back() >= kDraftCands && c2 == cands(r16, ld, r) && c2 == cands(rn, ld, r);
+        std::vector<float> scores = as_f32(randv(size_t(FLYX_MAX_ROWS) * ld, 3.0));
+        for (const bool tied : {false, true}) {
+          if (tied)
+            for (int r = 0; r < FLYX_MAX_ROWS; ++r) plant(scores.data() + size_t(r) * ld, V, ld, r);
+          for (int R = 1; R <= FLYX_MAX_ROWS; ++R) {
+            if (tied && R != 1 && R != FLYX_MAX_ROWS) continue;
+            const std::vector<float> rows(scores.begin(), scores.begin() + std::ptrdiff_t(R) * ld);
+            float *d2 = up_raw(rows), *d16 = up_raw(rows), *dn = up_raw(rows);
+            draft_select_cands(d2, ld, V, R, L2);
+            const auto pool2 = pool_bytes(room2.q8, R);
+            draft_select_cands(d16, ld, V, R, L16);
+            const auto pool16 = pool_bytes(room16.q8, R);
+            same_pools = same_pools && pool16 == pool2;
+            draft_select_cands(dn, ld, V, R, Ln);
+            const auto r2 = down_raw(d2, rows.size()), r16 = down_raw(d16, rows.size()), rn = down_raw(dn, rows.size());
+            for (int r = 0; r < R; ++r) {
+              const auto c2 = cands(r2, ld, r);
+              same_cands = same_cands && c2.back() >= kDraftCands && c2 == cands(r16, ld, r) && c2 == cands(rn, ld, r);
+              if (!tied) continue;
+              // the pools' indices: [R rows of keys][R rows of indices], a row's best i of scanner s at i 1024 + s
+              const int* idx = reinterpret_cast<const int*>(pool16.data()) + size_t(R + r) * kScanners * kBest;
+              for (int s = first_planted(r); s < first_planted(r) + 4; ++s) {
+                const std::vector<int> want = reference_best(rows.data() + size_t(r) * ld, V, ld, s);
+                for (int i = 0; i < kBest; ++i) tied_best = tied_best && idx[i * kScanners + s] == want[i];
+              }
+            }
+            for (void* p : std::initializer_list<void*>{d2, d16, dn}) CK(cudaFree(p));
           }
-          for (void* p : std::initializer_list<void*>{d2, d16, dn}) CK(cudaFree(p));
         }
       }
-      std::printf("  %-4s %-48s\n", same_pools ? "ok" : "FAIL", "draft_select_cands: pools at 16 loads == at 2");
+      std::printf("  %-4s %-48s\n", same_pools ? "ok" : "FAIL", "draft_select_cands: pools of 4 threads == of one");
       std::printf("  %-4s %-48s\n", same_cands ? "ok" : "FAIL", "draft_select_cands: their candidates == one block");
+      std::printf("  %-4s %-48s\n", tied_best ? "ok" : "FAIL",
+                  "draft_select_cands: equal scores over a scanner's threads: the lower index first");
       g_fail += !same_pools;
       g_fail += !same_cands;
+      g_fail += !tied_best;
       CK(cudaFree(room2.q8));
       CK(cudaFree(room16.q8));
     }

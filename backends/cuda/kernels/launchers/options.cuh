@@ -111,9 +111,10 @@ struct KernelOptions {
                               // (flyx_seq::walk_pairs), so a walk over codebooks on the device scores every
                               // step's pairs at once (selector_walk's pairs); the backend: the GPU's own table's
                               // (gemm_tuning_selector_pairs).  Same bits
-  bool select_loads16 = false; // draft_select_cands' partitioned selector: a scanner keeps 16 loads of its row in
-                              // flight (false: 2, as the one-block selector); the backend: the GPU's own table's
-                              // (gemm_tuning_select_loads16) unless option select_loads16 says.  Same bits
+  bool select_loads16 = false; // draft_select_cands' partitioned selector: a scanner's row over 4 threads, each
+                              // with up to 16 loads in flight (false: one thread of 2, as the one-block selector); the
+                              // backend: the GPU's own table's (gemm_tuning_select_loads16) unless option
+                              // select_loads16 says.  Same bits
   bool fold_ahead = true;     // a drafted round leaves its gated delta nets' fold to the next round, which runs it
                               // beside its drafting (false: the round folds them; tests)
   bool context_beside = false; // a DFlash2 drafter's round's context step on the rows kept (kept_context) on the

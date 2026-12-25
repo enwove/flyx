@@ -631,8 +631,9 @@ if text:
     check(pairs == ["1", "0", "1", "0"],
           "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
 
-# Whether the partitioned draft selector keeps 16 loads of a scanner's row in flight, by GPU: a table's own switch,
-# else 2 (0): no table inherits it, not even one of the architecture the table serves.
+# Whether the partitioned draft selector reads a scanner's row over 4 threads, each with up to 16 loads in flight, by
+# GPU: a table's own switch, else one thread of 2 (0): no table inherits it, not even one of the architecture the
+# table serves.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nselect_loads16 = true\n',
                       "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nselect_loads16 = true\n',
                       "d": 'sku = "d"\nselect_loads16 = false\n', "e": 'sku = "e"\n'})

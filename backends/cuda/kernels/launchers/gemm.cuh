@@ -276,10 +276,11 @@ int gemm_tuning_hc_up_rows4(int tuning);
 // without a table or where it says none: the walk a step at a time.  It is for the GPUs the table names
 // (take_table_counts).
 bool gemm_tuning_selector_pairs(int tuning);
-// Whether draft_select_cands' partitioned selector keeps 16 loads of a scanner's row in flight on the GPUs tuning table
-// `tuning` names (the table's own select_loads16, which no table inherits: KernelOptions::select_loads16); false
-// without a table or where it says none: 2, as the one-block selector.  The same pool either way.  It is for the GPUs
-// the table names (take_table_counts), unless option select_loads16 says.
+// Whether draft_select_cands' partitioned selector reads a scanner's row over 4 threads, each with up to 16 loads in
+// flight, on the GPUs tuning table `tuning` names (the table's own select_loads16, which no table inherits:
+// KernelOptions::select_loads16); false without a table or where it says none: one thread of 2, as the one-block
+// selector.  The same pool either way.  It is for the GPUs the table names (take_table_counts), unless option
+// select_loads16 says.
 bool gemm_tuning_select_loads16(int tuning);
 // Whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (BackendOptions::
 // head_screen, head_planes.cuh), on the GPUs tuning table `tuning` names (the table's own head_screen, which no table
