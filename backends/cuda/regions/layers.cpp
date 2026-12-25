@@ -2371,7 +2371,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     index_proj_done = true;
   } else if (a.index_state >= 0 && !a.body_only) {
     const int width = (a.index_heads + 1) * a.index_dim;
-    norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
+    norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, orig_fused);
   }
   // (a round of several sequences: the rest in regions/batch_hc.cpp)
   if (ps.batch) return attn_seqs(ps, a, fused, index_proj_done);
