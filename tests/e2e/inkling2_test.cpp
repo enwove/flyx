@@ -3808,75 +3808,6 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   }
 }
 
-void test_lora_rank_alpha_pattern(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
-                                  const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
-                                  const std::filesystem::path& dspark) {
-  std::printf("Inkling-2 with PEFT rank_pattern/alpha_pattern + use_rslora (%s)\n", backend.c_str());
-  TinySpec spec = base;
-  spec.f32_linears = true;
-  const TinyAdapter adapter = make_variable_adapter(spec, 9123);
-  const auto lora = (dir / "tinker_var_rank_adapter").string();
-  write_adapter(lora, adapter);
-  if (backend != "cuda") {
-    const auto f32 = dir / "tiny_inkling2_f32_vr.gguf", merged_f32 = dir / "tiny_inkling2_f32_vr_merged.gguf";
-    write_tiny_inkling2(f32, spec, false, 1102);
-    spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
-    write_tiny_inkling2(merged_f32, spec, false, 1102);
-    {
-      auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
-      auto merged = load_engine(merged_f32.string(), "cpu_ref");
-      auto plain = load_engine(f32.string(), "cpu_ref");
-      const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
-      check(same_tokens(fresh_gen(*adapted, prompt, 24), want),
-            "cpu_ref --lora (rank_pattern): greedy == merged model");
-      check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
-            "cpu_ref --lora (rank_pattern): sampled+penalties == merged model");
-      const auto logits = prompt_logits(*merged, prompt);
-      const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
-      const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
-      check(off < 1e-4, "cpu_ref --lora (rank_pattern): logits match merged model to " + std::to_string(off));
-      check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
-            "rank_pattern adapter moves logits (by " + std::to_string(moved) + ") and tokens");
-    }
-    {
-      auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
-      auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
-                                 {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()},
-                                  .lora = lora});
-      check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
-            "cpu_ref --lora (rank_pattern): DSpark greedy == plain");
-    }
-    return;
-  }
-
-  auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
-  const auto want = fresh_gen(*ref, prompt, 24), want_sampled = fresh_gen(*ref, prompt, 24, true);
-  check(want != fresh_gen(*load_engine(bf16_gguf.string(), "cpu_ref"), prompt, 24),
-        "rank_pattern adapter changes bf16 model tokens");
-  auto cu = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .lora = lora});
-  const auto got = fresh_gen(*cu, prompt, 24);
-  check(same_tokens(got, want), "cuda --lora (rank_pattern) greedy == float64 cpu_ref");
-  check(same_tokens(fresh_gen(*cu, prompt, 24, true), want_sampled),
-        "cuda --lora (rank_pattern) sampled+penalties == float64 cpu_ref");
-  for (const char* opts : {"fusion=0", "graphs=0"}) {
-    auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
-    check(same_tokens(fresh_gen(*e, prompt, 24), got),
-          std::string("cuda --lora (rank_pattern), ") + opts + ": identical tokens");
-  }
-  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
-                    got),
-        "cuda --lora (rank_pattern), prefill_chunk=8: identical tokens");
-  for (const char* opts : {"", "fusion=0"}) {
-    auto drafted = load_engine(bf16_gguf.string(), "cuda",
-                               {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
-                                .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
-    check(same_tokens(fresh_gen(*drafted, prompt, 24), got),
-          std::string("Gate 4: cuda --lora (rank_pattern) DSpark greedy == plain ") + opts);
-    check(same_tokens(fresh_gen(*drafted, prompt, 24, true), want_sampled),
-          std::string("Gate 4: cuda --lora (rank_pattern) DSpark sampled+penalties == plain ") + opts);
-  }
-}
-
 // ---- --lora on wide rounds, the far key tiles, the loop controllers and rounds of several sequences ----------------
 //
 // A block with an adapter runs the generic layer of its linears, the adapters' kernels beside them, whatever the
@@ -4364,6 +4295,81 @@ void test_lora_two_stage(const std::filesystem::path& dir, const TinySpec& wide,
         what + ": two-stage DSpark greedy == plain");
   check(same_tokens(fresh_gen(*drafted, prompt, 40, true), fresh_gen(*plain, prompt, 40, true)),
         what + ": two-stage DSpark sampled+penalties == plain");
+}
+
+void test_lora_rank_alpha_pattern(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
+                                  const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
+                                  const std::filesystem::path& dspark) {
+  std::printf("Inkling-2 with PEFT rank_pattern/alpha_pattern + use_rslora (%s)\n", backend.c_str());
+  TinySpec spec = base;
+  spec.f32_linears = true;
+  // Blind cpu_ref selection: seed 9129 is the first ascending seed >= 9124 whose float64 cpu_ref 24-step greedy reply
+  // keeps top1-top2 margin >= 2 * kLoraRoom (0.06; measured 0.072570, vs seed 9123's 0.023742 < kLoraRoom).
+  const TinyAdapter adapter = make_variable_adapter(spec, 9129);
+  const auto lora = (dir / "tinker_var_rank_adapter").string();
+  write_adapter(lora, adapter);
+  if (backend != "cuda") {
+    const auto f32 = dir / "tiny_inkling2_f32_vr.gguf", merged_f32 = dir / "tiny_inkling2_f32_vr_merged.gguf";
+    write_tiny_inkling2(f32, spec, false, 1102);
+    spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
+    write_tiny_inkling2(merged_f32, spec, false, 1102);
+    {
+      auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
+      auto merged = load_engine(merged_f32.string(), "cpu_ref");
+      auto plain = load_engine(f32.string(), "cpu_ref");
+      const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
+      check(same_tokens(fresh_gen(*adapted, prompt, 24), want),
+            "cpu_ref --lora (rank_pattern): greedy == merged model");
+      check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
+            "cpu_ref --lora (rank_pattern): sampled+penalties == merged model");
+      const auto logits = prompt_logits(*merged, prompt);
+      const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
+      const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
+      check(off < 1e-4, "cpu_ref --lora (rank_pattern): logits match merged model to " + std::to_string(off));
+      check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
+            "rank_pattern adapter moves logits (by " + std::to_string(moved) + ") and tokens");
+    }
+    {
+      auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+      auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
+                                 {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()},
+                                  .lora = lora});
+      check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
+            "cpu_ref --lora (rank_pattern): DSpark greedy == plain");
+    }
+    return;
+  }
+
+  auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+  double room = 0;
+  const auto want = reply_with_room(*ref, prompt, 24, &room);
+  const auto want_sampled = fresh_gen(*ref, prompt, 24, true);
+  check(want.size() == 24 && room >= 2 * kLoraRoom,
+        "rank_pattern: float64 cpu_ref reply keeps top1-top2 margin >= 2*kLoraRoom (" + std::to_string(room) + ")");
+  check(want != fresh_gen(*load_engine(bf16_gguf.string(), "cpu_ref"), prompt, 24),
+        "rank_pattern adapter changes bf16 model tokens");
+  auto cu = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .lora = lora});
+  const auto got = fresh_gen(*cu, prompt, 24);
+  const auto got_sampled = fresh_gen(*cu, prompt, 24, true);
+  check(same_tokens(got, want), "cuda --lora (rank_pattern) greedy == float64 cpu_ref");
+  check(same_tokens(got_sampled, want_sampled), "cuda --lora (rank_pattern) sampled+penalties == float64 cpu_ref");
+  for (const char* opts : {"fusion=0", "graphs=0"}) {
+    auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*e, prompt, 24), got),
+          std::string("cuda --lora (rank_pattern), ") + opts + ": identical tokens");
+  }
+  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
+                    got),
+        "cuda --lora (rank_pattern), prefill_chunk=8: identical tokens");
+  for (const char* opts : {"", "fusion=0"}) {
+    auto drafted = load_engine(bf16_gguf.string(), "cuda",
+                               {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
+                                .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*drafted, prompt, 24), got),
+          std::string("Gate 4: cuda --lora (rank_pattern) DSpark greedy == plain ") + opts);
+    check(same_tokens(fresh_gen(*drafted, prompt, 24, true), got_sampled),
+          std::string("Gate 4: cuda --lora (rank_pattern) DSpark sampled+penalties == plain ") + opts);
+  }
 }
 
 }  // namespace
