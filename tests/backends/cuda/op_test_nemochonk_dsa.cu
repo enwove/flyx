@@ -402,10 +402,11 @@ static void dsa_scores(int D, int Q, int prec) {
   CK(cudaFree(d_chain));
 }
 
-// A prompt pass's chain over 70003 positions (prefill_tc: k_score_groups_oct's DSA instance, its blocks striding over
-// the positions more than once, 40 rows in launches of as many as its shared memory takes): 40 and 7 rows from the
-// last positions, keeping 2048 or a part of the rows' own; the vector kernel's bits (prefill_tc off), and the same bits
-// with programmatic launches and with each row alone; a sample of the cells against ops::dsa_score.
+// A prompt pass's chain over 70003 positions (prefill_tc: k_score_groups_oct's DSA instance, eight groups a lane, its
+// blocks striding over the positions more than once, 40 rows in launches of as many as its shared memory takes): 40
+// and 7 rows from the last positions, keeping 2048 or a part of the rows' own; the vector kernel's bits (prefill_tc
+// off), and the same bits with programmatic launches and with each row alone; a sample of the cells against
+// ops::dsa_score.
 static void dsa_scores_long(int Q, int prec) {
   constexpr int D = 128, kPositions = 70003;
   const std::string tag = std::string(prec == kIndexFp32 ? "fp32" : "fp16") + " keys, " + std::to_string(Q) + " x " +

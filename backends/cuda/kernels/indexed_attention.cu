@@ -839,21 +839,22 @@ __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
 // once for every row and head, so that each query value it reads from shared memory serves four groups; the octet adds
 // their four sums over its bits as warp_sum4 does over the warp's (4 shuffles, not 12).  DSA: the same dot products,
 // each head's ReLU fmaf'd with the row's head weight into the score in head order, as k_score_groups_vec's DSA
-// instance does, so a DSA score keeps that kernel's bits too.
+// instance does, so a DSA score keeps that kernel's bits too; its lanes hold eight groups (G = 8: groups o + 4 j,
+// j = 0 .. 7, of the warp's 32), each query value serving eight, and the octet's member m ends with group j = m's sum
+// (7 shuffles for eight groups).
 constexpr int kOctWarps = 8;
-constexpr int kOctGroups = 16 * kOctWarps;  // a block's groups at a time
 
-// An octet member's words of its four groups' keys (j = 0 .. 3: groups g + 4 j, those before `seen`), parts
+// An octet member's words of its G groups' keys (j = 0 .. G - 1: groups g + 4 j, those before `seen`), parts
 // l = m + 8 i as cache.prec holds them (load_materialized_key's E = 4 values), and their float32 values.
-template <int PREC>
+template <int PREC, int G = 4>
 struct OctKeyWords;
-template <>
-struct OctKeyWords<kIndexFp8> {
-  uint32_t w[4][4] = {};
-  float sc[4] = {};
+template <int G>
+struct OctKeyWords<kIndexFp8, G> {
+  uint32_t w[G][4] = {};
+  float sc[G] = {};
   __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < G; ++j) {
       if (g + 4 * j >= seen) continue;
       const uint8_t* kp = static_cast<const uint8_t*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
 #pragma unroll
@@ -861,9 +862,9 @@ struct OctKeyWords<kIndexFp8> {
       sc[j] = c.group_scales[g + 4 * j];
     }
   }
-  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+  __device__ __forceinline__ void values(float (&k)[G][4][4]) const {
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < G; ++j)
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         e4m3x4_to_float(w[j][i], k[j][i]);
@@ -872,21 +873,21 @@ struct OctKeyWords<kIndexFp8> {
       }
   }
 };
-template <>
-struct OctKeyWords<kIndexFp16> {
-  uint2 w[4][4] = {};
+template <int G>
+struct OctKeyWords<kIndexFp16, G> {
+  uint2 w[G][4] = {};
   __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < G; ++j) {
       if (g + 4 * j >= seen) continue;
       const kv16* kp = static_cast<const kv16*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
 #pragma unroll
       for (int i = 0; i < 4; ++i) w[j][i] = *reinterpret_cast<const uint2*>(kp + 32 * i);
     }
   }
-  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+  __device__ __forceinline__ void values(float (&k)[G][4][4]) const {
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < G; ++j)
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&w[j][i].x));
@@ -895,21 +896,21 @@ struct OctKeyWords<kIndexFp16> {
       }
   }
 };
-template <>
-struct OctKeyWords<kIndexFp32> {
-  float4 w[4][4] = {};
+template <int G>
+struct OctKeyWords<kIndexFp32, G> {
+  float4 w[G][4] = {};
   __device__ __forceinline__ void load(const IndexCache& c, int g, int seen, int m) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < G; ++j) {
       if (g + 4 * j >= seen) continue;
       const float* kp = static_cast<const float*>(c.groups) + size_t(g + 4 * j) * 128 + 4 * m;
 #pragma unroll
       for (int i = 0; i < 4; ++i) w[j][i] = *reinterpret_cast<const float4*>(kp + 32 * i);
     }
   }
-  __device__ __forceinline__ void values(float (&k)[4][4][4]) const {
+  __device__ __forceinline__ void values(float (&k)[G][4][4]) const {
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < G; ++j)
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         k[j][i][0] = w[j][i].x, k[j][i][1] = w[j][i].y, k[j][i][2] = w[j][i].z, k[j][i][3] = w[j][i].w;
@@ -938,16 +939,41 @@ __device__ __forceinline__ float oct_head_dots(const float (&k)[4][4][4], const 
   return b;
 }
 
+// The same for eight groups (j = 0 .. 7): at bit 2 a lane keeps the four groups whose j has m's bit 2 and gives its
+// partner the other four, at bit 1 two of those, at bit 0 one, so member m ends with group j = m's sum.
+__device__ __forceinline__ float oct8_head_dots(const float (&k)[8][4][4], const float (&q)[4][4], int m) {
+  float s[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    float part[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) part[i] = lane_dot<4, true>(k[j][i], q[i], 128, 0);
+    s[j] = (part[0] + part[2]) + (part[1] + part[3]);
+  }
+  const bool hi4 = m & 4, hi2 = m & 2, hi1 = m & 1;
+  float a[4], b[2];
+#pragma unroll
+  for (int t = 0; t < 4; ++t)
+    a[t] = (hi4 ? s[4 + t] : s[t]) + __shfl_xor_sync(0xffffffffu, hi4 ? s[t] : s[4 + t], 4);
+#pragma unroll
+  for (int t = 0; t < 2; ++t)
+    b[t] = (hi2 ? a[2 + t] : a[t]) + __shfl_xor_sync(0xffffffffu, hi2 ? a[t] : a[2 + t], 2);
+  return (hi1 ? b[1] : b[0]) + __shfl_xor_sync(0xffffffffu, hi1 ? b[0] : b[1], 1);
+}
+
 // A chain's rows [first, first + rows) against the groups materialized (no tree), H heads of 128 dims: the block's
-// copy of the rows' queries (and with DSA their head weights), its warps 16 groups each at a time over runs of
-// kOctGroups (the grid strides over them).  A warp loads the FP8 words of its next 16 groups while it scores these;
-// binary16 and float32 keys, two and four times as many registers, load at the start of their run.
-template <int PREC, int H, bool DSA = false>
-__global__ void __launch_bounds__(kOctWarps * 32, 2)
+// copy of the rows' queries (and with DSA their head weights), its warps 4 G groups each at a time over runs of
+// oct_block_groups(G) (the grid strides over them).  A warp loads the FP8 words of its next groups while it scores
+// these; binary16 and float32 keys, two and four times as many registers, load at the start of their run.
+__host__ __device__ constexpr int oct_block_groups(int G) { return 4 * G * kOctWarps; }
+template <int PREC, int H, bool DSA = false, int G = 4>
+__global__ void __launch_bounds__(kOctWarps * 32, G == 8 ? 1 : 2)
     k_score_groups_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows, float* scores,
                        int stride, const DevParams* p) {
-  constexpr int D = 128, W = H * D;
+  constexpr int D = 128, W = H * D, kBlockGroups = oct_block_groups(G);
+  constexpr int kHeadUnroll = G == 8 ? 4 : 2;  // heads' dot products in flight at once
   constexpr bool kAhead = PREC == kIndexFp8;
+  static_assert(G == 4 || (G == 8 && !kAhead), "k_score_groups_oct: four groups a lane, or eight of 16 or 32 bits");
   pdl_wait();
   pdl_trigger();
   extern __shared__ float4 oct_qs[];
@@ -957,7 +983,7 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
     const int n = (base + first + rr + 1) / ix.group;
     if (n > ix.keep) seen = max(seen, n);
   }
-  if (int(blockIdx.x) * kOctGroups >= seen) return;
+  if (int(blockIdx.x) * kBlockGroups >= seen) return;
   for (int i = threadIdx.x; i < rows * (W / 4); i += blockDim.x) {
     const int rr = i / (W / 4), c = i - rr * (W / 4);
     oct_qs[i] = reinterpret_cast<const float4*>(proj + size_t(first + rr) * (H + 1) * D)[c];
@@ -971,16 +997,16 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
   }
   __syncthreads();
   const float* qs = reinterpret_cast<const float*>(oct_qs);
-  const int lane = threadIdx.x & 31, m = lane & 7, j = m >> 1, warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31, m = lane & 7, j = G == 8 ? m : m >> 1, warp = threadIdx.x >> 5;
   const float inv_sqrt_dim = rsqrtf(float(ix.dim));  // k_score_groups_vec's instruction, not a folded constant
-  const int step = int(gridDim.x) * kOctGroups;
-  int g0 = int(blockIdx.x) * kOctGroups;
-  OctKeyWords<PREC> words;
-  if constexpr (kAhead) words.load(cache, g0 + warp * 16 + (lane >> 3), seen, m);
+  const int step = int(gridDim.x) * kBlockGroups;
+  int g0 = int(blockIdx.x) * kBlockGroups;
+  OctKeyWords<PREC, G> words;
+  if constexpr (kAhead) words.load(cache, g0 + warp * 4 * G + (lane >> 3), seen, m);
   for (; g0 < seen; g0 += step) {
-    const int g_lo = g0 + warp * 16, g = g_lo + (lane >> 3);  // the lane's groups g + 4 j
+    const int g_lo = g0 + warp * 4 * G, g = g_lo + (lane >> 3);  // the lane's groups g + 4 j
     if constexpr (!kAhead) words.load(cache, g, seen, m);
-    float k[4][4][4];
+    float k[G][4][4];
     words.values(k);
     if constexpr (kAhead) {
       if (g0 + step < seen) words.load(cache, g + step, seen, m);
@@ -990,7 +1016,7 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
       if (n <= ix.keep || g_lo >= n) continue;
       const float* qm = qs + rr * W + 4 * m;
       float score = 0.f;  // group g + 4 j's
-#pragma unroll 2
+#pragma unroll(kHeadUnroll)
       for (int h = 0; h < H; ++h) {
         float q[4][4];
 #pragma unroll
@@ -998,10 +1024,14 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
           const float4 v = *reinterpret_cast<const float4*>(qm + h * D + 32 * i);
           q[i][0] = v.x, q[i][1] = v.y, q[i][2] = v.z, q[i][3] = v.w;
         }
-        if constexpr (DSA) score = __fmaf_rn(ws[rr * H + h], fmaxf(0.f, oct_head_dots(k, q, m)), score);
-        else score += fmaxf(0.f, oct_head_dots(k, q, m));
+        float dots;
+        if constexpr (G == 8) dots = oct8_head_dots(k, q, m);
+        else dots = oct_head_dots(k, q, m);
+        if constexpr (DSA) score = __fmaf_rn(ws[rr * H + h], fmaxf(0.f, dots), score);
+        else score += fmaxf(0.f, dots);
       }
-      if (!(m & 1) && g + 4 * j < n) scores[size_t(rr) * stride + g + 4 * j] = DSA ? score : score * inv_sqrt_dim;
+      if ((G == 8 || !(m & 1)) && g + 4 * j < n)
+        scores[size_t(rr) * stride + g + 4 * j] = DSA ? score : score * inv_sqrt_dim;
     }
   }
 }
@@ -4325,27 +4355,33 @@ void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, 
 }
 
 constexpr size_t kVecSharedCap = 48 << 10;
+constexpr size_t kOct8SharedCap = 96 << 10;  // G = 8: a block an SM, so its rows' queries may take its shared memory
 
 // A chain's rows (no tree) at 128 dims and 1, 2, 4 or 8 heads on k_score_groups_oct (k_score_groups_vec's bits; proj
 // on 16 bytes): launches of as many rows as the block's copy of their queries (DSA: and head weights) takes, every
 // block resident.
-template <int PREC, int H, bool DSA = false>
+template <int PREC, int H, bool DSA = false, int G = 4>
 void launch_score_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
                       const DevParams* p, cudaStream_t st, const Launch* L) {
   static ResidentCache resident;
+  constexpr size_t kCap = G == 8 ? kOct8SharedCap : kVecSharedCap;
+  if constexpr (kCap > (48 << 10)) {
+    static const bool smem_set = set_dynamic_smem(k_score_groups_oct<PREC, H, DSA, G>, kCap);
+    if (!smem_set) throw std::runtime_error("k_score_groups_oct: its shared memory");
+  }
   const size_t row_bytes = size_t(H) * (128 + (DSA ? 1 : 0)) * sizeof(float);
-  const int max_sub = std::max(1, int(kVecSharedCap / row_bytes));
+  const int max_sub = std::max(1, int(kCap / row_bytes));
   for (int off = 0; off < n; off += max_sub) {
     const int sub = std::min(max_sub, n - off);
     const size_t shared = size_t(sub) * row_bytes;
-    const int blocks = std::max(1, std::min(ceil_div(stride, kOctGroups),
-                                            resident.get(k_score_groups_oct<PREC, H, DSA>, kOctWarps * 32, shared)));
+    const int blocks = std::max(1, std::min(ceil_div(stride, oct_block_groups(G)),
+                                            resident.get(k_score_groups_oct<PREC, H, DSA, G>, kOctWarps * 32, shared)));
     if (L)
-      launch_dependent_smem(k_score_groups_oct<PREC, H, DSA>, dim3(blocks), dim3(kOctWarps * 32), shared,
+      launch_dependent_smem(k_score_groups_oct<PREC, H, DSA, G>, dim3(blocks), dim3(kOctWarps * 32), shared,
                             qsa_launch(*L, st), ix, proj, cache, first + off, sub, scores + size_t(off) * stride,
                             stride, p);
     else
-      k_score_groups_oct<PREC, H, DSA><<<blocks, kOctWarps * 32, shared, st>>>(
+      k_score_groups_oct<PREC, H, DSA, G><<<blocks, kOctWarps * 32, shared, st>>>(
           ix, proj, cache, first + off, sub, scores + size_t(off) * stride, stride, p);
   }
 }
@@ -4751,10 +4787,10 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
         reinterpret_cast<uintptr_t>(proj) % 16 == 0) {
       auto run = [&](auto prec_tag) {
         constexpr int PREC = decltype(prec_tag)::value;
-        if (ix.heads == 1) launch_score_oct<PREC, 1, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        else if (ix.heads == 2) launch_score_oct<PREC, 2, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        else if (ix.heads == 4) launch_score_oct<PREC, 4, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        else launch_score_oct<PREC, 8, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        if (ix.heads == 1) launch_score_oct<PREC, 1, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else if (ix.heads == 2) launch_score_oct<PREC, 2, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else if (ix.heads == 4) launch_score_oct<PREC, 4, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else launch_score_oct<PREC, 8, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
       };
       if (cache.prec == kIndexFp16) run(std::integral_constant<int, kIndexFp16>{});
       else run(std::integral_constant<int, kIndexFp32>{});
