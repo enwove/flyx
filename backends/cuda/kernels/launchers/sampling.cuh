@@ -21,11 +21,13 @@ enum class ChooseBy : uint8_t { either, greedy, sampled };
 // (greedy when G->temperature <= 0).  Row r's token goes to position
 // P->position + base_add + r.  When G->mask, row 0 chooses among the tokens set
 // in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.  screened: the head's screen
-// (head_screen_pick with HeadPick::G) wrote out where G screens (screens(G)), which is left as it is.
+// (head_screen_pick with HeadPick::G) wrote out where G screens (screens(G)), which is left as it is.  dependent
+// (KernelOptions::pdl): each kernel a programmatic dependent of the one before it (launch_dependent_if), so a kernel
+// that returns at once costs its wait on the one before, not a launch; the same bits.
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
                  const TreeRows* tree = nullptr, int tree_from = 0, ChooseBy by = ChooseBy::either,
-                 bool screened = false);
+                 bool screened = false, bool dependent = false);
 // Sampling-only half of choose_rows (no-op when G->temperature <= 0; used by DSpark's full-vocab fallback path).
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,
@@ -52,10 +54,10 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 // penalty in G the tokens emitted are counted in `reply`.  fold_due: what a
 // round that does something (its sequence not stopped) leaves in P->fold_due
 // (set: its gated delta nets' fold left to the next round's start,
-// gdn_fold_due).
+// gdn_fold_due).  dependent: as choose_rows'.
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob = nullptr,
-            const float* draft_margin = nullptr, bool fold_due = false);
+            const float* draft_margin = nullptr, bool fold_due = false, bool dependent = false);
 // accept of several sequences in one launch (a round of several sequences on a stack of relative-position attention,
 // regions/batch_rel.cpp, whose sequences hold no gated delta net): an entry a sequence, accept's operands for it,
 // which a launch takes by value; each sequence's parameters, ring entry and reply counts what accept gives it.

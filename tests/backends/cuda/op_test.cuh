@@ -36,6 +36,32 @@ inline int g_fail = 0;
 // Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
 bool windows_hosts_gpu();
 
+// The checks on what a kernel before a programmatic dependent writes late (op_test_inkling2.cu).
+// Device bytes such a kernel writes, and what it writes into them.
+struct LateSpan {
+  void* dst;
+  const void* src;
+  size_t bytes;
+};
+// The spans poisoned (0xff), then each source written into its span late on `st`, as the kernel before a round's
+// dependent writes what that one reads: on entry the kernel lets a programmatic dependent launched after it start, as
+// every kernel of a round does, spends `spins` FMAs one after the other (2 ns each on an RTX PRO 6000 Blackwell), then
+// copies.  A dependent launched next on st that reads the spans before it waits takes the poison where it starts
+// early: CUDA lets it and never promises it, and under WDDM it may not (expect_dependents_start_early).  Outside a
+// capture the device is synchronized first: st orders nothing with the tests' other streams.  6 spans at most.
+void write_late(const LateSpan* spans, int n, cudaStream_t st, int spins = 400000);
+// The stream of the checks on what is written late: one of its own, as a session's rounds have.
+cudaStream_t late_stream();
+// Whether the device's work is scheduled under WDDM: a Windows display device (not TCC), or a Windows host's GPU in a
+// Linux process (WSL2).
+bool wddm_device();
+// Whether a dependent launched after write_late starts before the spans are written, on a stream and in a captured
+// graph: so on sm_90 and later, where the checks on what is written late then tell a kernel that reads before it
+// waits; never before sm_90, where every launch is an ordinary one (ok, or FAIL).  Not asked under WDDM, where the
+// driver may run a dependent after: its skip line says those checks hold the bits alone, not that a kernel waits.
+// Each test with such checks asks it first.
+void expect_dependents_start_early();
+
 // Every test draws its inputs from a sequence of its own, seeded by its name and parameters (FNV-1a of them), so a
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).

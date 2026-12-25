@@ -1968,7 +1968,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
                                    s->lp_ring_dev, s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);
         if (ps.p->tree) compact_path(ps);
       } else {
-        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, ps.fold_ahead);
+        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, ps.fold_ahead,
+               opts(rv.L).pdl);
         if (ps.want_logprobs)
           gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev,
                                    s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);

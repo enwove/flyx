@@ -1118,6 +1118,7 @@ DevGen* request(float temperature, bool mask) {
 // five).
 void test_head_screen() {
   std::printf("head screen on a Q8_0 head held as planes\n");
+  expect_dependents_start_early();
   seed("head_screen");
   constexpr int kWideRows = FLYX_MAX_WIDE_ROWS;
   // A scratch of its own whose rounds stage a wide round's rows, and a stream to capture launches on.
@@ -1332,6 +1333,12 @@ void test_head_screen() {
       float *cz = dev<float>(size_t(kHeadScreenRows) * N), *cz2 = dev<float>(size_t(kHeadScreenRows) * N);
       int *ci = dev<int>(size_t(kHeadScreenRows) * N), *ci2 = dev<int>(size_t(kHeadScreenRows) * N);
       int *chosen = dev<int>(kHeadScreenRows), *want_rows = dev<int>(kHeadScreenRows);
+      // what the kernel before a dependent choose_rows writes late (write_late): the logits, the request, its mask and
+      // the round's parameters
+      float* y1_late = dev<float>(size_t(kHeadScreenRows) * N);
+      DevGen* G_late = dev<DevGen>(1);
+      uint32_t* mask_late = up_plane(words);
+      DevParams* P_late = params(37);
       bool screened = true, sampled_same = true, masked_same = true;
       for (int rows = 1; rows <= kHeadScreenRows; ++rows) {
         blocks_stage(dx, K, K, rows, TL, true);
@@ -1342,7 +1349,21 @@ void test_head_screen() {
           const HeadPick on{cz, av, ai, chosen, G};
           head_screen_pick(P, K, N, rows, y1, N, on, TL);
           const bool left = down_i(chosen, rows) == untouched;  // the screen's kernels did nothing
-          choose_rows(y1, N, N, rows, dP, 1, G, mask, cz, ci, av, ai, chosen, 0, nullptr, 0, ChooseBy::either, true);
+          // rounds of even rows: choose_rows' kernels programmatic dependents of the one before, as a round's are, the
+          // first of a kernel that writes what they read late, poisoned until then
+          const bool dependent = rows % 2 == 0;
+          if (dependent) {
+            const size_t ny = size_t(rows) * N * sizeof(float);
+            CK(cuda_copy(y1_late, y1, ny, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(G_late, G, sizeof(DevGen), cudaMemcpyDeviceToDevice));
+            const LateSpan spans[] = {{y1, y1_late, ny},
+                                      {G, G_late, sizeof(DevGen)},
+                                      {mask, mask_late, words.size() * sizeof(uint32_t)},
+                                      {dP, P_late, sizeof(DevParams)}};
+            write_late(spans, 4, late_stream());
+          }
+          choose_rows(y1, N, N, rows, dP, 1, G, mask, cz, ci, av, ai, chosen, dependent ? late_stream() : nullptr,
+                      nullptr, 0, ChooseBy::either, true, dependent);
           const std::vector<int> got = down_i(chosen, rows);
           if (G == greedy) {
             argmax_rows(y0, N, N, want_rows, rows, av, ai, 0);
@@ -1366,7 +1387,7 @@ void test_head_screen() {
                   masked_same ? "" : " (masked differs)");
       g_fail += !(screened && sampled_same && masked_same);
       for (void* p : std::initializer_list<void*>{dP, greedy, sampled, masked, mask, cz, cz2, ci, ci2, chosen,
-                                                  want_rows})
+                                                  want_rows, y1_late, G_late, mask_late, P_late})
         CK(cudaFree(p));
     }
     if (!cs.low_only && K == 2048) {  // rows of an input scale past the screen's range and of an infinite one

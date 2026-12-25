@@ -619,48 +619,54 @@ struct ExactTestMatrix {
   ExactTestMatrix& operator=(const ExactTestMatrix&) = delete;
 };
 
-// A kernel that writes its rows late: on entry it lets a programmatic dependent launched after it start, as every
-// kernel of a round does, spends `spins` FMAs one after the other (2 ns each on an RTX PRO 6000 Blackwell), and then
-// copies src to dst.  What such a dependent reads of dst before it has waited is what dst held before.
-__global__ void k_rows_late(float* dst, const float* src, size_t n, int spins) {
+}  // namespace
+
+// What every family's checks on what is written late share (op_test.cuh).
+namespace {
+// write_late's kernel: on entry it lets a programmatic dependent launched after it start, spends `spins` FMAs one
+// after the other, then copies each span's source into it.
+struct LateSpans {
+  LateSpan s[6];
+  int n;
+};
+__global__ void k_spans_late(const __grid_constant__ LateSpans t, int spins) {
   pdl_trigger();
   float spun = 1.f;
   for (int i = 0; i < spins; ++i) spun = __fmaf_rn(spun, 0.999999f, 1.f);
   if (!(spun > 0.f)) return;  // (never: the chain stays positive; it keeps the chain in the kernel)
-  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    dst[i] = src[i];
+  const size_t step = size_t(gridDim.x) * blockDim.x;
+  for (int k = 0; k < t.n; ++k)
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < t.s[k].bytes; i += step)
+      static_cast<unsigned char*>(t.s[k].dst)[i] = static_cast<const unsigned char*>(t.s[k].src)[i];
 }
 // A dependent that reads before it waits: whether dst's first value was still the poison.
 __global__ void k_reads_unwaited(const float* dst, int* saw) {
   if (blockIdx.x == 0 && threadIdx.x == 0) *saw = __float_as_uint(dst[0]) == 0xffffffffu;
 }
+}  // namespace
 
-// The stream of the checks on rows written late: one of its own, as a session's rounds have.
+void write_late(const LateSpan* spans, int n, cudaStream_t st, int spins) {
+  LateSpans t{};
+  if (n > int(sizeof(t.s) / sizeof(t.s[0]))) {
+    std::fprintf(stderr, "write_late: %d spans, 6 at most\n", n);
+    std::abort();
+  }
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(st, &capture));
+  if (capture == cudaStreamCaptureStatusNone) CK(cudaDeviceSynchronize());
+  for (int k = 0; k < n; ++k) {
+    CK(cudaMemsetAsync(spans[k].dst, 0xff, spans[k].bytes, st));
+    t.s[t.n++] = spans[k];
+  }
+  k_spans_late<<<32, 256, 0, st>>>(t, spins);
+}
+
 cudaStream_t late_stream() {
   static cudaStream_t st = nullptr;
   if (!st) CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   return st;
 }
-// A launch on that stream as a programmatic dependent of the kernel before it (the options: `o`, kept by the caller).
-Launch late_launch(KernelOptions* o) {
-  o->pdl = true;
-  Launch L = TL;
-  L.st = late_stream();
-  L.opt = o;
-  return L;
-}
-// dst poisoned, then src's n values written into it late on that stream (0.8 ms after the kernel's start, by its
-// default spins, on an RTX PRO 6000 Blackwell): a programmatic dependent launched next starts while dst still holds
-// the poison.  (The poison and whatever the caller set on the tests' stream are in place first: the two streams
-// order nothing between them.)
-void rows_late(float* dst, const float* src, size_t n, int spins = 400000) {
-  CK(cudaMemset(dst, 0xff, n * sizeof(float)));
-  CK(cudaDeviceSynchronize());
-  k_rows_late<<<32, 256, 0, late_stream()>>>(dst, src, n, spins);
-}
-// Whether the device's work is scheduled under WDDM: a Windows display device (not TCC), or a Windows host's GPU in
-// a Linux process (WSL2).  CUDA lets a stream's programmatic dependent start before the kernel before it ends and
-// never promises it, and such a driver may run it after.
+
 bool wddm_device() {
 #if defined(_WIN32)
   int dev = 0, tcc = 0;
@@ -671,34 +677,67 @@ bool wddm_device() {
   return windows_hosts_gpu();
 #endif
 }
-// Whether a dependent launched after rows_late starts before the rows are written: so on sm_90 and later, where the
-// checks on rows written late then tell a kernel that reads them before it waits; never before sm_90, where every
-// launch is an ordinary one.  (Three tries, the rows written ten times later in each: the first launch of a kernel
-// loads it, and a busy host may launch the dependent late.)  Not asked under WDDM, where the driver may run a
-// dependent after the rows: the checks on rows written late then hold the bits alone, not that a kernel waits.
+
+// (Three tries, the spans written ten times later in each: the first launch of a kernel loads it, and a busy host may
+// launch the dependent late.)
 void expect_dependents_start_early() {
   if (wddm_device()) {
-    std::printf("  skip a dependent starts before the kernel before it has written its rows: not asked under WDDM\n");
+    std::printf("  skip a dependent starts before the kernel before it has written what it reads: not asked under "
+                "WDDM, the checks on what is written late hold the bits alone\n");
     return;
   }
   float* dst = dev<float>(64);
   float* src = dev<float>(64);
   int* saw = dev<int>(1);
-  bool early = false;
-  for (int spins : {400000, 4000000, 40000000}) {
-    rows_late(dst, src, 64, spins);
-    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, -1, late_stream(), dst, saw);
-    early = down_i(saw, 1)[0] != 0;
-    if (early || !sm90_or_newer()) break;
+  const LateSpan span{dst, src, 64 * sizeof(float)};
+  const auto starts_early = [&](bool graph, int spins) {
+    cudaStream_t st = late_stream();
+    if (graph) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    write_late(&span, 1, st, spins);
+    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, -1, st, dst, saw);
+    if (graph) {
+      cudaGraph_t g = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaStreamEndCapture(st, &g));
+      CK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+      CK(cudaGraphLaunch(exec, st));
+      CK(cudaStreamSynchronize(st));
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaGraphDestroy(g));
+    }
+    int seen = 0;  // (when a kernel ran, not what it computes: kept out of --bits' copies)
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&seen, saw, sizeof seen, cudaMemcpyDeviceToHost));
+    return seen != 0;
+  };
+  bool ok = true;
+  for (const bool graph : {false, true}) {
+    bool early = false;
+    for (int spins : {400000, 4000000, 40000000}) {
+      early = starts_early(graph, spins);
+      if (early || !sm90_or_newer()) break;
+    }
+    ok = ok && early == sm90_or_newer();
   }
-  const bool ok = early == sm90_or_newer();
   std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
-              sm90_or_newer() ? "a dependent starts before the kernel before it has written its rows"
+              sm90_or_newer() ? "a dependent starts before the kernel before it has written what it reads, on a stream "
+                                "and in a graph"
                               : "before sm_90 no launch starts before the kernel before it ends");
   if (!ok) ++g_fail;
   cudaFree(dst);
   cudaFree(src);
   cudaFree(saw);
+}
+
+namespace {
+
+// A launch on late_stream() as a programmatic dependent of the kernel before it (the options: `o`, kept by the caller).
+Launch late_launch(KernelOptions* o) {
+  o->pdl = true;
+  Launch L = TL;
+  L.st = late_stream();
+  L.opt = o;
+  return L;
 }
 
 // The controllers' three matrices in bf16 against the same values in float32, bit for bit: 1 to 16 rows (a block's 1,
@@ -1022,9 +1061,10 @@ void test_inkling2_loop_control() {
       }
       KernelOptions o = opts(TL);
       const Launch L = late_launch(&o);
+      const LateSpan rows{d_live, d_src, rows_f.size() * sizeof(float)};
       CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
       CK(cudaMemset(d_out, 0xff, size_t(n) * RH * sizeof(float)));
-      rows_late(d_live, d_src, rows_f.size());
+      write_late(&rows, 1, late_stream());
       loop_control(late, n, R, H, rank, d_gate, L);
       expect_bits("loop_control's gate sums, dependents of a kernel writing the rows" + at, down(d_gate, raw_floats),
                   raw);
@@ -1034,7 +1074,7 @@ void test_inkling2_loop_control() {
       // out on its own cur, written late: the apply writes cur only after the gate has read it.
       for (int c = 0; c < n; ++c) late[c].out = d_live + size_t(2 * c) * RH;
       CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
-      rows_late(d_live, d_src, rows_f.size());
+      write_late(&rows, 1, late_stream());
       loop_control(late, n, R, H, rank, d_gate, L);
       for (int c = 0; c < n; ++c)
         expect_bits("loop_control in place, dependents of a kernel writing the rows: controller " +
@@ -1204,6 +1244,7 @@ void test_inkling2_linear_f32() {
 // dependent of a kernel that is still writing the rows.
 void test_inkling2_router_f32() {
   std::printf("inkling2 router_f32\n");
+  expect_dependents_start_early();
   struct Shape {
     int R, N, K;
   };
@@ -1258,7 +1299,8 @@ void test_inkling2_router_f32() {
       KernelOptions o = opts(TL);
       const Launch L = late_launch(&o);
       CK(cudaMemset(dy, 0xff, ny * sizeof(float)));
-      rows_late(live, dx, x.size());
+      const LateSpan rows{live, dx, x.size() * sizeof(float)};
+      write_late(&rows, 1, late_stream());
       router_f32(live, K, m.w, N, K, dy, ldy, R, L);
       expect_device_bits("router_f32 = linear_f32, a dependent of a kernel writing the rows" + of, dy, ref, ny);
     }

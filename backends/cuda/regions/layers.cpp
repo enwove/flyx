@@ -6630,6 +6630,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   const int V = h.vocab;
   const int r0 = last_only ? ps.rows - 1 : 0, n = last_only ? 1 : ps.rows;
   cudaStream_t st = rv.L.st;
+  const bool dependent = opts(rv.L).pdl;  // choose_rows' kernels as programmatic dependents
   if (ps.round && n > FLYX_MAX_ROWS) {
     // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head with it (the
     // logits hold a round's 16), or once for every row where the model's head blocks score a wide round's rows at
@@ -6652,7 +6653,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
       }
       if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(lg, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
-                  rv.b.choice + a, st, tree, a, ps.choose);  // the mask is the round's first row's
+                  rv.b.choice + a, st, tree, a, ps.choose, false, dependent);  // the mask is the round's first row's
       if (ps.want_logprobs) logprobs_rows(lg, V, V, k, rv.b.choice + a, 0, s->lp_row_dev + a, st, s->G);
       if (ps.relaxed) {
         row_stats(lg, V, V, k, s->G, s->accept_stats + 3 * a, st);
@@ -6672,7 +6673,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     const HeadPick pick{s->cz, s->argv, s->argi, rv.b.choice, s->G};
     head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion, &pick);
     choose_rows(rv.logits, V, V, n, s->P, r0 + 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, st,
-                tree_of(ps), 0, ps.choose, true);
+                tree_of(ps), 0, ps.choose, true, dependent);
     return;
   }
   // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
@@ -6686,7 +6687,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   if (ps.pen) penalize_rows(rv.logits, V, V, n, s->G, s->reply, ps.round ? s->drafts : nullptr, st, tree);
   // Row r of the logits picks the token at position P->position + r0 + 1 + r.
   choose_rows(rv.logits, V, V, n, s->P, r0 + 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, st, tree,
-              0, ps.choose);
+              0, ps.choose, false, dependent);
   if (ps.want_logprobs) logprobs_rows(rv.logits, V, V, n, rv.b.choice, 0, s->lp_row_dev, st, s->G);
   if (ps.relaxed) row_stats(rv.logits, V, V, n, s->G, s->accept_stats, st);
 }

@@ -16,12 +16,15 @@ namespace flyx::cuda {
 namespace {
 
 // ---- head, drafter, bookkeeping -----------------------------------------------------------
+// choose_rows' kernels and k_accept wait (pdl_wait) before their first read, G's too: a launch may make each a
+// programmatic dependent of the kernel before it (`dependent`), which then starts while that one runs.
 constexpr int kArgChunk = 4096;
 
 // grid (rows, chunks); block 256.  screened: a screen of the head chose where G screens (head_screen_pick).
 __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, int* pi, const DevGen* G,
                                  const uint32_t* mask, int screened) {
   pdl_trigger();
+  pdl_wait();
   if (G && (G->temperature > 0.f || (screened && screens(G)))) return;  // sampling: k_sample chooses
   __shared__ float sv[256];
   __shared__ int si[256];
@@ -60,6 +63,7 @@ __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, 
 
 __global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* out, const DevGen* G, int screened) {
   pdl_trigger();
+  pdl_wait();
   if (G && (G->temperature > 0.f || (screened && screens(G)))) return;
   const int r = blockIdx.x;
   if (threadIdx.x != 0) return;
@@ -454,6 +458,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_small(const float
                                                                      const uint32_t* mask, float* cz, int* ci, int* out,
                                                                      const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ unsigned long long sh_hist[256];
@@ -536,6 +541,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_small(const float
 __global__ void __launch_bounds__(kSamplePartThreads) k_sample_max(const float* logits, int ld, int V, int parts,
                                                                    const DevGen* G, float* cz) {
   pdl_trigger();
+  pdl_wait();
   if (!(G->temperature > 0.f)) return;
   const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
   const int span = (V + parts - 1) / parts;
@@ -552,6 +558,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_hist(const float*
                                                                     const uint32_t* mask, float* cz, int* ci,
                                                                     const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ int sh_cnt[kSampleBins];
@@ -613,6 +620,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_hist(const float*
 
 __global__ void __launch_bounds__(kSampleBins) k_sample_bins(int V, int parts, const DevGen* G, float* cz, int* ci) {
   pdl_trigger();
+  pdl_wait();
   if (!(G->temperature > 0.f)) return;
   __shared__ int sh_pref_cnt[kSampleBins];
   __shared__ uint64_t sh_pref_mass[kSampleBins];
@@ -728,6 +736,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_collect(const flo
                                                                        const DevGen* G, const uint32_t* mask, float* cz,
                                                                        int* ci, const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
@@ -791,6 +800,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_final(const float
                                                                      const uint32_t* mask, float* cz, int* ci, int* out,
                                                                      const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ uint32_t sh_k[kSamplePartThreads];
@@ -964,21 +974,23 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_final(const float
 
 void launch_sample(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                    const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
-                   int tree_from) {
+                   int tree_from, bool dependent) {
+  const dim3 threads(kSamplePartThreads);
   if (V < kSampleMultiMinV) {
-    k_sample_small<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree,
-                                                        tree_from);
+    launch_dependent_if(dependent, k_sample_small, dim3(rows), threads, 0, -1, st, logits, ld, V, P, base_add, G, mask,
+                        cz, ci, out, tree, tree_from);
     return;
   }
   const int parts = sample_parts_for(V);
-  k_sample_max<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, G, cz);
-  k_sample_hist<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
-                                                                  tree, tree_from);
-  k_sample_bins<<<rows, kSampleBins, 0, st>>>(V, parts, G, cz, ci);
-  k_sample_collect<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
-                                                                     tree, tree_from);
-  k_sample_final<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci, out, tree,
-                                                      tree_from);
+  const dim3 grid(parts, rows);
+  launch_dependent_if(dependent, k_sample_max, grid, threads, 0, -1, st, logits, ld, V, parts, G, cz);
+  launch_dependent_if(dependent, k_sample_hist, grid, threads, 0, -1, st, logits, ld, V, parts, P, base_add, G, mask,
+                      cz, ci, tree, tree_from);
+  launch_dependent_if(dependent, k_sample_bins, dim3(rows), dim3(kSampleBins), 0, -1, st, V, parts, G, cz, ci);
+  launch_dependent_if(dependent, k_sample_collect, grid, threads, 0, -1, st, logits, ld, V, parts, P, base_add, G,
+                      mask, cz, ci, tree, tree_from);
+  launch_dependent_if(dependent, k_sample_final, dim3(rows), threads, 0, -1, st, logits, ld, V, parts, P, base_add, G,
+                      mask, cz, ci, out, tree, tree_from);
 }
 
 // The best (value, index) of a block's candidates, one a thread (score_better's order), and the thread holding it.
@@ -1357,6 +1369,7 @@ __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const
                          flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin,
                          int fold_due) {
   pdl_trigger();
+  pdl_wait();
   accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin, fold_due);
 }
 
@@ -1742,23 +1755,25 @@ void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* 
 
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
-                 const TreeRows* tree, int tree_from, ChooseBy by, bool screened) {
+                 const TreeRows* tree, int tree_from, ChooseBy by, bool screened, bool dependent) {
   // Each kernel reads G and returns early where it is not the way G chooses, the argmax also where the head's screen
   // chose (screened).
   if (by != ChooseBy::sampled) {
     const int chunks = ceil_div(V, kArgChunk);
-    k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask, int(screened));
-    k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G, int(screened));
+    launch_dependent_if(dependent, k_argmax_partial, dim3(rows, chunks), dim3(256), 0, -1, st, logits, ld, V, scratch,
+                        iscratch, G, mask, int(screened));
+    launch_dependent_if(dependent, k_argmax_final, dim3(rows), dim3(32), 0, -1, st, scratch, iscratch, chunks, out, G,
+                        int(screened));
   }
   if (by != ChooseBy::greedy)
-    launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
+    launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from, dependent);
 }
 
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
                  int tree_from) {
   if (rows <= 0 || !G || !P) return;
-  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
+  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from, false);
 }
 
 void penalize_rows(float* logits, int ld, int V, int rows, const DevGen* G, Reply reply, const int* drafts,
@@ -1792,9 +1807,9 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
-            const float* draft_margin, bool fold_due) {
-  k_accept<<<1, kAcceptThreads, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin,
-                                         fold_due ? 1 : 0);
+            const float* draft_margin, bool fold_due, bool dependent) {
+  launch_dependent_if(dependent, k_accept, dim3(1), dim3(kAcceptThreads), 0, -1, st, P, G, drafts, choice, width, ring,
+                      reply, draft_prob, draft_margin, int(fold_due));
 }
 
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {

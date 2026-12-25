@@ -248,6 +248,7 @@ void test_wide_rows_choice() {
 // the empirical distribution against the filtered softmax.
 void test_sample() {
   std::printf("sampling\n");
+  expect_dependents_start_early();
   seed("sampling");
   struct Cfg {
     float T, top_p;
@@ -537,16 +538,23 @@ void test_sample() {
         mismL += got_all[size_t(r)] != ops::sample_token(&big[size_t(r) * VL], VL, g, 101 + r);
       CK(cudaFree(G));
     }
-    // Single captured CUDA graph serving greedy + every sampled config on V=248320.
+    // Single captured CUDA graph serving greedy + every sampled config on V=248320: its kernels launched the ordinary
+    // way, and each as a programmatic dependent of the one before (dependent: a round's graph's), the first of a kernel
+    // that writes the logits late, poisoned until then (write_late).
     int graph_bad = 0;
-    {
+    float* d_big_late = dev<float>(size_t(4) * VL);
+    CK(cuda_copy(d_big_late, d_big, size_t(4) * VL * sizeof(float), cudaMemcpyDeviceToDevice));
+    for (const bool dependent : {false, true}) {
       cudaStream_t st = nullptr;
       CK(cudaStreamCreate(&st));
       DevGen* d_G = dev<DevGen>(1);
       cudaGraph_t graph = nullptr;
       cudaGraphExec_t exec = nullptr;
       CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-      choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st);
+      const LateSpan logits{d_big, d_big_late, size_t(4) * VL * sizeof(float)};
+      if (dependent) write_late(&logits, 1, st);
+      choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st, nullptr, 0,
+                  ChooseBy::either, false, dependent);
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
       CK(cudaGraphDestroy(graph));
@@ -568,6 +576,7 @@ void test_sample() {
       CK(cudaStreamDestroy(st));
       CK(cudaFree(d_G));
     }
+    CK(cudaFree(d_big_late));
     // Odd V (20001, 4-byte-aligned row offsets), tier boundary V=16384 and V=32768, non-zero-bin overflow
     // (10 tokens at 0, rest tied at -1), and kSampleEmpty (-inf row) + mask fallback.
     int edge_bad = 0;
@@ -2105,14 +2114,23 @@ __global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* dr
 // entries wrap).  Chain rounds of 0 to 63 drafts (1 to 64 rows: both halves of a lane's drafts), all, some and none
 // of them accepted, a stop token among the choices and as a row's past the drafts accepted, a reply that reaches its
 // limit, one that reaches the context's end, a sequence that had stopped, with and without penalties and the drafts'
-// confidence, leaving its fold to the next round (P->fold_due) and not.  And each round against ops::accepted_drafts
-// and ops::reply_ends on the host.
+// confidence, leaving its fold to the next round (P->fold_due) and not.  Odd rounds launch it as a programmatic
+// dependent of a kernel that writes its operands late (write_late: P, the choices, the drafts and their confidences,
+// poisoned until then), as a round's accept is of choose_rows' last kernel: where it starts early
+// (expect_dependents_start_early), a read of them before it has waited takes the poison.  And each round against
+// ops::accepted_drafts and ops::reply_ends on the host.
 void test_accept() {
   std::printf("accept (a warp a round)\n");
+  expect_dependents_start_early();
   constexpr int kVocab = 97, kStopA = 90, kStopB = 91, kRounds = 12;
   const int widths[] = {0, 1, 2, 3, 5, 7, 8, 15, 16, 31, 32, 33, 47, 63};
   bool same = true, model = true;
   int cases = 0;
+  // The dependent rounds' operands as the kernel before the accept writes them.
+  DevParams* P_late = dev<DevParams>(1);
+  int* choice_late = dev<int>(FLYX_MAX_WIDE_ROWS);
+  int* drafts_late = dev<int>(FLYX_MAX_WIDE_ROWS);
+  float* conf_late = dev<float>(FLYX_MAX_ROWS);
   for (int w0 : widths)
     for (int variant = 0; variant < 6; ++variant) {
       seed("accept", w0, variant);
@@ -2138,6 +2156,7 @@ void test_accept() {
       count[88] = 1;
       seen[0] = 88;
       const std::vector<float> conf = as_f32(randv(FLYX_MAX_ROWS, 1.0));
+      CK(cuda_copy(conf_late, conf.data(), conf.size() * sizeof(float), cudaMemcpyHostToDevice));
       struct State {
         DevParams* P;
         DevGen* G;
@@ -2172,12 +2191,27 @@ void test_accept() {
         CK(cuda_copy(&before, st[0].P, sizeof before, cudaMemcpyDeviceToHost));
         for (int c : {0, 1}) {
           const State& d = st[c];
-          CK(cuda_copy(d.drafts, drafts.data(), drafts.size() * sizeof(int), cudaMemcpyHostToDevice));
-          CK(cuda_copy(d.choice, choice.data(), choice.size() * sizeof(int), cudaMemcpyHostToDevice));
+          const bool dependent = c == 0 && round % 2 == 1;
+          const size_t nc = choice.size() * sizeof(int), nd = drafts.size() * sizeof(int),
+                       nf = FLYX_MAX_ROWS * sizeof(float);
+          if (dependent) {
+            CK(cuda_copy(P_late, d.P, sizeof(DevParams), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(choice_late, choice.data(), nc, cudaMemcpyHostToDevice));
+            CK(cuda_copy(drafts_late, drafts.data(), nd, cudaMemcpyHostToDevice));
+            const LateSpan spans[] = {{d.P, P_late, sizeof(DevParams)},
+                                      {d.choice, choice_late, nc},
+                                      {d.drafts, drafts_late, nd},
+                                      {d.prob, conf_late, nf},
+                                      {d.margin, conf_late, nf}};
+            write_late(spans, 5, late_stream());
+          } else {
+            CK(cuda_copy(d.drafts, drafts.data(), nd, cudaMemcpyHostToDevice));
+            CK(cuda_copy(d.choice, choice.data(), nc, cudaMemcpyHostToDevice));
+          }
           const Reply rep{d.count, d.seen, d.n_seen};
           if (c == 0)
-            accept(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, 0, with_conf ? d.prob : nullptr,
-                   with_conf ? d.margin : nullptr, fold);
+            accept(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, dependent ? late_stream() : nullptr,
+                   with_conf ? d.prob : nullptr, with_conf ? d.margin : nullptr, fold, dependent);
           else
             k_accept_one_thread<<<1, 1>>>(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, with_conf ? d.prob : nullptr,
                                           with_conf ? d.margin : nullptr, fold ? 1 : 0);
@@ -2211,6 +2245,7 @@ void test_accept() {
                                                     d.prob, d.margin})
           CK(cudaFree(q));
     }
+  for (void* q : std::initializer_list<void*>{P_late, choice_late, drafts_late, conf_late}) CK(cudaFree(q));
   std::printf("  %-4s accept == one thread draft by draft, byte for byte (%d rounds of 1 to 64 rows)\n",
               same ? "ok" : "FAIL", cases);
   std::printf("  %-4s accept's parameters as ops::accepted_drafts and ops::reply_ends give them\n",
