@@ -137,6 +137,9 @@ struct SchedulerOptions {
   int queue_timeout_ms = 600000;
   // Every request decoded, with its record (status: stop, length, tool_calls or cancelled), on the scheduler thread.
   std::function<void(const RequestRecord&)> on_finished;
+  // Invoked once on the scheduler thread when device_failure_ latches (fatal device error or persistent OOM after
+  // reclaim), after the triggering job's terminal error event has been pushed and outside Scheduler::mu_.
+  std::function<void(const std::string&)> on_device_failure;
   int idle_unload_ms = 0;            // free the sessions after this long idle; 0 = never
   int keep_alive_ms = 0;             // unload the model after this long idle; 0 = never
   int verbose = 0;
@@ -232,6 +235,8 @@ class Scheduler {
   // cancels pre-warming, and latches `device_failure_` once consecutive OOMs persist after reclaim.
   std::string handle_oom(Session* failed_session, uint64_t started_oom_epoch, const std::string& err);
   // The last events, the log line and the record of a request that ended.
+  std::string latch_device_failure(const std::string& reason);
+  void notify_device_failure();
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
   void failed(Running& r, const std::string& msg) { failed(r, JobEvent{JobEvent::kError, msg, {}, {}, 0}); }
@@ -300,6 +305,7 @@ class Scheduler {
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on
+  bool device_failure_notified_ = false;  // scheduler thread only: fires opt_.on_device_failure at most once
   int consecutive_oom_ = 0;     // scheduler thread only: reset on clean completion; >= 2 latches device_failure_
   uint64_t oom_reclaim_epoch_ = 0;  // scheduler thread only: bumped on each new reclaim cycle
   double admitted_at_ = 0;

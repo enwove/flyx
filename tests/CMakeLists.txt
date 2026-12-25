@@ -585,6 +585,13 @@ flyx_add_unit_test(http_util_test apps/flyx-server/http_util_test.cpp flyx_app_s
 add_library(flyx-test-host-kv SHARED core/session/backend_adapter.cpp)
 target_include_directories(flyx-test-host-kv PRIVATE ${CMAKE_SOURCE_DIR}/include)
 set_target_properties(flyx-test-host-kv PROPERTIES PREFIX "lib")
+add_library(flyx-test-fault MODULE apps/flyx-server/fault_backend.cpp)
+target_include_directories(flyx-test-fault PRIVATE ${CMAKE_SOURCE_DIR}/include)
+set_target_properties(flyx-test-fault PROPERTIES PREFIX "lib")
+if(NOT WIN32)
+  target_link_libraries(flyx-test-fault PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_dependencies(flyx-test-fault flyx-cpu_ref)
 flyx_add_unit_test(backend_errors_test core/exec/backend_errors_test.cpp flyx-test-host-kv)
 flyx_register_test(backend_errors backend_errors_test)
 set_tests_properties(backend_errors PROPERTIES TIMEOUT 30)
@@ -727,6 +734,8 @@ flyx_add_py_test(queued_request_ttft ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-serve
 flyx_add_py_test(streaming_tool_calls ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/streaming_tool_calls.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(api_compat ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/api_compat.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
+flyx_add_py_test(server_exit_on_device_failure ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/exit_on_device_failure.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(server_hardening ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/hardening.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 120)

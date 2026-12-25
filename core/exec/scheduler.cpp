@@ -591,8 +591,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
       *status = 503;
       return nullptr;
     };
-    if (closed_) return unavailable("the server is changing models");
     if (!device_failure_.empty()) return unavailable(device_failure_);
+    if (closed_) return unavailable("the server is changing models");
     if (static_cast<int>(queue_.size()) >= opt_.queue_limit)
       return unavailable("server busy: " + std::to_string(queue_.size()) + " requests waiting");
     // The same conversation again (a retry, or a follow-up sent without
@@ -757,13 +757,15 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     const bool device_failed = !device_failure_.empty();
     if (cancelled || device_failed || waited_ms > opt_.queue_timeout_ms) {
       // A time limit says what the job waited for (it waited without a thread turning: loop()).
-      const std::string reason = job->closed_.load() ? "the server is changing models"
-                                 : cancelled         ? "cancelled"
-                                 : device_failed     ? device_failure_
+      const bool closed_after_failure = device_failed && job->closed_.load();
+      const std::string reason = closed_after_failure  ? device_failure_
+                                 : job->closed_.load() ? "the server is changing models"
+                                 : cancelled           ? "cancelled"
+                                 : device_failed       ? device_failure_
                                  : job->waits_for_.empty()
                                      ? "timed out waiting in the queue"
                                      : "timed out waiting in the queue for " + job->waits_for_;
-      refuse(i, job, reason, cancelled, waited_ms);
+      refuse(i, job, reason, cancelled && !closed_after_failure, waited_ms);
       continue;
     }
     if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
@@ -802,20 +804,40 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   }
 }
 
+std::string Scheduler::latch_device_failure(const std::string& reason) {
+  std::string latched;
+  bool newly_latched = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_failure_.empty()) {
+      device_failure_ = reason;
+      admit_due_ = true;
+      newly_latched = true;
+    }
+    latched = device_failure_;
+  }
+  if (newly_latched) log::error("flyx: %s", latched.c_str());
+  return latched;
+}
+
+void Scheduler::notify_device_failure() {
+  if (device_failure_notified_) return;
+  std::string latched;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_failure_.empty()) return;
+    latched = device_failure_;
+  }
+  device_failure_notified_ = true;
+  if (opt_.on_device_failure) opt_.on_device_failure(latched);
+}
+
 void Scheduler::failed(Running& r, JobEvent ev) {
   // A device whose context failed fails this request and every later one the same way: say so, once, and refuse the
   // rest (submit, admit) rather than let each fail on its own.
   std::string why;
   if (engine_ && engine_->device_failed(&why)) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (device_failure_.empty()) {
-        device_failure_ = why;
-        admit_due_ = true;
-        log::error("flyx: %s", why.c_str());
-      }
-    }
-    ev.text = why;
+    ev.text = latch_device_failure(why);
     ev.unavailable = true;
   }
   r.rec.finished_at = os::unix_seconds();
@@ -824,6 +846,7 @@ void Scheduler::failed(Running& r, JobEvent ev) {
   r.rec.error = ev.text;
   r.job->push(std::move(ev));
   telemetry_->finish(r.telemetry_id, r.rec);
+  notify_device_failure();
 }
 
 void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogprobAligner* aligner) {
@@ -1249,13 +1272,7 @@ std::string Scheduler::handle_oom(Session* failed_session, uint64_t started_oom_
     const std::string latch =
         "persistent out-of-memory after reclaiming sessions and host cache (" + err +
         "): free memory or restart flyx";
-    std::lock_guard<std::mutex> lock(mu_);
-    if (device_failure_.empty()) {
-      device_failure_ = latch;
-      admit_due_ = true;
-      log::error("flyx: %s", device_failure_.c_str());
-    }
-    return device_failure_;
+    return latch_device_failure(latch);
   }
   return err;
 }

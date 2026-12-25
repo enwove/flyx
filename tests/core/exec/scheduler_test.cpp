@@ -1096,23 +1096,54 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
   flyx_test_delegate(&failing);
   eo.backend = "test-host-kv";
   eo.speculative = false;
-  Scheduler sched(model, eo, so);
+  SchedulerOptions opt = so;
+  std::mutex cb_mu;
+  int cb_calls = 0;
+  std::string cb_reason;
+  bool cb_job_finished = false;
+  bool cb_device_failure_matched = false;
+  Scheduler* sched_ptr = nullptr;
+  std::shared_ptr<Job> triggering_job;
+  opt.on_device_failure = [&](const std::string& reason) {
+    std::lock_guard<std::mutex> lock(cb_mu);
+    ++cb_calls;
+    cb_reason = reason;
+    // Must fire after the triggering job's terminal error event has been pushed and outside Scheduler::mu_.
+    cb_job_finished = triggering_job && triggering_job->finished();
+    cb_device_failure_matched = sched_ptr && sched_ptr->device_failure() == reason;
+  };
+  Scheduler sched(model, eo, opt);
+  sched_ptr = &sched;
   if (!sched.ok(&err)) return check(false, err);
   auto before = send(sched, raw(sched, "before", "Write a short line.", 8));
   before->wait();
-  check(before->done && sched.device_failure().empty(), "a request before the failure runs " + before->error);
+  check(before->done && sched.device_failure().empty() && cb_calls == 0,
+        "a request before the failure runs without firing on_device_failure " + before->error);
   context_failed = true;
   auto ended = send(sched, raw(sched, "ended", "Write another line.", 8));
+  triggering_job = ended->job;
   ended->wait();
   check(!ended->done && ended->unavailable && ended->error == kContextFailed,
         "the request the failed context ends answers unavailable with the backend's message (" + ended->error + ")");
   check(sched.device_failure() == kContextFailed, "the scheduler reports the failed context (" +
                                                       sched.device_failure() + ")");
+  {
+    std::lock_guard<std::mutex> lock(cb_mu);
+    check(cb_calls == 1 && cb_reason == kContextFailed && cb_job_finished && cb_device_failure_matched,
+          "on_device_failure fires once with the latched message after pushing the triggering job error");
+  }
   Request later = raw(sched, "later", "And one more.", 8);
   int status = 0;
   const auto job = sched.submit(later, &err, &status);
   check(!job && status == 503 && err == kContextFailed,
         "a later request is refused at once, 503, with the same message (" + std::to_string(status) + ": " + err + ")");
+  // Closing a scheduler after device_failure_ latched keeps device_failure_ (not "changing models") and never re-fires.
+  sched.close();
+  status = 0;
+  err.clear();
+  const auto after_close = sched.submit(later, &err, &status);
+  check(!after_close && status == 503 && err == kContextFailed && cb_calls == 1,
+        "submit after device_failure + close preserves latched message and does not re-fire callback (" + err + ")");
   context_failed = false;
 }
 
@@ -1402,7 +1433,10 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
   // 1. Transient rewind OOM: active reclaim + 503 + full recovery + consecutive_oom_ reset.
   {
     reset_mock();
-    Scheduler sched(model, eo, so);
+    std::atomic<int> oom_cb_calls{0};
+    SchedulerOptions opt = so;
+    opt.on_device_failure = [&](const std::string&) { oom_cb_calls.fetch_add(1); };
+    Scheduler sched(model, eo, opt);
     if (!sched.ok(&err)) return check(false, "oom-recovery transient load: " + err);
     const std::string c1 = "First long conversation: " + words("apples and pears", 100);
     const std::string c2 = "Second long conversation: " + words("rivers and lakes", 100);
@@ -1457,16 +1491,28 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
     recovered2->wait();
     check(!failed_again->done && failed_again->unavailable &&
               failed_again->error.find("rewind:") != std::string::npos && sched.device_failure().empty() &&
-              recovered2->done,
-          "clean success resets consecutive_oom_ so a later isolated transient OOM also recovers cleanly (" +
-              failed_again->error + "; " + recovered2->error + ")");
+              recovered2->done && oom_cb_calls.load() == 0,
+          "clean success resets consecutive_oom_ so a later isolated transient OOM also recovers cleanly without "
+          "firing on_device_failure (" + failed_again->error + "; " + recovered2->error + ")");
   }
 
   // 2. Persistent OOM across consecutive requests: latches device_failure_ and rejects queued + new jobs with 503.
   {
     reset_mock();
     so.max_sessions = 1;  // single slot so Request 3 sits in queue_ while Request 2 runs
-    Scheduler sched(model, eo, so);
+    std::mutex cb_mu;
+    int oom_cb_calls = 0;
+    std::string oom_cb_reason;
+    bool oom_cb_job_finished = false;
+    std::shared_ptr<Job> second_job;
+    SchedulerOptions opt = so;
+    opt.on_device_failure = [&](const std::string& reason) {
+      std::lock_guard<std::mutex> lock(cb_mu);
+      ++oom_cb_calls;
+      oom_cb_reason = reason;
+      oom_cb_job_finished = second_job && second_job->finished();
+    };
+    Scheduler sched(model, eo, opt);
     if (!sched.ok(&err)) return check(false, "oom-recovery persistent load: " + err);
     const std::string warm_prompt = "Warmup conversation: " + words("oak and pine", 40);
     auto warm = send(sched, raw(sched, "warm", warm_prompt, 8));
@@ -1478,8 +1524,9 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
     oom_prefill_persist = true;
     auto first_oom = send(sched, raw(sched, "persist1", "Warmup conversation: " + words("birch", 12), 6));
     first_oom->wait();
-    check(!first_oom->done && first_oom->unavailable && sched.device_failure().empty() && oom_live_seqs.load() == 0,
-          "first OOM reclaims session and stays unlatched (" + first_oom->error + ")");
+    check(!first_oom->done && first_oom->unavailable && sched.device_failure().empty() && oom_live_seqs.load() == 0 &&
+              oom_cb_calls == 0,
+          "first OOM reclaims session, stays unlatched, and does not fire on_device_failure (" + first_oom->error + ")");
 
     // Gate Request 2 inside prefill_ex so Request 3 is queued before Request 2 returns FLYX_ERR_OOM.
     {
@@ -1489,6 +1536,7 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
       oom_gate_release = false;
     }
     auto second_oom = send(sched, raw(sched, "persist2", "Fresh prompt after reclaim " + words("cedar", 10), 6));
+    second_job = second_oom->job;
     {
       std::unique_lock<std::mutex> lock(oom_gate_mu);
       check(oom_gate_cv.wait_for(lock, std::chrono::seconds(10), [] { return oom_gate_entered; }),
@@ -1507,21 +1555,33 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
     check(!second_oom->done && second_oom->unavailable && !latched.empty() &&
               latched.find("out of memory") != std::string::npos,
           "second consecutive OOM latches device_failure with underlying error (" + latched + ")");
+    {
+      std::lock_guard<std::mutex> lock(cb_mu);
+      check(oom_cb_calls == 1 && oom_cb_reason == latched && oom_cb_job_finished,
+            "persistent OOM fires on_device_failure once with latched reason after pushing triggering job error");
+    }
     check(!queued_req->done && queued_req->unavailable && queued_req->error == latched,
           "queued request immediately fails with unavailable=true (503) and latched message (" + queued_req->error + ")");
     int status = 0;
     std::string sub_err;
     auto after_latch = sched.submit(raw(sched, "after_latch", "Incoming after latch", 6), &sub_err, &status);
-    check(!after_latch && status == 503 && sub_err == latched,
-          "incoming submit after OOM latch immediately returns 503 with latched message (" + std::to_string(status) +
-              ": " + sub_err + ")");
+    check(!after_latch && status == 503 && sub_err == latched && oom_cb_calls == 1,
+          "incoming submit after OOM latch immediately returns 503 with latched message without re-firing callback (" +
+              std::to_string(status) + ": " + sub_err + ")");
   }
 
   // 3. Rewind OOM followed by fresh seq_new_in OOM after reclaim also latches device_failure_.
   {
     reset_mock();
     so.max_sessions = 2;
-    Scheduler sched(model, eo, so);
+    std::atomic<int> sn_cb_calls{0};
+    std::string sn_cb_reason;
+    SchedulerOptions opt = so;
+    opt.on_device_failure = [&](const std::string& reason) {
+      sn_cb_reason = reason;
+      sn_cb_calls.fetch_add(1);
+    };
+    Scheduler sched(model, eo, opt);
     if (!sched.ok(&err)) return check(false, "oom-recovery seq_new latch load: " + err);
     auto warm = send(sched, raw(sched, "warm_sn", "Warmup seq_new: " + words("maple", 40), 8));
     warm->wait();
@@ -1531,14 +1591,14 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
     auto r1 = send(sched, raw(sched, "sn1", "Warmup seq_new: " + words("maple", 30) + words("willow", 12), 6));
     r1->wait();
     check(!r1->done && r1->unavailable && r1->error.find("rewind:") != std::string::npos &&
-              sched.device_failure().empty(),
+              sched.device_failure().empty() && sn_cb_calls.load() == 0,
           "rewind OOM reclaims and leaves consecutive_oom_ at 1 (" + r1->error + ")");
     auto r2 = send(sched, raw(sched, "sn2", "Fresh session refused after reclaim", 6));
     r2->wait();
     check(!r2->done && r2->unavailable && r2->error.find("no session:") != std::string::npos &&
-              !sched.device_failure().empty(),
-          "post-reclaim seq_new_in OOM trips circuit breaker and latches device_failure (" + sched.device_failure() +
-              ")");
+              !sched.device_failure().empty() && sn_cb_calls.load() == 1 && sn_cb_reason == sched.device_failure(),
+          "post-reclaim seq_new_in OOM trips circuit breaker, latches device_failure, and fires on_device_failure once (" +
+              sched.device_failure() + ")");
   }
 
   // 4. SnapshotStore::load() -> Session::load_snapshot() propagates FLYX_ERR_OOM cleanly (not swallowed by rewind(0)).
@@ -1578,7 +1638,10 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
   {
     reset_mock();
     so.max_sessions = 2;
-    Scheduler sched(model, eo, so);
+    std::atomic<int> peer_cb_calls{0};
+    SchedulerOptions opt = so;
+    opt.on_device_failure = [&](const std::string&) { peer_cb_calls.fetch_add(1); };
+    Scheduler sched(model, eo, opt);
     if (!sched.ok(&err)) return check(false, "oom-recovery active-peer load: " + err);
     // Keep healthy_peer actively decoding in running_ while two concurrent requests fail in prefill_ex -> finish() ->
     // handle_oom() (and one via seq_new_in -> start() -> handle_oom()).
@@ -1603,8 +1666,9 @@ void check_oom_recovery(const char* model, EngineOptions eo, SchedulerOptions so
           "healthy active peer finishes cleanly after concurrent OOMs (" + healthy->error + ")");
     auto after_peer = send(sched, raw(sched, "after_peer", "Follow-up after peer finished", 6));
     after_peer->wait();
-    check(after_peer->done && sched.device_failure().empty(),
-          "server stays healthy after concurrent peer OOMs (" + after_peer->error + ")");
+    check(after_peer->done && sched.device_failure().empty() && peer_cb_calls.load() == 0,
+          "server stays healthy after concurrent peer OOMs without firing on_device_failure (" + after_peer->error +
+              ")");
   }
 
   // 6. prefill_only checkpoint_prompt_end() OOM propagates as unavailable=true (503) with active reclaim.
