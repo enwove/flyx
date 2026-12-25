@@ -3764,6 +3764,40 @@ void test_load_reads(const std::string& dir) {
 // A prompt of the fixtures' byte tokens (below their markers): n of them from `first` on, `step` apart.
 std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_prompt(n, first, step, 150); }
 
+// Gate 2 on a hyper-connection's Q8_0 GEMMs (numerics.md F): one prompt pass of 700 rows on the tiny Qwen4 of HC rank
+// 256 with every matrix as Q8_0 blocks (qwen4_hc256_q8: hc_layer's prefill kernels, pass_up) gives its last row's
+// logits bit for bit with fusion=0, on float32 streams (hc_wide16=0: the bf16 streams are a fused pass's alone).  Under
+// tuning=defaults the per-row INT8 GEMM takes a GEMM's float32 rows from 512 rows, whatever rules the GPU's table
+// names, which fusion=0's GEMMs read.
+void test_hc_q8_fusion(const std::string& dir) {
+  const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
+  auto last_logits = [&](bool fused) {
+    EngineOptions opt = base_opts("cuda", fused);
+    opt.max_ctx = 1024;
+    opt.prefill_chunk = 1024;
+    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "tuning=defaults,hc_wide16=0";
+    Engine e;
+    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, std::string("qwen4_hc256_q8") + (fused ? "" : ", fusion=0"));
+    require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");
+    Session s(&e);
+    std::string err;
+    require(s.init(&err), err);
+    flyx_gen_params gen{};
+    require(e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &gen) == 0,
+            e.api()->last_error());
+    flyx_round_result r{};
+    require(e.api()->read(s.seq(), &r) == 0, e.api()->last_error());
+    std::vector<float> z(size_t(e.model().desc().vocab));
+    require(e.api()->logits(s.seq(), 0, z.data()) == 0, e.api()->last_error());
+    return z;
+  };
+  const auto want = last_logits(false), got = last_logits(true);
+  size_t differ = 0;
+  for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
+  check(differ == 0, "qwen4_hc256_q8: a pass of 700 rows, the last row's logits fusion=0's bits (" +
+                         std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+}
+
 // Sequences of a stack of hyper-connections share rounds (regions/batch_hc.cpp).  Qwen4-35B-A3B's shape (routed
 // experts and a shared one, gated delta nets, a QSA layer, PLE, an MTP layer of the same experts) and Qwen4-27B's (a
 // dense FFN and MTP layer), in float32 and, with the fused layers, with every matrix as Q8_0 blocks (a release's
@@ -4768,6 +4802,16 @@ void test_scatter_ahead(const std::string& dir) {
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
+  if (argc == 4 && std::string(argv[3]) == "q8-fusion") {
+    if (backend != "cuda") return 2;
+    try {
+      test_hc_q8_fusion(argv[1]);
+      return flyx::test::finish("qwen4exp q8 fusion");
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "%s\n", ex.what());
+      return 1;
+    }
+  }
   if (argc == 4 && std::string(argv[3]) == "expert-publish") {
     if (backend != "cuda") return 2;
     try {

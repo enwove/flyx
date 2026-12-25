@@ -273,25 +273,27 @@ from `Q8_0` weights/staged activations via single-pass
 `i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0`. Staged rows repacked so are quantized twice (k_stage_q8's groups,
 then a row's scale), other bits than `i8_row_quant_f32`'s: a fused producer stages a Q8_0 GEMM's rows in 8 bits only
 where fusion=0's `gemm` would not take its float32 rows to per-row INT8 (`lin_i8_row_f32_takes`: the HC MIX's rows for
-the block after it, `next_reads_pass_q8`; a block's norm before its in-projection, `norm_project`; the norm a block
-stages for the next one, `next_sandwich_attn` and `next_sandwich_mlp_norm`; an attention's FlashForms output for its
-out-projection, `forms.q8`; a SwiGLU MLP's gate|up and down; a GDN's gated norm, `gdn_out_project_from`'s and its bf16
-rows pass's (`bf16_rows_pass`), and its bf16 in-projection behind its norm, `q8_in16`; a latent MoE's `latent_norm`; a
-squared-ReLU MLP's norm and RELU2 rows, `relu2_body`; Inkling-2's norm before a projection and its companion,
-`proj_norm_q8`, a looped block's controllers' too, q's rows for a sliding-window block's k and v, `reuse_q`, and the
-attention's output for its out-projection, `attn_out_q8`; a MoE's weighted sum's norm for the next attention,
-`then_norm`), else it writes the float32 rows and runs `gemm`, so a fused pass gives fusion=0's bits (gate 2:
-`gguf_cuda_q8_fusion` and `inkling2_cuda_q8_fusion`, a pass of 700 rows on the tiny Q8_0 models under
-`tuning=defaults`; an activation capture's blocks, which run the generic producers, the bits of a pass without it:
-`activations_cuda`). Rounds (`rows <= 16` / `L.round_rows`), narrow passes (`rows < 512`, or layers a GPU's
-`[[i8_row_tma]]` rules do not take: the RTX 5070 Ti's take a layer of at least 1024 columns from 768 rows where
-K >= 4096, from 1024 with 2048 columns and K >= 1024, from 2048 with K >= 512, and no other, its per-row path the
-slower there), and `q8_tma=0` keep `Q8_0` block-32 scales unchanged (a row's bits by its pass's rows and its layer's
-shape, never by a drafter: rule 4). Gate 1 float64 op tests live in `test_hc_prefill_tma_mix`
-(`tests/backends/cuda/op_test_gdn.cu`) and, for `gemm_blocks_i8_row_staged`, `test_moe_prompt_fast`
-(`tests/backends/cuda/op_test_inkling2.cu`). Measured on Qwen4-35B-A3B-NVFP4 (`kld --start 4096 --tokens 128 --kv fp8`,
-256 positions `en_docs` + `zh_mix` against baseline `Q8_0` ref): KL mean 0.04918 (`en_docs` 0.04730, `zh_mix` 0.05107),
-p90 0.11417, p99 0.98169, same top-1 91.41%, ppl 4.1332 vs ref 4.2560.
+the block after it, `next_reads_pass_q8`; a hyper-connection's norm for its down projection and its inject
+(`hc_layer`'s `stage_rows`, where the per-row INT8 HC down does not run) and its act's rows for the up projection and
+mix (the Q8_0 mix kernels, where the per-row INT8 mix does not run); a block's norm before its in-projection,
+`norm_project`; the norm a block stages for the next one, `next_sandwich_attn` and `next_sandwich_mlp_norm`; an
+attention's FlashForms output for its out-projection, `forms.q8`; a SwiGLU MLP's gate|up and down; a GDN's gated norm,
+`gdn_out_project_from`'s and its bf16 rows pass's (`bf16_rows_pass`), and its bf16 in-projection behind its norm,
+`q8_in16`; a latent MoE's `latent_norm`; a squared-ReLU MLP's norm and RELU2 rows, `relu2_body`; Inkling-2's norm
+before a projection and its companion, `proj_norm_q8`, a looped block's controllers' too, q's rows for a
+sliding-window block's k and v, `reuse_q`, and the attention's output for its out-projection, `attn_out_q8`; a MoE's
+weighted sum's norm for the next attention, `then_norm`), else it writes the float32 rows and runs `gemm`, so a fused
+pass gives fusion=0's bits (gate 2: `gguf_cuda_q8_fusion`, `inkling2_cuda_q8_fusion` and `qwen4exp_cuda_q8_fusion`, a
+pass of 700 rows on the tiny Q8_0 models under `tuning=defaults`; an activation capture's blocks, which run the
+generic producers, the bits of a pass without it: `activations_cuda`). Rounds (`rows <= 16` / `L.round_rows`), narrow
+passes (`rows < 512`, or layers a GPU's `[[i8_row_tma]]` rules do not take: the RTX 5070 Ti's take a layer of at least
+1024 columns from 768 rows where K >= 4096, from 1024 with 2048 columns and K >= 1024, from 2048 with K >= 512, and no
+other, its per-row path the slower there), and `q8_tma=0` keep `Q8_0` block-32 scales unchanged (a row's bits by its
+pass's rows and its layer's shape, never by a drafter: rule 4). Gate 1 float64 op tests live in
+`test_hc_prefill_tma_mix` (`tests/backends/cuda/op_test_gdn.cu`) and, for `gemm_blocks_i8_row_staged`,
+`test_moe_prompt_fast` (`tests/backends/cuda/op_test_inkling2.cu`). Measured on Qwen4-35B-A3B-NVFP4 (`kld --start
+4096 --tokens 128 --kv fp8`, 256 positions `en_docs` + `zh_mix` against baseline `Q8_0` ref): KL mean 0.04918
+(`en_docs` 0.04730, `zh_mix` 0.05107), p90 0.11417, p99 0.98169, same top-1 91.41%, ppl 4.1332 vs ref 4.2560.
 
 ### Tensor-core decode attention (`k_attention_rows_mma`, default `parts=1`)
 
