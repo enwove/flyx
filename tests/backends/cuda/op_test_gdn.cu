@@ -5968,11 +5968,22 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
           for (int i = 0; i < d.dv; ++i) want_gn[off + i] = tmp[i] * ops::silu(z[off + i]);
         }
       expect("gdn_gated_norm_split_o16 Q8 staged vs float64", got_q8, want_gn, 1.5e-2);
+      // The 8-bit rows fusion=0 stages (gdn_gated_norm_split on float32 O holding those values), bit for bit.
+      const size_t n = size_t(rows) * vd;
+      float *do32 = up(out_all16), *dz32 = up(z), *dy = dev<float>(3 * n);
+      gdn_gated_norm_split(do32, dz16, vd, dnw, 1e-6f, rows, d, L, true);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> hq32(hq.size());
+      std::vector<float> hd32(hd.size());
+      CK(cuda_copy(hq32.data(), sc.q8, hq32.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hd32.data(), sc.q8_scale, hd32.size() * 4, cudaMemcpyDeviceToHost));
+      const bool q8_same = hq32 == hq && std::memcmp(hd32.data(), hd.data(), hd.size() * 4) == 0;
+      std::printf("  %-4s gdn_gated_norm_split_o16: gdn_gated_norm_split's 8-bit rows from float32 O\n",
+                  q8_same ? "ok" : "FAIL");
+      g_fail += !q8_same;
       // The float32 rows a GEMM that reads them gets (gdn_layer's bf16 rows pass where gemm takes them to per-row
       // INT8): on bf16 z, and on bf16 O and z, the bits of gdn_gated_norm on float32 O and z holding those values,
       // which fusion=0 computes.
-      const size_t n = size_t(rows) * vd;
-      float *do32 = up(out_all16), *dz32 = up(z), *dy = dev<float>(3 * n);
       gdn_gated_norm(do32, dz32, vd, dnw, 1e-6f, dy, rows, d, 0);
       gdn_gated_norm(do32, dz16, vd, dnw, 1e-6f, dy + n, rows, d, 0);
       gdn_gated_norm(dout16, dz16, vd, dnw, 1e-6f, dy + 2 * n, rows, d, 0);
@@ -6906,8 +6917,21 @@ void test_hc_prefill_tma_mix() {
       }
       expect(std::string("gdn_gated_norm_split_o16_row_i8 vs float64 (sig=") + (sig ? "1)" : "0)"), got_y, ref_y,
              2e-2);
+      // fusion=0's codes and scales: gdn_gated_norm's float32 rows, then i8_row_quant_f32 (gemm's per-row INT8).
+      float* d_y32 = dev<float>(size_t(rows) * vd);
+      gdn_gated_norm(d_o16, d_z16, ld_z, d_w, float(eps), d_y32, rows, gd, TL.st, 0);
+      check_flag(i8_row_quant_f32(d_y32, rows, vd, sc.q8, sc.row_scale, TL.st), "i8_row_quant_f32 takes the rows");
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> qf32(qgot.size());
+      std::vector<float> rsf32(rsgot.size());
+      CK(cuda_copy(qf32.data(), sc.q8, qf32.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(rsf32.data(), sc.row_scale, rsf32.size() * 4, cudaMemcpyDeviceToHost));
+      const bool same = qf32 == qgot && std::memcmp(rsf32.data(), rsgot.data(), rsgot.size() * 4) == 0;
+      std::printf("  %-4s gdn_gated_norm_split_o16_row_i8 (sig=%d): i8_row_quant_f32 of gdn_gated_norm's rows\n",
+                  same ? "ok" : "FAIL", int(sig));
+      g_fail += !same;
       for (void* p : {static_cast<void*>(d_o16), static_cast<void*>(d_z16), static_cast<void*>(d_w),
-                      static_cast<void*>(sc_m)})
+                      static_cast<void*>(sc_m), static_cast<void*>(d_y32)})
         CK(cudaFree(p));
     }
 
