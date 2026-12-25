@@ -122,16 +122,18 @@ struct AttnBlockSpec {
 struct CompanionLora {
   struct Entry {
     int rank = 0;
+    int rank8 = 0;
     float scale = 1.f;
   };
   int companion = -1;  // -1: none
   int rank = 0;
   float scale = 1.f;
   int layers = 0;  // the layers it adapts: the last one's index + 1
+  bool packed = false;
   std::unordered_map<std::string, Entry> modules;
   Entry for_linear(const std::string& name) const {
     if (const auto it = modules.find(name); it != modules.end()) return it->second;
-    return {rank, scale};
+    return {rank, 0, scale};
   }
   explicit operator bool() const { return companion >= 0; }
 };
@@ -180,8 +182,10 @@ class Tables {
     return {kind, wi, bi, 0, offset, eps};
   }
   // Linear `name`'s adapter from `l` ("target.L3.attn.q": [out, in]), rank 0 where it has none (CompanionLora).
+  // Packed adapters (patch-packed-1) store b transposed as B^T [rank, out] plus optional (.lora_a8, .lora_b8).
   flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
     const int r = l.for_linear(name).rank;
+    if (l.packed) return lora(l, name, {r, in}, {r, out});
     return lora(l, name, {r, in}, {out, r});
   }
   // The same with its lora_a and lora_b of these shapes: a routed expert stack's ("target.L3.moe.gate": a [rank, H]

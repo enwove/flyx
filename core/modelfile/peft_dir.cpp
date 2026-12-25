@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -937,11 +938,7 @@ bool parse_lora_suffix(std::string_view suf, char* side) {
   return false;
 }
 
-bool parse_name(const std::string& name, int* layer, std::string* linear, char* side, std::string* module_key,
-                std::string* why) {
-  // Longer than any model's (the longest above is 85 bytes).
-  if (name.size() > 256)
-    return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
+const std::map<std::string, std::string>& lora_linear_map() {
   static const std::map<std::string, std::string> linears = {
       {"self_attn.q_proj", "attn.q"},        {"self_attn.gate_proj", "attn.gate"}, {"self_attn.k_proj", "attn.k"},
       {"self_attn.v_proj", "attn.v"},        {"self_attn.o_proj", "attn.o"},       {"mlp.gate_proj", "mlp.gate"},
@@ -952,6 +949,15 @@ bool parse_name(const std::string& name, int* layer, std::string* linear, char* 
       {"attn.wq_du", "rel.q"},               {"attn.wk_dv", "rel.k"},              {"attn.wv_dv", "rel.v"},
       {"attn.wo_ud", "rel.o"},               {"attn.gate_attn", "rel.gate"},       {"attn.wr_du", "rel.rel"},
       {"mlp.experts.w1", "moe.gate"},        {"mlp.experts.w3", "moe.up"},         {"mlp.experts.w2", "moe.down"}};
+  return linears;
+}
+
+bool parse_name(const std::string& name, int* layer, std::string* linear, char* side, std::string* module_key,
+                std::string* why) {
+  // Longer than any model's (the longest above is 85 bytes).
+  if (name.size() > 256)
+    return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
+  const auto& linears = lora_linear_map();
   std::string_view sv = name;
   auto strip = [&](std::string_view pfx) {
     if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
@@ -1254,6 +1260,383 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
     maps->push_back(std::move(sf.map));
   } catch (const std::exception& e) {
     *err = dir + ": " + e.what();
+    return false;
+  }
+  return true;
+}
+
+namespace {
+
+bool has_safetensors_ext(const fs::path& p) {
+  std::string ext = from_path(p.extension());
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == ".safetensors";
+}
+
+bool peek_packed_lora_format(const fs::path& file, std::string* fmt_out) {
+  std::ifstream f(file, std::ios::binary | std::ios::ate);
+  const std::streamoff fsz = f.tellg();
+  if (!f || fsz < 10) return false;
+  f.seekg(0);
+  uint64_t hlen = 0;
+  if (!f.read(reinterpret_cast<char*>(&hlen), 8)) return false;
+  if (hlen < 2 || hlen > kSafetensorsHeaderMaxBytes || hlen > uint64_t(fsz) - 8) return false;
+  std::string hdr(size_t(hlen), '\0');
+  if (!f.read(hdr.data(), std::streamsize(hlen))) return false;
+  if (!interfaces::json_depth_within(hdr)) return false;
+  const json h = json::parse(hdr, nullptr, false);
+  if (h.is_discarded() || !h.is_object()) return false;
+  const auto mit = h.find("__metadata__");
+  if (mit == h.end() || !mit->is_object()) return false;
+  const auto fit = mit->find("format");
+  if (fit == mit->end() || !fit->is_string()) return false;
+  const std::string& fmt = fit->get_ref<const std::string&>();
+  if (!fmt.starts_with("patch-packed-")) return false;
+  if (fmt_out) *fmt_out = fmt;
+  return true;
+}
+
+void find_packed_lora_files(const fs::path& dir, const PathAllowFn& allow_path, std::vector<fs::path>* out,
+                            bool* any_denied) {
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    std::error_code fe;
+    if (!entry.is_regular_file(fe)) continue;
+    const fs::path p = entry.path();
+    if (!has_safetensors_ext(p)) continue;
+    if (allow_path && !allow_path(from_path(p))) {
+      if (any_denied) *any_denied = true;
+      continue;
+    }
+    if (peek_packed_lora_format(p, nullptr)) out->push_back(p);
+  }
+  std::sort(out->begin(), out->end());
+}
+
+bool parse_packed_module(const std::string& name, int* layer, std::string* linear, std::string* why) {
+  if (name.size() > 256)
+    return *why = "a module name of " + std::to_string(name.size()) + " bytes, not a decoder linear", false;
+  std::string_view sv = name;
+  auto strip = [&](std::string_view pfx) {
+    if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
+  };
+  strip("base_model.model.");
+  strip("model.");
+  strip("language_model.");
+  strip("model.");
+  if (sv == "lm_head") {
+    *layer = -1;
+    *linear = "head";
+    return true;
+  }
+  if (sv.starts_with("layers.")) {
+    std::string_view rest = sv.substr(7);
+    size_t d = 0;
+    while (d < rest.size() && rest[d] >= '0' && rest[d] <= '9') ++d;
+    if (d > 0 && d < rest.size() && rest[d] == '.') {
+      const std::string_view digits = rest.substr(0, d);
+      rest.remove_prefix(d + 1);
+      const size_t dot = rest.find('.');
+      if (dot != std::string_view::npos) {
+        const std::string_view mod = rest.substr(0, dot);
+        const std::string_view proj = rest.substr(dot + 1);
+        if ((mod == "self_attn" || mod == "attn" || mod == "mlp" || mod == "linear_attn") &&
+            (is_word(proj) || (proj.starts_with("experts.") && is_word(proj.substr(8))))) {
+          const std::string key = std::string(mod) + "." + std::string(proj);
+          const auto& linears = lora_linear_map();
+          const auto it = linears.find(key);
+          if (it == linears.end()) return *why = "an adapter on " + key + ", a linear flyx does not adapt", false;
+          if (it->second.starts_with("moe."))
+            return *why = "routed expert stack adapters (" + key + ") are not supported in patch-packed-1", false;
+          if (digits.size() > 5) return *why = "a layer past any model's", false;
+          *layer = std::stoi(std::string(digits));
+          *linear = it->second;
+          return true;
+        }
+      }
+    }
+  }
+  if (name.find("visual") != std::string::npos || name.find("vision") != std::string::npos)
+    *why = "a vision tower's adapter";
+  else if (name.find("embed_tokens") != std::string::npos)
+    *why = "the embedding's adapter";
+  else
+    *why = "not a decoder layer's or the head's linear";
+  return false;
+}
+
+bool read_json_positive_dim(const json& v, int64_t hi, int64_t* out) {
+  if (!v.is_number_integer()) return false;
+  if (v.is_number_unsigned()) {
+    const uint64_t u = v.get<uint64_t>();
+    if (u == 0 || u > uint64_t(hi)) return false;
+    *out = int64_t(u);
+    return true;
+  }
+  const int64_t s = v.get<int64_t>();
+  if (s <= 0 || s > hi) return false;
+  *out = s;
+  return true;
+}
+
+bool parse_packed_offsets(const SafetensorsFile& sf, const json& entry, uint64_t want_bytes,
+                          const void** data_out, std::string* why) {
+  const auto off_it = entry.find("data_offsets");
+  if (off_it == entry.end() || !off_it->is_array() || off_it->size() != 2)
+    return *why = "data_offsets must be two non-negative integers", false;
+  uint64_t offsets[2];
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& el = (*off_it)[i];
+    if (el.is_number_unsigned()) offsets[i] = el.get<uint64_t>();
+    else if (el.is_number_integer() && el.get<int64_t>() >= 0) offsets[i] = uint64_t(el.get<int64_t>());
+    else return *why = "data_offsets must be two non-negative integers", false;
+  }
+  if (offsets[0] > offsets[1] || offsets[1] > sf.data_size)
+    return *why = "data_offsets outside the file (truncated download?)", false;
+  if (offsets[1] - offsets[0] != want_bytes)
+    return *why = "byte size does not match packed shape", false;
+  *data_out = sf.map->data() + sf.data_start + offsets[0];
+  return true;
+}
+
+}  // namespace
+
+bool is_packed_lora(const std::string& path, const PathAllowFn& allow_path) {
+  if (allow_path && !allow_path(path)) return false;
+  const fs::path p = to_path(path);
+  std::error_code ec;
+  if (fs::is_regular_file(p, ec)) return peek_packed_lora_format(p, nullptr);
+  if (fs::is_directory(p, ec)) {
+    if (fs::is_regular_file(p / kConfig, ec)) return false;
+    std::vector<fs::path> files;
+    find_packed_lora_files(p, allow_path, &files, nullptr);
+    return !files.empty();
+  }
+  return false;
+}
+
+bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::MappedFile>>* maps,
+                      ModelFile::Contents* out, std::string* err, const PathAllowFn& allow_path) {
+  if (!require_allowed_path(allow_path, path, err)) return false;
+  fs::path file_path = to_path(path);
+  std::error_code ec;
+  if (fs::is_directory(file_path, ec)) {
+    std::vector<fs::path> files;
+    bool denied = false;
+    find_packed_lora_files(file_path, allow_path, &files, &denied);
+    if (files.empty())
+      return *err = path + (denied ? ": path is not allowed by remote path policy"
+                                   : ": no patch-packed-1 .safetensors file in directory"),
+             false;
+    if (files.size() > 1)
+      return *err = path + ": directory contains " + std::to_string(files.size()) +
+                    " patch-packed-1 .safetensors files; pass one file path directly",
+             false;
+    file_path = files[0];
+  }
+  const std::string fpath = from_path(file_path);
+  if (!require_allowed_path(allow_path, fpath, err)) return false;
+  try {
+    SafetensorsFile sf;
+    if (!open_safetensors(fpath, &sf, err)) return false;
+    const auto mit = sf.header.find("__metadata__");
+    if (mit == sf.header.end() || !mit->is_object())
+      return *err = fpath + ": missing __metadata__ object for patch-packed-1", false;
+    const json& meta = *mit;
+    const std::string fmt =
+        meta.contains("format") && meta["format"].is_string() ? meta["format"].get<std::string>() : "";
+    if (fmt != "patch-packed-1")
+      return *err = fpath + ": format \"" + shown(fmt) + "\" is not supported (expected \"patch-packed-1\")", false;
+    const std::string blk =
+        meta.contains("block") && meta["block"].is_string() ? meta["block"].get<std::string>() : "";
+    if (blk != "64")
+      return *err = fpath + ": block \"" + shown(blk) + "\" is not supported (expected \"64\")", false;
+    if (!meta.contains("shapes") || !meta["shapes"].is_string())
+      return *err = fpath + ": __metadata__.shapes must be a JSON object string", false;
+    const std::string& shapes_str = meta["shapes"].get_ref<const std::string&>();
+    if (!interfaces::json_depth_within(shapes_str))
+      return *err = fpath + ": __metadata__.shapes nested too deeply", false;
+    const json shapes = json::parse(shapes_str);
+    if (!shapes.is_object() || shapes.empty())
+      return *err = fpath + ": __metadata__.shapes must be a non-empty JSON object", false;
+
+    struct PackedMod {
+      std::string pl;
+      int layer = 0;
+      std::string linear;
+      int64_t out_dim = 0, in_dim = 0;
+      double scale = 1.0;
+      bool has_a4 = false, has_b4 = false, has_a8 = false, has_b8 = false;
+      flyx_tensor_view a4{}, b4{}, a8{}, b8{};
+    };
+    std::map<std::string, PackedMod> mods;
+    std::set<std::string> seen_places;
+    for (auto it = shapes.begin(); it != shapes.end(); ++it) {
+      const std::string& m = it.key();
+      const json& dims_j = it.value();
+      int layer = 0;
+      std::string linear, why;
+      if (!parse_packed_module(m, &layer, &linear, &why))
+        return *err = fpath + ": " + shown(m) + ": " + why, false;
+      if (!dims_j.is_array() || dims_j.size() != 2)
+        return *err = fpath + ": shapes[\"" + shown(m) + "\"] must be [out, in]", false;
+      int64_t out_dim = 0, in_dim = 0;
+      if (!read_json_positive_dim(dims_j[0], 1LL << 24, &out_dim) ||
+          !read_json_positive_dim(dims_j[1], 1LL << 20, &in_dim))
+        return *err = fpath + ": shapes[\"" + shown(m) + "\"] has invalid dimensions", false;
+      const std::string pl = layer < 0 ? linear : "L" + std::to_string(layer) + "." + linear;
+      if (!seen_places.insert(pl).second)
+        return *err = fpath + ": duplicate linear " + pl + " in __metadata__.shapes", false;
+      PackedMod pm;
+      pm.pl = pl;
+      pm.layer = layer;
+      pm.linear = std::move(linear);
+      pm.out_dim = out_dim;
+      pm.in_dim = in_dim;
+      mods.emplace(m, std::move(pm));
+    }
+
+    if (meta.contains("scales") && !meta["scales"].is_null()) {
+      if (!meta["scales"].is_string())
+        return *err = fpath + ": __metadata__.scales must be a JSON object string", false;
+      const std::string& scales_str = meta["scales"].get_ref<const std::string&>();
+      if (!interfaces::json_depth_within(scales_str))
+        return *err = fpath + ": __metadata__.scales nested too deeply", false;
+      const json scales = json::parse(scales_str);
+      if (!scales.is_object())
+        return *err = fpath + ": __metadata__.scales must be a JSON object", false;
+      for (auto it = scales.begin(); it != scales.end(); ++it) {
+        const auto mit2 = mods.find(it.key());
+        if (mit2 == mods.end())
+          return *err = fpath + ": scales[\"" + shown(it.key()) + "\"] names a linear not in shapes", false;
+        if (!it.value().is_number())
+          return *err = fpath + ": scales[\"" + shown(it.key()) + "\"] must be a finite nonzero number", false;
+        const double sc = it.value().get<double>();
+        if (!std::isfinite(float(sc)) || float(sc) == 0.f)
+          return *err = fpath + ": scales[\"" + shown(it.key()) + "\"] must give a finite nonzero float scale", false;
+        mit2->second.scale = sc;
+      }
+    }
+
+    for (auto it = sf.header.begin(); it != sf.header.end(); ++it) {
+      if (it.key() == "__metadata__") continue;
+      const std::string& key = it.key();
+      const size_t dot = key.rfind('.');
+      if (dot == std::string::npos || dot == 0)
+        return *err = fpath + ": " + shown(key) + ": expected <module>.{A4,B4,A8,B8}", false;
+      const std::string raw_mod = key.substr(0, dot);
+      const std::string_view suf = std::string_view(key).substr(dot + 1);
+      if (suf != "A4" && suf != "B4" && suf != "A8" && suf != "B8")
+        return *err = fpath + ": " + shown(key) + ": unsupported tensor suffix (expected A4, B4, A8 or B8)", false;
+      const auto mit2 = mods.find(raw_mod);
+      if (mit2 == mods.end())
+        return *err = fpath + ": " + shown(key) + ": module \"" + shown(raw_mod) + "\" missing from __metadata__.shapes",
+               false;
+      PackedMod& pm = mit2->second;
+      const json& entry = it.value();
+      if (!entry.is_object() || !entry.contains("dtype") || !entry["dtype"].is_string() ||
+          entry["dtype"].get<std::string>() != "U8")
+        return *err = fpath + ": " + shown(key) + ": packed tensor dtype must be U8", false;
+      std::vector<int64_t> sh;
+      std::string why;
+      if (!read_safetensors_shape(entry, &sh, &why))
+        return *err = fpath + ": " + shown(key) + ": " + why, false;
+      if (sh.size() != 2 || sh[0] < 1 || sh[0] > kMaxRank || sh[1] <= 0)
+        return *err = fpath + ": " + shown(key) + ": shape " + dims(sh) + " must be [1..4096, row_bytes]", false;
+      const bool is_a = suf[0] == 'A';
+      const bool is_4 = suf[1] == '4';
+      const int32_t dt = is_4 ? FLYX_DT_LORA_Q4_64 : FLYX_DT_LORA_Q8_64;
+      const int64_t dim = is_a ? pm.in_dim : pm.out_dim;
+      const int64_t want_w = flyx_lora_packed_row_bytes(dt, dim);
+      if (sh[1] != want_w)
+        return *err = fpath + ": " + shown(key) + ": byte width " + std::to_string(sh[1]) + ", expected " +
+                      std::to_string(want_w) + " for dim " + std::to_string(dim),
+               false;
+      const uint64_t want_bytes = uint64_t(sh[0]) * uint64_t(want_w);
+      const void* ptr = nullptr;
+      if (!parse_packed_offsets(sf, entry, want_bytes, &ptr, &why))
+        return *err = fpath + ": " + shown(key) + ": " + why, false;
+      flyx_tensor_view v{};
+      v.dtype = dt;
+      v.ndim = 2;
+      v.shape[0] = sh[0];
+      v.shape[1] = dim;
+      v.data = ptr;
+      v.nbytes = want_bytes;
+      bool* seen = is_a ? (is_4 ? &pm.has_a4 : &pm.has_a8) : (is_4 ? &pm.has_b4 : &pm.has_b8);
+      flyx_tensor_view* slot = is_a ? (is_4 ? &pm.a4 : &pm.a8) : (is_4 ? &pm.b4 : &pm.b8);
+      if (*seen) return *err = fpath + ": duplicate tensor " + shown(key), false;
+      *seen = true;
+      *slot = v;
+    }
+
+    *out = {};
+    std::set<std::string> linears;
+    json mods_json = json::object();
+    int layers = 0, min_rank = 0, max_rank = 0;
+    auto push_view = [&](const std::string& name, const flyx_tensor_view& v) {
+      out->index[name] = out->tensors.size();
+      out->names.push_back(name);
+      out->tensors.push_back(v);
+    };
+    for (const auto& [raw_mod, pm] : mods) {
+      if (pm.has_a4 != pm.has_b4)
+        return *err = fpath + ": " + shown(raw_mod) + " has " + (pm.has_a4 ? "A4" : "B4") + " alone", false;
+      if (pm.has_a8 != pm.has_b8)
+        return *err = fpath + ": " + shown(raw_mod) + " has " + (pm.has_a8 ? "A8" : "B8") + " alone", false;
+      if (pm.has_a4 && pm.a4.shape[0] != pm.b4.shape[0])
+        return *err = fpath + ": " + shown(raw_mod) + ": A4 rank " + std::to_string(pm.a4.shape[0]) +
+                      " != B4 rank " + std::to_string(pm.b4.shape[0]),
+               false;
+      if (pm.has_a8 && pm.a8.shape[0] != pm.b8.shape[0])
+        return *err = fpath + ": " + shown(raw_mod) + ": A8 rank " + std::to_string(pm.a8.shape[0]) +
+                      " != B8 rank " + std::to_string(pm.b8.shape[0]),
+               false;
+      const int r4 = pm.has_a4 ? int(pm.a4.shape[0]) : 0;
+      const int r8 = pm.has_a8 ? int(pm.a8.shape[0]) : 0;
+      const int total_r = r4 + r8;
+      if (total_r <= 0 || total_r > kMaxRank)
+        return *err = fpath + ": " + shown(raw_mod) + ": combined rank " + std::to_string(total_r) +
+                      " must be in 1..4096",
+               false;
+      const std::string base = "target." + pm.pl;
+      if (r4 > 0) {
+        push_view(base + ".lora_a", pm.a4);
+        push_view(base + ".lora_b", pm.b4);
+        if (r8 > 0) {
+          push_view(base + ".lora_a8", pm.a8);
+          push_view(base + ".lora_b8", pm.b8);
+        }
+        mods_json[base] = {{"rank", r4}, {"rank8", r8}, {"scale", pm.scale}};
+      } else {
+        // 8-bit-only linear: bind in primary (lora_a, lora_b, rank) with FLYX_DT_LORA_Q8_64 so a >= 0 always holds.
+        push_view(base + ".lora_a", pm.a8);
+        push_view(base + ".lora_b", pm.b8);
+        mods_json[base] = {{"rank", r8}, {"rank8", 0}, {"scale", pm.scale}};
+      }
+      linears.insert(pm.linear);
+      layers = std::max(layers, pm.layer + 1);
+      min_rank = min_rank == 0 ? total_r : std::min(min_rank, total_r);
+      max_rank = std::max(max_rank, total_r);
+    }
+    for (size_t i = 0; i < out->tensors.size(); ++i) out->tensors[i].name = out->names[i].c_str();
+    json lora = {{"rank", 0},
+                 {"scale", 1.0},
+                 {"alpha", 1.0},
+                 {"rslora", false},
+                 {"layout", "hf"},
+                 {"packed", true},
+                 {"layers", layers},
+                 {"linears", std::vector<std::string>(linears.begin(), linears.end())},
+                 {"min_rank", min_rank},
+                 {"max_rank", max_rank},
+                 {"modules", std::move(mods_json)}};
+    out->arch = "lora";
+    json source = {{"lora", from_path(file_path.filename())}};
+    out->header = {{"arch", "lora"}, {"kind", "lora"}, {"lora", std::move(lora)}, {"source", std::move(source)}};
+    maps->push_back(std::move(sf.map));
+  } catch (const std::exception& e) {
+    *err = fpath + ": " + e.what();
     return false;
   }
   return true;

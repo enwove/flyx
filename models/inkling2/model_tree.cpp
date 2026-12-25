@@ -431,6 +431,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   if (unfolded.head_node && unfolded.head_node->dims.lora_rank > 0) {
     model_lora_floats = std::max(model_lora_floats, unfolded.head_node->dims.lora_rank);
   }
+  if (model_lora_floats > 0) model_lora_floats = (model_lora_floats + 3) / 4 * 4;
   if (unfolded.drafter_node) {
     const auto& dd = unfolded.drafter_node->dims;
     model_k_max = std::max({model_k_max, dd.hidden, dd.inter, dd.n_heads * dd.head_dim,

@@ -1220,6 +1220,515 @@ void test_lora_kernels() {
   CK(cudaFree(q8_mem));
 }
 
+// Packed 4-bit + 8-bit anchor LoRA kernels (ABI 146): k_lora_down_split<Q4Q8Row>, k_lora_up_packed,
+// k_lora_up_tile_packed, and k_swiglu_lora_packed against float64 ops::linear / ops::linear_lora_packed (Gate 1),
+// fusion=1 vs fusion=0 0-ULP (Gate 2), and R=1 == R=8 == R=24 (== R=70) 0-ULP (Gate 4), covering unpadded ranks
+// (1, 3, 7, 29, 200), 8-bit-only, out=32, odd out=33, K=72, and negative/subnormal BF16 scales.
+void test_lora_packed() {
+  std::printf("adapters packed (Q4Q8Row lora_down, k_lora_up_packed, k_lora_up_tile_packed, k_swiglu_lora_packed)\n");
+
+  struct PackedMat {
+    int r4 = 0, r8 = 0, cols = 0;
+    std::vector<uint8_t> raw4, raw8;  // interleaved patch-packed-1 views for float64 ref
+    flyx_tensor_view v4{}, v8{};
+    uint8_t* dq4 = nullptr;
+    uint16_t* ds4 = nullptr;
+    int8_t* dq8 = nullptr;
+    uint16_t* ds8 = nullptr;
+
+    void build(int n4, int n8, int c, double scale_mag, bool inject_edge_scales) {
+      r4 = n4;
+      r8 = n8;
+      cols = c;
+      const int nb = int(flyx_lora_packed_scale_blocks(c));
+      auto pick_scale = [&](int r, int b) -> uint16_t {
+        if (inject_edge_scales && r == 0 && b == 0) return 0xBF00u;           // -0.5 (negative BF16 scale)
+        if (inject_edge_scales && r == 0 && b == nb - 1 && nb > 1) return 0x0040u;  // 2^-127 (subnormal BF16 scale)
+        std::uniform_real_distribution<double> ud(-scale_mag, scale_mag);
+        double s = ud(rng);
+        if (std::abs(s) < scale_mag * 0.1) s = (s < 0.0 ? -1.0 : 1.0) * scale_mag * 0.25;
+        return to_bf16(s);
+      };
+      if (r4 > 0) {
+        const int cb = int(flyx_lora_packed_code_bytes(FLYX_DT_LORA_Q4_64, c));
+        const int rb = int(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, c));
+        raw4.assign(size_t(r4) * size_t(rb), 0);
+        std::vector<uint8_t> hq(size_t(r4) * size_t(cb), 0);
+        std::vector<uint16_t> hs(size_t(r4) * size_t(nb), 0);
+        std::uniform_int_distribution<int> qd(-8, 7);
+        for (int r = 0; r < r4; ++r) {
+          uint8_t* dst = raw4.data() + size_t(r) * size_t(rb);
+          for (int b = 0; b < nb; ++b) {
+            const uint16_t sv = pick_scale(r, b);
+            hs[size_t(r) * size_t(nb) + size_t(b)] = sv;
+            std::memcpy(dst + size_t(b) * 2, &sv, 2);
+          }
+          uint8_t* rc = dst + size_t(nb) * 2;
+          uint8_t* hc = hq.data() + size_t(r) * size_t(cb);
+          for (int j = 0; j < c; ++j) {
+            const int q = (r == 0 && j == 0) ? -8 : (r == 0 && j == 1) ? 7 : qd(rng);
+            const uint8_t nib = uint8_t(q & 0x0F);
+            rc[j >> 1] |= uint8_t(nib << ((j & 1) * 4));
+            hc[j >> 1] |= uint8_t(nib << ((j & 1) * 4));
+          }
+        }
+        v4 = {};
+        v4.name = "p4";
+        v4.data = raw4.data();
+        v4.nbytes = raw4.size();
+        v4.dtype = FLYX_DT_LORA_Q4_64;
+        v4.ndim = 2;
+        v4.shape[0] = r4;
+        v4.shape[1] = c;
+        dq4 = dev<uint8_t>(hq.size());
+        ds4 = dev<uint16_t>(hs.size());
+        CK(cuda_copy(dq4, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(ds4, hs.data(), hs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      }
+      if (r8 > 0) {
+        const int rb = int(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q8_64, c));
+        raw8.assign(size_t(r8) * size_t(rb), 0);
+        std::vector<int8_t> hq(size_t(r8) * size_t(c), 0);
+        std::vector<uint16_t> hs(size_t(r8) * size_t(nb), 0);
+        std::uniform_int_distribution<int> qd(-128, 127);
+        for (int r = 0; r < r8; ++r) {
+          uint8_t* dst = raw8.data() + size_t(r) * size_t(rb);
+          for (int b = 0; b < nb; ++b) {
+            const uint16_t sv = pick_scale(r, b);
+            hs[size_t(r) * size_t(nb) + size_t(b)] = sv;
+            std::memcpy(dst + size_t(b) * 2, &sv, 2);
+          }
+          uint8_t* rc = dst + size_t(nb) * 2;
+          int8_t* hc = hq.data() + size_t(r) * size_t(c);
+          for (int j = 0; j < c; ++j) {
+            const int q = (r == 0 && j == 0) ? -128 : (r == 0 && j == 1) ? 127 : qd(rng);
+            rc[j] = uint8_t(int8_t(q));
+            hc[j] = int8_t(q);
+          }
+        }
+        v8 = {};
+        v8.name = "p8";
+        v8.data = raw8.data();
+        v8.nbytes = raw8.size();
+        v8.dtype = FLYX_DT_LORA_Q8_64;
+        v8.ndim = 2;
+        v8.shape[0] = r8;
+        v8.shape[1] = c;
+        dq8 = dev<int8_t>(hq.size());
+        ds8 = dev<uint16_t>(hs.size());
+        CK(cuda_copy(dq8, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(ds8, hs.data(), hs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      }
+    }
+    void release() {
+      if (dq4) { CK(cudaFree(dq4)); dq4 = nullptr; }
+      if (ds4) { CK(cudaFree(ds4)); ds4 = nullptr; }
+      if (dq8) { CK(cudaFree(dq8)); dq8 = nullptr; }
+      if (ds8) { CK(cudaFree(ds8)); ds8 = nullptr; }
+    }
+  };
+
+  // 1. k_lora_down_split<Q4Q8Row>: unpadded ranks (1, 3+1, 7, 0+5, 29+1, 200+1), K=64, 72, 256, 320, 2560;
+  //    Gate 1 vs float64 ops::linear, Gate 2 Split == single-pass == Vec4/unaligned == lora_down_round,
+  //    Gate 4 R=8 & R=24 == R=1 row-by-row 0 ULP.
+  struct DownCase {
+    int r4, r8, K;
+  };
+  for (const DownCase& dc : std::initializer_list<DownCase>{
+           {1, 0, 64}, {3, 1, 72}, {7, 0, 256}, {0, 5, 320}, {29, 1, 320}, {200, 1, 2560}}) {
+    seed("lora packed down", dc.r4 * 1000 + dc.r8, dc.K);
+    const int n = dc.r4 + dc.r8, K = dc.K, max_r = 24, ldu = (n + 3) / 4 * 4, ldx_unaligned = K + 1;
+    PackedMat A;
+    A.build(dc.r4, dc.r8, K, 0.25 / std::sqrt(double(K)), true);
+    const Vec x_all = randv(size_t(max_r) * size_t(K));
+    Vec x_pad(size_t(max_r) * size_t(ldx_unaligned), 0.0);
+    for (int row = 0; row < max_r; ++row)
+      std::copy(x_all.begin() + size_t(row) * size_t(K), x_all.begin() + size_t(row + 1) * size_t(K),
+                x_pad.begin() + size_t(row) * size_t(ldx_unaligned));
+    float *dx = up(x_all), *dx_pad = up(x_pad);
+    float* part = dev<float>(size_t(lora_down_part_floats(n, K, 128)));
+    float *u_split = dev<float>(size_t(max_r) * size_t(ldu)), *u_nosplit = dev<float>(size_t(max_r) * size_t(ldu)),
+          *u_unaligned = dev<float>(size_t(max_r) * size_t(ldu)), *u_round = dev<float>(size_t(max_r) * size_t(ldu)),
+          *u_one = dev<float>(size_t(ldu));
+    const LoraDownMat dm{nullptr, A.dq4, A.ds4, A.dq8, A.ds8, dc.r4, dc.r8, true};
+    for (const int rows : {1, 8, 24}) {
+      const std::string rt = " (r4=" + std::to_string(dc.r4) + ", r8=" + std::to_string(dc.r8) +
+                             ", K=" + std::to_string(K) + ", R=" + std::to_string(rows) + ")";
+      CK(cudaMemset(u_split, 0, size_t(rows) * size_t(ldu) * sizeof(float)));
+      CK(cudaMemset(u_nosplit, 0, size_t(rows) * size_t(ldu) * sizeof(float)));
+      CK(cudaMemset(u_unaligned, 0, size_t(rows) * size_t(ldu) * sizeof(float)));
+      CK(cudaMemset(u_round, 0, size_t(rows) * size_t(ldu) * sizeof(float)));
+      lora_down_rows(dx, K, dm, n, K, u_split, ldu, rows, part, 128, 0);
+      lora_down_rows(dx, K, dm, n, K, u_nosplit, ldu, rows, nullptr, 0, 0);
+      lora_down_rows(dx_pad, ldx_unaligned, dm, n, K, u_unaligned, ldu, rows, part, 128, 0);
+      lora_down_round(dx, K, dm, n, K, u_round, ldu, rows, 0);
+      const Vec v_split = down(u_split, size_t(rows) * size_t(ldu));
+      expect("packed lora_down_rows Split == single-pass" + rt, v_split, down(u_nosplit, size_t(rows) * size_t(ldu)), 0);
+      expect("packed lora_down_rows Vec4 == unaligned" + rt, v_split, down(u_unaligned, size_t(rows) * size_t(ldu)), 0);
+      expect("packed lora_down_round == lora_down_rows" + rt, down(u_round, size_t(rows) * size_t(ldu)), v_split, 0);
+      Vec want(size_t(rows) * size_t(ldu), 0.0);
+      if (dc.r4 > 0) {
+        Vec w4(size_t(rows) * size_t(dc.r4), 0.0);
+        ops::linear(x_all.data(), rows, K, &A.v4, dc.r4, w4.data());
+        for (int r = 0; r < rows; ++r)
+          for (int j = 0; j < dc.r4; ++j) want[size_t(r) * size_t(ldu) + size_t(j)] = w4[size_t(r) * size_t(dc.r4) + size_t(j)];
+      }
+      if (dc.r8 > 0) {
+        Vec w8(size_t(rows) * size_t(dc.r8), 0.0);
+        ops::linear(x_all.data(), rows, K, &A.v8, dc.r8, w8.data());
+        for (int r = 0; r < rows; ++r)
+          for (int j = 0; j < dc.r8; ++j)
+            want[size_t(r) * size_t(ldu) + size_t(dc.r4 + j)] = w8[size_t(r) * size_t(dc.r8) + size_t(j)];
+      }
+      expect("packed lora_down_rows vs float64" + rt, v_split, want, 2e-5);
+      bool row_same = true;
+      for (int row = 0; row < rows; ++row) {
+        CK(cudaMemset(u_one, 0, size_t(ldu) * sizeof(float)));
+        lora_down_rows(dx + size_t(row) * size_t(K), K, dm, n, K, u_one, ldu, 1, part, 128, 0);
+        const Vec one = down(u_one, size_t(ldu));
+        row_same &= std::equal(one.begin(), one.end(), v_split.begin() + size_t(row) * size_t(ldu));
+      }
+      std::printf("  %-4s packed lora_down_rows R=%d == R=1 row-by-row%s\n", row_same ? "ok" : "FAIL", rows, rt.c_str());
+      g_fail += !row_same;
+    }
+    for (void* p : std::initializer_list<void*>{dx, dx_pad, part, u_split, u_nosplit, u_unaligned, u_round, u_one})
+      CK(cudaFree(p));
+    A.release();
+  }
+
+  // 2. k_lora_up_packed & k_lora_up_tile_packed: 4-segment heterogeneous LoraUp (including out=32, odd out=33,
+  //    8-bit-only, mixed r4+r8, and r4=200+r8=1), Gate 1 vs float64 ops::linear_lora_packed, Gate 2 fused == per-linear
+  //    == k_lora_up_tile_packed (0 ULP), Gate 4 R=1 == R=8 == R=24 == R=70 (0 ULP).
+  {
+    seed("lora packed up", 4);
+    struct Seg {
+      int out, r4, r8;
+      float scale;
+    };
+    const Seg segs[4] = {
+        {256, 29, 1, 1.0f},   // mixed 4+8
+        {32, 7, 0, 0.5f},     // out=32 single block (in_proj_{a,b})
+        {33, 0, 5, 1.25f},    // odd out=33, 8-bit-only
+        {192, 200, 1, 0.75f}, // large unpadded rank
+    };
+    constexpr int K_in = 128;
+    int N_tot = 0, tot4 = 0, tot8 = 0;
+    int y_col[4], u_off4[4], u_off8[4];
+    for (int s = 0; s < 4; ++s) {
+      y_col[s] = N_tot;
+      N_tot += segs[s].out;
+      u_off4[s] = tot4;
+      tot4 += segs[s].r4;
+      u_off8[s] = tot8;
+      tot8 += segs[s].r8;
+    }
+    const int n_tot = tot4 + tot8, ldu = (n_tot + 3) / 4 * 4;
+    PackedMat A[4], B[4];
+    LoraUp fused_up;
+    fused_up.packed = true;
+    fused_up.linears = 4;
+    for (int s = 0; s < 4; ++s) {
+      A[s].build(segs[s].r4, segs[s].r8, K_in, 0.25 / std::sqrt(double(K_in)), true);
+      B[s].build(segs[s].r4, segs[s].r8, segs[s].out, 0.25 / std::sqrt(double(segs[s].r4 + segs[s].r8)), true);
+      fused_up.n[s] = segs[s].out;
+      fused_up.y_col[s] = y_col[s];
+      fused_up.rank[s] = segs[s].r4 + segs[s].r8;
+      fused_up.scale[s] = segs[s].scale;
+      fused_up.q4[s] = B[s].dq4;
+      fused_up.s4[s] = B[s].ds4;
+      fused_up.rank4[s] = segs[s].r4;
+      fused_up.u_col4[s] = u_off4[s];
+      fused_up.q8[s] = B[s].dq8;
+      fused_up.s8[s] = B[s].ds8;
+      fused_up.rank8[s] = segs[s].r8;
+      fused_up.u_col8[s] = tot4 + u_off8[s];
+    }
+    for (const int rows : {1, 8, 24, 70}) {
+      const std::string rt = " (4-seg hetero packed, R=" + std::to_string(rows) + ")";
+      const Vec x = randv(size_t(rows) * size_t(K_in));
+      const Vec y0 = randv(size_t(rows) * size_t(N_tot));
+      // Build u on host from float64 ops::linear (same as packed down) for exact up + end-to-end ref comparison.
+      Vec u_host(size_t(rows) * size_t(ldu), 0.0);
+      Vec y_ref_f64 = y0;
+      for (int s = 0; s < 4; ++s) {
+        const flyx_tensor_view* pa = segs[s].r4 > 0 ? &A[s].v4 : &A[s].v8;
+        const flyx_tensor_view* pb = segs[s].r4 > 0 ? &B[s].v4 : &B[s].v8;
+        const int pr = segs[s].r4 > 0 ? segs[s].r4 : segs[s].r8;
+        const flyx_tensor_view* a8 = (segs[s].r4 > 0 && segs[s].r8 > 0) ? &A[s].v8 : nullptr;
+        const flyx_tensor_view* b8 = (segs[s].r4 > 0 && segs[s].r8 > 0) ? &B[s].v8 : nullptr;
+        const int r8 = (segs[s].r4 > 0 && segs[s].r8 > 0) ? segs[s].r8 : 0;
+        Vec seg_y(size_t(rows) * size_t(segs[s].out), 0.0);
+        for (int r = 0; r < rows; ++r)
+          for (int o = 0; o < segs[s].out; ++o)
+            seg_y[size_t(r) * size_t(segs[s].out) + size_t(o)] = y0[size_t(r) * size_t(N_tot) + size_t(y_col[s] + o)];
+        ops::linear_lora_packed(x.data(), rows, K_in, pa, pb, pr, a8, b8, r8, double(segs[s].scale), segs[s].out,
+                                seg_y.data());
+        for (int r = 0; r < rows; ++r)
+          for (int o = 0; o < segs[s].out; ++o)
+            y_ref_f64[size_t(r) * size_t(N_tot) + size_t(y_col[s] + o)] =
+                seg_y[size_t(r) * size_t(segs[s].out) + size_t(o)];
+        if (segs[s].r4 > 0) {
+          Vec u4(size_t(rows) * size_t(segs[s].r4), 0.0);
+          ops::linear(x.data(), rows, K_in, &A[s].v4, segs[s].r4, u4.data());
+          for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < segs[s].r4; ++k)
+              u_host[size_t(r) * size_t(ldu) + size_t(u_off4[s] + k)] = u4[size_t(r) * size_t(segs[s].r4) + size_t(k)];
+        }
+        if (segs[s].r8 > 0) {
+          Vec u8(size_t(rows) * size_t(segs[s].r8), 0.0);
+          ops::linear(x.data(), rows, K_in, &A[s].v8, segs[s].r8, u8.data());
+          for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < segs[s].r8; ++k)
+              u_host[size_t(r) * size_t(ldu) + size_t(tot4 + u_off8[s] + k)] =
+                  u8[size_t(r) * size_t(segs[s].r8) + size_t(k)];
+        }
+      }
+      float *du = up(u_host), *y_fus = up(y0), *y_per = up(y0), *y_tile = up(y0), *y_one = dev<float>(size_t(N_tot));
+      lora_up(du, ldu, fused_up, y_fus, N_tot, rows, TL);
+      lora_up_rows(du, ldu, fused_up, y_tile, N_tot, rows, TL);
+      for (int s = 0; s < 4; ++s) {
+        LoraUp one;
+        one.packed = true;
+        one.linears = 1;
+        one.n[0] = fused_up.n[s];
+        one.y_col[0] = fused_up.y_col[s];
+        one.rank[0] = fused_up.rank[s];
+        one.scale[0] = fused_up.scale[s];
+        one.q4[0] = fused_up.q4[s];
+        one.s4[0] = fused_up.s4[s];
+        one.rank4[0] = fused_up.rank4[s];
+        one.u_col4[0] = fused_up.u_col4[s];
+        one.q8[0] = fused_up.q8[s];
+        one.s8[0] = fused_up.s8[s];
+        one.rank8[0] = fused_up.rank8[s];
+        one.u_col8[0] = fused_up.u_col8[s];
+        lora_up(du, ldu, one, y_per, N_tot, rows, TL);
+      }
+      const Vec got_fus = down(y_fus, y0.size());
+      expect("packed lora_up fused == per-linear" + rt, got_fus, down(y_per, y0.size()), 0);
+      expect("packed lora_up_rows == lora_up" + rt, down(y_tile, y0.size()), got_fus, 0);
+      expect("packed lora_up vs float64 ops::linear_lora_packed" + rt, got_fus, y_ref_f64, 2e-5);
+      if (rows > 1) {
+        bool row_same = true;
+        std::vector<float> y0_f32(static_cast<size_t>(N_tot));
+        for (int row = 0; row < rows; ++row) {
+          for (int j = 0; j < N_tot; ++j) y0_f32[size_t(j)] = float(y0[size_t(row) * size_t(N_tot) + size_t(j)]);
+          CK(cuda_copy(y_one, y0_f32.data(), size_t(N_tot) * sizeof(float), cudaMemcpyHostToDevice));
+          lora_up(du + size_t(row) * size_t(ldu), ldu, fused_up, y_one, N_tot, 1, TL);
+          const Vec one = down(y_one, size_t(N_tot));
+          row_same &= std::equal(one.begin(), one.end(), got_fus.begin() + size_t(row) * size_t(N_tot));
+        }
+        std::printf("  %-4s packed lora_up R=%d == R=1 row-by-row%s\n", row_same ? "ok" : "FAIL", rows, rt.c_str());
+        g_fail += !row_same;
+      }
+      for (void* p : std::initializer_list<void*>{du, y_fus, y_per, y_tile, y_one}) CK(cudaFree(p));
+    }
+    for (int s = 0; s < 4; ++s) { A[s].release(); B[s].release(); }
+  }
+
+  // 2b. Padded-vocab head (b_cols > n_out, differing nb / code_stride4 / q8 stride, odd n_out):
+  //     k_lora_up_packed & k_lora_up_tile_packed vs float64 ops::linear_lora_packed (Gate 1/2/4).
+  {
+    seed("lora packed padded vocab", 195, 320);
+    constexpr int kVocabOut = 195, kVocabPad = 320, kK = 128, kR4 = 7, kR8 = 2;
+    constexpr int kLdu = (kR4 + kR8 + 3) / 4 * 4;
+    PackedMat A, B;
+    A.build(kR4, kR8, kK, 0.25 / std::sqrt(double(kK)), true);
+    B.build(kR4, kR8, kVocabPad, 0.25 / std::sqrt(double(kR4 + kR8)), true);
+    LoraUp up_pad;
+    up_pad.packed = true;
+    up_pad.linears = 1;
+    up_pad.n[0] = kVocabOut;
+    up_pad.b_cols[0] = kVocabPad;
+    up_pad.y_col[0] = 0;
+    up_pad.rank[0] = kR4 + kR8;
+    up_pad.scale[0] = 0.75f;
+    up_pad.q4[0] = B.dq4;
+    up_pad.s4[0] = B.ds4;
+    up_pad.rank4[0] = kR4;
+    up_pad.u_col4[0] = 0;
+    up_pad.q8[0] = B.dq8;
+    up_pad.s8[0] = B.ds8;
+    up_pad.rank8[0] = kR8;
+    up_pad.u_col8[0] = kR4;
+    for (const int rows : {1, 8, 70}) {
+      const std::string rt = " (padded vocab 195/320, R=" + std::to_string(rows) + ")";
+      const Vec x = randv(size_t(rows) * size_t(kK));
+      const Vec y0 = randv(size_t(rows) * size_t(kVocabOut));
+      Vec y_ref = y0;
+      ops::linear_lora_packed(x.data(), rows, kK, &A.v4, &B.v4, kR4, &A.v8, &B.v8, kR8, 0.75, kVocabOut, y_ref.data());
+      Vec u_host(size_t(rows) * size_t(kLdu), 0.0);
+      Vec u4(size_t(rows) * size_t(kR4), 0.0), u8(size_t(rows) * size_t(kR8), 0.0);
+      ops::linear(x.data(), rows, kK, &A.v4, kR4, u4.data());
+      ops::linear(x.data(), rows, kK, &A.v8, kR8, u8.data());
+      for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < kR4; ++k) u_host[size_t(r) * kLdu + size_t(k)] = u4[size_t(r) * kR4 + size_t(k)];
+        for (int k = 0; k < kR8; ++k) u_host[size_t(r) * kLdu + size_t(kR4 + k)] = u8[size_t(r) * kR8 + size_t(k)];
+      }
+      float *du = up(u_host), *y_rnd = up(y0), *y_tile = up(y0), *y_one = dev<float>(size_t(kVocabOut));
+      lora_up(du, kLdu, up_pad, y_rnd, kVocabOut, rows, TL);
+      lora_up_rows(du, kLdu, up_pad, y_tile, kVocabOut, rows, TL);
+      const Vec got_rnd = down(y_rnd, y0.size());
+      expect("packed padded-vocab lora_up_rows == lora_up" + rt, down(y_tile, y0.size()), got_rnd, 0);
+      expect("packed padded-vocab lora_up vs float64" + rt, got_rnd, y_ref, 2e-5);
+      if (rows > 1) {
+        bool row_same = true;
+        std::vector<float> y0_f32(static_cast<size_t>(kVocabOut));
+        for (int row = 0; row < rows; ++row) {
+          for (int j = 0; j < kVocabOut; ++j) y0_f32[size_t(j)] = float(y0[size_t(row) * size_t(kVocabOut) + size_t(j)]);
+          CK(cuda_copy(y_one, y0_f32.data(), size_t(kVocabOut) * sizeof(float), cudaMemcpyHostToDevice));
+          lora_up(du + size_t(row) * size_t(kLdu), kLdu, up_pad, y_one, kVocabOut, 1, TL);
+          const Vec one = down(y_one, size_t(kVocabOut));
+          row_same &= std::equal(one.begin(), one.end(), got_rnd.begin() + size_t(row) * size_t(kVocabOut));
+        }
+        std::printf("  %-4s packed padded-vocab lora_up R=%d == R=1%s\n", row_same ? "ok" : "FAIL", rows, rt.c_str());
+        g_fail += !row_same;
+      }
+      for (void* p : std::initializer_list<void*>{du, y_rnd, y_tile, y_one}) CK(cudaFree(p));
+    }
+    A.release();
+    B.release();
+  }
+
+  // 3. k_swiglu_lora_packed: arbitrary unpadded ranks (including r4=200+r8=1 > old 32 cap!), heterogeneous/one-sided
+  //    gate/up, 8-bit-only, SiLU/exact/GeGLU, split3 and Q8; Gate 2 (0 ULP vs lora_up + swiglu_split) & Gate 4 (RT=8 == RT=1).
+  {
+    const size_t q8_bytes = scratch_bytes(32, 512, true, false, true, false, 0);
+    unsigned char* q8_mem = dev<unsigned char>(q8_bytes);
+    const Scratch sc_q8 = scratch_in(q8_mem, q8_bytes, 32, 512, true, false, 0);
+    Launch Lq = TL;
+    Lq.scratch = &sc_q8;
+
+    struct GluPackedCase {
+      const char* name;
+      int I, g4, g8, u4, u8;
+      float sg, su;
+    };
+    const GluPackedCase cases[] = {
+        {"high-rank g200+1/u29+1", 256, 200, 1, 29, 1, 0.75f, 1.25f},
+        {"mixed+q8only g3+1/u0+5", 192, 3, 1, 0, 5, 1.0f, 0.5f},
+        {"gate-only g7+0/u0+0", 192, 7, 0, 0, 0, 1.0f, 0.0f},
+        {"up-only g0+0/u1+1", 192, 0, 0, 1, 1, 0.0f, 0.625f},
+    };
+    for (const GluPackedCase& c : cases) {
+      seed("lora packed glu", c.g4 * 100 + c.g8, c.u4 * 100 + c.u8);
+      const int I = c.I;
+      const int in4 = c.g4 + c.u4, in8 = c.g8 + c.u8, ldu = (in4 + in8 + 3) / 4 * 4;
+      PackedMat Bg, Bu;
+      if (c.g4 + c.g8 > 0) Bg.build(c.g4, c.g8, I, 0.25 / std::sqrt(double(c.g4 + c.g8)), true);
+      if (c.u4 + c.u8 > 0) Bu.build(c.u4, c.u8, I, 0.25 / std::sqrt(double(c.u4 + c.u8)), true);
+      for (const int rows : {1, 8, 24}) {
+        const Vec u = randv(size_t(rows) * size_t(ldu)), gu = randv(size_t(rows) * size_t(2 * I));
+        float *du = up(u), *g_ref = up(gu), *g_fus = up(gu);
+        float *o_ref = dev<float>(size_t(rows) * size_t(I)), *o_fus = dev<float>(size_t(rows) * size_t(I)),
+              *o_one = dev<float>(size_t(I));
+        LoraUp up_ref;
+        up_ref.packed = true;
+        if (c.g4 + c.g8 > 0) {
+          const int s = up_ref.linears++;
+          up_ref.n[s] = I;
+          up_ref.y_col[s] = 0;
+          up_ref.rank[s] = c.g4 + c.g8;
+          up_ref.scale[s] = c.sg;
+          up_ref.q4[s] = Bg.dq4;
+          up_ref.s4[s] = Bg.ds4;
+          up_ref.rank4[s] = c.g4;
+          up_ref.u_col4[s] = 0;
+          up_ref.q8[s] = Bg.dq8;
+          up_ref.s8[s] = Bg.ds8;
+          up_ref.rank8[s] = c.g8;
+          up_ref.u_col8[s] = in4;
+        }
+        if (c.u4 + c.u8 > 0) {
+          const int s = up_ref.linears++;
+          up_ref.n[s] = I;
+          up_ref.y_col[s] = I;
+          up_ref.rank[s] = c.u4 + c.u8;
+          up_ref.scale[s] = c.su;
+          up_ref.q4[s] = Bu.dq4;
+          up_ref.s4[s] = Bu.ds4;
+          up_ref.rank4[s] = c.u4;
+          up_ref.u_col4[s] = c.g4;
+          up_ref.q8[s] = Bu.dq8;
+          up_ref.s8[s] = Bu.ds8;
+          up_ref.rank8[s] = c.u8;
+          up_ref.u_col8[s] = in4 + c.g8;
+        }
+        lora_up(du, ldu, up_ref, g_ref, 2 * I, rows, TL);
+
+        LoraGlu lg;
+        lg.u = du;
+        lg.ldu = ldu;
+        lg.packed = true;
+        lg.gate_scale = c.sg;
+        lg.gate_q4 = Bg.dq4;
+        lg.gate_s4 = Bg.ds4;
+        lg.gate_rank4 = c.g4;
+        lg.gate_u_col4 = 0;
+        lg.gate_q8 = Bg.dq8;
+        lg.gate_s8 = Bg.ds8;
+        lg.gate_rank8 = c.g8;
+        lg.gate_u_col8 = in4;
+        lg.up_scale = c.su;
+        lg.up_q4 = Bu.dq4;
+        lg.up_s4 = Bu.ds4;
+        lg.up_rank4 = c.u4;
+        lg.up_u_col4 = c.g4;
+        lg.up_q8 = Bu.dq8;
+        lg.up_s8 = Bu.ds8;
+        lg.up_rank8 = c.u8;
+        lg.up_u_col8 = in4 + c.g8;
+
+        struct ActMode {
+          const char* tag;
+          int act;
+          bool exact;
+        };
+        const ActMode modes[] = {
+            {"silu", FLYX_MOE_SWIGLU, false},
+            {"silu_exact", FLYX_MOE_SWIGLU, true},
+            {"gelu", FLYX_MOE_GELU_TANH, false},
+        };
+        for (const ActMode& m : modes) {
+          for (const bool q8 : {false, true}) {
+            const std::string rt = std::string(" (") + c.name + ", " + m.tag + (q8 ? ", q8" : ", split") + ", R=" +
+                                   std::to_string(rows) + ")";
+            if (q8) poison_q8(sc_q8, size_t(rows) * size_t(I));
+            swiglu_split(g_ref, 2 * I, I, rows, Lq, q8, o_ref, {}, m.act, m.exact);
+            const Q8Rows q8_ref = q8 ? q8_rows_of(sc_q8, 0, rows, I, rows <= 16) : Q8Rows{};
+            if (q8) poison_q8(sc_q8, size_t(rows) * size_t(I));
+            swiglu_split(g_fus, 2 * I, I, rows, Lq, q8, o_fus, lg, m.act, m.exact);
+            const Vec got_fus = down(o_fus, size_t(rows) * size_t(I));
+            expect("packed LoraGlu == fusion=0" + rt, got_fus, down(o_ref, size_t(rows) * size_t(I)), 0);
+            if (q8) {
+              const bool q8_ok = q8_rows_of(sc_q8, 0, rows, I, rows <= 16) == q8_ref;
+              std::printf("  %-4s packed LoraGlu Q8 bytes == fusion=0%s\n", q8_ok ? "ok" : "FAIL", rt.c_str());
+              g_fail += !q8_ok;
+            }
+            if (rows > 1 && !q8 && m.act == FLYX_MOE_SWIGLU && !m.exact) {
+              bool tile_same = true;
+              for (int row = 0; row < rows; ++row) {
+                LoraGlu lg1 = lg;
+                lg1.u = du + size_t(row) * size_t(ldu);
+                swiglu_split(g_fus + size_t(row) * size_t(2 * I), 2 * I, I, 1, Lq, false, o_one, lg1, m.act, m.exact);
+                const Vec one = down(o_one, size_t(I));
+                tile_same &= std::equal(one.begin(), one.end(), got_fus.begin() + size_t(row) * size_t(I));
+              }
+              std::printf("  %-4s packed LoraGlu RT=8 == RT=1 row invariance%s\n", tile_same ? "ok" : "FAIL",
+                          rt.c_str());
+              g_fail += !tile_same;
+            }
+          }
+        }
+        for (void* p : std::initializer_list<void*>{du, g_ref, g_fus, o_ref, o_fus, o_one}) CK(cudaFree(p));
+      }
+      Bg.release();
+      Bu.release();
+    }
+    CK(cudaFree(q8_mem));
+  }
+}
+
 // A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora): moe_lora_gate_up (gate's and up's
 // second products, an expert's own b on the row's shared first product u) and moe_lora_down (down's first product, an
 // expert's own a on its pair's activations, weighted by the routing) against ops/moe/ref.h's float64 moe_lora_gate_up

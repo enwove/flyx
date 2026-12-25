@@ -153,7 +153,7 @@ struct NormRows {
 void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L);
 // An MLP's adapters' second products on gate and/or up (lora_up's, the same bits) taken by SwiGLU/GeGLU as it reads
 // them: u [rows][ldu] (unscaled), with independent gate and up halves (either half may have rank == 0 to skip that
-// half; each active half uses its own b [I, rank], rank, scale, and u_col offset in u).
+// half; each active half uses its own b [I, rank] or packed B^T [r, I], rank, scale, and u_col offset in u).
 struct LoraGlu {
   const float* u = nullptr;
   int ldu = 0;
@@ -165,7 +165,27 @@ struct LoraGlu {
   int up_rank = 0;
   float up_scale = 1.f;
   int up_u_col = 0;
-  __host__ __device__ bool active() const { return gate_rank > 0 || up_rank > 0; }
+  // Packed B^T [r, I] split-plane fields (ABI 146; active when packed == true, handles all ranks).
+  bool packed = false;
+  const uint8_t* gate_q4 = nullptr;
+  const uint16_t* gate_s4 = nullptr;
+  int gate_rank4 = 0;
+  int gate_u_col4 = 0;
+  const int8_t* gate_q8 = nullptr;
+  const uint16_t* gate_s8 = nullptr;
+  int gate_rank8 = 0;
+  int gate_u_col8 = 0;
+  const uint8_t* up_q4 = nullptr;
+  const uint16_t* up_s4 = nullptr;
+  int up_rank4 = 0;
+  int up_u_col4 = 0;
+  const int8_t* up_q8 = nullptr;
+  const uint16_t* up_s8 = nullptr;
+  int up_rank8 = 0;
+  int up_u_col8 = 0;
+  __host__ __device__ bool active() const {
+    return packed ? (gate_rank4 + gate_rank8 > 0 || up_rank4 + up_rank8 > 0) : (gate_rank > 0 || up_rank > 0);
+  }
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
                   const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false,

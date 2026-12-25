@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 146u
+#define FLYX_BACKEND_ABI_VERSION 147u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -139,12 +139,20 @@ typedef struct {
   double offset, eps;
 } flyx_vnorm;
 
-/* A low-rank adapter on a linear y = W x: y = W x + scale b (a x), a [rank, in], b [out, rank], both bf16; a target's
- * own may also be f16 or f32 (a PEFT adapter given beside the model), which the backends run as bf16.  rank 0: none, as
- * a block built zeroed has. */
+/* A low-rank adapter on a linear y = W x: y = W x + scale * (b (a x) [+ b8 (a8 x)]).
+ * - Dense (bf16, f16, f32): a [rank, in], b [out, rank], a8 = b8 = -1, rank8 = 0; backends run as bf16.
+ * - Packed (ABI 146, FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64, patch-packed-1): a [rank, in] and transposed
+ *   b^T [rank, out] (exact float32 dequant, no bf16 rounding).  When both 4-bit and 8-bit anchor directions are
+ *   present on a linear, (a, b, rank) holds the 4-bit directions (FLYX_DT_LORA_Q4_64) and (a8, b8, rank8) holds
+ *   the 8-bit anchor directions (FLYX_DT_LORA_Q8_64, a8 [rank8, in], b8^T [rank8, out]).  When a linear has only
+ *   8-bit directions (r4 == 0, r8 > 0), bind them in (a, b, rank) with FLYX_DT_LORA_Q8_64 and leave
+ *   a8 = b8 = -1, rank8 = 0 so a >= 0 and rank > 0 hold for every adapted linear.  Active linears within one block
+ *   are either all dense or all packed.
+ * rank == 0 (and rank8 == 0): no adapter, as a block built zeroed has. */
 typedef struct {
   int32_t a, b, rank;
   float scale;
+  int32_t a8, b8, rank8, pad0;
 } flyx_lora;
 
 /* A layer's linears, in the order an array of adapters lists them. */

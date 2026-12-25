@@ -82,6 +82,7 @@ struct StateMap {
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
 Adapters shape_adapters(const flyx_lora* l, int n);
+Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n);
 
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
 // disk into their final ObjectTable slabs (then freed immediately).

@@ -220,6 +220,10 @@ bool ModelFile::add(const std::string& path, std::string* err, const PathAllowFn
     if (role == CompanionRole::Drafter || role == CompanionRole::Projector)
       return *err = path + ": LoRA adapter requires --lora", false;
     if (!modelfile::read_peft_dir(path, &more->maps, &more->c, err, allow_path)) return false;
+  } else if (modelfile::is_packed_lora(path, allow_path)) {
+    if (role == CompanionRole::Drafter || role == CompanionRole::Projector)
+      return *err = path + ": LoRA adapter requires --lora", false;
+    if (!modelfile::read_packed_lora(path, &more->maps, &more->c, err, allow_path)) return false;
   } else if (modelfile::is_drafter_dir(path, allow_path)) {
     if (!modelfile::read_drafter_dir(path, &more->maps, &more->c, err, allow_path)) return false;
   } else {

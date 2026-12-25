@@ -19,10 +19,16 @@ namespace flyx::interfaces::adapter_sizing {
 
 constexpr uint64_t kElementBytes = 2;  // bf16
 
-// A rank as uploaded: the second GEMM's K is a multiple of 8 (0 stays 0).
+// Byte alignment of every carved adapter piece / plane (256 bytes).
+constexpr uint64_t align256(uint64_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// Row stride alignment for LoRA intermediate activation buffer `u` (4 floats = 16 bytes).
+constexpr int align4(int rank) { return rank > 0 ? (rank + 3) / 4 * 4 : 0; }
+
+// A rank as uploaded for dense BF16 adapters: the second GEMM's K is a multiple of 8 (0 stays 0).
 constexpr int padded_rank(int rank) { return rank > 0 ? (rank + 7) / 8 * 8 : 0; }
 
-// One piece's elements as carved: each piece starts on 256 bytes.
+// One BF16 piece's elements as carved: each piece starts on 256 bytes.
 constexpr uint64_t piece_elems(uint64_t elems) { return (elems + 127) / 128 * 128; }
 
 inline uint64_t numel(const flyx_model_desc& d, int w) {
@@ -33,10 +39,42 @@ inline uint64_t numel(const flyx_model_desc& d, int w) {
   return n;
 }
 
+inline bool is_packed_lora(const flyx_model_desc& d, const flyx_lora& l) {
+  if (l.rank <= 0 || l.a < 0 || l.a >= d.n_weights || !d.weights[l.a].t) return false;
+  return flyx_dtype_is_lora_packed(d.weights[l.a].t->dtype) != 0;
+}
+
+inline bool block_is_packed(const flyx_model_desc& d, const flyx_lora* l, int n) {
+  for (int i = 0; i < n; ++i)
+    if (is_packed_lora(d, l[i])) return true;
+  return false;
+}
+
+// Per-linear (4-bit, 8-bit) direction counts for a packed adapter (0, 0 for inactive or non-packed).
+inline void packed_ranks(const flyx_model_desc& d, const flyx_lora& l, int* r4, int* r8) {
+  *r4 = 0;
+  *r8 = 0;
+  if (l.rank <= 0 || l.a < 0 || l.a >= d.n_weights || !d.weights[l.a].t) return;
+  const int32_t dt = d.weights[l.a].t->dtype;
+  if (dt == FLYX_DT_LORA_Q8_64) {
+    *r8 = l.rank;
+  } else if (dt == FLYX_DT_LORA_Q4_64) {
+    *r4 = l.rank;
+    *r8 = l.rank8 > 0 ? l.rank8 : 0;
+  }
+}
+
+// Uploaded rank of one linear: exact r4 + r8 for packed adapters, padded multiple of 8 for dense BF16.
+inline int uploaded_rank(const flyx_model_desc& d, const flyx_lora& l) {
+  if (l.rank <= 0) return 0;
+  if (is_packed_lora(d, l)) return l.rank + (l.rank8 > 0 ? l.rank8 : 0);
+  return padded_rank(l.rank);
+}
+
 // Whether any of a block's `n` linears carries an adapter.
 inline bool has_adapters(const flyx_lora* l, int n) {
   for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0) return true;
+    if (l[i].rank > 0 || l[i].rank8 > 0) return true;
   return false;
 }
 
@@ -61,20 +99,33 @@ inline int attn_loras(const flyx_attn_block& x, flyx_lora out_l[5], int in[5], i
   return 4;
 }
 
-// Sum of padded ranks across a block's `n_in` input-side linears.
+// Sum of padded ranks across a block's `n_in` input-side linears (BF16 / desc-free).
 inline int in_padded_rank(const flyx_lora* l, int n_in) {
   int sum = 0;
-  for (int i = 0; i < n_in; ++i) sum += padded_rank(l[i].rank);
+  for (int i = 0; i < n_in; ++i) sum += padded_rank(l[i].rank + (l[i].rank8 > 0 ? l[i].rank8 : 0));
   return sum;
 }
 
-// Padded rank of a block's output-side linear.
-inline int out_padded_rank(const flyx_lora& l) { return padded_rank(l.rank); }
+// Padded rank of a block's output-side linear (BF16 / desc-free).
+inline int out_padded_rank(const flyx_lora& l) { return padded_rank(l.rank + (l.rank8 > 0 ? l.rank8 : 0)); }
 
-// Maximum padded rank across all `n` linears of a block.
+// Maximum padded rank across all `n` linears of a block (BF16 / desc-free).
 inline int max_padded_rank(const flyx_lora* l, int n) {
   int mx = 0;
-  for (int i = 0; i < n; ++i) mx = std::max(mx, padded_rank(l[i].rank));
+  for (int i = 0; i < n; ++i) mx = std::max(mx, padded_rank(l[i].rank + (l[i].rank8 > 0 ? l[i].rank8 : 0)));
+  return mx;
+}
+
+// Desc-aware uploaded ranks: exact unpadded r4 + r8 for packed adapters, padded-8 for dense BF16.
+inline int in_rank(const flyx_model_desc& d, const flyx_lora* l, int n_in) {
+  int sum = 0;
+  for (int i = 0; i < n_in; ++i) sum += uploaded_rank(d, l[i]);
+  return sum;
+}
+inline int out_rank(const flyx_model_desc& d, const flyx_lora& l) { return uploaded_rank(d, l); }
+inline int max_rank(const flyx_model_desc& d, const flyx_lora* l, int n) {
+  int mx = 0;
+  for (int i = 0; i < n; ++i) mx = std::max(mx, uploaded_rank(d, l[i]));
   return mx;
 }
 
@@ -159,12 +210,104 @@ inline std::vector<uint64_t> block_pieces(const flyx_model_desc& d, int block) {
   }
 }
 
-// A block's adapters' elements on their own (no de-duplication with another block's).
+// Raw byte size of each non-empty carved piece / split plane of a target block's adapters:
+// - Dense BF16: linear_pieces() * 2 bytes.
+// - Packed (FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64): stacked a_in (q4, s4, q8, s8), a_out (q4, s4, q8, s8), and each
+//   active b[i] (q4, s4, q8, s8) as separate 256B-aligned planes matching CUDA AdapterCarve byte-for-byte.
+inline std::vector<uint64_t> linear_piece_bytes(const flyx_model_desc& d, const flyx_lora* l, int n, const int* in,
+                                                const int* out) {
+  if (!has_adapters(l, n)) return {};
+  if (!block_is_packed(d, l, n)) {
+    std::vector<uint64_t> bytes;
+    for (const uint64_t e : linear_pieces(d, l, n, in, out)) bytes.push_back(e * kElementBytes);
+    return bytes;
+  }
+  std::vector<uint64_t> bytes;
+  auto push_planes = [&](int rows, int32_t dt, int cols) {
+    if (rows <= 0 || cols <= 0) return;
+    bytes.push_back(uint64_t(rows) * uint64_t(flyx_lora_packed_code_bytes(dt, cols)));
+    bytes.push_back(uint64_t(rows) * 2 * uint64_t(flyx_lora_packed_scale_blocks(cols)));
+  };
+  int in_r4 = 0, in_r8 = 0;
+  for (int i = 0; i + 1 < n; ++i) {
+    int r4 = 0, r8 = 0;
+    packed_ranks(d, l[i], &r4, &r8);
+    in_r4 += r4;
+    in_r8 += r8;
+  }
+  if (n > 1) {
+    push_planes(in_r4, FLYX_DT_LORA_Q4_64, in[0]);
+    push_planes(in_r8, FLYX_DT_LORA_Q8_64, in[0]);
+  }
+  {
+    int r4 = 0, r8 = 0;
+    packed_ranks(d, l[n - 1], &r4, &r8);
+    push_planes(r4, FLYX_DT_LORA_Q4_64, in[n - 1]);
+    push_planes(r8, FLYX_DT_LORA_Q8_64, in[n - 1]);
+  }
+  for (int i = 0; i < n; ++i) {
+    int r4 = 0, r8 = 0;
+    packed_ranks(d, l[i], &r4, &r8);
+    push_planes(r4, FLYX_DT_LORA_Q4_64, out[i]);
+    push_planes(r8, FLYX_DT_LORA_Q8_64, out[i]);
+  }
+  return bytes;
+}
+
+inline std::vector<uint64_t> block_piece_bytes(const flyx_model_desc& d, int block) {
+  if (block < 0 || block >= d.n_blocks) return {};
+  const flyx_block& b = d.blocks[block];
+  switch (b.kind) {
+    case FLYX_BLOCK_ATTN: {
+      flyx_lora l[5];
+      int in[5], out[5];
+      const int n = attn_loras(b.attn, l, in, out);
+      return linear_piece_bytes(d, l, n, in, out);
+    }
+    case FLYX_BLOCK_MLP: {
+      const auto& x = b.mlp;
+      const int in[3] = {x.hidden, x.hidden, x.inter}, out[3] = {x.inter, x.inter, x.hidden};
+      return linear_piece_bytes(d, x.lora, 3, in, out);
+    }
+    case FLYX_BLOCK_GDN: {
+      const auto& x = b.gdn;
+      const int v = x.nv * x.dv, C = flyx_gdn_channels(&x);
+      const int in[5] = {x.hidden, x.hidden, x.hidden, x.hidden, v}, out[5] = {C, v, x.nv, x.nv, x.hidden};
+      return linear_piece_bytes(d, x.lora, 5, in, out);
+    }
+    case FLYX_BLOCK_REL_ATTN: {
+      const auto& x = b.rel_attn;
+      const flyx_lora* l = x.lora;
+      const flyx_lora order[6] = {l[FLYX_REL_LIN_Q], l[FLYX_REL_LIN_GATE], l[FLYX_REL_LIN_REL],
+                                  l[FLYX_REL_LIN_K], l[FLYX_REL_LIN_V],    l[FLYX_REL_LIN_O]};
+      const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
+      const int in[6] = {H, H, H, H, H, q}, out[6] = {q, q, x.n_heads * x.d_rel, kv, kv, H};
+      return linear_piece_bytes(d, order, 6, in, out);
+    }
+    case FLYX_BLOCK_MOE: {
+      std::vector<uint64_t> bytes;
+      for (const uint64_t e : moe_pieces(b.moe)) bytes.push_back(e * kElementBytes);
+      return bytes;
+    }
+    case FLYX_BLOCK_HEAD: {
+      const int in[1] = {b.head.hidden}, out[1] = {b.head.vocab};
+      return linear_piece_bytes(d, &b.head.lora, 1, in, out);
+    }
+    default: return {};
+  }
+}
+
+// A block's adapters' elements on their own (dense BF16; no de-duplication with another block's).
 inline uint64_t block_elems(const flyx_model_desc& d, int block) {
   uint64_t n = 0;
   for (const uint64_t e : block_pieces(d, block)) n += piece_elems(e);
   return n;
 }
-inline uint64_t block_bytes(const flyx_model_desc& d, int block) { return block_elems(d, block) * kElementBytes; }
+// A block's adapters' device bytes as carved (256B-aligned per piece / split plane).
+inline uint64_t block_bytes(const flyx_model_desc& d, int block) {
+  uint64_t total = 0;
+  for (const uint64_t b : block_piece_bytes(d, block)) total += align256(b);
+  return total;
+}
 
 }  // namespace flyx::interfaces::adapter_sizing

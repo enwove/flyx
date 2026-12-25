@@ -161,6 +161,13 @@ __device__ __forceinline__ void unpack8(uint4 raw, float* w) {
   }
 }
 
+// Signed bit-field extract (exact two's-complement unpack for 4-bit/8-bit packed LoRA codes).
+__device__ __forceinline__ int bfe_s32(uint32_t bits, uint32_t pos, uint32_t len) {
+  int q;
+  asm("bfe.s32 %0, %1, %2, %3;" : "=r"(q) : "r"(bits), "r"(pos), "r"(len));
+  return q;
+}
+
 // Rotary angle in double (positions reach 2^18), then single-precision sin/cos.  rope_inv: pair i's factor, which
 // rope_table keeps (made once with this function: the same bits as the pow in a launch).  Optional YaRN scaling
 // blends interpolated and extrapolated frequencies and scales cos/sin on rotary dims by yarn.mscale().

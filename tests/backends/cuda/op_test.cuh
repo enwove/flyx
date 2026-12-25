@@ -605,6 +605,7 @@ void test_quantize_q8_0();
 void test_fused_producers();
 void test_lora();
 void test_lora_kernels();
+void test_lora_packed();
 void test_moe_lora();
 void test_grouped_conv();
 void test_fp4();

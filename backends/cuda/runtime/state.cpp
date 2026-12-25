@@ -508,6 +508,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     (drafter[bi] ? n.q8_drafter : n.q8_target) |= n.q8 || experts_take_q8(blk);
     n.q8 = q8_before || n.q8;
   }
+  if (n.lora > 0) n.lora = (n.lora + 3) / 4 * 4;
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
   n.target_k_max = target_k ? (target_k + 63) / 64 * 64 : n.k_max;

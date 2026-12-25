@@ -201,7 +201,7 @@ inline const std::vector<RuleCase<LatentExperts>>& latent_experts_cases() {
       {"a squared-ReLU MLP with adapters",
        [](M& m) {
          flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
-         f.lora[1] = flyx_lora{f.up, f.down, 4, 0.5f};
+         f.lora[1] = flyx_lora{f.up, f.down, 4, 0.5f, -1, -1, 0, 0};
        },
        mlp(M::kMlp, ac::kRelu2MlpStages)},
       // the experts'
@@ -236,7 +236,7 @@ inline const std::vector<RuleCase<LatentExperts>>& latent_experts_cases() {
       {"squared-ReLU experts with adapters",
        [](M& m) {
          flyx_moe_block& e = m.blocks[M::kWide].moe;
-         e.lora[1] = flyx_lora{e.router, e.gate_up, 4, 0.5f};
+         e.lora[1] = flyx_lora{e.router, e.gate_up, 4, 0.5f, -1, -1, 0, 0};
        },
        moe(M::kWide, ac::kRelu2Experts)},
       {"squared-ReLU experts beside a gated shared expert",

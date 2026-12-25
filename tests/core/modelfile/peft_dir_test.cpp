@@ -15,6 +15,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/modelfile/readers.h"
 #include "nlohmann/json.hpp"
+#include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
 namespace {
@@ -735,6 +736,253 @@ int main() {
           "Thompson NFA matches safely without ReDoS: " + why);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     check(ms < 1000, "Thompson NFA ReDoS pattern completed in " + std::to_string(ms) + " ms");
+  }
+
+  // ---- patch-packed-1 (4-bit + 8-bit anchor) zero-copy packed LoRA reader tests ----
+  {
+    struct PackedTensor {
+      std::string name;
+      std::string dtype = "U8";
+      std::vector<int64_t> shape;
+      std::vector<uint8_t> bytes;
+    };
+    auto write_packed_st = [&](const fs::path& path, const json& metadata, const std::vector<PackedTensor>& tensors) {
+      fs::create_directories(path.parent_path());
+      json h = json::object();
+      size_t at = 0;
+      std::vector<uint8_t> payload;
+      for (const auto& t : tensors) {
+        h[t.name] = {{"dtype", t.dtype}, {"shape", t.shape}, {"data_offsets", {at, at + t.bytes.size()}}};
+        payload.insert(payload.end(), t.bytes.begin(), t.bytes.end());
+        at += t.bytes.size();
+      }
+      h["__metadata__"] = metadata;
+      const std::string hs = h.dump();
+      const uint64_t hlen = hs.size();
+      std::ofstream f(path, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(&hlen), 8);
+      f.write(hs.data(), std::streamsize(hs.size()));
+      if (!payload.empty()) f.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    };
+    auto make_q4_rows = [&](int rows, int cols, uint16_t scale_lo, uint16_t scale_hi) {
+      const int nb = int(flyx_lora_packed_scale_blocks(cols));
+      const int rb = int(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, cols));
+      std::vector<uint8_t> out(size_t(rows) * size_t(rb), 0);
+      for (int r = 0; r < rows; ++r) {
+        uint8_t* row = out.data() + size_t(r) * size_t(rb);
+        for (int b = 0; b < nb; ++b) {
+          const uint16_t sv = (b == 0) ? scale_lo : scale_hi;
+          std::memcpy(row + size_t(b) * 2, &sv, 2);
+        }
+        uint8_t* codes = row + size_t(nb) * 2;
+        for (int c = 0; c < cols; ++c) {
+          // Signed 4-bit range [-8, +7], deterministic pattern covering -8 and +7.
+          const int q = ((r * 7 + c) % 16) - 8;
+          const uint8_t nib = uint8_t(q & 0x0F);
+          codes[c >> 1] |= uint8_t(nib << ((c & 1) * 4));
+        }
+      }
+      return out;
+    };
+    auto make_q8_rows = [&](int rows, int cols, uint16_t scale_lo, uint16_t scale_hi) {
+      const int nb = int(flyx_lora_packed_scale_blocks(cols));
+      const int rb = int(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q8_64, cols));
+      std::vector<uint8_t> out(size_t(rows) * size_t(rb), 0);
+      for (int r = 0; r < rows; ++r) {
+        uint8_t* row = out.data() + size_t(r) * size_t(rb);
+        for (int b = 0; b < nb; ++b) {
+          const uint16_t sv = (b == 0) ? scale_lo : scale_hi;
+          std::memcpy(row + size_t(b) * 2, &sv, 2);
+        }
+        uint8_t* codes = row + size_t(nb) * 2;
+        for (int c = 0; c < cols; ++c) {
+          const int q = ((r * 31 + c * 3) % 256) - 128;
+          codes[c] = uint8_t(int8_t(q));
+        }
+      }
+      return out;
+    };
+
+    // Valid standalone patch-packed-1 file:
+    // - L0 gdn.qkv: mixed r4=3, r8=1, in=128, out=192, negative (-1.0 = 0xBF80) & subnormal (2^-127 = 0x0040) scales
+    // - L0 gdn.a:   4-bit-only r4=7, out=32 (single block <= 64)
+    // - L0 mlp.gate: 8-bit-only r4=0, r8=5 (bound in .lora_a/.lora_b as FLYX_DT_LORA_Q8_64, no .lora_a8/.lora_b8)
+    // - L1 attn.q:  mixed r4=29, r8=1, custom scale 0.5
+    // - L1 mlp.down: 4-bit-only r4=1, default scale 1.0
+    const json shapes = {
+        {"layers.0.linear_attn.in_proj_qkv", {192, 128}},
+        {"layers.0.linear_attn.in_proj_a", {32, 128}},
+        {"layers.0.mlp.gate_proj", {256, 128}},
+        {"layers.1.self_attn.q_proj", {256, 128}},
+        {"layers.1.mlp.down_proj", {128, 256}},
+    };
+    const json scales = {{"layers.1.self_attn.q_proj", 0.5}};
+    const json meta = {{"format", "patch-packed-1"}, {"block", "64"}, {"shapes", shapes.dump()},
+                       {"scales", scales.dump()}};
+    const uint16_t neg_one_bf16 = 0xBF80u;   // -1.0
+    const uint16_t subnorm_bf16 = 0x0040u;   // 2^-127 (subnormal BF16)
+    const uint16_t half_bf16 = 0x3F00u;      // 0.5
+    const uint16_t two_bf16 = 0x4000u;       // 2.0
+    auto pt = [&](const std::string& name, int rows, int cols, int32_t dt, uint16_t s0, uint16_t s1) -> PackedTensor {
+      const int rb = int(flyx_lora_packed_row_bytes(dt, cols));
+      return {name, "U8", {rows, rb},
+              dt == FLYX_DT_LORA_Q4_64 ? make_q4_rows(rows, cols, s0, s1) : make_q8_rows(rows, cols, s0, s1)};
+    };
+    const std::vector<PackedTensor> packed_tensors = {
+        pt("layers.0.linear_attn.in_proj_qkv.A4", 3, 128, FLYX_DT_LORA_Q4_64, neg_one_bf16, subnorm_bf16),
+        pt("layers.0.linear_attn.in_proj_qkv.B4", 3, 192, FLYX_DT_LORA_Q4_64, half_bf16, two_bf16),
+        pt("layers.0.linear_attn.in_proj_qkv.A8", 1, 128, FLYX_DT_LORA_Q8_64, neg_one_bf16, subnorm_bf16),
+        pt("layers.0.linear_attn.in_proj_qkv.B8", 1, 192, FLYX_DT_LORA_Q8_64, half_bf16, two_bf16),
+        pt("layers.0.linear_attn.in_proj_a.A4", 7, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+        pt("layers.0.linear_attn.in_proj_a.B4", 7, 32, FLYX_DT_LORA_Q4_64, two_bf16, two_bf16),
+        pt("layers.0.mlp.gate_proj.A8", 5, 128, FLYX_DT_LORA_Q8_64, half_bf16, two_bf16),
+        pt("layers.0.mlp.gate_proj.B8", 5, 256, FLYX_DT_LORA_Q8_64, half_bf16, two_bf16),
+        pt("layers.1.self_attn.q_proj.A4", 29, 128, FLYX_DT_LORA_Q4_64, half_bf16, two_bf16),
+        pt("layers.1.self_attn.q_proj.B4", 29, 256, FLYX_DT_LORA_Q4_64, half_bf16, two_bf16),
+        pt("layers.1.self_attn.q_proj.A8", 1, 128, FLYX_DT_LORA_Q8_64, half_bf16, two_bf16),
+        pt("layers.1.self_attn.q_proj.B8", 1, 256, FLYX_DT_LORA_Q8_64, half_bf16, two_bf16),
+        pt("layers.1.mlp.down_proj.A4", 1, 256, FLYX_DT_LORA_Q4_64, half_bf16, two_bf16),
+        pt("layers.1.mlp.down_proj.B4", 1, 128, FLYX_DT_LORA_Q4_64, half_bf16, two_bf16),
+    };
+    const fs::path packed_file = root / "packed_standalone" / "bp-test.patch.safetensors";
+    write_packed_st(packed_file, meta, packed_tensors);
+    check(flyx::modelfile::is_packed_lora(packed_file.string()), "is_packed_lora accepts standalone .safetensors file");
+    check(flyx::modelfile::is_packed_lora(packed_file.parent_path().string()),
+          "is_packed_lora accepts directory holding single packed .safetensors file");
+
+    for (const auto& [label, path_str] :
+         std::vector<std::pair<std::string, std::string>>{{"standalone file", packed_file.string()},
+                                                          {"single-file dir", packed_file.parent_path().string()}}) {
+      flyx::ModelFile f;
+      std::string err;
+      const bool ok = f.add(path_str, &err);
+      check(ok, "patch-packed-1 (" + label + ") read" + (ok ? std::string() : ": " + err));
+      if (!ok) continue;
+      const json& c = f.header()["companions"][0];
+      const json& l = c["lora"];
+      check(c["kind"] == "lora" && l["packed"] == true && l["layers"] == 2 && l["layout"] == "hf" &&
+                l["min_rank"] == 1 && l["max_rank"] == 30,
+            "patch-packed-1 (" + label + "): companion metadata packed=true, layers=2, min_rank=1, max_rank=30");
+      const auto view = [&](const std::string& n) { return f.tensor(flyx::ModelFile::companion_name(0, n)); };
+      const flyx_tensor_view* qkv_a4 = view("target.L0.gdn.qkv.lora_a");
+      const flyx_tensor_view* qkv_b4 = view("target.L0.gdn.qkv.lora_b");
+      const flyx_tensor_view* qkv_a8 = view("target.L0.gdn.qkv.lora_a8");
+      const flyx_tensor_view* qkv_b8 = view("target.L0.gdn.qkv.lora_b8");
+      check(qkv_a4 && qkv_a4->dtype == FLYX_DT_LORA_Q4_64 && qkv_a4->ndim == 2 && qkv_a4->shape[0] == 3 &&
+                qkv_a4->shape[1] == 128 && qkv_a4->nbytes == 3ull * uint64_t(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, 128)),
+            "patch-packed-1 (" + label + "): L0.gdn.qkv.lora_a Q4_64 [3, 128]");
+      check(qkv_b4 && qkv_b4->dtype == FLYX_DT_LORA_Q4_64 && qkv_b4->shape[0] == 3 && qkv_b4->shape[1] == 192,
+            "patch-packed-1 (" + label + "): L0.gdn.qkv.lora_b transposed B^T Q4_64 [3, 192]");
+      check(qkv_a8 && qkv_a8->dtype == FLYX_DT_LORA_Q8_64 && qkv_a8->shape[0] == 1 && qkv_a8->shape[1] == 128 &&
+                qkv_b8 && qkv_b8->dtype == FLYX_DT_LORA_Q8_64 && qkv_b8->shape[0] == 1 && qkv_b8->shape[1] == 192,
+            "patch-packed-1 (" + label + "): L0.gdn.qkv.lora_{a8,b8} Q8_64 [1, 128] / [1, 192]");
+
+      // Verify exact float64 dequant of negative (-1.0) and subnormal (2^-127) BF16 scales + signed 4-bit/8-bit codes.
+      if (qkv_a4 && qkv_a8) {
+        const std::vector<double> d4 = flyx::ops::dequant_lora_packed(qkv_a4);
+        const std::vector<double> d8 = flyx::ops::dequant_lora_packed(qkv_a8);
+        const double sub_d = flyx::ops::bf16_to_double(subnorm_bf16);
+        bool exact = d4.size() == 3 * 128 && d8.size() == 128;
+        for (int r = 0; exact && r < 3; ++r)
+          for (int col = 0; col < 128; ++col) {
+            const int qv = ((r * 7 + col) % 16) - 8;
+            const double sc = col < 64 ? -1.0 : sub_d;
+            if (d4[size_t(r) * 128 + size_t(col)] != double(qv) * sc) exact = false;
+          }
+        for (int col = 0; exact && col < 128; ++col) {
+          const int qv = ((col * 3) % 256) - 128;
+          const double sc = col < 64 ? -1.0 : sub_d;
+          if (d8[size_t(col)] != double(qv) * sc) exact = false;
+        }
+        check(exact, "patch-packed-1 (" + label + "): dequant_lora_packed exact for negative & subnormal BF16 scales");
+      }
+
+      // 8-bit-only linear binds in .lora_a/.lora_b as FLYX_DT_LORA_Q8_64 with no .lora_a8/.lora_b8.
+      const flyx_tensor_view* gate_a = view("target.L0.mlp.gate.lora_a");
+      const flyx_tensor_view* gate_b = view("target.L0.mlp.gate.lora_b");
+      check(gate_a && gate_a->dtype == FLYX_DT_LORA_Q8_64 && gate_a->shape[0] == 5 && gate_a->shape[1] == 128 &&
+                gate_b && gate_b->dtype == FLYX_DT_LORA_Q8_64 && gate_b->shape[0] == 5 && gate_b->shape[1] == 256 &&
+                !view("target.L0.mlp.gate.lora_a8") && !view("target.L0.mlp.gate.lora_b8"),
+            "patch-packed-1 (" + label + "): 8-bit-only linear binds in lora_a/lora_b as Q8_64");
+
+      // out = 32 (single block <= 64) linear.
+      const flyx_tensor_view* gdna_b = view("target.L0.gdn.a.lora_b");
+      check(gdna_b && gdna_b->dtype == FLYX_DT_LORA_Q4_64 && gdna_b->shape[0] == 7 && gdna_b->shape[1] == 32 &&
+                gdna_b->nbytes == 7ull * 18ull,
+            "patch-packed-1 (" + label + "): out=32 single-block Q4_64 row width = 18 bytes");
+
+      // Per-module metadata records exact rank, rank8, and custom scale.
+      const json& mods = l["modules"];
+      check(mods["target.L0.gdn.qkv"]["rank"] == 3 && mods["target.L0.gdn.qkv"]["rank8"] == 1 &&
+                mods["target.L0.gdn.qkv"]["scale"] == 1.0 && mods["target.L0.mlp.gate"]["rank"] == 5 &&
+                mods["target.L0.mlp.gate"]["rank8"] == 0 && mods["target.L1.attn.q"]["rank"] == 29 &&
+                mods["target.L1.attn.q"]["rank8"] == 1 && mods["target.L1.attn.q"]["scale"] == 0.5,
+            "patch-packed-1 (" + label + "): module rank, rank8, and custom scale metadata");
+    }
+
+    // Multiple packed files in one directory -> routed to read_packed_lora and refused with a clear message.
+    {
+      const fs::path multi = root / "packed_multi";
+      write_packed_st(multi / "a.safetensors", meta, packed_tensors);
+      write_packed_st(multi / "b.safetensors", meta, packed_tensors);
+      check(flyx::modelfile::is_packed_lora(multi.string()),
+            "is_packed_lora detects directory with multiple packed .safetensors files");
+      flyx::ModelFile f;
+      std::string err;
+      const bool ok = f.add(multi.string(), &err);
+      check(!ok && err.find("pass one file path directly") != std::string::npos,
+            "directory with multiple packed .safetensors files refused clearly: " + (ok ? "(accepted)" : err));
+    }
+
+    // Packed error cases.
+    auto refused_packed = [&](const std::string& name, const json& m, const std::vector<PackedTensor>& ts,
+                              const std::string& says) {
+      const fs::path p = root / "packed_bad" / (name + ".safetensors");
+      write_packed_st(p, m, ts);
+      flyx::ModelFile f;
+      std::string err;
+      const bool ok = f.add(p.string(), &err);
+      check(!ok && err.find(says) != std::string::npos,
+            "patch-packed-1 bad (" + name + ") refused: " + (ok ? "(accepted)" : err));
+    };
+    const json one_shape = {{"layers.0.self_attn.q_proj", {128, 64}}};
+    const json one_meta = {{"format", "patch-packed-1"}, {"block", "64"}, {"shapes", one_shape.dump()}};
+    refused_packed("bad_block", {{"format", "patch-packed-1"}, {"block", "32"}, {"shapes", one_shape.dump()}},
+                   {pt("layers.0.self_attn.q_proj.A4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.self_attn.q_proj.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "block");
+    refused_packed("rank_mismatch", one_meta,
+                   {pt("layers.0.self_attn.q_proj.A4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.self_attn.q_proj.B4", 3, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "rank");
+    refused_packed("missing_b8", one_meta,
+                   {pt("layers.0.self_attn.q_proj.A4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.self_attn.q_proj.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.self_attn.q_proj.A8", 1, 64, FLYX_DT_LORA_Q8_64, half_bf16, half_bf16)},
+                   "A8");
+    refused_packed("wrong_row_bytes", one_meta,
+                   {{"layers.0.self_attn.q_proj.A4", "U8", {4, 30}, std::vector<uint8_t>(4 * 30, 0)},
+                    pt("layers.0.self_attn.q_proj.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "byte width");
+    refused_packed("wrong_dtype", one_meta,
+                   {{"layers.0.self_attn.q_proj.A4", "BF16", {4, 34}, std::vector<uint8_t>(4 * 34 * 2, 0)},
+                    pt("layers.0.self_attn.q_proj.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "U8");
+    refused_packed("bad_suffix", one_meta,
+                   {pt("layers.0.self_attn.q_proj.C4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "A4, B4, A8 or B8");
+    refused_packed("zero_scale",
+                   {{"format", "patch-packed-1"}, {"block", "64"}, {"shapes", one_shape.dump()},
+                    {"scales", json({{"layers.0.self_attn.q_proj", 0.0}}).dump()}},
+                   {pt("layers.0.self_attn.q_proj.A4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.self_attn.q_proj.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "scale");
+    refused_packed("moe_refused",
+                   {{"format", "patch-packed-1"}, {"block", "64"},
+                    {"shapes", json({{"layers.0.mlp.experts.w1", {128, 64}}}).dump()}},
+                   {pt("layers.0.mlp.experts.w1.A4", 4, 64, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16),
+                    pt("layers.0.mlp.experts.w1.B4", 4, 128, FLYX_DT_LORA_Q4_64, half_bf16, half_bf16)},
+                   "routed expert stack");
   }
 
   fs::remove_all(root);

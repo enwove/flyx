@@ -367,6 +367,7 @@ void run_shard_blocks() {
   test_fused_producers();
   test_lora();
   test_lora_kernels();
+  test_lora_packed();
   test_moe_lora();
   test_hc();
   test_hc_prefill_tma_mix();
@@ -518,6 +519,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "nemotron_h") == 0) filtered_test = test_nemotron_h;
+    if (std::strcmp(argv[2], "lora_packed") == 0) filtered_test = test_lora_packed;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "gemm_tc") == 0) filtered_test = test_gemm_tc_units;
@@ -542,8 +544,8 @@ int main(int argc, char** argv) {
                  "round_seqs|attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|moe_lora|prefill_shapes|gemm_tc|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache]\n");
+                 "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|gemm_tc|sampling|dense_cpu_mlp_exact|"
+                 "dense_cpu_mlp|expert_cache]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

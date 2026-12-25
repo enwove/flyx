@@ -64,14 +64,14 @@ std::vector<uint64_t> integers(const GgufMeta& m, const char* name, size_t count
 // Whether a block of the description runs a low-rank adapter (a rank on one of its linears).
 bool runs_adapter(const flyx_model_desc& d) {
   auto any = [](std::span<const flyx_lora> l) {
-    return std::any_of(l.begin(), l.end(), [](const flyx_lora& x) { return x.rank > 0; });
+    return std::any_of(l.begin(), l.end(), [](const flyx_lora& x) { return x.rank > 0 || x.rank8 > 0; });
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if ((b.kind == FLYX_BLOCK_ATTN && (any(b.attn.lora) || b.attn.gate_lora.rank > 0)) ||
+    if ((b.kind == FLYX_BLOCK_ATTN && (any(b.attn.lora) || b.attn.gate_lora.rank > 0 || b.attn.gate_lora.rank8 > 0)) ||
         (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
         (b.kind == FLYX_BLOCK_MLP && any(b.mlp.lora)) || (b.kind == FLYX_BLOCK_MOE && any(b.moe.lora)) ||
-        (b.kind == FLYX_BLOCK_HEAD && b.head.lora.rank > 0))
+        (b.kind == FLYX_BLOCK_HEAD && (b.head.lora.rank > 0 || b.head.lora.rank8 > 0)))
       return true;
   }
   return false;

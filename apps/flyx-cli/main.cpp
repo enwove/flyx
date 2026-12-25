@@ -104,11 +104,11 @@ constexpr int kPromptSetMaxNew = 512;
 [[noreturn]] void usage(bool asked = false) {
   std::fprintf(asked ? stdout : stderr,
                "usage: flyx {run|chat|bench|capture|score|tokenize|template} MODEL [options]\n"
-               "       flyx capture MODEL [--lora DIR] (-p TEXT | --prompt-file F | --tokens 1,2,3 |\n"
+               "       flyx capture MODEL [--lora PATH] (-p TEXT | --prompt-file F | --tokens 1,2,3 |\n"
                "                          --messages FILE [--tools FILE]) --layers 0,3\n"
                "                          --projections gdn.out,attn.o,mlp.down [--sides in,out]\n"
                "                          [--positions -1] [--no-prefix-reuse] -o OUT.safetensors\n"
-               "       flyx score MODEL [--lora DIR] (-p TEXT | -f FILE | --prompt-file F | --tokens 1,2,3 |\n"
+               "       flyx score MODEL [--lora PATH] (-p TEXT | -f FILE | --prompt-file F | --tokens 1,2,3 |\n"
                "                        --messages FILE [--tools FILE]) (--continuation TEXT |\n"
                "                        --continuation-tokens 1,2,3) [--top-logprobs K] [--no-prefix-reuse] [--json]\n"
                "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"

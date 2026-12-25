@@ -57,6 +57,8 @@ constexpr std::pair<const char*, int> kDtypes[] = {
     {"ggml_nvfp4", FLYX_DT_GGML_NVFP4},
     {"ggml_mxfp4", FLYX_DT_GGML_MXFP4},
     {"ggml_q2_0", FLYX_DT_GGML_Q2_0},
+    {"lora_q4_64", FLYX_DT_LORA_Q4_64},
+    {"lora_q8_64", FLYX_DT_LORA_Q8_64},
 };
 
 int dtype_of(const std::string& s) {

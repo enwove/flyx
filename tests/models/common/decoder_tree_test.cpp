@@ -212,7 +212,7 @@ void make(Model* m, int lora_rank, bool drafter) {
   const int embed = m->pass.embed_block, head = m->pass.head_block;
   if (lora_rank > 0) {
     const int a = d.w({lora_rank, H}), b = d.w({2 * kHeads * kHd, lora_rank});
-    d.blocks[size_t(m->global_attn)].attn.lora[FLYX_LIN_Q] = {a, b, lora_rank, 1.0f};
+    d.blocks[size_t(m->global_attn)].attn.lora[FLYX_LIN_Q] = {a, b, lora_rank, 1.0f, -1, -1, 0, 0};
   }
   if (!drafter) return;
   flyx_block df{};
@@ -563,13 +563,13 @@ int main() {
     make(&all_qkv, 0, false);
     const int r = 16;
     const int o_a = o_only.d.w({r, kHeads * kHd}), o_b = o_only.d.w({H, r});
-    o_only.d.blocks[size_t(o_only.global_attn)].attn.lora[FLYX_LIN_O] = {o_a, o_b, r, 1.0f};
+    o_only.d.blocks[size_t(o_only.global_attn)].attn.lora[FLYX_LIN_O] = {o_a, o_b, r, 1.0f, -1, -1, 0, 0};
     const int dn_a = down_only.d.w({r, I}), dn_b = down_only.d.w({H, r});
-    down_only.d.blocks[size_t(down_only.ffns[1])].mlp.lora[2] = {dn_a, dn_b, r, 1.0f};
+    down_only.d.blocks[size_t(down_only.ffns[1])].mlp.lora[2] = {dn_a, dn_b, r, 1.0f, -1, -1, 0, 0};
     for (int j = 0; j < 3; ++j) {
       const int out_dim = j == 0 ? 2 * kHeads * kHd : kKv * kHd;
       all_qkv.d.blocks[size_t(all_qkv.global_attn)].attn.lora[j] = {all_qkv.d.w({r, H}), all_qkv.d.w({out_dim, r}), r,
-                                                                    1.0f};
+                                                                    1.0f, -1, -1, 0, 0};
     }
     const ModuleNode to = tree(o_only), td_only = tree(down_only), tqkv = tree(all_qkv);
     const uint64_t ws_o = ws(to.children[1].children[0].children[0], 64, true);
@@ -1499,12 +1499,12 @@ int main() {
       a.gate_w = m->d.w({kHeads * kHd, H});
     }
     auto& ga = sep_gate.d.blocks[size_t(sep_gate.global_attn)].attn;
-    ga.gate_lora = {sep_gate.d.w({4, H}), sep_gate.d.w({kHeads * kHd, 4}), 4, 2.0f};
+    ga.gate_lora = {sep_gate.d.w({4, H}), sep_gate.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
     auto& fa = sep_all_in.d.blocks[size_t(sep_all_in.global_attn)].attn;
-    fa.lora[FLYX_LIN_Q] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f};
-    fa.gate_lora = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f};
-    fa.lora[FLYX_LIN_K] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f};
-    fa.lora[FLYX_LIN_V] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f};
+    fa.lora[FLYX_LIN_Q] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
+    fa.gate_lora = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
+    fa.lora[FLYX_LIN_K] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
+    fa.lora[FLYX_LIN_V] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
     const ModuleNode tp = tree(sep_plain), tg = tree(sep_gate), tf = tree(sep_all_in);
     const uint64_t plain_bytes = tp.children[1].children[1].children[0].weights.at(0).bytes;
     const uint64_t gate_bytes = tg.children[1].children[1].children[0].weights.at(0).bytes;

@@ -275,11 +275,19 @@ bool gemm_staged_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, bf16* y16, int ldy, int M,
                       bool accumulate, const Launch& L);
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
-// An adapter's stacked down-projection matrix A [n, K] (currently BF16; wrapped so future 4-bit formats drop in
-// without changing callers in regions/).
+// An adapter's stacked down-projection matrix A [n, K]: either dense BF16 (w != nullptr) or packed 4-bit +
+// optional 8-bit anchor split-plane tables (ABI 146, packed == true, n = n4 + n8, rows 0..n4-1 in 4-bit q4/s4 and
+// rows n4..n4+n8-1 in 8-bit q8/s8).
 struct LoraDownMat {
   const bf16* w = nullptr;
-  explicit operator bool() const { return w != nullptr; }
+  const uint8_t* q4 = nullptr;   // [n4, K/2] packed signed 4-bit nibbles (low nibble first)
+  const uint16_t* s4 = nullptr;  // [n4, ceil(K/64)] BF16 block scales
+  const int8_t* q8 = nullptr;    // [n8, K] signed 8-bit codes
+  const uint16_t* s8 = nullptr;  // [n8, ceil(K/64)] BF16 block scales
+  int n4 = 0;
+  int n8 = 0;
+  bool packed = false;
+  explicit operator bool() const { return packed ? (n4 + n8 > 0) : (w != nullptr); }
 };
 // A low-rank adapter's first product beside a linear (backend_abi.h flyx_lora): u [rows][ldu] = scale (x a^T), a
 // [n, K] bf16 (the a's of the linears that read x, stacked), on the float32 rows the linear read, through gemm() (a
@@ -312,6 +320,18 @@ struct LoraUp {
   int rank[5] = {};
   float scale[5] = {};
   int linears = 0;
+  // Packed B^T [r, b_cols] split-plane fields (ABI 146; active when packed == true, b[i] unused).
+  // b_cols[i]: stored columns per B^T row (0 -> n[i]; > n[i] for padded-vocab heads where n[i] == vocab_out).
+  bool packed = false;
+  int b_cols[5] = {};
+  const uint8_t* q4[5] = {};
+  const uint16_t* s4[5] = {};
+  int rank4[5] = {};
+  int u_col4[5] = {};
+  const int8_t* q8[5] = {};
+  const uint16_t* s8[5] = {};
+  int rank8[5] = {};
+  int u_col8[5] = {};
 };
 void lora_up(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int rows, const Launch& L);
 // The same for a prefill pass's many rows (tiles of 64 rows by 64 outputs, a launch a linear; not a row's bits alone).

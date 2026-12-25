@@ -39,6 +39,7 @@
 //   dense weights streamed, E2B's and E4B's K/V read from host memory (the layers reading another's use its planes
 //   there), full residency's tokens.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -46,8 +47,10 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3136,7 +3139,7 @@ void muse_glimmer_lora(const std::string& dir, const std::string& backend) {
       throw std::runtime_error("muse_glimmer_lora prefill: " + err);
     const int last_pass = int((p.size() - 1) % size_t(chunk)) + 1;
     const int row = backend == "cuda" ? 0 : last_pass - 1;
-    std::vector<float> z(size_t(e.model().desc().vocab));
+    std::vector<float> z(static_cast<size_t>(e.model().desc().vocab));
     if (e.api()->logits(s.seq(), row, z.data()) != 0)
       throw std::runtime_error(std::string("muse_glimmer_lora logits: ") + e.api()->last_error());
     return z;
@@ -3341,7 +3344,7 @@ void muse_glimmer_lora(const std::string& dir, const std::string& backend) {
         a.o = add_t(kH, kNH * kHD);
         a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = a.gate_w = -1;
         a.kv = 0;
-        a.gate_lora = flyx_lora{add_t(kR, kH), add_t(kNH * kHD, kR), kR, 1.0f};
+        a.gate_lora = flyx_lora{add_t(kR, kH), add_t(kNH * kHD, kR), kR, 1.0f, -1, -1, 0, 0};
         for (size_t i = 0; i < views.size(); ++i) {
           views[i].data = bufs[i].data();
           views[i].nbytes = bufs[i].size() * sizeof(float);
@@ -3446,6 +3449,352 @@ void muse_glimmer_vision(const std::string& dir, const std::string& backend) {
   }
 }
 
+// 4-bit (+ 8-bit anchor) patch-packed-1 LoRA end-to-end (ABI 146):
+// * Builds matched (patch-packed-1 .safetensors file, single-file directory, and exact float32 unpacked PEFT dir)
+//   covering unpadded ranks (1, 3+1, 5, 7, 37+1 > old 32 cap), 8-bit-only, out=4 single-block GDN permutation,
+//   custom scales, and negative/subnormal BF16 scales.
+// * cpu_ref: standalone file and single-file dir match exact unpacked F32 PEFT logits (<1e-5) and greedy/sampled tokens
+//   on Qwen3 GGUF (quant_Q8_0.gguf), Qwen3.5 GGUF (tiny_q8.gguf, incl. GROUPED->TILED intra-block permutation on
+//   gdn.{a,b}), and Qwen3.5 .flyx (tiny_gdn128.flyx, all 12 Qwen3.5 linear types).
+// * CUDA: matches cpu_ref, Gate 2 fusion=1 == fusion=0 bit-identical logits & tokens (R <= 64 LoraGlu and R > 64 tiled
+//   prefill), Gate 4 DFlash2 speculative decoding parity on tiny_gdn128.flyx, and clean refusal when a GGUF layout
+//   permutation crosses 64-element blocks (tiny_q8.gguf hd=32 q_proj).
+void packed_patch_lora_e2e(const std::string& dir, const std::string& backend) {
+  namespace fs = std::filesystem;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path work = fs::temp_directory_path() / ("flyx_packed_lora_e2e_" + backend + "_" + std::to_string(stamp));
+  struct Clean {
+    fs::path p;
+    ~Clean() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } clean{work};
+  fs::create_directories(work);
+
+  struct ModSpec {
+    std::string raw_mod;
+    int in_dim, out_dim, r4, r8;
+    double scale;
+  };
+  auto to_bf16_u16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+  };
+  auto write_st = [](const fs::path& path, const json& meta,
+                     const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>&
+                         tensors) {
+    fs::create_directories(path.parent_path());
+    json h = json::object();
+    size_t at = 0;
+    std::vector<uint8_t> payload;
+    for (const auto& [name, dt, sh, bytes] : tensors) {
+      h[name] = {{"dtype", dt}, {"shape", sh}, {"data_offsets", {at, at + bytes.size()}}};
+      payload.insert(payload.end(), bytes.begin(), bytes.end());
+      at += bytes.size();
+    }
+    h["__metadata__"] = meta;
+    const std::string hs = h.dump();
+    const uint64_t hlen = hs.size();
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hs.data(), std::streamsize(hs.size()));
+    if (!payload.empty()) f.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+  };
+  auto make_pair = [&](const std::string& tag, const std::vector<ModSpec>& mods, uint32_t seed_val,
+                       bool pow2_scales = true)
+      -> std::tuple<fs::path, fs::path, fs::path> {
+    std::mt19937 rng(seed_val);
+    std::uniform_int_distribution<int> q4d(-8, 7), q8d(-128, 127);
+    std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> p_tensors, f_tensors;
+    json shapes = json::object(), scales = json::object(), rank_pat = json::object(), alpha_pat = json::object();
+    auto pack_mat = [&](int rows, int cols, int32_t dt, float mag, bool edge) -> std::vector<uint8_t> {
+      const int nb = int(flyx_lora_packed_scale_blocks(cols));
+      const int rb = int(flyx_lora_packed_row_bytes(dt, cols));
+      std::vector<uint8_t> out(size_t(rows) * size_t(rb), 0);
+      std::uniform_real_distribution<float> sd(mag * 0.4f, mag);
+      const int base_e = std::clamp(int(std::floor(std::log2(double(mag)))), -110, 10);
+      std::uniform_int_distribution<int> ed(-1, 1);
+      for (int r = 0; r < rows; ++r) {
+        uint8_t* dst = out.data() + size_t(r) * size_t(rb);
+        for (int b = 0; b < nb; ++b) {
+          const float sign = (r + b) % 2 == 0 ? 1.0f : -1.0f;
+          // Power-of-2 scales (+/- 2^e, plus subnormal 2^-127) make q * scale exact in BF16 for all q4/q8, so
+          // cpu_ref packed exact float64 dequant matches cpu_ref F32 PEFT (which rounds weights to BF16) to <1e-5.
+          uint16_t sv = pow2_scales ? to_bf16_u16(std::ldexp(sign, base_e + ed(rng))) : to_bf16_u16(sign * sd(rng));
+          if (edge && r == 0 && b == nb - 1 && nb > 1) sv = 0x0040u;  // subnormal BF16 scale (2^-127)
+          std::memcpy(dst + size_t(b) * 2, &sv, 2);
+        }
+        uint8_t* codes = dst + size_t(nb) * 2;
+        if (dt == FLYX_DT_LORA_Q4_64) {
+          for (int c = 0; c < cols; ++c) {
+            const uint8_t nib = uint8_t(q4d(rng) & 0x0F);
+            codes[c >> 1] |= uint8_t(nib << ((c & 1) * 4));
+          }
+        } else {
+          for (int c = 0; c < cols; ++c) codes[c] = uint8_t(int8_t(q8d(rng)));
+        }
+      }
+      return out;
+    };
+    auto decode_f32 = [](const std::vector<uint8_t>& raw, int rows, int cols, int32_t dt) {
+      flyx_tensor_view tv{};
+      tv.data = raw.data();
+      tv.nbytes = raw.size();
+      tv.dtype = dt;
+      tv.ndim = 2;
+      tv.shape[0] = rows;
+      tv.shape[1] = cols;
+      const std::vector<double> d = ops::dequant_lora_packed(&tv);
+      std::vector<float> f(d.size());
+      for (size_t i = 0; i < d.size(); ++i) f[i] = float(d[i]);
+      return f;
+    };
+    for (const auto& m : mods) {
+      shapes[m.raw_mod] = {m.out_dim, m.in_dim};
+      if (m.scale != 1.0) scales[m.raw_mod] = m.scale;
+      const int r_tot = m.r4 + m.r8;
+      rank_pat[m.raw_mod] = r_tot;
+      alpha_pat[m.raw_mod] = double(r_tot) * m.scale;
+      const float a_mag = 0.08f / std::sqrt(float(m.in_dim));
+      const float b_mag = 0.12f / std::sqrt(float(r_tot));
+      std::vector<float> a_full(size_t(r_tot) * size_t(m.in_dim), 0.f);
+      std::vector<float> bt_full(size_t(r_tot) * size_t(m.out_dim), 0.f);
+      if (m.r4 > 0) {
+        auto a4 = pack_mat(m.r4, m.in_dim, FLYX_DT_LORA_Q4_64, a_mag, true);
+        auto b4 = pack_mat(m.r4, m.out_dim, FLYX_DT_LORA_Q4_64, b_mag, false);
+        const auto a4f = decode_f32(a4, m.r4, m.in_dim, FLYX_DT_LORA_Q4_64);
+        const auto b4f = decode_f32(b4, m.r4, m.out_dim, FLYX_DT_LORA_Q4_64);
+        std::copy(a4f.begin(), a4f.end(), a_full.begin());
+        std::copy(b4f.begin(), b4f.end(), bt_full.begin());
+        p_tensors.emplace_back(m.raw_mod + ".A4", "U8",
+                               std::vector<int64_t>{m.r4, flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, m.in_dim)},
+                               std::move(a4));
+        p_tensors.emplace_back(m.raw_mod + ".B4", "U8",
+                               std::vector<int64_t>{m.r4, flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, m.out_dim)},
+                               std::move(b4));
+      }
+      if (m.r8 > 0) {
+        auto a8 = pack_mat(m.r8, m.in_dim, FLYX_DT_LORA_Q8_64, a_mag * 0.08f, true);
+        auto b8 = pack_mat(m.r8, m.out_dim, FLYX_DT_LORA_Q8_64, b_mag * 0.08f, false);
+        const auto a8f = decode_f32(a8, m.r8, m.in_dim, FLYX_DT_LORA_Q8_64);
+        const auto b8f = decode_f32(b8, m.r8, m.out_dim, FLYX_DT_LORA_Q8_64);
+        std::copy(a8f.begin(), a8f.end(), a_full.begin() + size_t(m.r4) * size_t(m.in_dim));
+        std::copy(b8f.begin(), b8f.end(), bt_full.begin() + size_t(m.r4) * size_t(m.out_dim));
+        p_tensors.emplace_back(m.raw_mod + ".A8", "U8",
+                               std::vector<int64_t>{m.r8, flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q8_64, m.in_dim)},
+                               std::move(a8));
+        p_tensors.emplace_back(m.raw_mod + ".B8", "U8",
+                               std::vector<int64_t>{m.r8, flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q8_64, m.out_dim)},
+                               std::move(b8));
+      }
+      std::vector<float> b_full(size_t(m.out_dim) * size_t(r_tot), 0.f);
+      for (int k = 0; k < r_tot; ++k)
+        for (int o = 0; o < m.out_dim; ++o)
+          b_full[size_t(o) * size_t(r_tot) + size_t(k)] = bt_full[size_t(k) * size_t(m.out_dim) + size_t(o)];
+      auto to_bytes = [](const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+      };
+      const std::string pfx = "base_model.model.model." + m.raw_mod;
+      f_tensors.emplace_back(pfx + ".lora_A.weight", "F32", std::vector<int64_t>{r_tot, m.in_dim}, to_bytes(a_full));
+      f_tensors.emplace_back(pfx + ".lora_B.weight", "F32", std::vector<int64_t>{m.out_dim, r_tot}, to_bytes(b_full));
+    }
+    json pmeta = {{"format", "patch-packed-1"}, {"block", "64"}, {"shapes", shapes.dump()}};
+    if (!scales.empty()) pmeta["scales"] = scales.dump();
+    const fs::path pfile = work / (tag + ".patch.safetensors");
+    const fs::path pdir = work / (tag + "_dir");
+    const fs::path peft = work / (tag + "_peft");
+    write_st(pfile, pmeta, p_tensors);
+    write_st(pdir / "adapter.patch.safetensors", pmeta, p_tensors);
+    write_st(peft / "adapter_model.safetensors", {{"format", "pt"}}, f_tensors);
+    const json cfg = {{"peft_type", "LORA"}, {"r", 1}, {"lora_alpha", 1.0}, {"use_rslora", false},
+                      {"rank_pattern", rank_pat}, {"alpha_pattern", alpha_pat}};
+    std::ofstream(peft / "adapter_config.json") << cfg.dump();
+    return {pfile, pdir, peft};
+  };
+  auto last_logits = [&](Engine& e, const std::vector<int32_t>& p, int chunk) {
+    Session s(&e);
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("packed_patch_lora_e2e Session::init: " + err);
+    GenerateRequest req;
+    req.prompt = p;
+    req.max_new_tokens = 1;
+    req.ignore_eos = true;
+    GenerateResult res;
+    if (generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      throw std::runtime_error("packed_patch_lora_e2e prefill: " + err);
+    const int last_pass = int((p.size() - 1) % size_t(chunk)) + 1;
+    const int row = backend == "cuda" ? 0 : last_pass - 1;
+    std::vector<float> z(static_cast<size_t>(e.model().desc().vocab));
+    if (e.api()->logits(s.seq(), row, z.data()) != 0)
+      throw std::runtime_error(std::string("packed_patch_lora_e2e logits: ") + e.api()->last_error());
+    return z;
+  };
+  auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double worst = 0.0;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+      worst = std::max(worst, double(std::fabs(double(a[i]) - double(b[i]))));
+    return worst;
+  };
+  auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+    return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+  };
+
+  // 1. Qwen3 Q8_0 GGUF (quant_Q8_0.gguf): mixed 4+8, 8-bit-only, 4-bit-only, high-rank 37+1=38 > 32 on MLP gate.
+  {
+    const std::string model = dir + "/quant_Q8_0.gguf";
+    const std::vector<ModSpec> qwen3_mods = {{"layers.0.self_attn.q_proj", 256, 256, 3, 1, 1.0},
+                                             {"layers.0.self_attn.v_proj", 256, 64, 0, 2, 0.5},
+                                             {"layers.0.self_attn.o_proj", 256, 256, 5, 0, 1.0},
+                                             {"layers.0.mlp.gate_proj", 256, 256, 37, 1, 0.25},
+                                             {"layers.0.mlp.down_proj", 256, 256, 7, 1, 0.5}};
+    const auto [pfile, pdir, peft] = make_pair("qwen3_q8", qwen3_mods, 15901u, /*pow2_scales=*/true);
+    const auto [arb_file, arb_dir, arb_peft] = make_pair("qwen3_q8_arb", qwen3_mods, 15905u, /*pow2_scales=*/false);
+    (void)arb_peft;
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 70; ++i) prompt.push_back(20 + i);
+    if (backend == "cpu_ref") {
+      auto ref_peft = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = peft.string()});
+      auto ref_file = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = pfile.string()});
+      auto ref_dir = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = pdir.string()});
+      const auto z_peft = last_logits(*ref_peft, prompt, 64);
+      const auto z_file = last_logits(*ref_file, prompt, 64);
+      const auto z_dir = last_logits(*ref_dir, prompt, 64);
+      check(max_abs_diff(z_file, z_peft) < 1e-5,
+            "patch-packed-1 quant_Q8_0 (cpu_ref file): matches exact unpacked F32 PEFT (diff=" +
+                std::to_string(max_abs_diff(z_file, z_peft)) + ")");
+      check(same_bits(z_file, z_dir), "patch-packed-1 quant_Q8_0 (cpu_ref): file and single-file dir bit-identical");
+      const auto tok_peft = tokens_of(*ref_peft, prompt, 12);
+      const auto tok_file = tokens_of(*ref_file, prompt, 12);
+      check(same_tokens(tok_file, tok_peft), "patch-packed-1 quant_Q8_0 (cpu_ref): greedy tokens match unpacked F32 PEFT");
+      check(same_tokens(tokens_of(*ref_file, prompt, 12, true), tokens_of(*ref_peft, prompt, 12, true)),
+            "patch-packed-1 quant_Q8_0 (cpu_ref): seeded sampled tokens match unpacked F32 PEFT");
+      // Non-power-of-2 arbitrary BF16 mantissa scales: file and single-file dir match bit-for-bit on cpu_ref.
+      auto ref_arb_f = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = arb_file.string()});
+      auto ref_arb_d = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = arb_dir.string()});
+      check(same_bits(last_logits(*ref_arb_f, prompt, 64), last_logits(*ref_arb_d, prompt, 64)),
+            "patch-packed-1 quant_Q8_0 arbitrary BF16 scales (cpu_ref): file and dir bit-identical");
+    } else {
+      for (const auto& [label, pf] :
+           std::vector<std::pair<std::string, fs::path>>{{"pow2", pfile}, {"arbitrary-bf16", arb_file}}) {
+        const auto want = tokens_of(*engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = pf.string()}),
+                                    prompt, 24);
+        for (const int chunk : {16, 128}) {  // chunk=16 exercises R<=16 LoraGlu; chunk=128 exercises R=70>64 tiled up
+          auto fused_e = engine(model, backend, {.prefill_chunk = chunk, .options = "fusion=1", .lora_file = pf.string()});
+          auto unfused_e = engine(model, backend, {.prefill_chunk = chunk, .options = "fusion=0", .lora_file = pf.string()});
+          const auto fz = last_logits(*fused_e, prompt, chunk);
+          const auto uz = last_logits(*unfused_e, prompt, chunk);
+          check(same_bits(fz, uz), "patch-packed-1 quant_Q8_0 (" + label + ", " + backend + ", chunk=" +
+                                       std::to_string(chunk) + "): fusion=1 == fusion=0 bit-identical logits (diff=" +
+                                       std::to_string(max_abs_diff(fz, uz)) + ")");
+          check(same_tokens(tokens_of(*fused_e, prompt, 12), tokens_of(*unfused_e, prompt, 12)),
+                "patch-packed-1 quant_Q8_0 (" + label + ", " + backend + ", chunk=" + std::to_string(chunk) +
+                    "): fusion=1 == fusion=0 greedy tokens");
+          const int agree = forced_agreement(*fused_e, prompt, want);
+          check(agree >= 22, "patch-packed-1 quant_Q8_0 (" + label + ", " + backend + ", chunk=" +
+                                 std::to_string(chunk) + "): teacher-forced agreement with cpu_ref (" +
+                                 std::to_string(agree) + "/24)");
+        }
+      }
+    }
+  }
+
+  // 2. Qwen3.5 GGUF (tiny_q8.gguf): intra-block GROUPED->TILED nibble/byte permutation on gdn.{a,b} (out=4 <= 64)
+  //    + MLP + Attn.{v,o}, plus clean block-crossing refusal on CUDA for hd=32 q_proj (FLYX_GATE_PER_HEAD -> AFTER_Q).
+  {
+    const std::string model = dir + "/tiny_q8.gguf";
+    const std::vector<int32_t> prompt = {3, 17, 42, 7, 19, 55, 11, 23, 31, 9, 14, 28, 37, 45, 51, 60, 12, 24, 33, 48};
+    const auto [pfile, pdir, peft] = make_pair("qwen35_gguf",
+                                               {{"layers.0.linear_attn.in_proj_a", 64, 4, 3, 1, 1.0},
+                                                {"layers.0.linear_attn.in_proj_b", 64, 4, 0, 2, 0.75},
+                                                {"layers.0.mlp.gate_proj", 64, 128, 5, 1, 0.5},
+                                                {"layers.0.mlp.up_proj", 64, 128, 0, 3, 0.5},
+                                                {"layers.0.mlp.down_proj", 128, 64, 7, 0, 0.5},
+                                                {"layers.3.self_attn.v_proj", 64, 64, 3, 1, 0.5},
+                                                {"layers.3.self_attn.o_proj", 128, 64, 1, 1, 0.5}},
+                                               15902u);
+    if (backend == "cpu_ref") {
+      auto ref_peft = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = peft.string()});
+      auto ref_file = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = pfile.string()});
+      const auto z_peft = last_logits(*ref_peft, prompt, 64);
+      const auto z_file = last_logits(*ref_file, prompt, 64);
+      check(max_abs_diff(z_file, z_peft) < 1e-5,
+            "patch-packed-1 tiny_q8 Qwen3.5 GGUF (cpu_ref): matches unpacked F32 PEFT incl. GDN permutation (diff=" +
+                std::to_string(max_abs_diff(z_file, z_peft)) + ")");
+      check(same_tokens(tokens_of(*ref_file, prompt, 12), tokens_of(*ref_peft, prompt, 12)),
+            "patch-packed-1 tiny_q8 Qwen3.5 GGUF (cpu_ref): greedy tokens match unpacked F32 PEFT");
+    } else {
+      auto fused_e = engine(model, backend, {.prefill_chunk = 16, .options = "fusion=1", .lora_file = pfile.string()});
+      auto unfused_e = engine(model, backend, {.prefill_chunk = 16, .options = "fusion=0", .lora_file = pfile.string()});
+      check(same_bits(last_logits(*fused_e, prompt, 16), last_logits(*unfused_e, prompt, 16)),
+            "patch-packed-1 tiny_q8 Qwen3.5 GGUF (" + backend + "): fusion=1 == fusion=0 bit-identical logits");
+      const auto want = tokens_of(*engine(model, "cpu_ref", {.prefill_chunk = 16, .lora_file = pfile.string()}),
+                                  prompt, 16);
+      const int agree = forced_agreement(*fused_e, prompt, want);
+      check(agree >= 14, "patch-packed-1 tiny_q8 Qwen3.5 GGUF (" + backend +
+                             "): teacher-forced agreement with cpu_ref (" + std::to_string(agree) + "/16)");
+    }
+
+    // Block-crossing GGUF permutation (hd=32 FLYX_GATE_PER_HEAD -> AFTER_Q): cpu_ref decodes exact; CUDA refuses cleanly.
+    const auto [cross_file, cross_dir, cross_peft] =
+        make_pair("qwen35_cross", {{"layers.3.self_attn.q_proj", 64, 256, 3, 1, 1.0}}, 15903u);
+    (void)cross_dir;
+    if (backend == "cpu_ref") {
+      auto r_peft = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = cross_peft.string()});
+      auto r_file = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = cross_file.string()});
+      check(max_abs_diff(last_logits(*r_file, prompt, 64), last_logits(*r_peft, prompt, 64)) < 1e-5,
+            "patch-packed-1 tiny_q8 hd=32 q_proj (cpu_ref): matches unpacked F32 PEFT");
+    } else {
+      const std::string why = refusal(model, backend, {.lora_file = cross_file.string()});
+      check(why.find("64-element quantization blocks") != std::string::npos,
+            "patch-packed-1 tiny_q8 hd=32 q_proj (" + backend + "): block-crossing permutation refused (" + why + ")");
+    }
+  }
+
+  // 3. Qwen3.5 .flyx (tiny_gdn128.flyx): full GDN (qkv/z/a/out, dv=128) + Attn (k/v/o; hd=32 q_proj block-crossing
+  //    refusal is checked in case 2) + high-rank MLP (gate r=36, down) + Gate 4 DFlash2 speculative decoding parity.
+  {
+    const std::string model = dir + "/tiny_gdn128.flyx";
+    const std::vector<int32_t> prompt = {3, 17, 42, 7, 19, 55, 11, 23, 31, 9, 14, 28, 37, 45, 51, 60, 12, 24, 33, 48};
+    const auto [pfile, pdir, peft] = make_pair("qwen35_gdn128",
+                                               {{"layers.0.linear_attn.in_proj_qkv", 64, 512, 5, 1, 0.5},
+                                                {"layers.0.linear_attn.in_proj_z", 64, 256, 3, 0, 0.5},
+                                                {"layers.0.linear_attn.in_proj_a", 64, 2, 1, 1, 0.5},
+                                                {"layers.0.linear_attn.out_proj", 256, 64, 3, 1, 0.5},
+                                                {"layers.3.self_attn.k_proj", 64, 64, 5, 1, 0.5},
+                                                {"layers.3.self_attn.v_proj", 64, 64, 0, 3, 0.5},
+                                                {"layers.3.self_attn.o_proj", 128, 64, 7, 1, 0.5},
+                                                {"layers.3.mlp.gate_proj", 64, 128, 35, 1, 0.25},
+                                                {"layers.3.mlp.down_proj", 128, 64, 3, 1, 0.5}},
+                                               15904u);
+    (void)pdir;
+    if (backend == "cpu_ref") {
+      auto ref_peft = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = peft.string()});
+      auto ref_file = engine(model, "cpu_ref", {.prefill_chunk = 64, .lora_file = pfile.string()});
+      check(max_abs_diff(last_logits(*ref_file, prompt, 64), last_logits(*ref_peft, prompt, 64)) < 1e-5,
+            "patch-packed-1 tiny_gdn128 (cpu_ref): matches unpacked F32 PEFT across all Qwen3.5 block kinds");
+      check(same_tokens(tokens_of(*ref_file, prompt, 12), tokens_of(*ref_peft, prompt, 12)),
+            "patch-packed-1 tiny_gdn128 (cpu_ref): greedy tokens match unpacked F32 PEFT");
+    } else {
+      auto plain = engine(model, backend, {.prefill_chunk = 64, .options = "fusion=1", .lora_file = pfile.string()});
+      auto unfused = engine(model, backend, {.prefill_chunk = 64, .options = "fusion=0", .lora_file = pfile.string()});
+      auto drafted = engine(model, backend,
+                            {.speculative = true, .prefill_chunk = 64, .drafter = "dflash2",
+                             .lora_file = pfile.string()});
+      check(same_bits(last_logits(*plain, prompt, 64), last_logits(*unfused, prompt, 64)),
+            "patch-packed-1 tiny_gdn128 (" + backend + "): fusion=1 == fusion=0 bit-identical logits");
+      check(same_tokens(tokens_of(*drafted, prompt, 16), tokens_of(*plain, prompt, 16)),
+            "patch-packed-1 tiny_gdn128 (" + backend + "): Gate 4 DFlash2 greedy matches plain");
+      check(same_tokens(tokens_of(*drafted, prompt, 16, true), tokens_of(*plain, prompt, 16, true)),
+            "patch-packed-1 tiny_gdn128 (" + backend + "): Gate 4 DFlash2 seeded sampling matches plain");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -3518,6 +3867,7 @@ int main(int argc, char** argv) {
     }
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
+    packed_patch_lora_e2e(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
