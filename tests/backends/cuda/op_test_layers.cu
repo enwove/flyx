@@ -1321,10 +1321,10 @@ void test_lora_packed() {
       }
     }
     void release() {
-      if (dq4) CK(cudaFree(dq4)), dq4 = nullptr;
-      if (ds4) CK(cudaFree(ds4)), ds4 = nullptr;
-      if (dq8) CK(cudaFree(dq8)), dq8 = nullptr;
-      if (ds8) CK(cudaFree(ds8)), ds8 = nullptr;
+      if (dq4) { CK(cudaFree(dq4)); dq4 = nullptr; }
+      if (ds4) { CK(cudaFree(ds4)); ds4 = nullptr; }
+      if (dq8) { CK(cudaFree(dq8)); dq8 = nullptr; }
+      if (ds8) { CK(cudaFree(ds8)); ds8 = nullptr; }
     }
   };
 
@@ -1523,7 +1523,7 @@ void test_lora_packed() {
       }
       for (void* p : std::initializer_list<void*>{du, y_fus, y_per, y_tile, y_one}) CK(cudaFree(p));
     }
-    for (int s = 0; s < 4; ++s) A[s].release(), B[s].release();
+    for (int s = 0; s < 4; ++s) { A[s].release(); B[s].release(); }
   }
 
   // 2b. Padded-vocab head (b_cols > n_out, differing nb / code_stride4 / q8 stride, odd n_out):
