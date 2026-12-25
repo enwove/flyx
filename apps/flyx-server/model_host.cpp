@@ -440,8 +440,12 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   if (!parse_gb_field("vram_reserve", "GB to keep free", &out.eo.vram_reserve)) return false;
   if (!parse_gb_field("ram_reserve", "GB to keep free", &out.eo.ram_reserve)) return false;
   if (!parse_opt_str("name", "model id string", &out.name)) return false;
-  // A LoRA adapter (--lora): a PEFT directory on the server's machine or a Hub name; absent or null: none.
-  if (!parse_opt_str("lora", "a LoRA adapter's directory or Hugging Face name, or null", &out.eo.lora_file)) return false;
+  // A LoRA adapter (--lora): a PEFT directory, a patch-packed-1 .safetensors file (or directory holding one), or a Hub
+  // name; absent or null: none.
+  if (!parse_opt_str("lora", "a LoRA adapter's path (PEFT directory or patch-packed-1 .safetensors file) or Hugging "
+                             "Face name, or null",
+                     &out.eo.lora_file))
+    return false;
   bool mmproj_given = false;
   if (j.contains("mmproj")) {
     if (j["mmproj"].is_null()) {

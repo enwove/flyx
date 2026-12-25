@@ -1249,8 +1249,8 @@ bool fetch_lora(const std::string& spec, const hub::ProgressFn& progress, const 
       };
       if (!is("adapter_config.json") && !is("adapter_model.safetensors")) {
         if (denied) return *err = p + ": path is not allowed by remote path policy", false;
-        return *err = p + ": not a LoRA adapter (its directory, of adapter_config.json and adapter_model.safetensors, "
-                          "or one of those two files)",
+        return *err = p + ": not a LoRA adapter (a PEFT directory of adapter_config.json and adapter_model.safetensors, "
+                          "one of those two files, or a patch-packed-1 .safetensors file)",
                false;
       }
       resolved = file.has_parent_path() ? from_path(dir) : std::string(".");

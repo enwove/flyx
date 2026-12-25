@@ -1510,7 +1510,7 @@ void test_lora_packed() {
       expect("packed lora_up vs float64 ops::linear_lora_packed" + rt, got_fus, y_ref_f64, 2e-5);
       if (rows > 1) {
         bool row_same = true;
-        std::vector<float> y0_f32(size_t(N_tot));
+        std::vector<float> y0_f32(static_cast<size_t>(N_tot));
         for (int row = 0; row < rows; ++row) {
           for (int j = 0; j < N_tot; ++j) y0_f32[size_t(j)] = float(y0[size_t(row) * size_t(N_tot) + size_t(j)]);
           CK(cuda_copy(y_one, y0_f32.data(), size_t(N_tot) * sizeof(float), cudaMemcpyHostToDevice));
@@ -1524,6 +1524,70 @@ void test_lora_packed() {
       for (void* p : std::initializer_list<void*>{du, y_fus, y_per, y_tile, y_one}) CK(cudaFree(p));
     }
     for (int s = 0; s < 4; ++s) A[s].release(), B[s].release();
+  }
+
+  // 2b. Padded-vocab head (b_cols > n_out, differing nb / code_stride4 / q8 stride, odd n_out):
+  //     k_lora_up_packed & k_lora_up_tile_packed vs float64 ops::linear_lora_packed (Gate 1/2/4).
+  {
+    seed("lora packed padded vocab", 195, 320);
+    constexpr int kVocabOut = 195, kVocabPad = 320, kK = 128, kR4 = 7, kR8 = 2;
+    constexpr int kLdu = (kR4 + kR8 + 3) / 4 * 4;
+    PackedMat A, B;
+    A.build(kR4, kR8, kK, 0.25 / std::sqrt(double(kK)), true);
+    B.build(kR4, kR8, kVocabPad, 0.25 / std::sqrt(double(kR4 + kR8)), true);
+    LoraUp up_pad;
+    up_pad.packed = true;
+    up_pad.linears = 1;
+    up_pad.n[0] = kVocabOut;
+    up_pad.b_cols[0] = kVocabPad;
+    up_pad.y_col[0] = 0;
+    up_pad.rank[0] = kR4 + kR8;
+    up_pad.scale[0] = 0.75f;
+    up_pad.q4[0] = B.dq4;
+    up_pad.s4[0] = B.ds4;
+    up_pad.rank4[0] = kR4;
+    up_pad.u_col4[0] = 0;
+    up_pad.q8[0] = B.dq8;
+    up_pad.s8[0] = B.ds8;
+    up_pad.rank8[0] = kR8;
+    up_pad.u_col8[0] = kR4;
+    for (const int rows : {1, 8, 70}) {
+      const std::string rt = " (padded vocab 195/320, R=" + std::to_string(rows) + ")";
+      const Vec x = randv(size_t(rows) * size_t(kK));
+      const Vec y0 = randv(size_t(rows) * size_t(kVocabOut));
+      Vec y_ref = y0;
+      ops::linear_lora_packed(x.data(), rows, kK, &A.v4, &B.v4, kR4, &A.v8, &B.v8, kR8, 0.75, kVocabOut, y_ref.data());
+      Vec u_host(size_t(rows) * size_t(kLdu), 0.0);
+      Vec u4(size_t(rows) * size_t(kR4), 0.0), u8(size_t(rows) * size_t(kR8), 0.0);
+      ops::linear(x.data(), rows, kK, &A.v4, kR4, u4.data());
+      ops::linear(x.data(), rows, kK, &A.v8, kR8, u8.data());
+      for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < kR4; ++k) u_host[size_t(r) * kLdu + size_t(k)] = u4[size_t(r) * kR4 + size_t(k)];
+        for (int k = 0; k < kR8; ++k) u_host[size_t(r) * kLdu + size_t(kR4 + k)] = u8[size_t(r) * kR8 + size_t(k)];
+      }
+      float *du = up(u_host), *y_rnd = up(y0), *y_tile = up(y0), *y_one = dev<float>(size_t(kVocabOut));
+      lora_up(du, kLdu, up_pad, y_rnd, kVocabOut, rows, TL);
+      lora_up_rows(du, kLdu, up_pad, y_tile, kVocabOut, rows, TL);
+      const Vec got_rnd = down(y_rnd, y0.size());
+      expect("packed padded-vocab lora_up_rows == lora_up" + rt, down(y_tile, y0.size()), got_rnd, 0);
+      expect("packed padded-vocab lora_up vs float64" + rt, got_rnd, y_ref, 2e-5);
+      if (rows > 1) {
+        bool row_same = true;
+        std::vector<float> y0_f32(static_cast<size_t>(kVocabOut));
+        for (int row = 0; row < rows; ++row) {
+          for (int j = 0; j < kVocabOut; ++j) y0_f32[size_t(j)] = float(y0[size_t(row) * size_t(kVocabOut) + size_t(j)]);
+          CK(cuda_copy(y_one, y0_f32.data(), size_t(kVocabOut) * sizeof(float), cudaMemcpyHostToDevice));
+          lora_up(du + size_t(row) * size_t(kLdu), kLdu, up_pad, y_one, kVocabOut, 1, TL);
+          const Vec one = down(y_one, size_t(kVocabOut));
+          row_same &= std::equal(one.begin(), one.end(), got_rnd.begin() + size_t(row) * size_t(kVocabOut));
+        }
+        std::printf("  %-4s packed padded-vocab lora_up R=%d == R=1%s\n", row_same ? "ok" : "FAIL", rows, rt.c_str());
+        g_fail += !row_same;
+      }
+      for (void* p : std::initializer_list<void*>{du, y_rnd, y_tile, y_one}) CK(cudaFree(p));
+    }
+    A.release();
+    B.release();
   }
 
   // 3. k_swiglu_lora_packed: arbitrary unpadded ranks (including r4=200+r8=1 > old 32 cap!), heterogeneous/one-sided

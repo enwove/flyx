@@ -327,6 +327,7 @@ struct PerLayerInputBlock {
 // Final norm -> logits -> the token choice per row.
 struct HeadBlock {
   int hidden = 0, vocab = 0;   // vocab is vocab_out (unpadded) when vocab_out > 0
+  int lora_vocab = 0;          // padded vocab width of head.lora's B^T rows (flyx_head_block::vocab)
   float softcap = 0.f;         // >0: z = softcap * tanh(z / softcap)
   float logit_scale = 1.f;     // every logit times this before the softcap (flyx_head_block::logit_scale)
   Norm norm;

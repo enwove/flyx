@@ -309,8 +309,10 @@ struct LoraUp {
   int rank[5] = {};
   float scale[5] = {};
   int linears = 0;
-  // Packed B^T [r, n] split-plane fields (ABI 146; active when packed == true, b[i] unused).
+  // Packed B^T [r, b_cols] split-plane fields (ABI 146; active when packed == true, b[i] unused).
+  // b_cols[i]: stored columns per B^T row (0 -> n[i]; > n[i] for padded-vocab heads where n[i] == vocab_out).
   bool packed = false;
+  int b_cols[5] = {};
   const uint8_t* q4[5] = {};
   const uint16_t* s4[5] = {};
   int rank4[5] = {};

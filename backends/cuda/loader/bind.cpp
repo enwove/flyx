@@ -2498,6 +2498,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         h.lora = shape_adapters(d, &b.head.lora, 1);
         h.hidden = b.head.hidden;
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
+        h.lora_vocab = b.head.vocab;
         h.softcap = b.head.softcap;
         h.logit_scale = b.head.logit_scale > 0.f ? b.head.logit_scale : 1.f;
         if (native_fp4_head(d, i)) h.wn = h.draft = shape_lin(d, o, {b.head.w});
@@ -3018,6 +3019,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
                        d.blocks[j].kv_shared_mtp.target_head != block_index;
       expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
       h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
+      h.lora_vocab = b.head.vocab;
       h.softcap = b.head.softcap;
       expect(std::isfinite(b.head.logit_scale) && b.head.logit_scale >= 0.f, "a head logit scale out of range");
       h.logit_scale = b.head.logit_scale > 0.f ? b.head.logit_scale : 1.f;

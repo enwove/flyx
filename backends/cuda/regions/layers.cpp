@@ -534,6 +534,7 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
     up.linears = 1;
     if (h.lora.packed) {
       up.packed = true;
+      up.b_cols[0] = h.lora_vocab > 0 ? h.lora_vocab : V;
       up.q4[0] = h.lora.b_p[0].q4;
       up.s4[0] = h.lora.b_p[0].s4;
       up.rank4[0] = h.lora.rank4[0];
