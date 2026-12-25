@@ -516,14 +516,13 @@ int main() {
   uint64_t attn_bytes = 0;
   for (int wi : {attn.norm.w, attn.q, attn.k, attn.v, attn.o}) attn_bytes += models::common::packed_weight_bytes(d, wi);
   check(layers[1].children[0].weights.at(0).bytes == attn_bytes, "the attention node: its weights' packed bytes");
-  // As the backend carves it (adapter_sizing): rank 8, the q|k|v a's stacked (k's and v's zeros), o's a zeros, then
-  // each linear's b (k's, v's and o's zeros) -- not q's two stored tensors alone.
+  // As the backend carves it (adapter_sizing): rank 8 on q alone; k, v and o are rank 0 and omitted (0 bytes).
   const flyx_model_desc dl = lora.d.view();
-  const uint64_t q_dim = kHeads * kHd, kv_dim = kKv * kHd;
-  const uint64_t adapter_bytes = 2 * (3ull * 8 * H + 8 * q_dim + 2 * q_dim * 8 + 2 * kv_dim * 8 + H * 8);
+  const uint64_t q_dim = kHeads * kHd;
+  const uint64_t adapter_bytes = 2 * (8ull * H + 2 * q_dim * 8);
   check(interfaces::adapter_sizing::block_bytes(dl, lora.global_attn) == adapter_bytes, "the carve's bytes");
   check(tl.children[1].children[1].children[0].weights.at(0).bytes == attn_bytes + adapter_bytes,
-        "an adapter adds the bytes the backend carves for its block, zeros for its unadapted linears");
+        "an adapter adds the bytes the backend carves for its active linears, omitting rank-0 linears");
   check(tl.children[1].children[1].children[1].weights.at(0).bytes == t.children[1].children[1].children[1].weights.at(0).bytes &&
             tl.children[2].weights.at(0).bytes == t.children[2].weights.at(0).bytes,
         "an adapter in the attention block: the MLP's and the head's bytes unchanged");
@@ -555,6 +554,35 @@ int main() {
         for (const auto& c : layer.children) shared = shared && ws(c, rows, prefill) == ws(leaf, rows, prefill);
   check(shared, "every layer's leaves share one workspace");
   check(ws(tl.children[1].children[0].children[0], 64, true) > ws(leaf, 64, true), "an adapter widens it");
+  // Asymmetric output-only blocks (o-only attention, down-only MLP): workspace lora/lora_part match out_rank alone,
+  // not 3*out_rank or 2*out_rank.
+  {
+    Model o_only, down_only, all_qkv;
+    make(&o_only, 0, false);
+    make(&down_only, 0, false);
+    make(&all_qkv, 0, false);
+    const int r = 16;
+    const int o_a = o_only.d.w({r, kHeads * kHd}), o_b = o_only.d.w({H, r});
+    o_only.d.blocks[size_t(o_only.global_attn)].attn.lora[FLYX_LIN_O] = {o_a, o_b, r, 1.0f};
+    const int dn_a = down_only.d.w({r, I}), dn_b = down_only.d.w({H, r});
+    down_only.d.blocks[size_t(down_only.ffns[1])].mlp.lora[2] = {dn_a, dn_b, r, 1.0f};
+    for (int j = 0; j < 3; ++j) {
+      const int out_dim = j == 0 ? 2 * kHeads * kHd : kKv * kHd;
+      all_qkv.d.blocks[size_t(all_qkv.global_attn)].attn.lora[j] = {all_qkv.d.w({r, H}), all_qkv.d.w({out_dim, r}), r,
+                                                                    1.0f};
+    }
+    const ModuleNode to = tree(o_only), td_only = tree(down_only), tqkv = tree(all_qkv);
+    const uint64_t ws_o = ws(to.children[1].children[0].children[0], 64, true);
+    const uint64_t ws_dn = ws(td_only.children[1].children[0].children[0], 64, true);
+    const uint64_t ws_qkv = ws(tqkv.children[1].children[0].children[0], 64, true);
+    const uint64_t ws_plain = ws(leaf, 64, true);
+    check(ws_o > ws_plain && ws_o < ws_qkv,
+          "o-only attention widens workspace by out_rank, strictly less than 3*rank");
+    check(ws_dn > ws_plain && ws_dn < ws_qkv,
+          "down-only MLP widens workspace by out_rank, strictly less than 3*rank");
+    // down-only MLP's lora_part is over I (> H), so its workspace >= o-only's (same out_rank over kHeads*kHd <= I).
+    check(ws_dn >= ws_o, "down-only MLP sizes lora_part over inter");
+  }
   check(ws(td.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true), "so does a drafter's block");
   check(!t.dims.hc && tq.dims.hc && tq.children[2].dims.hc &&
             ws(tq.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true),

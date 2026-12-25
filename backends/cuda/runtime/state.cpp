@@ -303,12 +303,11 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     k = std::max(k, mx);
     if (!cur_drafter) target_k = std::max(target_k, mx);
   };
-  // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
-  // `last_in`)
-  auto lora_part = [&](int linears, int rank, int in, int last_in) {
-    if (rank)
-      n.lora_part = std::max({n.lora_part, lora_down_part_floats(linears * rank, in, 1),
-                              lora_down_part_floats(rank, last_in, 1)});
+  // lora_down_rows' slice sums a row: the stacked input-side a's (`r_in` floats over K `in`) and the output-side a
+  // (`r_out` floats over K `last_in`)
+  auto lora_part = [&](int r_in, int r_out, int in, int last_in) {
+    if (r_in > 0 && in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_in, in, 1));
+    if (r_out > 0 && last_in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_out, last_in, 1));
   };
   // Each block's 8-bit inputs are told apart by owner (RowNeeds::q8_target, q8_drafter): q8 is cleared before a
   // block's branch and folded back after it, so the branches below set it as they always have.
@@ -354,19 +353,19 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.q = std::max(n.q, a->nh * a->hd);
       n.attn_state = std::max(n.attn_state, a->nh * kFlashStateFloats(a->hd));
       n.split_state = std::max(n.split_state, a->nh * kSplitStateFloats(a->hd));
-      n.lora = std::max(n.lora, 3 * a->lora.rank);
-      lora_part(3, a->lora.rank, a->hidden, a->nh * a->hd);
+      n.lora = std::max({n.lora, a->lora.in_rank, a->lora.out_rank});
+      lora_part(a->lora.in_rank, a->lora.out_rank, a->hidden, a->nh * a->hd);
       if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
-      ks({a->hidden, a->nh * a->hd, a->lora.rank});
+      ks({a->hidden, a->nh * a->hd, a->lora.max_rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
       n.proj = std::max(n.proj, g->n_in());
       n.act = std::max(n.act, g->v_width());
       n.gdn_o = std::max(n.gdn_o, g->v_width());
       if (g->gd.updates > 1) n.gdp = true;
-      n.lora = std::max(n.lora, 4 * g->lora.rank);  // qkv|z|b|a's
-      lora_part(4, g->lora.rank, g->hidden, g->v_width());
+      n.lora = std::max({n.lora, g->lora.in_rank, g->lora.out_rank});  // qkv|z|b|a's; out's after
+      lora_part(g->lora.in_rank, g->lora.out_rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
-      ks({g->hidden, g->v_width(), g->lora.rank});
+      ks({g->hidden, g->v_width(), g->lora.max_rank});
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
       n.per_layer = std::max(n.per_layer, q->width());
       n.proj = std::max(n.proj, q->width());  // the embedded rows' projection
@@ -384,9 +383,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         if (!cur_drafter) n.target_glu = true;
       }
       if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
-      n.lora = std::max(n.lora, 2 * f->lora.rank);
-      lora_part(2, f->lora.rank, f->hidden, f->inter);
-      ks({f->hidden, f->inter, f->lora.rank});
+      n.lora = std::max({n.lora, f->lora.in_rank, f->lora.out_rank});
+      lora_part(f->lora.in_rank, f->lora.out_rank, f->hidden, f->inter);
+      ks({f->hidden, f->inter, f->lora.max_rank});
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       has_rel_attn = true;
       if (r->post_conv)
@@ -407,9 +406,11 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       // (a skeleton's shaped block has no projections bound to tell by, and the group's room and the ahead stream
       // are settled here, once, before materialize_from_disk binds them: asked for every such block)
       n.round_q8 = std::max(n.round_q8, size_t(kRoundGroupInputs) * FLYX_MAX_ROWS * size_t(r->hidden));
-      n.lora = std::max(n.lora, 3 * r->lora.rank);  // q|gate|rel's; k's, v's and o's one at a time after
-      lora_part(3, r->lora.rank, r->hidden, q_dim);
-      ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
+      const int r_in =
+          std::max({r->lora.rank[0] + r->lora.rank[1] + r->lora.rank[2], r->lora.rank[3], r->lora.rank[4]});
+      n.lora = std::max({n.lora, r_in, r->lora.out_rank});  // q|gate|rel's; k's, v's and o's one at a time after
+      lora_part(r_in, r->lora.out_rank, r->hidden, q_dim);
+      ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.max_rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
       if (e->post_conv)
         n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(e->hidden) * e->conv);
@@ -442,17 +443,17 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (has_nvfp4) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
-      n.lora = std::max(n.lora, 2 * e->lora.rank);  // gate|up's; down's weighted first product after
-      lora_part(2, e->lora.rank, e->hidden, e->hidden);
+      n.lora = std::max({n.lora, e->lora.in_rank, e->lora.out_rank});  // gate|up's; down's weighted first product after
+      lora_part(e->lora.in_rank, 0, e->hidden, 0);
       n.lora_moe |= bool(e->lora);
       if (e->latent > 0) {  // latent_down's rows and the routed sum (RowBufs::latent_in, latent_out); latent_up's K
         n.latent = std::max(n.latent, e->latent);
         n.q8 |= e->latent_down.q8_inputs() || e->latent_up.q8_inputs();
       }
-      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank, e->latent});
+      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.max_rank, e->latent});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       if (h->wb.data && h->wb.q8) n.q8 = true;
-      n.lora = std::max(n.lora, h->lora.rank);
+      n.lora = std::max(n.lora, h->lora.out_rank);
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;

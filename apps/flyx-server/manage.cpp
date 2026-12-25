@@ -796,9 +796,9 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     hub::HubOutcome out;
     std::string err;
     if (!hub::describe(name.repo, name.revision, &repo, &err, &out, allow)) return hub_error(r, out, err);
-    // Each adapter (at most 32), read where it is: its config (at most 64 KiB; a few hundred bytes as PEFT writes it)
-    // and its weights' header, into memory alone, kReadsAtOnce adapters at a time (a request's threads and the Hub's
-    // connections bounded).  The Hub's files are anyone's: every string of them is checked before it is shown
+    // Each adapter (at most 32), read where it is: its config (at most 1 MiB, enough for large per-layer rank/alpha
+    // patterns) and its weights' header, into memory alone, kReadsAtOnce adapters at a time (a request's threads and
+    // the Hub's connections bounded).  The Hub's files are anyone's: every string of them is checked before it is shown
     // (modelfile::peft_config_ok, peft_header_ok).
     constexpr size_t kReadsAtOnce = 4;
     std::vector<hub::AdapterFolder> found = hub::adapter_folders(repo.id, repo.files);
@@ -812,7 +812,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     auto read = [&repo, &allow](const hub::AdapterFolder& a) {
       Read out;
       std::string text, header;
-      if (!hub::read_text(repo, *a.config, 64u << 10, &text, &out.why, allow) ||
+      if (!hub::read_text(repo, *a.config, 1u << 20, &text, &out.why, allow) ||
           !modelfile::peft_config_ok(text, &out.config, &out.why))
         return out;
       if (!a.weights) {
@@ -820,9 +820,9 @@ void add_manage_routes(httplib::Server& http, Server* s) {
                            : "no adapter_model.safetensors beside its adapter_config.json";
         return out;
       }
-      // its tensors as --lora reads them (names, dtypes, rank), from the file's header alone
+      // its tensors as --lora reads them (names, dtypes, per-module rank & scale), from the file's header alone
       if (hub::safetensors_header(repo, *a.weights, &header, &out.why, allow))
-        modelfile::peft_header_ok(header, out.config.rank, &out.why, &out.linears, &out.layers);
+        modelfile::peft_header_ok(header, out.config, &out.why, &out.linears, &out.layers);
       return out;
     };
     std::vector<Read> got(found.size());
@@ -836,9 +836,11 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     for (size_t i = 0; i < found.size(); ++i) {
       const hub::AdapterFolder& a = found[i];
       const modelfile::PeftConfig& c = got[i].config;
-      const bool ok = c.rank > 0;
+      const bool ok = c.rank > 0 || c.max_rank > 0;
+      const int display_rank = c.rank > 0 ? c.rank : c.max_rank;
+      const bool has_scale = ok && std::isfinite(c.scale) && c.scale != 0.0;
       adapters.push_back({{"folder", a.folder}, {"name", a.name + (name.revision == "main" ? "" : "@" + name.revision)},
-                          {"rank", ok ? ojson(c.rank) : ojson()}, {"scale", ok ? ojson(c.scale) : ojson()},
+                          {"rank", ok ? ojson(display_rank) : ojson()}, {"scale", has_scale ? ojson(c.scale) : ojson()},
                           {"base", str_or_null(c.base)}, {"targets", c.targets}, {"linears", got[i].linears},
                           {"layers", got[i].layers}, {"size", a.weights ? ojson(a.weights->size) : ojson()},
                           {"why", str_or_null(got[i].why)}});

@@ -2,11 +2,13 @@
 // The device elements a model's low-rank adapters (flyx_lora) take where a backend uploads them, as the models' trees
 // count them: not at their stored size, while the load holds them padded.
 //
-// As uploaded (backends/cuda/loader/bind.cpp block_adapters / moe_adapters): a block's rank padded to a multiple of 8
-// (padded_rank, which that loader pads by), the a's rows past the stored rank and the b's columns zeros; a linear of an
-// adapted block with no adapter of its own as zeros of its shape; each piece on 128 bf16 elements (256 bytes).
+// As uploaded (backends/cuda/loader/bind.cpp block_adapters / moe_adapters): each active linear's rank padded
+// individually to a multiple of 8 (padded_rank, which that loader pads by), the a's rows past its stored rank and the
+// b's columns zeros; linears with rank 0 are omitted (zero bytes); each non-empty piece on 128 bf16 elements
+// (256 bytes).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -17,8 +19,8 @@ namespace flyx::interfaces::adapter_sizing {
 
 constexpr uint64_t kElementBytes = 2;  // bf16
 
-// A rank as uploaded: the second GEMM's K is a multiple of 8.
-constexpr int padded_rank(int rank) { return (rank + 7) / 8 * 8; }
+// A rank as uploaded: the second GEMM's K is a multiple of 8 (0 stays 0).
+constexpr int padded_rank(int rank) { return rank > 0 ? (rank + 7) / 8 * 8 : 0; }
 
 // One piece's elements as carved: each piece starts on 256 bytes.
 constexpr uint64_t piece_elems(uint64_t elems) { return (elems + 127) / 128 * 128; }
@@ -31,42 +33,68 @@ inline uint64_t numel(const flyx_model_desc& d, int w) {
   return n;
 }
 
-// A block's adapted rank: its first adapted linear's (0: none on any).  A block whose linears' ranks differ is refused
-// by the backend at load; its size here is that first rank's.
-inline int block_rank(const flyx_lora* l, int n) {
+// Whether any of a block's `n` linears carries an adapter.
+inline bool has_adapters(const flyx_lora* l, int n) {
   for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0) return l[i].rank;
-  return 0;
+    if (l[i].rank > 0) return true;
+  return false;
 }
 
-// The elements of each piece of a target block's own adapters (n linears, the last one's input its own): the a's of the
-// n - 1 linears that read the block's input stacked, the last one's a, then each b.
+// Sum of padded ranks across a block's `n_in` input-side linears.
+inline int in_padded_rank(const flyx_lora* l, int n_in) {
+  int sum = 0;
+  for (int i = 0; i < n_in; ++i) sum += padded_rank(l[i].rank);
+  return sum;
+}
+
+// Padded rank of a block's output-side linear.
+inline int out_padded_rank(const flyx_lora& l) { return padded_rank(l.rank); }
+
+// Maximum padded rank across all `n` linears of a block.
+inline int max_padded_rank(const flyx_lora* l, int n) {
+  int mx = 0;
+  for (int i = 0; i < n; ++i) mx = std::max(mx, padded_rank(l[i].rank));
+  return mx;
+}
+
+// The elements of each non-empty piece of a target block's own adapters (n linears, the last one's input its own):
+// the active a's of the n - 1 linears that read the block's input stacked (omitted if all are rank 0), the last one's
+// a (omitted if rank 0), then each active b (omitted if rank 0).
 inline std::vector<uint64_t> linear_pieces(const flyx_model_desc& d, const flyx_lora* l, int n, const int* in,
                                            const int* out) {
-  const int stored = block_rank(l, n);
-  if (!stored) return {};
-  const uint64_t rank = uint64_t(padded_rank(stored)), more = rank - uint64_t(stored);
+  if (!has_adapters(l, n)) return {};
   auto part = [&](int i, bool a) -> uint64_t {
-    // None on this linear: rank 0 (a block built zeroed leaves a and b at 0, weight 0, which is no adapter's).
-    const int w = l[i].rank <= 0 ? -1 : a ? l[i].a : l[i].b;
-    if (w < 0 || !a) return rank * uint64_t(a ? in[i] : out[i]);
-    return numel(d, w) + more * uint64_t(in[i]);
+    if (l[i].rank <= 0) return 0;
+    const uint64_t stored = uint64_t(l[i].rank);
+    const uint64_t rank = uint64_t(padded_rank(l[i].rank)), more = rank - stored;
+    if (!a) return rank * uint64_t(out[i]);
+    return numel(d, l[i].a) + more * uint64_t(in[i]);
   };
-  std::vector<uint64_t> pieces(2);
-  for (int i = 0; i + 1 < n; ++i) pieces[0] += part(i, true);
-  pieces[1] = part(n - 1, true);
-  for (int i = 0; i < n; ++i) pieces.push_back(part(i, false));
+  std::vector<uint64_t> pieces;
+  uint64_t a_in = 0;
+  for (int i = 0; i + 1 < n; ++i) a_in += part(i, true);
+  if (a_in > 0) pieces.push_back(a_in);
+  if (const uint64_t a_out = part(n - 1, true); a_out > 0) pieces.push_back(a_out);
+  for (int i = 0; i < n; ++i)
+    if (const uint64_t b = part(i, false); b > 0) pieces.push_back(b);
   return pieces;
 }
 
-// ... of a sparse MoE's routed experts': gate's and up's a's stacked, down's a (each expert's rows widened), then
-// gate's, up's and down's b, widened with zero columns.
+// ... of a sparse MoE's routed experts': active gate/up a's stacked, down's a (each expert's rows widened), then
+// active gate's, up's and down's b, widened with zero columns; any rank-0 linear is omitted.
 inline std::vector<uint64_t> moe_pieces(const flyx_moe_block& b) {
-  const int stored = block_rank(b.lora, 3);
-  if (!stored) return {};
-  const uint64_t rank = uint64_t(padded_rank(stored));
+  const uint64_t rg = uint64_t(padded_rank(b.lora[0].rank));
+  const uint64_t ru = uint64_t(padded_rank(b.lora[1].rank));
+  const uint64_t rd = uint64_t(padded_rank(b.lora[2].rank));
+  if (rg == 0 && ru == 0 && rd == 0) return {};
   const uint64_t E = uint64_t(b.n_experts), I = uint64_t(b.inter), H = uint64_t(b.hidden);
-  return {2 * rank * H, E * rank * I, rank * E * I, rank * E * I, rank * H};
+  std::vector<uint64_t> pieces;
+  if (rg + ru > 0) pieces.push_back((rg + ru) * H);
+  if (rd > 0) pieces.push_back(E * rd * I);
+  if (rg > 0) pieces.push_back(E * I * rg);
+  if (ru > 0) pieces.push_back(E * I * ru);
+  if (rd > 0) pieces.push_back(H * rd);
+  return pieces;
 }
 
 // The elements of each piece a block's adapters are uploaded as (empty: the block has none).  A relative attention's

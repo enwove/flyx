@@ -64,6 +64,8 @@ struct LayerDims {
   int loop_bank_depth = 0;
   int loop_rank = 0;
   int lora_rank = 0;
+  int lora_in_floats = 0;
+  int lora_out_rank = 0;
   bool operator==(const LayerDims&) const = default;
 };
 

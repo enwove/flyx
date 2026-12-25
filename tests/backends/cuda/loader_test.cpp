@@ -45,6 +45,7 @@
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "backends/common/abi_checks.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
@@ -1973,19 +1974,125 @@ void post_norm_adapters() {
   a.hidden = a.hd = 64;
   a.nh = a.nkv = 1;
   a.kv = 0;
-  a.lora.rank = 8;
+  a.lora.rank[0] = a.lora.in_rank = a.lora.max_rank = 8;
   std::string why;
   require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
   a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
   require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
           "adapters on an attention block with a norm after o are refused");
-  a.lora.rank = 0;
+  a.lora = {};
   require(supported(&m, a, &why), "a norm after o without adapters");
   a.body_only = true;
   require(!supported(&m, a, &why) && why.find("an attention body (body_only)") != std::string::npos,
           "an attention body with a norm after o is refused");
   a.post_norm.w = nullptr;
   require(supported(&m, a, &why), "an attention body without a norm after o");
+}
+
+// Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
+// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears, output-only blocks, and
+// negative-rank refusal — all on the host without a GPU.
+void variable_rank_adapters_sizing() {
+  using flyx::interfaces::adapter_sizing::in_padded_rank;
+  using flyx::interfaces::adapter_sizing::max_padded_rank;
+  using flyx::interfaces::adapter_sizing::out_padded_rank;
+  using flyx::interfaces::op_sizing::lora_down_part_floats;
+
+  auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s}; };
+
+  // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
+  const flyx_lora attn_l[4] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
+  const Adapters attn_a = shape_adapters(attn_l, 4);
+  require(bool(attn_a) && attn_a.n_in == 3 && attn_a.in_rank == 24 && attn_a.out_rank == 16 && attn_a.max_rank == 16,
+          "shape_adapters(attn): in_rank=24, out_rank=16, max_rank=16");
+  require(attn_a.rank[0] == 8 && attn_a.rank[1] == 0 && attn_a.rank[2] == 16 && attn_a.rank[3] == 16 &&
+              attn_a.u_off[0] == 0 && attn_a.u_off[1] == 8 && attn_a.u_off[2] == 8 &&
+              attn_a.scale[0] == 2.f && attn_a.scale[2] == 0.5f && attn_a.scale[3] == 1.5f,
+          "shape_adapters(attn): per-linear padded rank, u_off across rank-0 k, and scales");
+  require(attn_a.in_rank == in_padded_rank(attn_l, 3) && attn_a.out_rank == out_padded_rank(attn_l[3]) &&
+              attn_a.max_rank == max_padded_rank(attn_l, 4),
+          "shape_adapters(attn) matches adapter_sizing");
+
+  // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
+  const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
+  const Adapters mlp_a = shape_adapters(mlp_l, 3);
+  require(bool(mlp_a) && mlp_a.n_in == 2 && mlp_a.in_rank == 0 && mlp_a.out_rank == 8 && mlp_a.max_rank == 8 &&
+              mlp_a.u_off[0] == 0 && mlp_a.u_off[1] == 0 && mlp_a.scale[2] == 3.f,
+          "shape_adapters(down-only mlp): in_rank=0, out_rank=8");
+
+  // RelAttn with q=0, gate=8, rel=16, k=0, v=24, o=8 -> u_off[0]=0 even when rank[0]==0, u_off[3]=24, u_off[4]=24.
+  const flyx_lora rel_l[6] = {mk(0, 0.f), mk(8, 1.f), mk(16, 0.5f), mk(0, 0.f), mk(24, 0.25f), mk(8, 2.f)};
+  const Adapters rel_a = shape_adapters(rel_l, 6);
+  require(rel_a.n_in == 5 && rel_a.in_rank == 48 && rel_a.out_rank == 8 && rel_a.max_rank == 24 &&
+              rel_a.u_off[0] == 0 && rel_a.u_off[1] == 0 && rel_a.u_off[2] == 8 && rel_a.u_off[3] == 24 &&
+              rel_a.u_off[4] == 24,
+          "shape_adapters(rel_attn): u_off tracks cumulative padded input rank across skipped linears");
+
+  // MoE with gate=0, up=5 (pad 8), down=16 (pad 16).
+  const flyx_lora moe_l[3] = {mk(0, 0.f), mk(5, 1.25f), mk(16, 0.75f)};
+  const Adapters moe_a = shape_adapters(moe_l, 3);
+  require(bool(moe_a) && moe_a.in_rank == 8 && moe_a.out_rank == 16 && moe_a.max_rank == 16 &&
+              moe_a.rank[0] == 0 && moe_a.rank[1] == 8 && moe_a.rank[2] == 16 && moe_a.u_off[1] == 0,
+          "shape_adapters(moe): gate-skipped up-only + down");
+
+  // Head adapter (n=1): n_in=0, in_rank=0, out_rank=8.
+  const flyx_lora head_l = mk(6, 2.f);
+  const Adapters head_a = shape_adapters(&head_l, 1);
+  require(bool(head_a) && head_a.n_in == 0 && head_a.in_rank == 0 && head_a.out_rank == 8 && head_a.max_rank == 8 &&
+              head_a.rank[0] == 8 && head_a.scale[0] == 2.f,
+          "shape_adapters(head): n=1 lands in out_rank");
+
+  // Negative rank rejected.
+  bool neg_threw = false;
+  try {
+    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f}, mk(0, 0.f)};
+    (void)shape_adapters(bad, 3);
+  } catch (const std::exception&) { neg_threw = true; }
+  require(neg_threw, "shape_adapters rejects negative rank");
+
+  // row_needs parity with adapter_sizing + op_sizing on heterogeneous blocks (down-only MLP + asymmetric MoE).
+  {
+    flyx_bmodel m;
+    m.hidden = 256;
+    MlpBlock mlp;
+    mlp.hidden = 256;
+    mlp.inter = 1024;
+    mlp.lora = mlp_a;  // in_rank=0, out_rank=8 over inter=1024
+    m.blocks = {mlp};
+    const RowNeeds n = row_needs(&m);
+    require(n.lora == 8 && n.lora_part == lora_down_part_floats(8, 1024, 1) && !n.lora_moe,
+            "row_needs(down-only mlp) sizes lora and lora_part from out_rank over inter");
+  }
+  {
+    flyx_bmodel m;
+    m.hidden = 256;
+    MoeBlock moe;
+    moe.hidden = 256;
+    moe.inter = 512;
+    moe.n_experts = 8;
+    moe.top_k = 2;
+    moe.lora = moe_a;  // in_rank=8 over hidden=256, out_rank=16 (moe_lora_down uses no lora_part)
+    m.blocks = {moe};
+    const RowNeeds n = row_needs(&m);
+    require(n.lora == 16 && n.lora_part == lora_down_part_floats(8, 256, 1) && n.lora_moe,
+            "row_needs(moe) uses max(in_rank,out_rank) for lora and in_rank over hidden for lora_part");
+  }
+  {
+    flyx_bmodel m;
+    m.hidden = 256;
+    RelAttnBlock rel;
+    rel.hidden = 256;
+    rel.nh = 4;
+    rel.nkv = 2;
+    rel.hd = 64;
+    rel.d_rel = 16;
+    rel.lora = rel_a;  // max(0+8+16, 0, 24)=24, out_rank=8
+    m.blocks = {rel};
+    const RowNeeds n = row_needs(&m);
+    const int want_part = std::max(lora_down_part_floats(24, 256, 1), lora_down_part_floats(8, 256, 1));
+    require(n.lora == 24 && n.lora_part == want_part,
+            "row_needs(rel_attn) sizes lora from max(q+gate+rel, k, v, o)");
+  }
 }
 
 // A classic MTP layer's steps run its attention and MLP blocks one way (q, k and v of its own at w_in's offsets, plain
@@ -4361,7 +4468,13 @@ void describe_decode_once_mlp(flyx_bmodel& m, int lora_rank = 0) {
   MlpBlock mlp;
   mlp.hidden = 5120;
   mlp.inter = 17408;
-  mlp.lora.rank = lora_rank;  // padded, as block_lora holds it
+  if (lora_rank > 0) {
+    mlp.lora.n_in = 2;
+    mlp.lora.rank[0] = mlp.lora.rank[1] = mlp.lora.rank[2] = lora_rank;  // padded, as block_lora holds it
+    mlp.lora.u_off[1] = lora_rank;
+    mlp.lora.in_rank = 2 * lora_rank;
+    mlp.lora.out_rank = mlp.lora.max_rank = lora_rank;
+  }
   mlp.w_gu.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 34816, true});
   mlp.w_down.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 5120, true});
   m.blocks = {mlp};
@@ -4447,7 +4560,7 @@ void pass_gather_layer_rule() {
   require(paged_pass_gather_layer(&m, f), "a paged layer of Q4_K experts: its prompt passes copy them");
   require(paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true),
           "a sequence reserves its ring, though no layout leaves its experts off the device");
-  f.lora.rank = 8;
+  f.lora.rank[0] = f.lora.in_rank = f.lora.max_rank = 8;
   require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
   require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
 }
@@ -7199,6 +7312,7 @@ int main(int argc, char** argv) {
     dsa_rules();
     sparse_attention_head_dim();
     post_norm_adapters();
+    variable_rank_adapters_sizing();
     mtp_layer_stages();
     drafters_beside_scaled_embedding();
     mtp_moe_beside_mlp_is_drafter();

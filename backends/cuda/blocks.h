@@ -53,17 +53,23 @@ struct LayerNormW {
   float eps = 0.f;
 };
 
-// A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA), y = W x + scale b (a x) on each of its
-// linears, one rank: the a's of the linears that read one input stacked as their W's are (attention: a_in [3 rank,
-// hidden] for q | k | v, a_out [rank, nh hd] for o; MLP: a_in [2 rank, hidden] for gate | up, a_out [rank, inter] for
-// down), then each linear's b (attention q, k, v, o; MLP gate, up, down).  rank 0: none.  A relative attention's,
-// a sparse MoE's and the head's (ABI 92) as their blocks below say.
+// A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA, or PEFT --lora with optional per-linear
+// rank_pattern / alpha_pattern), y = W x + scale_i b_i (a_i x) on each adapted linear: each active linear's rank
+// padded individually to a multiple of 8 (rank[i] == 0: none on linear i, omitted from upload); the active a's of the
+// n_in input-side linears stacked in a_in (column offset u_off[i], total in_rank), the output-side linear's a in a_out
+// (out_rank), and each active linear's b in b[i].  max_rank == 0: none.  A relative attention's, a sparse MoE's and
+// the head's (ABI 92) as their blocks below say.
 struct Adapters {
-  int rank = 0;
-  float scale = 1.f;
+  int n_in = 0;               // input-side linears stacked in a_in (0 for head, 2 mlp/moe, 3 attn, 4 gdn, 5 rel_attn)
+  int rank[6] = {};           // per-linear padded rank (multiple of 8; 0: none on this linear)
+  float scale[6] = {};        // per-linear float32 scale
+  int u_off[6] = {};          // column offset in a_in / u for input-side linears (0 for output-side)
+  int in_rank = 0;            // sum of rank[0 .. n_in - 1]
+  int out_rank = 0;           // rank[n_in] (output-side linear, or linear 0 for head)
+  int max_rank = 0;           // max(rank[0 .. n_in])
   bf16 *a_in = nullptr, *a_out = nullptr;
-  bf16* b[6] = {};  // each linear's b: q, k, v, o; gate, up, down; a GDN's qkv, z, b, a, out; RelAttnBlock's
-  explicit operator bool() const { return rank > 0; }
+  bf16* b[6] = {};  // each linear's b (nullptr when rank[i] == 0): q, k, v, o; gate, up, down; GDN; RelAttn
+  explicit operator bool() const { return max_rank > 0; }
 };
 
 // ---- state: what a sequence keeps ---------------------------------------------------------
@@ -531,9 +537,10 @@ struct RelAttnBlock {
   constexpr size_t res_query_bytes() const { return size_t(res_queries()) * size_t(hidden) * sizeof(float); }
   LoopWeights loop_ctrl[3];
   int kv = -1, sconv = -1;
-  // Its own adapters (ABI 92): a_in the a's of q, gate and rel (which read the q input), then k's and v's (each its
-  // own input) [5 rank, hidden], a_out o's [rank, nh hd]; b q, gate, rel, k, v, o (kRelLora's order).  Its
-  // projections run unfused, its sublayer boundaries fused (rel_attn_layer).
+  // Its own adapters (ABI 92): a_in stacks the active a's of q, gate and rel (which read the q input), then k's and
+  // v's (each its own input) [in_rank, hidden] with offsets u_off[i]; a_out o's [out_rank, nh hd]; b q, gate, rel, k,
+  // v, o (kRelLora's order, nullptr where rank[i] == 0).  Its projections run unfused, its sublayer boundaries fused
+  // (rel_attn_layer).
   Adapters lora;
 };
 // RelAttnBlock::lora's linears in the order its a's and b's are uploaded.
@@ -608,11 +615,11 @@ struct MoeBlock {
   int mlp = -1;
   Norm post_norm, out_norm;
   const float* out_scale = nullptr;
-  // Its routed experts' adapters (ABI 92): a_in gate's and up's a's, which every expert shares [2 rank, hidden];
-  // a_out down's, an expert's own [E, rank, inter]; b gate's and up's an expert's own [E, inter, rank], down's shared
-  // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run
-  // unfused (its sublayer boundaries fused: moe_layer) and on the GPU (resident or read from their mapped pages), never
-  // on the CPU.
+  // Its routed experts' adapters (ABI 92): a_in stacks active gate's and up's a's, which every expert shares
+  // [in_rank, hidden]; a_out down's, an expert's own [E, out_rank, inter]; b gate's and up's an expert's own
+  // [E, inter, rank[i]], down's shared [hidden, out_rank] (nullptr where rank[i] == 0); experts in their logical order
+  // (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run unfused (its sublayer boundaries fused:
+  // moe_layer) and on the GPU (resident or read from their mapped pages), never on the CPU.
   Adapters lora;
   // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
   // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).

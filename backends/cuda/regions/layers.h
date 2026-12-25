@@ -402,7 +402,7 @@ void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, 
 // A block's norm and in-projection with its adapters' first product beside it (lora_begin), the norm's float32 rows
 // (rv.b.h, beside a fused producer's staged ones) theirs.
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
-                          const Adapters& l, int linears, int ldu);
+                          const Adapters& l, int ldu);
 // The same in two steps around the linear's own GEMM: lora_begin before it (a round's u = a x, its float32 rows on the
 // launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u; the join, then
 // y += b u); x, ldx and K the same to both.
