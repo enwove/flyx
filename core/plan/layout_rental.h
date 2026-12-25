@@ -79,14 +79,16 @@ class DecodeConcurrency {
 // that keep nearly all their drafts, which a layout that keeps more of the target on the device runs faster than one
 // that holds the drafter's weights; a chat's drafted rounds keep a few drafts each, which the held drafter's layout
 // runs faster.
+// `ms`: the wall time the rounds took, where a generation decoded them alone in one layout (0: not timed).
 struct DecodedMix {
-  double tokens = 0.0, lookup_tokens = 0.0, round_tokens = 0.0;
+  double tokens = 0.0, lookup_tokens = 0.0, round_tokens = 0.0, ms = 0.0;
   std::vector<double> lookup_rounds, rounds;
 
   void add(const DecodedMix& o) {
     tokens += o.tokens;
     lookup_tokens += o.lookup_tokens;
     round_tokens += o.round_tokens;
+    ms += o.ms;
     const auto add_counts = [](std::vector<double>& to, const std::vector<double>& from) {
       if (to.size() < from.size()) to.resize(from.size(), 0.0);
       for (size_t k = 0; k < from.size(); ++k) to[k] += from[k];
@@ -96,21 +98,50 @@ struct DecodedMix {
   }
 };
 
-// The tokens a millisecond a layout decodes `mix` at: its rounds at the layout's prices of them (`round_ms` by round
-// plan, `lookup_ms` by lookup width), the tokens no round gave (a reply's first, its prompt's) at `chain` tokens a
-// millisecond (the layout's best round of a drafter's chain or plain decoding).  Prices of `sessions` sessions' rounds
-// together (a round of each) price each session's at their share.  No tokens: `chain` alone.
-inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
-                         const std::vector<double>& lookup_ms, int sessions) {
-  if (chain <= 0.0) return 0.0;
-  if (mix.tokens <= 0.0) return chain;
+// What `mix`'s rounds cost at a layout's prices of them (`round_ms` by round plan, `lookup_ms` by lookup width): prices
+// of `sessions` sessions' rounds together (a round of each) price each session's at their share.
+inline double rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms,
+                        const std::vector<double>& lookup_ms, int sessions) {
   const double share = 1.0 / double(std::max(sessions, 1));
   double ms = 0.0;
   for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
     ms += mix.lookup_rounds[k] * lookup_ms[k] * share;
   for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i] * share;
-  ms += std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
+  return ms;
+}
+
+// The tokens a millisecond a layout decodes `mix` at: its rounds at the layout's prices (rounds_ms), the tokens no
+// round gave (a reply's first, its prompt's) at `chain` tokens a millisecond (the layout's best round of a drafter's
+// chain or plain decoding).  No tokens: `chain` alone.
+inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
+                         const std::vector<double>& lookup_ms, int sessions) {
+  if (!(chain > 0.0)) return 0.0;
+  if (mix.tokens <= 0.0) return chain;
+  const double ms = rounds_ms(mix, round_ms, lookup_ms, sessions) +
+                    std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
+
+// What the replies decoded in a layout took against what its prices say their rounds cost: the factor its prices are
+// off by, 1 until a reply decoded there alone.  Prices are the planner's model of a round; they miss what it does not
+// see, and what they miss differs by layout: the rounds the chooser's clock leaves untimed (a reply's first ones, those
+// beside the scheduler's work), the host's other work beside rounds that run their MLPs on its CPU, the context a
+// reply decodes at.  Each layout is weighed at its prices by its factor: one whose replies took longer than its prices
+// say is rated at what they took.
+class LayoutTimes {
+ public:
+  // Rounds that took `took_ms` and cost `priced_ms` at the layout's prices (either not above 0: not timed).
+  void note(double took_ms, double priced_ms) {
+    if (!(took_ms > 0.0) || !(priced_ms > 0.0)) return;
+    took_ms_ += took_ms;
+    priced_ms_ += priced_ms;
+  }
+  double factor() const { return priced_ms_ > 0.0 ? took_ms_ / priced_ms_ : 1.0; }
+  // A rate at the layout's prices, at what its rounds took.
+  double rate(double priced_rate) const { return priced_rate / factor(); }
+
+ private:
+  double took_ms_ = 0.0, priced_ms_ = 0.0;
+};
 
 }  // namespace flyx::plan

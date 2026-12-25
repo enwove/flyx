@@ -140,7 +140,11 @@ other generation running (`Generation::ensure_decode_home`: a request's start, o
 ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
 against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
 (`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
-and forgets the loss when the current layout leads again. Like renting skis before buying: weighed after every token,
+and forgets the loss when the current layout leads again. Each layout is rated at its prices scaled by what the replies
+decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation began or
+ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too): the prices miss what the
+planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other work), so a layout priced
+faster whose replies take longer is rated at what they took. Like renting skis before buying: weighed after every token,
 this would spend at most twice what the better of never moving and moving at once would have spent, however long the
 other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
 so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round

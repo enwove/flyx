@@ -19,7 +19,12 @@
 //     a chat whose drafts keep a few, can each lead in another layout;
 //   * every token from a round: the chain prices none;
 //   * prices of sessions decoding together: each session's round its share of the launch;
-//   * rounds and lookup widths past the prices add no time; mixes add.
+//   * rounds and lookup widths past the prices add no time; mixes add, their timed wall time too.
+//   plan::LayoutTimes, what a layout's replies took against its prices:
+//   * nothing timed: the factor 1, rates as priced; an untimed note changes nothing;
+//   * the factor is all the replies' time over all their rounds' prices (plan::rounds_ms);
+//   * a layout priced faster whose replies took longer than priced is rated below one whose replies kept to its
+//     prices, and decoding stays there.
 #include <cmath>
 #include <string>
 #include <vector>
@@ -30,7 +35,9 @@
 using flyx::plan::DecodeConcurrency;
 using flyx::plan::DecodedMix;
 using flyx::plan::LayoutRental;
+using flyx::plan::LayoutTimes;
 using flyx::plan::mixed_rate;
+using flyx::plan::rounds_ms;
 using flyx::test::check;
 
 namespace {
@@ -161,10 +168,48 @@ void mix_prices_its_rounds_at_each_layout() {
   wider.rounds.push_back(5.0);
   check(mixed_rate(wider, held_chain, held_rounds, held_lookup, 1) == held, "rounds past the prices: no time added");
   DecodedMix more = chat;
+  chat.ms = 18496.0;
   more.add(summary);
-  check(more.tokens == 2163.0 && more.lookup_tokens == 849.0 && more.lookup_rounds[1] == 56.0 &&
-            more.round_tokens == 1298.0 && more.rounds[1] == 267.0,
-        "mixes add");
+  more.add(chat);
+  check(more.tokens == 3199.0 && more.lookup_tokens == 849.0 && more.lookup_rounds[1] == 56.0 &&
+            more.round_tokens == 2326.0 && more.rounds[1] == 517.0 && more.ms == 18496.0,
+        "mixes add, their timed wall time too");
+}
+
+void times_weigh_each_layout_at_what_its_replies_took() {
+  // The same layouts' prices (mix_prices_its_rounds_at_each_layout), and a summary as each decoded it alone: 2 rounds
+  // of 15 drafts and 7 lookup rounds of 15, 128 tokens, in 730 ms with the drafter's weights held and in 796 ms with
+  // them in host memory, where its first rounds ran beside the host's other work while 5 MLPs ran on its CPU.
+  const std::vector<double> held_rounds = {73.2, 89.1}, read_rounds = {41.3, 173.4};
+  const std::vector<double> held_lookup = {86.9, 87.1}, read_lookup = {48.6, 50.1};
+  const double held_chain = 0.044, read_chain = 1.0 / 41.3;
+  DecodedMix reply;
+  reply.tokens = 128.0;
+  reply.lookup_tokens = 98.0;
+  reply.lookup_rounds = {0.0, 7.0};
+  reply.round_tokens = 29.0;
+  reply.rounds = {0.0, 2.0};
+  const double held_priced = rounds_ms(reply, held_rounds, held_lookup, 1);
+  const double read_priced = rounds_ms(reply, read_rounds, read_lookup, 1);
+  check(std::abs(held_priced - (7.0 * 87.1 + 2.0 * 89.1)) < 1e-9 &&
+            std::abs(read_priced - (7.0 * 50.1 + 2.0 * 173.4)) < 1e-9,
+        "a mix's rounds at the layout's prices of them");
+  LayoutTimes held, read;
+  check(held.factor() == 1.0 && held.rate(0.16) == 0.16, "nothing timed: the rate as priced");
+  held.note(0.0, held_priced);
+  held.note(730.0, 0.0);
+  check(held.factor() == 1.0, "an untimed note changes nothing");
+  held.note(730.0, held_priced);
+  read.note(796.0, read_priced);
+  held.note(1460.0, 2.0 * held_priced);
+  check(std::abs(held.factor() - 2190.0 / (3.0 * held_priced)) < 1e-12, "the replies' time over their rounds' prices");
+  const double held_rate = mixed_rate(reply, held_chain, held_rounds, held_lookup, 1);
+  const double read_rate = mixed_rate(reply, read_chain, read_rounds, read_lookup, 1);
+  check(read_rate > held_rate && read.rate(read_rate) < held.rate(held_rate),
+        "priced faster, timed slower: the layout whose replies kept to its prices leads");
+  LayoutRental r;
+  check(!r.leave(128.0, held.rate(held_rate), read.rate(read_rate), 122.6, 112.0) && r.lost_ms() == 0.0,
+        "decoding stays where the replies were faster");
 }
 
 }  // namespace
@@ -179,5 +224,6 @@ int main() {
   concurrency_alone_and_none();
   concurrency_weighs_time_and_skips_idle();
   mix_prices_its_rounds_at_each_layout();
+  times_weigh_each_layout_at_what_its_replies_took();
   return flyx::test::finish("layout_rental_test");
 }

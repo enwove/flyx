@@ -339,7 +339,8 @@ class Engine {
   void generation_began() const { note_generation(+1); }
   void generation_ended() const { note_generation(-1); }
   int generations() const { return generations_.load(); }
-  // A generation decoded `mix`: what weigh_decode_layouts weighs the layouts by.  Any thread.
+  // A generation decoded `mix`: what weigh_decode_layouts weighs the layouts by, and where it decoded alone in one
+  // layout (mix.ms), what its rounds took there.  Any thread.
   void note_decoded(const plan::DecodedMix& mix) const;
   // The tokens a generation of this load decodes on average (note_decoded's); 0 before the first ends.
   double tokens_per_generation() const;
@@ -348,11 +349,12 @@ class Engine {
   void note_decoding(double now_ms, int decoding);
   // The decode layouts decoding moves between, weighed at a session's decode home with no other generation running
   // (Generation::ensure_decode_home) on what was decoded since the engine last weighed them (note_decoded: its tokens
-  // and the rounds that gave them, priced at each layout's prices of those rounds; layout_rate); `request` builds the planner's request
-  // of that decode home (its position, its session's binding, the runtime state), called only where there is something
-  // to weigh; `budget` the tokens that generation may still decode.  Each choice is a rental (plan::LayoutRental):
-  // decoding moves to the other layout once what it lost against it, with what the generation would lose there
-  // (tokens_per_generation within `budget`), reaches what the move costs, the rounds then priced as that layout's.
+  // and the rounds that gave them, priced at each layout's prices of those rounds; layout_rate); `request` builds the
+  // planner's request of that decode home (its position, its session's binding, the runtime state), called only where
+  // there is something to weigh; `budget` the tokens that generation may still decode.  Each choice is a rental
+  // (plan::LayoutRental): decoding moves to the other layout once what it lost against it, with what the generation
+  // would lose there (tokens_per_generation within `budget`), reaches what the move costs, the rounds then priced as
+  // that layout's.
   //  - The sessions every decode layout is solved and priced for (RuntimeStateSnapshot::decode_sessions): one from the
   //    load, a lone user's; the sessions that decoded together since the last weighing (plan::DecodeConcurrency) where
   //    the layout solved for them leads the current one, both priced for that many sessions (price_layout_rounds).
@@ -362,7 +364,8 @@ class Engine {
   //    draft (0).  The load prices both layouts' rounds and the move from each to the other, decodes in the one whose
   //    best round gives more tokens a millisecond by the acceptance a session starts from
   //    (SpecController::layout_tokens), and keeps both layouts' weights reachable (a host copy of each weight either
-  //    leaves off the device).
+  //    leaves off the device).  Each is weighed at its prices scaled by what the replies decoded in it alone took
+  //    against them (plan::LayoutTimes).
   // True: a layout changed.
   bool weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move of the drafters' or
@@ -668,7 +671,8 @@ class Engine {
   // layout moved.
   bool weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
                              double ahead);
-  bool weigh_draft_layout(const plan::DecodedMix& mix, double ahead);
+  // `timed`: of `mix`, what generations decoded alone in the current layout, and the time its rounds took.
+  bool weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead);
   // The drafts a decode layout's round verifies on average (WorkBatch::round_width), what it is solved for: the
   // drafters' rounds' where it holds their weights, none where it leaves them in host memory (draft_share 0), read by
   // the rounds that draft alone, which run where the acceptance pays for that read: plain decoding's layout.
@@ -823,12 +827,14 @@ class Engine {
   // for, decode_sessions_, who share a launch where its rounds do) and its move to the other (plan::layout_move_ms),
   // [0] in host memory and [1] held, what the load's decode solve took (a move solves the other layout), and the
   // rental between them.  The layout the load did not enter keeps the plan it was solved as until the one entered is
-  // published, which prices it again beside that one and drops it (seed_unified_round_costs).
+  // published, which prices it again beside that one and drops it (seed_unified_round_costs).  Each keeps what the
+  // replies decoded in it took against its prices (`times`), from its solve on.
   struct DraftLayout {
     LayoutRoundPrices prices, together;
     int sessions = 1;
     double move_ms = 0.0;
     plan::UnifiedPlan plan;  // (the layout not entered's, until it is priced)
+    plan::LayoutTimes times;
   };
   // `d`'s prices of decode layout `plan` (DraftLayout): `one` where a session's round is priced already.
   void price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan, const interfaces::ResourceManifest& manifest,
@@ -862,6 +868,7 @@ class Engine {
   plan::LayoutRental sessions_rental_;
   mutable std::mutex decoded_mu_;
   mutable plan::DecodedMix decoded_;  // what the generations decoded since weigh_decode_layouts last weighed
+  mutable plan::DecodedMix timed_;    // of that, what generations decoded alone in one layout (DecodedMix::ms)
   mutable double generation_tokens_ = 0.0;  // the tokens the load's generations decoded, and how many generations
   mutable int generations_decoded_ = 0;
   std::atomic<uint64_t> round_prices_epoch_{0};

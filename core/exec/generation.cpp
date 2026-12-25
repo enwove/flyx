@@ -1089,6 +1089,9 @@ bool Generation::finish_prefill() {
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
+  decode_alone_ = e_->generations() == 1;
+  decode_generation_epoch_ = e_->generation_epoch();
+  decode_prices_epoch_ = e_->round_prices_epoch();
 
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
@@ -1486,6 +1489,11 @@ bool Generation::finish_up() {
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;
   u.decode_ms = os::now_ms() - decoding_ms_;
+  // The rounds' wall time where this generation decoded them alone (no other began or ended meanwhile) in the layout it
+  // began them in: what they took there, all of them, the clock's untimed rounds too.
+  if (decode_alone_ && u.rounds > 0 && e_->generation_epoch() == decode_generation_epoch_ &&
+      e_->round_prices_epoch() == decode_prices_epoch_)
+    decoded_.ms = u.decode_ms;
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
   if (unified_active_ && result_.usage.rounds > 0) {

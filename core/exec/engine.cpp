@@ -261,7 +261,7 @@ void Engine::close_model() {
   }
   {
     std::lock_guard<std::mutex> lock(decoded_mu_);
-    decoded_ = {};
+    decoded_ = timed_ = {};
     generation_tokens_ = 0.0;
     generations_decoded_ = 0;
   }
@@ -828,6 +828,7 @@ double Engine::draft_layout_rate(const DraftLayout& d, const plan::DecodedMix& m
 void Engine::note_decoded(const plan::DecodedMix& mix) const {
   std::lock_guard<std::mutex> lock(decoded_mu_);
   decoded_.add(mix);
+  if (mix.ms > 0.0) timed_.add(mix);
   generation_tokens_ += mix.tokens;
   ++generations_decoded_;
 }
@@ -843,10 +844,11 @@ void Engine::note_decoding(double now_ms, int decoding) {
 }
 
 bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget) {
-  plan::DecodedMix mix;
+  plan::DecodedMix mix, timed;
   {
     std::lock_guard<std::mutex> lock(decoded_mu_);
     std::swap(mix, decoded_);
+    std::swap(timed, timed_);
   }
   if (mix.tokens <= 0.0) return false;  // nothing decoded since the last weighing
   const double ahead = std::min(tokens_per_generation(), double(std::max(budget, 0)));
@@ -862,7 +864,7 @@ bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& requ
   } else {
     sessions_rental_.forget();  // the current layout is the one for them
   }
-  return weigh_draft_layout(mix, ahead);
+  return weigh_draft_layout(mix, timed, ahead);
 }
 
 bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
@@ -902,18 +904,23 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
   return true;
 }
 
-bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, double ahead) {
+bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead) {
   if (!draft_layouts_apart_) return false;
   const int here = draft_share_ > 0.0 ? 1 : 0, there = 1 - here;
-  const double rate = draft_layout_rate(draft_layouts_[here], mix);
-  const double other = draft_layout_rate(draft_layouts_[there], mix);
-  const double move_ms = draft_layouts_[here].move_ms + layout_solve_ms_;
+  DraftLayout& in = draft_layouts_[here];
+  const DraftLayout& out = draft_layouts_[there];
+  // A generation timed decoded alone: its rounds at a session's prices of them.
+  in.times.note(timed.ms, plan::rounds_ms(timed, in.prices.ms, in.prices.lookup_ms, 1));
+  const double rate = in.times.rate(draft_layout_rate(in, mix));
+  const double other = out.times.rate(draft_layout_rate(out, mix));
+  const double move_ms = in.move_ms + layout_solve_ms_;
   const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
-    log::info("flyx: drafter weights %s (%.1f tokens/s), else %s (%.1f tokens/s): lost %.1f of a %.1f ms move, %.0f "
-              "tokens ahead%s",
-              here ? "held" : "in host memory", 1000.0 * rate, here ? "in host memory" : "held", 1000.0 * other,
-              move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead, move ? ": moving" : "");
+    log::info("flyx: drafter weights %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
+              "of a %.1f ms move, %.0f tokens ahead%s",
+              here ? "held" : "in host memory", 1000.0 * rate, in.times.factor(), here ? "in host memory" : "held",
+              1000.0 * other, out.times.factor(), move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
+              move ? ": moving" : "");
   if (!move) return false;
   draft_share_ = double(there);
   install_round_prices(draft_layouts_[there].prices);
@@ -2925,6 +2932,7 @@ plan::UnifiedPlan Engine::choose_draft_layouts(const plan::PlanRequest& request,
                                                plan::UnifiedPlan* decode, const std::vector<int>* cache_layers) {
   draft_layouts_apart_ = false;
   draft_layouts_[0].plan = draft_layouts_[1].plan = {};
+  draft_layouts_[0].times = draft_layouts_[1].times = {};  // solved anew: what replies took in the last ones tells none
   if (!decode->ok || !has_drafter()) return {};
   const int here = request.work.draft_share > 0.0 ? 1 : 0;
   plan::PlanRequest there = request;
