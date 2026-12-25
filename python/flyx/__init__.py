@@ -22,13 +22,15 @@ import threading
 
 __all__ = [
     "Engine", "Session", "Usage", "FlyxError",
+    "FLYX_MAX_TOP_LOGPROBS",
     "FLYX_EVENT_TEXT", "FLYX_EVENT_DONE", "FLYX_EVENT_REASONING", "FLYX_EVENT_TOOL_CALL",
     "FLYX_FINISH_STOP", "FLYX_FINISH_LENGTH", "FLYX_FINISH_CANCEL", "FLYX_FINISH_ERROR",
 ]
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 7
+_API_VERSION = 8
+FLYX_MAX_TOP_LOGPROBS = 20
 
 FLYX_EVENT_TEXT = 1
 FLYX_EVENT_DONE = 2
@@ -77,7 +79,14 @@ class _Req(C.Structure):
                 ("stop", C.POINTER(C.c_char_p)), ("n_stop", C.c_int32), ("messages_json", C.c_char_p),
                 ("tools_json", C.c_char_p), ("split_output", C.c_int32), ("tool_choice_json", C.c_char_p),
                 ("response_format_json", C.c_char_p), ("single_tool_call", C.c_int32),
-                ("presence_penalty", C.c_float), ("frequency_penalty", C.c_float)]
+                ("presence_penalty", C.c_float), ("frequency_penalty", C.c_float),
+                ("logprobs", C.c_int32), ("top_logprobs", C.c_int32)]
+
+
+class _TokenLogprob(C.Structure):
+    _fields_ = [("logprob", C.c_float), ("n_top", C.c_int32),
+                ("top_ids", C.c_int32 * FLYX_MAX_TOP_LOGPROBS),
+                ("top_logprobs", C.c_float * FLYX_MAX_TOP_LOGPROBS)]
 
 
 class Usage(C.Structure):
@@ -90,7 +99,20 @@ class Usage(C.Structure):
 class _Event(C.Structure):
     # Keep the pointer until text_len bytes are read. c_char_p converts it to NUL-terminated bytes on access.
     _fields_ = [("kind", C.c_int32), ("text", C.c_void_p), ("text_len", C.c_size_t),
-                ("tokens", C.POINTER(C.c_int32)), ("n_tokens", C.c_int32), ("usage", C.POINTER(Usage))]
+                ("tokens", C.POINTER(C.c_int32)), ("n_tokens", C.c_int32), ("usage", C.POINTER(Usage)),
+                ("logprobs", C.POINTER(_TokenLogprob))]
+
+
+class _ScoreReq(C.Structure):
+    _fields_ = [("continuation", C.c_char_p), ("continuation_tokens", C.POINTER(C.c_int32)),
+                ("n_continuation_tokens", C.c_int32), ("top_logprobs", C.c_int32),
+                ("no_prefix_reuse", C.c_int32)]
+
+
+class _ScoreResult(C.Structure):
+    _fields_ = [("n_tokens", C.c_int32), ("prompt_tokens", C.c_int32), ("reused_tokens", C.c_int32),
+                ("sum_logprob", C.c_double), ("mean_logprob", C.c_double),
+                ("token_ids", C.POINTER(C.c_int32)), ("logprobs", C.POINTER(_TokenLogprob))]
 
 
 class _CaptureHook(C.Structure):
@@ -171,6 +193,11 @@ def _load_lib(path: str):
                                              C.POINTER(C.POINTER(_CaptureResult)), C.POINTER(Usage), C.POINTER(_Err)]
     lib.flyx_capture_result_free.restype = None
     lib.flyx_capture_result_free.argtypes = [C.POINTER(_CaptureResult)]
+    lib.flyx_score.restype = C.c_int
+    lib.flyx_score.argtypes = [C.c_void_p, C.POINTER(_Req), C.POINTER(_ScoreReq),
+                               C.POINTER(C.POINTER(_ScoreResult)), C.POINTER(Usage), C.POINTER(_Err)]
+    lib.flyx_score_result_free.restype = None
+    lib.flyx_score_result_free.argtypes = [C.POINTER(_ScoreResult)]
     return lib
 
 
@@ -468,6 +495,81 @@ class Session:
             messages, max_new_tokens, enable_thinking, temperature, top_p, top_k, seed, stop,
             presence_penalty, frequency_penalty)
         return self._run(req, on_text)[1]
+
+    def score(self, *, tokens=None, text=None, messages=None, continuation=None, continuation_tokens=None,
+              top_logprobs=0, no_prefix_reuse=False, enable_thinking=True) -> dict:
+        """Teacher-force a continuation after a prompt and return per-token logprobs."""
+        n_prompt = int(tokens is not None) + int(text is not None) + int(messages is not None)
+        if n_prompt != 1:
+            raise ValueError("pass exactly one of tokens, text, or messages")
+        if (continuation is None) == (continuation_tokens is None):
+            raise ValueError("pass exactly one of continuation or continuation_tokens")
+        req, keep = _Req(), []
+        if tokens is not None:
+            if isinstance(tokens, (str, bytes)) or hasattr(tokens, "keys"):
+                raise TypeError("tokens must be a sequence of token ids (got %s)" % type(tokens).__name__)
+            tlist = [int(t) for t in tokens]
+            arr = (C.c_int32 * len(tlist))(*tlist)
+            keep.append(arr)
+            req.tokens, req.n_tokens = arr, len(tlist)
+        elif text is not None:
+            raw = text.encode()
+            keep.append(raw)
+            req.text = raw
+        else:
+            mj = json.dumps(messages, ensure_ascii=False).encode()
+            keep.append(mj)
+            req.messages_json = mj
+            req.enable_thinking = int(enable_thinking)
+        sreq = _ScoreReq()
+        sreq.top_logprobs = int(top_logprobs)
+        sreq.no_prefix_reuse = int(no_prefix_reuse)
+        if continuation is not None:
+            craw = continuation.encode()
+            keep.append(craw)
+            sreq.continuation = craw
+        else:
+            if isinstance(continuation_tokens, (str, bytes)) or hasattr(continuation_tokens, "keys"):
+                raise TypeError(
+                    "continuation_tokens must be a sequence of token ids (got %s)" % type(continuation_tokens).__name__)
+            clist = [int(t) for t in continuation_tokens]
+            carr = (C.c_int32 * len(clist))(*clist)
+            keep.append(carr)
+            sreq.continuation_tokens, sreq.n_continuation_tokens = carr, len(clist)
+        out_ptr = C.POINTER(_ScoreResult)()
+        err = _Err()
+        with self._lock:
+            handle = self._open_handle()
+            if self._running:
+                raise FlyxError("session already has a generation in progress")
+            self._running = True
+        try:
+            rc = self._e._lib.flyx_score(
+                handle, C.byref(req), C.byref(sreq), C.byref(out_ptr), C.byref(self.usage), C.byref(err))
+        finally:
+            with self._lock:
+                self._running = False
+                if self._h is None:
+                    self._e._lib.flyx_session_free(handle)
+        if rc != 0:
+            raise FlyxError(err.message.decode(errors="replace"))
+        try:
+            r = out_ptr.contents
+            tok_out = []
+            for i in range(r.n_tokens):
+                lp = r.logprobs[i]
+                top = [{"id": int(lp.top_ids[k]), "logprob": float(lp.top_logprobs[k])} for k in range(lp.n_top)]
+                tok_out.append({"id": int(r.token_ids[i]), "logprob": float(lp.logprob), "top_logprobs": top})
+            return {
+                "prompt_tokens": int(r.prompt_tokens),
+                "reused_tokens": int(r.reused_tokens),
+                "n_tokens": int(r.n_tokens),
+                "sum_logprob": float(r.sum_logprob),
+                "mean_logprob": float(r.mean_logprob),
+                "tokens": tok_out,
+            }
+        finally:
+            self._e._lib.flyx_score_result_free(out_ptr)
 
     def cancel(self):
         with self._lock:

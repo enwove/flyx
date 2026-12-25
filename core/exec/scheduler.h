@@ -64,6 +64,8 @@ struct JobEvent {
   // kError because the server stopped serving (the model unloaded or switched, a shutdown) or the request waited in
   // the queue past its limit: one to send again, neither the request's fault nor a failure of the server.
   bool unavailable = false;
+  // Per-token logprobs belonging to this kContent event (empty when logprobs disabled).
+  std::vector<TokenLogprobEntry> logprobs;
 };
 
 class Scheduler;
@@ -160,6 +162,8 @@ class Scheduler {
   int count_text_tokens(const std::string& text) const { return static_cast<int>(tok_.encode(text).size()); }
   // The immutable target header used for HTTP tokenization, also available while idle-unloaded.
   const nlohmann::json& model_header() const { return file_.header(); }
+  // Immutable tokenizer (valid even while idle-unloaded), used by HTTP handlers to decode token bytes for logprobs.
+  const Tokenizer& tokenizer() const { return tok_; }
   // The chat template's output language ("none" when the file has no usable template).
   const char* chat_format() const { return chat_.format(); }
   // The loaded engine, or nullptr while unloaded.  For start-up reports only:
@@ -232,7 +236,7 @@ class Scheduler {
   void failed(Running& r, JobEvent ev);
   void failed(Running& r, const std::string& msg) { failed(r, JobEvent{JobEvent::kError, msg, {}, {}, 0}); }
   // A reply's pieces as the job's events.
-  static void forward(Job& job, std::vector<OutputEvent> events);
+  static void forward(Job& job, std::vector<OutputEvent> events, ContentLogprobAligner* aligner = nullptr);
   void cancel(Job* job);
   void cancel_all_locked(bool closing = false);  // mu_ held: marks all queued and running jobs cancelled and cancels running sessions
   bool load(std::string* err);  // scheduler thread (or the constructor)

@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 144u
+#define FLYX_BACKEND_ABI_VERSION 145u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1130,6 +1130,11 @@ typedef struct {
   /* Optional calibration of a drafted tree's edges: read during launch() of a round whose plan's DRAFT
    * node has arg1 = FLYX_DRAFT_TREE (copied); NULL: the identity. */
   const flyx_tree_calibration* tree_calibration;
+  /* Per-token log-probabilities (ABI 145): want_logprobs != 0 computes exact log_softmax of each emitted
+   * token (plus top_logprobs in 0..FLYX_MAX_TOP_LOGPROBS) without altering token choice; read back via
+   * flyx_backend_api::read_logprobs. Zero-initialized = OFF (zero overhead). */
+  int32_t want_logprobs;
+  int32_t top_logprobs;
 } flyx_gen_params;
 
 typedef struct {
@@ -1568,9 +1573,16 @@ typedef struct {
   int32_t n_positions;
 } flyx_activation_capture;
 
+/* Teacher-forcing per-row scoring descriptor for prefill_ex (ABI 145; NULL = disabled, zero overhead). */
+typedef struct {
+  const int32_t* targets;    /* [n] target token ID predicted by each row r (0 <= r < n); -1 = skip row */
+  int32_t top_logprobs;      /* 0 = target logprob only; 1..FLYX_MAX_TOP_LOGPROBS = also top-K */
+  flyx_token_logprob* out;   /* host output array [n], filled on return for rows where targets[r] >= 0 */
+} flyx_score_spec;
+
 /* Extended prefill pass input: supports external embedding injection (vision/audio),
- * explicit 3D MRoPE coordinates with a decode-time scalar rope_delta, and optional
- * prefill-only intermediate activation readout. */
+ * explicit 3D MRoPE coordinates with a decode-time scalar rope_delta, optional
+ * prefill-only intermediate activation readout, and optional teacher-forcing scoring. */
 typedef struct {
   const int32_t* tokens;       /* [n] token IDs */
   int32_t n;
@@ -1591,6 +1603,8 @@ typedef struct {
   int32_t n_prev_tokens;
   /* Optional prefill-only intermediate activation capture (NULL = disabled, zero overhead). */
   const flyx_activation_capture* capture;
+  /* Optional teacher-forcing logprob scoring over prefill rows (NULL = disabled, zero overhead). */
+  const flyx_score_spec* score;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
@@ -2228,6 +2242,17 @@ typedef struct flyx_backend_api {
    * At most `capacity` into `layers` (NULL with 0); *n: the count of every such layer, which may exceed capacity.
    * Known once the experts are packed (before: none).  Does not wait for rounds.  0, negative on error. */
   int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
+  /* required (ABI 145). Read back the token logprobs recorded for the completed round whose read() result carried
+   * `seq_no` (called immediately after read() when want_logprobs != 0). Copies min(n_tokens, cap) entries into `out`
+   * and returns the count written (0 if that round ran with want_logprobs == 0, emitted 0 tokens, or `seq_no` is no
+   * longer in the ring), or negative on error (invalid arguments). Never modifies device state or waits past read(). */
+  int (*read_logprobs)(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap);
+  /* required (ABI 145). Score a single `target_id` directly from the sequence's saved prompt-end pre-head hidden
+   * vector (matching replay_head's head_h / head_pos == position, including head LoRA, logit_scale, softcap, and
+   * exact log_softmax + top_logprobs). `p` must be a prefill plan. Returns 0 on success with `*out` filled, 1 when
+   * no valid saved pre-head vector matches the current position (leaving sequence state untouched), or negative on
+   * error. Never advances sequence position or mutates reply penalty counts. */
+  int (*score_head)(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

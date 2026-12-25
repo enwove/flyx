@@ -38,6 +38,11 @@ bool build_capi_request(flyx_session* s, const flyx_request* req, flyx::Request*
   rq.gen.ignore_eos = req->ignore_eos != 0;
   rq.gen.sampling = {req->temperature, req->top_p, req->top_k, req->seed, req->presence_penalty,
                      req->frequency_penalty};
+  rq.gen.logprobs = req->logprobs != 0;
+  rq.gen.top_logprobs = req->top_logprobs;
+  if (req->top_logprobs < 0 || req->top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+    return *msg = "top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS), false;
+  if (req->top_logprobs > 0 && !rq.gen.logprobs) return *msg = "top_logprobs requires logprobs != 0", false;
   if (req->n_stop < 0) return *msg = "n_stop must be non-negative", false;
   for (int i = 0; i < req->n_stop; ++i)
     if (req->stop && req->stop[i]) rq.gen.stop.push_back(req->stop[i]);
@@ -232,25 +237,80 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
     }
     OutputParser* parser = prepared.parser.get();
     bool stop_cb = false;
-    auto send = [&](int kind, const std::string& text, const int32_t* toks, int n) {
+    std::vector<flyx_token_logprob> cur_lps;
+    ContentLogprobAligner lp_aligner;
+    if (prepared.gen.logprobs) {
+      prepared.gen.on_logprobs = [&](std::string_view text, const int32_t* toks, const flyx_token_logprob* lps, int n) {
+        if (parser) {
+          lp_aligner.feed(s->engine->tokenizer(), text, toks, lps, n);
+        } else if (lps && n > 0) {
+          cur_lps.assign(lps, lps + n);
+        } else {
+          cur_lps.clear();
+        }
+      };
+    }
+    auto send = [&](int kind, const std::string& text, const int32_t* toks, int n, const flyx_token_logprob* lps) {
       if (!cb || stop_cb) return;
-      flyx_event ev{kind, text.c_str(), text.size(), toks, n, nullptr};
+      flyx_event ev{kind, text.c_str(), text.size(), toks, n, nullptr, lps};
       if (cb(&ev, user) != 0) stop_cb = true;
     };
     auto send_parsed = [&](const std::vector<OutputEvent>& evs) {
-      for (const auto& e : evs) {
-        if (e.kind == OutputEvent::kReasoning) send(FLYX_EVENT_REASONING, e.text, nullptr, 0);
-        else if (e.kind == OutputEvent::kContent) send(FLYX_EVENT_TEXT, e.text, nullptr, 0);
-        else if (e.kind == OutputEvent::kToolCall)
+      for (size_t idx = 0; idx < evs.size(); ++idx) {
+        const auto& e = evs[idx];
+        if (e.kind == OutputEvent::kReasoning) {
+          if (prepared.gen.logprobs) (void)lp_aligner.match_slice(e.text, /*collect=*/false);
+          send(FLYX_EVENT_REASONING, e.text, nullptr, 0, nullptr);
+        } else if (e.kind == OutputEvent::kContent) {
+          if (prepared.gen.logprobs) {
+            const auto matched = lp_aligner.match_slice(e.text, /*collect=*/true);
+            std::vector<int32_t> ids;
+            std::vector<flyx_token_logprob> lps;
+            ids.reserve(matched.size());
+            lps.reserve(matched.size());
+            for (const auto& m : matched) {
+              ids.push_back(m.token_id);
+              lps.push_back(m.lp);
+            }
+            send(FLYX_EVENT_TEXT, e.text, ids.empty() ? nullptr : ids.data(), static_cast<int>(ids.size()),
+                 lps.empty() ? nullptr : lps.data());
+          } else {
+            send(FLYX_EVENT_TEXT, e.text, nullptr, 0, nullptr);
+          }
+        } else if (e.kind == OutputEvent::kToolCallStart) {
+          if (prepared.gen.logprobs && !e.call.name.empty())
+            (void)lp_aligner.match_slice(e.call.name, /*collect=*/false);
+        } else if (e.kind == OutputEvent::kToolCallDelta) {
+          if (prepared.gen.logprobs && !e.text.empty()) (void)lp_aligner.match_slice(e.text, /*collect=*/false);
+        } else if (e.kind == OutputEvent::kToolCall) {
+          if (prepared.gen.logprobs) {
+            std::string_view next_slice;
+            for (size_t j = idx + 1; j < evs.size(); ++j) {
+              if ((evs[j].kind == OutputEvent::kContent || evs[j].kind == OutputEvent::kReasoning) &&
+                  !evs[j].text.empty()) {
+                next_slice = evs[j].text;
+                break;
+              }
+            }
+            if (next_slice.empty()) lp_aligner.skip_to_end();
+            else lp_aligner.skip_before_tail(next_slice);
+          }
           send(FLYX_EVENT_TOOL_CALL,
                ojson{{"name", e.call.name}, {"arguments", e.call.arguments}}.dump(-1, ' ', false,
                                                                                   ojson::error_handler_t::replace),
-               nullptr, 0);
+               nullptr, 0, nullptr);
+        }
       }
     };
     TextSink sink = [&](std::string_view text, const int32_t* toks, int n) {
-      if (parser) send_parsed(parser->feed(text));
-      else send(FLYX_EVENT_TEXT, std::string(text), toks, n);
+      if (parser) {
+        send_parsed(parser->feed(text));
+      } else {
+        const flyx_token_logprob* lps =
+            (prepared.gen.logprobs && n > 0 && cur_lps.size() >= size_t(n)) ? cur_lps.data() : nullptr;
+        send(FLYX_EVENT_TEXT, std::string(text), toks, n, lps);
+        cur_lps.clear();
+      }
       return !stop_cb;
     };
     GenerateResult res;
@@ -260,7 +320,7 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
     }
     if (parser) send_parsed(parser->finish());
     if (cb) {
-      flyx_event ev{FLYX_EVENT_DONE, nullptr, 0, nullptr, 0, &res.usage};
+      flyx_event ev{FLYX_EVENT_DONE, nullptr, 0, nullptr, 0, &res.usage, nullptr};
       cb(&ev, user);
     }
     if (usage) *usage = res.usage;
@@ -383,6 +443,101 @@ void flyx_capture_result_free(flyx_capture_result* r) {
     delete[] r->tensors;
   }
   delete[] r->positions;
+  delete r;
+}
+
+int flyx_score(flyx_session* s, const flyx_request* prompt_req, const flyx_score_req* score_req,
+               flyx_score_result** out, flyx_usage* usage, flyx_error* err) {
+  if (out) *out = nullptr;
+  if (!s || !s->s || !s->engine || !prompt_req || !score_req || !out) {
+    set_err(err, "null session, prompt_req, score_req, or output pointer");
+    return -1;
+  }
+  const bool has_text = score_req->continuation != nullptr;
+  const bool has_toks = score_req->continuation_tokens != nullptr;
+  if (has_text == has_toks) {
+    set_err(err, "score_req must specify exactly one of continuation or continuation_tokens");
+    return -1;
+  }
+  if (has_toks && score_req->n_continuation_tokens <= 0) {
+    set_err(err, "n_continuation_tokens must be positive");
+    return -1;
+  }
+  if (score_req->top_logprobs < 0 || score_req->top_logprobs > FLYX_MAX_TOP_LOGPROBS) {
+    set_err(err, "top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS));
+    return -1;
+  }
+  try {
+    using namespace flyx;
+    Request rq;
+    std::string msg;
+    if (!build_capi_request(s, prompt_req, &rq, &msg)) {
+      set_err(err, msg);
+      return -1;
+    }
+    ScoreSpec spec;
+    spec.top_logprobs = score_req->top_logprobs;
+    spec.no_prefix_reuse = score_req->no_prefix_reuse != 0;
+    if (has_toks) {
+      spec.continuations.emplace_back(score_req->continuation_tokens,
+                                      score_req->continuation_tokens + score_req->n_continuation_tokens);
+    } else {
+      rq.score_text_continuations.emplace_back(score_req->continuation);
+    }
+    rq.score = std::move(spec);
+
+    RenderedChat rc;
+    PreparedRequest prepared;
+    if (!render_request(s->engine->chat(), s->engine->tokenizer(), rq, &rc, &msg) ||
+        !prepare_request(*s->engine, *s->s, rq, rc, &prepared, &msg)) {
+      set_err(err, msg);
+      return -1;
+    }
+    GenerateResult res;
+    if (generate(*s->s, prepared.gen, {}, &res, &msg) != 0) {
+      set_err(err, msg);
+      return -1;
+    }
+    if (!res.score || res.score->results.empty()) {
+      set_err(err, "internal error: score produced no result");
+      return -1;
+    }
+    const ScoreResult& sr = *res.score;
+    const ScoreContinuationResult& cr = sr.results[0];
+    auto result = std::unique_ptr<flyx_score_result, decltype(&flyx_score_result_free)>(
+        new flyx_score_result{}, &flyx_score_result_free);
+    const size_t n = cr.tokens.size();
+    result->n_tokens = static_cast<int32_t>(n);
+    result->prompt_tokens = sr.prompt_tokens;
+    result->reused_tokens = sr.cached_tokens;
+    result->sum_logprob = cr.sum_logprob;
+    result->mean_logprob = cr.mean_logprob;
+    if (n > 0) {
+      auto ids = std::make_unique<int32_t[]>(n);
+      auto lps = std::make_unique<flyx_token_logprob[]>(n);
+      for (size_t i = 0; i < n; ++i) {
+        ids[i] = cr.tokens[i].token_id;
+        lps[i] = cr.tokens[i].lp;
+      }
+      result->token_ids = ids.release();
+      result->logprobs = lps.release();
+    }
+    if (usage) *usage = res.usage;
+    *out = result.release();
+    return 0;
+  } catch (const std::exception& ex) {
+    set_err(err, ex.what());
+    return -1;
+  } catch (...) {
+    set_err(err, "internal error");
+    return -1;
+  }
+}
+
+void flyx_score_result_free(flyx_score_result* r) {
+  if (!r) return;
+  delete[] r->token_ids;
+  delete[] r->logprobs;
   delete r;
 }
 

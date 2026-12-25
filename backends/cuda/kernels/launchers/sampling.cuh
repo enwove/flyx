@@ -90,6 +90,19 @@ void child_logits(const float* logits, int ld, int from, int rows, const int* dr
 void prefill_done(DevParams* P, int n, const int* choice, int sample, flyx_round_result* ring, const DevGen* G,
                   Reply reply, cudaStream_t st);
 
+// Exact row-wise log_softmax + deterministic top-K extraction without modifying `logits` (ABI 145).
+// When G != nullptr: returns immediately if !G->want_logprobs and reads top_k from G->top_logprobs.
+// When G == nullptr && target_ids != nullptr: skips rows where target_ids[r] < 0 (teacher-forcing scoring).
+void logprobs_rows(const float* logits, int ld, int V, int rows, const int32_t* target_ids, int top_k,
+                   flyx_token_logprob* out, cudaStream_t st, const DevGen* G = nullptr);
+
+// Copy the accepted rows' logprobs for P->seq_no % kRing into both ring_lp_dev and mapped pinned
+// ring_lp_host_dev (fenced via __threadfence_system, matching ring_publish).
+void gather_accepted_logprobs(const DevParams* P, const DevGen* G, const flyx_round_result* ring_dev,
+                              const TreeRows* tree, const flyx_token_logprob* row_lp,
+                              flyx_token_logprob* ring_lp_dev, flyx_token_logprob* ring_lp_host_dev, int stride,
+                              bool single_row, cudaStream_t st);
+
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
   float survival;

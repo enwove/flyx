@@ -27,6 +27,7 @@
 #include "core/exec/activations.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/exec/score.h"
 #include "core/grammar/grammar.h"
 #include "core/render/chat.h"
 #include "core/session/session.h"
@@ -68,6 +69,10 @@ struct Request {
   std::string session_key;
   std::string response_id;           // optional public response identifier to correlate telemetry with its caller
   std::optional<ActivationCaptureSpec> capture;  // optional prefill-only intermediate activation readout
+  std::optional<ScoreSpec> score;                // optional teacher-forcing continuation scoring
+  // Optional text continuations to tokenize cleanly against the rendered prompt inside prepare_request().
+  // When non-empty, prepare_request() populates score->continuations from these strings (without double-BOS).
+  std::vector<std::string> score_text_continuations;
 };
 
 // The prompt of a request: the chat template's rendering, or the raw text

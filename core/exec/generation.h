@@ -38,6 +38,7 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/prefill_checkpoints.h"
 #include "core/exec/reply_text.h"
+#include "core/exec/score.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/session/session.h"
@@ -142,6 +143,12 @@ struct GenerateRequest {
   std::vector<interfaces::RenderedImage> rendered_images;  // for multimodal PrefixCache routing
   // Optional prefill-only intermediate activation readout plan (null = disabled, zero overhead).
   std::shared_ptr<ActivationCapturePlan> capture;
+  // Per-token log-probabilities during generation (false = disabled, zero overhead).
+  bool logprobs = false;
+  int top_logprobs = 0;       // 0..FLYX_MAX_TOP_LOGPROBS (requires logprobs == true)
+  LogprobSink on_logprobs;    // invoked alongside TextSink for each published slice when logprobs == true
+  // Optional teacher-forcing scoring specification (prefill-only; null = disabled, zero overhead).
+  std::shared_ptr<ScoreSpec> score;
 };
 
 struct GenerateResult {
@@ -174,6 +181,10 @@ struct GenerateResult {
   std::vector<int> round_choices, round_accepted;
   // Populated after host canonicalization when GenerateRequest::capture was active.
   std::shared_ptr<const ActivationCapturePlan> capture;
+  // Populated when GenerateRequest::logprobs was true (one entry per published output token).
+  std::vector<TokenLogprobEntry> token_logprobs;
+  // Populated when GenerateRequest::score was active.
+  std::optional<ScoreResult> score;
 };
 
 // The longest prompt a context of max_ctx positions takes (flyx_room keeps a round's room after it), and what a
@@ -328,10 +339,16 @@ class Generation {
   // it refuses a choice, every token but those it refuses there).
   void fill_mask(bool again);
   // Counts and shows a result's tokens up to a stop; false when the reply has ended.
-  bool deliver(const flyx_round_result& r);
+  bool read_round_logprobs(const flyx_round_result& r, flyx_token_logprob* lps);
+  bool deliver(const flyx_round_result& r, const flyx_token_logprob* lps = nullptr);
   // Token `bad` of `r` does not fit the grammar or the thinking budget: show what came before it,
   // undo the rest and choose it again under the mask.
-  bool choose_again(const flyx_round_result& r, int bad);
+  bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
+  // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
+  bool run_score();
+  bool run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp);
+  bool run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,
+                              bool return_to_decode);
 
   Session* s_;
   Engine* e_;
@@ -371,6 +388,8 @@ class Generation {
   // reply
   int emitted_ = 0;                // tokens counted against max_new
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
+  flyx_token_logprob score_first_lp_{};
+  bool score_first_ready_ = false;
   // rounds
   bool every_ = false;             // GenerateRequest::grammar_reference
   bool grammar_over_ = false;      // the reply took a stop token the request goes on past (ignore_eos): nothing

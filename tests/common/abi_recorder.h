@@ -720,6 +720,17 @@ inline int expert_cache_layers(flyx_bmodel* m, flyx_expert_cache_layer* layers, 
   push("expert_cache_layers", handle("bm", m) + rc(r));
   return r;
 }
+inline int read_logprobs(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap) {
+  const int r = real().read_logprobs(s, seq_no, out, cap);
+  push("read_logprobs", handle("seq", s) + " seq_no=" + std::to_string(seq_no) + " cap=" + std::to_string(cap) + rc(r));
+  return r;
+}
+inline int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out) {
+  const int r = real().score_head(p, s, target_id, top_logprobs, out);
+  push("score_head", handle("plan", p) + " " + handle("seq", s) + " target=" + std::to_string(target_id) +
+                         " top=" + std::to_string(top_logprobs) + rc(r));
+  return r;
+}
 inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   std::string a = handle("bm", m);
   if (req)
@@ -809,6 +820,8 @@ class AbiRecorder {
     FLYX_ABI_RECORD(expert_cache_moves);
     FLYX_ABI_RECORD(expert_cache_stats);
     FLYX_ABI_RECORD(expert_cache_layers);
+    FLYX_ABI_RECORD(read_logprobs);
+    FLYX_ABI_RECORD(score_head);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

@@ -236,6 +236,31 @@ def check_kv_nvfp4(model, library):
     engine.close()
 
 
+def check_score(model, library):
+    assert "FLYX_MAX_TOP_LOGPROBS" in flyx.__all__ and flyx.FLYX_MAX_TOP_LOGPROBS == 20
+    engine = flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent,
+                         max_ctx=128, speculative=False)
+    session = engine.session()
+    gen_toks = session.generate(text="hello", max_new_tokens=6, ignore_eos=True)
+    assert len(gen_toks) == 6, gen_toks
+    r_cold = session.score(text="hello", continuation_tokens=gen_toks, top_logprobs=5, no_prefix_reuse=True)
+    assert r_cold["prompt_tokens"] > 0 and r_cold["reused_tokens"] == 0, r_cold
+    assert len(r_cold["tokens"]) == 6 and len(r_cold["tokens"][0]["top_logprobs"]) == 5, r_cold
+    r_warm = session.score(text="hello", continuation_tokens=gen_toks, top_logprobs=5, no_prefix_reuse=False)
+    assert r_warm["reused_tokens"] == r_warm["prompt_tokens"], r_warm
+    assert abs(r_warm["sum_logprob"] - r_cold["sum_logprob"]) < 1e-6, (r_warm, r_cold)
+    r_text = session.score(text="hello", continuation=" world", top_logprobs=3)
+    assert len(r_text["tokens"]) > 0 and r_text["mean_logprob"] <= 0.0, r_text
+    raises = TestCase().assertRaisesRegex
+    for bad in ("123", b"123", {0: 1}):
+        with raises(TypeError, "tokens must be a sequence of token ids"):
+            session.score(tokens=bad, continuation_tokens=[1])
+        with raises(TypeError, "continuation_tokens must be a sequence of token ids"):
+            session.score(text="hello", continuation_tokens=bad)
+    session.close()
+    engine.close()
+
+
 if __name__ == "__main__":
     model, library = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     check_paths(model, library)
@@ -243,4 +268,5 @@ if __name__ == "__main__":
     check_close(model, library)
     check_call_or_json(model, library)
     check_kv_nvfp4(model, library)
+    check_score(model, library)
     check_threaded_close()

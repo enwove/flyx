@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/exec/score.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
@@ -3100,6 +3102,218 @@ void test_stop_string_usage_under_drafts(const char* model, const flyx_backend_a
   check(mid_round > 0, "a stop string completes inside a drafted round (of " + std::to_string(tried) + " tried)");
 }
 
+// Regression: mid-loop cancellation inside Generation::run_score_continuation and
+// Generation::run_score_prompt_tail must keep s->tokens().size() == size_t(s->state_pos())
+// so a reused pooled session never desyncs on subsequent requests.
+std::atomic<bool>* g_score_cancel_flag = nullptr;
+int g_score_cancel_hits = 0;
+int g_score_cancel_at = 0;
+bool g_score_force_head_miss = false;
+
+int hook_score_cancel_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  const int rc = g_cpu->prefill_ex(p, s, in, g);
+  if (rc == 0 && g_score_cancel_flag && in && in->score && g_score_cancel_at > 0) {
+    ++g_score_cancel_hits;
+    if (g_score_cancel_hits == g_score_cancel_at) g_score_cancel_flag->store(true);
+  }
+  return rc;
+}
+
+int hook_score_cancel_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_k, flyx_token_logprob* out) {
+  if (g_score_force_head_miss) return 1;
+  return g_cpu->score_head(p, s, target_id, top_k, out);
+}
+
+void test_score_mid_cancel_session_clean(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_score_cancel_flag = nullptr;
+  g_score_cancel_hits = 0;
+  g_score_cancel_at = 0;
+  g_score_force_head_miss = false;
+
+  auto delegated = *cpu;
+  delegated.prefill_ex = hook_score_cancel_prefill_ex;
+  delegated.score_head = hook_score_cancel_head;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  eo.lookup = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for score mid-cancel test: " + err);
+    return;
+  }
+
+  const int vocab = engine.model().desc().vocab;
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 12; ++i) prompt.push_back((i * 7 + 3) % vocab);
+  std::vector<int32_t> cont;
+  for (int i = 0; i < 12; ++i) cont.push_back((i * 11 + 5) % vocab);
+
+  auto run_ref = [&](Session& s) -> ScoreResult {
+    GenerateRequest req;
+    req.prompt = prompt;
+    req.ignore_eos = true;
+    auto spec = std::make_shared<ScoreSpec>();
+    spec->continuations = {cont};
+    spec->top_logprobs = 3;
+    spec->no_prefix_reuse = true;
+    req.score = spec;
+    GenerateResult res;
+    std::string e;
+    if (generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &e) != 0 || !res.score) {
+      check(false, "score mid-cancel ref failed: " + e);
+      return {};
+    }
+    return *res.score;
+  };
+
+  Session ref_s(&engine);
+  if (!ref_s.init(&err)) {
+    check(false, "ref session init: " + err);
+    return;
+  }
+  const ScoreResult cold_ref = run_ref(ref_s);
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+
+  // Case 1: cancel after chunk 1 of run_score_continuation (off > 0, chunk_rows = 4 of 11).
+  {
+    std::atomic<bool> cancel{false};
+    g_score_cancel_flag = &cancel;
+    g_score_cancel_hits = 0;
+    // Hit 1 = prompt last chunk (scores cont[0]); Hit 2 = first continuation chunk (off=0..4).
+    g_score_cancel_at = 2;
+
+    GenerateRequest req;
+    req.prompt = prompt;
+    req.ignore_eos = true;
+    req.prefill_chunk_override = 4;
+    req.prefix_reuse = false;
+    req.cancel = &cancel;
+    auto spec = std::make_shared<ScoreSpec>();
+    spec->continuations = {cont};
+    spec->top_logprobs = 3;
+    spec->no_prefix_reuse = true;
+    req.score = spec;
+    GenerateResult res;
+    const int rc = generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+    g_score_cancel_flag = nullptr;
+    g_score_cancel_at = 0;
+
+    check(rc == 0 && res.usage.finish_reason == FLYX_FINISH_CANCEL && !res.score.has_value(),
+          "mid-continuation score cancel returns FLYX_FINISH_CANCEL");
+    check(s.tokens().size() == size_t(s.state_pos()) && s.state_pos() > int(prompt.size()),
+          "mid-continuation score cancel syncs s.tokens().size() == s.state_pos() (tokens=" +
+              std::to_string(s.tokens().size()) + ", pos=" + std::to_string(s.state_pos()) + ")");
+
+    // Follow-up normal score on the same pooled session must match cold reference exactly.
+    GenerateRequest follow;
+    follow.prompt = prompt;
+    follow.ignore_eos = true;
+    auto fspec = std::make_shared<ScoreSpec>();
+    fspec->continuations = {cont};
+    fspec->top_logprobs = 3;
+    follow.score = fspec;
+    GenerateResult fres;
+    const int frc = generate(s, follow, [](std::string_view, const int32_t*, int) { return true; }, &fres, &err);
+    double max_diff = 0.0;
+    if (frc == 0 && fres.score && fres.score->results.size() == 1 &&
+        fres.score->results[0].tokens.size() == cold_ref.results[0].tokens.size()) {
+      for (size_t i = 0; i < cont.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(double(fres.score->results[0].tokens[i].lp.logprob) -
+                                                double(cold_ref.results[0].tokens[i].lp.logprob)));
+      }
+    } else {
+      max_diff = 1e9;
+    }
+    check(frc == 0 && max_diff < 1e-6 && s.tokens().size() == size_t(s.state_pos()),
+          "post mid-continuation cancel follow-up score matches cold ref (max_diff=" + std::to_string(max_diff) + ")");
+  }
+
+  // Case 2: cancel after chunk 1 inside run_score_prompt_tail (k=1 misses score_head and re-prefills tail).
+  {
+    std::atomic<bool> cancel{false};
+    g_score_force_head_miss = true;
+    // First continuation (k=0) runs cleanly (length 1 so no continuation chunks); then k=1 misses score_head and
+    // rewinds to position 0 (no mid-prompt checkpoint) and runs run_score_prompt_tail in 4-token chunks.
+    // Hook cancels after 1st prompt-tail chunk (non-scored chunk has in->score == nullptr, so cancel inside a
+    // dedicated prefill_ex hook on chunk count).
+    int prefill_calls = 0;
+    static int* s_calls = nullptr;
+    static std::atomic<bool>* s_cancel = nullptr;
+    s_calls = &prefill_calls;
+    s_cancel = &cancel;
+    delegated.prefill_ex = [](flyx_plan* p, flyx_seq* seq, const flyx_prefill_input* in, const flyx_gen_params* g) {
+      const int rc = g_cpu->prefill_ex(p, seq, in, g);
+      if (rc == 0 && s_calls && s_cancel) {
+        ++(*s_calls);
+        // Prompt has 12 tokens in 4-token chunks (3 chunks) for k=0; then k=1 runs prompt tail starting at call 4.
+        if (*s_calls == 4) s_cancel->store(true);
+      }
+      return rc;
+    };
+    flyx_test_delegate(&delegated);
+
+    GenerateRequest req;
+    req.prompt = prompt;
+    req.ignore_eos = true;
+    req.prefill_chunk_override = 4;
+    req.prefix_reuse = false;
+    req.cancel = &cancel;
+    auto spec = std::make_shared<ScoreSpec>();
+    spec->continuations = {{cont[0]}, cont};
+    spec->top_logprobs = 3;
+    spec->no_prefix_reuse = true;
+    req.score = spec;
+    GenerateResult res;
+    const int rc = generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+    g_score_force_head_miss = false;
+    s_calls = nullptr;
+    s_cancel = nullptr;
+    delegated.prefill_ex = hook_score_cancel_prefill_ex;
+    flyx_test_delegate(&delegated);
+
+    check(rc == 0 && res.usage.finish_reason == FLYX_FINISH_CANCEL && !res.score.has_value(),
+          "mid-prompt-tail score cancel returns FLYX_FINISH_CANCEL");
+    check(s.tokens().size() == size_t(s.state_pos()),
+          "mid-prompt-tail score cancel syncs s.tokens().size() == s.state_pos() (tokens=" +
+              std::to_string(s.tokens().size()) + ", pos=" + std::to_string(s.state_pos()) + ")");
+
+    GenerateRequest follow;
+    follow.prompt = prompt;
+    follow.ignore_eos = true;
+    auto fspec = std::make_shared<ScoreSpec>();
+    fspec->continuations = {cont};
+    fspec->top_logprobs = 3;
+    follow.score = fspec;
+    GenerateResult fres;
+    const int frc = generate(s, follow, [](std::string_view, const int32_t*, int) { return true; }, &fres, &err);
+    double max_diff = 0.0;
+    if (frc == 0 && fres.score && fres.score->results.size() == 1 &&
+        fres.score->results[0].tokens.size() == cold_ref.results[0].tokens.size()) {
+      for (size_t i = 0; i < cont.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(double(fres.score->results[0].tokens[i].lp.logprob) -
+                                                double(cold_ref.results[0].tokens[i].lp.logprob)));
+      }
+    } else {
+      max_diff = 1e9;
+    }
+    check(frc == 0 && max_diff < 1e-6 && s.tokens().size() == size_t(s.state_pos()),
+          "post mid-prompt-tail cancel follow-up score matches cold ref (max_diff=" + std::to_string(max_diff) + ")");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 2) {
@@ -3136,5 +3350,6 @@ int main(int argc, char** argv) {
   test_early_prefill_prefetch(argv[1], cpu);
   test_pass2_plan_failure_resets_session(argv[1], cpu);
   test_stop_string_usage_under_drafts(argv[1], cpu);
+  test_score_mid_cancel_session_clean(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

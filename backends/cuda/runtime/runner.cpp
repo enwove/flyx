@@ -646,6 +646,8 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   s->position = position;
   s->kept_state = position > 0;
   s->round = round;
+  std::fill(std::begin(s->lp_ring_seq), std::end(s->lp_ring_seq), 0);
+  std::fill(std::begin(s->lp_ring_n), std::end(s->lp_ring_n), 0);
   for (auto& kb : s->kv) {
     if (kb.paged_draft_id >= 0 && kb.paged_draft_valid_pos > position) {
       kb.paged_draft_valid_pos = position;
@@ -753,7 +755,10 @@ void set_gen(flyx_seq* s, const flyx_gen_params* g) {
   dg.frequency = g->frequency_penalty;
   dg.accept_min_p = g->accept_min_p > 0.f ? std::min(g->accept_min_p, 1.f) : 0.f;
   dg.accept_typical = g->accept_typical > 0.f ? g->accept_typical : 0.f;
+  dg.want_logprobs = g->want_logprobs ? 1 : 0;
+  dg.top_logprobs = dg.want_logprobs ? std::clamp(g->top_logprobs, 0, FLYX_MAX_TOP_LOGPROBS) : 0;
   dg.mask = g->mask != nullptr;
+  if (dg.want_logprobs) ensure_logprobs_scratch(s);
   if (g->mask) {  // rare (a token the grammar rejected is chosen again): staged on every such launch
     sync_stream(s);  // the pinned staging must not race a pending copy
     std::memcpy(s->mask_host, g->mask, sizeof(uint32_t) * size_t(s->mask_words));
@@ -870,11 +875,11 @@ namespace {
 // token, replay_head): its seq_no, the entry's event, its place among the entries to read.  Such a launch scored the
 // head's row 0 into the sequence's own logits, so its rows are read there (read_logits), not in the lead of the last
 // round it ran with other sequences (launch_batch, which makes that round's entries itself).
-void own_entry(flyx_seq* s, char kind, int rows) {
+void own_entry(flyx_seq* s, char kind, int rows, bool want_logprobs = false) {
   ++s->seq_no;
   s->shared_round = 0;
   CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-  s->pending.push_back({kind, rows});
+  s->pending.push_back({kind, rows, want_logprobs});
 }
 
 // Ahead of a launch of the sequence's own, which may write its logits (the head's, or what shares their memory): they
@@ -1045,6 +1050,24 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     std::string cap_err;
     if (!validate_capture(s->m, in->capture, &cap_err)) return fail("prefill_ex: " + cap_err);
   }
+  int score_head_vocab = s->m->vocab;
+  if (in->score) {
+    if (!in->score->targets || !in->score->out) return fail("prefill_ex: score requires non-null targets and out");
+    if (in->score->top_logprobs < 0 || in->score->top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+      return fail("prefill_ex: score top_logprobs out of range");
+    for (size_t i = 0; i < p->nodes.size(); ++i) {
+      if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
+        if (const auto* hb = std::get_if<HeadBlock>(p->block[i])) {
+          score_head_vocab = hb->vocab;
+          break;
+        }
+      }
+    }
+    for (int32_t r = 0; r < n; ++r) {
+      const int32_t tid = in->score->targets[r];
+      if (tid < -1 || tid >= score_head_vocab) return fail("prefill_ex: score target token out of range");
+    }
+  }
   if (const int rc = refuse_unknown_state(s, "prefill")) return rc;
   return guarded([&] {
     check_idle(s);  // also guarantees the staging buffer is free
@@ -1152,6 +1175,34 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     Pass ps{p, s, n, false, sample_last != 0, sample && penalized(sample)};
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
     ps.return_to_decode = in->return_to_decode == 1;
+    ps.want_logprobs = sample && sample->want_logprobs != 0;
+    ScoreRun score_run{};
+    bool score_active = false;
+    // Declared BEFORE ScoreScratchGuard so any unwind after launching async D2H into score_host synchronizes s->st
+    // inside ~ScoreScratchGuard() before score_host is destroyed.
+    std::vector<flyx_token_logprob> score_host;
+    struct ScoreScratchGuard {
+      flyx_seq* seq = nullptr;
+      ~ScoreScratchGuard() {
+        if (seq) free_score_scratch(seq);
+      }
+    } score_guard{};
+    if (in->score) {
+      for (int32_t r = 0; r < n; ++r) {
+        if (in->score->targets[r] >= 0) {
+          score_active = true;
+          break;
+        }
+      }
+      if (score_active) {
+        ensure_score_scratch(s, size_t(n));
+        score_guard.seq = s;
+        CK(cudaMemcpyAsync(s->score_targets_dev, in->score->targets, size_t(n) * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, s->st));
+        score_run = {in->score->targets, s->score_targets_dev, s->score_out_dev, n, in->score->top_logprobs};
+        ps.score = &score_run;
+      }
+    }
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
     const bool split = sub_rows > 0 && n > sub_rows;
@@ -1351,6 +1402,11 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                              cudaMemcpyDeviceToHost, s->st));
       }
     }
+    if (score_active) {
+      score_host.resize(size_t(n));
+      CK(cudaMemcpyAsync(score_host.data(), s->score_out_dev, size_t(n) * sizeof(flyx_token_logprob),
+                         cudaMemcpyDeviceToHost, s->st));
+    }
     if (s->route_error) {
       int invalid = 0;
       CK(cudaMemcpyAsync(&invalid, s->route_error, sizeof(invalid), cudaMemcpyDeviceToHost, s->st));
@@ -1374,13 +1430,16 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       CK(cudaMemcpyAsync(&s->P->rope_delta, &s->params_host->rope_delta, sizeof(int), cudaMemcpyHostToDevice, s->st));
     }
     prefill_done(s->P, n, bufs->choice, sample_last, s->ring_dev, s->G, s->reply, s->st);
+    if (sample_last && sample->want_logprobs)
+      gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev, s->lp_ring_host_dev,
+                               FLYX_MAX_WIDE_ROWS, true, s->st);
     CK(cudaEventRecord(m->prefill_ev, s->st));
     s->position += n;
     if (s->head_captured) s->head_pos = s->position;
     s->ring_hi = std::max(s->ring_hi, s->position);
     if (sample_last) {
       copy_ring(s, false);
-      own_entry(s, 'P', 0);
+      own_entry(s, 'P', 0, sample->want_logprobs != 0);
     }
     s->update_write_hi();
     // A pass moves the position on and not the round: the rounds before it stay rollback sources, their recurrent
@@ -1390,7 +1449,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     const int rewind_from = s->rewind_floor();
     for (auto& mt : s->meta)
       if (mt.valid && mt.start + mt.rows < rewind_from) mt.valid = false;
-    if (in->n_embeds > 0 || in->pos_3d || in->set_rope_delta || cap_run.n_matched > 0) sync_stream(s);
+    if (in->n_embeds > 0 || in->pos_3d || in->set_rope_delta || cap_run.n_matched > 0 || score_active) sync_stream(s);
+    if (score_active) {
+      for (int32_t r = 0; r < n; ++r) {
+        if (in->score->targets[r] >= 0) in->score->out[r] = score_host[size_t(r)];
+      }
+    }
     if (s->ple_failed.load(std::memory_order_acquire)) {
       s->position -= n;  // restore may still use a checkpoint ending before this pass
       s->head_pos = -1;
@@ -2548,6 +2612,7 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   copy_for(s, ps.strata, rows, r->prefix);
   r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
+  if (ps.want_logprobs) r->key.second |= 1 << 11;                   // separate graph when logprobs kernels are present
   // A sequence that keeps its taps (flyx_seq::KeptTaps): the round keeps its rows', and one that drafts from the block
   // first runs the context step on the last chunk of positions (settle_ahead: the rows before them), a graph of the
   // plan's whatever rows wait.
@@ -2585,6 +2650,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   r.policy = policy;
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
+  r.ps.want_logprobs = g->want_logprobs != 0;
   shape_round(&r, s);
   r.ps.v = rows_of(s);
   return r;
@@ -2929,7 +2995,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         ++s->graph_stats.without_graph;
       }
     }
-    own_entry(s, 'R', ps.rows);
+    own_entry(s, 'R', ps.rows, ps.want_logprobs);
     if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
     if (s->session_id) plan_ran(s->m, p);
     if (s->bus_bill) s->bus_bill->submitted(ps);
@@ -3208,12 +3274,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
       Pass ps{plans[idx], s, seq_rows, true, false, penalized(gens[idx])};
       ps.strata = strata;
+      ps.want_logprobs = gens[idx]->want_logprobs != 0;
       ps.v = slice(bp.v, m, at);
       bp.seq.push_back(ps);
       bp.first.push_back(at);
       at += ps.rows;
       key.seqs[i] = {uintptr_t(s), uintptr_t(plans[idx]),
-                     (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
+                     (ps.want_logprobs ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
                          ((copy_epoch + 1) << 5)};
     }
     seq_tables(B, &bp);  // (a stack of relative-position attention: its sequences' tables, ahead of the round)
@@ -3383,7 +3450,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0; i < n; ++i) {
       flyx_seq* s = seqs[ord[i]];
       const auto& phase = bp.seq[size_t(i)];
-      s->pending.push_back({'R', phase.rows});
+      s->pending.push_back({'R', phase.rows, phase.want_logprobs});
       ++s->seq_no;
       s->shared_round = B.launched;  // (its head's rows: among the round's, in the lead's logits)
       s->shared_first = bp.first[size_t(i)];
@@ -3436,6 +3503,15 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     s->read_no = seq;
     const char kind = s->pending.front().kind;
     const int rows = s->pending.front().rows;
+    const bool had_lp = s->pending.front().want_logprobs;
+    const size_t lp_slot = size_t(seq % kRing);
+    if (had_lp) {
+      s->lp_ring_seq[lp_slot] = seq;
+      s->lp_ring_n[lp_slot] = out->n_tokens;
+    } else {
+      s->lp_ring_seq[lp_slot] = 0;
+      s->lp_ring_n[lp_slot] = 0;
+    }
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
@@ -4575,10 +4651,71 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,
                 nullptr);
+    if (sample->want_logprobs) logprobs_rows(rv.logits, V, V, 1, rv.b.choice, 0, s->lp_row_dev, s->st, s->G);
     prefill_done(s->P, 0, rv.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
+    if (sample->want_logprobs)
+      gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev, s->lp_ring_host_dev,
+                               FLYX_MAX_WIDE_ROWS, true, s->st);
     copy_ring(s, false);
-    own_entry(s, 'P', 0);
+    own_entry(s, 'P', 0, sample->want_logprobs != 0);
     s->update_write_hi();
+    CK(cudaGetLastError());
+    return 0;
+  });
+}
+
+int read_logprobs(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap) {
+  if (!s) return no_sequence("read_logprobs");
+  if (cap < 0 || (cap > 0 && !out)) return fail("read_logprobs: invalid arguments");
+  if (seq_no == 0 || !s->lp_ring_host) return 0;
+  const size_t slot = size_t(seq_no % kRing);
+  if (s->lp_ring_seq[slot] != seq_no) return 0;
+  const int32_t n = std::min(s->lp_ring_n[slot], cap);
+  if (n > 0) std::memcpy(out, s->lp_ring_host + slot * size_t(FLYX_MAX_WIDE_ROWS), size_t(n) * sizeof(flyx_token_logprob));
+  return n;
+}
+
+int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out) {
+  if (!s) return no_sequence("score_head");
+  if (!p || !out) return fail("score_head: null argument");
+  if (p->phase != FLYX_PHASE_PREFILL) return fail("score_head: not a prefill plan");
+  if (top_logprobs < 0 || top_logprobs > FLYX_MAX_TOP_LOGPROBS) return fail("score_head: top_logprobs out of range");
+  std::shared_lock residency(s->m->residency_mu);
+  s->m->residency_barrier.store(nullptr);
+  if (const int rc = refuse_unknown_state(s, "score_head")) return rc;
+  return guarded([&] {
+    check_idle(s);
+    if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
+    const HeadBlock* hb = nullptr;
+    for (size_t i = 0; i < p->nodes.size(); ++i) {
+      if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
+        if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
+          hb = h;
+          break;
+        }
+      }
+    }
+    if (!hb) return 1;
+    const int V = hb->vocab;
+    if (target_id < 0 || target_id >= V) return fail("score_head: target_id out of range");
+    leave_lead(s);
+    struct ScoreScratchGuard {
+      flyx_seq* seq = nullptr;
+      ~ScoreScratchGuard() {
+        if (seq) free_score_scratch(seq);
+      }
+    } score_guard{};
+    ensure_score_scratch(s, 1);
+    score_guard.seq = s;
+    RowView rv = rows_of(s, nullptr);
+    CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
+    head_gemm(*hb, rv, 1);
+    if (hb->softcap > 0.f || hb->logit_scale != 1.f)
+      softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st, hb->logit_scale);
+    CK(cudaMemcpyAsync(s->score_targets_dev, &target_id, sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
+    logprobs_rows(rv.logits, V, V, 1, s->score_targets_dev, top_logprobs, s->score_out_dev, s->st, nullptr);
+    CK(cudaMemcpyAsync(out, s->score_out_dev, sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost, s->st));
+    sync_stream(s);
     CK(cudaGetLastError());
     return 0;
   });

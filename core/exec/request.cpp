@@ -2,6 +2,7 @@
 #include "core/exec/request.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #include "core/os/os.h"
@@ -416,6 +417,49 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     }
     gen.prefill_only = true;
     return true;
+  }
+  if (rq.score) {
+    const int32_t vocab = e.model().desc().vocab;
+    for (int32_t id : gen.prompt) {
+      if (id < 0 || id >= vocab) {
+        out->invalid = true;
+        *err = "prompt token " + std::to_string(id) + " out of range [0, " + std::to_string(vocab) + ")";
+        return false;
+      }
+    }
+    auto spec = std::make_shared<ScoreSpec>(*rq.score);
+    if (!rq.score_text_continuations.empty()) {
+      spec->continuations.clear();
+      spec->continuations.reserve(rq.score_text_continuations.size());
+      const std::vector<TextSpan>* lit = rc.text.empty() ? nullptr : &rc.literal;
+      for (const std::string& cont : rq.score_text_continuations) {
+        spec->continuations.push_back(tokenize_continuation(e.tokenizer(), rc.text, gen.prompt, lit, cont));
+      }
+    }
+    if (!validate_score_spec(*spec, vocab, static_cast<int32_t>(gen.prompt.size()), e.options().max_ctx, err)) {
+      out->invalid = true;
+      return false;
+    }
+    gen.score = std::move(spec);
+    gen.prefill_only = true;
+    return true;
+  }
+  if (gen.top_logprobs < 0 || gen.top_logprobs > FLYX_MAX_TOP_LOGPROBS) {
+    out->invalid = true;
+    *err = "top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
+    return false;
+  }
+  if (gen.top_logprobs > 0 && !gen.logprobs) {
+    out->invalid = true;
+    *err = "top_logprobs requires logprobs=true";
+    return false;
+  }
+  if (!gen.prefill_only && gen.logprobs &&
+      ((std::isfinite(gen.sampling.accept_min_p) && gen.sampling.accept_min_p > 0.f) ||
+       (std::isfinite(gen.sampling.accept_typical) && gen.sampling.accept_typical > 0.f))) {
+    out->invalid = true;
+    *err = "logprobs cannot be combined with accept_min_p or accept_typical";
+    return false;
   }
   if (!rq.chat || gen.prefill_only) return true;
   // A thinking budget of 0: the request's fault, refused before anything is made ready, for every API's chat request

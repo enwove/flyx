@@ -4650,6 +4650,73 @@ void free_capture_scratch(flyx_seq* s) {
   s->capture_buf_bytes = 0;
 }
 
+void ensure_logprobs_scratch(flyx_seq* s) {
+  if (!s || s->dry || s->lp_row_dev) return;
+  const size_t row_bytes = size_t(FLYX_MAX_WIDE_ROWS) * sizeof(flyx_token_logprob);
+  const size_t ring_bytes = size_t(kRing) * row_bytes;
+  void* row_dev = device_malloc(row_bytes);
+  void* ring_dev = nullptr;
+  void* ring_host = nullptr;
+  void* ring_host_dev = nullptr;
+  try {
+    ring_dev = device_malloc(ring_bytes);
+    CK(host_alloc_mapped(&ring_host, ring_bytes));
+    CK(host_device_pointer(&ring_host_dev, ring_host));
+    std::memset(ring_host, 0, ring_bytes);
+  } catch (...) {
+    if (ring_host) cudaFreeHost(ring_host);
+    if (ring_dev) cudaFree(ring_dev);
+    cudaFree(row_dev);
+    throw;
+  }
+  s->lp_row_dev = static_cast<flyx_token_logprob*>(row_dev);
+  s->lp_ring_dev = static_cast<flyx_token_logprob*>(ring_dev);
+  s->lp_ring_host = static_cast<flyx_token_logprob*>(ring_host);
+  s->lp_ring_host_dev = static_cast<flyx_token_logprob*>(ring_host_dev);
+}
+
+void ensure_score_scratch(flyx_seq* s, size_t rows) {
+  if (!s || s->dry || rows == 0) return;
+  if (s->score_cap_rows >= rows && s->score_targets_dev && s->score_out_dev) return;
+  if (s->score_targets_dev || s->score_out_dev) {
+    CK(cudaStreamSynchronize(s->st));
+    if (s->score_targets_dev) {
+      cudaFree(s->score_targets_dev);
+      s->score_targets_dev = nullptr;
+    }
+    if (s->score_out_dev) {
+      cudaFree(s->score_out_dev);
+      s->score_out_dev = nullptr;
+    }
+    s->score_cap_rows = 0;
+  }
+  void* t_dev = device_malloc(size_mul(rows, sizeof(int32_t)));
+  void* o_dev = nullptr;
+  try {
+    o_dev = device_malloc(size_mul(rows, sizeof(flyx_token_logprob)));
+  } catch (...) {
+    cudaFree(t_dev);
+    throw;
+  }
+  s->score_targets_dev = static_cast<int32_t*>(t_dev);
+  s->score_out_dev = static_cast<flyx_token_logprob*>(o_dev);
+  s->score_cap_rows = rows;
+}
+
+void free_score_scratch(flyx_seq* s) noexcept {
+  if (!s || (!s->score_targets_dev && !s->score_out_dev)) return;
+  cudaStreamSynchronize(s->st);
+  if (s->score_targets_dev) {
+    cudaFree(s->score_targets_dev);
+    s->score_targets_dev = nullptr;
+  }
+  if (s->score_out_dev) {
+    cudaFree(s->score_out_dev);
+    s->score_out_dev = nullptr;
+  }
+  s->score_cap_rows = 0;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {

@@ -7,12 +7,12 @@ Start here when deploying, integrating, or modifying `flyx`. Each document below
 ## Quick Reference
 
 - Binary: `flyx` (`flyx-server` symlink aliases `flyx serve`)
-- Subcommands: `serve`, `run`, `capture`, `chat`, `bench`, `tokenize`, `template`, `monitor`, `pack`
-- OpenAI API base URL: `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/activations`, `/v1/models`)
+- Subcommands: `serve`, `run`, `capture`, `score`, `chat`, `bench`, `tokenize`, `template`, `monitor`, `pack`
+- OpenAI API base URL: `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/activations`, `/v1/score`, `/v1/models`)
 - Anthropic API base URL: `http://127.0.0.1:8080` (`/v1/messages`, `/v1/messages/count_tokens`)
 - Management & telemetry: `/health`, `/v1/telemetry`, `/v1/load`, `/v1/unload`, `/v1/hub/search`, `/v1/hub/files`, `/v1/hub/cached`, `/v1/hub/dir`, `/v1/hub/config`, `/v1/requests`, `/v1/logs`
-- Backend ABI: `144u` (v0.4.1: `134u`). Rebuild out-of-tree backends.
-- C API header: `include/flyx/flyx.h` (`FLYX_API_VERSION = 7`)
+- Backend ABI: `145u` (v0.4.1: `134u`). Rebuild out-of-tree backends.
+- C API header: `include/flyx/flyx.h` (`FLYX_API_VERSION = 8`)
 - Python binding: `python/flyx/__init__.py` (zero-dependency `ctypes`)
 
 ## Deploy and Integrate

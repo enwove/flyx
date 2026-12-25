@@ -376,10 +376,10 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     if (req.get_header_value("Accept").find("text/html") != std::string::npos) return page(req, res);
     const ModelHost::Served m = models.served();
     send_json(res, 200, {{"name", "flyx"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-                         {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/models",
-                                        "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/v1/telemetry",
-                                        "/v1/load", "/v1/unload", "/v1/hub/config", "/v1/hub/search", "/v1/hub/files",
-                                        "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
+                         {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
+                                        "/v1/models", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
+                                        "/v1/telemetry", "/v1/load", "/v1/unload", "/v1/hub/config", "/v1/hub/search",
+                                        "/v1/hub/files", "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
                                         "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health",
                                         "/dashboard"}}});
   });
@@ -664,6 +664,7 @@ int run(int argc, char** argv) {
   add_base_routes(http, models, args.dashboard_dir);
   add_openai_chat_routes(http, &srv);
   add_activations_routes(http, &srv);
+  add_score_routes(http, &srv);
   add_anthropic_messages_routes(http, &srv);
   add_openai_responses_routes(http, &srv);
   add_telemetry_routes(http, &srv);
