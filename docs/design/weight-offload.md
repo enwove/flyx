@@ -481,10 +481,13 @@ on a second stream (16 blocks: **Why these defaults**, below) beside the block's
 what they write. A block that routes from its layer's side rows, on a router that reads them as they are
 (`router_f32`) and a routing that writes nothing the mixer reads, launches its router, its routing and the plan as
 soon as those rows are written (the layer's side READ, the MTP layer's side norm), so that its copies run beside the
-layer's mixer too. The experts' first GEMM waits for them (`expert_overlap=0`: in line, before it). Both are nodes of
-the round's captured graph, whose addresses do not change; the room kept for the round graphs counts them, and the
-two branches a latent block's copies add (the plan's to them, theirs to the next block's), for every MoE block whose
-layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
+layer's mixer too. The experts' first GEMM waits for them (`expert_overlap=0`: in line, before it); where an
+expert's object holds its gate|up planes ahead of all its down planes (no per-expert scale after them), the copies
+go in two parts, the gate|up planes first, so that the gate|up GEMM and its activation run while the down planes
+copy, and the down GEMM waits for those. Both are nodes of the round's captured graph, whose addresses do not
+change; the room kept for the round graphs counts them, and the branches a latent block's copies add (the plan's to
+them, their first part's to the gate|up GEMM, theirs to the next block's) and their second launch, for every MoE
+block whose layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
 experts to, also in a graph counted before a layout gave its layer one (at load, say).
 Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory. Rounds of one
 session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.

@@ -518,15 +518,15 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t qsa_tiles = size_t((plan_rows + kQsaCacheTile - 1) / kQsaCacheTile);
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
-    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it).
+    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it, in
+    // two parts).
     const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
     const size_t uncached =
         g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
-    const size_t unforked = g.counted && cacheable.beside > g.beside_at_count
-                                ? (cacheable.beside - g.beside_at_count) * kExpertCacheBesideForks
-                                : 0;
-    const size_t plan_kernels =
-        kernels + ungathered * 10 + qsa_split_k + qsa_host_k + uncached * paged::kExpertCacheKernels;
+    const size_t unbeside = g.counted && cacheable.beside > g.beside_at_count ? cacheable.beside - g.beside_at_count : 0;
+    const size_t unforked = unbeside * kExpertCacheBesideForks;
+    const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
+                                uncached * paged::kExpertCacheKernels + unbeside * kExpertCacheBesideKernels;
     const size_t plan_forks = forks + ungathered * 3 + unforked;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;

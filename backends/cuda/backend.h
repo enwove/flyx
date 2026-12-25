@@ -1637,7 +1637,7 @@ struct flyx_seq {
   // nor before Launch::side's GEMMs.
   flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
-  // gate|up copies are in).
+  // gate|up copies are in, a gather's or the expert cache's first part: MoeRun::cache_first).
   flyx::cuda::SideStream gather_side{};
   // A drafted round's start: the fold of its gated delta nets the round before it left (gdn_fold_due) beside its
   // drafting (Pass::fold_ahead).

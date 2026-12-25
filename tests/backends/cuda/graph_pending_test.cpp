@@ -268,8 +268,9 @@ void cached() {
   const size_t per_block = paged::kExpertCacheKernels * m.graph_prices.kernel;
   const size_t first = size_t(1) << 20, next = size_t(2) << 20;
   plan_counted(&m, &round, first, m.gather_flips.load());  // the load's count, before a decode plan gives a cache
-  // the latent block's two branches (the plan's count holds no other)
-  const size_t fork = kGraphForkBytes + (kExpertCacheBesideForks - 1) * kGraphForkMoreBytes;
+  // the latent block's branches (the plan's count holds no other) and its copies' second launch
+  const size_t fork = kGraphForkBytes + (kExpertCacheBesideForks - 1) * kGraphForkMoreBytes +
+                      kExpertCacheBesideKernels * m.graph_prices.kernel;
   require(graph_keep(s, false) == first + heads + 2 * per_block + fork,
           "cached: a count without the cache, room for it");
   // A decode plan gives the first layer its cache; no gather flag changes: the load's count stays, and so does the room.

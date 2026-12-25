@@ -130,9 +130,9 @@ constexpr int kFillThreads = 256;
 constexpr int kFillAhead = 4;  // chunks a block has on the bus at once
 
 // The copies' bytes in chunks of 16 a thread, dealt round the blocks across all the copies, so that one expert's copy
-// is spread as wide as several.
+// is spread as wide as several: `units` of 16 bytes an expert from its unit `first`.
 __global__ void __launch_bounds__(kFillThreads)
-    k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint32_t units) {
+    k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint32_t first, uint32_t units) {
   const int n = *copies;
   if (n <= 0) return;
   const uint32_t chunks = (units + kFillThreads - 1) / kFillThreads, total = uint32_t(n) * chunks;
@@ -145,8 +145,8 @@ __global__ void __launch_bounds__(kFillThreads)
       dst[a] = nullptr;
       if (at >= total || unit >= units) continue;
       const ExpertCacheCopy e = copy[item];
-      v[a] = reinterpret_cast<const uint4*>(e.src)[unit];
-      dst[a] = reinterpret_cast<uint4*>(e.dst) + unit;
+      v[a] = reinterpret_cast<const uint4*>(e.src)[first + unit];
+      dst[a] = reinterpret_cast<uint4*>(e.dst) + first + unit;
     }
 #pragma unroll
     for (int a = 0; a < kFillAhead; ++a)
@@ -163,19 +163,31 @@ void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cu
   k_expert_cache_plan<<<1, kPlanThreads, 0, st>>>(t, ids, pairs);
 }
 
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks) {
+void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, size_t lo, size_t hi) {
   if (!t.copies || !t.bytes || t.bytes % 16 || t.bytes / 16 > UINT32_MAX)
     throw std::logic_error("expert_cache_fill: an expert's bytes are no multiple of 16");
+  if (!hi) hi = t.bytes;
+  if (lo % 16 || hi % 16 || lo >= hi || hi > t.bytes)
+    throw std::logic_error("expert_cache_fill: no range of an expert's 16-byte units");
   k_expert_cache_fill<<<blocks > 0 ? blocks : kExpertCacheFillBlocks, kFillThreads, 0, st>>>(
-      t.copies, t.copy, uint32_t(t.bytes / 16));
+      t.copies, t.copy, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
 }
 
 void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
-                         cudaEvent_t fork, cudaEvent_t join) {
+                         cudaEvent_t fork, cudaEvent_t join, size_t first, cudaEvent_t first_join) {
+  if (first && (!first_join || first % 16 || first >= t.bytes))
+    throw std::logic_error("expert_cache_beside: a first part of the copies that is none of an expert's");
   expert_cache_plan(t, ids, pairs, st);
   if (cudaEventRecord(fork, st) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)
     throw std::runtime_error("expert_cache_beside: the copies' fork");
-  expert_cache_fill(t, side, kExpertCacheBesideBlocks);
+  if (first) {
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
+    if (cudaEventRecord(first_join, side) != cudaSuccess)
+      throw std::runtime_error("expert_cache_beside: the first copies' join");
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
+  } else {
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks);
+  }
   if (cudaEventRecord(join, side) != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' join");
 }
 

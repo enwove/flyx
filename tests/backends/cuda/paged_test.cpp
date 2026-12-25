@@ -10225,8 +10225,9 @@ void test_expert_cache_turn_beside_a_capture() {
 }
 
 // Rounds of latent blocks whose cache copies run beside their projections (expert_cache_beside, as moe_layer's): a
-// graph captured over n of them has 2n - 1 branches, within the kExpertCacheBesideForks a block that the round graphs'
-// room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
+// graph captured over n of them has 2n - 1 branches, and 3n - 1 where the copies come in two parts (the gate|up
+// GEMM waiting for the first, the down GEMM for the rest), within the kExpertCacheBesideForks a block that the round
+// graphs' room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
   uint8_t* scratch = nullptr;
@@ -10239,25 +10240,31 @@ void test_expert_cache_beside_forks() {
   t.bytes = size_t(1) << 20;
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
   cudaStream_t st = nullptr, side = nullptr;
-  cudaEvent_t fork = nullptr, join = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr, first_join = nullptr;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
   CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
-  cudaGraph_t graph = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_beside(t, ids, 2, st, side, fork, join);
-    CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
-    CK(cudaStreamWaitEvent(st, join, 0));
-    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its first expert GEMM)
+  CK(cudaEventCreateWithFlags(&first_join, cudaEventDisableTiming));
+  for (const size_t first : {size_t(0), t.bytes / 2}) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int b = 0; b < kBlocks; ++b) {
+      expert_cache_beside(t, ids, 2, st, side, fork, join, first, first ? first_join : nullptr);
+      CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
+      CK(cudaStreamWaitEvent(st, first ? first_join : join, 0));
+      CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
+      if (first) CK(cudaStreamWaitEvent(st, join, 0));
+      CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
+    }
+    CK(cudaStreamEndCapture(st, &graph));
+    const GraphSize size = graph_size(graph, graph_prices(120));
+    EXPECT(size.forks == (first ? 3 : 2) * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
+    (void)cudaGraphDestroy(graph);
   }
-  CK(cudaStreamEndCapture(st, &graph));
-  const GraphSize size = graph_size(graph, graph_prices(120));
-  EXPECT(size.forks == 2 * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
-  (void)cudaGraphDestroy(graph);
   (void)cudaEventDestroy(fork);
   (void)cudaEventDestroy(join);
+  (void)cudaEventDestroy(first_join);
   (void)cudaStreamDestroy(st);
   (void)cudaStreamDestroy(side);
   (void)cudaFree(scratch);
