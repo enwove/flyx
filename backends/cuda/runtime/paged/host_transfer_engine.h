@@ -125,6 +125,13 @@ class HostTransferEngine {
 
   bool write_combined_enabled() const noexcept { return use_write_combined_; }
 
+  // Testing: the next `count` page-locked allocations any engine asks of the driver (pinned_alloc_fault_for_test), or
+  // registrations of its own pages (host_register_fault_for_test), answer `error` without the driver being asked.
+  static void pinned_alloc_fault_for_test(int error, int count);
+  static void host_register_fault_for_test(int error, int count);
+  // Testing: the buffers that are registered own pages.
+  size_t own_pinned_buffers_for_test();
+
   // --- Transient pinned budget (staging lease, H2D ring, D2H ring, write-back bounces) ---
   // Lowering the limit frees nothing by itself: idle buffers go at release_transient_bounces / release_wc_ring /
   // release_d2h_ring / release_wb_bounce, and a buffer a DMA or a lease still uses is never freed early. Buffers
@@ -265,10 +272,18 @@ class HostTransferEngine {
   }
   enum class PinUse : uint8_t { planned, transient };
   // One pinned allocation, booked in the accounting and (unless planned) the transient budget. nullptr when the
-  // budget has no room (pin_limit) or the driver is out of pinned memory (pin_alloc_failed, `*why` says which); any
-  // other CUDA error throws. `write_combined` falls back to cached memory when WC cannot be had.
+  // budget has no room (pin_limit) or the driver gives no pinned memory (pin_alloc_failed, `*why` says which); a
+  // planned buffer's caller has no fallback and gets OutOfHostMemory. Any other CUDA error throws. `write_combined`
+  // falls back to cached memory when WC cannot be had. An allocation whose address the driver refuses
+  // (cuda_address_refused) is pages of the process's own, registered (register_own_pages): the engine's buffers are
+  // written and read by the host and by the driver's copies alone, never by a kernel at their host address. Only
+  // memory the host does not have counts as a pin_alloc_failure (it lowers the pinned ceiling): a refused address
+  // says nothing of the memory left.
   uint8_t* alloc_pinned(size_t bytes, bool write_combined, PinUse use, StagingFallback* why = nullptr);
   void free_pinned(uint8_t* ptr, size_t bytes, PinUse use) noexcept;
+  // `bytes` of own pages (own_pages.h) registered with the driver, an address it refuses set aside for the next;
+  // null with the driver's last answer in `*answer`, and own_pages_refused_ set when it refused every address.
+  uint8_t* register_own_pages(size_t bytes, cudaError_t* answer);
   // Slots [0, n) of the H2D ring, pinned as the budget allows (a prefix: allocation stops at the first refusal);
   // returns n, 0 when not one slot can be had (`*why` says why).
   int ensure_wc_ring_locked(StagingFallback* why = nullptr);
@@ -288,6 +303,12 @@ class HostTransferEngine {
   BytesCallback on_pinned_bytes_;
   bool use_write_combined_ = false;
   std::atomic<size_t> accounted_pinned_bytes_{0};
+  // The buffers that are registered own pages, with the bytes registered: how free_pinned gives each back.
+  std::mutex own_pinned_mu_;
+  std::vector<std::pair<uint8_t*, size_t>> own_pinned_;
+  // The driver refused own pages at every address tried: no more addresses are set aside for a buffer it refuses
+  // (the buffer is refused at once) until the limit changes.
+  std::atomic<bool> own_pages_refused_{false};
   TransientPinBudget transient_budget_;
   StagingStatsCounter staging_counter_;
 
