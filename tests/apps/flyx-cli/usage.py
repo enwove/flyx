@@ -25,9 +25,48 @@ def run(*args, extra_env=None):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
+def expected_dev_git_hash(base_version):
+    """Short git commit hash expected in non-release builds, or None outside git / on a clean release tag."""
+    repo = Path(__file__).resolve().parents[3]
+    if not (repo / ".git").exists():
+        return None
+    git = shutil.which("git")
+    if not git:
+        return None
+    try:
+        r = subprocess.run([git, "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+        if r.returncode != 0:
+            return None
+        short_sha = r.stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]+", short_sha):
+            return None
+        tag = subprocess.run(
+            [git, "-C", str(repo), "describe", "--tags", "--exact-match", "--match", f"v{base_version}", "HEAD"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+        status = subprocess.run(
+            [git, "--no-optional-locks", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    on_release_tag = tag.returncode == 0 and tag.stdout.strip() == f"v{base_version}"
+    clean = status.returncode == 0 and not status.stdout.strip()
+    if on_release_tag and clean:
+        return None
+    return short_sha
+
+
+versions = set()
 for flag in ("--version", "-V", "version"):
     rc, out, err = run(flag)
-    assert rc == 0 and re.fullmatch(r"flyx \d+\.\d+\.\d+\s*", out) and not err, (flag, rc, out, err)
+    m = re.fullmatch(r"flyx (\d+\.\d+\.\d+)(?:\+[0-9a-f]+(?:-dirty)?)?\s*", out)
+    assert rc == 0 and m and not err, (flag, rc, out, err)
+    versions.add((m.group(1), out.strip().split(" ", 1)[1]))
+assert len(versions) == 1, versions
+base_version, printed = next(iter(versions))
+want_sha = expected_dev_git_hash(base_version)
+if want_sha is not None:
+    assert printed.endswith(f"+{want_sha}") or printed.endswith(f"+{want_sha}-dirty"), (printed, want_sha)
 
 for args, begins in [(("--help",), "usage: flyx {run|"), (("-h",), "usage: flyx {run|"), (("help",), "usage: flyx {run|"),
                      (("run", "--help"), "usage: flyx {run|"), (("run", model, "--help"), "usage: flyx {run|"),
