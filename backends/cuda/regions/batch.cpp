@@ -144,7 +144,7 @@ bool gdn_round_rows(const BatchPass& bp, const GdnBlock& g) {
   const GdnBuf& lead = bp.seq[0].s->gdn[size_t(g.state)];  // (its strides are the layer's: every sequence's)
   return gdn_round_seqs(seqs.data(), int(seqs.size()), v.b.proj, v.ld_proj, g.conv_w, lead.w_stride, lead.s_stride,
                         g.A_log, g.dt_bias, g.gated.w, g.gated.eps, nullptr, v.L, g.w_out.q8_inputs(), bp.rows,
-                        g.lora ? v.b.act : nullptr);
+                        g.lora.out_rank > 0 ? v.b.act : nullptr);
 }
 
 void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
