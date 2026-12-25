@@ -603,8 +603,13 @@ copies beside a layer that is not streamed), plus the ring's room, what the leas
 a round (two of the largest layer when anything streams, else two of the largest rest). A pinned budget too small for
 every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
 pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
-layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
-sequence at a time; the ring copies the object's own packed bytes, so the tokens are those of any other placement.
+layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run
+eagerly (no captured graph) and one sequence at a time. A launch issues each object the ring carries once its copy
+lands, so it keeps pace with the device's progress through the round ahead, and a round launched behind another holds
+the read of the one ahead until it is issued, a round late. A reply's rounds so go out one at a time until the client
+has been shown its first output (`PlanAllocator::decode_ring`, `GenerateRequest::shown`); past it two in flight keep the
+device busy through the host's turn between rounds. The ring copies the object's own packed bytes, so the tokens are
+those of any other placement.
 
 Several sessions' rounds in a layout that reads its overflow weights in place share a launch
 (`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of

@@ -1074,6 +1074,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     }
     return !self->job->cancelled_.load();
   };
+  gen.shown = [self] { return self->job->ttft_ms_ >= 0; };
   r->gen = std::make_unique<Generation>(s, gen, std::move(sink));
   job->started();
   *out = std::move(r);

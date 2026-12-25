@@ -478,6 +478,7 @@ void PlanAllocator::clear() {
   last_decode_resident_keys_.clear();
   expert_cache_live_layers_.clear();
   stage_ring_bytes_ = 0;
+  decode_ring_.store(false, std::memory_order_relaxed);
   session_pinned_peak_bytes_ = 0;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
@@ -1332,7 +1333,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   active_valid_ = true;
   active_ = {next_active_key, entry->layout_hash, entry->padded_need, next_res_hash};
   active_phase_ = p.phase;
-  if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
+  if (p.phase == 1) {
+    active_kv_indexed_ = p.kv_indexed;
+    decode_ring_.store(p.decode_ring_bytes > 0, std::memory_order_relaxed);
+  }
   active_recheck_ = p.phase == 0;
   if (p.phase == 0) stage_ring_bytes_ = next_peaks.stage_ring_bytes;
   session_pinned_peak_bytes_ = std::max(session_pinned_peak_bytes_, next_peaks.host_peak_bytes);
