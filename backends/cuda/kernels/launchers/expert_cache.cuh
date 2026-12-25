@@ -59,9 +59,9 @@ void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cu
 // The last plan's copies, read by the shaders from mapped host memory, in one launch of `blocks` blocks
 // (0: kExpertCacheFillBlocks); none: every block leaves at once.
 constexpr int kExpertCacheFillBlocks = 128;
-// Copies made beside other work on the device (a latent block's projections): fewer blocks, which reach the same rate
-// (16 to 256 blocks alike on the bus) and leave the SMs to that work.
-constexpr int kExpertCacheBesideBlocks = 32;
+// Copies made beside other work on the device (a latent block's mixer and projections), in fewer blocks than a fill
+// alone: docs/design/weight-offload.md's "Why these defaults" has what 16 rests on.
+constexpr int kExpertCacheBesideBlocks = 16;
 void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0);
 
 // A latent block's round: the plan on `st` (its end recorded on `fork`), then the copies on `side`, beside what `st`

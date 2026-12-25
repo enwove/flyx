@@ -476,7 +476,8 @@ a host copy keeps its place. Other layers run as [routed experts](#routed-expert
 slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
 rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
 for all of them. In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
-on a second stream (32 blocks) beside the block's `latent_down` and the MLP beside its experts, which read none of
+on a second stream (16 blocks: **Why these defaults**, below) beside the block's
+`latent_down` and the MLP beside its experts, which read none of
 what they write. A block that routes from its layer's side rows, on a router that reads them as they are
 (`router_f32`) and a routing that writes nothing the mixer reads, launches its router, its routing and the plan as
 soon as those rows are written (the layer's side READ, the MTP layer's side norm), so that its copies run beside the
@@ -543,7 +544,16 @@ its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-expe
 
 `cuda_bench expert_cache` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
-16 blocks to 256 alike.
+16 blocks to 256 alike. On an RTX 5090 (driver 595.112.13, its link at PCIe 5.0 x8 as it ran) the plan and an empty
+fill take 2.5 us a layer, and the copies run at 25.7 to 26.8 GB/s from 4 blocks to 256 alike, the copy engine at 27.8
+to 28.6 GB/s.
+
+A latent block's copies beside its mixer take 16 blocks (`kExpertCacheBesideBlocks`), on decodes that ran faster with
+them than with 32: Mistral 5 Nano (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`, its MXFP4 file alone,
+the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md)'s 256K request
+(259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
+`flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
+36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.
 
 ## Dense layer streaming
 

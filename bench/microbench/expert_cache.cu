@@ -117,7 +117,7 @@ void bench_expert_cache() {
     CK(cudaMemcpy(layer.t.copy, copy.data(), copy.size() * sizeof(ExpertCacheCopy), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(layer.t.copies, &n, 4, cudaMemcpyHostToDevice));
     std::printf("  %2d copies of %.2f MB:", n, double(B) / 1e6);
-    for (int blocks : {16, 32, 64, 128, 256}) {
+    for (int blocks : {4, 8, 16, 32, 64, 128, 256}) {
       const double us = median_us([&] { expert_cache_fill(layer.t, st, blocks); });
       std::printf("  %d blocks %.1f GB/s (%.0f us)", blocks, double(n) * double(B) / us / 1e3, us);
     }
