@@ -7,8 +7,9 @@
 //                    "device" -> latches sticky FLYX_ERR_DEVICE on next prefill/rewind/read/memory
 //                    "oom"    -> returns FLYX_ERR_OOM on prefill/prefill_ex
 //                    absent/empty -> delegates cleanly to cpu_ref
-//   delay_ms=N     optional delay (ms) inside prefill/prefill_ex before injecting a fault, so concurrent requests
-//                  can queue deterministically behind the failing request
+//   release=PATH   optional gate file: when set, a triggered fault waits until PATH exists (bounded 10s safety
+//                  timeout) before returning, so concurrent requests can queue deterministically behind it
+//   delay_ms=N     optional delay (ms) before injecting a fault (used when release= is not set)
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -17,6 +18,8 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "flyx/backend_abi.h"
@@ -40,6 +43,7 @@ const flyx_backend_api* g_cpu = nullptr;
 flyx_backend_api g_api{};
 bool g_initialized = false;
 std::string g_trigger_path;
+std::string g_release_path;
 int g_delay_ms = 0;
 std::atomic<bool> g_device_latched{false};
 std::atomic<bool> g_last_oom{false};
@@ -71,12 +75,6 @@ const flyx_backend_api* load_cpu_ref() {
   if (!h) return nullptr;
   auto entry = reinterpret_cast<flyx_backend_entry_fn>(GetProcAddress(h, FLYX_BACKEND_ENTRY));
   return entry ? entry() : nullptr;
-#elif defined(__APPLE__)
-  const std::filesystem::path lib_path = dir / "libflyx-cpu_ref.dylib";
-  void* h = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!h) return nullptr;
-  auto entry = reinterpret_cast<flyx_backend_entry_fn>(dlsym(h, FLYX_BACKEND_ENTRY));
-  return entry ? entry() : nullptr;
 #else
   const std::filesystem::path lib_path = dir / "libflyx-cpu_ref.so";
   void* h = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -106,10 +104,23 @@ FaultMode read_fault_mode() {
 }
 
 void maybe_delay() {
+  std::string release_path;
   int ms = 0;
   {
     std::lock_guard<std::mutex> lock(g_mu);
+    release_path = g_release_path;
     ms = g_delay_ms;
+  }
+  if (!release_path.empty()) {
+    const std::filesystem::path fs_path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(release_path.data()), release_path.size()));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::error_code ec;
+    while (!std::filesystem::exists(fs_path, ec) && std::chrono::steady_clock::now() < deadline) {
+      ec.clear();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return;
   }
   if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
@@ -117,6 +128,7 @@ void maybe_delay() {
 int wrap_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   std::string filtered;
   std::string trigger;
+  std::string release;
   int delay = 0;
   if (opts && opts->options && *opts->options) {
     const std::string all = opts->options;
@@ -127,6 +139,8 @@ int wrap_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
       at = end + 1;
       if (kv.rfind("trigger=", 0) == 0) {
         trigger = kv.substr(8);
+      } else if (kv.rfind("release=", 0) == 0) {
+        release = kv.substr(8);
       } else if (kv.rfind("delay_ms=", 0) == 0) {
         delay = std::atoi(kv.substr(9).c_str());
       } else if (!kv.empty()) {
@@ -138,6 +152,7 @@ int wrap_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   {
     std::lock_guard<std::mutex> lock(g_mu);
     g_trigger_path = trigger;
+    g_release_path = release;
     g_delay_ms = delay;
   }
   g_device_latched.store(false, std::memory_order_release);

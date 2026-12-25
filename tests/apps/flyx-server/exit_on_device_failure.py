@@ -43,8 +43,14 @@ _DEVICE_FAULT = "the GPU's CUDA context failed (test); restart flyx"
 class RunningServer:
     """Starts `flyx serve` with libflyx-test-fault and captures stderr lines in real time."""
 
-    def __init__(self, exe: Path, model: Path, tmp: Path, trigger: Path, *, extra_options=(), delay_ms: int = 0):
-        backend_opt = f"trigger={trigger}" + (f",delay_ms={delay_ms}" if delay_ms > 0 else "")
+    def __init__(self, exe: Path, model: Path, tmp: Path, trigger: Path, *,
+                 extra_options=(), release: Path | None = None, delay_ms: int = 0):
+        opts = [f"trigger={trigger}"]
+        if release is not None:
+            opts.append(f"release={release}")
+        if delay_ms > 0:
+            opts.append(f"delay_ms={delay_ms}")
+        backend_opt = ",".join(opts)
         env = server_env(tmp, exe)
         env["CUDA_VISIBLE_DEVICES"] = ""
         cmd = [
@@ -164,10 +170,11 @@ def check_default_stays_alive(exe: Path, model: Path, tmp: Path):
 def check_exit_on_device_fault_and_queued(exe: Path, model: Path, tmp: Path):
     """With --exit-on-device-failure: triggering + queued requests both get complete 503 JSON, then server exits 1."""
     trigger = tmp / "trigger_exit_dev"
+    release = tmp / "release_exit_dev"
     srv = RunningServer(
         exe, model, tmp / "exit_dev", trigger,
         extra_options=["--exit-on-device-failure", "--sessions", "1"],
-        delay_ms=400,
+        release=release,
     )
     try:
         cl = Client(srv.url)
@@ -176,10 +183,23 @@ def check_exit_on_device_fault_and_queued(exe: Path, model: Path, tmp: Path):
 
         trigger.write_text("device\n", encoding="utf-8")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(_chat, Client(srv.url), "The quick brown fox jumps over the lazy dog")
-            wait_telemetry(cl, lambda t: t["state"]["running"] == 1, 5)
-            f2 = pool.submit(_chat, Client(srv.url), "Another queued prompt waiting behind the failing request")
-            wait_telemetry(cl, lambda t: t["state"]["queued"] == 1, 5)
+            try:
+                f1 = pool.submit(_chat, Client(srv.url), "The quick brown fox jumps over the lazy dog")
+                t_run = wait_telemetry(cl, lambda t: isinstance(t, dict) and t.get("state", {}).get("running") == 1, 10)
+                assert isinstance(t_run, dict) and t_run.get("state", {}).get("running") == 1, t_run
+                f2 = pool.submit(_chat, Client(srv.url), "Another queued prompt waiting behind the failing request")
+                t_q = wait_telemetry(
+                    cl,
+                    lambda t: (isinstance(t, dict)
+                               and t.get("state", {}).get("running") == 1
+                               and t.get("state", {}).get("queued") == 1),
+                    10,
+                )
+                assert (isinstance(t_q, dict)
+                        and t_q.get("state", {}).get("running") == 1
+                        and t_q.get("state", {}).get("queued") == 1), t_q
+            finally:
+                release.write_text("go\n", encoding="utf-8")
             st1, r1 = f1.result(timeout=15)
             st2, r2 = f2.result(timeout=15)
 
