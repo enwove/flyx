@@ -135,11 +135,11 @@ class PlanAllocator {
   // their set_resource_plan, so a failed or throwing external call leaves the state unknown too.
   void invalidate() noexcept;
 
-  // Decode rounds let experts of the bound layout change places with cold ones (flyx_backend_api::expert_cache_moves):
-  // the facts about the bound state name what the device holds now, so the next layout is priced and packed from it.
-  // The bound plans of the sessions stay active: their residency is the backend's to keep.  After invalidate() the
-  // decode residents the next solve keeps are renamed (the backend still holds what it bound); under a prompt pass's
-  // plan nothing is.  Returns whether any fact changed.
+  // Decode rounds let experts of the bound layout change places with cold ones or with each other
+  // (flyx_backend_api::expert_cache_moves): the facts about the bound state name what the device holds now, so the
+  // next layout is priced and packed from it.  The bound plans of the sessions stay active: their residency is the
+  // backend's to keep.  After invalidate() the decode residents the next solve keeps are renamed (the backend still
+  // holds what it bound); under a prompt pass's plan nothing is.  Returns whether any fact changed.
   bool exchange_residents(const flyx_expert_move* moves, size_t n);
   // The layers of the last decode plan published whose rounds replace their experts (flyx_expert_cache_layer::live,
   // asked after the publish where AllocateRequest::expert_cache), physical: their rounds may move experts, which the
