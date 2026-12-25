@@ -194,19 +194,44 @@ struct AdapterPart {
 };
 using AdapterPiece = std::vector<AdapterPart>;
 
-// A block's adapted rank: its linears' with an adapter, one rank and scale (0: none on any), the scale to *scale.
-int block_rank(const flyx_lora* l, int n, float* scale_out = nullptr) {
-  int rank = 0;
-  float scale = 0.f;
+// Whether any of a block's `n` linears carries an adapter (refusing negative ranks).
+bool any_lora(const flyx_lora* l, int n) {
+  bool any = false;
   for (int i = 0; i < n; ++i) {
     expect(l[i].rank >= 0, "an adapter of a negative rank");
-    if (l[i].rank == 0) continue;  // none on this linear (a block built zeroed has none on any)
-    if (!rank) rank = l[i].rank, scale = l[i].scale;
-    expect(l[i].rank == rank && l[i].scale == scale, "a block's adapters of ranks or scales apart");
+    any = any || l[i].rank > 0;
   }
-  if (scale_out && rank) *scale_out = scale;
-  return rank;
+  return any;
 }
+
+// An adapter's rank as uploaded: its stored rank's up to a multiple of 8 (the second GEMM's K: gemm() takes those),
+// the a's rows past it and the b's columns zeros, so that B(Ax) is the same (r 1, 3 and 4 are on the Hub).
+int padded_rank(int rank) { return interfaces::adapter_sizing::padded_rank(rank); }
+
+}  // namespace
+
+// A block's adapters' metadata (per-linear padded rank, scale, u_off, in_rank, out_rank, max_rank) without uploading
+// weights: used both by the size model (shape_blocks -> row_needs) and by block_lora / moe_lora.
+Adapters shape_adapters(const flyx_lora* l, int n) {
+  Adapters a;
+  if (!any_lora(l, n)) return a;
+  a.n_in = n - 1;
+  int off = 0;
+  for (int i = 0; i < n; ++i) {
+    if (i < a.n_in) a.u_off[i] = off;
+    if (l[i].rank <= 0) continue;
+    const int rk = padded_rank(l[i].rank);
+    a.rank[i] = rk;
+    a.scale[i] = l[i].scale;
+    a.max_rank = std::max(a.max_rank, rk);
+    if (i < a.n_in) off += rk;
+    else a.out_rank = rk;
+  }
+  a.in_rank = off;
+  return a;
+}
+
+namespace {
 
 // The inputs and outputs of an attention block's q, k, v, o and of an MLP block's gate, up, down.
 void attn_dims(const flyx_attn_block& b, int in[4], int out[4]) {
@@ -235,23 +260,19 @@ struct AdapterOrder {
   WeightLoader::RowOrder out_cols;
 };
 
-// An adapter's rank as uploaded: its stored rank's up to a multiple of 8 (the second GEMM's K: gemm() takes those),
-// the a's rows past it and the b's columns zeros, so that B(Ax) is the same (r 1, 3 and 4 are on the Hub).
-int padded_rank(int rank) { return interfaces::adapter_sizing::padded_rank(rank); }
-
-// A target block's own adapters as uploaded (ABI 43; n linears, the last one's input its own): the a's of the n - 1
-// linears that read the block's input stacked, the last one's a, then each b, of the padded rank; a linear without an
-// adapter in an adapted block as zeros of its shape (in[i] inputs, out[i] outputs).  None on any linear: nothing.
+// A target block's own adapters as uploaded (ABI 43; n linears, the last one's input its own): the active a's of the
+// n - 1 linears that read the block's input stacked, the last one's a, then each active b, each active linear padded
+// individually to a multiple of 8; rank-0 linears are omitted (empty AdapterPiece, 0 bytes).  None on any linear:
+// nothing.
 std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const flyx_lora* l, int n, const int* in,
                                          const int* out, const AdapterOrder& order = {}) {
-  const int stored = block_rank(l, n);
-  if (!stored) return {};
-  const size_t rank = size_t(padded_rank(stored)), more = rank - size_t(stored);
+  if (!any_lora(l, n)) return {};
   auto part = [&](int i, bool a) {
     AdapterPiece p;
-    // None on this linear: rank 0 (a block built zeroed leaves a and b at 0, weight 0, which is no adapter's).
-    const int w = l[i].rank <= 0 ? -1 : a ? l[i].a : l[i].b;
-    if (w < 0) return AdapterPiece{AdapterPart{-1, rank * size_t(a ? in[i] : out[i])}};
+    if (l[i].rank <= 0) return p;
+    const size_t stored = size_t(l[i].rank);
+    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
+    const int w = a ? l[i].a : l[i].b;
     if (a) {
       p.push_back(AdapterPart{w, WeightLoader::numel(L.t(w))});
       if (i == n - 1) p[0].cols = order.out_cols;
@@ -300,9 +321,11 @@ struct AdapterCarve {
   std::set<Key> sized;
   std::map<Key, bf16*> taken;
   void size(const AdapterPiece& parts) {
+    if (parts.empty()) return;
     if (const Key k = key(parts); k.empty() || sized.insert(k).second) left += piece(parts);
   }
   bf16* take(WeightLoader& L, const AdapterPiece& parts) {
+    if (parts.empty()) return nullptr;
     if (L.model()->slab_sink && L.model()->slab_sink->measure_only) return nullptr;
     struct SuspendSlab {
       flyx_bmodel* m;
@@ -359,18 +382,17 @@ struct AdapterCarve {
   }
 };
 
-// A target block's own adapters (ABI 43): one rank and scale on the linears that have one, zeros on the others; each
-// of its linear's shape (in[i] inputs, out[i] outputs), stored bf16, f16 or f32 (uploaded as bf16); carved from
-// `carve`.
+// A target block's own adapters (ABI 43): each adapted linear with its own padded rank and finite float32 scale,
+// rank-0 linears omitted; each of its linear's shape (in[i] inputs, out[i] outputs), stored bf16, f16 or f32
+// (uploaded as bf16); carved from `carve`.
 Adapters block_lora(WeightLoader& L, const flyx_lora* l, int n, const int* in, const int* out, AdapterCarve& carve,
                     const AdapterOrder& order = {}) {
-  Adapters a;
-  const int stored = block_rank(l, n, &a.scale);
-  if (!stored) return a;
-  a.rank = padded_rank(stored);
-  expect(std::isfinite(a.scale), "an adapter's scale is not finite");
+  Adapters a = shape_adapters(l, n);
+  if (!a) return a;
   for (int i = 0; i < n; ++i) {
     if (l[i].rank <= 0) continue;
+    expect(std::isfinite(l[i].scale), "an adapter's scale is not finite");
+    const int stored = l[i].rank;
     const flyx_tensor_view *ta = L.t(l[i].a), *tb = L.t(l[i].b);
     auto floats = [](const flyx_tensor_view* t) {
       return t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32;
@@ -400,34 +422,37 @@ void rel_dims(const flyx_rel_attn_block& b, int in[kRelLoras], int out[kRelLoras
   std::copy(o, o + kRelLoras, out);
 }
 
-// A sparse MoE's routed experts' adapters (ABI 92) as uploaded, of the padded rank: gate's and up's a's stacked (the
-// experts share them), down's a (an expert's own, each expert's rows widened), then gate's, up's (an expert's own) and
-// down's b, widened with zero columns; a linear without one zeros of its shape.
+// A sparse MoE's routed experts' adapters (ABI 92) as uploaded, each active linear padded individually to a multiple
+// of 8: active gate's and up's a's stacked (the experts share them), down's a (an expert's own, each expert's rows
+// widened), then active gate's, up's (an expert's own) and down's b, widened with zero columns; rank-0 linears are
+// omitted (empty AdapterPiece).
 std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
   const flyx_lora* l = b.lora;
-  const int stored = block_rank(l, 3);
-  if (!stored) return {};
-  const size_t rank = size_t(padded_rank(stored)), more = rank - size_t(stored);
+  if (!any_lora(l, 3)) return {};
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   auto b_piece = [&](int i, size_t rows) {
-    if (l[i].rank <= 0) return AdapterPiece{AdapterPart{-1, rank * rows}};
+    if (l[i].rank <= 0) return AdapterPiece{};
+    const size_t stored = size_t(l[i].rank);
+    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
     AdapterPart p{l[i].b, rank * rows};
     if (more) p.width = rank;
     return AdapterPiece{p};
   };
   std::vector<AdapterPiece> pieces(2);
   for (int i : {0, 1}) {
-    if (l[i].rank <= 0) {
-      pieces[0].push_back(AdapterPart{-1, rank * H});
-      continue;
-    }
-    pieces[0].push_back(AdapterPart{l[i].a, size_t(stored) * H});
+    if (l[i].rank <= 0) continue;
+    const size_t stored = size_t(l[i].rank);
+    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
+    pieces[0].push_back(AdapterPart{l[i].a, stored * H});
     if (more) pieces[0].push_back(AdapterPart{-1, more * H});
   }
-  AdapterPart down_a{l[2].a, E * rank * I};
-  if (l[2].rank > 0 && more) down_a.depth = rank;
-  if (l[2].rank <= 0) down_a.w = -1;
-  pieces[1] = {down_a};
+  if (l[2].rank > 0) {
+    const size_t stored = size_t(l[2].rank);
+    const size_t rank = size_t(padded_rank(l[2].rank)), more = rank - stored;
+    AdapterPart down_a{l[2].a, E * rank * I};
+    if (more) down_a.depth = rank;
+    pieces[1] = {down_a};
+  }
   pieces.push_back(b_piece(0, E * I));
   pieces.push_back(b_piece(1, E * I));
   pieces.push_back(b_piece(2, H));
@@ -435,18 +460,17 @@ std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
 }
 
 Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve) {
-  Adapters a;
-  const int stored = block_rank(b.lora, 3, &a.scale);
-  if (!stored) return a;
-  a.rank = padded_rank(stored);
-  expect(std::isfinite(a.scale), "an adapter's scale is not finite");
-  const int64_t E = b.n_experts, I = b.inter, H = b.hidden, r = stored;
+  Adapters a = shape_adapters(b.lora, 3);
+  if (!a) return a;
+  const int64_t E = b.n_experts, I = b.inter, H = b.hidden;
   auto is = [&](const flyx_tensor_view* t, std::initializer_list<int64_t> dims) {
     const bool floats = t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32;
     return floats && t->ndim == int(dims.size()) && std::equal(dims.begin(), dims.end(), t->shape);
   };
   for (int i = 0; i < 3; ++i) {
     if (b.lora[i].rank <= 0) continue;
+    expect(std::isfinite(b.lora[i].scale), "an adapter's scale is not finite");
+    const int64_t r = b.lora[i].rank;
     const flyx_tensor_view *ta = L.t(b.lora[i].a), *tb = L.t(b.lora[i].b);
     expect(i < 2 ? is(ta, {r, H}) && is(tb, {E, I, r}) : is(ta, {E, r, I}) && is(tb, {H, r}),
            std::string(ta->name) + ": a routed expert stack's adapter that is not bf16, f16 or f32 " +
@@ -551,14 +575,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     k_rows = halves;
   }
   const bool separate = b.gate == FLYX_GATE_SEPARATE;
-  expect(!separate || (b.gate_w >= 0 && block_rank(b.lora, 4) == 0),
+  expect(!separate || (b.gate_w >= 0 && !any_lora(b.lora, 4)),
          "an attention block's gate weight of its own missing, or adapters beside it");
   int rows = 0;
   expect(!a.v_from_k || (b.v < 0 && b.v_b < 0 && b.lora[FLYX_LIN_V].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
          "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
   a.kv_shared = b.kv_shared != 0;
   expect(!a.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !a.v_from_k && b.q_b < 0 &&
-                          !a.gate && b.sinks < 0 && block_rank(b.lora, 4) == 0),
+                          !a.gate && b.sinks < 0 && !any_lora(b.lora, 4)),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
   // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
   // q's rows (FLYX_GATE_SEPARATE: the layout FLYX_GATE_AFTER_Q gives the kernels)
@@ -706,7 +730,7 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   g.norm = g.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
   if (g.gd.ssm)
-    expect(b.a < 0 && b.D >= 0 && !g.body_only && b.out_norm.offset == 0.0 && !block_rank(b.lora, FLYX_GDN_LINS) &&
+    expect(b.a < 0 && b.D >= 0 && !g.body_only && b.out_norm.offset == 0.0 && !any_lora(b.lora, FLYX_GDN_LINS) &&
                ssm_takes(g.gd),
            "a Mamba-2 block of parts or dimensions the kernels do not take");
   g.w_in = L.lin_stack(gdn_in_weights(b), &rows);
@@ -757,7 +781,7 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   f.hidden = b.hidden;
   f.inter = b.inter;
   f.body_only = b.body_only != 0;
-  expect(!f.body_only || !block_rank(b.lora, 3), "an MLP body (body_only) with adapters");
+  expect(!f.body_only || !any_lora(b.lora, 3), "an MLP body (body_only) with adapters");
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
   // RELU2 is ungated: its up alone in w_gu, inter rows; open's rules hold its limit and its weights
@@ -796,7 +820,7 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   // it too; RELU2's stages: relu2_mlp_rule)
   expect(!f.body_only || f.plain() || relu2,
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
-  expect(f.plain() || (!b.lora[0].rank && !b.lora[1].rank && !b.lora[2].rank),
+  expect(f.plain() || !any_lora(b.lora, 3),
          "adapters on an MLP block of another activation, a post-norm or an out scale");
   int in[3], out[3];
   mlp_dims(b, in, out);
@@ -1293,7 +1317,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (b.has_mlp) {
       const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
       const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;
-      expect(g && g->hidden == b.hidden && !g->has_out_scale && !g->has_per_layer && block_rank(g->lora, 3) == 0,
+      expect(g && g->hidden == b.hidden && !g->has_out_scale && !g->has_per_layer && !any_lora(g->lora, 3),
              "an MoE block's MLP beside its latent experts: not an MLP block of its width, or one with a layer "
              "scalar, a per-layer stage or adapters");
       f.mlp = b.mlp;
@@ -2108,15 +2132,6 @@ ExpertMat shape_experts(const flyx_model_desc& d, const BackendOptions& o, int w
     e.blk = block_mat(kShaped, nullptr, t.dtype, 0, d.weights[w].activations);
   }
   return e;
-}
-
-// A block's adapters as the size model holds them: the padded rank alone, which is all a pass's row buffers read of
-// them (row_needs: the adapter scratch rows, the down-projection's partials, the MoE's expert ids).  The adapters'
-// own weights are the loader's (block_lora), counted with the weights.  A block without any has rank 0.
-Adapters shape_adapters(const flyx_lora* l, int n) {
-  Adapters a;
-  if (const int stored = block_rank(l, n)) a.rank = padded_rank(stored);
-  return a;
 }
 
 // Every block of `d` by its shape alone (into m->blocks, sized to the description); false at a kind not sized so.

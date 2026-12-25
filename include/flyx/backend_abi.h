@@ -342,7 +342,7 @@ typedef struct {
   int32_t q, k, v, o;
   int32_t kv;                          /* state: its K/V cache (layers 1) */
   /* the block's own adapters on q, k, v and o (flyx_linear order), in every pass that runs it (a V-LoRA,
-   * python/convert --lora, or a PEFT adapter: --lora), one rank and scale on the linears that have one (rank 0
+   * python/convert --lora, or a PEFT adapter: --lora), each adapted linear with its own rank and scale (rank 0
    * on the others, none there).  With an output gate q's covers the gate's rows too, its b's rows in lora_gate's
    * layout, which may be another than the weight's (a PEFT adapter's are Hugging Face's, FLYX_GATE_PER_HEAD): the
    * backend reads them as it reads the weight's. */
@@ -410,8 +410,8 @@ typedef struct {
   int32_t state;                       /* its GDN state */
   int32_t head_order;                  /* flyx_gdn_head_order, the state's too */
   int32_t decay;                       /* flyx_gdn_decay */
-  /* the block's own adapters on qkv, z, b, a and out (flyx_gdn_linear order), as an attention block's (one
-   * rank and scale on those that have one), their per-value-head rows (qkv's value rows, z's, b's, a's) and out's a's
+  /* the block's own adapters on qkv, z, b, a and out (flyx_gdn_linear order), as an attention block's (each
+   * adapted linear with its own rank and scale), their per-value-head rows (qkv's value rows, z's, b's, a's) and out's a's
    * columns in lora_head_order, which may be another than the weights' (a PEFT adapter's are Hugging Face's,
    * FLYX_GDN_HEADS_GROUPED): the backend reads them as it reads the weights. */
   flyx_lora lora[FLYX_GDN_LINS];
@@ -806,7 +806,7 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
   /* the block's own adapters on q, k, v, o, gate and rel (flyx_rel_linear order; a PEFT adapter: --lora), as
    * an attention block's: y = W x + scale b (a x) on the rows the linear reads (q, gate and rel the q input's norm, k
-   * and v their own), one rank and scale on those that have one, rank 0 on the others.  A block that shares its
+   * and v their own), each adapted linear with its own rank and scale, rank 0 on the others.  A block that shares its
    * weights with another visit of the layer (a looped pass) shares these too. */
   flyx_lora lora[FLYX_REL_LINS];
 } flyx_rel_attn_block;
@@ -867,7 +867,7 @@ typedef struct {
   flyx_norm out_norm;
   int32_t out_scale;
   /* the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
-   * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
+   * adapter: --lora), each adapted linear with its own rank and scale, rank 0 on the others.  Expert e's
    *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
    *   up_e(h)   likewise
    *   down_e(t) = W_down[e] t + scale b (a[e] t)        a [E, rank, I] an expert's own, b [H, rank] every expert's
@@ -1852,7 +1852,7 @@ typedef struct flyx_prefetch_req {
 } flyx_prefetch_req;
 
 /* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
- * the one that left the device for host memory, and of the one that took its bytes there. */
+ * the one that left its device bytes (for host memory, or for the other's slot), and of the one that took them. */
 typedef struct flyx_expert_move {
   uint64_t out_key, in_key;
 } flyx_expert_move;

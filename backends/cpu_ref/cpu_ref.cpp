@@ -2929,15 +2929,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           for (size_t r = 0; r < R; ++r)
             for (size_t c = 0; c < K; ++c) data(w)[r * K + c] = old[r * K + src(c)];
         };
-        int rank = 0;
-        float scale = 0.f;
+        bool any = false;
         for (int j = 0; j < n; ++j) {
           if (l[j].rank < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
           if (!l[j].rank) continue;  // none on this linear
-          if (!rank) rank = l[j].rank, scale = l[j].scale;
-          if (l[j].rank != rank || l[j].scale != scale)
-            throw std::runtime_error(blk + ": adapters of ranks or scales apart (one rank and scale on the linears "
-                                     "that have one)");
+          if (!std::isfinite(l[j].scale))
+            throw std::runtime_error(blk + ": an adapter's scale is not finite");
+          any = true;
           // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/bind.cpp block_lora): the same rounding.
           for (int w : {l[j].a, l[j].b})
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
@@ -2961,7 +2959,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             });
           }
         }
-        if (k == FLYX_BLOCK_GDN && rank) {
+        if (k == FLYX_BLOCK_GDN && any) {
           const flyx_gdn_block& G = b.gdn;
           if (G.lora_head_order != FLYX_GDN_HEADS_GROUPED && G.lora_head_order != FLYX_GDN_HEADS_TILED)
             throw std::runtime_error(blk + ": GDN adapters in an unknown head order");

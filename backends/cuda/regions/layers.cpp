@@ -200,6 +200,8 @@ bool residual16_pass(const Pass& ps) {
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
 
 namespace {
+bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+
 // Common guard for fusing a block's trailing post-norm residual add with the immediately following block's input
 // RMSNorm staging: strictly fused (Gate 2), single-pass (not a layer-major sub-pass), not paged prefill (where
 // bind_op may re-carve L.scratch before the next node), not a wide round, and next block dense-resident (never
@@ -259,17 +261,20 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 // x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
 // added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
 // by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
-// SwiGLU's), the bits of the unfused calls.  Never the GLU epilogue or the round GLU (SwiGLU's), nothing after down
-// (open's rules).
+// SwiGLU's), the bits of the unfused calls.  A GEMM that gemm takes from float32 rows to per-row INT8
+// (try_gemm_i8_row_tma_f32) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
+// GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's rules).
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
+  const bool up_staged = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
+  const bool down_staged = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);
   if (f.body_only) {
-    if (fused && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
+    if (up_staged && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
     else gemm(x, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
-  } else if (fused) {
+  } else if (up_staged) {
     if (!norm_staged) rmsnorm_split(x, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, f.w_gu.q8_inputs());
     gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
   } else {
@@ -280,7 +285,7 @@ void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int l
   // which give the same bits
   const bool split = f.body_only ? can_stage_lin(f.w_down, I, R, L) && I % 64 == 0
                                  : !f.w_down.q8_inputs() || I % 64 == 0;
-  if (fused && split) {
+  if (down_staged && split) {
     swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, FLYX_MOE_RELU2, false, f.act_limit);
     gemm_presplit(f.w_down, H, I, out, H, R, add, L);
   } else {
@@ -450,8 +455,6 @@ static bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L) 
 }
 
 namespace {
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
-
 // The gated norm and out projection of a GDN block's outputs o, rows ld_o apart.  The gated delta product's norm
 // where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
 // delta product's pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one
@@ -510,14 +513,14 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
   } else {  // bf16 rows: a round's rows each the 1..16-row bits too (gemm, Launch::round_rows)
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
-  if (h.lora) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone
-    const int r = h.lora.rank;
+  if (h.lora.out_rank > 0) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone
+    const int r = h.lora.out_rank;
     lora_down_round(x, H, h.lora.a_out, r, H, v.b.lora, r, n, v.L.st);
     LoraUp up;
     up.b[0] = h.lora.b[0];
     up.n[0] = V;
     up.linears = 1;
-    lora_up(v.b.lora, r, r, h.lora.scale, up, v.logits, V, n, v.L);
+    lora_up(v.b.lora, r, r, h.lora.scale[0], up, v.logits, V, n, v.L);
   }
 }
 
@@ -1737,9 +1740,13 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (x16) throw std::logic_error("cuda: a bf16 residual's in-projection is a W4A4 GEMM");
     gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters
-    norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, s->m->need.lora);
-    const int out[4] = {C, vd, gd.nv, gd.nv};
-    lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
+    if (g.lora.in_rank > 0) {
+      norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, s->m->need.lora);
+      const int out[4] = {C, vd, gd.nv, gd.nv};
+      lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
+    } else {
+      norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer);
+    }
   } else {
     norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
     // the fused path's bf16 rows (one update: the gated delta net's, and its gated norm's beside them)
@@ -1766,10 +1773,10 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (gdn_round_fits(replay.d, R, sb.S, sb.s_stride, L, g.w_out.q8_inputs(), tree != nullptr)) {
       if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
                     g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
-                    g.lora ? rv.b.act : nullptr, tree)) {
-        if (g.lora) lora_begin(rv, g.lora.a_out, g.lora.rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
+                    g.lora.out_rank > 0 ? rv.b.act : nullptr, tree)) {
+        if (g.lora.out_rank > 0) lora_begin(rv, g.lora.a_out, g.lora.out_rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
         gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
-        if (g.lora) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
+        if (g.lora.out_rank > 0) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
         return;
       }
     }
@@ -1857,7 +1864,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     }
   }
   gdn_out_project_from(rv, g, R, fused, residual16_pass(ps), o, ld_o);
-  if (g.lora) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
+  if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
 }
 
 // A prefill's attention over a cache whose keys go past its stagings: the device part's whole 64s
@@ -1943,14 +1950,40 @@ bool adapters_beside(int R, const Launch& L) {
 // lora_up takes the scale) where lora_begin left it, else the join with lora_begin's side stream.
 void lora_ready(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
                 const Launch& L) {
+  if (n <= 0) return;
   if (!down_early(R, L)) lora_down(x, ldx, a, n, K, 1.f, rv.b.lora, ldu, R, L);
   if (adapters_beside(R, L)) CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
 }
 // y += b u: lora_up for a round, lora_up_rows for a prefill pass.
-void lora_up_any(const RowView& rv, const Adapters& l, const LoraUp& up, float* y, int ldy, int R, int ldu,
+void lora_up_any(const RowView& rv, int rank, float scale, const LoraUp& up, float* y, int ldy, int R, int ldu,
                  const Launch& L) {
-  if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
-  else lora_up_rows(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
+  if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, rank, scale, up, y, ldy, R, L);
+  else lora_up_rows(rv.b.lora, ldu, rank, scale, up, y, ldy, R, L);
+}
+// Groups active linears in [first, first + count) by identical (rank, scale) so uniform blocks keep the 1-launch fast
+// path while mixed-rank / mixed-scale blocks pick each rank's optimal lora_lanes(rk) and skip rank-0 linears.
+void lora_up_grouped(const RowView& rv, const Adapters& l, int first, int count, const int* out, const int* y_col,
+                     float* y, int ldy, int R, int ldu, const Launch& L) {
+  const int u_base = l.u_off[first];
+  bool done[6] = {};
+  for (int i = 0; i < count; ++i) {
+    const int idx = first + i;
+    if (done[i] || l.rank[idx] <= 0) continue;
+    const int rk = l.rank[idx];
+    const float sc = l.scale[idx];
+    LoraUp up;
+    for (int j = i; j < count; ++j) {
+      const int jdx = first + j;
+      if (done[j] || l.rank[jdx] != rk || l.scale[jdx] != sc) continue;
+      done[j] = true;
+      const int slot = up.linears++;
+      up.b[slot] = l.b[jdx];
+      up.n[slot] = out[j];
+      up.u_col[slot] = l.u_off[jdx] - u_base;
+      up.y_col[slot] = y_col[j];
+    }
+    lora_up_any(rv, rk, sc, up, y, ldy, R, ldu, L);
+  }
 }
 // A wide round's 16 rows at a time over a copy in host memory of one chunk (flyx_seq::copy_chunks for all of the
 // round's rows): the first 16 wait for it and copy the positions written since, the last give its buffer back, the
@@ -1965,7 +1998,7 @@ StrataChunks wide_strip(const StrataChunks& all, bool first, bool last) {
 
 void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
                 const Launch& L) {
-  if (!down_early(R, L)) return;  // lora_*_end's
+  if (n <= 0 || !down_early(R, L)) return;  // lora_*_end's
   // a round's one launch (lora_down_round, decoding's latency), a prefill pass's split over K (its tiles fill the GPU)
   auto down = [&](cudaStream_t st) {
     if (round_adapters(R, L)) lora_down_round(x, ldx, a, n, K, rv.b.lora, ldu, R, st);
@@ -1983,66 +2016,61 @@ void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx
 
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
                  int R, int ldu, const Launch& L) {
-  const int r = l.rank;
-  lora_ready(rv, l.a_in, linears * r, x, ldx, K, R, ldu, L);
-  LoraUp up;
-  up.linears = linears;
-  for (int i = 0, col = 0; i < linears; col += out[i], ++i) {
-    up.b[i] = l.b[i];
-    up.n[i] = out[i];
-    up.u_col[i] = i * r;
-    up.y_col[i] = col;
-  }
-  lora_up_any(rv, l, up, rv.b.proj, rv.ld_proj, R, ldu, L);
+  if (l.in_rank <= 0) return;
+  lora_ready(rv, l.a_in, l.in_rank, x, ldx, K, R, ldu, L);
+  int y_col[5] = {};
+  for (int i = 0, col = 0; i < linears; col += out[i], ++i) y_col[i] = col;
+  lora_up_grouped(rv, l, 0, linears, out, y_col, rv.b.proj, rv.ld_proj, R, ldu, L);
 }
 
 void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
                   int ldu, const Launch& L) {
-  lora_ready(rv, l.a_out, l.rank, x, ldx, K, R, ldu, L);
+  if (l.out_rank <= 0) return;
+  lora_ready(rv, l.a_out, l.out_rank, x, ldx, K, R, ldu, L);
   LoraUp up;
   up.linears = 1;
   up.b[0] = l.b[linear];
   up.n[0] = H;
-  lora_up_any(rv, l, up, rv.b.x, H, R, ldu, L);
+  lora_up_any(rv, l.out_rank, l.scale[linear], up, rv.b.x, H, R, ldu, L);
 }
 
 // The last linear's (o, down), whose product goes to the residual rows.
 void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R, int ldu,
               const Launch& L) {
-  lora_begin(rv, l.a_out, l.rank, x, ldx, K, R, ldu, L);
+  if (l.out_rank <= 0) return;
+  lora_begin(rv, l.a_out, l.out_rank, x, ldx, K, R, ldu, L);
   lora_out_end(rv, l, linear, x, ldx, K, H, R, ldu, L);
 }
 
 // A block's norm and in-projection (norm_project), its adapters' first product beside the projection, from the
 // producer's float32 rows (rv.b.h).
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
-                          const Adapters& l, int linears, int ldu) {
+                          const Adapters& l, int ldu) {
+  if (l.in_rank <= 0) {
+    norm_and_project(rv, R, n, w, N, H, fused);
+    return;
+  }
   const Launch& L = rv.L;
   if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
   else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
-  lora_begin(rv, l.a_in, linears * l.rank, rv.b.h, H, H, R, ldu, L);
+  lora_begin(rv, l.a_in, l.in_rank, rv.b.h, H, H, R, ldu, L);
   if (fused) gemm_presplit(w, N, H, rv.b.proj, rv.ld_proj, R, false, L);
   else gemm(rv.b.h, H, w, N, H, rv.b.proj, rv.ld_proj, R, false, L);
 }
 
 namespace {
 // After their linears' GEMMs: the adapters of `linears` linears from l.b[first] that read one input x [R][K], a their
-// a's stacked: u = x a^T, then each one's y[.][y_col[i] + n] += b u (out[i] outputs).  A relative attention's
-// (RelAttnBlock::lora), whose inputs are its own (q, gate and rel the q input's; k, v and o each its own).
+// active a's stacked: u = x a^T, then each active one's y[.][y_col[i] + n] += b u (out[i] outputs).  A relative
+// attention's (RelAttnBlock::lora), whose inputs are its own (q, gate and rel the q input's; k, v and o each its own).
 void lora_after(const RowView& rv, const Adapters& l, const bf16* a, int first, int linears, const int* out,
                 const int* y_col, const float* x, int K, float* y, int ldy, int R, int ldu) {
+  int total_r = 0;
+  for (int i = 0; i < linears; ++i) total_r += l.rank[first + i];
+  if (total_r <= 0) return;
   const Launch& L = rv.L;
-  lora_begin(rv, a, linears * l.rank, x, K, K, R, ldu, L);
-  lora_ready(rv, a, linears * l.rank, x, K, K, R, ldu, L);
-  LoraUp up;
-  up.linears = linears;
-  for (int i = 0; i < linears; ++i) {
-    up.b[i] = l.b[first + i];
-    up.n[i] = out[i];
-    up.u_col[i] = i * l.rank;
-    up.y_col[i] = y_col[i];
-  }
-  lora_up_any(rv, l, up, y, ldy, R, ldu, L);
+  lora_begin(rv, a, total_r, x, K, K, R, ldu, L);
+  lora_ready(rv, a, total_r, x, K, K, R, ldu, L);
+  lora_up_grouped(rv, l, first, linears, out, y_col, y, ldy, R, ldu, L);
 }
 
 // Stage whole 16-row Strata tiles in the unused activation buffer for contiguous copies to host memory.  With
@@ -2108,8 +2136,8 @@ int qsa_decode_tc(const Launch& L) {
 
 void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused) {
   const int H = a.hidden, nkv = a.nkv, hd = a.hd;
-  if (a.lora) {
-    norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
+  if (a.lora.in_rank > 0) {
+    norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, ldu);
     const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
     lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, rv.L);
   } else {
@@ -2184,7 +2212,7 @@ bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split) {
   const int H = a.hidden, w = a.nh * a.hd;
   const Launch& L = rv.L;
-  if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, w, w, R, ldu, L);
+  if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
   if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
     // supported() refuses adapters on such a block at load, and a body (norm_add adds to x, which a body writes)
     if (a.lora) throw std::logic_error("cuda: adapters on an attention block with a norm after o");
@@ -2197,7 +2225,7 @@ void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, boo
   } else {
     gemm(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, !a.body_only, L, a.o_b);
   }
-  if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, w, w, H, R, ldu, L);
+  if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, w, w, H, R, ldu, L);
 }
 
 namespace {
@@ -2568,18 +2596,18 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     }
   }
   if (x16) {
-    if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
+    if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
-    if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
+    if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
   } else if (!a.post_norm.w && !split && residual16_pass(ps)) {
     // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
-    if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
+    if (a.lora.out_rank > 0) lora_begin(rv, a.lora.a_out, a.lora.out_rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L);
     add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
     if (a.o_b) add_bias(rv.b.x, H, a.o_b, R, H, st);
-    if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
+    if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
   } else {
     attn_out_project_fused(ps, a, R, ldu, split, fused);
   }
@@ -2683,35 +2711,36 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
   const int gu[2] = {I, I};
-  norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, 2, ldu);
+  norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, ldu);
   // the SwiGLU rows: I apart beside staged ones, rv.ld_act apart from the generic producer
   const int lda = fused ? I : rv.ld_act;
   const float* act = rv.b.act;  // the SwiGLU's float32 rows (beside the staged ones), the adapters' (attn_layer)
-  // The SwiGLU takes gate's and up's second products (lora_up's bits) as it reads them, for an adapter of one lane an
-  // output (lora_lanes: rank 16, 24, 40, ...): a round's one launch fewer, a prefill pass's (16 rows a block) no pass
-  // over gate|up's rows of its own.  More lanes: their b rows (64 bytes an output and more) outrun the L1 a block's
-  // 16 rows share, and their work the launch the SwiGLU saves.  Measured as lora_up's lanes are (option lora_glu=0:
-  // gate's and up's in lora_up): rank 16, plain decoding 85.7 tok/s against 85.1, MTP 57.5 rounds/s against 57.0.
+  float* act_also = f.lora.out_rank > 0 ? rv.b.act : nullptr;
+  // The SwiGLU takes gate's and up's second products (lora_up's bits) as it reads them, when both gate and up share
+  // one active rank and scale of one lane an output (lora_lanes: rank 16, 24, 40, ...): a round's one launch fewer,
+  // a prefill pass's (16 rows a block) no pass over gate|up's rows of its own.  More lanes, asymmetric ranks/scales,
+  // or a single active half fall cleanly into lora_in_end + swiglu_split.
   const bool glu = !L.opt || L.opt->lora_glu;
-  if (fused && glu && lora_lanes(f.lora.rank, L.opt ? L.opt->lora_lanes : 0) == 1) {
-    lora_ready(rv, f.lora.a_in, 2 * f.lora.rank, rv.b.h, H, H, R, ldu, L);
+  if (fused && glu && f.lora.rank[0] > 0 && f.lora.rank[0] == f.lora.rank[1] && f.lora.scale[0] == f.lora.scale[1] &&
+      lora_lanes(f.lora.rank[0], L.opt ? L.opt->lora_lanes : 0) == 1) {
+    lora_ready(rv, f.lora.a_in, f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
     LoraGlu lg;
     lg.u = rv.b.lora;
     lg.ldu = ldu;
     lg.gate = f.lora.b[0];
     lg.up = f.lora.b[1];
-    lg.rank = f.lora.rank;
-    lg.scale = f.lora.scale;
-    swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), rv.b.act, lg);
+    lg.rank = f.lora.rank[0];
+    lg.scale = f.lora.scale[0];
+    swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, lg);
   } else {
-    lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
-    if (fused) swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), rv.b.act);
+    if (f.lora.in_rank > 0) lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
+    if (fused) swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also);
     else swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, st);
   }
-  lora_begin(rv, f.lora.a_out, f.lora.rank, act, lda, I, R, ldu, L);
+  if (f.lora.out_rank > 0) lora_begin(rv, f.lora.a_out, f.lora.out_rank, act, lda, I, R, ldu, L);
   if (fused) gemm_presplit(f.w_down, H, I, rv.b.x, H, R, true, L);
   else gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L);
-  lora_out_end(rv, f.lora, 2, act, lda, I, H, R, ldu, L);
+  if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, act, lda, I, H, R, ldu, L);
 }
 
 namespace {
@@ -3424,7 +3453,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     gemm(rv.b.h, H, a.w_rel, nh * dr, H, rv.b.proj + 2 * q_dim, rv.ld_proj, R, false, L);
     gemm(rv.b.h, H, a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
   }
-  if (a.lora) {  // q's, gate's and rel's adapters on the q input's normed rows (rv.b.h: the generic layer's)
+  if (a.lora.rank[kRelLoraQ] + a.lora.rank[kRelLoraGate] + a.lora.rank[kRelLoraRel] > 0) {
+    // q's, gate's and rel's adapters on the q input's normed rows (rv.b.h: the generic layer's)
     const int out[3] = {q_dim, q_dim, nh * dr}, col[3] = {0, q_dim, 2 * q_dim};
     lora_after(rv, a.lora, a.lora.a_in, kRelLoraQ, 3, out, col, rv.b.h, H, rv.b.proj, rv.ld_proj, R, ldu);
   }
@@ -3450,9 +3480,9 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       dyn = dyn_dst;
       project_pair(x, n, w, kv_dim, raw_dst, kv_dim, taps, nkv * a.conv, dyn);
     }
-    if (a.lora) {  // k's or v's adapter on its input's normed rows (rv.b.h), before the ShortConv
+    if (a.lora.rank[lin] > 0) {  // k's or v's adapter on its input's normed rows (rv.b.h), before the ShortConv
       const int col = 0;
-      lora_after(rv, a.lora, a.lora.a_in + size_t(lin) * a.lora.rank * H, lin, 1, &kv_dim, &col, rv.b.h, H, raw_dst,
+      lora_after(rv, a.lora, a.lora.a_in + size_t(a.lora.u_off[lin]) * H, lin, 1, &kv_dim, &col, rv.b.h, H, raw_dst,
                  kv_dim, R, ldu);
     }
     if (!fuse_kv_sc) {
@@ -3654,7 +3684,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   ask_experts(false);
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
-  if (a.lora) {  // o's adapter on the gated attention's float32 rows
+  if (a.lora.out_rank > 0) {  // o's adapter on the gated attention's float32 rows
     const int col = 0;
     lora_after(rv, a.lora, a.lora.a_out, kRelLoraO, 1, &H, &col, rv.b.act, q_dim, rv.b.post_raw, H, R, ldu);
   }
@@ -5156,23 +5186,22 @@ void MoeRun::start_shared_side() {
 // The adapters' second products on gate's and up's rows (moe_gu [R K][2 I]), their first (one a for every expert) on
 // the rows the experts read.
 void MoeRun::lora_gate_up(const Slice& x) {
-  if (!f.lora) return;
-  const int r = f.lora.rank;
-  lora_begin(rv, f.lora.a_in, 2 * r, x.in, H, H, x.rows, ldu, L);
-  lora_ready(rv, f.lora.a_in, 2 * r, x.in, H, H, x.rows, ldu, L);
-  moe_lora_gate_up(rv.b.lora, ldu, x.lora_ids, x.rows, K, f.lora.b[0], f.lora.b[1], I, r, f.lora.scale, rv.b.moe_gu,
-                   2 * I, st);
+  if (f.lora.in_rank <= 0) return;
+  lora_begin(rv, f.lora.a_in, f.lora.in_rank, x.in, H, H, x.rows, ldu, L);
+  lora_ready(rv, f.lora.a_in, f.lora.in_rank, x.in, H, H, x.rows, ldu, L);
+  moe_lora_gate_up(rv.b.lora, ldu, x.lora_ids, x.rows, K, f.lora.b[0], f.lora.rank[0], f.lora.scale[0], f.lora.b[1],
+                   f.lora.rank[1], f.lora.scale[1], I, rv.b.moe_gu, 2 * I, st);
 }
 
 // Down's adapter: v = sum_k w_k (a[e_k] act_k) a row, then out += b (scale v).
 void MoeRun::lora_down(const Slice& x) {
-  if (!f.lora) return;
-  moe_lora_down(rv.b.moe_act, I, x.lora_ids, x.w, x.rows, K, f.lora.a_out, I, f.lora.rank, rv.b.lora, ldu, st);
+  if (f.lora.out_rank <= 0) return;
+  moe_lora_down(rv.b.moe_act, I, x.lora_ids, x.w, x.rows, K, f.lora.a_out, I, f.lora.out_rank, rv.b.lora, ldu, st);
   LoraUp up;
   up.b[0] = f.lora.b[2];
   up.n[0] = H;
   up.linears = 1;
-  lora_up_any(rv, f.lora, up, x.out, H, x.rows, ldu, L);
+  lora_up_any(rv, f.lora.out_rank, f.lora.scale[2], up, x.out, H, x.rows, ldu, L);
 }
 
 // moe_gu's rows activated: with to_q8, where down reads 8-bit rows, into the scratch in those; else into moe_act.

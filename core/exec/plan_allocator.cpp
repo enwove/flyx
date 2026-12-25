@@ -418,7 +418,6 @@ bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) 
   std::shared_ptr<plan::ActiveWeightLayout> weights =
       active_weights_ ? std::make_shared<plan::ActiveWeightLayout>(*active_weights_) : nullptr;
   plan::KeySet residents = last_decode_resident_keys_;
-  bool changed = false;
   for (size_t i = 0; i < n; ++i) {
     const uint64_t a = moves[i].out_key, b = moves[i].in_key;
     if (pool)
@@ -441,13 +440,14 @@ bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) 
     const bool had_a = residents.erase(a) > 0, had_b = residents.erase(b) > 0;
     if (had_a) residents.insert(b);
     if (had_b) residents.insert(a);
-    changed |= had_a != had_b;
   }
-  if (!changed) return false;
-  if (pool) {
-    pool->seal();
-    decode_pool_ = std::move(pool);
-  }
+  if (pool) pool->seal();
+  // Two residents that exchange slots leave the residents as they were, not the slots: the next layout is solved from
+  // where the device holds them.
+  if (residents == last_decode_resident_keys_ && plan::same_bound_pool(pool, decode_pool_) &&
+      plan::same_weight_layout(weights, active_weights_))
+    return false;
+  if (pool) decode_pool_ = std::move(pool);
   if (weights) active_weights_ = std::move(weights);
   last_decode_resident_keys_ = std::move(residents);
   ++epoch_;

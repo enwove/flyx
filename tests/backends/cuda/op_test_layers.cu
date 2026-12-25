@@ -849,17 +849,25 @@ void test_lora_kernels() {
 // round, and of a wide round (17 and FLYX_MAX_WIDE_ROWS), whose rows the generic MoE layer hands these kernels
 // at once.
 namespace {
-void moe_lora_case(int E, int K, int I, int r, int rows) {
-  seed("moe lora", r, rows * 1000 + I);
+void moe_lora_case(int E, int K, int I, int rg, int ru, int rd, float sg, float su, int rows) {
+  seed("moe lora", rg * 100 + ru * 10 + rd, rows * 1000 + I);
   const std::string rt = " (" + std::to_string(K) + " of " + std::to_string(E) + " experts of " + std::to_string(I) +
-                         ", rank " + std::to_string(r) + ", " + std::to_string(rows) + " rows)";
-  const float scale = 1.5f;
-  const int pairs = rows * K, ldu = 2 * r, ldy = 2 * I;
-  Vec bg = randv(size_t(E) * I * r, 0.5 / std::sqrt(r)), bu = randv(size_t(E) * I * r, 0.5 / std::sqrt(r)),
-      a = randv(size_t(E) * r * I, 1.0 / std::sqrt(I));
-  round_bf16(bg);
-  round_bf16(bu);
-  round_bf16(a);
+                         ", ranks g=" + std::to_string(rg) + " u=" + std::to_string(ru) + " d=" + std::to_string(rd) +
+                         ", " + std::to_string(rows) + " rows)";
+  const int pairs = rows * K, ldu = rg + ru, ldy = 2 * I;
+  Vec bg, bu, a;
+  if (rg > 0) {
+    bg = randv(size_t(E) * I * rg, 0.5 / std::sqrt(rg));
+    round_bf16(bg);
+  }
+  if (ru > 0) {
+    bu = randv(size_t(E) * I * ru, 0.5 / std::sqrt(ru));
+    round_bf16(bu);
+  }
+  if (rd > 0) {
+    a = randv(size_t(E) * rd * I, 1.0 / std::sqrt(I));
+    round_bf16(a);
+  }
   std::vector<int> ids(static_cast<size_t>(pairs));
   Vec ew(static_cast<size_t>(pairs));
   for (int row = 0; row < rows; ++row) {  // K distinct experts a row, weights as a router's
@@ -871,40 +879,57 @@ void moe_lora_case(int E, int K, int I, int r, int rows) {
       ew[size_t(row * K + k)] = std::uniform_real_distribution<double>(0.1, 1.0)(rng);
     }
   }
-  const Vec u = randv(size_t(rows) * ldu), y0 = randv(size_t(pairs) * ldy), x = randv(size_t(pairs) * I);
+  const Vec u = ldu > 0 ? randv(size_t(rows) * ldu) : Vec{};
+  const Vec y0 = randv(size_t(pairs) * ldy), x = randv(size_t(pairs) * I);
   int* d_ids = dev<int>(size_t(pairs));
   CK(cuda_copy(d_ids, ids.data(), sizeof(int) * size_t(pairs), cudaMemcpyHostToDevice));
-  bf16 *dbg = up_bf16(bg), *dbu = up_bf16(bu), *da = up_bf16(a);
-  float *du = up(u), *dx = up(x), *dew = up(ew), *y1 = up(y0), *y2 = up(y0), *v1 = dev<float>(size_t(rows) * r),
-        *v2 = dev<float>(size_t(rows) * r);
-  // gate's: u's columns from 0, y's from 0; up's: u's from r, y's from I
+  bf16* dbg = rg > 0 ? up_bf16(bg) : nullptr;
+  bf16* dbu = ru > 0 ? up_bf16(bu) : nullptr;
+  bf16* da = rd > 0 ? up_bf16(a) : nullptr;
+  float* du = ldu > 0 ? up(u) : nullptr;
+  float* dx = up(x);
+  float* dew = up(ew);
+  float* y1 = up(y0);
+  float* y2 = up(y0);
+  float* v1 = rd > 0 ? dev<float>(size_t(rows) * rd) : nullptr;
+  float* v2 = rd > 0 ? dev<float>(size_t(rows) * rd) : nullptr;
+  // gate's: u's columns from 0 (rank rg), y's from 0; up's: u's from rg (rank ru), y's from I; rank 0 skipped
   Vec want = y0;
-  for (int p = 0; p < pairs; ++p)
-    for (int half = 0; half < 2; ++half) {
-      Vec uf(static_cast<size_t>(r));
-      for (int j = 0; j < r; ++j) uf[size_t(j)] = double(float(u[size_t(p / K) * ldu + half * r + j]));
-      ops::moe_lora_gate_up(uf.data(), r, scale, (half ? bu : bg).data(), ids[size_t(p)], I,
-                            want.data() + size_t(p) * ldy + half * I);
+  for (int p = 0; p < pairs; ++p) {
+    if (rg > 0) {
+      Vec uf(static_cast<size_t>(rg));
+      for (int j = 0; j < rg; ++j) uf[size_t(j)] = double(float(u[size_t(p / K) * ldu + j]));
+      ops::moe_lora_gate_up(uf.data(), rg, sg, bg.data(), ids[size_t(p)], I, want.data() + size_t(p) * ldy);
     }
-  moe_lora_gate_up(du, ldu, d_ids, rows, K, dbg, dbu, I, r, scale, y1, ldy, 0);
+    if (ru > 0) {
+      Vec uf(static_cast<size_t>(ru));
+      for (int j = 0; j < ru; ++j) uf[size_t(j)] = double(float(u[size_t(p / K) * ldu + rg + j]));
+      ops::moe_lora_gate_up(uf.data(), ru, su, bu.data(), ids[size_t(p)], I, want.data() + size_t(p) * ldy + I);
+    }
+  }
+  moe_lora_gate_up(du, ldu, d_ids, rows, K, dbg, rg, sg, dbu, ru, su, I, y1, ldy, 0);
   expect("moe_lora_gate_up, against float64" + rt, down(y1, want.size()), want, 2e-5);
-  Vec wv(size_t(rows) * r, 0.0);
-  for (int p = 0; p < pairs; ++p)
-    ops::moe_lora_down(x.data() + size_t(p) * I, I, a.data(), ids[size_t(p)], double(float(ew[size_t(p)])), r,
-                       wv.data() + size_t(p / K) * r);
-  moe_lora_down(dx, I, d_ids, dew, rows, K, da, I, r, v1, r, 0);
-  expect("moe_lora_down, against float64" + rt, down(v1, wv.size()), wv, 2e-5);
+  Vec wv(size_t(rows) * size_t(rd), 0.0);
+  if (rd > 0) {
+    for (int p = 0; p < pairs; ++p)
+      ops::moe_lora_down(x.data() + size_t(p) * I, I, a.data(), ids[size_t(p)], double(float(ew[size_t(p)])), rd,
+                         wv.data() + size_t(p / K) * rd);
+    moe_lora_down(dx, I, d_ids, dew, rows, K, da, I, rd, v1, rd, 0);
+    expect("moe_lora_down, against float64" + rt, down(v1, wv.size()), wv, 2e-5);
+  }
   {  // each row alone: its bits
-    const Vec all_y = down(y1, want.size()), all_v = down(v1, wv.size());
-    bool same = true;
+    const Vec all_y = down(y1, want.size());
+    const Vec all_v = rd > 0 ? down(v1, wv.size()) : Vec{};
     for (int row = 0; row < rows; ++row) {
-      moe_lora_gate_up(du + size_t(row) * ldu, ldu, d_ids + row * K, 1, K, dbg, dbu, I, r, scale,
+      moe_lora_gate_up(du ? du + size_t(row) * ldu : nullptr, ldu, d_ids + row * K, 1, K, dbg, rg, sg, dbu, ru, su, I,
                        y2 + size_t(row) * K * ldy, ldy, 0);
-      moe_lora_down(dx + size_t(row) * K * I, I, d_ids + row * K, dew + row * K, 1, K, da, I, r,
-                    v2 + size_t(row) * r, r, 0);
+      if (rd > 0)
+        moe_lora_down(dx + size_t(row) * K * I, I, d_ids + row * K, dew + row * K, 1, K, da, I, rd,
+                      v2 + size_t(row) * rd, rd, 0);
     }
-    const Vec one_y = down(y2, want.size()), one_v = down(v2, wv.size());
-    same = one_y == all_y && one_v == all_v;
+    const Vec one_y = down(y2, want.size());
+    const Vec one_v = rd > 0 ? down(v2, wv.size()) : Vec{};
+    const bool same = one_y == all_y && one_v == all_v;
     std::printf("  %-4s moe_lora_gate_up, moe_lora_down%s: every row the bits it has alone\n", same ? "ok" : "FAIL",
                 rt.c_str());
     g_fail += !same;
@@ -917,10 +942,14 @@ void test_moe_lora() {
   std::printf("routed experts' adapters (moe_lora_gate_up, moe_lora_down)\n");
   for (const int rows : {1, 5, 17, 40, FLYX_MAX_WIDE_ROWS}) {
     for (const int r : {8, 16}) {
-      moe_lora_case(8, 3, 80, r, rows);
-      moe_lora_case(128, 8, 1152, r, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152
+      moe_lora_case(8, 3, 80, r, r, r, 1.5f, 1.5f, rows);
+      moe_lora_case(128, 8, 1152, r, r, r, 1.5f, 1.5f, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152
     }
-    moe_lora_case(8, 3, 80, 5, rows);  // a rank no multiple of 8: b's rows a value at a time
+    moe_lora_case(8, 3, 80, 5, 5, 5, 1.5f, 1.5f, rows);    // a rank no multiple of 8: b's rows a value at a time
+    moe_lora_case(8, 3, 80, 5, 16, 8, 1.5f, 0.75f, rows);  // heterogeneous ranks and scales across gate and up
+    moe_lora_case(8, 3, 80, 16, 3, 8, 2.0f, 0.5f, rows);   // mult-of-8 gate beside non-mult-of-8 up
+    moe_lora_case(8, 3, 80, 8, 0, 8, 1.5f, 0.f, rows);     // gate-only (up skipped, b_up nullptr)
+    moe_lora_case(8, 3, 80, 0, 16, 0, 0.f, 1.25f, rows);   // up-only (gate skipped, b_gate nullptr)
   }
 }
 
