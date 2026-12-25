@@ -301,8 +301,10 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
 //     rotary).  compact_index moves a tree's accepted keys in the ring and caches them.
 //   * qsa_score_groups: score(r, s) = sum_h fmaf(w[r][h] w_scale, max(0, q_h . key_s), acc), h in order, each dot
-//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed; the same kernel and bits on
-//     every pass (prefill_tc is ignored: no tensor-core scoring), so a row's scores do not depend on its pass.
+//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed, no tensor cores.  A prompt
+//     pass's chain (prefill_tc, no tree) at 128 dims, 1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16
+//     bytes runs on k_score_groups_oct's DSA instance, every other launch on k_score_groups_vec's: the same bits, so
+//     a row's scores do not depend on its pass.
 //   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
 //     with ratio 1); the 2-stage select past kQsaSelectSplitMin positions as QSA's.

@@ -3,7 +3,8 @@
 // 1-stage / 2-stage radix selection, and GQA-grouped decode (Split-K) + prefill (Tensor Core) selected attention,
 // reading a QSA cache's cells where its K/V is in host memory (qsa_cache.cu: group_to_slot, its spill cells, the ring).
 // DeepSeek's lightning indexer (DSA: SparseIndex::mode) runs on the same stages at group 1: its keys
-// (k_dsa_write_keys), its weighted scores (the vector scorer's DSA instances) and a select over a 32-bit key (DsaKey).
+// (k_dsa_write_keys), its weighted scores (a prompt pass's chain at 128 dims on the lane-octet scorer's DSA instance,
+// every other launch on the vector scorer's: the same bits) and a select over a 32-bit key (DsaKey).
 
 #include <algorithm>
 #include <climits>
@@ -835,7 +836,9 @@ __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
 // warp_sum makes, of the same two values, so a score keeps k_score_groups_vec's bits whatever the row count, grid or
 // launch.  A lane holds four groups' keys (its octet's groups o, o + 4, o + 8 and o + 12 of its warp's 16), converted
 // once for every row and head, so that each query value it reads from shared memory serves four groups; the octet adds
-// their four sums over its bits as warp_sum4 does over the warp's (4 shuffles, not 12).
+// their four sums over its bits as warp_sum4 does over the warp's (4 shuffles, not 12).  DSA: the same dot products,
+// each head's ReLU fmaf'd with the row's head weight into the score in head order, as k_score_groups_vec's DSA
+// instance does, so a DSA score keeps that kernel's bits too.
 constexpr int kOctWarps = 8;
 constexpr int kOctGroups = 16 * kOctWarps;  // a block's groups at a time
 
@@ -935,10 +938,10 @@ __device__ __forceinline__ float oct_head_dots(const float (&k)[4][4][4], const 
 }
 
 // A chain's rows [first, first + rows) against the groups materialized (no tree), H heads of 128 dims: the block's
-// copy of the rows' queries, its warps 16 groups each at a time over runs of kOctGroups (the grid strides over them).
-// A warp loads the FP8 words of its next 16 groups while it scores these; binary16 and float32 keys, two and four
-// times as many registers, load at the start of their run.
-template <int PREC, int H>
+// copy of the rows' queries (and with DSA their head weights), its warps 16 groups each at a time over runs of
+// kOctGroups (the grid strides over them).  A warp loads the FP8 words of its next 16 groups while it scores these;
+// binary16 and float32 keys, two and four times as many registers, load at the start of their run.
+template <int PREC, int H, bool DSA = false>
 __global__ void __launch_bounds__(kOctWarps * 32, 2)
     k_score_groups_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows, float* scores,
                        int stride, const DevParams* p) {
@@ -957,6 +960,13 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
   for (int i = threadIdx.x; i < rows * (W / 4); i += blockDim.x) {
     const int rr = i / (W / 4), c = i - rr * (W / 4);
     oct_qs[i] = reinterpret_cast<const float4*>(proj + size_t(first + rr) * (H + 1) * D)[c];
+  }
+  float* const ws = reinterpret_cast<float*>(oct_qs + rows * (W / 4));  // DSA: w times w_scale, as the vector kernel's
+  if constexpr (DSA) {
+    for (int i = threadIdx.x; i < rows * H; i += blockDim.x) {
+      const int rr = i / H, h = i - rr * H;
+      ws[i] = __fmul_rn(ix.w[size_t(first + rr) * ix.ldw + h], ix.w_scale);
+    }
   }
   __syncthreads();
   const float* qs = reinterpret_cast<const float*>(oct_qs);
@@ -987,9 +997,10 @@ __global__ void __launch_bounds__(kOctWarps * 32, 2)
           const float4 v = *reinterpret_cast<const float4*>(qm + h * D + 32 * i);
           q[i][0] = v.x, q[i][1] = v.y, q[i][2] = v.z, q[i][3] = v.w;
         }
-        score += fmaxf(0.f, oct_head_dots(k, q, m));
+        if constexpr (DSA) score = __fmaf_rn(ws[rr * H + h], fmaxf(0.f, oct_head_dots(k, q, m)), score);
+        else score += fmaxf(0.f, oct_head_dots(k, q, m));
       }
-      if (!(m & 1) && g + 4 * j < n) scores[size_t(rr) * stride + g + 4 * j] = score * inv_sqrt_dim;
+      if (!(m & 1) && g + 4 * j < n) scores[size_t(rr) * stride + g + 4 * j] = DSA ? score : score * inv_sqrt_dim;
     }
   }
 }
@@ -4070,25 +4081,26 @@ void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, 
 constexpr size_t kVecSharedCap = 48 << 10;
 
 // A chain's rows (no tree) at 128 dims and 1, 2, 4 or 8 heads on k_score_groups_oct (k_score_groups_vec's bits; proj
-// on 16 bytes): launches of as many rows as the block's copy of their queries takes, every block resident.
-template <int PREC, int H>
+// on 16 bytes): launches of as many rows as the block's copy of their queries (DSA: and head weights) takes, every
+// block resident.
+template <int PREC, int H, bool DSA = false>
 void launch_score_oct(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
                       const DevParams* p, cudaStream_t st, const Launch* L) {
   static ResidentCache resident;
-  const size_t row_bytes = size_t(H) * 128 * sizeof(float);
+  const size_t row_bytes = size_t(H) * (128 + (DSA ? 1 : 0)) * sizeof(float);
   const int max_sub = std::max(1, int(kVecSharedCap / row_bytes));
   for (int off = 0; off < n; off += max_sub) {
     const int sub = std::min(max_sub, n - off);
     const size_t shared = size_t(sub) * row_bytes;
     const int blocks = std::max(1, std::min(ceil_div(stride, kOctGroups),
-                                            resident.get(k_score_groups_oct<PREC, H>, kOctWarps * 32, shared)));
+                                            resident.get(k_score_groups_oct<PREC, H, DSA>, kOctWarps * 32, shared)));
     if (L)
-      launch_dependent_smem(k_score_groups_oct<PREC, H>, dim3(blocks), dim3(kOctWarps * 32), shared,
+      launch_dependent_smem(k_score_groups_oct<PREC, H, DSA>, dim3(blocks), dim3(kOctWarps * 32), shared,
                             qsa_launch(*L, st), ix, proj, cache, first + off, sub, scores + size_t(off) * stride,
                             stride, p);
     else
-      k_score_groups_oct<PREC, H><<<blocks, kOctWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
-                                                                           scores + size_t(off) * stride, stride, p);
+      k_score_groups_oct<PREC, H, DSA><<<blocks, kOctWarps * 32, shared, st>>>(
+          ix, proj, cache, first + off, sub, scores + size_t(off) * stride, stride, p);
   }
 }
 
@@ -4476,8 +4488,23 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
                       const DevParams* p, const TreeRows* tree, cudaStream_t st, bool prefill_tc, const Launch* L) {
   if (n <= 0) return;
   if (ix.mode == FLYX_INDEX_DSA) {
-    // DSA: the vector kernel every pass (prefill_tc does not apply), so a row's scores are the same bits in a
-    // prompt pass, a round and alone.
+    // DSA: no tensor cores.  A prompt pass's chain (prefill_tc) at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
+    // heads on k_score_groups_oct, else the vector kernel: the same bits, so a row's scores are the same in a prompt
+    // pass, a round and alone.
+    if (prefill_tc && tree == nullptr && ix.dim == 128 && (cache.prec == kIndexFp16 || cache.prec == kIndexFp32) &&
+        (ix.heads == 1 || ix.heads == 2 || ix.heads == 4 || ix.heads == 8) &&
+        reinterpret_cast<uintptr_t>(proj) % 16 == 0) {
+      auto run = [&](auto prec_tag) {
+        constexpr int PREC = decltype(prec_tag)::value;
+        if (ix.heads == 1) launch_score_oct<PREC, 1, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else if (ix.heads == 2) launch_score_oct<PREC, 2, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else if (ix.heads == 4) launch_score_oct<PREC, 4, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        else launch_score_oct<PREC, 8, true>(ix, proj, cache, first, n, scores, stride, p, st, L);
+      };
+      if (cache.prec == kIndexFp16) run(std::integral_constant<int, kIndexFp16>{});
+      else run(std::integral_constant<int, kIndexFp32>{});
+      return;
+    }
     if (ix.dim <= 32) launch_score_vec_prec<1, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 64) launch_score_vec_prec<2, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
     else if (ix.dim <= 128) launch_score_vec_prec<4, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
