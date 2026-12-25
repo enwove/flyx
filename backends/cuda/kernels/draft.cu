@@ -812,31 +812,51 @@ struct TapPackPtrs {
   const float* p[kMaxPagedTaps];
 };
 
-// grid (rows, F chunks of 4096): round row r at position P->start + r into kept row (position % kept).
-__global__ void k_keep_taps(const float* taps, int ld, int F, const DevParams* P, float* kept, int kept_rows) {
-  pdl_trigger();
-  if (P->noop) return;
-  const int r = blockIdx.x;
-  const float* src = taps + size_t(r) * ld;
-  float* dst = kept + size_t((P->start + r) % kept_rows) * F;
-  const int end = min(F, int(blockIdx.y + 1) * 4096);
-  for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+// The kept taps' copies: a block of kTapThreads threads a chunk of kTapChunk values of a row.
+constexpr int kTapThreads = 256, kTapChunk = 4096, kTapPer = kTapChunk / kTapThreads;
+
+// Chunk blockIdx.y of a row's F values, src to dst: a thread's kTapPer loads all issued before its first store (the
+// stores may meet the loads' memory, so the compiler would keep each load behind the store before it: a chain of
+// kTapPer round trips to memory).
+__device__ __forceinline__ void load_taps_chunk(const float* src, int F, float (&v)[kTapPer]) {
+  const int i0 = int(blockIdx.y) * kTapChunk + int(threadIdx.x);
+#pragma unroll
+  for (int k = 0; k < kTapPer; ++k)
+    if (i0 + k * kTapThreads < F) v[k] = src[i0 + k * kTapThreads];
+}
+__device__ __forceinline__ void store_taps_chunk(float* dst, int F, const float (&v)[kTapPer]) {
+  const int i0 = int(blockIdx.y) * kTapChunk + int(threadIdx.x);
+#pragma unroll
+  for (int k = 0; k < kTapPer; ++k)
+    if (i0 + k * kTapThreads < F) dst[i0 + k * kTapThreads] = v[k];
 }
 
-// grid (rows, F chunks of 4096): row r of out the kept taps of position P->position - back + r; zeros below
+// grid (rows, F chunks of kTapChunk): round row r at position P->start + r into kept row (position % kept).  The row's
+// values are read before P (taps holds the round's rows whatever P says).
+__global__ void __launch_bounds__(kTapThreads)
+    k_keep_taps(const float* taps, int ld, int F, const DevParams* P, float* kept, int kept_rows) {
+  pdl_trigger();
+  const int r = blockIdx.x;
+  float v[kTapPer];
+  load_taps_chunk(taps + size_t(r) * ld, F, v);
+  if (P->noop) return;
+  store_taps_chunk(kept + size_t((P->start + r) % kept_rows) * F, F, v);
+}
+
+// grid (rows, F chunks of kTapChunk): row r of out the kept taps of position P->position - back + r; zeros below
 // P->context_end (a row the context step ran on, or none).
-__global__ void k_kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P, int back, float* out,
-                                 int ld_out) {
+__global__ void __launch_bounds__(kTapThreads) k_kept_taps_rows(const float* kept, int kept_rows, int F,
+                                                                const DevParams* P, int back, float* out, int ld_out) {
   pdl_trigger();
   const int r = blockIdx.x, pos = P->position - back + r;
-  float* dst = out + size_t(r) * ld_out;
-  const int end = min(F, int(blockIdx.y + 1) * 4096);
+  float v[kTapPer];
   if (pos < P->context_end) {
-    for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = 0.f;
-    return;
+#pragma unroll
+    for (int k = 0; k < kTapPer; ++k) v[k] = 0.f;
+  } else {
+    load_taps_chunk(kept + size_t(pos % kept_rows) * F, F, v);
   }
-  const float* src = kept + size_t(pos % kept_rows) * F;
-  for (int i = int(blockIdx.y) * 4096 + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+  store_taps_chunk(out + size_t(r) * ld_out, F, v);
 }
 
 __global__ void k_kept_context_end(DevParams* P, int leave) {
@@ -1327,12 +1347,13 @@ void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int row
 
 void keep_taps(const float* taps, int ld, int F, int rows, const DevParams* P, float* kept, int kept_rows,
                cudaStream_t st) {
-  k_keep_taps<<<dim3(rows, ceil_div(F, 4096)), 256, 0, st>>>(taps, ld, F, P, kept, kept_rows);
+  k_keep_taps<<<dim3(rows, ceil_div(F, kTapChunk)), kTapThreads, 0, st>>>(taps, ld, F, P, kept, kept_rows);
 }
 
 void kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P, int back, int rows, float* out,
                     int ld_out, cudaStream_t st) {
-  k_kept_taps_rows<<<dim3(rows, ceil_div(F, 4096)), 256, 0, st>>>(kept, kept_rows, F, P, back, out, ld_out);
+  k_kept_taps_rows<<<dim3(rows, ceil_div(F, kTapChunk)), kTapThreads, 0, st>>>(kept, kept_rows, F, P, back, out,
+                                                                                ld_out);
 }
 
 void kept_context_end(DevParams* P, int leave, cudaStream_t st) { k_kept_context_end<<<1, 1, 0, st>>>(P, leave); }
