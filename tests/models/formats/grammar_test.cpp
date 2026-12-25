@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Reply grammars (models/formats/grammar.cpp through core/grammar): which
-// replies a tool_choice or response_format admits, in both call languages and
-// in Gemma 4's (its thought channel, its calls' arguments), spelled with a
-// real byte-level tokenizer.
+// replies a tool_choice or response_format admits, in both call languages, in
+// Gemma 4's (its thought channel, its calls' arguments) and in Mistral's (calls
+// with no end mark, back to back), spelled with a real byte-level tokenizer;
+// and Mistral's marks as the control tokens of a Tekken vocabulary.
 //
-//   grammar_test MODEL.flyx
+//   grammar_test MODEL.flyx TEKKEN_TOK.gguf
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "models/formats/calls.h"
 #include "models/formats/gemma4.h"
+#include "models/formats/mistral.h"
 #include "models/formats/tags.h"
 
 using namespace flyx;
@@ -35,7 +37,7 @@ const TagSyntax kXml{true, read_xml_call, &kXmlCallSyntax};
 const TagSyntax kJson{true, read_json_call, &kJsonCallSyntax};
 
 // Whether the grammar takes the whole reply, token by token, and lets it end there.
-bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std::string& reply) {
+bool admits(Grammar& g, const std::string& tag, const std::vector<int32_t>& reply) {
   std::string err;
   auto m = g.matcher(tag, &err);
   if (!m) {
@@ -44,7 +46,7 @@ bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std:
     return false;
   }
   std::vector<uint32_t> mask(size_t(g.words()));
-  for (int32_t t : tok.encode(reply)) {
+  for (int32_t t : reply) {
     m->allowed(mask.data());  // the mask and accept() agree on every token
     const bool in_mask = (mask[size_t(t) >> 5] >> (t & 31)) & 1u;
     const bool ok = m->accept(t);
@@ -57,15 +59,21 @@ bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std:
   return m->can_end();
 }
 
-void expect(Grammar& g, const Tokenizer& tok, const char* what, const std::string& tag, const std::string& reply,
-            bool want) {
-  if (admits(g, tok, tag, reply) == want) {
+// The reply as its tokens; `shown`, its text.
+void expect(Grammar& g, const char* what, const std::string& tag, const std::vector<int32_t>& reply,
+            const std::string& shown, bool want) {
+  if (admits(g, tag, reply) == want) {
     ++passed;
     return;
   }
   ++failures;
-  std::printf("FAIL %s: %s\n  reply: %s\n  tag: %s\n", what, want ? "rejected" : "admitted", reply.c_str(),
+  std::printf("FAIL %s: %s\n  reply: %s\n  tag: %s\n", what, want ? "rejected" : "admitted", shown.c_str(),
               tag.c_str());
+}
+
+void expect(Grammar& g, const Tokenizer& tok, const char* what, const std::string& tag, const std::string& reply,
+            bool want) {
+  expect(g, what, tag, tok.encode(reply), reply, want);
 }
 
 Rules rules(Rules::Tools t, const std::string& forced = "", bool parallel = true) {
@@ -90,11 +98,15 @@ std::string gemma_call(const std::string& name, const std::string& args) {
   return "<|tool_call>call:" + name + args + "<tool_call|>";
 }
 
+std::string mistral_call(const std::string& name, const std::string& args) {
+  return "[TOOL_CALLS]" + name + "[ARGS]" + args;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: grammar_test MODEL.flyx\n");
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: grammar_test MODEL.flyx TEKKEN_TOK.gguf\n");
     return 2;
   }
   ModelFile file;
@@ -342,6 +354,107 @@ int main(int argc, char** argv) {
     expect(g, tok, "gemma, json+tools: two calls back to back", both, thought + paris + tokyo, true);
     expect(g, tok, "gemma, json+tools: a newline between calls", both, thought + paris + "\n" + tokyo, false);
     expect(g, tok, "gemma, json+tools: free text", both, thought + "hello", false);
+  }
+
+  // Mistral (NemoChonk): the thought between [THINK] and [/THINK] with nothing after its end, a call
+  // [TOOL_CALLS]NAME[ARGS] and its JSON arguments with no mark after them (the call ends where they close), calls back
+  // to back.  First its marks as text (the tiny model has none of them), then as its vocabulary's control tokens.
+  {
+    const std::string thought = "[THINK]ok[/THINK]";
+    const std::string paris = mistral_call("get_weather", R"({"city": "Paris"})");
+    const std::string tokyo = mistral_call("get_time", R"({"tz": "Asia/Tokyo"})");
+    const std::string answer = R"({"name": "Ada", "age": 36})";
+    std::string required = reply_grammar(kMistralSyntax, kTools, rules(Rules::kRequired), false);
+    expect(g, tok, "mistral, required: a thought, then a call", required, thought + paris, true);
+    expect(g, tok, "mistral, required: a call alone", required, paris, true);
+    expect(g, tok, "mistral, required: arguments without spaces", required,
+           mistral_call("get_weather", R"({"city":"Paris"})"), true);
+    expect(g, tok, "mistral, required: two calls back to back", required, thought + paris + tokyo, true);
+    expect(g, tok, "mistral, required: text only", required, thought + "Hello!", false);
+    expect(g, tok, "mistral, required: an enum value", required,
+           thought + mistral_call("get_weather", R"({"city": "Oslo", "unit": "celsius"})"), true);
+    expect(g, tok, "mistral, required: a value outside the enum", required,
+           thought + mistral_call("get_weather", R"({"city": "Oslo", "unit": "kelvin"})"), false);
+    expect(g, tok, "mistral, required: an unknown tool", required,
+           thought + mistral_call("get_stock", R"({"sym": "X"})"), false);
+    expect(g, tok, "mistral, required: a required parameter missing", required,
+           thought + mistral_call("get_weather", "{}"), false);
+    expect(g, tok, "mistral, required: no [ARGS]", required,
+           thought + "[TOOL_CALLS]get_weather" + R"({"city": "Paris"})", false);
+    expect(g, tok, "mistral, required: arguments not JSON", required,
+           thought + mistral_call("get_weather", "{city: Paris}"), false);
+    expect(g, tok, "mistral, required: a <think> block, not its marks", required, "<think>\nok\n</think>\n\n" + paris,
+           false);
+
+    std::string forced = reply_grammar(kMistralSyntax, kTools, rules(Rules::kForced, "get_time"), false);
+    expect(g, tok, "mistral, forced: the named tool", forced, thought + tokyo, true);
+    expect(g, tok, "mistral, forced: another tool", forced, thought + paris, false);
+    expect(g, tok, "mistral, forced: text first", forced, thought + "Sure. " + tokyo, false);
+
+    std::string single = reply_grammar(kMistralSyntax, kTools, rules(Rules::kRequired, "", false), false);
+    expect(g, tok, "mistral, one call: one", single, thought + paris, true);
+    expect(g, tok, "mistral, one call: two", single, thought + paris + tokyo, false);
+
+    std::string auto_tag = reply_grammar(kMistralSyntax, kTools, rules(Rules::kAuto), false);
+    expect(g, tok, "mistral, auto: text", auto_tag, thought + "Hello!", true);
+    expect(g, tok, "mistral, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
+    expect(g, tok, "mistral, auto: a second thought", auto_tag, thought + "[THINK]again[/THINK]Hi", false);
+    expect(g, tok, "mistral, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
+
+    Rules off = rules(Rules::kRequired);
+    off.thinking = false;
+    std::string no_think = reply_grammar(kMistralSyntax, kTools, off, false);
+    expect(g, tok, "mistral, thinking off: a call alone", no_think, paris, true);
+    expect(g, tok, "mistral, thinking off: a thought, then a call", no_think, thought + paris, false);
+
+    std::string person = reply_grammar(kMistralSyntax, {}, json, false);
+    expect(g, tok, "mistral, json: a thought, then the answer", person, thought + answer, true);
+    expect(g, tok, "mistral, json: the answer alone", person, answer, true);
+    expect(g, tok, "mistral, json: text", person, thought + "Ada, 36", false);
+
+    // A JSON answer with tools (tool_choice auto, parallel calls): the answer, or calls alone and back to back, as
+    // the template writes them.
+    std::string both = reply_grammar(kMistralSyntax, kTools, json, false);
+    expect(g, tok, "mistral, json+tools: a JSON answer", both, thought + answer, true);
+    expect(g, tok, "mistral, json+tools: two calls back to back", both, thought + paris + tokyo, true);
+    expect(g, tok, "mistral, json+tools: a newline between calls", both, thought + paris + "\n" + tokyo, false);
+    expect(g, tok, "mistral, json+tools: free text", both, thought + "hello", false);
+
+    // The marks as control tokens (the Tekken fixture): each taken as its token where the grammar writes it and
+    // nowhere else, its text spelled in ordinary tokens never; a call with no end mark compiles with them too.
+    ModelFile tfile;
+    Tokenizer ttok;
+    if (!tfile.open(argv[2], &err) || !ttok.load(tfile, &err)) {
+      std::fprintf(stderr, "%s: %s\n", argv[2], err.c_str());
+      return 1;
+    }
+    std::vector<int32_t> markers;
+    for (const std::string& mark : mistral_reply_tokens()) {
+      const int32_t id = ttok.added_id(mark);
+      if (!ttok.special(id)) {
+        ++failures;
+        std::printf("FAIL %s is no control token of %s\n", mark.c_str(), argv[2]);
+      }
+      markers.push_back(id);
+    }
+    Grammar tg;
+    tg.init(ttok, ttok.n_tokens() + 64, tfile.eos_ids(), markers);
+    const std::vector<TextSpan> no_spans;  // where special tokens are read: nowhere, every mark spelled out
+    auto expect_marks = [&](const char* what, const std::string& tag, const std::string& reply, bool want) {
+      expect(tg, what, tag, ttok.encode(reply), reply, want);
+      if (want)
+        expect(tg, (std::string(what) + ", its marks spelled out").c_str(), tag, ttok.encode(reply, &no_spans),
+               reply, false);
+    };
+    expect_marks("mistral tokens, required: a thought, then two calls", required, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, required: a call alone", required, paris, true);
+    expect_marks("mistral tokens, required: text only", required, thought + "Hello!", false);
+    expect_marks("mistral tokens, one call: one", single, thought + paris, true);
+    expect_marks("mistral tokens, one call: two", single, thought + paris + tokyo, false);
+    expect_marks("mistral tokens, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
+    expect_marks("mistral tokens, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
+    expect_marks("mistral tokens, json+tools: two calls back to back", both, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, json+tools: a JSON answer", both, thought + answer, true);
   }
 
   // Nothing to hold the reply to.

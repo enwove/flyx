@@ -29,6 +29,7 @@ inline constexpr const char* kSpecTrace = "FLYX_SPEC_TRACE";
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
 inline constexpr const char* kDecodeStream = "FLYX_DECODE_STREAM";
+inline constexpr const char* kDecodeExperts = "FLYX_DECODE_EXPERTS";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

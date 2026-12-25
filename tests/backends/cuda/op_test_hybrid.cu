@@ -27,7 +27,7 @@ namespace {
 template <class T>
 std::vector<T> fetch(const T* p, size_t n) {
   std::vector<T> v(n);
-  CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
   return v;
 }
 
@@ -442,8 +442,8 @@ TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
     } else {
       dq = dev<uint8_t>(q.size());
       ds = dev<uint8_t>(sc.size());
-      CK(cudaMemcpy(dq, q.data(), q.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(ds, sc.data(), sc.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dq, q.data(), q.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(ds, sc.data(), sc.size(), cudaMemcpyHostToDevice));
     }
     t.w.q = dq;
     t.w.s = ds;
@@ -492,7 +492,7 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   std::vector<int> ids(static_cast<size_t>(M), 0);
   for (int p = 0; p < M; ++p) ids[size_t(p)] = int(rng() % E);
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   Vec xs = randv(size_t(R) * ldx, 0.25);
   for (int i = 0; i < 32 && i < K; ++i) xs[size_t(i)] = 0.0;  // a group of zeros: its scale is 0
   float* x = up(xs);
@@ -627,7 +627,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   const Vec xs = randv(size_t(R) * ldx, 0.25);
   float* x = up(xs);
   Vec gains(static_cast<size_t>(E));
@@ -704,12 +704,12 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     if (wraps) {  // the last 31-bit generation rung and answered
       constexpr uint32_t last = 0x7fffffffu;
       box->doorbell = box->ticket = last;
-      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &last, sizeof(last), cudaMemcpyHostToDevice));
+      CK(cuda_copy(&hb[size_t(i)].visit->gen, &last, sizeof(last), cudaMemcpyHostToDevice));
     }
     if (mode != HybridMode::late) pool.add(box);
     if (mode == HybridMode::busy) {
       const uint32_t gen = 5;
-      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &gen, sizeof(gen), cudaMemcpyHostToDevice));
+      CK(cuda_copy(&hb[size_t(i)].visit->gen, &gen, sizeof(gen), cudaMemcpyHostToDevice));
     }
     if (mode == HybridMode::two) CK(cudaStreamCreateWithFlags(&streams[size_t(i)], cudaStreamNonBlocking));
   }
@@ -788,7 +788,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   for (int i = 0; i < boxes; ++i) {
     const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
     HybridVisit v{};
-    CK(cudaMemcpy(&v, hb[size_t(i)].visit, sizeof(v), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&v, hb[size_t(i)].visit, sizeof(v), cudaMemcpyDeviceToHost));
     const bool handed = v.count > 0;
     const bool answered =
         (mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap) && cpu_takes;
@@ -994,7 +994,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* x = up(randv(size_t(R) * K, 0.25));
   const Vec ew_h = randv(size_t(M), 0.5);
   float* ew = up(ew_h);
@@ -1318,7 +1318,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
     for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   const Vec xs = randv(size_t(R) * K, 0.25);
   float* x = up(xs);
   Vec g_gains(static_cast<size_t>(E)), u_gains(static_cast<size_t>(E));
@@ -1548,7 +1548,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* x = up(randv(size_t(R) * K, 0.25));
   const Vec ew_h = randv(size_t(M), 0.5);
   float* ew = up(ew_h);
@@ -1841,7 +1841,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
     ids[size_t(r) * top_k + 3] = 4 + (r + 1) % 4;
   }
   int* eidx = dev<int>(ids.size());
-  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* x = up(randv(size_t(R) * K, 0.25));
   const Vec ew_h = randv(size_t(M), 0.5);
   float* ew = up(ew_h);
@@ -1916,8 +1916,8 @@ void hybrid_mode_switch_case(int dtype, int R) {
   for (int e = 0; e < 4; ++e) h_cpu_ok_down[size_t(e)] = 1;
   uint8_t* cpu_ok = dev<uint8_t>(E);
   uint8_t* cpu_ok_down = dev<uint8_t>(E);
-  CK(cudaMemcpy(cpu_ok, h_cpu_ok.data(), E, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(cpu_ok_down, h_cpu_ok_down.data(), E, cudaMemcpyHostToDevice));
+  CK(cuda_copy(cpu_ok, h_cpu_ok.data(), E, cudaMemcpyHostToDevice));
+  CK(cuda_copy(cpu_ok_down, h_cpu_ok_down.data(), E, cudaMemcpyHostToDevice));
 
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, std::max(N, H), &layout);
@@ -2221,7 +2221,7 @@ void test_hybrid_gate_up() {
     seed("hybrid_graph_replay", K);
     std::vector<int> ids = {1, 4};
     int* eidx = dev<int>(ids.size());
-    CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
     float* x = up(randv(size_t(R) * K, 0.25));
     const Vec gains = {0.5, 0.75, 1.0, 1.25, 0.625, 0.875, 1.125, 1.5};
     float* rs = up(gains);
@@ -2355,7 +2355,7 @@ void test_hybrid_gate_up() {
       CK(cudaGraphLaunch(exec_graph, st));
       CK(cudaStreamSynchronize(st));
       HybridVisit v1{};
-      CK(cudaMemcpy(&v1, visit, sizeof(v1), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&v1, visit, sizeof(v1), cudaMemcpyDeviceToHost));
       const auto got1 = fetch(out_d, size_t(M) * I);
       const auto got1_ids = fetch(pub_ids, ids.size());
       // handed counts the visits that handed the CPU pairs: one more each replay.
@@ -2486,9 +2486,9 @@ void test_dense_cpu_mlp_exact() {
         const size_t n = size_t(R) * size_t(H);
         std::vector<float> x_host(n);
         for (size_t i = 0; i < n; ++i) x_host[i] = float(x0[i]);
-        CK(cudaMemcpy(d_x_fused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_x_unfused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_x_cpu, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_x_fused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_x_unfused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(d_x_cpu, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
 
         // 1. GPU fused path (RoundGlu when eligible, else swiglu_split, exact=true).
         rmsnorm_split(d_x_fused, H, d_norm_w, 0.f, 1e-6f, R, H, L, true);
@@ -2530,7 +2530,7 @@ void test_dense_cpu_mlp_exact() {
         dense_cpu_mlp_run(cpu_sep, h_in.data(), H, R, h_out_sep.data(), H, cpu_sc, nullptr, Q4KPanelIsa::auto_best);
         dense_cpu_mlp_run(cpu_panels, h_in.data(), H, R, h_out_panels.data(), H, cpu_sc, nullptr,
                           Q4KPanelIsa::auto_best);
-        CK(cudaMemcpyAsync(d_h, h_out_stacked.data(), n * sizeof(float), cudaMemcpyHostToDevice, L.st));
+        CK(cuda_copy_async(d_h, h_out_stacked.data(), n * sizeof(float), cudaMemcpyHostToDevice, L.st));
         if (post) norm_add(d_x_cpu, H, d_h, H, d_post_w, 0.f, 1e-6f, d_out_scale, R, H, L.st);
         else vision_residual_add(d_x_cpu, d_h, nullptr, R, H, L.st);
         CK(cudaStreamSynchronize(L.st));

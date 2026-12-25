@@ -27,6 +27,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,9 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/map_room.h"
+#include "backends/cuda/runtime/paged/page_pool.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 #include "core/interfaces/options.h"
 
 namespace flyx::cuda {
@@ -213,15 +217,42 @@ uint64_t commit_pinned_room() {
   const uint64_t commit = commit_room();
   return commit == UINT64_MAX ? UINT64_MAX : pinned_left(commit, 0);
 }
+
+// The size of the paged runtime's page-locked host handles (PagePool's), 0 until the driver gives it.
+uint64_t pinned_granule() {
+  static std::atomic<uint64_t> granule{0};
+  if (const uint64_t g = granule.load(std::memory_order_relaxed)) return g;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  try {
+    const uint64_t g = vmm::granularity(/*host=*/true, dev);
+    granule.store(g, std::memory_order_relaxed);
+    return g;
+  } catch (...) {
+    return 0;
+  }
+}
+
+// The page-locked handles every host pool holds, and the most the process's mappings let them hold (map_room.h: a
+// cap on Linux only).
+PinnedMapRoom process_map_room() {
+  return pinned_map_room(paged::PagePool::process_host_created_bytes(), pinned_granule());
+}
 }  // namespace
 
-// Remaining page-locked host memory room for this device on Windows: the smaller of WDDM's non-local budget less this
+// Remaining page-locked host memory room for this device: on Windows the smaller of WDDM's non-local budget less this
 // process's usage and pinned_left's reserve, and the machine's reachable commit room (commit limit plus reachable
-// page-file growth, minus committed bytes) less the same reserve. UINT64_MAX where neither caps it.
+// page-file growth, minus committed bytes) less the same reserve; on Linux what the process's mappings leave its host
+// pools (map_room.h). UINT64_MAX where none caps it.
 uint64_t host_pinned_budget() {
   uint64_t room = UINT64_MAX;
   const WddmPinnedProbe w = query_wddm_video_memory(/*non_local=*/true);
   if (w.ok && w.budget > 0) room = pinned_left(w.budget, w.usage);
+  if (const PinnedMapRoom maps = process_map_room(); maps.cap)
+    room = std::min(room, maps.cap - std::min(maps.cap, maps.held));
   return std::min(room, commit_pinned_room());
 }
 
@@ -232,6 +263,11 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   if (w.ok && w.budget > 0) {
     held = w.usage;
     most = pinned_left(w.budget, 0);  // what host_pinned_budget leaves, the usage added back
+  }
+  // Linux: the mappings bound the host pools' handles, and what they hold is the usage.
+  if (const PinnedMapRoom maps = process_map_room(); maps.cap) {
+    held = std::max(held, maps.held);
+    most = std::min(most, std::max(maps.cap, maps.held));
   }
   // The commit is shared with the rest of the machine: the most this process may still pin is what it holds plus the
   // room the system has left after pinned_left's reserve (host_pinned_budget's figures), so *cap less *usage is that

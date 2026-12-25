@@ -144,7 +144,7 @@ CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const P
   c.pageable_bytes = wr.pageable_bytes;
   c.device_bounded = b.device_bytes > 0;
   c.device_fits = b.device_bytes == 0 || c.held_vram_bytes <= b.device_bytes;
-  c.pinned_fits = b.pinned_bytes == 0 || c.pinned_peak_bytes <= b.pinned_bytes;
+  c.pinned_fits = b.pinned_cap().holds(c.pinned_peak_bytes);
   c.ram_fits = b.ram_bytes == 0 || c.private_ram_bytes <= b.ram_bytes;
   c.device_spare_bytes = b.device_bytes > c.held_vram_bytes ? b.device_bytes - c.held_vram_bytes : 0;
   c.device_deficit_bytes = c.device_fits ? 0 : c.held_vram_bytes - b.device_bytes;
@@ -178,7 +178,7 @@ CandidateMeasure measure_quote(const PrefillQuote& q, const PrefillPricing& pric
         c.device_deficit_bytes = std::max(c.device_deficit_bytes, p.held_vram_bytes - b.device_bytes);
       }
     }
-    if (b.pinned_bytes > 0 && p.pinned_peak_bytes > b.pinned_bytes) {
+    if (!b.pinned_cap().holds(p.pinned_peak_bytes)) {
       c.pinned_deficit_bytes = std::max(c.pinned_deficit_bytes, p.pinned_peak_bytes - b.pinned_bytes);
     }
     if (b.ram_bytes > 0 && p.private_ram_bytes > b.ram_bytes) {
@@ -383,6 +383,14 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       }
     }
   }
+  // A weight no step of the pass reads (a drafter part a prompt never touches) stays off the device in its host copy:
+  // a tier candidate like any streamed weight, with nothing to gain from pinned memory and no ring to stage it, so a
+  // tight pinned budget moves it to pageable memory first (live tiers: first of its retier bucket, by fewest pulls).
+  for (const auto& o : m.objects) {
+    const size_t id = size_t(o.id);
+    if (is_weight_object_kind(o.kind) && o.bytes > 0 && meta[id].visits.empty() && wp.keep[id] == Keep::streamed)
+      streamed_weights.push_back(o.id);
+  }
 
   const uint64_t move_in_gran = move_in_granule_bytes(input.speeds.vmm, input.held_granule_bytes);
   // A fallback cut short by the budget must not let the caller read the earlier (complete) candidate as the
@@ -413,7 +421,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       if (ev.timing.valid && input.price_move_in && !pricer.pricing) {
         ev.timing.move_in = count_move_in(m, cand_wp, input.move_in_source, input.must_be_resident,
                                           input.move_in_outside, move_in_gran, input.pack_resident_weights_in_pool);
-        ev.timing.move_in.stage_ring_alloc_bytes = ev.wr.stage_ring_bytes;
+        ev.timing.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(ev.wr);
         ev.timing.move_in.ms = price_move_in_ms(ev.timing.move_in, input.speeds);
         ev.timing.total_ms += ev.timing.move_in.ms;
       }
@@ -643,7 +651,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
           std::unordered_map<int, uint64_t> live_step_pg;
           uint64_t init_max_step_pg = 0;
           for (int id : streamed_weights) {
-            if (wp.host_pageable[size_t(id)] == 0) continue;
+            if (wp.host_pageable[size_t(id)] == 0 || meta[size_t(id)].pulls.empty()) continue;  // unread: no ring
             const int step = meta[size_t(id)].first_use();
             const uint64_t v = (live_step_pg[step] += m.objects[size_t(id)].bytes);
             if (v > init_max_step_pg) init_max_step_pg = v;
@@ -679,9 +687,10 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
               }
               const uint64_t b = m.objects[size_t(id)].bytes;
               freed += b;
-              const int step = meta[size_t(id)].first_use();
-              const uint64_t sv = (live_step_pg[step] += b);
-              if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              if (!meta[size_t(id)].pulls.empty()) {  // an unread weight's pageable copy is never staged
+                const uint64_t sv = (live_step_pg[meta[size_t(id)].first_use()] += b);
+                if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              }
               const uint64_t ring_inc =
                   cur_max_step_pg > iter_base_max_pg ? est_ring_window * (cur_max_step_pg - iter_base_max_pg) : 0;
               net_freed = freed > ring_inc ? freed - ring_inc : 0;
@@ -762,7 +771,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
 
   PrefillTierRequest tier_req;
   tier_req.num_objects = m.objects.size();
-  tier_req.pinned_budget_bytes = input.budgets.pinned_bytes;
+  tier_req.pinned_budget = input.budgets.pinned_cap();
   tier_req.pull_ahead = pull_ahead;
   tier_req.granule_bytes = input.held_granule_bytes;
   tier_req.candidates.reserve(streamed_weights.size());
@@ -782,8 +791,9 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
     c.access_bytes_per_pass = b * uint64_t(om.pulls.size());
     c.pinned_benefit_ms = double(c.access_bytes_per_pass) * per_byte_stage_benefit;
     c.must_be_pinned = must_pin;
-    c.startup_critical = om.pulls.front() >= 0 && int64_t(om.pulls.front()) < startup_cutoff;
-    c.first_use_step = om.pulls.front();
+    c.startup_critical = !om.pulls.empty() && om.pulls.front() >= 0 && int64_t(om.pulls.front()) < startup_cutoff;
+    c.first_use_step = om.pulls.empty() ? UseTimeline::kNever : om.pulls.front();
+    c.staged = !om.pulls.empty();
     c.tie_key = id;
     tier_req.candidates.push_back(c);
   }
@@ -798,11 +808,11 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
   if (pricer.pricing && all_pinned.quote) {
     bool bound = false;
     for (size_t k = 0; k < all_pinned.quote->passes.size() && int(k) < pricer.pricing->passes(); ++k) {
-      const uint64_t budget = pricer.pricing->budgets(int(k)).pinned_bytes;
-      if (budget == 0) continue;
+      const PinnedCap budget = pricer.pricing->budgets(int(k)).pinned_cap();
+      if (!budget.capped()) continue;
       const uint64_t base = base_of(all_pinned.quote->passes[k].pinned_peak_bytes);
-      if (!bound || budget + tier_req.base_pinned_bytes < tier_req.pinned_budget_bytes + base) {
-        tier_req.pinned_budget_bytes = budget;
+      if (!bound || budget.bytes() + tier_req.base_pinned_bytes < tier_req.pinned_budget.bytes() + base) {
+        tier_req.pinned_budget = budget;
         tier_req.base_pinned_bytes = base;
         bound = true;
       }
@@ -837,7 +847,9 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
         uint64_t freed = 0;
         while (next != tier_res.priority_order.rend() && freed < deficit) {
           const size_t id = size_t(*next++);
-          if (cand_wp.host_pageable[id] || m.objects[id].bytes > tier_res.chosen_max_pageable_piece) continue;
+          if (cand_wp.host_pageable[id] ||
+              (!meta[id].pulls.empty() && m.objects[id].bytes > tier_res.chosen_max_pageable_piece))
+            continue;
           cand_wp.host_pageable[id] = 1;
           freed += m.objects[id].bytes;
         }
@@ -1259,6 +1271,17 @@ class TransferLanes {
   Lane lanes_[3];
 };
 
+// The rate step s's in-place reads run at alone: `mapped_rate`, or where the step reads its expert groups at a pass
+// rate (PrefillStepSpeeds::pass_expert_read_bytes_per_ms), the one that moves all its bytes in the time they take at
+// the two rates.  `speeds` states no rates or one per step.
+double in_place_read_rate(const StepWalk& sw, const PrefillStepSpeeds& speeds, size_t s, double mapped_rate) {
+  const double pass = speeds.pass_expert_read_bytes_per_ms.empty() ? 0.0 : speeds.pass_expert_read_bytes_per_ms[s];
+  if (!(pass > 0.0) || sw.host_read_expert_bytes == 0) return mapped_rate;
+  const double ms = double(sw.host_read_bytes - sw.host_read_expert_bytes) / mapped_rate +
+                    double(sw.host_read_expert_bytes) / pass;
+  return double(sw.host_read_bytes) / ms;
+}
+
 }  // namespace
 
 PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk_result,
@@ -1286,7 +1309,8 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     return fail("stage_bytes_per_ms must be positive when the walk stages pageable pieces");
   }
   const double r_stage = speeds.stage_bytes_per_ms;
-  // In-place reads run at the mapped single-path rate when one was measured, else at the H2D rate.
+  // In-place reads run at the mapped single-path rate when one was measured, else at the H2D rate; a step's expert
+  // groups at its pass rate where it states one (in_place_read_rate).
   const double r_mapped =
       (speeds.pcie_mapped_bytes_per_ms > 0.0 && std::isfinite(speeds.pcie_mapped_bytes_per_ms))
           ? speeds.pcie_mapped_bytes_per_ms
@@ -1294,6 +1318,9 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   // The hosted caches' fetch (one entry a step, or none) at its own single-path rate, else the H2D rate.
   if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) {
     return fail("hosted_read_bytes does not match manifest.steps");
+  }
+  if (!speeds.pass_expert_read_bytes_per_ms.empty() && speeds.pass_expert_read_bytes_per_ms.size() != n) {
+    return fail("pass_expert_read_bytes_per_ms does not match manifest.steps");
   }
   const bool any_hosted = std::any_of(speeds.hosted_read_bytes.begin(), speeds.hosted_read_bytes.end(),
                                       [](uint64_t b) { return b > 0; });
@@ -1488,10 +1515,10 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       st.compute_ms = kernel_ms;
       st.comp_end_ms = st.comp_start_ms + st.compute_ms;
     } else {
-      const int read_job =
-          sw.host_read_bytes > 0
-              ? lanes.add(TransferLanes::kMapped, sw.host_read_bytes, mapped_rate, st.comp_start_ms, /*on_link=*/true)
-              : -1;
+      const int read_job = sw.host_read_bytes > 0 ? lanes.add(TransferLanes::kMapped, sw.host_read_bytes,
+                                                              in_place_read_rate(sw, speeds, s, mapped_rate),
+                                                              st.comp_start_ms, /*on_link=*/true)
+                                                 : -1;
       const int hosted_job =
           hosted_bytes > 0
               ? lanes.add(TransferLanes::kMapped, hosted_bytes, hosted_rate, st.comp_start_ms, /*on_link=*/true)
@@ -2276,6 +2303,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
   wopt.carried_prefill_bytes = input.budgets.carried_prefill_bytes;
+  wopt.stage_ring_floor_bytes = input.stage_ring_floor_bytes;
 
   // Apply the same memory contract to every pass, including a narrower tail.
   CandidatePricer pricer;
@@ -2318,7 +2346,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (!wr.valid) return ResidencyFailKind::other;
     if (input.budgets.device_bytes > 0 && walk_held_vram(wr) > input.budgets.device_bytes)
       return ResidencyFailKind::vram;
-    if (input.budgets.pinned_bytes > 0 && wr.host_peak_bytes > input.budgets.pinned_bytes)
+    if (!input.budgets.pinned_cap().holds(wr.host_peak_bytes))
       return ResidencyFailKind::pinned;
     if (input.budgets.ram_bytes > 0 && private_ram_of(wr) > input.budgets.ram_bytes) return ResidencyFailKind::ram;
     return ResidencyFailKind::other;
@@ -2838,6 +2866,9 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
                                                                                   : h2d_rate;
   // The hosted caches' fetch, at price_walk_pass's rate (H2D when unstated); speeds of another length are refused.
   if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) return std::nullopt;
+  if (!speeds.pass_expert_read_bytes_per_ms.empty() && speeds.pass_expert_read_bytes_per_ms.size() != n) {
+    return std::nullopt;
+  }
   const double hosted_rate = rate_or_zero(speeds.hosted_read_bytes_per_ms) > 0.0 ? speeds.hosted_read_bytes_per_ms
                                                                                   : h2d_rate;
   // Depths in int64 throughout: a source depth of INT_MAX plus one never overflows, and every depth at or past the step
@@ -2881,7 +2912,8 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
     const StepWalk& sw = walk.steps[s];
     const double c = speeds.step_compute_ms[s];
     if (!std::isfinite(c) || c < 0.0) return std::nullopt;
-    comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / mapped_rate : 0.0);
+    comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / in_place_read_rate(sw, speeds, s, mapped_rate)
+                                          : 0.0);
     if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes[s] > 0) {
       comp[s] += double(speeds.hosted_read_bytes[s]) / hosted_rate;
     }

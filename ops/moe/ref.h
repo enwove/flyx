@@ -18,9 +18,12 @@ namespace flyx::ops {
 // Optional bias shifts selection score only; weights come from unbiased probabilities.
 // Optional expert_scale [n_experts]: each routed weight times its expert's scale, after the normalization and
 // route_scale (Gemma 4's per-expert scale).
+// bias_on_logits (flyx_moe_block.router_bias_on_logits, NemoChonk's Flash): the bias shifts the logits for the
+// selection, sel[e] = logits[e] + bias[e], in place of the gated scores, sel[e] = probs[e] + bias[e]; the weights come
+// from the probabilities either way.  The selection is the top_k largest sel, ties to the lower expert.
 inline void moe_route(const double* logits, const double* bias, int n_experts, int top_k, bool gating_sigmoid,
                       bool norm_weights, double norm_eps, double route_scale, int32_t* idx_out, double* w_out,
-                      const double* expert_scale = nullptr) {
+                      const double* expert_scale = nullptr, bool bias_on_logits = false) {
   std::vector<double> probs(static_cast<size_t>(n_experts));
   if (gating_sigmoid) {
     for (int e = 0; e < n_experts; ++e) probs[size_t(e)] = sigmoid(logits[e]);
@@ -32,7 +35,8 @@ inline void moe_route(const double* logits, const double* bias, int n_experts, i
     for (int e = 0; e < n_experts; ++e) probs[size_t(e)] /= z;
   }
   std::vector<double> sel(static_cast<size_t>(n_experts));
-  for (int e = 0; e < n_experts; ++e) sel[size_t(e)] = probs[size_t(e)] + (bias ? bias[e] : 0.0);
+  for (int e = 0; e < n_experts; ++e)
+    sel[size_t(e)] = (bias_on_logits ? logits[e] : probs[size_t(e)]) + (bias ? bias[e] : 0.0);
   std::vector<int32_t> order(static_cast<size_t>(n_experts));
   std::iota(order.begin(), order.end(), 0);
   std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int32_t a, int32_t b) {

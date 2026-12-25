@@ -93,6 +93,10 @@ uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile) {
   return sat_add(physical_host_floor(mem, profile), growth);
 }
 
+uint64_t ram_keep(const os::HostMemory& mem, int64_t ram_reserve, const HostKeepProfile& profile) {
+  return ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(mem, profile);
+}
+
 uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfile& profile) {
   const uint64_t machine_raw = mem.host_available > 0 ? mem.host_available : mem.available;
   // On Linux kernels with CMA regions (CmaTotal / CmaFree > 0, e.g. Linux 7.0), unmovable pinned host allocations
@@ -128,7 +132,7 @@ uint64_t host_room_for(const os::HostMemory& mem, uint64_t reserved, int64_t ram
                        const HostKeepProfile& profile, bool for_pinned) {
   if (mem.total == 0) return 0;
   const uint64_t avail = for_pinned ? host_pinnable_available(mem, profile) : mem.available;
-  const uint64_t keep = ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(mem, profile);
+  const uint64_t keep = ram_keep(mem, ram_reserve, profile);
   uint64_t spare = sat_sub(avail, keep);
   spare = sat_sub(spare, reserved);
   if (for_pinned && ram_reserve < 0 && profile.pin_overhead_ppm > 0) {

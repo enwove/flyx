@@ -146,7 +146,7 @@ struct Vlm {
   }
 };
 
-using flyx::test::TinyVlmPlans;
+using flyx::test::ResidentPlans;
 using flyx::test::materialize_tiny_vlm;
 
 void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm = false) {
@@ -364,7 +364,7 @@ void borrow_keeps_session() {
     check(false, v.name + ": open: " + api->last_error());
     return;
   }
-  const TinyVlmPlans vlm_plans = materialize_tiny_vlm(api, v.bm, /*second_attn=*/true, v.name);
+  const ResidentPlans vlm_plans = materialize_tiny_vlm(api, v.bm, /*second_attn=*/true, v.name);
   const int attn2 = vlm.attn2;
   std::vector<flyx_node> vision_nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0},
                                          {FLYX_NODE_RUN, 9, 0, 0}, {FLYX_NODE_RUN, 10, 0, 0}};

@@ -74,4 +74,35 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
+// ---- HC READ and WRITE: the wide residual's static read and write (hyper_connection.cu) ----
+// ops/hc/ref.h's arithmetic in float32 on streams [rows][streams][hidden] (ld streams * hidden).
+// A READ: per row m = fmaf(w[s], X_s, m) for s = 0 .. streams - 1 from m = -0 (the sum's identity: each product is
+// rounded once into it), then y = rmsnorm(m) (norm_w null: y = m) with rmsnorm's sums and scale (rows.cu's rms_inv
+// order and block tree, the product rounded: rms_value<true>), so a read of one stream of weight 1 is rmsnorm bit for
+// bit.  y goes to out [rows][ld_out] and, where stage is set, where the next GEMM reads it, as rmsnorm_split leaves
+// its rows (split_out: in 8 bits where q8, hidden % 32 == 0; else up to 16 rows' bf16 parts, more rows' high part).
+// One block a row: a row's bits whatever the rows.
+struct HcRead {
+  const float* w = nullptr;       // [streams], on the device
+  const float* norm_w = nullptr;  // [hidden]; null: no norm
+  float offset = 0.f, eps = 0.f;
+  float* out = nullptr;           // [rows][ld_out]; may be null where stage is set
+  int ld_out = 0;
+  bool stage = false, q8 = false;
+};
+// The read `main` and, where side is non-null (an HC READ with has_side), the second read of the same streams into
+// side->out (its stage not taken), in one launch that reads the streams once: the bits of two reads.
+void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead& main, const HcRead* side,
+             const Launch& L);
+// A WRITE in place: X_s = fmaf(w[s], x, r[s] * X_s), the product r[s] X_s rounded first; r the retention's diagonal
+// ([streams] float32: bind takes it from the file's [streams, streams], BF16 widened exactly), x [rows][ldx].
+// L: launched with its options (a programmatic dependent under pdl), else plainly on st.
+void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
+              cudaStream_t st, const Launch* L = nullptr);
+// hc_write, then hc_read of the written streams, in one launch (a row's sums kept in registers): the bits of the two.
+// x and main.out may be the same rows (a thread reads its values of x before it writes them).  hidden <= 8192
+// (kNormCache values a thread); false where it does not take the shape (nothing launched).
+bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
+                   int hidden, const HcRead& main, const HcRead* side, const Launch& L);
+
 }  // namespace flyx::cuda

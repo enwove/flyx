@@ -572,22 +572,19 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
   if (!prewarm) job->grammar_warmup_ = warm();
   job->queued_at_ = os::now_ms();
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (closed_) {
-      *err = "the server is changing models";
+    std::unique_lock<std::mutex> lock(mu_);
+    // A request the server cannot take now (503): the log says why, as the client's error does, written outside mu_.
+    const auto unavailable = [&](std::string why) {
+      lock.unlock();
+      log::warn("flyx: %s refused: %s", job->in_.label.c_str(), why.c_str());
+      *err = std::move(why);
       *status = 503;
       return nullptr;
-    }
-    if (!device_failure_.empty()) {
-      *err = device_failure_;
-      *status = 503;
-      return nullptr;
-    }
-    if (static_cast<int>(queue_.size()) >= opt_.queue_limit) {
-      *err = "server busy: " + std::to_string(queue_.size()) + " requests waiting";
-      *status = 503;
-      return nullptr;
-    }
+    };
+    if (closed_) return unavailable("the server is changing models");
+    if (!device_failure_.empty()) return unavailable(device_failure_);
+    if (static_cast<int>(queue_.size()) >= opt_.queue_limit)
+      return unavailable("server busy: " + std::to_string(queue_.size()) + " requests waiting");
     // The same conversation again (a retry, or a follow-up sent without
     // waiting for the reply): the older request's output is no longer wanted.
     // Where the template gives the end of the conversation, compare up to it. A template with a variable
@@ -722,6 +719,11 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   auto refuse = [&](size_t at, const std::shared_ptr<Job>& job, const std::string& reason, bool cancelled,
                     double waited_ms) {
     queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
+    if (!cancelled) {
+      lock.unlock();  // the log written outside mu_, which submit and the rounds wait on
+      log::warn("flyx: %s refused after %.0f ms in the queue: %s", job->in_.label.c_str(), waited_ms, reason.c_str());
+      lock.lock();
+    }
     RequestRecord rec;
     rec.label = job->in_.label;
     rec.response_id = job->in_.response_id;
@@ -946,6 +948,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     // other cannot-serve-now answers.
     ev.unavailable = choice.refused_memory;
     if (choice.refused_memory) ev.text = handle_oom(nullptr, oom_reclaim_epoch_, ev.text);
+    log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
   next_due_ |= !history;

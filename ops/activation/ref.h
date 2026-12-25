@@ -38,8 +38,15 @@ inline double gelu_tanh(double v) {
   return 0.5 * v * (1.0 + std::tanh(kSqrt2OverPi * (v + 0.044715 * v * v * v)));
 }
 
-// Squared ReLU, a gateless expert's activation (flyx_moe_act FLYX_MOE_RELU2: Nemotron-H's).
-inline double relu2(double v) { return v < 0.0 ? 0.0 : v * v; }
+// Squared ReLU, a gateless expert's or MLP's activation (flyx_moe_act FLYX_MOE_RELU2; it reads the up rows alone).
+// limit 0 (act_limit 0, Nemotron-H's): relu(v)^2.  A limit above 0 (NemoChonk's) clamps it smoothly:
+// (limit tanh(max(v, 0) / limit))^2, 0 for v <= 0, about v^2 for small v, at most limit^2.  A NaN input stays NaN in
+// both (std::max(v, 0.0) is v then, as numpy's maximum keeps the NaN).
+inline double relu2(double v, double limit = 0.0) {
+  if (limit == 0.0) return v < 0.0 ? 0.0 : v * v;
+  const double t = limit * std::tanh(std::max(v, 0.0) / limit);
+  return t * t;
+}
 
 inline double quick_gelu(double v) { return v * sigmoid(1.702 * v); }
 
@@ -54,7 +61,8 @@ inline double vact(double v, int kind) {
 }
 
 // An MLP block's gate activation (flyx_mlp_block.act, a flyx_moe_act): GELU's tanh form for FLYX_MOE_GELU_TANH, else
-// SiLU (FLYX_MOE_SWIGLU; the backends refuse the other codes on an MLP block).  The block's output is glu_act(gate) up.
+// SiLU (FLYX_MOE_SWIGLU; the backends refuse SiTU and SWIGLU_OAI on an MLP block, and FLYX_MOE_RELU2 has no gate: its
+// block is down(relu2(up(h)))).  The block's output is glu_act(gate) up.
 inline double glu_act(int act, double gate) { return act == FLYX_MOE_GELU_TANH ? gelu_tanh(gate) : silu(gate); }
 
 }  // namespace flyx::ops

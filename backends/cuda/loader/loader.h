@@ -101,6 +101,10 @@ struct SkeletonData {
   std::unordered_map<int, std::shared_ptr<const PagedExpertLayer>> expert_layers;
   std::unordered_map<int, std::vector<double>> expert_priors;
   std::unordered_map<int, std::pair<int, int>> expert_weight_keys;
+  // An MTP's MoE block whose routed experts are expert layer drafter_expert_layer (one past phys_wls: the drafter's own
+  // routed layer of the manifest); -1 both: the MoE binds its experts inside the MTP's layer part.
+  int drafter_expert_layer = -1;
+  int drafter_expert_block = -1;
   std::vector<char> block_is_paged;
   std::shared_ptr<void> adapter_carve;
 };
@@ -117,6 +121,11 @@ inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, 
 }
 
 DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
+
+// Per weight of `d`, 1 where a block's bind reads it itself (a paged layer's object or the block's own binding):
+// bind_skeleton uploads every other 1-D [hidden] vector of numbers apart, for FLYX_NODE_RES_MIX (vec_weights), so a
+// weight left out here is held twice.
+std::vector<char> block_owned_weights(const flyx_model_desc& d);
 
 // What drafter linears hold once uploaded, for the active-precision report (flyx_bmodel::active_draft_weights):
 // "nvfp4" (NVFP4 planes), "q8" (Q8_0 blocks, made at load or kept from the file) or "exact" (the file's own
@@ -248,7 +257,8 @@ class WeightLoader {
                      uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs);
   // A round's exact float32 values, sharing the row-major prefill matrix (or its slice) when bf16 holds them.
   RoundWeight round_weight(int w, const bf16* prefill);
-  // A small control linear with exact float32 weights and activations in rounds for F32, F16 and F64 files.
+  // A small control linear with exact float32 weights and activations in rounds for F32, F16 and F64 files; in every
+  // pass for an F32 or BF16 weight whose inputs are FLYX_ACT_F32 (Lin::f32_inputs).
   Lin lin_f32(int w);
   float* vec(int w);
   float* vecs(const std::vector<int>& ws);
@@ -257,8 +267,9 @@ class WeightLoader {
   // Vision encoder loaders: honor BackendOptions::vision (GPU vs pinned host RAM) and vision_quant (exact/q8/nvfp4).
   VisionVec vision_vec(int w) { return vision_put(host_f32(w)); }
   VisionVec vision_put(const std::vector<float>& values);
-  VisionLin vision_lin(int w) { return vision_lin_stack({w}); }
-  VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr);
+  // exact: held as vision_quant=exact holds it, whatever the option (flyx_vision_merge_block::exact_weights).
+  VisionLin vision_lin(int w, bool exact = false) { return vision_lin_stack({w}, nullptr, exact); }
+  VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, bool exact = false);
 
  private:
   // How expert_mat copies a 3D expert weight, or weights stacked expert by expert, at a split, and so the file ranges

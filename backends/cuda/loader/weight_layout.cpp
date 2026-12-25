@@ -4,6 +4,16 @@
 #include <utility>
 
 namespace flyx::cuda {
+namespace {
+
+bool is_mixer(const flyx_block& b) {
+  return b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN;
+}
+
+bool is_ffn(const flyx_block& b) { return b.kind == FLYX_BLOCK_MLP || b.kind == FLYX_BLOCK_MOE; }
+
+}  // namespace
+
 std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft) {
   std::vector<WeightLayer> layers{{WeightLayerKind::embed, {}}};
   std::vector<int> heads;
@@ -33,9 +43,10 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
         drafter_own_io[size_t(b.mtp.head)] = true;
     }
   }
+  auto skipped = [&](int i) { return draft[size_t(i)] || beside[size_t(i)] || drafter_own_io[size_t(i)]; };
   bool awaiting_ffn = false;
   for (int i = 0; i < desc.n_blocks; ++i) {
-    if (draft[size_t(i)] || beside[size_t(i)] || drafter_own_io[size_t(i)]) continue;
+    if (skipped(i)) continue;
     const auto& b = desc.blocks[i];
     if (b.kind == FLYX_BLOCK_EMBED) {
       layers.front().blocks.push_back(i);
@@ -45,13 +56,24 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
       // output_hc's COLLAPSE: the head's input, run in the head's step (regions/step_spans.h), so the head's layer.
       // A drafter's own COLLAPSE (MTP's hc_head) runs in its draft and is the drafter's.
       heads.push_back(i);
+    } else if (target_hc(i, FLYX_HC_READ)) {
+      // A body's READ joins the body's layer with it (below).  The head's (the next block read is the head), its input
+      // as output_hc's COLLAPSE is, joins the head's layer; any other READ is in no layer.
+      int next = i + 1;
+      while (next < desc.n_blocks && skipped(next)) ++next;
+      if (next < desc.n_blocks && desc.blocks[next].kind == FLYX_BLOCK_HEAD) heads.push_back(i);
+    } else if (target_hc(i, FLYX_HC_WRITE)) {
+      // A body's output into the streams, right after it (open's rule: abi_checks.h hc_read_write_refusal): the tail
+      // of its body's layer (an MoE's beside MLP comes after it).
+      layers.back().blocks.push_back(i);
     } else {
-      const bool mixer = b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN;
-      if (!mixer && b.kind != FLYX_BLOCK_MLP && b.kind != FLYX_BLOCK_MOE) continue;
+      const bool mixer = is_mixer(b);
+      if (!mixer && !is_ffn(b)) continue;
       if (mixer || !awaiting_ffn) layers.push_back({WeightLayerKind::dense_layer, {}});
-      // A mixer's leads, in block order: the layer's PLE (its per-layer embedding's weights; the table is the
-      // model's) right before the HC MIX, or before the mixer itself without one.
-      const int mix = target_hc(i - 1, FLYX_HC_MIX) ? i - 1 : -1;
+      // A body's leads, in block order: its input from the streams, the HC MIX or READ right before it, and a mixer's
+      // PLE (its per-layer embedding's weights; the table is the model's) right before that, or right before the mixer
+      // itself without one.
+      const int mix = target_hc(i - 1, FLYX_HC_MIX) || target_hc(i - 1, FLYX_HC_READ) ? i - 1 : -1;
       const int lead = mix >= 0 ? mix - 1 : i - 1;
       if (mixer && lead >= 0 && !draft[size_t(lead)] && desc.blocks[lead].kind == FLYX_BLOCK_PLE)
         layers.back().blocks.push_back(lead);

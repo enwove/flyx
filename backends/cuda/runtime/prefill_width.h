@@ -17,6 +17,8 @@ void build_sequence(std::mutex& prefill_mu, Seq& probe, Seq& seq, Build build) {
   std::lock_guard lock(prefill_mu);
   build(probe);
   seq.own.gather_rows = probe.own.gather_rows;
+  seq.own.pass_ring_bytes = probe.own.pass_ring_bytes;
+  seq.own.bound_pass_rows = probe.own.bound_pass_rows;
   seq.arena_dev_bytes = probe.arena_dev_bytes;
   seq.arena_host_bytes = probe.arena_host_bytes;
   build(seq);

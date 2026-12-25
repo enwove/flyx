@@ -21,3 +21,4 @@
 #include "ops/dspine/ref.h"
 #include "ops/vision/ref.h"
 #include "ops/per_layer/ref.h"
+#include "ops/hc/ref.h"

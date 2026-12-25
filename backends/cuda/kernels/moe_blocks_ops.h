@@ -140,9 +140,9 @@ struct MoeBlockOps {
                    const ExpertGroupTable* gt_up) = nullptr;
   // Fused gateless RELU2 prompt MMQ -> Q8 activation output (I % 32 == 0, K % 64 == 0, kMoeFastType<F>):
   // contiguous 128-col tile writing int8 codes, per-32 scales, and optional half-group sums directly into q8_out
-  // (0-ULP bit-identical to k_moe_q8_0_mmq_fast + swiglu_moe_q8).
+  // (0-ULP bit-identical to k_moe_q8_0_mmq_fast + swiglu_moe_q8), relu2 of relu2_limit (0: the plain square).
   void (*gu_mmq_q8out)(const ExpertMat& W, int I, int K, int top_k, MoeQ8Out q8_out, const MoeScratch* sc,
-                       int max_tiles, const Launch& L, const ExpertGroupTable* gt) = nullptr;
+                       int max_tiles, const Launch& L, const ExpertGroupTable* gt, float relu2_limit) = nullptr;
 };
 
 // The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.

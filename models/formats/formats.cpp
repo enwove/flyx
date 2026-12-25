@@ -16,6 +16,7 @@
 #include "models/formats/gemma4.h"
 #include "models/formats/harmony.h"
 #include "models/formats/inkling2.h"
+#include "models/formats/mistral.h"
 #include "models/formats/muse_glimmer.h"
 #include "models/formats/parse_util.h"
 #include "models/formats/qwen35.h"
@@ -71,6 +72,12 @@ class Chat : public interfaces::Chat {
       syntax_ = kGemma4Syntax;
       return;
     }
+    if (is_mistral_template(source_)) {  // Mistral's: [THINK]..[/THINK], [TOOL_CALLS]NAME[ARGS]{..}
+      format_ = "mistral";
+      mistral_ = true;
+      syntax_ = kMistralSyntax;
+      return;
+    }
     // Tool calls written as XML: Qwen3.5, Qwen3-Coder (llama.cpp's test, chat.cpp "Qwen3-Coder").
     if (has(source_, "<tool_call>") && has(source_, "<function=") && has(source_, "<parameter=")) {
       format_ = "qwen3_coder";
@@ -88,13 +95,13 @@ class Chat : public interfaces::Chat {
   const ojson& template_tokens() const override { return tokens_; }
   const char* format() const override { return format_; }
   bool reads_tool_calls() const override {
-    return harmony_ || muse_ || gemma4_ || (inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr));
+    return harmony_ || muse_ || gemma4_ || mistral_ || (inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr));
   }
 
   bool opens_reasoning(std::string_view gen) const override {
     if (harmony_) return harmony_opens_reasoning(gen);
     if (muse_) return muse_glimmer_opens_reasoning(gen);
-    if (inkling2_ || !syntax_.thinking) return false;
+    if (inkling2_ || mistral_ || !syntax_.thinking) return false;  // Mistral's model opens its thinking itself
     size_t open = gen.rfind(syntax_.think_open);
     return open != std::string_view::npos && gen.find(syntax_.think_close, open) == std::string_view::npos;
   }
@@ -104,6 +111,7 @@ class Chat : public interfaces::Chat {
     if (harmony_) return make_harmony_parser(in_reasoning, tools);
     if (muse_) return make_muse_glimmer_parser(in_reasoning, tools);
     if (gemma4_) return make_gemma4_parser(in_reasoning, tools);
+    if (mistral_) return make_mistral_parser(in_reasoning, tools);
     TagSyntax s = syntax_;
     if (!tools || tools->empty()) s.calls = nullptr;
     if (!s.thinking && !s.calls) return std::make_unique<PlainParser>();
@@ -127,6 +135,7 @@ class Chat : public interfaces::Chat {
     if (harmony_) return harmony_reply_tokens();
     if (muse_) return muse_glimmer_reply_tokens();
     if (gemma4_) return gemma4_reply_tokens();  // its own marks: <think> and <tool_call> are no marks of its replies
+    if (mistral_) return mistral_reply_tokens();
     std::vector<std::string> tags;
     if (syntax_.thinking) tags = {"<think>", "</think>"};
     if (syntax_.calls) tags.insert(tags.end(), {"<tool_call>", "</tool_call>"});
@@ -152,17 +161,19 @@ class Chat : public interfaces::Chat {
 
   // Inkling-2's template has no enable_thinking: it writes a thinking effort, 0.9 unless told (reasoning_effort),
   // and "none" is its word for no thinking.  Muse Glimmer's has none either: it writes a reasoning strength, xhigh
-  // unless told, and low is its least (its replies still think, briefly).
+  // unless told, and low is its least (its replies still think, briefly).  Mistral's has none either, and no effort
+  // that turns thinking off: its least (low) rather than its default (high).
   ojson option_variables(const interfaces::ChatOptions& opt) const override {
     if (inkling2_ && !opt.enable_thinking) return {{"reasoning_effort", "none"}};
     if (muse_ && !opt.enable_thinking) return {{"reasoning_effort", "low"}};
+    if (mistral_ && !opt.enable_thinking) return {{"reasoning_effort", kMistralThinkingOffEffort}};
     return ojson::object();
   }
 
   const char* thinking_key() const override { return harmony_ ? "thinking" : nullptr; }
-  // Gemma 4's template adds a turn's thinking to a string, which blocks are not, and Muse Glimmer's prints it as one;
-  // any other is given them as they came.
-  bool thinking_as_text() const override { return gemma4_ || muse_; }
+  // Gemma 4's and Mistral's templates add a turn's thinking to a string, which blocks are not, and Muse Glimmer's
+  // prints it as one; any other is given them as they came.
+  bool thinking_as_text() const override { return gemma4_ || muse_ || mistral_; }
 
   void observe_no_think_prompt(std::string_view gen) override {
     if (!family_ && !inkling2_ && syntax_.thinking && gen.ends_with("<think></think>")) syntax_.compact_think = true;
@@ -184,7 +195,8 @@ class Chat : public interfaces::Chat {
   bool inkling2_tools_ = false;
   bool harmony_ = false;
   bool muse_ = false;
-  bool gemma4_ = false;  // syntax_ is kGemma4Syntax; its own parser reads the replies
+  bool gemma4_ = false;   // syntax_ is kGemma4Syntax; its own parser reads the replies
+  bool mistral_ = false;  // syntax_ is kMistralSyntax; its own parser reads the replies
   TagSyntax syntax_{.thinking = false};  // the tag formats' (set above); Inkling-2's, harmony's and Muse's are no tags
 };
 

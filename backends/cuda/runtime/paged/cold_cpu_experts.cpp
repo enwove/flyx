@@ -354,7 +354,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     const uint32_t p = uint32_t(el.physical_layer);
     n = std::max(n, p + 1u);
     if (p >= capacity) continue;
-    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true;
+    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true, pass = true;
     for (int blk : el.moe_blocks) {
       const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       ready = ready && moe.paged_hybrid_ready;
@@ -362,6 +362,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
       exact = exact && moe_cold_cpu_bit_exact(moe, rounds);
       r1 = r1 && moe.paged_gather_r1;
       multi = multi && moe.paged_gather_multi;
+      pass = pass && paged_pass_gather_layer(m, moe);
     }
     uint32_t bits = 0;
     // The binder gives every paged expert layer in-place host reads (ColdLayerMechanics::has_mapped_pages).
@@ -376,6 +377,8 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     // Gathers only where measured and enabled (update_paged_gather_flags), never assumed.
     if (st->paged_gather_measured && r1) bits |= FLYX_COLD_CAP_GATHER_R1;
     if (st->paged_gather_measured && multi) bits |= FLYX_COLD_CAP_GATHER_MULTI;
+    // Prompt passes copy the cold experts they route to; the others read them in place (pass_read_measured).
+    if (pass) bits |= FLYX_COLD_CAP_PASS_GATHER;
     out_caps[p] = bits;
   }
   // ABI 134: per-physical-layer dense Q4_K SwiGLU MLP CPU capability (bits 6-7).

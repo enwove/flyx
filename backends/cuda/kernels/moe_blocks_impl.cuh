@@ -631,7 +631,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
       if (b >= nb) break;
       const float g = warp_tree_sum(acc[b][0]) * rs;
       if constexpr (GATELESS) {
-        if (lane == 0) s_act[b][local_col] = relu2(g);
+        if (lane == 0) s_act[b][local_col] = relu2(g, mact.b);  // mact RELU2's: b its limit
       } else {
         const float u = warp_tree_sum(acc[b][1]) * rs_u;
         if (lane == 0) {
@@ -2180,7 +2180,7 @@ __device__ __forceinline__ int q8_swz(int r, int c) { return (c ^ ((r >> 1) & 3)
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.
 // Q8_RELU2 (gateless up, FLYX_MOE_RELU2): contiguous 128-column tile (32 cols/warp = 1 Q8_0 group, I % 32 == 0)
 // applying relu2 and warp-shuffle Q8 quantization with zero SMEM straight into q8_out (0-ULP bit-identical to
-// unfused k_moe_q8_0_mmq_fast + swiglu_moe_q8).
+// unfused k_moe_q8_0_mmq_fast + swiglu_moe_q8), relu2 at relu2_limit (the experts' act_limit; 0: the plain square).
 template <class F, bool IS_DOWN, bool OUT16 = false, bool Q8_RELU2 = false>
 __global__ void __launch_bounds__(kQ8FastThreads, 2)
     k_moe_q8_0_mmq_fast(const int8_t* q8_a, const float* q8_d, const uint8_t* __restrict__ W,
@@ -2188,8 +2188,8 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
                         const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
                         const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                         const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
-                        float* __restrict__ out, int ld_out, int fuse, ExpertGroupTable gt, ExpertGroupTable gt_up,
-                        MoeQ8Out q8_out = {}) {
+                        float relu2_limit, float* __restrict__ out, int ld_out, int fuse, ExpertGroupTable gt,
+                        ExpertGroupTable gt_up, MoeQ8Out q8_out = {}) {
   static_assert(kMoeFastType<F>);
   static_assert(!(IS_DOWN && Q8_RELU2));
   static_assert(!(OUT16 && !IS_DOWN));
@@ -2399,8 +2399,8 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
         float mx = 0.f;
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-          rv0[ni] = valid ? relu2(acc[mi][ni][2 * hr] * rs) : 0.f;
-          rv1[ni] = valid ? relu2(acc[mi][ni][2 * hr + 1] * rs) : 0.f;
+          rv0[ni] = valid ? relu2(acc[mi][ni][2 * hr] * rs, relu2_limit) : 0.f;
+          rv1[ni] = valid ? relu2(acc[mi][ni][2 * hr + 1] * rs, relu2_limit) : 0.f;
           mx = fmaxf(mx, fmaxf(fabsf(rv0[ni]), fabsf(rv1[ni])));
         }
         // All 32 warp lanes execute shuffles; each 4-lane t4 group shares row r and reduces all 32 cols of grp.
@@ -2531,20 +2531,20 @@ void launch_mmq_q8_0_fast(const ExpertMat& W, int I_or_H, int K, int top_k, floa
       launch_dependent_carved(k_moe_q8_0_mmq_fast<F, true, true>, grid, dim3(kQ8FastThreads), smem, carveout, L,
                               sc->q8_a, sc->q8_d, W.blk.data, W.blk.scales, W.rs, (const uint8_t*)nullptr,
                               (const uint16_t*)nullptr, (const float*)nullptr, W.N, I_or_H, K, sc->tasks, sc->n_tasks,
-                              sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(fuse), gt_val,
+                              sc->pairs, top_k, situ_beta, situ_linear_beta, 0.f, out, ld_out, int(fuse), gt_val,
                               ExpertGroupTable{}, MoeQ8Out{});
       return;
     }
   }
   launch_dependent_carved(k_moe_q8_0_mmq_fast<F, IS_DOWN>, grid, dim3(kQ8FastThreads), smem, carveout, L, sc->q8_a,
                           sc->q8_d, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, W.N, I_or_H, K, sc->tasks,
-                          sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(fuse), gt_val,
-                          gt_up_val, MoeQ8Out{});
+                          sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, 0.f, out, ld_out, int(fuse),
+                          gt_val, gt_up_val, MoeQ8Out{});
 }
 
 template <class F>
 void moe_blocks_gu_mmq_q8out(const ExpertMat& W, int I, int K, int top_k, MoeQ8Out q8_out, const MoeScratch* sc,
-                             int max_tiles, const Launch& L, const ExpertGroupTable* gt) {
+                             int max_tiles, const Launch& L, const ExpertGroupTable* gt, float relu2_limit) {
   static_assert(kMoeFastType<F>, "moe_blocks_gu_mmq_q8out requires kMoeFastType<F>");
   if (!W.blk.q8 || !sc || !sc->q8_a || !sc->tasks || !sc->n_tasks || !sc->pairs || !q8_out.q8_a || !q8_out.q8_d ||
       (I % 32 != 0) || (K % kQ8FastBK != 0) || max_tiles <= 0)
@@ -2558,7 +2558,8 @@ void moe_blocks_gu_mmq_q8out(const ExpertMat& W, int I, int K, int top_k, MoeQ8O
   launch_dependent_carved(k_moe_q8_0_mmq_fast<F, false, false, true>, grid, dim3(kQ8FastThreads), smem, carveout, L,
                           sc->q8_a, sc->q8_d, W.blk.data, W.blk.scales, W.rs, (const uint8_t*)nullptr,
                           (const uint16_t*)nullptr, (const float*)nullptr, W.N, I, K, sc->tasks, sc->n_tasks,
-                          sc->pairs, top_k, 0.f, 0.f, (float*)nullptr, 0, 0, gt_val, ExpertGroupTable{}, q8_out);
+                          sc->pairs, top_k, 0.f, 0.f, relu2_limit, (float*)nullptr, 0, 0, gt_val,
+                          ExpertGroupTable{}, q8_out);
 }
 
 // A moe_dp4a configuration's tile: C output columns a warp (gate/up pairs fused), U units a lane has in flight; 0 and
@@ -2968,7 +2969,7 @@ const MoeBlockOps* moe_block_ops_one() {
                    const MoeScratch*, int, const Launch&, bool, BankRange, const ExpertMat*,
                    const ExpertGroupTable*, const ExpertGroupTable*) = nullptr;
   void (*gu_mmq_q8out)(const ExpertMat&, int, int, int, MoeQ8Out, const MoeScratch*, int, const Launch&,
-                       const ExpertGroupTable*) = nullptr;
+                       const ExpertGroupTable*, float) = nullptr;
   if constexpr (moe_hybrid_type(F::kDtype)) finish = &moe_blocks_hybrid_finish<F>;
   if constexpr (moe_hybrid_down_type(F::kDtype)) finish_down = &moe_blocks_hybrid_finish_down<F>;
   if constexpr (kNoLocalTable<F>) gu_q8out = &moe_blocks_gu_q8out<F>;
