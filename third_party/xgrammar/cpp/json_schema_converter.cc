@@ -2965,44 +2965,202 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
   int32_t middle_separator = NextSeparatorExpression();
   int32_t last_separator = NextSeparatorExpression(true);
 
-  // Build one "item" alternation over every property (any required/optional key) plus any
-  // additional/pattern key; any_order does not care which key goes where.
-  std::vector<int32_t> items;
+  // flyx: enforce required keys under any_order while keeping arbitrary property order and
+  // bounded grammar size (README.flyx.md).
+  // Partition declared properties into required vs. optional (+ additional/pattern) items.
+  std::vector<int32_t> req_items;
+  std::vector<int32_t> opt_items;
+  std::vector<int32_t> all_items;
+  all_items.reserve(properties.size() + (additional != nullptr ? 1 : 0));
   for (size_t index = 0; index < properties.size(); ++index) {
     const auto& property = properties[index];
     int32_t value_rule_id =
         CreateRule(property.schema, rule_name + "_prop_" + std::to_string(index));
-    items.push_back(FormatProperty(property.name, value_rule_id, rule_name, index, property.schema)
+    int32_t prop_expr = FormatProperty(
+        property.name, value_rule_id, rule_name, static_cast<int64_t>(index), property.schema
     );
+    if (required.count(property.name)) {
+      req_items.push_back(prop_expr);
+    } else {
+      opt_items.push_back(prop_expr);
+    }
+    all_items.push_back(prop_expr);
   }
   if (additional != nullptr) {
+    int32_t addl_expr;
     if (additional_property_override.has_value()) {
-      items.push_back(*additional_property_override);
+      addl_expr = *additional_property_override;
     } else {
       int32_t value_rule_id = CreateRule(additional, rule_name + "_" + additional_suffix);
-      items.push_back(FormatOtherProperty(
+      addl_expr = FormatOtherProperty(
           GetKeyPatternExcluding(properties, rule_name),
           value_rule_id,
           rule_name,
           additional_suffix,
           additional
-      ));
+      );
     }
+    opt_items.push_back(addl_expr);
+    all_items.push_back(addl_expr);
   }
 
-  int32_t item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(items));
+  constexpr int kExactRequiredSubsetLimit = 6;
+  constexpr int kFallbackStateLimit = 64;
+  const int num_req = static_cast<int>(req_items.size());
+  const int missing_required = static_cast<int>(required.size()) - num_req;
+  const int minimum_count = std::max(min_properties, static_cast<int>(required.size()));
 
-  // Repeat `item` between n = max(minProperties, #required) and m = maxProperties times; only the
-  // count is constrained, not which keys appear.
-  int minimum_count = std::max(min_properties, static_cast<int>(required.size()));
-  int32_t repeated_items = GetPropertyWithNumberConstraints(
-      Sequence({middle_separator, RuleRef(item_rule_id)}),
-      minimum_count,
-      max_properties,
-      1,
-      rule_name
+  auto repeat_any_item = [&]() -> int32_t {
+    int32_t item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(all_items));
+    int32_t repeated_items = GetPropertyWithNumberConstraints(
+        Sequence({middle_separator, RuleRef(item_rule_id)}),
+        minimum_count,
+        max_properties,
+        1,
+        rule_name
+    );
+    return Sequence({first_separator, RuleRef(item_rule_id), repeated_items, last_separator});
+  };
+
+  // Case A: no declared required properties — keep upstream count-constrained alternation.
+  if (num_req == 0) {
+    return repeat_any_item();
+  }
+
+  // Case B: exact 2^R subset automaton for up to 6 required properties when every required key is
+  // declared, minProperties <= R, and either maxProperties is unbounded, equals R, or no optional
+  // or additional properties exist. Each required key appears exactly once in any order.
+  if (num_req <= kExactRequiredSubsetLimit && missing_required == 0 && min_properties <= num_req &&
+      (max_properties == -1 || max_properties == num_req || opt_items.empty())) {
+    std::vector<int32_t> req_rule_ids;
+    req_rule_ids.reserve(req_items.size());
+    for (int i = 0; i < num_req; ++i) {
+      req_rule_ids.push_back(builder_.AddRuleWithHint(
+          rule_name + "_req_" + std::to_string(i), req_items[static_cast<size_t>(i)]
+      ));
+    }
+    const int32_t opt_rule_id =
+        (max_properties == -1 && !opt_items.empty())
+            ? builder_.AddRuleWithHint(rule_name + "_opt_item", Choice(opt_items))
+            : -1;
+
+    const int full = (1 << num_req) - 1;
+    std::vector<int32_t> tail(static_cast<size_t>(1) << num_req, Empty());
+    if (opt_rule_id >= 0) {
+      tail[static_cast<size_t>(full)] = Repeat(
+          rule_name + "_opt_tail", Sequence({middle_separator, RuleRef(opt_rule_id)}), 0, -1
+      );
+    }
+
+    int32_t start_rule_id = -1;
+    for (int mask = full - 1; mask >= 0; --mask) {
+      int32_t from_rule_id =
+          builder_.AddEmptyRuleWithHint(rule_name + "_req_mask_" + std::to_string(mask));
+      if (mask > 0 || opt_rule_id >= 0) {
+        tail[static_cast<size_t>(mask)] = Sequence({middle_separator, RuleRef(from_rule_id)});
+      }
+      std::vector<int32_t> choices;
+      for (int i = 0; i < num_req; ++i) {
+        if ((mask & (1 << i)) == 0) {
+          const int next_mask = mask | (1 << i);
+          if (next_mask == full && opt_rule_id < 0) {
+            choices.push_back(RuleRef(req_rule_ids[static_cast<size_t>(i)]));
+          } else {
+            choices.push_back(Sequence(
+                {RuleRef(req_rule_ids[static_cast<size_t>(i)]),
+                 tail[static_cast<size_t>(next_mask)]}
+            ));
+          }
+        }
+      }
+      if (opt_rule_id >= 0) {
+        choices.push_back(Sequence({RuleRef(opt_rule_id), tail[static_cast<size_t>(mask)]}));
+      }
+      builder_.UpdateRuleBody(from_rule_id, Choice(choices));
+      if (mask == 0) {
+        start_rule_id = from_rule_id;
+      }
+    }
+    return Sequence({first_separator, RuleRef(start_rule_id), last_separator});
+  }
+
+  // Case C: fallback for R > 6, undeclared required keys, minProperties > R, or maxProperties > R.
+  // Guarantee at least one declared required key alongside total property count bounds.
+  if (opt_items.empty()) {
+    return repeat_any_item();
+  }
+
+  if (max_properties == -1) {
+    const int need_more = std::max(0, minimum_count - 1);
+    if (need_more > kFallbackStateLimit) {
+      return repeat_any_item();
+    }
+    int32_t req_any_rule_id = builder_.AddRuleWithHint(rule_name + "_req_any", Choice(req_items));
+    int32_t opt_rule_id = builder_.AddRuleWithHint(rule_name + "_opt_item", Choice(opt_items));
+    int32_t all_item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(all_items));
+    int32_t sep_all_rule_id = builder_.AddRuleWithHint(
+        rule_name + "_sep_item", Sequence({middle_separator, RuleRef(all_item_rule_id)})
+    );
+    int32_t sep_all_ref = RuleRef(sep_all_rule_id);
+
+    std::vector<int32_t> state_ids(static_cast<size_t>(need_more + 1), -1);
+    for (int c = need_more; c >= 0; --c) {
+      state_ids[static_cast<size_t>(c)] =
+          builder_.AddEmptyRuleWithHint(rule_name + "_need_req_" + std::to_string(c));
+      int32_t after_req =
+          GetPropertyWithNumberConstraints(sep_all_ref, minimum_count, -1, c + 1, rule_name);
+      const int next_c = std::min(c + 1, need_more);
+      int32_t body = Choice(
+          {Sequence({RuleRef(req_any_rule_id), after_req}),
+           Sequence(
+               {RuleRef(opt_rule_id),
+                middle_separator,
+                RuleRef(state_ids[static_cast<size_t>(next_c)])}
+           )}
+      );
+      builder_.UpdateRuleBody(state_ids[static_cast<size_t>(c)], body);
+    }
+    return Sequence({first_separator, RuleRef(state_ids[0]), last_separator});
+  }
+
+  if (max_properties == 1) {
+    int32_t req_any_rule_id = builder_.AddRuleWithHint(rule_name + "_req_any", Choice(req_items));
+    return Sequence({first_separator, RuleRef(req_any_rule_id), last_separator});
+  }
+  const int max_opts_before_req = max_properties - 1;
+  if (max_opts_before_req > kFallbackStateLimit) {
+    return repeat_any_item();
+  }
+  int32_t req_any_rule_id = builder_.AddRuleWithHint(rule_name + "_req_any", Choice(req_items));
+  int32_t opt_rule_id = builder_.AddRuleWithHint(rule_name + "_opt_item", Choice(opt_items));
+  int32_t all_item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(all_items));
+  int32_t sep_all_rule_id = builder_.AddRuleWithHint(
+      rule_name + "_sep_item", Sequence({middle_separator, RuleRef(all_item_rule_id)})
   );
-  return Sequence({first_separator, RuleRef(item_rule_id), repeated_items, last_separator});
+  int32_t sep_all_ref = RuleRef(sep_all_rule_id);
+
+  std::vector<int32_t> state_ids(static_cast<size_t>(max_opts_before_req + 1), -1);
+  for (int c = max_opts_before_req; c >= 0; --c) {
+    if (c == max_opts_before_req) {
+      state_ids[static_cast<size_t>(c)] = req_any_rule_id;
+      continue;
+    }
+    state_ids[static_cast<size_t>(c)] =
+        builder_.AddEmptyRuleWithHint(rule_name + "_need_req_" + std::to_string(c));
+    int32_t after_req = GetPropertyWithNumberConstraints(
+        sep_all_ref, minimum_count, max_properties, c + 1, rule_name
+    );
+    int32_t body = Choice(
+        {Sequence({RuleRef(req_any_rule_id), after_req}),
+         Sequence(
+             {RuleRef(opt_rule_id),
+              middle_separator,
+              RuleRef(state_ids[static_cast<size_t>(c + 1)])}
+         )}
+    );
+    builder_.UpdateRuleBody(state_ids[static_cast<size_t>(c)], body);
+  }
+  return Sequence({first_separator, RuleRef(state_ids[0]), last_separator});
 }
 
 int32_t JSONSchemaConverter::GetPartialRuleForProperties(
