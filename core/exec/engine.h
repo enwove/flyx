@@ -438,6 +438,7 @@ class Engine {
     drafter_ = std::move(drafter);
     opt_.drafter = std::move(opt_drafter);
     decode_shape_.round_width = compute_unified_decode_round_width();
+    decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
@@ -839,6 +840,7 @@ class Engine {
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
+  int compute_sequential_draft_steps() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
   void note_generation(int by) const {
@@ -914,6 +916,9 @@ class Engine {
   struct DecodeShape {
     int round_width = 0;
     int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
+    // The steps a round of a drafter that drafts a step at a time runs: the widest such drafter's own expected
+    // drafts (WorkBatch::draft_steps), never a block drafter's beside it.
+    int sequential_draft_steps = 0;
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;

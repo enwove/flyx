@@ -3132,10 +3132,25 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         bool step_has_pageable_kv = false;
         double cpu_cold_share = 0.0;
         double total_moe_share = 0.0;
+        // A drafter that drafts a step at a time (an MTP) runs a step a draft: draft_steps in a round that drafts, in
+        // draft_share of the rounds, as the placement counts its reads.  The drafters' round step prices its first
+        // step beside the other drafters' passes; each further step reads its parts again
+        // (ResourceObject::draft_step_bytes), from where the layout keeps them.
+        const double further_steps =
+            m.steps[s].kind == interfaces::StepKind::drafter_round && req.work.speculation
+                ? std::max(0.0, req.work.draft_share * double(req.work.draft_steps) - 1.0)
+                : 0.0;
+        // ... and the K/V it attends over that the backend keeps in the sequence, from device memory
+        // (ResourceStep::draft_step_kv_bytes).
+        w.kv_read_bytes += further_steps * double(m.steps[s].draft_step_kv_bytes);
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           const ResourceObject& obj = m.objects[size_t(u.object)];
           const ObjectKind kind = obj.kind;
+          const uint64_t further = further_steps > 0.0 && obj.draft_step_bytes > 0
+                                       ? uint64_t(std::llround(further_steps * double(obj.draft_step_bytes)))
+                                       : 0;
+          w.weight_read_bytes += double(further);
           double obj_sh = 0.0;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer &&
               layer_total_experts[obj.owner.index] > 0) {
@@ -3151,7 +3166,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           // Native indexers already describe each plane's traffic for the whole decode bucket.
           // Pricing just the first position would undercharge host reads until the next solve.
-          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          uint64_t b = (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes) + further;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && any_heat_signal &&
               layer_total_experts[obj.owner.index] > 0) {
             const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) /

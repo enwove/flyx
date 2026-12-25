@@ -2,6 +2,7 @@
 #include "models/drafters/drafter_tree.h"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -135,6 +136,10 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     const flyx_embed_block& e = d.blocks[j].embed;
     return bytes(e.table) + (e.has_norm ? norm(e.norm) : 0);
   };
+  // The bytes of `share` of a table's rows (a draft step's routed experts, its candidates' rows).
+  auto rows_of = [](uint64_t table, double share) {
+    return uint64_t(std::ceil(double(table) * std::clamp(share, 0.0, 1.0)));
+  };
   // Identify the target's primary embed and head (first of each kind in the description); any additional embed or head
   // referenced by a drafter belongs exclusively to that drafter and moves inside its drafter_weights part.
   // If more than one non-drafter embedding exists, the manifest's single embed_weights object is not the sole table,
@@ -205,14 +210,19 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         c.blocks.push_back(m.hc_attn);
         c.bytes += hc(m.hc_attn);
       }
+      // A draft step reads the part whole but its own embedding table, of which it gathers its token's row.
+      uint64_t table_unread = 0;
       if (own_embed) {
         c.blocks.push_back(m.embed);
         c.bytes += embed_bytes(m.embed);
+        const flyx_embed_block& e = d.blocks[m.embed].embed;
+        table_unread = bytes(e.table) - bytes(e.table) / uint64_t(std::max(e.vocab, 1));
       }
       if (!m.has_hc && own_head) {
         c.blocks.push_back(m.head);
         c.bytes += head_bytes(m.head);
       }
+      c.draft_step_bytes = c.bytes - table_unread;
       c.read_by_context = true;
       c.context_reads_target_head = (!m.has_hc && !own_head);
       c.context_embed_read = reads_target_embed(m.embed) ? EmbedRead::token_rows : EmbedRead::none;
@@ -224,6 +234,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       l.name = at + " MTP layer weights";
       l.header_block = b;
       l.layer = 0;
+      uint64_t routed = 0, routed_read = 0;
       if (m.has_hc) {
         l.blocks = {m.hc_ffn, m.hc_head};
         l.bytes = hc(m.hc_ffn) + hc(m.hc_head);
@@ -242,8 +253,12 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                    sum({f.router, f.router_bias, f.router_logit_b, f.gate_b, f.up_b, f.down_b, f.post_conv,
                         f.res_query});
         // The routed experts are an expert layer of their own (mtp_routed_experts, paged_drafter_node), else the
-        // part's.
-        if (!mtp_routed_experts(d, b)) l.bytes += sum({f.gate_up, f.gate, f.up, f.down});
+        // part's, of which a draft step's row reads those it routes to.
+        if (!mtp_routed_experts(d, b)) {
+          routed = sum({f.gate_up, f.gate, f.up, f.down});
+          routed_read = rows_of(routed, op_sizing::expected_expert_touch_share(1, f.top_k, f.n_experts));
+          l.bytes += routed;
+        }
         if (f.loop_rank > 0) l.bytes += sum({f.loop_ctrl_down, f.loop_ctrl_gain, f.loop_ctrl_forget});
         if (f.has_shared) l.bytes += sum({f.shared_gate, f.shared_up, f.shared_down, f.shared_router});
         if (f.has_router_norm) l.bytes += norm(f.router_norm) + bytes(f.router_in);
@@ -260,6 +275,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       }
       std::sort(l.blocks.begin(), l.blocks.end());
       l.block = l.blocks.front();
+      l.draft_step_bytes = l.bytes - routed + routed_read;
       l.read_by_context = false;
       out.push_back(std::move(l));
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
@@ -272,10 +288,17 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       if (g.centroids >= 0 && g.vocab > 0) {
         h.bytes += aligned_buf(uint64_t(g.vocab) * sizeof(int32_t));
       }
+      // A draft step reads the header whole but a clustered head (centroids), whose top_k clusters' tokens it scores.
+      uint64_t head_unread = 0;
       if (own_head) {
         h.blocks.push_back(g.head);
         h.bytes += head_bytes(g.head);
+        if (g.centroids >= 0 && g.n_centroids > 0 && g.top_k > 0) {
+          const uint64_t table = bytes(d.blocks[g.head].head.w);
+          head_unread = table - rows_of(table, double(g.top_k) / double(g.n_centroids));
+        }
       }
+      h.draft_step_bytes = h.bytes - head_unread;
       std::sort(h.blocks.begin(), h.blocks.end());
       // kv_shared_mtp_context only calls head_norm(target_head) and puts it in the ring: zero drafter weights read.
       h.context_reads_target_head = (g.target_head == target_head);
@@ -292,6 +315,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         p.blocks = {ab, mb};
         p.layer = i;
         p.bytes = attn_bytes(d.blocks[ab].attn) + mlp_bytes(d.blocks[mb].mlp);
+        p.draft_step_bytes = p.bytes;
         p.read_by_context = false;
         out.push_back(std::move(p));
       }
@@ -299,8 +323,17 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       const auto& e = blk.eagle4;
       uint64_t total = norm(e.in_norm) + norm(e.hidden_norm) + norm(e.post_norm) + norm(e.norm) +
                        sum({e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.cand_down, e.cand_up, e.head});
-      for (int t = 0; t < e.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) total += norm(e.fc_norm[t]);
+      // Its tap projection and norms only its context step reads; a draft step scores its n_cands candidates' rows of
+      // the head exactly.
+      uint64_t context_only = bytes(e.fc);
+      for (int t = 0; t < e.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) {
+        total += norm(e.fc_norm[t]);
+        context_only += norm(e.fc_norm[t]);
+      }
+      const uint64_t head_read =
+          e.vocab > 0 && e.n_cands > 0 ? rows_of(bytes(e.head), double(e.n_cands) / double(e.vocab)) : bytes(e.head);
       DrafterWeightPart h = make_header(b, "EAGLE-4 weights", total, /*read_by_ctx=*/true);
+      h.draft_step_bytes = total - context_only - bytes(e.head) + head_read;
       h.context_embed_read = reads_target_embed(e.embed) ? EmbedRead::token_rows : EmbedRead::none;
       h.draft_embed_read = h.context_embed_read;
       out.push_back(std::move(h));
@@ -449,6 +482,14 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       const flyx_attn_block& a = d.blocks[blk.mtp.attn].attn;
       const flyx_block& f = d.blocks[blk.mtp.mlp];
       generic_ctx = true;
+      // Each draft step attends over the layer's own K/V, which the backend keeps in the sequence; a window's ring is
+      // binary16 (KvCache::allow_scaled).
+      KvCache own_kv;
+      own_kv.n_kv = a.n_kv;
+      own_kv.head_dim = a.head_dim;
+      own_kv.window = a.window;
+      own_kv.allow_scaled = a.window <= 0;
+      dr.draft_step_kv.push_back(own_kv);
       merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
                  vocab_out);
       if (mtp_routed_experts(d, b)) {

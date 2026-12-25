@@ -915,6 +915,18 @@ void test_mtp_layer() {
               cheaper.reason().find("block drafters kept: they cost the model nothing, 4.82 tokens a round in 13.9 ms "
                                     "against 4.65 in 14.2") != std::string::npos,
           "DFlash2's round quoted 2.1% cheaper: kept, opened again");
+    // The MTP layer's round quoted dearer instead (each of its draft steps reads its weights again): DFlash2's round
+    // at 15.4 ms stays where the MTP layer's alone is quoted at 15.6 ms or more.
+    SetupSearch steps = search(qwen38);
+    check(walk(steps, {{alone, quote(kFull, 12.6, 18.2, true)}, {mtp, quote(kFull, 12.0, 19.2, true)}}) == alone &&
+              steps.opened() == 3 && steps.chosen() &&
+              steps.reason().find("block drafters kept: they cost the model nothing, 4.82 tokens a round in 15.4 ms "
+                                  "against 4.65 in 15.6") != std::string::npos,
+          "the MTP layer's round quoted 15.6 ms: DFlash2 alone kept, opened again");
+    SetupSearch short_of = search(qwen38);
+    check(walk(short_of, {{alone, quote(kFull, 12.6, 18.2, true)}, {mtp, quote(kFull, 12.0, 19.1, true)}}) == mtp &&
+              short_of.opened() == 2 && short_of.chosen(),
+          "the MTP layer's round quoted 15.55 ms: the MTP layer alone");
   }
   {
     // The same model with its own records, the K/V format left open: an RTX 5090's quotes at 256K beside 5.5 GB taken

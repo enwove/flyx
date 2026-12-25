@@ -1001,7 +1001,8 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
   const double active_weight_bytes =
       double(dense_bytes) + (experts_in_place ? double(expert_in_place_bytes) : double(expert_bytes));
   out.weight_read_bytes = active_weight_bytes;
-  out.kv_read_bytes = double(kv_bytes);
+  // A drafter's first draft step's read of the K/V it keeps in the sequence (an MTP layer's own).
+  out.kv_read_bytes = double(kv_bytes + st.draft_step_kv_bytes);
   out.act_bytes = double(row_bytes);
 
   if (st.kind == interfaces::StepKind::embed) {

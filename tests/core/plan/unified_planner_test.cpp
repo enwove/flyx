@@ -1730,6 +1730,100 @@ void test_drafter_experts_in_the_fallback() {
             std::to_string(held_share(zero, false)) + ")");
 }
 
+// A drafter that drafts a step at a time (an MTP) reads its parts once a draft.  The drafters' round step reads every
+// part once (a block drafter's pass, a sequential drafter's first step); a round's price reads each part of a
+// sequential drafter again for each further step a round runs on average (draft_share x draft_steps - 1), by what one
+// step reads of it (ResourceObject::draft_step_bytes: of its layer part here, the quarter its row routes to).  Beside
+// it, a block drafter's part is read once whatever the steps, and a layout no round of which drafts, or one with no
+// part that drafts a step at a time, costs a round what it did.  Every GEMM here far under its reads: a round's price
+// is its bytes over the device's rate.
+void test_sequential_drafter_steps_priced_a_draft() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  constexpr uint64_t kContext = 96 * kMiB, kLayer = 160 * kMiB, kLayerStep = 40 * kMiB, kBlock = 576 * kMiB;
+  auto rig_of = [&](bool sequential, bool block, bool own_kv = false) {
+    auto rig = std::make_unique<MoeRig>(sh, 41);
+    rig->hw.gemm_anchors = {ComputeAnchor{1, 1e15}, ComputeAnchor{64, 1e15}, ComputeAnchor{512, 1e15}};
+    rig->hw.gpu_compute_flops_per_ms = 1e15;
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    auto add_part = [&](const char* name, uint64_t bytes, uint64_t step_bytes, bool ctx) {
+      WeightBlock w;
+      w.name = name;
+      w.kind = ObjectKind::drafter_weights;
+      w.part = int(drafter.weights.size());
+      w.bytes = bytes;
+      w.draft_step_bytes = step_bytes;
+      w.read_by_context = ctx;
+      drafter.weights.push_back(std::move(w));
+    };
+    if (sequential) {
+      add_part("drafter 0 MTP context weights", kContext, kContext, true);
+      add_part("drafter 0 MTP layer weights", kLayer, kLayerStep, false);
+    }
+    if (block) add_part("drafter 1 DFlash2 weights", kBlock, 0, true);
+    if (own_kv) {  // an MTP layer's own K/V, which each draft step attends over (ModuleNode::draft_step_kv)
+      KvCache kv;
+      kv.n_kv = 4;
+      kv.head_dim = 256;
+      drafter.draft_step_kv.push_back(kv);
+    }
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+    return rig;
+  };
+  // A round's price at `steps` draft steps, in a layout whose rounds draft (share 1: every drafter part on the device)
+  // or none of them does (share 0).
+  auto round_ms = [](MoeRig& rig, int steps, double share, const char* what) {
+    PlanRequest r = rig.req;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = share > 0.0 ? 5 : 0;
+    r.work.rows = r.work.round_width + 1;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    r.work.draft_steps = steps;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    bool held = p.ok && p.manifest;
+    for (size_t i = 0; held && share > 0.0 && i < p.manifest->objects.size(); ++i)
+      held = p.manifest->objects[i].kind != ObjectKind::drafter_weights || p.walk_plan.keep[i] == Keep::resident;
+    const char* where = share > 0.0 ? ", every drafter part on the device" : "";
+    check(held, std::string("draft steps, ") + what + ": solved" + where + ": " + p.error);
+    return p.exec_ms;
+  };
+  const double further_step_ms = double(kContext + kLayerStep) / rig_of(true, false)->hw.gpu_hbm_bytes_per_ms;
+
+  auto mtp = rig_of(true, false), both = rig_of(true, true), block = rig_of(false, true);
+  const double mtp1 = round_ms(*mtp, 1, 1.0, "MTP"), mtp5 = round_ms(*mtp, 5, 1.0, "MTP");
+  check(std::abs((mtp5 - mtp1) - 4.0 * further_step_ms) < 1e-9,
+        "draft steps: five a round read the MTP's parts four times more, its layer part's routed share (" +
+            std::to_string(mtp5 - mtp1) + " ms against " + std::to_string(4.0 * further_step_ms) + ")");
+  // The K/V an MTP layer's draft steps attend over, which the backend keeps in the sequence: each draft step reads all
+  // of it, the first in the round step, each further one by draft_steps.
+  auto mtp_kv = rig_of(true, false, /*own_kv=*/true);
+  const double d1 = round_ms(*mtp_kv, 1, 1.0, "MTP, own K/V") - mtp1;
+  const double d3 = round_ms(*mtp_kv, 3, 1.0, "MTP, own K/V") - round_ms(*mtp, 3, 1.0, "MTP");
+  const double d5 = round_ms(*mtp_kv, 5, 1.0, "MTP, own K/V") - mtp5;
+  check(d1 > 0.0 && d3 - d1 > 0.0 && std::abs((d5 - d1) - 2.0 * (d3 - d1)) < 1e-9,
+        "draft steps: an MTP layer's own K/V read once a draft (" + std::to_string(d1) + ", " + std::to_string(d3) +
+            ", " + std::to_string(d5) + " ms more at one, three and five steps)");
+  const double both1 = round_ms(*both, 1, 1.0, "both"), both5 = round_ms(*both, 5, 1.0, "both");
+  check(both1 > mtp1 && std::abs((both5 - both1) - 4.0 * further_step_ms) < 1e-9,
+        "draft steps beside a block drafter: its pass read once a round, the MTP's parts once a draft (" +
+            std::to_string(both5 - both1) + " ms more for four steps)");
+  check(round_ms(*block, 5, 1.0, "block") == round_ms(*block, 1, 1.0, "block"),
+        "draft steps: a block drafter alone costs a round what it did");
+  check(round_ms(*both, 5, 0.0, "share 0") == round_ms(*both, 1, 0.0, "share 0"),
+        "draft steps: a layout no round of which drafts costs a round what it did");
+}
+
 // What a layout says of the device (holds_every_weight; to --auto, holds_weights_and_kv and bytes_off_gpu): the same
 // model, its budget room for all of it or for its dense weights and part of its experts.
 void test_what_a_layout_holds() {
@@ -3073,6 +3167,7 @@ int main(int argc, char** argv) {
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
   test_drafter_experts_in_the_fallback();
+  test_sequential_drafter_steps_priced_a_draft();
   test_what_a_layout_holds();
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();

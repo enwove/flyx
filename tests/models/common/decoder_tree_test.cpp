@@ -26,6 +26,10 @@
 //    attention; its layer part: HC FFN mix, a dense MLP, HC head collapse), an MoE's router and experts in neither,
 //    none for a plain MTP layer or one with a head of its own; its context step reads the context part alone, its
 //    round both, the target's embedding and head counted once;
+//  * what each draft step of a drafter that drafts a step at a time reads of its parts: an MTP layer's both whole,
+//    but the routed experts its layer part holds by the share a row routes to; EAGLE-4's all but its tap projection
+//    and of its head the candidates' rows; a KV-shared MTP's all but the head rows outside its best clusters; a
+//    block drafter's parts none (its pass reads them once a round);
 //  * NemoChonk's blocks: a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
 //    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
 //    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
@@ -39,6 +43,7 @@
 //    drafter's K and V planes, a use a layer in each step, its rows before a prompt valid layer by layer, and the
 //    floor plan, a round's layout and a prompt's plan keep it on the card.
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <initializer_list>
 #include <map>
@@ -1128,6 +1133,8 @@ int main() {
             "MTP part 1: its HC FFN mix, its MLP and its HC head collapse, read by its draft alone");
       check(parts[1].bytes == hc_bytes(dd, xd.hc_ffn) + mlp_bytes + hc_bytes(dd, xd.hc_head),
             "MTP part 1's bytes: both HC blocks and the dense MLP");
+      check(parts[0].draft_step_bytes == parts[0].bytes && parts[1].draft_step_bytes == parts[1].bytes,
+            "an MTP layer's draft step reads both of its parts whole, a step a draft");
       bool io = false;
       for (const auto& p : parts)
         for (int b : p.blocks) io = io || b == dense.pass.embed_block || b == dense.pass.head_block;
@@ -1158,6 +1165,12 @@ int main() {
       check(!models::drafters::mtp_routed_experts(d16, x16.block) && parts16.size() == 2 &&
                 parts16[1].bytes == hc_bytes(d16, x16.hc_ffn) + hc_bytes(d16, x16.hc_head) + whole && !expert_layer,
             "an MoE body of BF16 experts: part 1 holds both HC blocks and the whole MoE FFN, no expert layer");
+      // A draft step's row routes to 2 of the 8 experts: it reads a quarter of the banks, the rest of the part whole.
+      const uint64_t routed16 = pb16(f16.gate_up) + pb16(f16.down);
+      check(parts16.size() == 2 && parts16[0].draft_step_bytes == parts16[0].bytes &&
+                parts16[1].draft_step_bytes ==
+                    parts16[1].bytes - routed16 + uint64_t(std::ceil(double(routed16) * 2.0 / kExperts)),
+            "an MoE body of BF16 experts: a draft step reads the routed experts its row routes to, the rest whole");
     }
     // An MoE body of MXFP4 experts (17 bytes a 32 values): part 1 holds its two HC blocks and the MoE FFN beside its
     // routed experts (the router, the shared expert); the routed experts are an expert layer of their own, one past
@@ -1195,6 +1208,9 @@ int main() {
     check(moe_bytes > 0 && routed_bytes > 0 &&
               all_parts == context_bytes(md, xm) + hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) + moe_bytes,
           "MTP MoE parts leave the routed experts out");
+    check(mparts.size() == 2 && mparts[0].draft_step_bytes == mparts[0].bytes &&
+              mparts[1].draft_step_bytes == mparts[1].bytes,
+          "routed experts of their own: a draft step reads both MTP parts whole");
 
     // The parts' bytes (zero when the checks above failed, so the rest fails rather than reads past the end).
     const uint64_t p0 = mparts.size() == 2 ? mparts[0].bytes : 0, p1 = mparts.size() == 2 ? mparts[1].bytes : 0;
@@ -1283,6 +1299,11 @@ int main() {
     }
     check(rounds == 1 && reads.size() == 2 && reads[0] == p0 && reads[1] == p1,
           "an MTP round reads both parts, each whole");
+    std::map<int, uint64_t> step_reads;
+    for (const auto& o : mdm.objects)
+      if (o.kind == ObjectKind::drafter_weights) step_reads[o.part] = o.draft_step_bytes;
+    check(step_reads == std::map<int, uint64_t>{{0, p0}, {1, p1}},
+          "the round's manifest: each MTP part's object says what each of its draft steps reads");
     const int routed_groups = (kExperts + rr.expert_group - 1) / rr.expert_group;
     check(routed_held(mdm) == routed_bytes &&
               routed_reads(mdm) == std::map<StepKind, int>{{StepKind::drafter_round, routed_groups}},
@@ -1378,6 +1399,82 @@ int main() {
     check(tb.children[2].weights.size() == 5 && tb.children[2].states.size() == 1 &&
               tb.children[2].weights[3].read_by_context && !tb.children[2].weights[4].read_by_context,
           "one node: five parts, the K/V of DFlash2's two layers alone");
+    bool block_once = bp.size() == 5 && tb.children[2].weights.size() == 5;
+    for (size_t k = 0; block_once && k < bp.size(); ++k)
+      block_once = bp[k].draft_step_bytes == (k < 3 ? 0 : bp[k].bytes) &&
+                   tb.children[2].weights[k].draft_step_bytes == bp[k].draft_step_bytes;
+    check(block_once, "beside DFlash2: its parts read once a round by its pass (no draft step bytes), the MTP "
+                      "layer's a step a draft, in the node as in the parts");
+  }
+
+  // The other drafters that draft a step at a time: what each draft step reads of their parts.  EAGLE-4 reads its
+  // weights but its tap projection and their norms (its context step's) and, of its head, the rows of the n_cands
+  // candidates it scores; a KV-shared MTP reads its layers whole and its header but a clustered head, of which it
+  // scores its top_k clusters' tokens (with no clusters, every token: the header whole).
+  {
+    Model e4;
+    make(&e4, 0, false);
+    Desc& ex = e4.d;
+    flyx_block eb{};
+    eb.kind = FLYX_BLOCK_EAGLE4;
+    flyx_eagle4_block& e = eb.eagle4;
+    e.hidden = H, e.n_heads = kHeads, e.n_kv = kKv, e.head_dim = kHd, e.inter = I, e.n_taps = 3, e.target_hidden = H;
+    e.embed = e4.pass.embed_block, e.fc = ex.w({H, 3 * H});
+    for (int t = 0; t < FLYX_EAGLE4_MAX_TAPS; ++t) e.fc_norm[t] = t < e.n_taps ? ex.norm(H) : kNoNorm;
+    e.in_norm = ex.norm(H), e.hidden_norm = ex.norm(H), e.post_norm = ex.norm(H), e.norm = ex.norm(H);
+    e.q = ex.w({kHeads * kHd, 2 * H}), e.k = ex.w({kKv * kHd, 2 * H}), e.v = ex.w({kKv * kHd, 2 * H});
+    e.o = ex.w({H, kHeads * kHd}), e.gate = ex.w({I, H}), e.up = ex.w({I, H}), e.down = ex.w({H, I});
+    e.vocab = V, e.head = ex.w({V, H}), e.cand_rank = 16, e.n_cands = 64;
+    e.cand_down = ex.w({e.cand_rank, H}), e.cand_up = ex.w({V, e.cand_rank});
+    e.kv = e.ring = -1;
+    ex.add(eb);
+    const flyx_model_desc ed = ex.view();
+    const auto pbe = [&](int w) { return models::common::packed_weight_bytes(ed, w); };
+    const auto eparts = models::drafters::drafter_weight_parts(ed, pbe);
+    uint64_t context_only = pbe(e.fc);
+    for (int t = 0; t < e.n_taps; ++t) context_only += pbe(e.fc_norm[t].w);
+    const uint64_t head = pbe(e.head);
+    check(eparts.size() == 1 && eparts[0].draft_step_bytes == eparts[0].bytes - context_only - head +
+                                                                   uint64_t(std::ceil(double(head) * 64.0 / V)),
+          "EAGLE-4: a draft step reads its weights but the tap projection and its norms, and 64 of its head's 512 "
+          "rows");
+
+    Model g4;
+    make(&g4, 0, false);
+    Desc& g4d = g4.d;
+    const int first = attention(g4d, 0);
+    mlp(g4d);
+    attention(g4d, 0);
+    mlp(g4d);
+    flyx_block hb{};
+    hb.kind = FLYX_BLOCK_HEAD;
+    hb.head.hidden = H, hb.head.vocab = V, hb.head.vocab_out = V, hb.head.norm = g4d.norm(H), hb.head.w = g4d.w({V, H});
+    const int own_head = g4d.add(hb);
+    flyx_block gb{};
+    gb.kind = FLYX_BLOCK_KV_SHARED_MTP;
+    flyx_kv_shared_mtp_block& g = gb.kv_shared_mtp;
+    g.hidden = H, g.target_hidden = H, g.vocab = V, g.embed = g4.pass.embed_block;
+    g.pre_proj = g4d.w({H, 2 * H}), g.post_proj = g4d.w({H, H}), g.first_layer = first, g.layers = 2;
+    g.head = own_head, g.target_head = g4.pass.head_block;
+    g.n_centroids = 32, g.top_k = 4, g.centroids = g4d.w({32, H}), g.token_order = g4d.w({V});
+    g.ring = -1;
+    const int mtp = g4d.add(gb);
+    const auto gparts = [&] {
+      const flyx_model_desc gd = g4d.view();
+      return models::drafters::drafter_weight_parts(
+          gd, [gd](int w) { return models::common::packed_weight_bytes(gd, w); });
+    };
+    const uint64_t table = models::common::packed_weight_bytes(g4d.view(), hb.head.w);
+    const uint64_t clusters_read = uint64_t(std::ceil(double(table) * 4 / 32));
+    const auto clustered = gparts();
+    check(clustered.size() == 3 && clustered[0].draft_step_bytes == clustered[0].bytes - table + clusters_read &&
+              clustered[1].draft_step_bytes == clustered[1].bytes &&
+              clustered[2].draft_step_bytes == clustered[2].bytes,
+          "a KV-shared MTP: a draft step reads its top 4 of 32 clusters' rows of its head, the rest whole");
+    g4d.blocks[size_t(mtp)].kv_shared_mtp.centroids = -1;
+    const auto every_token = gparts();
+    check(every_token.size() == 3 && every_token[0].draft_step_bytes == every_token[0].bytes,
+          "a KV-shared MTP scoring every token: a draft step reads its header whole");
   }
 
   // An explicit FLYX_PAGED_KV_OFF session through the real builder (the drafted tree above is the one Qwen35's

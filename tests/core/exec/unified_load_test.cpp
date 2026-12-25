@@ -788,6 +788,29 @@ int main(int argc, char** argv) {
       check(dense_ad == 15 && dense_no_ad == 15 && dense_plain == 0 && moe_ad == 3 && moe_no_ad == 15 && seq_ad == 7,
             "DFlash2 dense yields full block width 15, adaptive sparse MoE yields median checkpoint 3 (15 non-adaptive), "
             "sequential yields median 7, plain 0");
+      // Two drafters, a block drafter and one that drafts a step at a time: the round is as wide as the block, and the
+      // sequential drafter's steps are its own drafts (Engine's WorkBatch::draft_steps), never the block's.
+      struct BothStubModel final : interfaces::Model {
+        flyx_model_desc d{};
+        const flyx_model_desc& desc() const override { return d; }
+        int drafters() const override { return 2; }
+        const char* drafter_name(int i) const override { return i ? "mtp" : "dflash2"; }
+        const char* drafter() const override { return "all"; }
+        std::vector<int> draft_widths(int i) const override {
+          return i ? std::vector<int>{1, 3, 5} : std::vector<int>{3, 7, 15};
+        }
+        bool drafts_sequentially(int i) const override { return i == 1; }
+        int block_drafts(int i) const override { return i ? 0 : 15; }
+        int trained_ctx() const override { return 16384; }
+        kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::fp8; }
+        std::vector<flyx_node> prefill_program() const override { return {}; }
+        std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+      } both;
+      check(plan::expected_round_rows(both, true, -1, true, false) == 16 &&
+                plan::expected_draft_rows(both, 0, true, -1, true, false) == 15 &&
+                plan::expected_draft_rows(both, 1, true, -1, true, false) == 3 &&
+                plan::expected_draft_rows(both, 1, false, -1, true, false) == 0,
+            "two drafters: a round of 16 rows, the block drafter's 15 drafts, the sequential drafter's own 3");
     }
 
     // Real load with opt.drafter = "none" and cached expert_hybrid option parsing on unified-probe.

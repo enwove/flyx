@@ -2448,6 +2448,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   decode_shape_.lookup_width = 0;
   for (const int k : plans_.given_widths)
     if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
+  decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
 
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
@@ -3746,7 +3747,7 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
   }
   // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
   // smaller when adapters are carved outside paged slabs or weights are natively packed), its uses' read and in-place
-  // bytes scaled with them.
+  // bytes and a draft step's reads of it (draft_step_bytes) scaled with them.
   auto take_backend_bytes = [this](interfaces::ResourceManifest& m) {
     if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return;
     std::vector<uint64_t> old_bytes(m.objects.size(), 0);
@@ -3762,6 +3763,12 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
                          o.kind == interfaces::ObjectKind::drafter_weights;
       if (it != backend_weight_bytes_by_key_.end() &&
           (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
+        if (o.draft_step_bytes == o.bytes || old_bytes[i] == 0) {
+          o.draft_step_bytes = o.draft_step_bytes > 0 ? it->second : 0;
+        } else if (o.draft_step_bytes > 0) {
+          o.draft_step_bytes = std::min(
+              it->second, uint64_t(std::ceil(double(o.draft_step_bytes) * double(it->second) / double(old_bytes[i]))));
+        }
         o.bytes = it->second;
         any_changed = true;
       }
@@ -3996,6 +4003,21 @@ int Engine::compute_unified_decode_round_width() const {
   return max_w > 0 ? std::min(exp_w, max_w) : exp_w;
 }
 
+int Engine::compute_sequential_draft_steps() const {
+  if (!has_drafter() || !model_) return 0;
+  int steps = 0;
+  for (int d = 0; d < model_->drafters(); ++d) {
+    if (!model_->drafts_sequentially(d)) continue;
+    int own = plan::expected_draft_rows(*model_, d, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
+    int widest = 0;  // the widest round plan of this drafter
+    for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i)
+      if (plans_.drafters[i] == d) widest = std::max(widest, plans_.widths[i]);
+    if (widest > 0) own = std::min(own, widest);
+    steps = std::max(steps, own);
+  }
+  return steps;
+}
+
 uint64_t Engine::compute_decode_pool_fragment_room(const flyx_model_desc& d) {
   if (!d.blocks || d.n_blocks <= 0 || !d.weights || d.n_weights <= 0) return 0;
   std::vector<uint64_t> largest;  // per physical routed bank: an expert's bytes (its share of each expert tensor)
@@ -4142,9 +4164,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.context_read_rows = context_read_rows_;
-  // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
-  for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
-    if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.round_width);
+  // A sequential drafter's round runs a step a draft, as many as it drafts; a block drafter's, one pass.
+  if (wb.speculation) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.sequential_draft_steps);
   wb.expert_group_size = default_expert_group_size();
   wb.allow_host_compute = placement_.allow_host_compute;
   wb.force_host_compute = placement_.force_host_compute;

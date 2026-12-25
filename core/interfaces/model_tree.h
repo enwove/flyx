@@ -448,6 +448,9 @@ class WeightBlock {
   // > 0 on sparse-lookup drafter_weights (e.g., DFlash2 selector codebooks): bytes read in place per draft step
   // (0: whole object read in place).
   uint64_t sparse_read_bytes_per_step = 0;
+  // drafter_weights only: > 0 on a part of a drafter that drafts a step at a time (an MTP's), what one draft step reads
+  // of it (ResourceObject::draft_step_bytes); 0: a block drafter's part, which its one pass a round reads.
+  uint64_t draft_step_bytes = 0;
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
@@ -546,6 +549,10 @@ struct ModuleNode {
   std::vector<WeightBlock> weights;
   // Per-visit persistent states owned by this leaf (KV cache, ShortConv state).
   std::vector<PortDecl> states;
+  // drafter only: the K/V that each draft step of a drafter that drafts a step at a time attends over and that the
+  // backend keeps in the sequence beside every object of the manifest (an MTP layer's own attention): the drafters'
+  // round step reads it once a draft step (ResourceStep::draft_step_kv_bytes).
+  std::vector<KvCache> draft_step_kv;
   // Typed I/O ports declared on this module.
   std::vector<PortDecl> inputs;
   std::vector<PortDecl> outputs;

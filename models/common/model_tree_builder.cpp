@@ -456,6 +456,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k)));
       m.objects[size_t(drafter_w.back())].read_by_context = w.read_by_context;
       m.objects[size_t(drafter_w.back())].context_may_wait = w.context_may_wait;
+      m.objects[size_t(drafter_w.back())].draft_step_bytes = w.draft_step_bytes;
       any_drafter_context_part = any_drafter_context_part || w.read_by_context;
       drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
@@ -959,6 +960,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // The round's rows and the block its drafter writes past them.
       for (const DrafterKv& c : drafter_kv)
         add_drafter_kv_uses(st, c, ctx0.pos_begin, ctx0.pos_end + drafter_lead_rows);
+      // Its draft steps attend over K/V the backend keeps in the sequence (an MTP layer's own), each step all of it.
+      for (const KvCache& kv : unfolded.drafter_node->draft_step_kv)
+        for (const ValidSpan& sp : kv.valid_spans(req, ctx0)) st.draft_step_kv_bytes += sp.bytes;
       // The round gathers its tokens' rows (a block of B, or an MTP chain as wide as the round) from the target's
       // table, or reads it whole through a tied target head.
       add_embed_read(st, drafter_round_embed_read, std::max(B, req.round_rows));
