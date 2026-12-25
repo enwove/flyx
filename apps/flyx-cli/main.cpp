@@ -456,7 +456,7 @@ int cmd_run(const Args& a) {
 
 int cmd_chat(const Args& a) {
   auto e = load(a);
-  auto defaults = apps::sampling_defaults(e->model_file().header(), a.sampling_overrides, !a.engine.lora_file.empty());
+  auto defaults = apps::sampling_defaults(e->model_file().header(), a.sampling_overrides);
   std::fprintf(stderr, "sampling_defaults %s\n", defaults.log_text().c_str());
   auto mode = a.chat_options.enable_thinking ? apps::SamplingMode::Thinking : apps::SamplingMode::NonThinking;
   SamplingParams sampling = defaults.get(mode).params();
