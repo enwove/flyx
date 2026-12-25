@@ -3404,8 +3404,9 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       return exec::refused_manifest(why + (detail && *detail ? std::string(": ") + detail : std::string()));
     }
   }
-  // The bytes the backend bound for an object where they exceed the model's (a weight's padded layout), its uses' read
-  // and in-place bytes scaled with them.
+  // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
+  // smaller when adapters are carved outside paged slabs or weights are natively packed), its uses' read and in-place
+  // bytes scaled with them.
   auto take_backend_bytes = [this](interfaces::ResourceManifest& m) {
     if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return;
     std::vector<uint64_t> old_bytes(m.objects.size(), 0);
@@ -3415,7 +3416,10 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       old_bytes[i] = o.bytes;
       const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
       auto it = backend_weight_bytes_by_key_.find(k);
-      const bool exact = (o.kind == interfaces::ObjectKind::drafter_weights);
+      const bool exact = o.kind == interfaces::ObjectKind::embed_weights ||
+                         o.kind == interfaces::ObjectKind::head_weights ||
+                         o.kind == interfaces::ObjectKind::dense_weights ||
+                         o.kind == interfaces::ObjectKind::drafter_weights;
       if (it != backend_weight_bytes_by_key_.end() &&
           (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
         o.bytes = it->second;
@@ -3458,15 +3462,33 @@ bool Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
   for (size_t i = 0; i < n; ++i) {
     const auto& fo = flat.objects[i];
     if (actual_bytes[i] == 0) continue;
-    const bool exact = (fo.kind == FLYX_RES_OBJ_DRAFTER_WEIGHTS);
-    if (!exact && actual_bytes[i] <= fo.bytes) continue;
-    if (exact && actual_bytes[i] == fo.bytes) continue;
+    const bool exact = fo.kind == FLYX_RES_OBJ_EMBED_WEIGHTS || fo.kind == FLYX_RES_OBJ_HEAD_WEIGHTS ||
+                       fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS || fo.kind == FLYX_RES_OBJ_DRAFTER_WEIGHTS;
     const uint64_t k = fo.key;
     if (k == 0) continue;
+    if (!exact) {
+      if (actual_bytes[i] <= fo.bytes) continue;
+      uint64_t& slot = backend_weight_bytes_by_key_[k];
+      if (actual_bytes[i] > slot) {
+        slot = actual_bytes[i];
+        changed = true;
+      }
+      continue;
+    }
+    // Keep existing entries synchronized if a later probe reports actual_bytes[i] == fo.bytes after an earlier
+    // probe recorded a different size for the same key.
+    if (actual_bytes[i] == fo.bytes) {
+      if (auto it = backend_weight_bytes_by_key_.find(k);
+          it != backend_weight_bytes_by_key_.end() && it->second != actual_bytes[i]) {
+        it->second = actual_bytes[i];
+        changed = true;
+      }
+      continue;
+    }
     uint64_t& slot = backend_weight_bytes_by_key_[k];
-    if (exact || actual_bytes[i] > slot) {
-      if (slot != actual_bytes[i]) changed = true;
+    if (slot != actual_bytes[i]) {
       slot = actual_bytes[i];
+      changed = true;
     }
   }
   return changed;

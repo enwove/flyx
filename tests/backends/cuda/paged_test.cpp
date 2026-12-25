@@ -25,6 +25,7 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
@@ -7064,9 +7065,19 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(probed_sk[size_t(emb_oid)] >= tok_data.size() * 2);
   EXPECT(probed_sk[size_t(dense_oid)] > 0);
   for (int e = 0; e < E; ++e) EXPECT(probed_sk[size_t(exp_oids[e])] == grp_bytes);
+  for (size_t i = 0; i < man.objects.size(); ++i)
+    if (probed_sk[i] > 0) man.objects[i].bytes = probed_sk[i];
+  for (auto& step : man.steps)
+    for (auto& u : step.uses)
+      if (u.object >= 0 && size_t(u.object) < probed_sk.size() && probed_sk[size_t(u.object)] > 0)
+        u.bytes = probed_sk[size_t(u.object)];
+  const auto wr_p2 = flyx::plan::walk(man, wp);
+  EXPECT(wr_p2.valid);
+  const auto arena_p2 = flyx::plan::plan_stream_arena(man, wp, wr_p2);
+  EXPECT(arena_p2.valid);
 
   // 4. place_weights on both skeleton (Disk->Final materialize) and reference.
-  auto flat_p2_sk = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  auto flat_p2_sk = flyx::plan::flatten_resource_plan(man, wr_p2, req, 0, nullptr, &wp, &arena_p2);
   std::vector<uint64_t> post_sk(man.objects.size(), 0);
   flyx_res_layout lay_p2_sk = flat_p2_sk.make_layout();
   lay_p2_sk.out_object_bytes = post_sk.data();
@@ -7373,7 +7384,22 @@ void test_paged_separate_gate_up(bool swap_groups) {
   req.phase = ManifestPhase::prefill;
   req.rows = req.pass_rows = 4;
 
-  auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  std::vector<uint64_t> probed(man.objects.size(), 0);
+  flyx_res_layout res_p3 = flat_p3.make_layout();
+  res_p3.out_object_bytes = probed.data();
+  EXPECT(api->reserve_resources(ms, &res_p3) == 0);
+  for (size_t i = 0; i < man.objects.size(); ++i)
+    if (probed[i] > 0) man.objects[i].bytes = probed[i];
+  for (auto& step : man.steps)
+    for (auto& u : step.uses)
+      if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+        u.bytes = probed[size_t(u.object)];
+  const auto wr_p2 = flyx::plan::walk(man, wp);
+  EXPECT(wr_p2.valid);
+  const auto arena_p2 = flyx::plan::plan_stream_arena(man, wp, wr_p2);
+  EXPECT(arena_p2.valid);
+  auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr_p2, req, 0, nullptr, &wp, &arena_p2);
   const flyx_res_layout lay_p2 = flat_p2.make_layout();
   EXPECT(api->place_weights(ms, &lay_p2) == 0);
   {
@@ -7553,6 +7579,303 @@ void test_paged_separate_gate_up(bool swap_groups) {
   const auto late_r1 = run1(s_late.get(), 1, 1);
   ms->cpu_workers()->resume();
   EXPECT(late_r1 == ref_r1);
+}
+
+// LoRA adapters (both BF16 PEFT and 4-bit patch-packed-1) are carved in AdapterCarve (m->arena), not in paged
+// weight slabs. Verify probe_packed_weight_bytes shrinks manifest dense_weights and head_weights to exact slab
+// bytes excluding adapter_sizing::block_bytes, materialize_from_disk allocates zero dead adapter tail slack,
+// migrated re-probing preserves exact slab_bytes, and bound adapter pointers live inside ms->arena.
+void test_lora_paged_slab_excludes_adapter_bytes() {
+  using namespace flyx::interfaces;
+  constexpr int H = 256, I = 512, V = 128;
+  constexpr int R_MLP = 16, R_HEAD = 16;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct CloseGuard {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* m = nullptr;
+    ~CloseGuard() {
+      if (m) api->close(m);
+    }
+  };
+  auto run_case = [&](bool packed4) {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<flyx_tensor_view> views;
+    bufs.reserve(16);
+    views.reserve(16);
+    auto add_bf16 = [&](const char* name, int64_t r, int64_t c, uint16_t val) -> int32_t {
+      const size_t n = size_t(r) * size_t(c);
+      std::vector<uint8_t> raw(n * sizeof(uint16_t));
+      for (size_t i = 0; i < n; ++i) std::memcpy(raw.data() + i * 2, &val, 2);
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_BF16;
+      tv.ndim = 2;
+      tv.shape[0] = r;
+      tv.shape[1] = c;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto add_f32_vec = [&](const char* name, int64_t n, float val) -> int32_t {
+      std::vector<uint8_t> raw(size_t(n) * sizeof(float));
+      for (int64_t i = 0; i < n; ++i) std::memcpy(raw.data() + size_t(i) * 4, &val, 4);
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_F32;
+      tv.ndim = 1;
+      tv.shape[0] = n;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto add_packed4 = [&](const char* name, int64_t rows, int64_t cols, uint8_t code_byte) -> int32_t {
+      const size_t nb = size_t(flyx_lora_packed_scale_blocks(cols));
+      const size_t rb = size_t(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, cols));
+      std::vector<uint8_t> raw(size_t(rows) * rb, 0);
+      const uint16_t scale_one = 0x3F80u;  // 1.0 in BF16
+      for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* row = raw.data() + size_t(r) * rb;
+        for (size_t b = 0; b < nb; ++b) std::memcpy(row + b * 2, &scale_one, 2);
+        std::memset(row + nb * 2, int(code_byte), rb - nb * 2);
+      }
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_LORA_Q4_64;
+      tv.ndim = 2;
+      tv.shape[0] = rows;
+      tv.shape[1] = cols;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto make_lora = [&](const char* name_a, const char* name_b, int rank, int in_dim, int out_dim) -> flyx_lora {
+      flyx_lora l{};
+      l.rank = rank;
+      l.scale = 0.5f;
+      l.a8 = -1;
+      l.b8 = -1;
+      l.rank8 = 0;
+      if (packed4) {
+        l.a = add_packed4(name_a, rank, in_dim, 0x12u);
+        l.b = add_packed4(name_b, rank, out_dim, 0x21u);
+      } else {
+        l.a = add_bf16(name_a, rank, in_dim, 0x3B00u);
+        l.b = add_bf16(name_b, out_dim, rank, 0x3B00u);
+      }
+      return l;
+    };
+
+    const int32_t w_tok = add_bf16("tok", V, H, 0x3C00u);
+    const int32_t w_norm = add_f32_vec("norm", H, 1.f);
+    const int32_t w_gate = add_bf16("mlp.gate", I, H, 0x3B00u);
+    const int32_t w_up = add_bf16("mlp.up", I, H, 0x3B00u);
+    const int32_t w_down = add_bf16("mlp.down", H, I, 0x3B00u);
+
+    flyx_block blocks[3]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed.hidden = H;
+    blocks[0].embed.vocab = V;
+    blocks[0].embed.table = w_tok;
+    blocks[0].embed.has_norm = 0;
+    blocks[0].embed.norm = {-1, 0, 0.0, 1e-6};
+
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    blocks[1].mlp.hidden = H;
+    blocks[1].mlp.inter = I;
+    blocks[1].mlp.norm = {w_norm, 0, 0.0, 1e-6};
+    blocks[1].mlp.gate = w_gate;
+    blocks[1].mlp.up = w_up;
+    blocks[1].mlp.down = w_down;
+    blocks[1].mlp.act = FLYX_MOE_SWIGLU;
+    blocks[1].mlp.lora[0] = make_lora("mlp.gate.lora_a", "mlp.gate.lora_b", R_MLP, H, I);
+    blocks[1].mlp.lora[1] = make_lora("mlp.up.lora_a", "mlp.up.lora_b", R_MLP, H, I);
+    blocks[1].mlp.lora[2] = make_lora("mlp.down.lora_a", "mlp.down.lora_b", R_MLP, I, H);
+
+    blocks[2].kind = FLYX_BLOCK_HEAD;
+    blocks[2].head.hidden = H;
+    blocks[2].head.vocab = V;
+    blocks[2].head.norm = {w_norm, 0, 0.0, 1e-6};
+    blocks[2].head.w = w_tok;  // tied to embedding table
+    blocks[2].head.vocab_out = V;
+    blocks[2].head.lora = make_lora("head.lora_a", "head.lora_b", R_HEAD, H, V);
+
+    std::vector<flyx_weight> weights;
+    weights.reserve(views.size());
+    for (const auto& v : views) weights.push_back(flyx_weight{&v, nullptr, nullptr, 0, 0});
+
+    flyx_model_desc d{};
+    d.vocab = V;
+    d.hidden = H;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks;
+    d.n_blocks = 3;
+
+    const uint64_t dense_adapter_bytes = adapter_sizing::block_bytes(d, 1);
+    const uint64_t head_adapter_bytes = adapter_sizing::block_bytes(d, 2);
+    EXPECT(dense_adapter_bytes > 0);
+    EXPECT(head_adapter_bytes > 0);
+
+    flyx_open_options sk_opts{};
+    CloseGuard sk_g{api, nullptr};
+    const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
+    if (sk_rc != 0 || !sk_g.m) {
+      std::fprintf(stderr, "lora skeleton open (packed4=%d) failed rc=%d err=%s\n", int(packed4), sk_rc,
+                   api->last_error ? api->last_error() : "(null)");
+    }
+    EXPECT(sk_rc == 0 && sk_g.m != nullptr);
+    if (!sk_g.m) return;
+    flyx_bmodel* ms = sk_g.m;
+    EXPECT(ms->skeleton != nullptr);
+    EXPECT(ms->bytes >= dense_adapter_bytes + head_adapter_bytes);
+
+    // Mirror decoder_tree.cpp: manifest object bytes include adapter_sizing::block_bytes for adapted blocks.
+    const uint64_t tok_bytes = adapter_sizing::align256(views[size_t(w_tok)].nbytes);
+    const uint64_t norm_bytes = adapter_sizing::align256(views[size_t(w_norm)].nbytes);
+    const uint64_t dense_base_bytes =
+        norm_bytes + adapter_sizing::align256(views[size_t(w_gate)].nbytes) +
+        adapter_sizing::align256(views[size_t(w_up)].nbytes) + adapter_sizing::align256(views[size_t(w_down)].nbytes);
+    const uint64_t dense_bytes = dense_base_bytes + dense_adapter_bytes;
+    const uint64_t head_bytes = norm_bytes + head_adapter_bytes;
+
+    ResourceManifest man;
+    auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {ok, idx};
+      o.bytes = bytes;
+      return man.add_object(o);
+    };
+    const int emb_oid = add_obj("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+    const int dense_oid = add_obj("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0, dense_bytes);
+    const int head_oid = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 1, head_bytes);
+
+    ResourceStep s0, s1, s2;
+    s0.kind = StepKind::embed;
+    s0.name = "embed";
+    s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    s1.kind = StepKind::layer;
+    s1.name = "L0";
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.uses.push_back({dense_oid, 0, dense_bytes, Access::read, 0, 0, 0, 0});
+    s2.kind = StepKind::head;
+    s2.name = "head";
+    s2.uses.push_back({head_oid, 0, head_bytes, Access::read, 0, 0, 0, 0});
+    man.steps = {s0, s1, s2};
+
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+    wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
+    const auto wr = flyx::plan::walk(man, wp);
+    EXPECT(wr.valid);
+    const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+    EXPECT(arena.valid);
+    ManifestRequest req{};
+    req.phase = ManifestPhase::prefill;
+    req.rows = req.pass_rows = 4;
+
+    // 1. reserve_resources (phase=3): probe exact slab bytes excluding adapter bytes.
+    auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+    std::vector<uint64_t> probed_sk(man.objects.size(), 0);
+    flyx_res_layout res_p3 = flat_p3.make_layout();
+    res_p3.out_object_bytes = probed_sk.data();
+    EXPECT(api->reserve_resources(ms, &res_p3) == 0);
+    EXPECT(ms->skeleton != nullptr);
+    EXPECT(probed_sk[size_t(emb_oid)] == tok_bytes);
+    EXPECT(probed_sk[size_t(dense_oid)] > 0 &&
+           probed_sk[size_t(dense_oid)] <= man.objects[size_t(dense_oid)].bytes - dense_adapter_bytes);
+    EXPECT(probed_sk[size_t(head_oid)] > 0 &&
+           probed_sk[size_t(head_oid)] <= man.objects[size_t(head_oid)].bytes - head_adapter_bytes);
+
+    // 2. place_weights (phase=2) using exact probed sizes (matching Engine::build_adjusted_manifest).
+    ResourceManifest man_adj = man;
+    for (size_t i = 0; i < man_adj.objects.size(); ++i)
+      if (probed_sk[i] > 0) man_adj.objects[i].bytes = probed_sk[i];
+    for (auto& step : man_adj.steps)
+      for (auto& u : step.uses)
+        if (u.object >= 0 && size_t(u.object) < probed_sk.size() && probed_sk[size_t(u.object)] > 0)
+          u.bytes = probed_sk[size_t(u.object)];
+    const auto wr_p2 = flyx::plan::walk(man_adj, wp);
+    EXPECT(wr_p2.valid);
+    const auto arena_p2 = flyx::plan::plan_stream_arena(man_adj, wp, wr_p2);
+    EXPECT(arena_p2.valid);
+    auto flat_p2 = flyx::plan::flatten_resource_plan(man_adj, wr_p2, req, 0, nullptr, &wp, &arena_p2);
+    std::vector<uint64_t> post_sk(man_adj.objects.size(), 0);
+    flyx_res_layout lay_p2 = flat_p2.make_layout();
+    lay_p2.out_object_bytes = post_sk.data();
+    EXPECT(api->place_weights(ms, &lay_p2) == 0);
+    EXPECT(ms->skeleton == nullptr);
+    EXPECT(ms->paged_weights != nullptr && ms->paged_weights->migrated);
+    for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
+
+    // 3. Verify DenseObject slab_bytes/packed_bytes (zero dead adapter tail slack) and ObjectTable logical_bytes.
+    const PagedWeightsState& wst = *ms->paged_weights;
+    const auto dit = wst.phys_to_dense.find(0);
+    EXPECT(dit != wst.phys_to_dense.end());
+    EXPECT(wst.head_obj_idx >= 0);
+    if (dit != wst.phys_to_dense.end() && wst.head_obj_idx >= 0) {
+      const DenseObject& dense_obj = wst.dense_objs[dit->second];
+      const DenseObject& head_obj = wst.dense_objs[size_t(wst.head_obj_idx)];
+      EXPECT(dense_obj.slab_bytes == probed_sk[size_t(dense_oid)]);
+      EXPECT(dense_obj.packed_bytes == dense_obj.slab_bytes);
+      EXPECT(head_obj.slab_bytes == probed_sk[size_t(head_oid)]);
+      EXPECT(head_obj.packed_bytes == head_obj.slab_bytes);
+      EXPECT(ms->paged->objects().get(dense_obj.tid).logical_bytes == probed_sk[size_t(dense_oid)]);
+      EXPECT(ms->paged->objects().get(head_obj.tid).logical_bytes == probed_sk[size_t(head_oid)]);
+    }
+
+    // 4. Re-probing after migration with original inflated manifest sizes reproduces exact shrunken sizes.
+    std::vector<flyx_res_object> reprobe = flat_p3.objects;
+    paged::probe_packed_weight_bytes(ms, &reprobe);
+    EXPECT(reprobe.size() == probed_sk.size());
+    for (size_t i = 0; i < reprobe.size(); ++i) {
+      EXPECT(reprobe[i].bytes == probed_sk[i]);
+      EXPECT(reprobe[i].max_bytes == probed_sk[i]);
+    }
+
+    // 5. Verify bound adapter pointers live inside ms->arena (and ms->bytes accounts for the adapter carve).
+    auto in_adapter_carve = [&](const void* p) -> bool {
+      if (!p) return false;
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+      if (ms->arena.pieces.va != 0 && ms->arena.used > 0) {
+        const uintptr_t lo = uintptr_t(ms->arena.pieces.va);
+        if (addr >= lo && addr < lo + ms->arena.used) return true;
+      }
+      for (const auto& [base, sz] : ms->allocs) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        if (addr >= lo && addr < lo + sz) return true;
+      }
+      return false;
+    };
+    const auto& mlp_b = std::get<MlpBlock>(ms->blocks[1]);
+    const auto& head_b = std::get<HeadBlock>(ms->blocks[2]);
+    if (packed4) {
+      EXPECT(mlp_b.lora.packed && mlp_b.lora.max_rank == R_MLP);
+      EXPECT(in_adapter_carve(mlp_b.lora.a_in_p.q4) && in_adapter_carve(mlp_b.lora.a_in_p.s4));
+      EXPECT(in_adapter_carve(mlp_b.lora.a_out_p.q4) && in_adapter_carve(mlp_b.lora.a_out_p.s4));
+      for (int j = 0; j < 3; ++j)
+        EXPECT(in_adapter_carve(mlp_b.lora.b_p[j].q4) && in_adapter_carve(mlp_b.lora.b_p[j].s4));
+      EXPECT(head_b.lora.packed && head_b.lora.max_rank == R_HEAD);
+      EXPECT(in_adapter_carve(head_b.lora.a_out_p.q4) && in_adapter_carve(head_b.lora.a_out_p.s4));
+      EXPECT(in_adapter_carve(head_b.lora.b_p[0].q4) && in_adapter_carve(head_b.lora.b_p[0].s4));
+    } else {
+      EXPECT(!mlp_b.lora.packed && mlp_b.lora.max_rank == R_MLP);
+      EXPECT(in_adapter_carve(mlp_b.lora.a_in) && in_adapter_carve(mlp_b.lora.a_out));
+      for (int j = 0; j < 3; ++j) EXPECT(in_adapter_carve(mlp_b.lora.b[j]));
+      EXPECT(!head_b.lora.packed && head_b.lora.max_rank == R_HEAD);
+      EXPECT(in_adapter_carve(head_b.lora.a_out) && in_adapter_carve(head_b.lora.b[0]));
+    }
+    EXPECT(ms->bytes >= dense_adapter_bytes + head_adapter_bytes);
+  };
+  run_case(/*packed4=*/false);
+  run_case(/*packed4=*/true);
 }
 
 // ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:
@@ -11738,6 +12061,7 @@ int main() {
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   run("test_paged_separate_gate_up_cpu_cold_parity", [] { test_paged_separate_gate_up(false); });
   run("test_paged_separate_gate_up_graph_swap", [] { test_paged_separate_gate_up(true); });
+  run("test_lora_paged_slab_excludes_adapter_bytes", test_lora_paged_slab_excludes_adapter_bytes);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",

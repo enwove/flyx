@@ -720,7 +720,7 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
       const int tid = m->paged->find_object_by_key(obj.key);
       if (tid >= 0) {
         const uint64_t live_bytes = uint64_t(m->paged->objects().get(tid).logical_bytes);
-        if (live_bytes > obj.bytes) obj.bytes = live_bytes;
+        if (live_bytes > 0) obj.bytes = live_bytes;
       }
     }
     for (auto& step : manifest.steps) {
@@ -728,7 +728,7 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
         if (u.object >= 0 && size_t(u.object) < manifest.objects.size() &&
             is_w(manifest.objects[size_t(u.object)].kind) && u.offset == 0) {
           const uint64_t ob = manifest.objects[size_t(u.object)].bytes;
-          if (ob > u.bytes) u.bytes = ob;
+          if (ob > 0) u.bytes = ob;
         }
       }
     }
@@ -1082,7 +1082,7 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
       const int tid = m->paged->find_object_by_key(obj.key);
       if (tid >= 0) {
         const uint64_t live_bytes = uint64_t(m->paged->objects().get(tid).logical_bytes);
-        if (live_bytes > obj.bytes) obj.bytes = live_bytes;
+        if (live_bytes > 0) obj.bytes = live_bytes;
       }
     }
     for (auto& step : manifest.steps) {
@@ -1090,7 +1090,7 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
         if (u.object >= 0 && size_t(u.object) < manifest.objects.size() &&
             is_w(manifest.objects[size_t(u.object)].kind) && u.offset == 0) {
           const uint64_t ob = manifest.objects[size_t(u.object)].bytes;
-          if (ob > u.bytes) u.bytes = ob;
+          if (ob > 0) u.bytes = ob;
         }
       }
     }
