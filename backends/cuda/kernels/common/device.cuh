@@ -361,7 +361,8 @@ struct Out {
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
   // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
   // Written by put, put_q8 and put_q8_pairs where their ALSO is true: the producers handed it (rmsnorm_split,
-  // swiglu_split, gdn_round's gated norm) take those; every other kernel leaves the store out of its code.
+  // swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other kernel leaves the
+  // store out of its code.
   float* also = nullptr;
 };
 

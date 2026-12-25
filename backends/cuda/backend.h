@@ -150,9 +150,9 @@ inline void destroy_side(SideStream& s) {
 //                         launch into the code of an architecture where a GPU table that this code runs names
 //                         blocks_round_wide (tables::bucket_runs) and refuses 32 at the load on other code;
 //                         FLYX_TUNE_CANDIDATES=ON has it on every architecture.  The same bits.
-//   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
-//                         it its rank divides into), not lora_lanes' choice; other bits
-//   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
+//   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (clamped to the
+//                         rank's 8-element steps), not lora_lanes' choice; other bits
+//   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (ranks <= 32)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches, 128 rows or more): the
 //                         BlockUnion kernel on e4m3 tensor cores where its code is sm_90's, else the per-row kernels

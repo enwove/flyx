@@ -123,8 +123,8 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   }
   if (fused_mixer && gdn_rounds_fit(bp, g)) {
     for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
-    if (g.lora.out_rank > 0) lora_begin(v, g.lora.a_out, g.lora.out_rank, v.b.act, vd, vd, R, ldu, v.L);
-    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
+    if (g.lora.out_rank > 0) lora_begin(v, g.lora.down_out(), g.lora.out_rank, v.b.act, vd, vd, R, ldu, v.L);
+    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, lora_base_launch(v.L, g.lora.out_rank, R));
     if (g.lora.out_rank > 0) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
     return;
   }
@@ -155,21 +155,24 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
       any_reads_copy = true;
       break;
     }
-  const bool split_q8 = fused && !a.lora && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
+  const bool split_q8 = fused && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
                         can_stage_lin(a.w_out, w, R, v.L);
-  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || split_q8;
+  const bool split =
+      (fused && !a.w_out.q8_inputs() && (!a.lora || (!any_reads_copy && can_stage_lin(a.w_out, w, R, v.L)))) ||
+      split_q8;
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;
     float* out = split ? nullptr : v.b.act + size_t(bp.first[i]) * w;
+    float* also = split && a.lora.out_rank > 0 ? v.b.act + size_t(bp.first[i]) * w : nullptr;
     Scratch sc;
     Launch seq_L = v.L;
     if (split) {
       sc = slice_scratch(*v.L.scratch, bp.first[i], w, split_q8);
       seq_L.scratch = &sc;
     }
-    attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq_L, split_q8);
+    attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq_L, split_q8, also);
   }
   if (fused && res && v.L.scratch && a.post_norm.w && !a.lora && !a.body_only && next_block && next_fused &&
       !next_streamed && !(v.L.round_rows && R > FLYX_MAX_ROWS)) {

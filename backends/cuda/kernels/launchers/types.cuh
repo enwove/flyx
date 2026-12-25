@@ -89,11 +89,13 @@ constexpr int kDraftGroupRows = 16;
 constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
+// also non-null: also writes the activated float32 rows [rows][I] (a down-only adapter's input beside q8_glu).
 struct RoundGlu {
   const float* gu;
   int ld, I;
   int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
   bool exact = false;         // moe_situ=exact: binary32 situ_exact::situ(g, u, 0, 0) matching CPU dense Q4_K MLP (0 ULP)
+  float* also = nullptr;
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.
@@ -235,17 +237,18 @@ constexpr int kSlotExplicit = 16;
 constexpr int kGdnReplaySlots = FLYX_MAX_IN_FLIGHT;
 
 constexpr int kRoundSeqs = FLYX_MAX_ROWS;  // a shared round's most sequences (launch_batch)
-// The lanes lora_up gives an output for a rank (each 16 bytes of its b row a step, two steps at least, up to 8): its
+// The lanes lora_up gives an output for a rank (each 16 bytes of its b row a step, threshold-based up to 8): its
 // order of the sum, which every kernel taking an adapter's second product keeps (LoraGlu).  want (option lora_lanes,
-// measurement): that many instead, or the most below it that divide the steps.
+// measurement): that many instead, clamped to the rank's 8-element steps (at most 8).  0 for rank < 8 (inactive).
 inline int lora_lanes(int rank, int want = 0) {
   const int c = rank / 8;
+  if (c <= 0) return 0;
   if (want > 0) {
     int g = 8;
-    while (g > 1 && (g > want || c % g)) g /= 2;
+    while (g > 1 && (g > want || g > c)) g /= 2;
     return g;
   }
-  return c % 16 == 0 ? 8 : c % 8 == 0 ? 4 : c % 4 == 0 ? 2 : 1;
+  return c >= 8 ? 8 : c >= 4 ? 4 : c >= 2 ? 2 : 1;
 }
 // Option loop_ctrl_stack (prompt passes): a block's controllers, up to kLoopCtrls over the same rows, together.
 constexpr int kLoopCtrls = 3;

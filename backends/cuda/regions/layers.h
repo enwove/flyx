@@ -56,7 +56,7 @@ void norm_project(const float* x, float* h, float* out, int ld_out, int R, const
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
 void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
-                    float* part, const Launch& L, bool split_q8 = false);
+                    float* part, const Launch& L, bool split_q8 = false, float* also = nullptr);
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
 // as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
 // bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
@@ -404,10 +404,13 @@ void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, 
 // (rv.b.h, beside a fused producer's staged ones) theirs.
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
                           const Adapters& l, int ldu);
-// The same in two steps around the linear's own GEMM: lora_begin before it (a round's u = a x, its float32 rows on the
-// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u; the join, then
-// y += b u); x, ldx and K the same to both.
-void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
+// Returns a shallow copy of L with side cleared whenever lora_begin owns L.side (avoiding double-recording
+// L.side->fork / overwriting L.side->join when the concurrent base GEMM runs gemm_blocks_staged_runs).
+Launch lora_base_launch(const Launch& L, int rank, int R);
+// The same in two steps around the linear's own GEMM: lora_begin before it (u = a x, its float32 rows on the
+// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u past
+// kLoraEarlyRows; the join, then y += b u); x, ldx and K the same to both.
+void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
                 const Launch& L);
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
                  int R, int ldu, const Launch& L);
