@@ -3766,7 +3766,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   return wb;
 }
 
-flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err) {
+flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err, bool* oom) {
+  if (oom) *oom = false;
   if (!api_ || !bm_) {
     if (err) *err = "acquire_unified_prefill_plan: engine is not loaded";
     return nullptr;
@@ -3803,7 +3804,7 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
     unified_prefill_plan_ws_bytes_ = 0;
   }
   flyx_plan* lowered = nullptr;
-  if (!lower_temporary_prefill(width, order, sub_rows, &lowered, err) || !lowered) {
+  if (!lower_temporary_prefill(width, order, sub_rows, &lowered, err, oom) || !lowered) {
     return nullptr;
   }
   unified_prefill_plans_[key] = lowered;
@@ -3827,8 +3828,9 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
 }
 
 bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
-                                     std::string* err) {
+                                     std::string* err, bool* oom) {
   *out = nullptr;
+  if (oom) *oom = false;
   auto refuse = [&](std::string why) {
     if (err) *err = std::move(why);
     return false;
@@ -3853,10 +3855,15 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
   // The pass's workspace must fit beside what the device holds now (less the reserve) before it is lowered.
   if (api_->prefill_workspace && api_->memory) {
     uint64_t workspace = 0, carried_per_row = 0;
-    if (api_->prefill_workspace(bm_, &prog, &workspace, &carried_per_row) != 0)
+    if (const int rc = api_->prefill_workspace(bm_, &prog, &workspace, &carried_per_row); rc != 0) {
+      if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
       return refuse(backend_error("prefill_workspace"));
+    }
     flyx_memory_info live{};
-    if (api_->memory(bm_, &live) != 0) return refuse(backend_error("prefill device memory"));
+    if (const int rc = api_->memory(bm_, &live); rc != 0) {
+      if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
+      return refuse(backend_error("prefill device memory"));
+    }
     if (live.total) {
       const uint64_t reserve = plan::paged_prefill_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
                                                                   live.reserve_floor, live.granularity);
@@ -3869,7 +3876,10 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
                       " B device reserve after residency change)");
     }
   }
-  if (api_->lower(bm_, &prog, out) != 0) return refuse(backend_error("lower prefill"));
+  if (const int rc = api_->lower(bm_, &prog, out); rc != 0) {
+    if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
+    return refuse(backend_error("lower prefill"));
+  }
   return true;
 }
 

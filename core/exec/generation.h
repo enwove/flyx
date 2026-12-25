@@ -201,8 +201,10 @@ class Generation {
   Progress advance(bool wait);
   bool done() const { return phase_ == Phase::kDone; }
   // Once done: it ended as a reply (how: result().usage.finish_reason), or
-  // failed with error().
+  // failed with error().  oom() is true when the failure came from backend
+  // device or host memory exhaustion (FLYX_ERR_OOM / FLYX_ERR_HOST_OOM).
   bool failed() const { return failed_; }
+  bool oom() const { return oom_; }
   const std::string& error() const { return error_; }
   const GenerateResult& result() const { return result_; }
   Session* session() const { return s_; }
@@ -244,11 +246,11 @@ class Generation {
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
-  bool ensure_decode_home(std::string* err = nullptr);
+  bool ensure_decode_home(std::string* err = nullptr, bool* oom = nullptr);
   // Steady batched decode fast path for Scheduler::launch_rounds(): borrows the session's active decode home without
   // snapshotting or copying UnifiedPlan when phase=1, within the current decode bucket, no rebalance is due, and the
   // session's binding is active; falls back to full ensure_decode_home() whenever re-publication is needed.
-  bool ensure_batch_decode_home(std::string* err = nullptr);
+  bool ensure_batch_decode_home(std::string* err = nullptr, bool* oom = nullptr);
   bool unified_active() const { return unified_active_; }
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
   // Follow with commit_round() for the selected candidate before launching (room: its ScheduledRound's).
@@ -262,7 +264,7 @@ class Generation {
     launched_[in_flight_++] = r.round;
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
-  void launch_failed(const std::string& why) { fail("launch: " + why, true); }
+  void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
 
  private:
   enum class Phase { kStart, kAdmission, kPrefill, kFinishPrefill, kRounds, kDone };
@@ -272,8 +274,8 @@ class Generation {
   bool prefill();
   bool finish_prefill();
   // Takes them of the state at pos_, in their order; false where one the prompt needs was not taken.
-  bool take_checkpoints(const std::vector<CheckpointTake>& takes);
-  bool checkpoint_prompt_end();
+  bool take_checkpoints(const std::vector<CheckpointTake>& takes, bool* oom = nullptr);
+  bool checkpoint_prompt_end(bool* oom = nullptr);
   // The prompt's images as the session takes them (null: none).
   const std::vector<interfaces::MediaSpan>* media() const {
     return req_.media_spans.empty() ? nullptr : &req_.media_spans;
@@ -297,8 +299,8 @@ class Generation {
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
-  // The request is over with an error; reset: the device state is unknown.
-  bool fail(std::string msg, bool reset);
+  // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
+  bool fail(std::string msg, bool reset, bool oom = false);
   bool cancelled() const;
   bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
   // masked: the round's first token is chosen under the mask (fill_mask); again: that token is chosen again, the
@@ -339,6 +341,7 @@ class Generation {
   GenerateResult result_;
   std::string error_;
   bool failed_ = false;
+  bool oom_ = false;
   Phase phase_ = Phase::kStart;
 
   flyx_gen_params g_{};
