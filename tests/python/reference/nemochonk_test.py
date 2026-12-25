@@ -92,7 +92,7 @@ def random_model(seed, flavour):
     cfg = nc.Config(
         n_embd=64, n_vocab=96, n_layer=5, head_count_kv=(0, 0, 1, 0, 1, 1), ffn_length=(48, 0, 0, 0, 0, 0),
         expert_ffn_length=(0, 0, 24, 24, 24, 24), n_head=4, head_dim=16, n_expert=8, n_expert_used=3,
-        expert_weights_scale=2.5, expert_weights_norm=True, latent=16, idx_heads=2, idx_dim=8, idx_top_k=4,
+        expert_weights_scale=2.5, latent=16, idx_heads=2, idx_dim=8, idx_top_k=4,
         eps_rms=1e-5, eps_ln=1e-6, conv_kernel=4, ssm_heads=2, ssm_dk=16, ssm_dv=8, bias_on_logits=not nano,
         decay_min=0.0 if nano else -2.0, n_stream=3, n_nextn=1)
     weights = {}

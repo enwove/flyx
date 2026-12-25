@@ -377,7 +377,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     // Gathers only where measured and enabled (update_paged_gather_flags), never assumed.
     if (st->paged_gather_measured && r1) bits |= FLYX_COLD_CAP_GATHER_R1;
     if (st->paged_gather_measured && multi) bits |= FLYX_COLD_CAP_GATHER_MULTI;
-    // Prompt passes copy the cold experts they route to (ABI 142); the others read them in place (pass_read_measured).
+    // Prompt passes copy the cold experts they route to; the others read them in place (pass_read_measured).
     if (pass) bits |= FLYX_COLD_CAP_PASS_GATHER;
     out_caps[p] = bits;
   }

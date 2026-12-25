@@ -185,8 +185,8 @@ void choose_seqs_chains(const std::vector<int>& widths, int k, int vocab, cudaSt
       if (i % 2 == 1 && k > 2) c[size_t(k - 1)] = vocab + 3;
       std::vector<float> v(static_cast<size_t>(k));
       for (int x = 0; x < k; ++x) v[size_t(x)] = 4.f - 0.25f * float(x) - 0.2f * float(rng() % 1000) / 1000.f;
-      CK(cudaMemcpy(cand[size_t(i)], c.data(), size_t(k) * sizeof(int), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(val[size_t(i)], v.data(), size_t(k) * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(cand[size_t(i)], c.data(), size_t(k) * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(val[size_t(i)], v.data(), size_t(k) * sizeof(float), cudaMemcpyHostToDevice));
     }
     for (int i = 0; i < m; ++i)
       mtp_choose(P[size_t(i)], G[size_t(i)], count[size_t(i)], cand[size_t(i)], val[size_t(i)], k, vocab, step,

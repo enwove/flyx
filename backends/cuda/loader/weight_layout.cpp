@@ -45,7 +45,6 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
   }
   auto skipped = [&](int i) { return draft[size_t(i)] || beside[size_t(i)] || drafter_own_io[size_t(i)]; };
   bool awaiting_ffn = false;
-  int last_body = -1;  // the mixer or FFN last placed
   for (int i = 0; i < desc.n_blocks; ++i) {
     if (skipped(i)) continue;
     const auto& b = desc.blocks[i];
@@ -80,7 +79,6 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
         layers.back().blocks.push_back(lead);
       if (mix >= 0) layers.back().blocks.push_back(mix);
       layers.back().blocks.push_back(i);
-      last_body = i;
       if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) layers.back().blocks.push_back(b.moe.mlp);
       awaiting_ffn = mixer;
     }

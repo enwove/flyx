@@ -506,10 +506,11 @@ bool round_wide_takes(const std::string& key, const std::string& val, int rows, 
   return true;
 }
 
-OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
+OptionSpec whole_opt(const char* name, int BackendOptions::*field, int max_val = INT_MAX) {
   return {name,
-          [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-            return parse_whole_val(key, value, &(options->*field), error);
+          [field, max_val](const std::string& key, const std::string& value, BackendOptions* options,
+                           std::string* error) {
+            return parse_whole_in(key, value, 0, max_val, &(options->*field), error);
           },
           [name, field](const BackendOptions& options, const BackendOptions& defaults) {
             return options.*field == defaults.*field ? std::string{} : std::string(name) + "=" + std::to_string(options.*field);
@@ -597,7 +598,7 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
        }},
-      whole_opt("expert_cache_static", &BackendOptions::expert_cache_static),
+      whole_opt("expert_cache_static", &BackendOptions::expert_cache_static, 100),  // a percentage
       whole_opt("expert_cache_prior", &BackendOptions::expert_cache_prior),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -1449,7 +1450,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
-  // The rules over the description (core/interfaces/abi_checks.h), before anything else reads it.
+  // The rules over the description (backends/common/abi_checks.h), before anything else reads it.
   if (std::string why; !keeps_mode_rules(*desc, &why)) return fail(why);
   std::unique_ptr<flyx_bmodel> m;
   {
@@ -2018,6 +2019,13 @@ static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
   return true;
 }
 
+// The CPU threads the model's staging copies take beside the GPU's DMA: its DDR envelope's, once plan_facts measured it
+// (0 before), for the placement or the passes that follow.
+static void stage_beside_dma(flyx_bmodel* m) {
+  std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+  m->paged->transfer_engine().set_stripes_beside_dma(size_t(threads_beside_gpu_reads(m->ddr)));
+}
+
 static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!m) return fail("reserve_resources: null model");
   if (!layout) return fail("reserve_resources: null layout");
@@ -2076,6 +2084,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     } pack_reads{m};
     m->file_reads = layout->file_reads;
     paged::ensure_runtime(m);
+    stage_beside_dma(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 2u) {
       drain_model_weight_streams(m);
     }
@@ -2125,6 +2134,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // published, or left unknown where it fails (reserve_resources)
   try {
     paged::ensure_runtime(m);
+    stage_beside_dma(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
     // A prefill plan may stream the block drafter's weights its context step reads, which have no device pages
     // outside that plan's steps: the rows every sequence kept (flyx_seq::KeptTaps) settle first, on the decode
@@ -2367,7 +2377,7 @@ static int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
   return enter_pass_plan(m, plan, /*is_decode=*/true);
 }
 
-// ABI 142: what the decode rounds' expert cache moved and found (runtime/paged/expert_cache.h), once every round
+// What the decode rounds' expert cache moved and found (runtime/paged/expert_cache.h), once every round
 // launched is done.
 template <class Read>
 static int after_expert_rounds(flyx_bmodel* m, const char* op, Read&& read) {
@@ -2524,7 +2534,7 @@ const flyx_backend_api kApi = {
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
     seq_commit,           // ABI 137: runtime/runner.cpp
     checkpoint_drop,
-    expert_cache_moves,   // ABI 142
+    expert_cache_moves,
     expert_cache_stats,
     expert_cache_layers,
     batch_rows,

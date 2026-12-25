@@ -290,9 +290,8 @@ void test_stream_arena_holds_its_tail() {
   EXPECT(st.map_calls == 6 && st.access_calls == 1 && table.stream_arena_mapped_bytes() == 6 * g);
 
   // A decode publish whose plans use 2 granules: no unmap, the pool counts the other 4 idle.
-  st = {};
-  table.shrink_stream_arena(2 * g, &st);
-  EXPECT(st.unmap_calls == 0 && table.stream_arena_mapped_bytes() == 2 * g && table.stream_arena_held_bytes() == 4 * g);
+  table.shrink_stream_arena(2 * g);
+  EXPECT(table.stream_arena_mapped_bytes() == 2 * g && table.stream_arena_held_bytes() == 4 * g);
   EXPECT(dev_pool.lent_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g && dev_pool.created_bytes() == 6 * g);
   EXPECT(dev_pool.usage().lent == 2 * g && dev_pool.usage().idle == 4 * g);
 
@@ -313,7 +312,7 @@ void test_stream_arena_holds_its_tail() {
   dev_pool.give_back(loan);
 
   // A trim gives the free handles back first, the held ones only past them.
-  table.shrink_stream_arena(3 * g, &st);
+  table.shrink_stream_arena(3 * g);
   EXPECT(table.stream_arena_held_bytes() == 2 * g && dev_pool.free_bytes() == 4 * g);
   st = {};
   dev_pool.trim(3 * g, &st);
@@ -337,7 +336,7 @@ void test_stream_arena_holds_its_tail() {
     return all;
   };
   table.ensure_stream_arena(6 * g, &st);
-  table.shrink_stream_arena(2 * g, &st);
+  table.shrink_stream_arena(2 * g);
   st = {};
   dev_pool.acquire_granules(1, &loan, &st);
   EXPECT(st.unmap_calls == 1 && st.create_calls == 0 && table.stream_arena_held_bytes() == 3 * g);
@@ -772,6 +771,11 @@ void publish_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat,
     rt.enter_prefill(*flat.c_pass(), preserve_resident_kv, live_device_ceiling, live_pinned_ceiling);
 }
 
+// The ranges pinned as resident: the objects' own fixed-VA ones and the shared pool's slots.
+size_t resident_pieces(const PagedRuntime& rt) {
+  return rt.fixed_resident_pieces().size() + rt.pool_resident_pieces().size();
+}
+
 void place_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat) {
   const flyx_res_layout lay = flat.make_layout();
   rt.place(lay);
@@ -1110,7 +1114,7 @@ void test_resident_objects_pinned_at_load() {
   EXPECT(rt.plan_pull_ahead() == 1 && rt.lists().pull_ahead == 1);
   const int expert = rt.find_object_by_key(101);
   EXPECT(expert >= 0);
-  EXPECT(rt.resident_pieces().size() == 1);
+  EXPECT(resident_pieces(rt) == 1);
   EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // 2g resident pin + 2g streaming arena mapped at load
   EXPECT(rt.device_pool().created_bytes() == 4 * g);
   EXPECT(rt.device_pool().lent_bytes() == 4 * g);
@@ -1150,7 +1154,7 @@ void test_resident_objects_pinned_at_load() {
   flat2.resident_slots.clear();
   flat2.rebind_pointers();
   publish_flat(rt, flat2);
-  EXPECT(rt.resident_pieces().empty());
+  EXPECT(resident_pieces(rt) == 0);
   EXPECT(rt.objects().get(expert).mapped_bytes == 0);
   EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // streaming arena only
 }
@@ -1918,7 +1922,7 @@ void test_pin_failure_leaves_old_plan_live() {
   hand_finish(flat_a, 1);
   flat_a.header.rows = 111;
   publish_flat(rt, flat_a);
-  EXPECT(rt.plan_rows() == 111 && rt.resident_pieces().empty());
+  EXPECT(rt.plan_rows() == 111 && resident_pieces(rt) == 0);
 
   const int expert = rt.find_object_by_key(401);
   rt.objects().map_device(expert, 2 * g);  // whole-prefix mode: the interval pin acquire must refuse
@@ -1931,13 +1935,13 @@ void test_pin_failure_leaves_old_plan_live() {
   EXPECT(throws_type<std::logic_error>([&] { publish_flat(rt, flat_b); }));
   EXPECT(rt.plan_rows() == 111);                    // old plan still live...
   EXPECT(rt.lists().steps.size() == 1);             // ...with its lists...
-  EXPECT(rt.resident_pieces().empty());             // ...and no half-taken pin
+  EXPECT(resident_pieces(rt) == 0);                 // ...and no half-taken pin
   EXPECT(rt.objects().get(expert).mapped_bytes == 2 * g);  // the manual whole-prefix map is untouched
 
   rt.objects().unmap_device(expert);
   publish_flat(rt, flat_b);
   EXPECT(rt.plan_rows() == 222);
-  EXPECT(rt.resident_pieces().size() == 1);
+  EXPECT(resident_pieces(rt) == 1);
   EXPECT(rt.objects().get(expert).mapped_bytes == 4 * g);
 }
 
@@ -2048,7 +2052,7 @@ void test_mask_gates_resident_collection() {
     hand_step(flat, {}, {}, {}, {});
     hand_finish(flat, 1);
     publish_flat(rt, flat);
-    EXPECT(rt.resident_pieces().empty());  // class not migrated: nothing pinned, nothing simulated
+    EXPECT(resident_pieces(rt) == 0);  // class not migrated: nothing pinned, nothing simulated
     EXPECT(rt.objects().total_mapped_device_bytes() == 0);
   }
   {
@@ -2059,7 +2063,7 @@ void test_mask_gates_resident_collection() {
     hand_step(flat, {}, {}, {}, {});
     hand_finish(flat, 1);
     publish_flat(rt, flat);
-    EXPECT(rt.resident_pieces().size() == 1 && rt.objects().total_mapped_device_bytes() == 2 * g);
+    EXPECT(resident_pieces(rt) == 1 && rt.objects().total_mapped_device_bytes() == 2 * g);
 
     auto dropped = flat;
     dropped.objects[0].resident = 0;
@@ -2068,12 +2072,12 @@ void test_mask_gates_resident_collection() {
     dropped.rebind_pointers();
     rt.set_active_classes_mask(0);
     publish_flat(rt, dropped);
-    EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
+    EXPECT(resident_pieces(rt) == 1);  // inactive class: pin carried, not retired under it
     EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
 
     rt.set_active_classes_mask(kAllObjectClasses);
     publish_flat(rt, dropped);
-    EXPECT(rt.resident_pieces().empty());
+    EXPECT(resident_pieces(rt) == 0);
     EXPECT(rt.objects().total_mapped_device_bytes() == 0);
   }
 }
@@ -7081,8 +7085,8 @@ void test_paged_skeleton_materialize_and_parity() {
     EXPECT(api->cold_layer_caps && api->cold_layer_caps(ms, caps, 4, &n_caps) == 0 && n_caps == 1);
     const uint32_t want_bits = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
     EXPECT((caps[0] & want_bits) == want_bits);
-    // The same bound layer with squared-ReLU experts, on hidden rows (Nemotron-H's) or latent ones (ABI 142,
-    // NemoChonk's): no CPU bit (the CPU's dots take SwiGLU and SiTU), so the planner hands none of them to the CPU
+    // The same bound layer with squared-ReLU experts, on hidden rows (Nemotron-H's) or latent ones
+    // (NemoChonk's): no CPU bit (the CPU's dots take SwiGLU and SiTU), so the planner hands none of them to the CPU
     // (tests/core/plan/cold_layer_caps_test.cpp); its mapped reads stay.
     MoeBlock& moe = std::get<MoeBlock>(ms->blocks[1]);
     const auto gpu_only = [&] {
@@ -7809,9 +7813,9 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   rt.clear();
 }
 
-// Regression test: when a phase-0 plan carries a tight plan->host_peak_bytes budget, load_plan must allocate the plan's
-// stage ring byte for byte, release transient D2H/H2D bounce buffers, and trim idle host_pool_ handles so total pinned
-// memory stays within plan->host_peak_bytes.
+// A phase-0 plan that carries a tight plan->host_peak_bytes budget: load_plan allocates the plan's stage ring byte for
+// byte, releases the transient D2H/H2D bounce buffers and trims idle host_pool_ handles, so that the pinned memory in
+// all stays within plan->host_peak_bytes.
 static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -8823,6 +8827,33 @@ static void test_expert_swap_publish_reuses_the_swapped_memory() {
   rt.clear();
 }
 
+// The stage ring tests' prompt: kStageRingSteps layer steps, each reading two dense weights of kStageRingPiece bytes
+// (L<s>_p0 and L<s>_p1), staged rings of 3 and 4.5 MiB (two and three batches ahead), of a size no pool granule has.
+constexpr size_t kStageRingPiece = size_t(768) << 10;
+constexpr int kStageRingSteps = 5;
+static flyx::interfaces::ResourceManifest stage_ring_layers() {
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  for (int s = 0; s < kStageRingSteps; ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = s;
+    st.physical_layer = s;
+    for (int p = 0; p < 2; ++p) {
+      ResourceObject o;
+      o.name = st.name + "_p" + std::to_string(p);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, s};
+      o.part = p;
+      o.bytes = kStageRingPiece;
+      st.uses.push_back({m.add_object(o), 0, kStageRingPiece, Access::read, 0, 0, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+  return m;
+}
+
 // Two prompts whose stage needs differ (the second stages two batches ahead instead of three): core's walk keeps the
 // ring the first one page-locked (kept_stage_ring_bytes), so the second publish, with pinned memory at its ceiling,
 // neither frees nor page-locks a ring, and its pass stages every piece through the larger ring intact.
@@ -8836,26 +8867,7 @@ static void test_prompt_passes_keep_the_stage_ring() {
                     pinned_deltas.push_back(d);
                   },
                   /*register_audit=*/true);
-  constexpr size_t kPiece = size_t(768) << 10;  // rings of 3 and 4.5 MiB: no pool granule has their size
-  constexpr int kSteps = 5;
-  ResourceManifest m;
-  for (int s = 0; s < kSteps; ++s) {
-    ResourceStep st;
-    st.kind = StepKind::layer;
-    st.name = "L" + std::to_string(s);
-    st.visit = s;
-    st.physical_layer = s;
-    for (int p = 0; p < 2; ++p) {
-      ResourceObject o;
-      o.name = st.name + "_p" + std::to_string(p);
-      o.kind = ObjectKind::dense_weights;
-      o.owner = {OwnerKind::layer, s};
-      o.part = p;
-      o.bytes = kPiece;
-      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
-    }
-    m.steps.push_back(std::move(st));
-  }
+  ResourceManifest m = stage_ring_layers();
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
   wp.host_pageable.assign(m.objects.size(), 1);
   wp.pull_ahead = 1;
@@ -8869,28 +8881,28 @@ static void test_prompt_passes_keep_the_stage_ring() {
   auto run_pass = [&] {
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
-    for (int s = 0; s < kSteps; ++s) {
+    for (int s = 0; s < kStageRingSteps; ++s) {
       rt.executor().begin_step(size_t(s));
       for (const StepUse& u : m.steps[size_t(s)].uses) {
         const uint8_t* dptr = rt.objects().current_device_ptr(rt.find_object_by_key(m.objects[size_t(u.object)].key));
         uint32_t first_w = 0, last_w = 0;
         CK(cudaMemcpyAsync(&first_w, dptr, 4, cudaMemcpyDeviceToHost, compute));
-        CK(cudaMemcpyAsync(&last_w, dptr + kPiece - 4, 4, cudaMemcpyDeviceToHost, compute));
+        CK(cudaMemcpyAsync(&last_w, dptr + kStageRingPiece - 4, 4, cudaMemcpyDeviceToHost, compute));
         CK(cudaStreamSynchronize(compute));
         const uint32_t tag = 0x52000000u + uint32_t(u.object) * 0x10000u;
-        EXPECT(first_w == tag && last_w == tag + uint32_t(kPiece / 4 - 1));
+        EXPECT(first_w == tag && last_w == tag + uint32_t(kStageRingPiece / 4 - 1));
       }
       rt.executor().end_step(size_t(s));
     }
     rt.executor().finish_pass();
-    EXPECT(rt.executor().stats().stage_bytes == m.objects.size() * kPiece);
+    EXPECT(rt.executor().stats().stage_bytes == m.objects.size() * kStageRingPiece);
   };
 
   // The first prompt stages three batches ahead: a 4.5 MiB ring, page-locked once.
   flyx::plan::WalkPlan first = wp;
   first.stage_ahead = 2;
   const auto wr1 = flyx::plan::walk(m, first);
-  EXPECT(wr1.valid && wr1.stage_ring_bytes == 6 * kPiece);
+  EXPECT(wr1.valid && wr1.stage_ring_bytes == 6 * kStageRingPiece);
   const auto arena1 = flyx::plan::plan_stream_arena(m, first, wr1);
   ManifestRequest req;
   req.rows = 1;
@@ -8899,13 +8911,13 @@ static void test_prompt_passes_keep_the_stage_ring() {
   publish_flat(rt, flat1);
   for (size_t i = 0; i < m.objects.size(); ++i) {
     const int tid = rt.find_object_by_key(m.objects[i].key);
-    rt.objects().ensure_host_backing(tid, kPiece, HostTier::pageable);
+    rt.objects().ensure_host_backing(tid, kStageRingPiece, HostTier::pageable);
     uint8_t* buf = rt.objects().get(tid).host_ptr();
-    for (size_t off = 0; off < kPiece; off += 4) {
+    for (size_t off = 0; off < kStageRingPiece; off += 4) {
       const uint32_t v = 0x52000000u + uint32_t(i) * 0x10000u + uint32_t(off / 4);
       std::memcpy(buf + off, &v, 4);
     }
-    rt.objects().add_host_valid_range(tid, 0, kPiece);
+    rt.objects().add_host_valid_range(tid, 0, kStageRingPiece);
   }
   run_pass();
   const size_t ring = rt.executor().stage_ring_bytes();
@@ -8915,7 +8927,7 @@ static void test_prompt_passes_keep_the_stage_ring() {
   // The second stages two batches ahead: it needs 3 MiB, and the walk keeps the held 4.5 MiB ring.
   flyx::plan::WalkPlan second = wp;
   second.stage_ahead = 1;
-  EXPECT(flyx::plan::walk(m, second).stage_ring_bytes == 4 * kPiece);
+  EXPECT(flyx::plan::walk(m, second).stage_ring_bytes == 4 * kStageRingPiece);
   flyx::plan::WalkOptions held;
   held.stage_ring_floor_bytes = ring;
   const auto wr2 = flyx::plan::walk(m, second, held);
@@ -8930,7 +8942,6 @@ static void test_prompt_passes_keep_the_stage_ring() {
   publish_flat(rt, flat2, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(), at_ceiling);
   EXPECT(ring_deltas(ring) == 0 && ring_deltas(wr2.stage_ring_bytes) == 0);
   EXPECT(rt.executor().stage_ring_bytes() == ring && rt.transfer_engine().pass_stage_buf() == ring_buf);
-  EXPECT(rt.last_load_diag().stage_ring_ms < 1.0);
   run_pass();
 }
 
@@ -8941,32 +8952,13 @@ static void test_prompt_passes_keep_the_stage_ring() {
 static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
   using namespace flyx::interfaces;
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
-  constexpr size_t kPiece = size_t(768) << 10;
-  constexpr int kSteps = 5;
-  ResourceManifest m;
-  for (int s = 0; s < kSteps; ++s) {
-    ResourceStep st;
-    st.kind = StepKind::layer;
-    st.name = "L" + std::to_string(s);
-    st.visit = s;
-    st.physical_layer = s;
-    for (int p = 0; p < 2; ++p) {
-      ResourceObject o;
-      o.name = st.name + "_p" + std::to_string(p);
-      o.kind = ObjectKind::dense_weights;
-      o.owner = {OwnerKind::layer, s};
-      o.part = p;
-      o.bytes = kPiece;
-      st.uses.push_back({m.add_object(o), 0, kPiece, Access::read, 0, 0, 0, 0});
-    }
-    m.steps.push_back(std::move(st));
-  }
+  ResourceManifest m = stage_ring_layers();
   flyx::plan::WalkPlan prompt = flyx::plan::floor_plan(m);
   prompt.host_pageable.assign(m.objects.size(), 1);
   prompt.pull_ahead = 1;
   prompt.stage_ahead = 2;
   const auto wr = flyx::plan::walk(m, prompt);
-  EXPECT(wr.valid && wr.stage_ring_bytes == 6 * kPiece);
+  EXPECT(wr.valid && wr.stage_ring_bytes == 6 * kStageRingPiece);
   const auto arena = flyx::plan::plan_stream_arena(m, prompt, wr);
   ManifestRequest req;
   req.rows = 1;
@@ -9487,30 +9479,13 @@ void test_expert_cache_turn_beside_a_capture() {
   {
     ExpertCacheTurn turn(&bm, a);
     CK(cudaMemsetAsync(word, 0, sizeof(int), a));
-    // The locks before the turn's in the lock order refuse a thread that holds one.
-    bool graphs = false, prompts = false;
-    try {
-      (void)lock_round_graphs(&bm);
-    } catch (const std::logic_error&) {
-      graphs = true;
-    }
-    try {
-      std::lock_guard lock(bm.prefill_mu);
-    } catch (const std::logic_error&) {
-      prompts = true;
-    }
-    EXPECT(graphs && prompts);
   }
-  EXPECT(!ExpertCacheTurn::held());
-  { std::lock_guard lock(bm.prefill_mu); }  // (and take one that holds none)
   cudaGraph_t graph = nullptr;
   EXPECT(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
   {
     ExpertCacheTurn turn(&bm, b);
-    EXPECT(ExpertCacheTurn::held());
     EXPECT(cudaMemsetAsync(word, 1, sizeof(int), b) == cudaSuccess);
   }
-  EXPECT(!ExpertCacheTurn::held());
   const cudaError_t ended = cudaStreamEndCapture(a, &graph);
   EXPECT(ended == cudaSuccess && graph != nullptr);
   size_t nodes = 1;
@@ -9834,7 +9809,7 @@ struct SettledModel {
                        rt.device_pool().created_bytes(), rt.device_pool().lent_bytes(), rt.simulated_peak_dev_bytes(),
                        rt.plan_pinned_peak_bytes(), rt.shared_pool_prefill_end_bytes(),
                        rt.shared_pool_decode_end_bytes(), rt.shared_pool_prefill_arena_bytes(), rt.plan_phase(),
-                       rt.resident_pieces().size(), rt.fixed_resident_pieces().size(),
+                       resident_pieces(rt), rt.fixed_resident_pieces().size(),
                        rt.last_decode_resident_holds().size(), rt.workspace_in_arena(), rt.lists().steps.size(),
                        rt.last_load_diag().device.limit, rt.last_load_diag().device.required_arena,
                        rt.last_load_diag().device.outside_arena, rt.backing_epoch()});

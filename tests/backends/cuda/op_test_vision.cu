@@ -148,7 +148,7 @@ void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool h
                                      merge, half_pixel, zero_pad);
   auto upload = [&](const std::vector<int32_t>& coords) {
     auto* p = dev<int32_t>(rows);
-    CK(cudaMemcpy(p, coords.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cuda_copy(p, coords.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
     return p;
   };
   auto *dch = upload(ch), *dcw = upload(cw), *dgh = upload(rgh), *dgw = upload(rgw);
@@ -223,8 +223,8 @@ void test_vision_rope_2d() {
       }
       float* dqkv = up(qkv);
       int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
-      CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
       vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0, c.mode);
       expect("vision_rope_2d mode=" + std::to_string(c.mode) + " hd=" + std::to_string(hd) + " grid " +
                  std::to_string(c.grid[1]) + "x" + std::to_string(c.grid[2]),
@@ -259,7 +259,7 @@ void test_vision_attention() {
     }
     float *dqkv = up(qkv), *dout = dev<float>(want.size());
     int32_t* dcu = dev<int32_t>(3);
-    CK(cudaMemcpy(dcu, cu, sizeof(cu), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dcu, cu, sizeof(cu), cudaMemcpyHostToDevice));
     vision_attention(dqkv, ld, 0, pw, 2 * pw, nh, hd, dcu, 2, N, float(scale), dout, pw, 0);
     expect("vision_attention 2-seg hd=" + std::to_string(hd), down(dout, want.size()), want, 1e-5);
     cudaFree(dqkv);
@@ -287,7 +287,7 @@ void test_vision_windows() {
     }
   float *dx = up(x), *dgrouped = dev<float>(grouped.size()), *dback = dev<float>(back.size());
   int32_t* dorder = dev<int32_t>(rows);
-  CK(cudaMemcpy(dorder, order.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dorder, order.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
   CK(cudaMemset(dback, 0, back.size() * sizeof(float)));
   vision_permute_rows(dx, ld, dorder, rows, cols, dgrouped, cols, false, 0);
   vision_permute_rows(dgrouped, cols, dorder, rows, cols, dback, ld, true, 0);
@@ -352,7 +352,7 @@ void test_embed_scatter() {
   for (double& v : want32) v = double(float(v));
   float *dx = up(base), *de = up(emb);
   int32_t* dr = dev<int32_t>(ne);
-  CK(cudaMemcpy(dr, erows, sizeof(erows), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dr, erows, sizeof(erows), cudaMemcpyHostToDevice));
   embed_scatter(dx, nullptr, H, de, dr, ne, 0);
   expect("embed_scatter f32", down(dx, base.size()), want32, 0.0);
 
@@ -398,7 +398,7 @@ void test_mrope() {
     float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(want_q.size());
     kv16 *Kc = dev<kv16>(size_t(ctx + rows) * nkv * hd), *Vc = dev<kv16>(size_t(ctx + rows) * nkv * hd);
     int32_t* dp3 = dev<int32_t>(p3.size());
-    CK(cudaMemcpy(dp3, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dp3, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice));
     DevParams* dP = params(ctx);
     MRoPE mr{{sec[0], sec[1], sec[2]}, interleaved, dp3};
     attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), theta, rot, nh, nkv, hd, rows, dP,
@@ -419,8 +419,8 @@ void test_mrope() {
              down(dq8, want_q.size()), want_q, 1e-5);
       std::vector<uint8_t> hK8(size_t(rows) * nkv * hd);
       std::vector<float> hKs(size_t(rows) * nkv);
-      CK(cudaMemcpy(hK8.data(), K8 + size_t(ctx) * nkv * hd, hK8.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(hKs.data(), Ks + size_t(ctx) * nkv, hKs.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hK8.data(), K8 + size_t(ctx) * nkv * hd, hK8.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), Ks + size_t(ctx) * nkv, hKs.size() * 4, cudaMemcpyDeviceToHost));
       double worst = 0.0;
       for (int r = 0; r < rows; ++r) {
         for (int j = 0; j < nkv; ++j) {
@@ -449,7 +449,7 @@ void test_mrope() {
     DevParams phost{};
     phost.position = ctx;
     phost.rope_delta = -7;
-    CK(cudaMemcpy(dP, &phost, sizeof(phost), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dP, &phost, sizeof(phost), cudaMemcpyHostToDevice));
     Vec want_qd(size_t(rows) * nh * hd);
     for (int r = 0; r < rows; ++r) {
       const int sp = ctx + r - 7;
@@ -491,7 +491,7 @@ void test_mrope() {
       MRoPE mr_yarn{{sec[0], sec[1], sec[2]}, interleaved, dp3, ry};
       DevParams pzero{};
       pzero.position = ctx;
-      CK(cudaMemcpy(dP, &pzero, sizeof(pzero), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dP, &pzero, sizeof(pzero), cudaMemcpyHostToDevice));
       // First without rope_register (direct pow/ramp path), then with rope_register (device table path): must match.
       attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
                 kPosPosition, false, dq, KvRef{Kc, Vc, nullptr, nullptr}, 0, 0, nullptr, 0, mr_yarn);
@@ -520,8 +520,8 @@ void test_mrope() {
              down(dq8, want_yq.size()), want_yq, 1e-5);
       std::vector<uint8_t> hK8(size_t(rows) * nkv * hd);
       std::vector<float> hKs(size_t(rows) * nkv);
-      CK(cudaMemcpy(hK8.data(), K8 + size_t(ctx) * nkv * hd, hK8.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(hKs.data(), Ks + size_t(ctx) * nkv, hKs.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hK8.data(), K8 + size_t(ctx) * nkv * hd, hK8.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), Ks + size_t(ctx) * nkv, hKs.size() * 4, cudaMemcpyDeviceToHost));
       double worst = 0.0;
       for (int r = 0; r < rows; ++r) {
         for (int j = 0; j < nkv; ++j) {
@@ -546,7 +546,7 @@ void test_mrope() {
       cudaFree(dq8);
 
       // Scalar 1D YaRN with rope_delta
-      CK(cudaMemcpy(dP, &phost, sizeof(phost), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dP, &phost, sizeof(phost), cudaMemcpyHostToDevice));
       MRoPE mr_yscalar{{sec[0], sec[1], sec[2]}, interleaved, nullptr, ry};
       attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
                 kPosPosition, false, dq, KvRef{Kc, Vc, nullptr, nullptr}, 0, 0, nullptr, 0, mr_yscalar);

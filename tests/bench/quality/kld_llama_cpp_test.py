@@ -25,6 +25,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench" / "quality"))
+from kld_save import read_kld_save  # noqa: E402
+
 START = 12          # llama.cpp's n_ctx / 2: the positions recorded are START .. 2 START - 2
 POSITIONS = START - 1
 TEXTS = [
@@ -46,16 +49,6 @@ def check(ok, what):
 def run(kld, model, *args):
     env = dict(os.environ, FLYX_BACKEND="cpu_ref")
     return subprocess.run([kld, model, *args], capture_output=True, text=True, env=env, timeout=300)
-
-
-def read_saved(path):
-    """kld --save's file: FLYXKLD1, int32 vocab, texts, tokens a text; the tokens; float32 log-probabilities."""
-    data = Path(path).read_bytes()
-    assert data[:8] == b"FLYXKLD1"
-    vocab, texts, length = struct.unpack_from("<3i", data, 8)
-    tokens = np.frombuffer(data, dtype="<i4", count=texts * length, offset=20).reshape(texts, length)
-    lp = np.frombuffer(data, dtype="<f4", offset=20 + 4 * texts * length).reshape(texts, -1, vocab)
-    return vocab, tokens, lp
 
 
 def llama_words(lp):
@@ -119,7 +112,8 @@ def main():
         if r.returncode:
             print(r.stdout + r.stderr)
             return 1
-        vocab, tokens, lp = read_saved(saved)
+        tokens, lp = read_kld_save(saved)
+        vocab = lp.shape[-1]
         check(tokens.shape == (2, 2 * START) and lp.shape == (2, POSITIONS, vocab), "the saved texts and positions")
         bos = int(tokens[0, 0])
         check(bos == int(tokens[1, 0]), "both texts start with the same special token")

@@ -302,6 +302,7 @@ struct L2Flush {
 // cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
+void bench_expert_cache();                 // expert_cache.cu
 int bench_paging(int argc, char** argv);   // paging.cu
 int bench_granules(int argc, char** argv);  // paging.cu
 void bench_relflash(int argc, char** argv);  // relflash.cu

@@ -53,8 +53,8 @@ golden_nemochonk_<f>.json, one for all three file sets (their weights decode to 
                "engine": {set: {"min_margin", "mtp_rounds"}}}}
 
 SELECTIONS: "index_gap_min" and "expert_gap_min", the least gap between the last chosen and the first left-out indexer
-score or router key (null: none chosen from more), "index_ties" and "expert_ties", the rows whose boundary fell
-between equal scores (in practice positions every indexer head's ReLU gives 0; the tie rule decides them).
+score or router key (null: none chosen from more; a boundary between equal scores, in practice positions every
+indexer head's ReLU gives 0, which the tie rule decides, is no gap).
 
 PASSES: {"chunked" or "rowwise": {rows a pass: [passes][vocab]}}, the last row's logits of each of the prompt's passes.
 
@@ -67,7 +67,8 @@ rounds beside, K/V in binary16, a prompt pass's gated delta product on bf16 prod
 without gdn_chunk runs it) and, in a pass of more than 16 rows, the inputs of its linears and its attention.  An
 entry's: its prompt in passes of PASS_ROWS rows.  "alone": ALONE tokens each at position 0 of a sequence of its own,
 from a plain round and from a pass.  "long_passes": prompts of LONG_LENGTHS tokens in passes of LONG_PASS_ROWS rows,
-kept where float32's own roundings (Nudged) leave the logits of their passes of more than 16 rows within LONG_NEAR.
+kept where float32's own roundings (Nudged) leave the logits of their passes of more than 16 rows within LONG_NEAR on
+the F32 and BF16 sets (the MXFP4 set's 8-bit inputs step further than that whatever the prompt, and are not held to it).
 A set of 8-bit inputs steps where one crosses from an 8-bit value to the next, and what is computed after a step
 differs; a token alone is short enough for most of them to meet none.
 
@@ -87,11 +88,13 @@ the tokens are others with the tower's rows in column order, and from the first 
 ("without": the prompt as a text spells it, with no image).  Its tokens are IMAGE_NEW, "without" WITHOUT_NEW.
 
 Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pre tekken-num3 and add_bos_token true
-(a raw prompt begins with <s>), over the real vocabulary's first 40 control tokens, GPT-2's bytes and merges of them.
+(a raw prompt begins with <s>), over Tekken's first 40 special tokens (tekken_tokenizer.py's SPECIALS), GPT-2's bytes
+and merges of them.
 The goldens' prompts are token ids, each beginning with <s> as a raw prompt does.
 
 bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the good file but for what it is named for
-(checked here key by key and tensor by tensor; the reference's load refuses each it reads the difference of):
+(checked here key by key and tensor by tensor; the reference's load refuses each it reads the difference of, but the
+token-embd sidecar, which it loads as the engine does):
 
 * nemochonk-nano-MXFP4-mix.gguf: an entry off blk.7.hc_attn_mix's diagonal (a retention that mixes streams);
 * nemochonk-nano-MXFP4-decay.gguf: blk.7.ssm_a's last head positive (a decay that grows);
@@ -102,20 +105,21 @@ bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the go
   block_count 10 (its arrays and tensors those of 9 blocks still); indexer, its attention.indexer.top_k 16 (the
   model's 8); no-experts, its block 8 attention alone (expert_feed_forward_length's last entry 0, none of the block's
   FFN tensors); token-embd, its token_embd's last row negated, the last row an engine compares with the model's: the
-  one copy that loads (the MTP drafting with the model's table, and the load saying so), which the reference refuses
-  (it takes a sidecar's token_embd only where it is the model's);
+  one copy that loads (the MTP drafting with the model's table, and the load saying so), the reference's load too (a
+  warning saying so);
 * nemochonk-nano-MXFP4-image-ids.gguf, its tokenizer's [IMG] and [IMG_BREAK] in each other's place (a load refuses it
   beside the good mmproj-nemochonk-nano.gguf), and mmproj-nemochonk-nano-projector.gguf, its clip.projector_type another
   tower's: the reference reads neither a tokenizer nor a tower.
 
 The files are made again where one is missing or the stamp is not the digest of what they are made from (this script,
-the reference, pixtral_mmproj.py, fixture_common.py, the packages' versions).
+the reference, pixtral_mmproj.py, fixture_common.py, tekken_tokenizer.py, the packages' versions).
 """
 from __future__ import annotations
 
 import json
 import math
 import sys
+import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -124,7 +128,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
-from fixture_common import byte_tokens, inputs_digest  # noqa: E402
+from fixture_common import byte_tokens, inputs_digest, quantized  # noqa: E402
+from tekken_tokenizer import BOS, EOS, PAD, SPECIALS, UNK  # noqa: E402
 from flyx_ref import nemochonk as nc  # noqa: E402
 import pixtral_mmproj as px  # noqa: E402
 
@@ -133,16 +138,8 @@ HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
 ROUTED_SCALE = float(np.float32(3.16))  # the real models' expert_weights_scale, as its f32 key holds it
 EPS_RMS, EPS_LN = float(np.float32(1e-5)), float(np.float32(1e-6))
 PRE_TOKENIZER = "tekken-num3"  # the real files' (Mistral's Tekken), with add_bos_token true
-# the real vocabulary's first control tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
-CONTROL = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
-           "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]", "[MIDDLE]",
-           "[SUFFIX]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_CONTENT]"] + \
-          [f"<SPECIAL_{i}>" for i in range(20, 24)] + ["[AUDIO]", "[BEGIN_AUDIO]"] + \
-          [f"<SPECIAL_{i}>" for i in range(26, 32)] + \
-          ["[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "<SPECIAL_38>",
-           "<SPECIAL_39>"]
-UNK, BOS, EOS, PAD = 0, 1, 2, 11
-FIRST_TEXT = len(CONTROL)  # prompts draw from the bytes and merges
+# the vocabulary: Tekken's first special tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
+FIRST_TEXT = len(SPECIALS)  # prompts draw from the bytes and merges
 MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
 PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
 LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
@@ -188,9 +185,8 @@ FLAVOURS = {
                      ssm_a=((0.02, 0.1), (0.3, 1.0), (2.0, 6.0), (300.0, 1000.0)), router_bias=1.0, seed=6),
 }
 
-F32, F16, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16,
-                               gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.BF16,
-                               gguf.GGMLQuantizationType.MXFP4)
+F32, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.Q8_0,
+                          gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.MXFP4)
 FILE_TYPE = {"F32": 0, "BF16": 32, "MXFP4": 38}  # general.file_type: all F32, mostly BF16, MXFP4 experts
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -202,7 +198,7 @@ def config(fl: Flavour) -> nc.Config:
         ffn_length=tuple(fl.dense_ffn if k.endswith("-") else 0 for k in kinds),
         expert_ffn_length=tuple(fl.expert_ffn if k.endswith("E") else 0 for k in kinds), n_head=fl.n_head,
         head_dim=HEAD_DIM, n_expert=fl.n_expert, n_expert_used=fl.n_expert_used, expert_weights_scale=ROUTED_SCALE,
-        expert_weights_norm=True, latent=fl.latent, idx_heads=fl.idx_heads, idx_dim=INDEX_DIM, idx_top_k=TOP_K,
+        latent=fl.latent, idx_heads=fl.idx_heads, idx_dim=INDEX_DIM, idx_top_k=TOP_K,
         eps_rms=EPS_RMS, eps_ln=EPS_LN, conv_kernel=CONV, ssm_heads=fl.ssm_heads, ssm_dk=SSM_DK, ssm_dv=SSM_DV,
         bias_on_logits=fl.bias_space == "logit", decay_min=fl.decay_min or 0.0, n_stream=3, n_nextn=1)
 
@@ -299,26 +295,6 @@ def q8_0_blocks(values):
     return blocks.reshape(*values.shape[:-1], -1)
 
 
-def mxfp4_blocks(values):
-    """MXFP4 blocks holding values exactly: a power-of-two scale that makes every value of the block an E2M1 one."""
-    v = values.reshape(-1, 32)
-    amax = np.abs(v).max(axis=1)
-    exponent = np.where(amax == 0, 127, -1)
-    for top in E2M1[:0:-1]:  # the block's largest magnitude as each code in turn
-        mantissa, power = np.frexp(amax / top)
-        fits = (mantissa == 0.5) & (amax > 0)
-        scaled = np.abs(v) / np.where(fits, amax / top, 1.0)[:, None]
-        fits &= np.isin(scaled, E2M1).all(axis=1)
-        exponent = np.where((exponent < 0) & fits, power + 126, exponent)
-    assert (exponent >= 0).all() and (exponent < 255).all(), "not on an MXFP4 grid"
-    scaled = v / np.ldexp(1.0, exponent - 127)[:, None]
-    codes = np.searchsorted(E2M1, np.abs(scaled)) + 8 * (scaled < 0)
-    blocks = np.empty((len(v), 17), np.uint8)
-    blocks[:, 0] = exponent
-    blocks[:, 1:] = codes[:, :16] | (codes[:, 16:] << 4)
-    return blocks.reshape(*values.shape[:-1], -1)
-
-
 def encoded(values, typ):
     """values as the writer takes a tensor of type typ: its array and raw type."""
     if typ == F32:
@@ -327,7 +303,11 @@ def encoded(values, typ):
         bits = values.astype(np.float32).view(np.uint32)
         assert not (bits & 0xFFFF).any(), "not on a BF16 grid"
         return (bits >> 16).astype(np.uint16).view(np.uint8).reshape(*values.shape[:-1], -1), BF16
-    return (q8_0_blocks(values) if typ == Q8_0 else mxfp4_blocks(values)), typ
+    if typ == MXFP4:  # gguf's encoder: each block's scale from its largest magnitude, exact on expert_grid's values
+        blocks, held = quantized(values, MXFP4)
+        assert np.array_equal(held, values), "not on an MXFP4 grid"
+        return blocks, MXFP4
+    return q8_0_blocks(values), Q8_0
 
 
 def tokenizer_keys():
@@ -335,7 +315,7 @@ def tokenizer_keys():
     space = byte_tokens()[ord(" ")]
     pairs = [(space, c) for c in letters] + [(a, b) for a in letters for b in letters]
     merges = pairs[:VOCAB - FIRST_TEXT - 256]
-    tokens = CONTROL + byte_tokens() + [a + b for a, b in merges]
+    tokens = SPECIALS + byte_tokens() + [a + b for a, b in merges]
     assert len(tokens) == VOCAB and len(set(tokens)) == VOCAB
     return [("tokenizer.ggml.model", "str", "gpt2"), ("tokenizer.ggml.pre", "str", PRE_TOKENIZER),
             ("tokenizer.ggml.merges", "str[]", [f"{a} {b}" for a, b in merges]),
@@ -528,12 +508,19 @@ def differences(a: Path, b: Path) -> set[str]:
 
 def check_bad(out: Path, copies: dict[str, set[str]]):
     """Each copy differs from its good file in what it is named for alone, and the reference's load refuses it (but for
-    a tokenizer's, which the reference does not read)."""
+    a tokenizer's, which the reference does not read, and the token-embd sidecar, which it loads with a warning that
+    the MTP drafts with the model's table)."""
     for name, differs in copies.items():
         sidecar = Path(name).name.startswith("mtp-")
         found = differences(out / f"{'mtp-' if sidecar else ''}{BAD_STEM}.gguf", out / name)
         assert found == differs, (name, sorted(found ^ differs))
         if all(key.startswith("tokenizer.") for key in differs):
+            continue
+        if Path(name).name == f"mtp-{BAD_STEM}-token-embd.gguf":
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name)
+            assert any("drafts with the trunk's embedding and head" in str(w.message) for w in caught), name
             continue
         try:
             nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name) if sidecar else nc.load(out / name)
@@ -694,12 +681,12 @@ class CudaDecoding(CudaCopy):
 
 def gaps(trace: nc.Trace) -> dict:
     """How far the selections were from going otherwise: the least gap between the last chosen and the first left-out
-    score (indexer rows past top_k) or router key, and the rows whose boundary fell between equal scores (every head's
-    ReLU zero: the tie rule, the lower positions, decides them)."""
+    score (indexer rows past top_k) or router key; a boundary between equal scores (every head's ReLU zero: the tie
+    rule, the lower positions, decides them) is none."""
     index = [gap for *_, gap in trace.index]
     experts = [gap for *_, gap in trace.experts]
-    return {"index_gap_min": min((g for g in index if g > 0), default=None), "index_ties": index.count(0.0),
-            "expert_gap_min": min((g for g in experts if g > 0), default=None), "expert_ties": experts.count(0.0)}
+    return {"index_gap_min": min((g for g in index if g > 0), default=None),
+            "expert_gap_min": min((g for g in experts if g > 0), default=None)}
 
 
 def decimals(rows) -> list:
@@ -924,11 +911,12 @@ def check_files(out: Path, files, cfg: nc.Config, weights):
 
 def made_from() -> str:
     """What the files are made from (their stamp): this script, the reference, the towers' pixtral_mmproj.py,
-    fixture_common.py (byte_tokens) and the packages' versions."""
+    fixture_common.py (byte_tokens), tekken_tokenizer.py (the special tokens) and the packages' versions."""
     return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers"),
                          files=(ROOT / "python" / "reference" / "flyx_ref" / "nemochonk.py",
                                 ROOT / "tests" / "e2e" / "pixtral_mmproj.py",
-                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py"))
+                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py",
+                                ROOT / "tests" / "core" / "modelfile" / "tekken_tokenizer.py"))
 
 
 def main(out: Path):

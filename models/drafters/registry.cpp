@@ -5,7 +5,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "models/drafters/drafter_tree.h"
 #include "models/gguf.h"
 
 namespace flyx::models::drafters {
@@ -24,18 +23,6 @@ auto in_companion(int i, F fn) {
   } catch (const std::exception& e) {
     throw std::runtime_error(companion_label(i) + e.what());
   }
-}
-
-// MTP block blk's expert_layer: the models' choice for its MoE (drafter_tree.h mtp_experts_apart).
-int mark_expert_layer(Tables& T, int blk) {
-  flyx_model_desc d{};
-  d.n_weights = int32_t(T.weights.size());
-  d.weights = T.weights.data();
-  d.n_blocks = int32_t(T.blocks.size());
-  d.blocks = T.blocks.data();
-  flyx_mtp_block& m = T.at(blk).mtp;
-  m.expert_layer = mtp_experts_apart(d, m.mlp) ? 1 : 0;
-  return blk;
 }
 
 }  // namespace
@@ -59,6 +46,9 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
     if (sources_.block == Drafter::kNone)
       throw std::runtime_error("the file's drafter (\"draft\": kind '" + hdr["draft"].value("kind", "") +
                                "') is no drafter of the target's taps this build runs");
+    if (!target.block_taps)
+      throw std::runtime_error(std::string("the file's ") + drafter_title(sources_.block) + " drafter, which a " +
+                               target.arch + " model does not run");
   }
 
   for (int i = 0; i < file.companions(); ++i) {
@@ -92,8 +82,12 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       if (sources_.block != Drafter::kNone)
         throw std::runtime_error(what + "the model has a block drafter already (DFlash2's, DFlash's, DSpine's or "
                                         "EAGLE-4's: one drafter of its taps)");
+      const Drafter kind = GgufMeta::is_header(h) ? Drafter::kDFlash2 : block_drafter_kind(h.at("draft"));
+      if (!target.block_taps)
+        throw std::runtime_error(what + "a " + drafter_title(kind) + " drafter, which a " + target.arch +
+                                 " model does not run");
       in_companion(i, [&] { check_made_for(h, target); });
-      sources_.block = GgufMeta::is_header(h) ? Drafter::kDFlash2 : block_drafter_kind(h.at("draft"));
+      sources_.block = kind;
       if (sources_.block == Drafter::kDSpark && sources_.dspark_gguf)
         throw std::runtime_error(what + "the model has a DSpark drafter already");
       sources_.block_beside = true;
@@ -180,7 +174,7 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
   explicit_post_norm_ = target.has_post_norm_tap;
   hc_taps_ = target.hc_taps;
   if (kind == Drafter::kMtp && mtp && mtp->build) {  // a step a draft, as MTP's
-    const int blk = mark_expert_layer(T, mtp->build(mtp_companion_));
+    const int blk = mtp->build(mtp_companion_);
     context_blocks_.push_back(blk);
     *reach = {FLYX_MAX_ROWS - 1, false};
     return blk;
@@ -214,8 +208,9 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
       m.has_side = 1;
       m.side_norm = lb.side_norm;
     }
+    m.expert_layer = lb.expert_layer ? 1 : 0;
     m.ring = draft_ring_state(T, ring_width);
-    const int blk = mark_expert_layer(T, T.block(b));
+    const int blk = T.block(b);
     context_blocks_.push_back(blk);
     *reach = {FLYX_MAX_ROWS - 1, false};
     return blk;

@@ -58,7 +58,8 @@ struct DecoderTreeSpec {
   // serves unbound requests used by cpu_ref and offline solve-plan tests).
   bool require_kv_geometry = true;
   // Blocks run in layer i beside its mixer and FFN whose weights are the layer's dense bytes: a wide residual's READ
-  // and WRITE blocks (NemoChonk).  Empty: none (every other model); else one list a layer, in block order.  Each is an
+  // and WRITE blocks (NemoChonk).  Empty: none (every other model); else one list a layer, the blocks before and after
+  // its mixer, then before and after its FFN where it has one (DecoderTreeModel's programs run them so).  Each is an
   // FLYX_BLOCK_HC of phase FLYX_HC_READ (its weights, norm and, with has_side, its side read's weights and norm) or
   // FLYX_HC_WRITE (its weights and retention), stated with the layer's mixer node.
   std::span<const std::vector<int>> layer_extras;
@@ -71,9 +72,8 @@ struct DecoderTreeSpec {
 // 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
 interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
 
-// Throws std::invalid_argument where mixers and ffns differ in length, layer_extras is neither empty nor one list a
-// layer, or a block is of another kind than its place takes (an extra that is no wide residual's READ or WRITE, a head
-// extra that is no READ).
+// Throws std::invalid_argument where mixers and ffns differ in length, or a block is of another kind than its place
+// takes (an extra that is no wide residual's READ or WRITE, a head extra that is no READ).
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
 
 // A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its

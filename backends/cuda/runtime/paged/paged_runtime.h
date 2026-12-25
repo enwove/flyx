@@ -180,9 +180,9 @@ class PagedRuntime {
   uint64_t backing_epoch() const { return backing_epoch_.load(std::memory_order_acquire); }
   int plan_pull_ahead() const { return pull_ahead_; }
   // Every range pinned as resident at load_plan (the executor never releases one): the objects' own fixed-VA ranges,
-  // then the shared pool's slots, whole objects (object, 0, bytes).
-  std::vector<StepPiece> resident_pieces() const;
+  // and the shared pool's slots, whole objects (object, 0, bytes).
   const std::vector<StepPiece>& fixed_resident_pieces() const { return fixed_resident_holds_; }
+  const std::vector<StepPiece>& pool_resident_pieces() const { return pool_resident_holds_; }
   // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
@@ -318,8 +318,9 @@ class PagedRuntime {
 
   void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
                   size_t live_pinned_ceiling);
-  // The publish of a plan that leaves the settled weights alone; false, nothing changed, when it does not or when its
-  // budget cuts the pool below their end.  The weights keep the intents the last whole publish recorded for them (the
+  // The publish of a plan that leaves the settled weights alone.  False where it does not (nothing changed), or where
+  // its budget cuts the pool below their end (its translation has recorded the other objects' intents, which the whole
+  // publish that follows records again).  The weights keep the intents the last whole publish recorded for them (the
   // planned host tier, releasing a host copy on a move, a drafter's resident flag where a prefill leaves it out): no
   // byte, binding or budget reads them before the next whole publish records its own, only diagnostics do.
   bool apply_plan_around_weights(const PlanInput& plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,

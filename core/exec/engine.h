@@ -486,8 +486,9 @@ class Engine {
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
-  // A prompt's routes (is_decode false) also measure the share of experts its `prompt_rows` rows touched.
-  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int prompt_rows = 0);
+  // A prompt's routes (is_decode false) also measure the share of experts one pass of `pass_rows` rows touched, where
+  // the prompt ran as that one pass (0: no pass's touch is known).
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false, int pass_rows = 0);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   // The planner's caches of decode layouts and the one kept for a heat past its own (KeptDecodeRent), as tests read
@@ -687,10 +688,10 @@ class Engine {
   void initialize_load_prices();
   flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
   // A session's layout at `ctx` tokens: its K/V reads (kv_config_) and the room it keeps for prompt passes on its bound
-  // decode layout (kept_bound_pass_rows_).
+  // decode layout (bound_pass_rows_).
   flyx_seq_layout context_layout(int ctx) const {
     flyx_seq_layout layout = kv_config_.layout(ctx);
-    layout.bound_pass_rows = kept_bound_pass_rows_;
+    layout.bound_pass_rows = bound_pass_rows_;
     return layout;
   }
   // Serve `ctx` tokens a session from here on: its layout, size and bills, its K/V geometry and QSA rounding.
@@ -716,7 +717,9 @@ class Engine {
   int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
                              int64_t post_ctx);
   // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded
-  // layout and its bills), the plan of passes wider than the shared buffers lowered.  False: refused, nothing kept.
+  // layout and its bills, bound_pass_rows_), the plan of passes wider than the shared buffers lowered; none where the
+  // backend's sessions keep no room for such passes (seq_size bills none).  False: refused, the width kept before
+  // stays.
   bool keep_bound_pass_rows(int rows, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
@@ -791,12 +794,12 @@ class Engine {
   // at load and by choose_draft_layout under resource_plan_mu(), read by any work batch), whether the two layouts
   // differ (else the share stays 1) and each one's round prices and move to the other (plan::layout_move_ms), [0] in
   // host memory and [1] held, what the load's decode solve took (a move solves the other layout), the rental between
-  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as,
-  // priced again beside the one entered once that one is published (seed_unified_round_costs).
+  // them and the decoded tokens it last weighed.  The layout the load did not enter keeps the plan it was solved as
+  // until the one entered is published, which prices it again beside that one and drops it (seed_unified_round_costs).
   struct DraftLayout {
     LayoutRoundPrices prices;
     double move_ms = 0.0;
-    plan::UnifiedPlan plan;  // (the layout not entered's)
+    plan::UnifiedPlan plan;  // (the layout not entered's, until it is priced)
   };
   std::atomic<double> draft_share_{1.0};
   bool draft_layouts_apart_ = false;
@@ -820,9 +823,6 @@ class Engine {
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
-  // The widest prompt pass a sequence's workspace holds on the bound decode layout, as seq_limits last reported it
-  // (pass_limits): the decode plans' pageable expert stage covers its routed groups (WorkBatch::bound_pass_rows).
-  mutable std::atomic<int> bound_pass_rows_{0};
   mutable std::atomic<uint64_t> decode_state_epoch_{1};
   exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
   mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()
@@ -834,9 +834,11 @@ class Engine {
   mutable vision::VisionCache vision_cache_;
   // Resolved once after model defaults, before backend open (kv_read_config.h).
   exec::KvReadConfig kv_config_;
-  // The rows every session keeps room for prompt passes on its bound decode layout (flyx_seq_layout::bound_pass_rows):
-  // the options' from the load's start, a priced width once kept (keep_bound_pass_rows); every context keeps it.
-  int kept_bound_pass_rows_ = 0;
+  // The rows every session keeps room for prompt passes on its bound decode layout (flyx_seq_layout::bound_pass_rows),
+  // whose routed groups the decode plans' pageable expert stage covers (WorkBatch::bound_pass_rows): the options' from
+  // the load's start, settled by keep_bound_pass_rows (a priced width, or none where the backend keeps no room); every
+  // context keeps it.
+  int bound_pass_rows_ = 0;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it

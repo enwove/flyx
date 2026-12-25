@@ -3563,7 +3563,6 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
-  if (bias_on_logits && logit_bias) throw std::runtime_error("moe_route: the bias on the logits beside a logit bias");
   // k_moe_route_512 adds no logit bias before the gating, and with an expert's scale it is moe_route_counted's: a
   // router with either (gpt-oss's bias, Gemma 4's scales) takes k_moe_route here, the kernel the others are held to.
   // The bias on the logits (SEL_LOGIT) both take, the same bits.
@@ -4272,15 +4271,6 @@ bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, cons
   return moe_prompt_mmq(L, L.pass_rows ? L.pass_rows : rows, true);
 }
 
-// RELU2 experts have no gate: their up GEMM is I rows an expert (N = I), and moe_layer takes their activation after it
-// (moe_act_rows, swiglu_moe_q8) or in the 8-bit output tiles of their own.  The fused instances read a gate row and
-// the up row I after it, which such an expert does not have, so a fused call is a caller's bug, refused before any
-// launch.
-static void refuse_fused_relu2(const MoeAct& mact, bool fuse_act, const char* who) {
-  if (fuse_act && mact.kind == FLYX_MOE_RELU2)
-    throw std::logic_error(std::string(who) + ": RELU2 experts' activation fused in the GEMM");
-}
-
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
                      const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8,
@@ -4290,7 +4280,6 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     throw std::logic_error("moe_bank_gate_up: invalid ExpertGroupTable");
   if (gt_up && (!gt || !gt_up->group_base || gt_up->group_experts != gt->group_experts))
     throw std::logic_error("moe_bank_gate_up: gt_up requires matching gt ExpertGroupTable");
-  refuse_fused_relu2(mact, fuse_act, "moe_gate_up");
   if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8) {
     ExpertMat up_view;
     if (W_up) up_view = nvfp4_q8_view(*W_up);
@@ -4799,7 +4788,6 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
     throw std::logic_error("moe_bank_gate_up_grouped: missing ExpertGroupTable");
   if (W_meta.N != 2 * I && (fuse_act || W_meta.N != I))
     throw std::logic_error("moe_bank_gate_up_grouped: requires packed gate|up (N == 2*I), or unfused a gateless up");
-  refuse_fused_relu2(mact, fuse_act, "moe_bank_gate_up_grouped");
   if (bank.first > 0) throw std::logic_error("moe_bank_gate_up_grouped: bank.first must be <= 0");
   // gate|up biases by the layer's experts: the ids of a bank of all of them (a gather's copies are slots)
   if (mact.bias && bank.first >= 0)
@@ -4991,7 +4979,6 @@ int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_m
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: gt_up requires matching gt ExpertGroupTable");
   if (terms != 1 && terms != 2)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: terms must be 1 or 2");
-  refuse_fused_relu2(mact, fuse_act, "moe_bank_gate_up_grouped_nvfp4");
   if (fuse_act) {
     if (W_meta.N != 2 * I && !(gt_up && W_meta.N == I))
       throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: fused requires packed gate|up (N == 2*I) or separate gt_up (N == I)");
@@ -5067,10 +5054,8 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
   if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: gt_up requires matching gt ExpertGroupTable");
-  const bool relu2 = mact.kind == FLYX_MOE_RELU2;
   // The kernel's relu^2 has no limit (moe_relu2_limit): a limited gateless expert's up runs unfused (act16_pass).
-  if (relu2 && moe_relu2_limit(mact) != 0.f)
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: a RELU2 limit fused in the GEMM");
+  const bool relu2 = mact.kind == FLYX_MOE_RELU2;
   if (relu2 ? (gt_up || W_meta.N != I) : (W_meta.N != 2 * I && !(gt_up && W_meta.N == I)))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I), separate "
                            "gt_up (N == I) or gateless experts (N == I)");

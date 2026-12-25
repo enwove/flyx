@@ -105,7 +105,7 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
   req->reusable_tree_manifest = ctx.reusable_tree_manifest;
-  req->manifest_revision = ctx.prompt_touch ? ctx.prompt_touch->version() : 0;
+  req->manifest_revision = ctx.prompt_touch->version();
   req->estimate_step_work = ctx.estimate_step_work;
   req->budget_for_shape = ctx.budget_for_shape;
   req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
@@ -166,7 +166,6 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   steady_decode_ = {};
   decode_round_counter_ = 0;
   decode_drain_due_ = false;
-  own_publish_overhead_ = {};
 }
 
 bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) const {
@@ -255,6 +254,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
           allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &allocated)) {
     return std::nullopt;
   }
+  ctx_.planner->count_kept_round(*active);
   ++steps_planned_;
   ++borrowed_decode_launches_;
   if (allocated.already_active) ++steady_fast_path_hits_;
@@ -271,7 +271,7 @@ plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& wor
   preq.expert_heat = ctx_.expert_heat;
   preq.dense_cpu_fits = ctx_.dense_cpu_fits;
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
-  preq.manifest_revision = ctx_.prompt_touch ? ctx_.prompt_touch->version() : 0;
+  preq.manifest_revision = ctx_.prompt_touch->version();
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
   // A prompt on the bound layout over pageable expert groups is priced on its routes against the publishes it saves.
   preq.estimate_step_work = ctx_.estimate_step_work;
@@ -293,7 +293,7 @@ bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, c
   prompt_join_ms_ = -1.0;
   if (!decode_layout_published(work)) return false;
   plan::PlanRequest preq = bound_request(work);
-  if (decode_layout_bound(work) && ctx_.planner->bound_decode(preq)) return true;
+  if (decode_layout_bound(work) && ctx_.planner->bound_decode_pass(preq)) return true;
   if (!first_round || !first_round->is_decode_round || first_round->session_id != work.session_id) return false;
   // The walk follows the host-tier facts the allocator binds a decode plan with; the layouts the published one serves
   // name the weights it holds.
@@ -407,6 +407,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       PreparedExecution fast_exec;
       if (ctx_.allocator->try_active_decode(
               allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
+        ctx_.planner->count_kept_round(*active);
         ++steps_planned_;
         ++borrowed_decode_launches_;
         if (fast_exec.already_active) ++steady_fast_path_hits_;
@@ -434,8 +435,12 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       out.ok = out.allocated.ok;
       out.error = out.allocated.error;
       out.failure = out.allocated.failure;
-      if (out.ok) record_steady_decode(work, preq.state);
-      else steady_decode_.valid = false;
+      if (out.ok) {
+        ctx_.planner->count_kept_round(*active);
+        record_steady_decode(work, preq.state);
+      } else {
+        steady_decode_.valid = false;
+      }
       return out;
     }
   }
@@ -574,7 +579,12 @@ bool UnifiedExecutionLoop::learn_expert_moves() {
   for (int more = 1; more > 0;) {
     uint32_t n = 0;
     more = api->expert_cache_moves(ctx_.bmodel, moves.data(), uint32_t(moves.size()), &n);
-    if (more < 0 || (n == 0 && more > 0)) break;  // (what the device holds stays the backend's to say: names only)
+    if (more < 0) {
+      // What the rounds moved past the moves read is unknown: the bound state is forgotten, so the next layout is
+      // published whole (one planned on names the device no longer holds stays correct: the backend moves them back).
+      ctx_.allocator->invalidate();
+      return true;
+    }
     any |= ctx_.allocator->exchange_residents(moves.data(), n);
   }
   return any;

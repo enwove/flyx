@@ -1271,6 +1271,17 @@ class TransferLanes {
   Lane lanes_[3];
 };
 
+// The rate step s's in-place reads run at alone: `mapped_rate`, or where the step reads its expert groups at a pass
+// rate (PrefillStepSpeeds::pass_expert_read_bytes_per_ms), the one that moves all its bytes in the time they take at
+// the two rates.  `speeds` states no rates or one per step.
+double in_place_read_rate(const StepWalk& sw, const PrefillStepSpeeds& speeds, size_t s, double mapped_rate) {
+  const double pass = speeds.pass_expert_read_bytes_per_ms.empty() ? 0.0 : speeds.pass_expert_read_bytes_per_ms[s];
+  if (!(pass > 0.0) || sw.host_read_expert_bytes == 0) return mapped_rate;
+  const double ms = double(sw.host_read_bytes - sw.host_read_expert_bytes) / mapped_rate +
+                    double(sw.host_read_expert_bytes) / pass;
+  return double(sw.host_read_bytes) / ms;
+}
+
 }  // namespace
 
 PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk_result,
@@ -1298,7 +1309,8 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     return fail("stage_bytes_per_ms must be positive when the walk stages pageable pieces");
   }
   const double r_stage = speeds.stage_bytes_per_ms;
-  // In-place reads run at the mapped single-path rate when one was measured, else at the H2D rate.
+  // In-place reads run at the mapped single-path rate when one was measured, else at the H2D rate; a step's expert
+  // groups at its pass rate where it states one (in_place_read_rate).
   const double r_mapped =
       (speeds.pcie_mapped_bytes_per_ms > 0.0 && std::isfinite(speeds.pcie_mapped_bytes_per_ms))
           ? speeds.pcie_mapped_bytes_per_ms
@@ -1306,6 +1318,9 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   // The hosted caches' fetch (one entry a step, or none) at its own single-path rate, else the H2D rate.
   if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) {
     return fail("hosted_read_bytes does not match manifest.steps");
+  }
+  if (!speeds.pass_expert_read_bytes_per_ms.empty() && speeds.pass_expert_read_bytes_per_ms.size() != n) {
+    return fail("pass_expert_read_bytes_per_ms does not match manifest.steps");
   }
   const bool any_hosted = std::any_of(speeds.hosted_read_bytes.begin(), speeds.hosted_read_bytes.end(),
                                       [](uint64_t b) { return b > 0; });
@@ -1500,10 +1515,10 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       st.compute_ms = kernel_ms;
       st.comp_end_ms = st.comp_start_ms + st.compute_ms;
     } else {
-      const int read_job =
-          sw.host_read_bytes > 0
-              ? lanes.add(TransferLanes::kMapped, sw.host_read_bytes, mapped_rate, st.comp_start_ms, /*on_link=*/true)
-              : -1;
+      const int read_job = sw.host_read_bytes > 0 ? lanes.add(TransferLanes::kMapped, sw.host_read_bytes,
+                                                              in_place_read_rate(sw, speeds, s, mapped_rate),
+                                                              st.comp_start_ms, /*on_link=*/true)
+                                                 : -1;
       const int hosted_job =
           hosted_bytes > 0
               ? lanes.add(TransferLanes::kMapped, hosted_bytes, hosted_rate, st.comp_start_ms, /*on_link=*/true)
@@ -2851,6 +2866,9 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
                                                                                   : h2d_rate;
   // The hosted caches' fetch, at price_walk_pass's rate (H2D when unstated); speeds of another length are refused.
   if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) return std::nullopt;
+  if (!speeds.pass_expert_read_bytes_per_ms.empty() && speeds.pass_expert_read_bytes_per_ms.size() != n) {
+    return std::nullopt;
+  }
   const double hosted_rate = rate_or_zero(speeds.hosted_read_bytes_per_ms) > 0.0 ? speeds.hosted_read_bytes_per_ms
                                                                                   : h2d_rate;
   // Depths in int64 throughout: a source depth of INT_MAX plus one never overflows, and every depth at or past the step
@@ -2894,7 +2912,8 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
     const StepWalk& sw = walk.steps[s];
     const double c = speeds.step_compute_ms[s];
     if (!std::isfinite(c) || c < 0.0) return std::nullopt;
-    comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / mapped_rate : 0.0);
+    comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / in_place_read_rate(sw, speeds, s, mapped_rate)
+                                          : 0.0);
     if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes[s] > 0) {
       comp[s] += double(speeds.hosted_read_bytes[s]) / hosted_rate;
     }

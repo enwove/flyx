@@ -18,6 +18,8 @@
 #include <span>
 #include <vector>
 
+#include "core/plan/pageable_stage.h"
+
 namespace flyx::plan {
 
 // What one publish of a prompt's own layout costs past its copies, from the times solving that layout and the decode
@@ -47,15 +49,6 @@ struct BoundPassStagePrice {
   double own_layout_ms = 0.0;  // the prompt's own layout: every group's copies and its two publishes
   bool pays() const { return layers > 0 && routed_ms < own_layout_ms; }
 };
-
-// The chance that a pass of `rows` rows routes a pair to a group taking `share` of its layer's pairs with `top_k`
-// distinct experts a row: a row reaches it with probability min(1, top_k * share), rows independently.
-inline double group_touch_probability(double share, int top_k, int rows) {
-  if (rows <= 0) return 0.0;
-  if (top_k <= 0) return 1.0;
-  const double p_row = std::clamp(double(top_k) * std::max(share, 0.0), 0.0, 1.0);
-  return 1.0 - std::pow(1.0 - p_row, double(rows));
-}
 
 // `copy_bytes_per_ms`: pageable host memory to the device; `wait_ms`: a layer's wait for its router (the ids back to
 // the host and the launches after it); `publish_ms`: what a publish costs past its copies (exec::PublishOverhead);

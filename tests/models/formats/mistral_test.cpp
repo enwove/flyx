@@ -9,13 +9,14 @@
 // a thinking budget's markers, the reply tokens, the reply grammar, a turn's thinking as text, and the effort of
 // thinking off (low: the template has no level that turns it off).
 #include <cstdio>
+#include <source_location>
 #include <string>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
 #include "models/formats/mistral.h"
 #include "tests/common/check.h"
-#include "tests/models/formats/mistral_template.h"
+#include "tests/common/mistral_template.h"
 #include "tests/models/formats/replies.h"
 
 using namespace flyx;
@@ -40,30 +41,12 @@ interfaces::ToolCall call(const std::string& name, const std::string& args) {
   return c;
 }
 
-bool same(const test::Reply& a, const test::Reply& b) {
-  if (a.reasoning != b.reasoning || a.content != b.content || a.calls.size() != b.calls.size()) return false;
-  for (size_t i = 0; i < a.calls.size(); ++i)
-    if (a.calls[i].name != b.calls[i].name || a.calls[i].arguments != b.calls[i].arguments) return false;
-  return true;
-}
-
-// The reply as `want` at once, 7 bytes and 1 byte at a time, and in two pieces cut at every byte.
+// The reply as `want` at once, 7 bytes and 1 byte at a time, and in two pieces cut at every byte (a failure names the
+// caller's line).
 void reads_as(const std::string& what, const std::string& reply, const test::Reply& want,
-              const test::MakeParser& make = mistral()) {
-  test::same_at_every_step(what, reply, want, make);
-  int cuts_apart = 0;
-  for (size_t cut = 1; cut < reply.size(); ++cut) {
-    auto p = make();
-    test::Reply got;
-    for (auto events : {p->feed(reply.substr(0, cut)), p->feed(reply.substr(cut)), p->finish()})
-      for (auto& e : events) {
-        if (e.kind == OutputEvent::kReasoning) got.reasoning += e.text;
-        else if (e.kind == OutputEvent::kContent) got.content += e.text;
-        else if (e.kind == OutputEvent::kToolCall) got.calls.push_back(e.call);
-      }
-    cuts_apart += !same(got, want);
-  }
-  check(cuts_apart == 0, what + ": in two pieces, " + std::to_string(cuts_apart) + " cuts read otherwise");
+              const test::MakeParser& make = mistral(), std::source_location where = std::source_location::current()) {
+  test::same_at_every_step(what, reply, want, make, where);
+  test::same_cut_anywhere(what, reply, want, make, where);
 }
 
 }  // namespace
@@ -134,7 +117,7 @@ int main() {
     const std::string deeper = "[TOOL_CALLS]f[ARGS]" + lists(most + 1);
     reads_as("a call nested deeper than JSON may be stays text", deeper, {"", deeper, {}});
     const std::string endless = "[TOOL_CALLS]f[ARGS]{\"a\": " + std::string(100000, '[');
-    check(same(test::read(endless, endless.size(), mistral()), {"", endless, {}}),
+    check(test::same_reply(test::read(endless, endless.size(), mistral()), {"", endless, {}}),
           "a call whose arguments open without end stays text");
   }
 

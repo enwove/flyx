@@ -93,6 +93,7 @@ struct StepWalk {
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
   uint64_t d2h_after = 0;        // written back after it
   uint64_t host_read_bytes = 0;  // read in place over PCIe during it
+  uint64_t host_read_expert_bytes = 0;  // of those, expert groups' (PrefillStepSpeeds::pass_expert_read_bytes_per_ms)
   std::vector<Piece> pull_for_next;  // pieces the next step reads from host (H2D)
   std::vector<Piece> allocate;       // write-only or lent pieces mapped at this step with no H2D
   std::vector<Piece> release;        // pieces that leave the card after this step

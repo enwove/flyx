@@ -255,7 +255,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   return na;
 }
 
-// A squared-ReLU MLP (ABI 142, gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
+// A squared-ReLU MLP (gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
 // x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
 // added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
 // by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
@@ -264,8 +264,6 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
-  if (f.post_norm.w || f.out_scale || f.per_layer >= 0 || f.lora)
-    throw std::logic_error("cuda: a squared-ReLU MLP with a stage after down or adapters");
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
   if (f.body_only) {
@@ -296,10 +294,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
                    bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only = false) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
-  if (f.act == FLYX_MOE_RELU2) {  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
-    if (add16) throw std::logic_error("cuda: a bf16 residual's squared-ReLU MLP");
+  if (f.act == FLYX_MOE_RELU2)  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
     return relu2_body(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, branch, norm_staged, false);
-  }
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
     gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
@@ -312,7 +308,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     throw std::logic_error("cuda: an MLP's per-layer stage without the pass's per-layer inputs");
   // Gemma's: down's output into h (H wide: free past the gate|up GEMM, which the generic path's h fed), normed and
   // added to x (norm_add), then x times its scalar; or, beside its experts, normed into branch (x read alone).  Beside
-  // latent experts (ABI 142) an MLP without a norm after down writes down's rows straight into branch.
+  // latent experts an MLP without a norm after down writes down's rows straight into branch.
   const bool post = f.post_norm.w != nullptr;
   if (add16 && post) throw std::logic_error("cuda: a bf16 residual's MLP with a norm after down");
   if (branch && add16) throw std::logic_error("cuda: a bf16 residual's MLP beside experts");
@@ -457,7 +453,7 @@ namespace {
 bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
 
 // The gated norm and out projection of a GDN block's outputs o, rows ld_o apart.  The gated delta product's norm
-// (ABI 142) where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
+// where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
 // delta product's pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one
 // weight's norm).
 void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16, const float* o,
@@ -823,7 +819,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
 }
 
 namespace {
-// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's (ABI 142) with its key
+// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's with its key
 // LayerNorm, key bits and head weights' scale 1 / sqrt(dim heads).  With the rows' index_proj and proj (null: none, for
 // compact_index), a DSA row's head weights are index_proj's columns after the queries (dsa_inputs) and its key proj's
 // last (index_k's rows of w_in).
@@ -856,12 +852,12 @@ SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float*
   return ix;
 }
 
-// A DSA indexer's inputs (ABI 142, backend_abi.h) for R rows from the block's normed input x_n (a body's x; else x's
+// A DSA indexer's inputs (backend_abi.h) for R rows from the block's normed input x_n (a body's x; else x's
 // norm, here in float32 into h, a prefill pass's qbuf, free until attn_prep): its query heads index_q(LayerNorm(x_n;
 // index_q_in)) (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its
 // head weights index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's
-// rows).  A float index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in
-// longer passes (gemm()'s rule for exact weights; FLYX_ACT_F32 on index_w asks for float32 inputs).
+// rows).  A float index_w takes float32 inputs in passes of every length (dsa_head_weights: f32_inputs, gemm()'s
+// rule).
 void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
   const Launch& L = rv.L;
   const int H = a.hidden, Q = a.index_heads, width = (Q + 1) * a.index_dim;
@@ -872,10 +868,7 @@ void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
   }
   layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st, &L);
   gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
-  float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
-  if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);
-  else if (R <= FLYX_MAX_ROWS || L.round_rows) linear_f32(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st, &L);
-  else linear_f32_pass(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st);
+  gemm(xn, H, a.index_w, Q, H, rv.b.index_proj + size_t(Q) * a.index_dim, width, R, false, L);
 }
 
 // A DSA attention of an MTP draft step, its row at P->position + pos_offset, from the session's own rows (w_in's in
@@ -1611,7 +1604,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // rounded once (gemm_blocks_staged_q8_0_bf16) as the NVFP4 path below holds them.  Fused, the kernel writes them so
   // (half the bytes, and half again for the convolution's and the gated norm's reads); fusion=0, and a fused pass
   // whose bf16 launch is refused, round the float32 rows in place (round_rows_bf16): the same bits either way.
-  // The gated delta product (ABI 142): u steps a row keep the in-projection's rows in float32 (as llama.cpp holds
+  // The gated delta product: u steps a row keep the in-projection's rows in float32 (as llama.cpp holds
   // them); its gated norm (the gate first, a norm per head) takes neither 16-bit row path below (their ends are the
   // gated delta net's norm), and at one step the rows are rounded in place where those paths would round them.
   const bool gdp = gd.updates > 1, gdp_norm = gd.gate_first || gd.norm_per_head;
@@ -1813,9 +1806,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!pseudo.base || !out || !gdn_chunk_fits(sb.S, sb.s_stride, pseudo, out, u * R))
       throw std::logic_error("cuda: a gated delta product's pass without the pseudo-rows gdn_chunk takes");
     if (s->m->opt.fusion) {
-      if (!gdp_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur,
-                         gd, pseudo, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))
-        throw std::logic_error("cuda: gdp_conv_prep refused a gated delta product's pass");
+      gdp_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, gd,
+                    pseudo, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row);
     } else {
       const GdnBufs tok{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       if (!tok.base || tok.base + tok.floats() > pseudo.base)
@@ -2639,7 +2631,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
     }
-    if (f.act == FLYX_MOE_RELU2) {  // ABI 142's squared-ReLU MLP: a body's x staged by the MIX before, else the norm
+    if (f.act == FLYX_MOE_RELU2) {  // a squared-ReLU MLP: a body's x staged by the MIX before, else the norm
       relu2_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused, nullptr,
                  norm_staged, staged);
       return;
@@ -3909,7 +3901,7 @@ void flush_pending_hc_write(const Pass& ps) {
 }
 
 namespace {
-// ABI 142's static READ and WRITE of the streams (hc_static models: float32 streams, no MIX or SCATTER beside them).
+// The static READ and WRITE of the streams (hc_static models: float32 streams, no MIX or SCATTER beside them).
 // READ: x (and with has_side the side rows) from the streams, staged too where the next body's first GEMM reads x so
 // (hc_read_stages); a mixer's WRITE left for it runs in the same launch (hc_write_read).  WRITE: x into the streams,
 // or left for the FFN READ right after it (hc_write_defers).
@@ -4678,7 +4670,7 @@ struct MoeRun {
   const Launch& L = rv.L;
   const cudaStream_t st = L.st;
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
-  // ABI 142's latent experts (NemoChonk's): latent_down takes the rows the router reads (route: the pass's side rows
+  // Latent experts (NemoChonk's): latent_down takes the rows the router reads (route: the pass's side rows
   // with from_side, else the block's normed ones) into latent_in, the experts' input, Hx = latent wide; their sum into
   // latent_out, normed (latent_norm) and projected back by latent_up (latent_tail).  Hx is H for every other block,
   // whose expert calls take H and I.

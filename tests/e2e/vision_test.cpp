@@ -461,7 +461,7 @@ uint64_t measure_weights_bytes(const char* name, const TinyVlm& vlm, int32_t vis
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
-  test::TinyVlmPlans plans;
+  test::ResidentPlans plans;
   if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);
@@ -489,7 +489,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
-  test::TinyVlmPlans plans;
+  test::ResidentPlans plans;
   if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);

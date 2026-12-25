@@ -38,11 +38,12 @@ std::vector<PageableGroupRoute> cold_layers(int cold, double cold_share, int top
 }  // namespace
 
 int main() {
-  // A row reaches a group with probability top_k * share, rows independently; capped at one, none without rows, every
+  // A call's rows x top_k routed pairs each reach a group with its share, independently; none without rows, every
   // group where top_k is unknown.
-  check(near(group_touch_probability(0.01, 10, 1), 0.1), "one row: top_k times the share");
-  check(near(group_touch_probability(0.01, 10, 3), 1.0 - std::pow(0.9, 3)), "rows independently");
-  check(near(group_touch_probability(0.5, 10, 1), 1.0), "capped at one");
+  check(near(group_touch_probability(0.01, 10, 1), 1.0 - std::pow(0.99, 10)), "one row: top_k draws of the share");
+  check(near(group_touch_probability(0.01, 10, 3), 1.0 - std::pow(0.99, 30)), "rows independently");
+  check(near(group_touch_probability(1.0, 10, 1), 1.0) && near(group_touch_probability(2.0, 1, 1), 1.0),
+        "a group taking every pair is hit");
   check(group_touch_probability(0.01, 10, 0) == 0.0, "no rows, no route");
   check(group_touch_probability(0.0001, 0, 5) == 1.0, "unknown top_k: routed");
 
@@ -52,7 +53,7 @@ int main() {
   const auto flash = cold_layers(100, 0.05);
   const BoundPassStagePrice chat = price_bound_pass_stage(flash, 40, rate, wait, publish);
   check(chat.layers == 36 && chat.all_bytes == uint64_t(36) * 100 * (uint64_t(12) << 20), "every group, every layer");
-  const double p40 = 1.0 - std::pow(1.0 - 10 * 0.0005, 40);
+  const double p40 = 1.0 - std::pow(1.0 - 0.0005, 40 * 10);
   check(near(chat.routed_bytes, p40 * double(chat.all_bytes)), "the expected routed bytes");
   check(near(chat.routed_ms, 36 * wait + chat.routed_bytes / rate), "the routed side: a wait a layer and its copies");
   check(near(chat.own_layout_ms, double(chat.all_bytes) / rate + 2 * publish), "the other: every copy, two publishes");

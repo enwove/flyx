@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's attention (ABI 142 DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
+// NemoChonk's attention (a DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
 // MQA at head dim 256, the DSA key write and scores, the token selection, the selected attention, and an MTP layer's
 // context keys.
 #include "tests/backends/cuda/op_test.cuh"
@@ -11,7 +11,7 @@ namespace flyx::optest {
 template <class T>
 static T* dsa_upload(const std::vector<T>& values) {
   T* d = dev<T>(values.size());
-  CK(cudaMemcpy(d, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -19,7 +19,7 @@ static T* dsa_upload(const std::vector<T>& values) {
 static std::vector<uint8_t> dsa_bytes(const void* p, size_t bytes) {
   CK(cudaDeviceSynchronize());
   std::vector<uint8_t> b(bytes);
-  CK(cudaMemcpy(b.data(), p, bytes, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), p, bytes, cudaMemcpyDeviceToHost));
   return b;
 }
 
@@ -33,7 +33,7 @@ static bool dsa_same_float(float a, float b) { return std::memcmp(&a, &b, 4) == 
 
 static void dsa_sentinel(float* p, size_t n) {
   const std::vector<uint32_t> nan(n, 0x7fc0abcdu);  // a NaN no score is: a cell no row scores stays it
-  CK(cudaMemcpy(p, nan.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, nan.data(), n * sizeof(float), cudaMemcpyHostToDevice));
 }
 
 static bool dsa_is_sentinel(const std::vector<uint8_t>& bytes, size_t i) {
@@ -104,7 +104,7 @@ static Vec dsa_random_keys(const IndexCache& c, int positions, int dim) {
   Vec keys = randv(size_t(positions) * dim);
   if (c.prec == kIndexFp32) {
     const std::vector<float> f = as_f32(keys);
-    CK(cudaMemcpy(c.groups, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(c.groups, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
     for (size_t i = 0; i < keys.size(); ++i) keys[i] = f[i];
   } else {
     std::vector<uint16_t> h(keys.size());
@@ -112,7 +112,7 @@ static Vec dsa_random_keys(const IndexCache& c, int positions, int dim) {
       h[i] = to_f16(keys[i]);
       keys[i] = from_f16(h[i]);
     }
-    CK(cudaMemcpy(c.groups, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+    CK(cuda_copy(c.groups, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
   }
   return keys;
 }
@@ -151,7 +151,7 @@ static void dsa_query_layernorm() {
     for (int r = 0; r < rows; ++r)
       ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, 1e-5, want.data() + size_t(r) * n);
     float *dx = up(x), *dw = up(w), *db = up(b), *dy = dev<float>(x.size() + 1), *off = dev<float>(x.size() + 1);
-    CK(cudaMemcpy(off + 1, dx, x.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(off + 1, dx, x.size() * sizeof(float), cudaMemcpyDeviceToDevice));
     layernorm(dx, n, dw, db, 1e-5f, dy, n, rows, n, 0, &TL);
     expect("layernorm in fours n=" + std::to_string(n), down(dy, x.size()), want, 1e-5);
     const auto fours = dsa_bytes(dy, x.size() * 4);
@@ -202,7 +202,7 @@ static void dsa_key_write(int D, int Q, int key_bits, bool saturate) {
   for (int r = 0, c = 0; r < kMaxRows; ++r) {
     DevParams h{};
     h.position = kBase + r;
-    CK(cudaMemcpy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
+    CK(cuda_copy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
     qsa_write_index(ix, d_rows + size_t(r) * row, one, 1, p, nullptr, 0);
     if (r + 1 == counts[c]) {
       groups_at[c] = dsa_bytes(one.groups, gbytes);
@@ -442,7 +442,7 @@ static void dsa_tree_scores(int D, int Q, int prec) {
     const int depth = tree.depth[r];
     deepest = std::max(deepest, depth);
     IndexCache lc = dsa_cache(positions, kRing, D, prec);
-    CK(cudaMemcpy(lc.groups, tc.groups, size_t(kBase) * D * dsa_key_bytes(prec), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(lc.groups, tc.groups, size_t(kBase) * D * dsa_key_bytes(prec), cudaMemcpyDeviceToDevice));
     Vec path_rows(size_t(depth + 1) * (Q + 1) * D), path_w(size_t(depth + 1) * ldw);
     for (int d = 0; d <= depth; ++d) {
       std::copy_n(&rows[size_t(tree.path[r][d]) * (Q + 1) * D], (Q + 1) * D, &path_rows[size_t(d) * (Q + 1) * D]);
@@ -467,7 +467,7 @@ static void dsa_tree_scores(int D, int Q, int prec) {
   for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_tree, d_w, tproj, p, tscores}) CK(cudaFree(ptr));
 }
 
-// DSA's index (ABI 142's index_mode DSA): the query input's LayerNorm, the key write and the scores (above), at
+// DSA's index (index_mode DSA): the query input's LayerNorm, the key write and the scores (above), at
 // NemoChonk's indexer widths (4 and 8 heads of 128) and others of every lane layout (96: not contiguous, 32 and 256).
 void test_dsa_index() {
   std::printf("dsa_index\n");
@@ -623,7 +623,7 @@ void test_dsa_select() {
             break;
         }
       }
-      CK(cudaMemcpy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
       const std::vector<int> got = run_select(scratch, nullptr);
       bool ok = got == dsa_want(scores, c.rows, stride, position, c.keep);
       ok = ok && run_select(scratch, &Lp) == got;
@@ -806,7 +806,7 @@ struct DsaLayer {
   // A cache holding the prefix's keys.
   IndexCache cache() const {
     IndexCache c = dsa_cache(cap, kRing, kDim, kIndexFp16);
-    CK(cudaMemcpy(c.groups, prefix.groups, size_t(base) * kDim * 2, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(c.groups, prefix.groups, size_t(base) * kDim * 2, cudaMemcpyDeviceToDevice));
     return c;
   }
   SparseIndex index() const {
@@ -895,7 +895,7 @@ static void dsa_attention_rows(int nh, int Q, int keep, int base, int rows, bool
   float* again = dev<float>(size_t(rows) * L.row());
   if (!prefill_tc) {
     IndexCache one = L.cache();
-    CK(cudaMemcpy(one.groups, c.groups, size_t(positions) * D * 2, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(one.groups, c.groups, size_t(positions) * D * 2, cudaMemcpyDeviceToDevice));
     for (int r = 0; r < rows; ++r)
       dsa_run(L, one, kv, r, 1, false, nullptr, again + r * L.row(), scores, stride, selected);
     dsa_free(one);
@@ -1061,7 +1061,7 @@ void test_dsa_context() {
     }
     DevParams h{};
     h.position = c.position, h.start = c.start, h.noop = c.noop;
-    CK(cudaMemcpy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
+    CK(cuda_copy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
     params_at(p, at, -1, 0, c.sel, c.skip_if_noop);
     ix.key = d_keys;
     index_keys(ix, nullptr, cache[0], R, at, 0);
@@ -1069,7 +1069,7 @@ void test_dsa_context() {
     for (int r = std::max(0, -c.first); r < R; ++r) {
       DevParams own{};
       own.position = c.first + r;
-      CK(cudaMemcpy(at, &own, sizeof(own), cudaMemcpyHostToDevice));
+      CK(cuda_copy(at, &own, sizeof(own), cudaMemcpyHostToDevice));
       ix.key = d_keys + size_t(r) * ld;
       index_keys(ix, nullptr, cache[1], 1, at, 0);
       CK(cudaDeviceSynchronize());

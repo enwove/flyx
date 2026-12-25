@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's FFNs (ABI 142 FLYX_ACT_F32, router bias on the logits, squared ReLU, latent experts) against
+// NemoChonk's FFNs (FLYX_ACT_F32, router bias on the logits, squared ReLU, latent experts) against
 // ops/linear/ref.h, ops/norm/ref.h, ops/activation/ref.h and ops/moe/ref.h.
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,7 @@
 
 #include "tests/backends/cuda/op_test.cuh"
 
+#include "backends/cuda/blocks.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/regions/paged_gather.h"
@@ -39,7 +40,7 @@ std::vector<float> randf(size_t n, double scale) { return as_f32(randv(n, scale)
 
 float* up_f(const std::vector<float>& v) {
   float* p = dev<float>(v.size());
-  CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
   return p;
 }
 
@@ -60,8 +61,8 @@ void expect_bits(const std::string& what, const Vec& a, const Vec& b) {
 
 void expect_device_bits(const std::string& what, const float* got, const float* want, size_t count) {
   std::vector<uint32_t> a(count), b(count);
-  CK(cudaMemcpy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
   const auto mismatch = std::mismatch(a.begin(), a.end(), b.begin());
   if (mismatch.first == a.end()) {
     std::printf("  ok   %-48s bit-identical\n", what.c_str());
@@ -72,12 +73,13 @@ void expect_device_bits(const std::string& what, const float* got, const float* 
   }
 }
 
-// What gemm() runs on a FLYX_ACT_F32 weight (regions/linear.cpp, Lin::f32_inputs; cuda_op_test links no regions, so
-// its branch is spelled out here): linear_f32 in rounds and passes of up to FLYX_MAX_ROWS rows, linear_f32_pass in
-// longer passes, both on the float32 rows as they are.
+// gemm() (regions/linear.cpp) on a FLYX_ACT_F32 weight (Lin::f32_inputs) of w's values: linear_f32 in rounds and in
+// passes of up to 16 rows, linear_f32_pass in longer passes, both on the float32 rows as they are.
 void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int rows) {
-  if (rows <= FLYX_MAX_ROWS) linear_f32(x, K, w, N, K, y, N, rows, false, 0);
-  else linear_f32_pass(x, K, w, N, K, y, N, rows, false, 0);
+  Lin lin;
+  lin.round = w;
+  lin.f32_inputs = true;
+  region_gemm(x, K, lin, N, K, y, N, rows, false, TL);
 }
 
 }  // namespace
@@ -171,7 +173,7 @@ void test_linear_f32_act() {
   cudaFree(row);
 }
 
-// moe_route with bias_on_logits (ABI 142's router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus
+// moe_route with bias_on_logits (router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus
 // the bias, the weights the gated scores', against ops::moe_route(..., bias_on_logits) on the float32 values the
 // device reads: Flash's routing (512 experts, top 10, sigmoid gating, p / sum p with no epsilon, times the scale) and
 // the tiny model's (24, top 6), and softmax gating (which open refuses beside it: the launcher's instances alone).
@@ -197,7 +199,7 @@ void test_moe_route_logit_bias() {
     };
     Vec logits = as_float(randv(size_t(R) * E, 1.5));
     Vec bias = as_float(randv(size_t(E), 1.0));  // of the logits' scale: it moves the selection
-    // Row 0: two experts in warps apart whose keys tie exactly (3.75 + 1 = 4.25 + 0.5), the lower ranked first.
+    // Row 0: two experts in warps apart whose keys tie exactly (9.75 + 1 = 10.25 + 0.5), the lower ranked first.
     const int ea = 3, eb = E > 64 ? 70 : E - 2;
     bias[size_t(ea)] = 1.0, bias[size_t(eb)] = 0.5;
     logits[size_t(ea)] = 9.75, logits[size_t(eb)] = 10.25;
@@ -303,7 +305,7 @@ void test_moe_route_logit_bias() {
   }
 }
 
-// ---- the squared ReLU (ABI 142's FLYX_MOE_RELU2): an MLP's and the experts' ----
+// ---- the squared ReLU (FLYX_MOE_RELU2): an MLP's and the experts' ----
 
 namespace {
 
@@ -382,7 +384,7 @@ Vec ggml_values(int dtype, const std::vector<uint8_t>& raw, size_t n, size_t fro
 
 int* up_i(const std::vector<int>& v) {
   int* p = dev<int>(v.size());
-  CK(cudaMemcpy(p, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
   return p;
 }
 
@@ -510,12 +512,14 @@ void test_relu2() {
     fresh();
     swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     gemm(act, I, bw, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(src, I, I, rows, TL, false, also, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y2, N, rows, false, TL);
     same("swiglu_split RELU2, bf16 GEMM = relu2, GEMM");
     expect_device_bits("swiglu_split RELU2's also = relu2's" + tag, also, act, size_t(rows) * I);
     fresh();
     gemm_fp4(act, I, fq, fs, frs, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_fp4_presplit(fq, fs, frs, N, I, y2, N, rows, false, TL);
     same("swiglu_split RELU2, NVFP4 GEMM = relu2, GEMM");
@@ -523,6 +527,7 @@ void test_relu2() {
     blocks_stage(act, I, I, rows, TL, true);
     const Q8Rows staged = q8_rows(rows, I);
     gemm_blocks_staged(qw, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, true);
     swiglu_split(src, I, I, rows, TL, true, also, {}, FLYX_MOE_RELU2, false, kLimit);
     expect_true("swiglu_split RELU2 in 8 bits: blocks_stage's rows" + tag, q8_rows(rows, I) == staged);
     gemm_blocks_staged(qw, I, y2, N, rows, false, TL);
@@ -536,7 +541,7 @@ void test_relu2() {
     const std::string tag = " (" + std::to_string(rows) + " rows)";
     const size_t n = size_t(rows) * I;
     float *off = poisoned(n + 1), *off_out = poisoned(n + 1);
-    CK(cudaMemcpy(off + 1, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(off + 1, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
     swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     swiglu(off + 1, I, I, off_out + 1, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
     expect_device_bits("swiglu RELU2 off 16 bytes = aligned" + tag, off_out + 1, act, n);
@@ -545,12 +550,13 @@ void test_relu2() {
     expect_device_bits("swiglu RELU2 without a limit off 16 bytes = aligned" + tag, off_out + 1, act, n);
     swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y1, N, rows, false, TL);
+    poison_staged(rows, I, false);
     swiglu_split(off + 1, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     gemm_presplit(bw, N, I, y2, N, rows, false, TL);
     expect_device_bits("swiglu_split RELU2 off 16 bytes, bf16 GEMM = aligned" + tag, y2, y1, size_t(rows) * N);
     swiglu_split(src, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     const Q8Rows staged = q8_rows(rows, I);
-    CK(cudaMemset(TL.scratch->q8, 0x55, n));
+    poison_staged(rows, I, true);
     swiglu_split(off + 1, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
     expect_true("swiglu_split RELU2 in 8 bits off 16 bytes = aligned" + tag, q8_rows(rows, I) == staged);
     free_all({off, off_out});
@@ -558,13 +564,12 @@ void test_relu2() {
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
 
-// The squared-ReLU MLP (regions/layers.cpp relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's widths (3,072
-// wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits, its region spelled out (cuda_op_test links no
-// regions: linear.cpp's gemm on one matrix of blocks is gemm_blocks, its gemm_presplit gemm_blocks_staged_runs).  F:
-// fusion=0's rmsnorm, gemm, relu2, gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit
-// give the same bits, in 1, 4, 16, 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage
-// on the GPU's input to it rounded as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's
-// values about the limit and past it.  R: a row alone the bits it has among 16, either way.
+// The squared-ReLU MLP (regions/layers.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
+// widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
+// gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
+// 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage on the GPU's input to it rounded
+// as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's values about the limit and past
+// it.  R: a row alone the bits it has among 16, either way.
 void test_mlp_relu2() {
   std::printf("mlp_relu2\n");
   constexpr int H = 3072, I = 4096, kRows = 300;
@@ -590,20 +595,22 @@ void test_mlp_relu2() {
   float* pa = poisoned(size_t(kRows) * I);
   float* pb = poisoned(size_t(kRows) * I);
   float* act = poisoned(size_t(kRows) * I);
-  auto unfused = [&](const float* x0, int rows, float* xo, float* proj) {
-    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    rmsnorm(xo, H, dwn, 0.f, kEps, h, H, rows, H, 0);
-    gemm_blocks(h, H, w_up, H, proj, I, rows, false, TL);
-    swiglu(proj, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
-    gemm_blocks(act, I, w_dn, I, xo, H, rows, true, TL);
+  MlpBlock mlp;
+  mlp.hidden = H;
+  mlp.inter = I;
+  mlp.norm = Norm{dwn, 0.f, kEps};
+  mlp.w_gu.blk = {w_up};
+  mlp.w_down.blk = {w_dn};
+  mlp.act = FLYX_MOE_RELU2;
+  mlp.act_limit = kLimit;
+  // x0's rows into xo, the MLP on them (its up projection into proj, the norm's rows into h and relu2's into act where
+  // fusion=0 writes them)
+  auto run = [&](bool fused, const float* x0, int rows, float* xo, float* proj) {
+    CK(cuda_copy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    region_mlp_body(xo, mlp, rows, h, proj, I, act, I, TL, fused);
   };
-  auto fused = [&](const float* x0, int rows, float* xo, float* proj) {
-    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    rmsnorm_split(xo, H, dwn, 0.f, kEps, rows, H, TL, true);
-    gemm_blocks_staged_runs(&w_up, 1, H, proj, I, rows, false, TL);
-    swiglu_split(proj, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
-    gemm_blocks_staged_runs(&w_dn, 1, I, xo, H, rows, true, TL);
-  };
+  auto unfused = [&](const float* x0, int rows, float* xo, float* proj) { run(false, x0, rows, xo, proj); };
+  auto fused = [&](const float* x0, int rows, float* xo, float* proj) { run(true, x0, rows, xo, proj); };
   for (const int rows : {1, 4, 16, 17, kRows}) {
     const std::string tag = " rows " + std::to_string(rows);
     for (float* p : {xa, xb, h, pa, pb, act}) poison(p, size_t(kRows) * (p == xa || p == xb || p == h ? H : I));
@@ -693,7 +700,7 @@ void with_gains(ExpertSet& s) {
   s.gains.resize(size_t(s.E));
   for (int e = 0; e < s.E; ++e) s.gains[size_t(e)] = float(std::exp2(g[size_t(e)]));
   float* d = dev<float>(size_t(s.E));
-  CK(cudaMemcpy(d, s.gains.data(), s.gains.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, s.gains.data(), s.gains.size() * sizeof(float), cudaMemcpyHostToDevice));
   s.w.rs = d;
 }
 // The same matrix in mapped host memory, which the GEMMs read over the bus.
@@ -794,7 +801,7 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
     mapped.push_back(static_cast<const uint8_t*>(d));
     if (g < dev_groups) {
       uint8_t* v = dev<uint8_t>(pg.bytes);
-      CK(cudaMemcpy(v, h, pg.bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(v, h, pg.bytes, cudaMemcpyHostToDevice));
       pg.vram.push_back(v);
       pg.base_of.push_back(v);
     } else {
@@ -803,8 +810,8 @@ PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int 
   }
   pg.bases = dev<const uint8_t*>(size_t(pg.groups));
   pg.hosts = dev<const uint8_t*>(size_t(pg.groups));
-  CK(cudaMemcpy(pg.bases, pg.base_of.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(pg.hosts, mapped.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cuda_copy(pg.bases, pg.base_of.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cuda_copy(pg.hosts, mapped.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
   return pg;
 }
 void free_paged(const PagedExperts& pg) {
@@ -880,11 +887,11 @@ Q8Rows moe_q8_planes(const MoeScratch& sc, int rows, int K, bool mins) {
   Q8Rows r;
   r.q.resize(size_t(rows) * K);
   r.d.resize(size_t(rows) * K / 32);
-  CK(cudaMemcpy(r.q.data(), sc.q8_a, r.q.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(r.d.data(), sc.q8_d, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.q.data(), sc.q8_a, r.q.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.d.data(), sc.q8_d, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
   if (mins) {
     r.sums.resize(size_t(rows) * K / 16);
-    CK(cudaMemcpy(r.sums.data(), sc.q8_s, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(r.sums.data(), sc.q8_s, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
   }
   return r;
 }
@@ -1080,9 +1087,6 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
                 res[size_t(rows)].y);
   }
   q8out_limit_case(wu, d_x, d_eidx, raw, msc, tag);
-  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
-                moe_gate_up(d_x, H, wu.w, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
-              }));
 
   {  // mapped: the whole matrices in mapped host memory
     const ExpertMat mu = mapped_of(wu), md = mapped_of(wd);
@@ -1159,7 +1163,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), dev_experts, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     PassGatherLayer l;
     l.layer.gate = wu.w;
     l.layer.down = wd.w;
@@ -1210,11 +1214,11 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         int count = -1;
         std::vector<int> order(static_cast<size_t>(E)), gids(static_cast<size_t>(M));
         const uint8_t* at = r.ring;
-        CK(cudaMemcpy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
         at += checkpoint_align(sizeof(int));
-        CK(cudaMemcpy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
         at += checkpoint_align(order.size() * sizeof(int));
-        CK(cudaMemcpy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
         bool plan = count == int(cold.size());
         for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
         for (int q = 0; plan && q < M; ++q) {
@@ -1246,7 +1250,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     int* d_ids = dev<int>(size_t(E));
     int* d_slot = dev<int>(size_t(E));
     uint8_t* gathered = dev<uint8_t>(gather_bytes(pg, E));
@@ -1301,7 +1305,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
-    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
     PagedGatherLayer l;
     l.gate = wu.w;
     l.down = wd.w;
@@ -1462,8 +1466,8 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   // out's rows r0 .. r0 + rows before a pass: base's where it adds to them, else poison
   auto prime = [&](float* out, bool accumulate, int r0, int rows) {
     if (accumulate)
-      CK(cudaMemcpy(out + size_t(r0) * H, d_base + size_t(r0) * H, size_t(rows) * H * sizeof(float),
-                    cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(out + size_t(r0) * H, d_base + size_t(r0) * H, size_t(rows) * H * sizeof(float),
+                   cudaMemcpyDeviceToDevice));
     else
       poison(out + size_t(r0) * H, size_t(rows) * H);
   };
@@ -1491,7 +1495,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
   std::vector<uint8_t> resident_flags(size_t(E), 0);
   std::fill_n(resident_flags.begin(), kDevGroups * G, uint8_t(1));
   uint8_t* d_res = dev<uint8_t>(size_t(E));
-  CK(cudaMemcpy(d_res, resident_flags.data(), size_t(E), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_res, resident_flags.data(), size_t(E), cudaMemcpyHostToDevice));
   auto layer_of = [&](int layer) {
     PassGatherLayer l;
     l.layer.gate = wu[layer].w;
@@ -1603,7 +1607,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
       std::vector<int> few(pairs);
       for (size_t p = 0; p < pairs; ++p) few[p] = int(p % size_t(kDevGroups * G));
       few[pairs / 2] = kDevGroups * G;
-      CK(cudaMemcpy(d_eidx, few.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, few.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       const Vec want_few = resident(0, fuse, false, 0, kRows);
       holds = {};
       prime(y, false, 0, kRows);
@@ -1629,7 +1633,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
       // no pair off the device: no wave where the host read the count, one of each projection where it did not
       std::vector<int> none(pairs);
       for (size_t p = 0; p < pairs; ++p) none[p] = int((p * 5) % size_t(kDevGroups * G));
-      CK(cudaMemcpy(d_eidx, none.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, none.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       const Vec want_none = resident(0, fuse, false, 0, kRows);
       holds = {};
       prime(y, false, 0, kRows);
@@ -1666,7 +1670,7 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
                         " (" + std::to_string(nodes) + " nodes)",
                     logic && g && nodes == 0);
       }
-      CK(cudaMemcpy(d_eidx, eidx.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_eidx, eidx.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
       holds = {};
       CK(cudaFree(r.ring));
     }
@@ -1754,17 +1758,14 @@ void relu2_bf16_experts_case(int H, int I) {
     expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
     expect_bits("RELU2 experts' output" + rt, res[size_t(rows)].y, slice(res[16].y, 0, size_t(rows) * H));
   }
-  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
-                moe_gate_up(d_x, H, w_up, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
-              }));
   free_all({d_x, d_ew, d_eidx, raw, av, y, w_up.w, w_dn.w});
   free_scratch(msc);
 }
 
 }  // namespace
 
-// RELU2 experts (ABI 142's gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes
-// for them, spelled out (cuda_op_test links no regions): the raw up GEMM (fuse_act false, N = I), relu2 after it
+// RELU2 experts (gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes for them, in
+// the launchers it calls (moe_layer runs on a whole Pass): the raw up GEMM (fuse_act false, N = I), relu2 after it
 // (moe_act_rows), the down GEMM and its weighted sum; NemoChonk's widths (the latent's 768 and the hidden's 3,072) on
 // MXFP4 up and down, Q2_K up with MXFP4 down, and Q8_0, all in 8 bits.  Against float64 (up and output 5e-5 on the
 // 8-bit rows the GEMMs take, relu2 1e-6 of each value; up's values about the limit and past it) in 16 and 40 rows;
@@ -1804,7 +1805,7 @@ void test_pass_gather() {
 
 namespace {
 
-// A latent MoE layer of one shape (moe_layer's latent path, ABI 142's NemoChonk): its widths, routing and MLP.
+// A latent MoE layer of one shape (moe_layer's latent path, NemoChonk's): its widths, routing and MLP.
 struct LatentCase {
   int H, E, K, Lt, F, I;  // hidden; experts and top_k; the latent; an expert's inter; the MLP's inter
   bool on_logits;          // the router's bias on its logits (Flash's), else on its gated scores
@@ -1905,7 +1906,7 @@ void latent_case(const LatentCase& c) {
   std::vector<uint8_t> resident(size_t(E), 0);
   std::fill_n(resident.begin(), dev_groups * G, uint8_t(1));
   uint8_t* d_res = dev<uint8_t>(size_t(E));
-  CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
   constexpr int kGatherRows = 4;
   int* g_ids = dev<int>(std::max(pairs, size_t(E)));
   int* g_slot = dev<int>(std::max(pairs, size_t(E)));
@@ -1960,9 +1961,18 @@ void latent_case(const LatentCase& c) {
       moe_bank_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, {BankRange{}, false},
                     nullptr, false, &dn_gt);
   };
-  // moe_layer's latent path on rows r0 .. r0 + R of x, spelled out (cuda_op_test links no regions: gemm on one matrix
-  // of blocks is gemm_blocks, its gemm_presplit gemm_blocks_staged_runs, the FLYX_ACT_F32 router's gemm
-  // act_f32_linear): x's rows after it, its stages into st where given
+  // The MLP beside the experts (regions/layers.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
+  MlpBlock mlp_block;
+  mlp_block.hidden = H;
+  mlp_block.inter = I;
+  mlp_block.body_only = c.bodies;
+  if (!c.bodies) mlp_block.norm = Norm{d_wm, 0.f, kEps};
+  mlp_block.w_gu.blk = {mup.w};
+  mlp_block.w_down.blk = {mdown.w};
+  mlp_block.act = FLYX_MOE_RELU2;
+  mlp_block.act_limit = kLimit;
+  // moe_layer's latent path on rows r0 .. r0 + R of x, in the launchers it calls (moe_layer runs on a whole Pass: a
+  // bound model and a sequence's rows) and the MLP's region: x's rows after it, its stages into st where given
   auto layer = [&](int R, int r0, const LatentRun& run, LatentStages* st) {
     const int M = R * K;
     for (float* p : {xo, h, post, mh}) poison(p, size_t(kRows) * H);
@@ -1971,33 +1981,17 @@ void latent_case(const LatentCase& c) {
     for (float* p : {raw, av}) poison(p, pairs * F);
     poison(logits, size_t(kRows) * E);
     poison(w, pairs);
-    CK(cudaMemcpy(xo, d_x + size_t(r0) * H, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(xo, d_x + size_t(r0) * H, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
     const bool fused = run.fused;
-    // the MLP beside the experts (relu2_body): normed rows into post_raw first, or a body's x = mlp(x) after
-    // latent_down; fused, the staged rows where it stages them (a body's down: can_stage_lin's rounds)
-    auto mlp = [&](float* out, bool body) {
-      if (body) {
-        gemm_blocks(xo, H, mup.w, H, proj, I, R, false, TL);
-      } else if (fused) {
-        rmsnorm_split(xo, H, d_wm, 0.f, kEps, R, H, TL, true);
-        gemm_blocks_staged_runs(&mup.w, 1, H, proj, I, R, false, TL);
-      } else {
-        rmsnorm(xo, H, d_wm, 0.f, kEps, mh, H, R, H, 0);
-        gemm_blocks(mh, H, mup.w, H, proj, I, R, false, TL);
-      }
-      if (fused && I % 64 == 0 && (!body || R <= FLYX_MAX_ROWS)) {
-        swiglu_split(proj, I, I, R, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
-        gemm_blocks_staged_runs(&mdown.w, 1, I, out, H, R, false, TL);
-      } else {
-        swiglu(proj, I, I, mact, I, R, 0, FLYX_MOE_RELU2, false, kLimit);
-        gemm_blocks(mact, I, mdown.w, I, out, H, R, false, TL);
-      }
+    // the MLP: normed rows into post_raw first (its branch), or a body's x = mlp(x) after latent_down
+    auto mlp = [&](float* branch) {
+      region_mlp_body(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
       if (st) {
-        st->mlp = down(out, size_t(R) * H);
+        st->mlp = down(branch ? branch : xo, size_t(R) * H);
         st->mlp_act = down(mact, size_t(R) * I);
       }
     };
-    if (!c.bodies) mlp(post, false);
+    if (!c.bodies) mlp(post);
     if (!c.bodies && !c.from_side) rmsnorm(xo, H, d_wn, 0.f, kEps, h, H, R, H, 0);
     const float* r_rows = c.from_side ? d_side + size_t(r0) * H : c.bodies ? xo : h;
     if (st) st->r_in = down(r_rows, size_t(R) * H);
@@ -2017,7 +2011,7 @@ void latent_case(const LatentCase& c) {
     }
     gemm_blocks(r_rows, H, ldown.w, H, lin, Lt, R, false, TL);  // latent_down
     if (st) st->lin = down(lin, size_t(R) * Lt);
-    if (c.bodies) mlp(xo, true);
+    if (c.bodies) mlp(nullptr);
     experts(R, run);
     if (st) {
       st->up = down(raw, size_t(M) * F);
@@ -2196,22 +2190,22 @@ void latent_case(const LatentCase& c) {
 
 }  // namespace
 
-// A latent MoE layer (ABI 142's latent experts, NemoChonk's: moe_layer's latent path) spelled out in its launchers
-// (cuda_op_test links no regions): the router (FLYX_ACT_F32, sigmoid gating, the bias on the scores or the logits) and
-// latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts latent wide (MXFP4 up and down,
-// in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU MLP (Q8_0): both bodies (an HC
-// layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into post_raw, latent_up onto it,
-// add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over 3,072; the experts' F cut to 256
-// and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6 latent 96, over 256), each both
-// ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8 RELU2 into a round's down GEMM) =
-// fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64 (fusion=0's stages, each on the
-// device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5, the routing on the device's
-// logits (the same experts, weights 1e-5), latent_down, up, the experts' sum, the MLP and the output 5e-5, relu2 1e-6
-// of each value, latent_norm 1e-5; up's values about the limit and past it.  R: a row alone the bits it has among 16.
-// add_rows' sum x + (mlp + routed) rounded once.  The tables (no per-expert addresses baked on the host): the grouped
-// dp4a GEMMs take every round and moe_grouped_blocks_takes (MXFP4 too) every pass; paged groups (Experts::paged: half
-// in device memory, half read in place from mapped host memory) through them, rounds of 1, 4 and 16 and the pass of 64,
-// and gathered rounds (Experts::gathered) of 1 and 4 rows, the resident experts' bits.
+// A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) in the launchers moe_layer calls
+// (it runs on a whole Pass) and the MLP's region (mlp_body): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
+// scores or the logits) and latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts
+// latent wide (MXFP4 up and down, in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU
+// MLP (Q8_0): both bodies (an HC layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into
+// post_raw, latent_up onto it, add_rows: x + (mlp + routed)).  NemoChonk's routing (E 512, top 10, latent 768 over
+// 3,072; the experts' F cut to 256 and the MLP's to 1,024) and the tiny fixture's (E 16 top 4 latent 64, E 24 top 6
+// latent 96, over 256), each both ways.  F: fused (moe_route_pass, rmsnorm_split and the staged GEMMs, swiglu_moe_q8
+// RELU2 into a round's down GEMM) = fusion=0, rounds of 1, 4 and 16 rows and passes of 17 and 64.  Against float64
+// (fusion=0's stages, each on the device's input to it rounded as its GEMM takes it): the norm 1e-5, the logits 2e-5,
+// the routing on the device's logits (the same experts, weights 1e-5), latent_down, up, the experts' sum, the MLP and
+// the output 5e-5, relu2 1e-6 of each value, latent_norm 1e-5; up's values about the limit and past it.  R: a row alone
+// the bits it has among 16. add_rows' sum x + (mlp + routed) rounded once.  The tables (no per-expert addresses baked
+// on the host): the grouped dp4a GEMMs take every round and moe_grouped_blocks_takes (MXFP4 too) every pass; paged
+// groups (Experts::paged: half in device memory, half read in place from mapped host memory) through them, rounds of 1,
+// 4 and 16 and the pass of 64, and gathered rounds (Experts::gathered) of 1 and 4 rows, the resident experts' bits.
 void test_moe_latent() {
   std::printf("moe_latent\n");
   // NemoChonk's: Flash's bias on the logits beside HC bodies on side rows, and the other way about

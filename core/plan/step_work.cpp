@@ -169,7 +169,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
         }
-        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // ABI 142: the lightning indexer's weights and work
+        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // the lightning indexer's weights and work
           cur->dense_weight_bytes += weight_entry_bytes(d, a.index_q) + weight_entry_bytes(d, a.index_k) +
                                      weight_entry_bytes(d, a.index_w) + weight_entry_bytes(d, a.index_q_in.w) +
                                      weight_entry_bytes(d, a.index_q_in.b) + weight_entry_bytes(d, a.index_k_out.w) +
@@ -207,7 +207,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_GDN: {
         cur = &start_visit(bi);
         const auto& g = blk.gdn;
-        // q, k and v projected apart (qkv -1, ABI 142) or together
+        // q, k and v projected apart (qkv -1) or together
         const double qkv = g.qkv >= 0 ? weight_entry_bytes(d, g.qkv)
                                       : weight_entry_bytes(d, g.q) + weight_entry_bytes(d, g.k) +
                                             weight_entry_bytes(d, g.v);
@@ -216,13 +216,13 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
                          weight_entry_bytes(d, g.norm.w) + weight_entry_bytes(d, g.out_norm.w);
         // the conv's channels, nk dk + u (nk dk + nv dv) at u delta steps a token (the gated delta product's)
         const double c = double(flyx_gdn_channels(&g));
-        cur->gdn_updates = std::max(g.updates, 1);
+        const int updates = std::max(g.updates, 1);
         cur->dense_weight_bytes += w;
         cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
         // The fused round takes one update a token, the norm before the gate and one norm weight for every head. Any
         // other block is counted with its convolution, gates, recurrence and gated norm launched apart, as a gated
         // delta product's rounds of more than a few rows are; its smaller rounds launch fewer.
-        const bool split_round = cur->gdn_updates > 1 || g.gate_first || g.out_norm_heads;
+        const bool split_round = updates > 1 || g.gate_first || g.out_norm_heads;
         cur->dense_launches += split_round ? 7 : 4;
         break;
       }
@@ -233,7 +233,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
                          weight_entry_bytes(d, f.norm.w) +
                          (f.has_post_norm ? weight_entry_bytes(d, f.post_norm.w) : 0.0);
         cur->dense_weight_bytes += w;
-        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1, ABI 142)
+        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1)
         cur->dense_flops_per_row += 2.0 * (f.gate >= 0 ? 3.0 : 2.0) * double(f.hidden) * double(f.inter);
         cur->dense_launches += 3;
         break;
@@ -252,7 +252,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         const double router_w = weight_entry_bytes(d, f.router) + weight_entry_bytes(d, f.norm.w);
         const int ne = std::max(f.n_experts, 1);
         const int tk = std::max(f.top_k, 1);
-        // ABI 142's latent experts read and write their latent width, and are RELU2's: up and down, two products a route
+        // latent experts read and write their latent width, and are RELU2's: up and down, two products a route
         const double expert_width = f.latent > 0 ? double(f.latent) : double(f.hidden);
         const double expert_mats = f.latent > 0 ? 2.0 : 3.0;
         cur->has_moe = true;
@@ -260,7 +260,6 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->moe_inter = f.inter;
         cur->moe_n_experts = ne;
         cur->moe_top_k = tk;
-        cur->moe_latent = std::max(f.latent, 0);
         cur->moe_total_weight_bytes = all_exp;
         cur->moe_one_expert_bytes = all_exp / double(ne);
         cur->moe_flops_per_route = 2.0 * expert_mats * expert_width * double(f.inter);

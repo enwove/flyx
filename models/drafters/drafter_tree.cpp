@@ -81,14 +81,10 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
   return {};
 }
 
-bool mtp_experts_apart(const flyx_model_desc& d, int moe) {
-  if (moe < 0 || moe >= d.n_blocks || d.blocks[moe].kind != FLYX_BLOCK_MOE) return false;
-  const flyx_moe_block& e = d.blocks[moe].moe;
-  if (e.n_experts <= 0 || e.top_k <= 0) return false;
-  const auto mxfp4_bank = [&d](int w) {
-    if (w < 0 || w >= d.n_weights) return false;
-    const flyx_weight& x = d.weights[w];
-    return x.t && x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
+bool mtp_experts_apart(std::span<const flyx_weight> weights, const flyx_moe_block& e) {
+  const auto mxfp4_bank = [&weights](int w) {
+    const flyx_weight& x = weights[size_t(w)];
+    return x.t->ndim == 3 && x.t->dtype == FLYX_DT_GGML_MXFP4 && !x.scale && !x.scale2;
   };
   return mxfp4_bank(e.down) &&
          (e.gate_up >= 0 ? mxfp4_bank(e.gate_up) : mxfp4_bank(e.gate) && (e.up < 0 || mxfp4_bank(e.up)));
@@ -96,8 +92,7 @@ bool mtp_experts_apart(const flyx_model_desc& d, int moe) {
 
 bool mtp_routed_experts(const flyx_model_desc& d, int b) {
   if (!mtp_weight_parts_refusal(d, b).empty() || !d.blocks[b].mtp.expert_layer) return false;
-  const flyx_block& f = d.blocks[d.blocks[b].mtp.mlp];
-  return f.kind == FLYX_BLOCK_MOE && f.moe.n_experts > 0 && f.moe.top_k > 0;
+  return d.blocks[d.blocks[b].mtp.mlp].kind == FLYX_BLOCK_MOE;
 }
 
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
@@ -119,7 +114,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                  sum({a.q, a.k, a.v, a.o, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks});
     if (a.has_post_norm) b += norm(a.post_norm);
     if (a.has_indexer) b += sum({a.index_q, a.index_k}) + norm(a.index_q_norm) + norm(a.index_k_norm);
-    // DSA (ABI 142): the head weights' projection and the LayerNorms of the query input and the key.
+    // DSA: the head weights' projection and the LayerNorms of the query input and the key.
     if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA)
       b += bytes(a.index_w) + layer_norm(a.index_q_in) + layer_norm(a.index_k_out);
     return b;
@@ -202,7 +197,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       c.header_block = c.block = b;
       c.blocks = {m.attn, b};
       c.bytes = norm(m.norm_emb) + norm(m.norm_hidden) + norm(m.norm) + bytes(m.fc) + attn_bytes(a);
-      // The side read's norm (ABI 142: the rows the draft's MoE routes from), a weight of the MTP block, which the
+      // The side read's norm (the rows the draft's MoE routes from), a weight of the MTP block, which the
       // backends pack with this part (drafter_part_blocks).
       if (m.has_side) c.bytes += norm(m.side_norm);
       if (m.has_hc) {
@@ -254,10 +249,10 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         if (f.has_expert_scale) l.bytes += bytes(f.expert_scale);
         if (f.has_post_norm) l.bytes += norm(f.post_norm);
         if (f.has_out_norm) l.bytes += norm(f.out_norm) + bytes(f.out_scale);
-        // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
+        // Latent experts: the projections to and from the latent width and the routed sum's norm.
         if (f.latent > 0) l.bytes += sum({f.latent_down, f.latent_up}) + norm(f.latent_norm);
         // The MLP beside the experts (has_mlp), which the MoE runs on the same rows: a block of this part.
-        if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+        if (f.has_mlp) {
           l.blocks.push_back(f.mlp);
           l.bytes += mlp_bytes(d.blocks[f.mlp].mlp);
         }

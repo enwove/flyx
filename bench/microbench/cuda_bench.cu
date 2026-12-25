@@ -84,6 +84,8 @@
 //   cuda_bench stream      reading memory: GB/s against the bytes an SM has on their way (in registers, in a
 //                          cp.async ring), all SMs reading or 60% of them
 //   cuda_bench graphs [K]  what an instantiated graph takes of the device's memory, by the nodes it holds (graphs.cu)
+//   cuda_bench expert_cache  the decode expert cache: a layer's plan in a graph of 28 layers, and its copies' rate
+//                          by their count and blocks against the copy engine's (expert_cache.cu)
 //   cuda_bench paging KIND STEP [PIECE [FILL_TO]]  where the driver stops keeping allocations of a size on the GPU
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
 //   cuda_bench granules [RANGE]  mapping, making accessible and unmapping RANGE MiB of device memory, by the size of
@@ -5370,6 +5372,7 @@ int main(int argc, char** argv) {
   else if (what == "host_read") bench_host_read();
   else if (what == "stream") bench_stream();
   else if (what == "graphs") bench_graphs(argc, argv);
+  else if (what == "expert_cache") bench_expert_cache();
   else if (what == "mt") bench_mt(argc, argv);
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
@@ -5377,7 +5380,7 @@ int main(int argc, char** argv) {
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
                 "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|seqs|round|moe|moepf|"
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|passbands|decode_once|stack|group|mma|"
-                "host_read|stream|graphs|paging|"
+                "host_read|stream|graphs|expert_cache|paging|"
                 "sample|"
                 "mt|qsa|planes|planes4|granules\n");
     return 2;

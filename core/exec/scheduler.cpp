@@ -569,9 +569,10 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
   if (!prewarm) job->grammar_warmup_ = warm();
   job->queued_at_ = os::now_ms();
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    // A request the server cannot take now (503): the log says why, as the client's error does.
+    std::unique_lock<std::mutex> lock(mu_);
+    // A request the server cannot take now (503): the log says why, as the client's error does, written outside mu_.
     const auto unavailable = [&](std::string why) {
+      lock.unlock();
       log::warn("flyx: %s refused: %s", job->in_.label.c_str(), why.c_str());
       *err = std::move(why);
       *status = 503;
@@ -712,8 +713,11 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   auto refuse = [&](size_t at, const std::shared_ptr<Job>& job, const std::string& reason, bool cancelled,
                     double waited_ms) {
     queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
-    if (!cancelled)
+    if (!cancelled) {
+      lock.unlock();  // the log written outside mu_, which submit and the rounds wait on
       log::warn("flyx: %s refused after %.0f ms in the queue: %s", job->in_.label.c_str(), waited_ms, reason.c_str());
+      lock.lock();
+    }
     RequestRecord rec;
     rec.label = job->in_.label;
     rec.response_id = job->in_.response_id;

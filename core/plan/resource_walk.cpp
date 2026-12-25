@@ -386,9 +386,11 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     host_last_use[size_t(key.first)] = std::max(host_last_use[size_t(key.first)], uses.back().step);
     if (how == Keep::resident) return;
     if (how == Keep::host_read) {
+      const bool expert = o.kind == ObjectKind::expert_group;
       for (const PieceUse& u : uses) {
         const uint64_t b = u.in_place ? u.in_place : u.bytes();
         r.steps[size_t(u.step)].host_read_bytes += b;
+        if (expert) r.steps[size_t(u.step)].host_read_expert_bytes += b;
         r.host_read_total += b;
       }
       return;
@@ -851,9 +853,11 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
       }
       process_piece({oid, 0}, whole_uses);
     } else if (how == Keep::host_read) {
+      const bool expert = m.objects[id].kind == ObjectKind::expert_group;
       for (size_t i = 0; i < visits.size(); ++i) {
         const uint64_t b = in_place[i] ? in_place[i] : bytes;
         r.steps[size_t(visits[i])].host_read_bytes += b;
+        if (expert) r.steps[size_t(visits[i])].host_read_expert_bytes += b;
         r.host_read_total += b;
       }
     } else if (how == Keep::streamed) {

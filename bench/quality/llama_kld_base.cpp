@@ -31,7 +31,7 @@ LlamaKldPosition compare_position(const LlamaKldRecord& base, const float* log_p
     // log_prob grows with the code (scale >= 0, open() and next() check it): the largest code is the largest entry.
     if (base.codes[i] > base.codes[top_base]) top_base = i;
     const double lp = base.log_prob(i);
-    if (lp > kLlamaKldResolved) out.kl += std::exp(lp) * (lp - double(log_probs[i]));
+    if (lp > kLlamaKldCut) out.kl += std::exp(lp) * (lp - double(log_probs[i]));
   }
   out.same_top = top == top_base;
   out.nll = -double(log_probs[next]);
@@ -113,10 +113,6 @@ std::vector<int32_t> LlamaKldBase::chunk_tokens(int32_t chunk, int32_t bos) cons
 }
 
 bool LlamaKldBase::next(LlamaKldRecord* r, std::string* err) {
-  if (raw_.empty()) {
-    *err = "no llama.cpp KL base file open";
-    return false;
-  }
   const int64_t chunk = records_read_ / positions(), position = first() + records_read_ % positions();
   const std::string where = " (chunk " + std::to_string(chunk) + ", position " + std::to_string(position) + ")";
   if (records_read_ >= int64_t(n_chunk_) * positions()) {

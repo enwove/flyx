@@ -13,13 +13,13 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::OneBlock;
+using flyx::test::OneBlock;
 
 struct AttnModel : OneBlock {
   AttnModel() {

@@ -1612,11 +1612,11 @@ int main(int argc, char** argv) {
     };
     check(load_with(0) && s_entered.size() == 1, "sessions that keep their bills: one decode layout at load: " + err);
     const uint64_t first = s_entered.empty() ? 0 : s_entered[0];
-    // grown by every byte the device has free: beside no layout
-    load_with(kept + kRoom);
-    check(s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
+    // grown by every byte the device has free: beside no layout, so the load is refused once the layout is solved again
+    const bool grown = load_with(kept + kRoom);
+    check(!grown && s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
           "sessions grown at the decode publish past their room: the layout solved again at their bills, holding "
-          "less (" + std::to_string(s_entered.size()) + " publishes) " + err);
+          "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
     probe = saved;
   }
   return test::finish("unified_load");

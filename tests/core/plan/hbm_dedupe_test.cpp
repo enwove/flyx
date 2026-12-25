@@ -302,6 +302,30 @@ void test_memory_bound_step_mixed_host_and_device() {
   CHECK(same_timing(none.t, none.hand) && near(none.t.steps[0].compute_ms, 1.1025));
 }
 
+// A prompt pass whose layer reads its cold experts inside its GEMM (no FLYX_COLD_CAP_PASS_GATHER) reads them at the
+// pass rate (HardwareSpeeds::pass_expert_read_bytes_per_ms) and its other in-place objects at the mapped one; the walk
+// keeps the bytes, the price the time.
+void test_pass_rate_prices_expert_reads() {
+  HardwareSpeeds hs = clean_hw();
+  hs.pass_host_read_bytes_per_ms = 1.0 * kMiB;  // a quarter of the 4 MiB/ms mapped rate
+  hs.cold_layer_caps = {0u};
+  const StepWorkEstimate w = mixed_step_work(1.0e6);
+  const Case c = mixed_step_case(Keep::host_read, Keep::host_read);
+  const Priced p = price(c, hs, fixed_work({w}));
+  CHECK(p.sp.pass_expert_read_bytes_per_ms.size() == 1 && p.sp.pass_expert_read_bytes_per_ms[0] == 1.0 * kMiB);
+  CHECK(p.wr.steps[0].host_read_bytes == MiB(40) && p.wr.steps[0].host_read_expert_bytes == MiB(32));
+  // (28 MiB / 64 + 0.04) of kernel, then dense 8 MiB at 4 MiB/ms and expert A's 32 MiB at 1 MiB/ms.
+  CHECK(near(p.t.steps[0].compute_ms, (28.0 / 64.0 + 0.04) + 2.0 + 32.0));
+  // A layer whose passes copy the experts: both read at the mapped rate, as with no caps at all.
+  HardwareSpeeds gather = hs;
+  gather.cold_layer_caps = {FLYX_COLD_CAP_PASS_GATHER};
+  const Priced g = price(c, gather, fixed_work({w}));
+  CHECK(g.sp.pass_expert_read_bytes_per_ms[0] == 0.0 && near(g.t.steps[0].compute_ms, (28.0 / 64.0 + 0.04) + 10.0));
+  HardwareSpeeds no_caps = hs;
+  no_caps.cold_layer_caps.clear();
+  CHECK(same_timing(g.t, price(c, no_caps, fixed_work({w})).t));
+}
+
 void test_compute_bound_step_keeps_its_compute() {
   // 3e9 FLOPs at 1e9 FLOP/ms: 3 ms of GEMM over 1.0625 ms of reads. Taking expert A's 32 MiB off device memory moves
   // nothing; the read still adds its 8 ms.
@@ -1005,6 +1029,7 @@ int main() {
   test_price_step_compute_ms_is_the_old_formula();
   test_zero_in_place_is_bit_identical();
   test_memory_bound_step_mixed_host_and_device();
+  test_pass_rate_prices_expert_reads();
   test_compute_bound_step_keeps_its_compute();
   test_kv_credit_leaves_the_attention_term();
   test_cpu_cold_experts_and_launches_stay();

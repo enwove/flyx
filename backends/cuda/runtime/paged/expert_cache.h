@@ -67,7 +67,7 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
 bool expert_cache_slot_holds(const PagedWeightsState& st, size_t li, int e);
 // The live layers' images to the device on the critical lane (the caller synchronizes it).  True if any was written.
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
-// No layer is live: a plan that is no decode plan is being bound, or was dropped.
+// No layer is live: where a plan's bind starts (a decode plan's then seeds its layers), and where it throws.
 void retire_expert_cache(PagedWeightsState& st) noexcept;
 
 // Brings the object table, the layers' group ids and the table mirrors to what the slots hold.  Every stream that ran
@@ -85,16 +85,15 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
 // Held around the launches of one round, batched round or pass that reads the expert tables while the cache is live:
 // they follow the last other stream's turn on the GPU, whose end that turn recorded on its own stream; this one's end
 // is recorded on `st`.  No call touches another stream, which may be in a capture of its own.  The cache's mutex comes
-// after prefill_mu in the lock order (flyx_bmodel::prefill_mu): taken under residency_mu shared, a batch's mutex,
-// graph_mu and prefill_mu, none of which is taken under it (their takers check: ExpertCacheTurn::held);
-// sync_expert_cache takes it under residency_mu exclusive and prefill_mu.
+// after prefill_mu in the lock order (flyx_bmodel::prefill_mu): a turn holds no more than the launches, its holders
+// taking residency_mu shared, a batch's mutex, graph_mu and prefill_mu before it; sync_expert_cache takes it under
+// residency_mu exclusive and prefill_mu.
 class ExpertCacheTurn {
  public:
   ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st);
   ~ExpertCacheTurn();
   ExpertCacheTurn(const ExpertCacheTurn&) = delete;
   ExpertCacheTurn& operator=(const ExpertCacheTurn&) = delete;
-  static bool held() noexcept;  // whether this thread holds one
 
  private:
   ExpertCacheState* c_ = nullptr;  // null: no layer was live, nothing to order
@@ -102,16 +101,17 @@ class ExpertCacheTurn {
   std::unique_lock<std::mutex> lock_;
 };
 
-// The MoE blocks whose decode rounds may run the cache (its plan and fill kernels, kExpertCacheKernels of them, ahead of
-// their GEMMs, and in a latent block's round kExpertCacheBesideForks branches, its copies beside the block's
-// projections: expert_cache_beside): those of every layer some plan may give a cache (one that takes it, whose
-// options leave it top-k slots at its most residents), whatever the bound plan leaves its cold experts to, or only
-// those of the layers the bound plan gives one.
+// The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache (its
+// plan and fill kernels, kExpertCacheKernels of them, ahead of their GEMMs, and in a latent block's launch
+// kExpertCacheBesideForks branches, its copies beside the block's projections: expert_cache_beside): the blocks of
+// every layer some plan may give a cache (one that takes it, whose options leave it top-k slots at its most
+// residents), whatever the bound plan leaves its cold experts to, or only those of the layers the bound plan gives
+// one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.
 constexpr size_t kExpertCacheKernels = 2;
 struct ExpertCacheBlocks {
-  size_t blocks = 0, beside = 0;  // beside: of the blocks, the latent ones
+  size_t blocks = 0, beside = 0;  // beside: of the launches, the latent blocks'
 };
-ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only);
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept;

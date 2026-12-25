@@ -25,7 +25,6 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -33,15 +32,19 @@
 
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
-#include "core/modelfile/modelfile.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
-#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/models/nemochonk_files.h"
 
 using namespace flyx;
 using flyx::test::check;
+using flyx::test::nemochonk::file_sets;
+using flyx::test::nemochonk::Flavour;
+using flyx::test::nemochonk::kFlavours;
+using flyx::test::nemochonk::open_files;
+using flyx::test::nemochonk::Opened;
 using interfaces::KvHome;
 using interfaces::ManifestPhase;
 using interfaces::ManifestRequest;
@@ -325,28 +328,7 @@ Totals check_tree(const std::string& what, const interfaces::Model& m, bool mtp)
   return t;
 }
 
-// A model and the file it maps (declared first: it outlives the model).
-struct Opened {
-  std::unique_ptr<ModelFile> file = std::make_unique<ModelFile>();
-  std::unique_ptr<interfaces::Model> model;
-  std::string error;
-};
-
-Opened open(const std::string& path, const std::vector<std::string>& sidecars) {
-  Opened r;
-  if (!r.file->open(path, &r.error)) return r;
-  for (const std::string& s : sidecars)
-    if (!r.file->add(s, &r.error, {}, ModelFile::CompanionRole::Drafter)) return r;
-  r.model = interfaces::open_model(*r.file, {}, &r.error);
-  return r;
-}
-
-// The fixture's flavours: each block's kind (make_nemochonk.py's), and attention.indexer.top_k.
-struct Flavour {
-  const char* name;
-  std::string kinds;
-};
-const Flavour kFlavours[] = {{"nano", "M- M *E ME M *E ME M- "}, {"flash", "M- M *E ME ME M *E ME M- "}};
+// The fixture's attention.indexer.top_k.
 constexpr int kTopK = 8;
 
 // Each layer of the tree of `m`: its mixer, then its FFN where it has one (layer_kind), a space after each.
@@ -359,32 +341,31 @@ std::string tree_kinds(const interfaces::Model& m) {
 }
 
 void test_flavour(const std::string& dir, const Flavour& f) {
-  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/golden_nemochonk_" + f.name + ".json"));
-  int sets = 0;
-  for (const auto& [set, names] : golden.at("files").items()) {
-    ++sets;
-    std::vector<std::string> sidecars;
-    for (size_t i = 1; i < names.size(); ++i) sidecars.push_back(dir + "/" + names[i].get<std::string>());
-    const std::string what = std::string(f.name) + " " + set + ": ", trunk = dir + "/" + names[0].get<std::string>();
-    const Opened o = open(trunk, sidecars);
+  std::string arrays;  // the flavour's blocks as tree_kinds writes them
+  for (const std::string& b : f.blocks) arrays += b + " ";
+  const auto sets = file_sets(dir, f);
+  for (const auto& [set, paths] : sets) {
+    const std::vector<std::string> sidecars(paths.begin() + 1, paths.end());
+    const std::string what = std::string(f.name) + " " + set + ": ", trunk = paths[0];
+    const Opened o = open_files(trunk, sidecars);
     check(o.model != nullptr, what + "opens: " + o.error);
     if (!o.model) continue;
     check_tree(what, *o.model, /*mtp=*/true);
     const std::string kinds = tree_kinds(*o.model);
-    check(kinds == f.kinds, what + "the arrays' blocks: " + kinds);
+    check(kinds == arrays, what + "the arrays' blocks: " + kinds);
     const flyx_model_desc& d = o.model->desc();
     for (int i = 0; i < d.n_blocks; ++i)
       if (d.blocks[i].kind == FLYX_BLOCK_ATTN)
         check(d.blocks[i].attn.token_budget == kTopK, what + "the selection keeps the file's top_k");
     if (sidecars.empty()) continue;
-    const Opened alone = open(trunk, {});  // the trunk's objects without a drafter's
+    const Opened alone = open_files(trunk);  // the trunk's objects without a drafter's
     check(alone.model != nullptr, what + "opens without its sidecar: " + alone.error);
     if (!alone.model) continue;
     check_tree(what + "without its sidecar: ", *alone.model, /*mtp=*/false);
     const std::string alone_kinds = tree_kinds(*alone.model);
-    check(alone_kinds == f.kinds, what + "without its sidecar, the arrays' blocks: " + alone_kinds);
+    check(alone_kinds == arrays, what + "without its sidecar, the arrays' blocks: " + alone_kinds);
   }
-  check(sets == 3, std::string(f.name) + ": its three file sets");
+  check(sets.size() == 3, std::string(f.name) + ": its three file sets");
 }
 
 }  // namespace
@@ -398,7 +379,7 @@ int main(int argc, char** argv) {
     if (std::filesystem::is_directory(argv[1])) {
       for (const Flavour& f : kFlavours) test_flavour(argv[1], f);
     } else {
-      const Opened o = open(argv[1], std::vector<std::string>(argv + 2, argv + argc));
+      const Opened o = open_files(argv[1], std::vector<std::string>(argv + 2, argv + argc));
       check(o.model != nullptr, "opens: " + o.error);
       if (o.model) {
         const Totals t = check_tree("", *o.model, std::string(o.model->drafter()) == "mtp");

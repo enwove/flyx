@@ -2012,7 +2012,7 @@ void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int 
   k_tap_hc_mean16<<<rows, 256, 0, st>>>(wide16, H, streams, feats, ld_feats, slot);
 }
 
-// ---- ABI 142: HC READ and WRITE (NemoChonk's wide residual) ---------------------------------------------------------
+// ---- HC READ and WRITE (NemoChonk's wide residual) ------------------------------------------------------------------
 // Every read and write runs one helper for a value's term and one for a row's norm, so hc_write_read gives each value
 // and row the instructions of hc_write and hc_read.
 namespace {
