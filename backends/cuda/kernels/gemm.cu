@@ -708,29 +708,38 @@ void lora_down_rows(const float* x, int ldx, LoraDownMat a, int n, int K, float*
 }
 
 namespace {
-// Packed B^T [r, n] round up-projection: 1 warp = 64 consecutive outputs = 1 exact quantization block (2 outputs per
-// lane = 1 coalesced byte/lane for 4-bit, 2 bytes/lane for 8-bit, 1 broadcast BF16 scale, 1 broadcast u[r, k]).
-// Handles multi-segment heterogeneous LoraUp + mixed r4/r8 in 1 single launch with zero shuffles, zero rank padding,
-// and 0-ULP bit-identity across all row counts (Gate 4) and with k_lora_up_tile_packed / k_swiglu_lora_packed (Gate 2).
+// Packed B^T [r, b_cols] round up-projection: 1 CTA = 32 outputs (1 half of a 64-output quantization block), 128
+// threads = 4 warps = 8 half-warps (m = 0..7) of 16 lanes (l = 0..15, 2 outputs/lane).  Each half-warp m accumulates
+// its congruence class k = m, m + 8, ... over rank4 then rank8, followed by one warp-shuffle + single-barrier
+// canonical binary-tree reduction (((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))).  Bit-identical (0 ULP) across
+// RT = 1 vs RT = 8 (Gate 4), multi-segment vs per-linear, k_lora_up_tile_packed, and k_swiglu_lora_packed (Gate 2).
+template <int RT>
 __global__ void __launch_bounds__(128) k_lora_up_packed(const float* u, int ldu, LoraUp up, float* y, int ldy,
                                                         int rows) {
   pdl_trigger();
-  const int warp_global = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
-  const int lane = int(threadIdx.x & 31);
-  int blk = warp_global, seg = 0;
+  __shared__ float sm[4][RT][2][16];
+  int local_half = int(blockIdx.x), seg = 0;
   while (seg < up.linears) {
-    const int seg_blks = (up.n[seg] + 63) >> 6;
-    if (blk < seg_blks) break;
-    blk -= seg_blks;
+    const int seg_halves = (up.n[seg] + 31) >> 5;
+    if (local_half < seg_halves) break;
+    local_half -= seg_halves;
     ++seg;
   }
+  const int r0 = int(blockIdx.y) * RT;
   pdl_wait();
-  if (seg >= up.linears) return;  // warp-uniform early exit
+  if (seg >= up.linears || r0 >= rows) return;  // CTA-uniform early exit
+  [[maybe_unused]] const int nr = (RT == 1) ? 1 : min(RT, rows - r0);
   const int n_out = up.n[seg];
   const int cols = up.b_cols[seg] > 0 ? up.b_cols[seg] : n_out;
-  const int c0 = (blk << 6) + (lane << 1);
-  if (c0 >= n_out) return;
+  const int blk = local_half >> 1;
+  const int half = local_half & 1;
+  const int warp = int(threadIdx.x >> 5);
+  const int half_w = int((threadIdx.x >> 4) & 1);
+  const int m = (warp << 1) | half_w;
+  const int l = int(threadIdx.x & 15);
+  const int c0 = (blk << 6) + (half << 5) + (l << 1);
   const int c1 = c0 + 1;
+  const bool live0 = c0 < n_out;
   const bool live1 = c1 < n_out;
   const int nb = (cols + 63) >> 6;
   const int r4 = up.rank4[seg], r8 = up.rank8[seg];
@@ -738,51 +747,94 @@ __global__ void __launch_bounds__(128) k_lora_up_packed(const float* u, int ldu,
   const int y_col = up.y_col[seg];
   const float sc = up.scale[seg];
   const int code_stride4 = (cols + 1) >> 1;
-  for (int r0 = 0; r0 < rows; r0 += kUpRows) {
-    const int nr = min(kUpRows, rows - r0);
-    float acc0[kUpRows], acc1[kUpRows];
+
+  float acc0[RT], acc1[RT];
 #pragma unroll
-    for (int r = 0; r < kUpRows; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
+  for (int r = 0; r < RT; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
+
+  // Never early-return on !live0 before __shfl_xor_sync and __syncthreads; gate global loads and stores instead.
+  if (live0) {
     if (r4 > 0) {
+      const float* u4 = u + size_t(r0) * ldu + u_col4;
       const uint8_t* q4 = up.q4[seg] + (c0 >> 1);
       const uint16_t* s4 = up.s4[seg] + blk;
-      for (int k = 0; k < r4; ++k) {
+#pragma unroll 2
+      for (int k = m; k < r4; k += 8) {
         const float bs = __uint_as_float(uint32_t(s4[size_t(k) * nb]) << 16);
         const uint32_t byte = q4[size_t(k) * code_stride4];
         const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
         const float w1 = live1 ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
 #pragma unroll
-        for (int r = 0; r < kUpRows; ++r) {
-          if (r >= nr) break;
-          const float us = __fmul_rn(u[size_t(r0 + r) * ldu + u_col4 + k], sc);
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u4[size_t(r) * ldu + k], sc);
           acc0[r] = __fmaf_rn(us, w0, acc0[r]);
           acc1[r] = __fmaf_rn(us, w1, acc1[r]);
         }
       }
     }
     if (r8 > 0) {
+      const float* u8 = u + size_t(r0) * ldu + u_col8;
       const int8_t* q8 = up.q8[seg] + c0;
       const uint16_t* s8 = up.s8[seg] + blk;
-      for (int k = 0; k < r8; ++k) {
+      for (int k = m; k < r8; k += 8) {
         const float bs = __uint_as_float(uint32_t(s8[size_t(k) * nb]) << 16);
         const int8_t* qr = q8 + size_t(k) * cols;
         const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
         const float w1 = live1 ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
 #pragma unroll
-        for (int r = 0; r < kUpRows; ++r) {
-          if (r >= nr) break;
-          const float us = __fmul_rn(u[size_t(r0 + r) * ldu + u_col8 + k], sc);
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u8[size_t(r) * ldu + k], sc);
           acc0[r] = __fmaf_rn(us, w0, acc0[r]);
           acc1[r] = __fmaf_rn(us, w1, acc1[r]);
         }
       }
     }
+  }
+
 #pragma unroll
-    for (int r = 0; r < kUpRows; ++r) {
+  for (int r = 0; r < RT; ++r) {
+    if constexpr (RT > 1) {
       if (r >= nr) break;
-      float* yr = y + size_t(r0 + r) * ldy + y_col;
-      yr[c0] = __fadd_rn(yr[c0], acc0[r]);
-      if (live1) yr[c1] = __fadd_rn(yr[c1], acc1[r]);
+    }
+    const float p0 = __fadd_rn(acc0[r], __shfl_xor_sync(0xffffffffu, acc0[r], 16));
+    const float p1 = __fadd_rn(acc1[r], __shfl_xor_sync(0xffffffffu, acc1[r], 16));
+    if (half_w == 0) {
+      sm[warp][r][0][l] = p0;
+      sm[warp][r][1][l] = p1;
+    }
+  }
+  __syncthreads();
+  if (half_w == 0 && live0) {
+    if constexpr (RT == 1) {
+      if (warp == 0) {
+        const float tot0 = __fadd_rn(__fadd_rn(sm[0][0][0][l], sm[1][0][0][l]),
+                                     __fadd_rn(sm[2][0][0][l], sm[3][0][0][l]));
+        float* yr = y + size_t(r0) * ldy + y_col;
+        yr[c0] = __fadd_rn(yr[c0], tot0);
+        if (live1) {
+          const float tot1 = __fadd_rn(__fadd_rn(sm[0][0][1][l], sm[1][0][1][l]),
+                                       __fadd_rn(sm[2][0][1][l], sm[3][0][1][l]));
+          yr[c1] = __fadd_rn(yr[c1], tot1);
+        }
+      }
+    } else {
+      for (int r = warp; r < nr; r += 4) {
+        const float tot0 = __fadd_rn(__fadd_rn(sm[0][r][0][l], sm[1][r][0][l]),
+                                     __fadd_rn(sm[2][r][0][l], sm[3][r][0][l]));
+        float* yr = y + size_t(r0 + r) * ldy + y_col;
+        yr[c0] = __fadd_rn(yr[c0], tot0);
+        if (live1) {
+          const float tot1 = __fadd_rn(__fadd_rn(sm[0][r][1][l], sm[1][r][1][l]),
+                                       __fadd_rn(sm[2][r][1][l], sm[3][r][1][l]));
+          yr[c1] = __fadd_rn(yr[c1], tot1);
+        }
+      }
     }
   }
 }
@@ -792,108 +844,92 @@ __global__ void __launch_bounds__(128) k_lora_up_packed(const float* u, int ldu,
 // in k's order.
 constexpr int kUpTile = 64, kUpChunk = 32;
 
-// Packed B^T [r, b_cols] tiled prefill up-projection: 64 rows x 64 outputs (= 1 exact quantization block per CTA),
-// 8 warps (each warp = 8 rows x 64 outputs, lane l = 2 outputs).  Exact same sequential FMA order over r4 then r8 as
-// k_lora_up_packed and k_swiglu_lora_packed (0-ULP Gate 2 & Gate 4 identical).
+// Packed B^T [r, b_cols] tiled prefill up-projection: 8 rows x 64 outputs (= 1 exact quantization block per CTA),
+// 8 warps (m = 0..7, 32 lanes = 2 outputs/lane).  Runs the identical canonical 8-way congruence-class FMA over rank4
+// then rank8 and fixed binary-tree reduction as k_lora_up_packed and k_swiglu_lora_packed (0-ULP Gate 2 & Gate 4).
 __global__ void __launch_bounds__(256)
     k_lora_up_tile_packed(const float* u, int ldu, int u_col4, int r4, const uint8_t* q4, const uint16_t* s4,
                           int u_col8, int r8, const int8_t* q8, const uint16_t* s8, float scale, int n, int b_cols,
                           float* y, int ldy, int y_col, int rows) {
   pdl_trigger();
-  __shared__ float us[kUpChunk][kUpTile + 1];
-  __shared__ float ws0[kUpChunk][33];
-  __shared__ float ws1[kUpChunk][33];
-  const int r0 = int(blockIdx.y) * kUpTile;
+  __shared__ float sm[8][8][2][32];
+  const int r0 = int(blockIdx.y) * 8;
   const int blk = int(blockIdx.x);
-  const int n0 = blk * kUpTile;
+  const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+  const int c0 = (blk << 6) + (lane << 1);
+  const int c1 = c0 + 1;
+  const bool live0 = c0 < n;
+  const bool live1 = c1 < n;
   const int cols = b_cols > 0 ? b_cols : n;
   const int nb = (cols + 63) >> 6;
   const int code_stride4 = (cols + 1) >> 1;
-  const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
-  float acc0[8] = {}, acc1[8] = {};
   pdl_wait();
-  if (r4 > 0) {
-    for (int k0 = 0; k0 < r4; k0 += kUpChunk) {
-      const int kc = min(kUpChunk, r4 - k0);
-      for (int i = int(threadIdx.x); i < kUpTile * kUpChunk; i += 256) {
-        const int rr = i / kUpChunk, kk = i % kUpChunk;
-        us[kk][rr] = (r0 + rr < rows && kk < kc)
-                         ? __fmul_rn(u[size_t(r0 + rr) * ldu + u_col4 + k0 + kk], scale)
-                         : 0.f;
-      }
-      for (int i = int(threadIdx.x); i < kUpChunk * 32; i += 256) {
-        const int kk = i >> 5, lp = i & 31;
-        const int c0 = n0 + (lp << 1);
-        float v0 = 0.f, v1 = 0.f;
-        if (kk < kc && c0 < n) {
-          const float bs = __uint_as_float(uint32_t(s4[size_t(k0 + kk) * nb + blk]) << 16);
-          const uint32_t byte = q4[size_t(k0 + kk) * code_stride4 + (c0 >> 1)];
-          v0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
-          if (c0 + 1 < n) v1 = __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs);
-        }
-        ws0[kk][lp] = v0;
-        ws1[kk][lp] = v1;
-      }
-      __syncthreads();
-      for (int kk = 0; kk < kc; ++kk) {
-        const float w0 = ws0[kk][lane];
-        const float w1 = ws1[kk][lane];
+  if (r0 >= rows) return;  // CTA-uniform early exit
+  const int nr = min(8, rows - r0);
+  float acc0[8], acc1[8];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
+  if (live0) {
+    if (r4 > 0) {
+      const float* u4 = u + size_t(r0) * ldu + u_col4;
+      const uint8_t* q4p = q4 + (c0 >> 1);
+      const uint16_t* s4p = s4 + blk;
+#pragma unroll 2
+      for (int k = warp; k < r4; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s4p[size_t(k) * nb]) << 16);
+        const uint32_t byte = q4p[size_t(k) * code_stride4];
+        const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          const float uv = us[kk][(warp << 3) + r];
-          acc0[r] = __fmaf_rn(uv, w0, acc0[r]);
-          acc1[r] = __fmaf_rn(uv, w1, acc1[r]);
+          if (r >= nr) break;
+          const float us = __fmul_rn(u4[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
         }
       }
-      __syncthreads();
     }
-  }
-  if (r8 > 0) {
-    for (int k0 = 0; k0 < r8; k0 += kUpChunk) {
-      const int kc = min(kUpChunk, r8 - k0);
-      for (int i = int(threadIdx.x); i < kUpTile * kUpChunk; i += 256) {
-        const int rr = i / kUpChunk, kk = i % kUpChunk;
-        us[kk][rr] = (r0 + rr < rows && kk < kc)
-                         ? __fmul_rn(u[size_t(r0 + rr) * ldu + u_col8 + k0 + kk], scale)
-                         : 0.f;
-      }
-      for (int i = int(threadIdx.x); i < kUpChunk * 32; i += 256) {
-        const int kk = i >> 5, lp = i & 31;
-        const int c0 = n0 + (lp << 1);
-        float v0 = 0.f, v1 = 0.f;
-        if (kk < kc && c0 < n) {
-          const float bs = __uint_as_float(uint32_t(s8[size_t(k0 + kk) * nb + blk]) << 16);
-          const int8_t* qr = q8 + size_t(k0 + kk) * cols + c0;
-          v0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
-          if (c0 + 1 < n) v1 = __fmul_rn(__int2float_rn(int(qr[1])), bs);
-        }
-        ws0[kk][lp] = v0;
-        ws1[kk][lp] = v1;
-      }
-      __syncthreads();
-      for (int kk = 0; kk < kc; ++kk) {
-        const float w0 = ws0[kk][lane];
-        const float w1 = ws1[kk][lane];
+    if (r8 > 0) {
+      const float* u8 = u + size_t(r0) * ldu + u_col8;
+      const int8_t* q8p = q8 + c0;
+      const uint16_t* s8p = s8 + blk;
+      for (int k = warp; k < r8; k += 8) {
+        const float bs = __uint_as_float(uint32_t(s8p[size_t(k) * nb]) << 16);
+        const int8_t* qr = q8p + size_t(k) * cols;
+        const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
+        const float w1 = live1 ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          const float uv = us[kk][(warp << 3) + r];
-          acc0[r] = __fmaf_rn(uv, w0, acc0[r]);
-          acc1[r] = __fmaf_rn(uv, w1, acc1[r]);
+          if (r >= nr) break;
+          const float us = __fmul_rn(u8[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
         }
       }
-      __syncthreads();
     }
   }
-  const int c0 = n0 + (lane << 1);
-  if (c0 < n) {
-    const bool live1 = c0 + 1 < n;
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      const int row = r0 + (warp << 3) + r;
-      if (row >= rows) break;
-      float* yr = y + size_t(row) * ldy + y_col;
-      yr[c0] = __fadd_rn(yr[c0], acc0[r]);
-      if (live1) yr[c0 + 1] = __fadd_rn(yr[c0 + 1], acc1[r]);
+  for (int r = 0; r < 8; ++r) {
+    if (r >= nr) break;
+    sm[warp][r][0][lane] = acc0[r];
+    sm[warp][r][1][lane] = acc1[r];
+  }
+  __syncthreads();
+  if (warp < nr && live0) {
+    const float q0_0 = __fadd_rn(sm[0][warp][0][lane], sm[1][warp][0][lane]);
+    const float q1_0 = __fadd_rn(sm[2][warp][0][lane], sm[3][warp][0][lane]);
+    const float q2_0 = __fadd_rn(sm[4][warp][0][lane], sm[5][warp][0][lane]);
+    const float q3_0 = __fadd_rn(sm[6][warp][0][lane], sm[7][warp][0][lane]);
+    const float tot0 = __fadd_rn(__fadd_rn(q0_0, q1_0), __fadd_rn(q2_0, q3_0));
+    float* yr = y + size_t(r0 + warp) * ldy + y_col;
+    yr[c0] = __fadd_rn(yr[c0], tot0);
+    if (live1) {
+      const float q0_1 = __fadd_rn(sm[0][warp][1][lane], sm[1][warp][1][lane]);
+      const float q1_1 = __fadd_rn(sm[2][warp][1][lane], sm[3][warp][1][lane]);
+      const float q2_1 = __fadd_rn(sm[4][warp][1][lane], sm[5][warp][1][lane]);
+      const float q3_1 = __fadd_rn(sm[6][warp][1][lane], sm[7][warp][1][lane]);
+      const float tot1 = __fadd_rn(__fadd_rn(q0_1, q1_1), __fadd_rn(q2_1, q3_1));
+      yr[c1] = __fadd_rn(yr[c1], tot1);
     }
   }
 }
@@ -954,9 +990,9 @@ void lora_up_rows(const float* u, int ldu, const LoraUp& up, float* y, int ldy, 
         throw std::logic_error("lora_up_rows: invalid packed LoraUp segment");
       if (up.n[i] <= 0) continue;
       const int cols = up.b_cols[i] > 0 ? up.b_cols[i] : up.n[i];
-      launch_dependent(k_lora_up_tile_packed, dim3(ceil_div(up.n[i], kUpTile), ceil_div(rows, kUpTile)), dim3(256), L,
-                       u, ldu, up.u_col4[i], up.rank4[i], up.q4[i], up.s4[i], up.u_col8[i], up.rank8[i], up.q8[i],
-                       up.s8[i], up.scale[i], up.n[i], cols, y, ldy, up.y_col[i], rows);
+      launch_dependent(k_lora_up_tile_packed, dim3(ceil_div(up.n[i], 64), ceil_div(rows, 8)), dim3(256), L, u, ldu,
+                       up.u_col4[i], up.rank4[i], up.q4[i], up.s4[i], up.u_col8[i], up.rank8[i], up.q8[i], up.s8[i],
+                       up.scale[i], up.n[i], cols, y, ldy, up.y_col[i], rows);
     }
     return;
   }
@@ -974,16 +1010,21 @@ void lora_up(const float* u, int ldu, const LoraUp& up, float* y, int ldy, int r
     if (up.linears < 1 || up.linears > 5 || !u)
       throw std::logic_error("lora_up: packed requires 1 to 5 linears and non-null u");
     if (rows <= 0) return;
-    int total_warps = 0;
+    int total_halves = 0;
     for (int i = 0; i < up.linears; ++i) {
       if (up.n[i] < 0 || (up.b_cols[i] != 0 && up.b_cols[i] < up.n[i]) || up.rank4[i] < 0 || up.rank8[i] < 0 ||
           up.rank4[i] + up.rank8[i] <= 0 ||
           (up.rank4[i] > 0 && (!up.q4[i] || !up.s4[i])) || (up.rank8[i] > 0 && (!up.q8[i] || !up.s8[i])))
         throw std::logic_error("lora_up: invalid packed LoraUp segment");
-      total_warps += (up.n[i] + 63) >> 6;
+      total_halves += (up.n[i] + 31) >> 5;
     }
-    if (total_warps <= 0) return;
-    launch_dependent(k_lora_up_packed, dim3(ceil_div(total_warps, 4)), dim3(128), L, u, ldu, up, y, ldy, rows);
+    if (total_halves <= 0) return;
+    if (rows == 1) {
+      launch_dependent(k_lora_up_packed<1>, dim3(total_halves, 1), dim3(128), L, u, ldu, up, y, ldy, rows);
+    } else {
+      launch_dependent(k_lora_up_packed<8>, dim3(total_halves, ceil_div(rows, 8)), dim3(128), L, u, ldu, up, y, ldy,
+                       rows);
+    }
     return;
   }
   if (up.linears < 1 || up.linears > 5 || ldu % 4 || reinterpret_cast<uintptr_t>(u) % 16)

@@ -516,70 +516,89 @@ __device__ __forceinline__ void adapt_pair(const LoraGlu& lg, int g_gate, int g_
   }
 }
 
-// Packed B^T [r, I] pair-oriented LoRA addition: 1 warp = 64 consecutive outputs = 1 exact quantization block, lane l
-// reads 1 coalesced byte for (i, i + 1) = (2l, 2l + 1) simultaneously.  Matches k_lora_up_packed / k_lora_up_tile_packed
-// to 0 ULP for arbitrary unpadded r4 + r8 (no rank cap).
+// Packed B^T [r, I] 8-way congruence-class partial-sum helper for k_swiglu_lora_packed: 1 CTA = 64 consecutive outputs
+// (= 1 exact quantization block = 2 Q8_0 blocks), 8 warps (m = 0..7) of 32 lanes (2 outputs/lane).  Warp m accumulates
+// k = m, m + 8, ... over rank4 then rank8 and stores into shared memory for canonical binary-tree reduction, matching
+// k_lora_up_packed and k_lora_up_tile_packed to 0 ULP for arbitrary unpadded r4 + r8 (no rank cap).
 template <int RT>
-__device__ __forceinline__ void adapt_half_packed(const float* u, int ldu, int I, int i, bool two, int r0, int nr,
+__device__ __forceinline__ void accum_half_packed(const float* u, int ldu, int I, int blk, int i, bool live0, bool two,
+                                                  int r0, [[maybe_unused]] int nr, int warp, int lane,
                                                   const uint8_t* q4, const uint16_t* s4, int r4, int u_col4,
-                                                  const int8_t* q8, const uint16_t* s8, int r8, int u_col8,
-                                                  float scale, float (&v0)[RT], float (&v1)[RT]) {
-  if (r4 <= 0 && r8 <= 0) return;
-  const int blk = i >> 6;
-  const int nb = (I + 63) >> 6;
+                                                  const int8_t* q8, const uint16_t* s8, int r8, int u_col8, float scale,
+                                                  float (&sm)[8][RT][2][32]) {
   float acc0[RT], acc1[RT];
 #pragma unroll
   for (int r = 0; r < RT; ++r) acc0[r] = 0.f, acc1[r] = 0.f;
-  if (r4 > 0) {
-    const int code_stride4 = (I + 1) >> 1;
-    const uint8_t* qp = q4 + (i >> 1);
-    const uint16_t* sp = s4 + blk;
-    for (int k = 0; k < r4; ++k) {
-      const float bs = __uint_as_float(uint32_t(sp[size_t(k) * nb]) << 16);
-      const uint32_t byte = qp[size_t(k) * code_stride4];
-      const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
-      const float w1 = two ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
+  if (live0) {
+    const int nb = (I + 63) >> 6;
+    if (r4 > 0) {
+      const float* u4 = u + size_t(r0) * ldu + u_col4;
+      const int code_stride4 = (I + 1) >> 1;
+      const uint8_t* qp = q4 + (i >> 1);
+      const uint16_t* sp = s4 + blk;
+#pragma unroll 2
+      for (int k = warp; k < r4; k += 8) {
+        const float bs = __uint_as_float(uint32_t(sp[size_t(k) * nb]) << 16);
+        const uint32_t byte = qp[size_t(k) * code_stride4];
+        const float w0 = __fmul_rn(__int2float_rn(bfe_s32(byte, 0u, 4u)), bs);
+        const float w1 = two ? __fmul_rn(__int2float_rn(bfe_s32(byte, 4u, 4u)), bs) : 0.f;
 #pragma unroll
-      for (int r = 0; r < RT; ++r) {
-        if (r >= nr) break;
-        const float us = __fmul_rn(u[size_t(r0 + r) * ldu + u_col4 + k], scale);
-        acc0[r] = __fmaf_rn(us, w0, acc0[r]);
-        acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u4[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
       }
     }
-  }
-  if (r8 > 0) {
-    const int8_t* qp = q8 + i;
-    const uint16_t* sp = s8 + blk;
-    for (int k = 0; k < r8; ++k) {
-      const float bs = __uint_as_float(uint32_t(sp[size_t(k) * nb]) << 16);
-      const int8_t* qr = qp + size_t(k) * I;
-      const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
-      const float w1 = two ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
+    if (r8 > 0) {
+      const float* u8 = u + size_t(r0) * ldu + u_col8;
+      const int8_t* qp = q8 + i;
+      const uint16_t* sp = s8 + blk;
+      for (int k = warp; k < r8; k += 8) {
+        const float bs = __uint_as_float(uint32_t(sp[size_t(k) * nb]) << 16);
+        const int8_t* qr = qp + size_t(k) * I;
+        const float w0 = __fmul_rn(__int2float_rn(int(qr[0])), bs);
+        const float w1 = two ? __fmul_rn(__int2float_rn(int(qr[1])), bs) : 0.f;
 #pragma unroll
-      for (int r = 0; r < RT; ++r) {
-        if (r >= nr) break;
-        const float us = __fmul_rn(u[size_t(r0 + r) * ldu + u_col8 + k], scale);
-        acc0[r] = __fmaf_rn(us, w0, acc0[r]);
-        acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        for (int r = 0; r < RT; ++r) {
+          if constexpr (RT > 1) {
+            if (r >= nr) break;
+          }
+          const float us = __fmul_rn(u8[size_t(r) * ldu + k], scale);
+          acc0[r] = __fmaf_rn(us, w0, acc0[r]);
+          acc1[r] = __fmaf_rn(us, w1, acc1[r]);
+        }
       }
     }
   }
 #pragma unroll
   for (int r = 0; r < RT; ++r) {
-    if (r >= nr) break;
-    v0[r] = __fadd_rn(v0[r], acc0[r]);
-    if (two) v1[r] = __fadd_rn(v1[r], acc1[r]);
+    if constexpr (RT > 1) {
+      if (r >= nr) break;
+    }
+    sm[warp][r][0][lane] = acc0[r];
+    sm[warp][r][1][lane] = acc1[r];
   }
 }
 
 template <int RT>
-__device__ __forceinline__ void adapt_pair_packed(const LoraGlu& lg, int I, int i, bool two, int r0, int nr,
-                                                  float (&g0)[RT], float (&g1)[RT], float (&u0)[RT], float (&u1)[RT]) {
-  adapt_half_packed<RT>(lg.u, lg.ldu, I, i, two, r0, nr, lg.gate_q4, lg.gate_s4, lg.gate_rank4, lg.gate_u_col4,
-                        lg.gate_q8, lg.gate_s8, lg.gate_rank8, lg.gate_u_col8, lg.gate_scale, g0, g1);
-  adapt_half_packed<RT>(lg.u, lg.ldu, I, i, two, r0, nr, lg.up_q4, lg.up_s4, lg.up_rank4, lg.up_u_col4, lg.up_q8,
-                        lg.up_s8, lg.up_rank8, lg.up_u_col8, lg.up_scale, u0, u1);
+__device__ __forceinline__ void reduce_sm_packed(const float (&sm)[8][RT][2][32], int r, int lane, bool two, float* d0,
+                                                 float* d1) {
+  const float q0_0 = __fadd_rn(sm[0][r][0][lane], sm[1][r][0][lane]);
+  const float q1_0 = __fadd_rn(sm[2][r][0][lane], sm[3][r][0][lane]);
+  const float q2_0 = __fadd_rn(sm[4][r][0][lane], sm[5][r][0][lane]);
+  const float q3_0 = __fadd_rn(sm[6][r][0][lane], sm[7][r][0][lane]);
+  *d0 = __fadd_rn(__fadd_rn(q0_0, q1_0), __fadd_rn(q2_0, q3_0));
+  if (two) {
+    const float q0_1 = __fadd_rn(sm[0][r][1][lane], sm[1][r][1][lane]);
+    const float q1_1 = __fadd_rn(sm[2][r][1][lane], sm[3][r][1][lane]);
+    const float q2_1 = __fadd_rn(sm[4][r][1][lane], sm[5][r][1][lane]);
+    const float q3_1 = __fadd_rn(sm[6][r][1][lane], sm[7][r][1][lane]);
+    *d1 = __fadd_rn(__fadd_rn(q0_1, q1_1), __fadd_rn(q2_1, q3_1));
+  }
 }
 
 // One row's pair i, i + 1 (plain SwiGLU / GeGLU / RELU2 without adapters).
@@ -709,75 +728,102 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-// Fused SwiGLU / GeGLU + packed 4-bit/8-bit B^T LoRA up-projection (grid (ceil(rows / RT), ceil(I / 256)); block 128).
-// Handles ALL ranks with zero rank cap, heterogeneous/one-sided gate/up, and mixed r4 + r8; 0-ULP identical to
-// k_lora_up_packed / k_lora_up_tile_packed + swiglu_split (Gate 2) and across RT = 1 vs RT = 8 (Gate 4).
+// Fused SwiGLU / GeGLU + packed 4-bit/8-bit B^T LoRA up-projection: grid (ceil(rows / RT), ceil(I / 64)), block 256
+// (= 8 warps x 32 lanes = 1 full 64-output quantization block = 2 Q8_0 blocks).  All 8 warps cooperate on the
+// canonical 8-way congruence-class FMA and binary-tree reduction for gate then up, then each active warp (< nr) owns
+// one row's 64 outputs in registers.  Handles ALL ranks with zero rank cap, heterogeneous/one-sided gate/up, and mixed
+// r4 + r8; 0-ULP identical to k_lora_up_packed / k_lora_up_tile_packed + swiglu_split (Gate 2) and RT=1 vs RT=8 (Gate 4).
 template <int RT>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(256)
     k_swiglu_lora_packed(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg, int act,
                          bool exact) {
   pdl_trigger();
-  const int i = 2 * (int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x));
-  const int r0 = int(blockIdx.x) * RT;
-  const int nr = min(RT, rows - r0);
-  pdl_wait();
-  if (i >= I || nr <= 0) return;
+  __shared__ float sm[8][RT][2][32];
+  const int blk = int(blockIdx.y);
+  const int warp = int(threadIdx.x >> 5);
+  const int lane = int(threadIdx.x & 31);
+  const int i = (blk << 6) + (lane << 1);
+  const bool live0 = i < I;
   const bool two = (i + 1) < I;
-  float g0[RT], g1[RT], u0[RT], u1[RT];
-#pragma unroll
-  for (int r = 0; r < RT; ++r) {
-    if (r >= nr) break;
-    const float* rr = gu + size_t(r0 + r) * ld;
-    if (!two) {
-      g0[r] = rr[i];
-      u0[r] = rr[I + i];
-      g1[r] = 0.f;
-      u1[r] = 0.f;
-    } else if (((reinterpret_cast<uintptr_t>(rr + i) | reinterpret_cast<uintptr_t>(rr + I + i)) & 7) == 0) {
-      const float2 gv = *reinterpret_cast<const float2*>(rr + i);
-      const float2 uv = *reinterpret_cast<const float2*>(rr + I + i);
-      g0[r] = gv.x;
-      g1[r] = gv.y;
-      u0[r] = uv.x;
-      u1[r] = uv.y;
-    } else {
-      g0[r] = rr[i];
-      g1[r] = rr[i + 1];
-      u0[r] = rr[I + i];
-      u1[r] = rr[I + i + 1];
-    }
+  const int r0 = int(blockIdx.x) * RT;
+  pdl_wait();
+  if (r0 >= rows) return;  // CTA-uniform early exit
+  const int nr = (RT == 1) ? 1 : min(RT, rows - r0);
+  const int r_slot = (RT == 1) ? 0 : warp;
+  const bool has_gate = lg.gate_rank4 > 0 || lg.gate_rank8 > 0;
+  const bool has_up = lg.up_rank4 > 0 || lg.up_rank8 > 0;
+
+  float dg0 = 0.f, dg1 = 0.f, du0 = 0.f, du1 = 0.f;
+  if (has_gate) {
+    accum_half_packed<RT>(lg.u, lg.ldu, I, blk, i, live0, two, r0, nr, warp, lane, lg.gate_q4, lg.gate_s4,
+                          lg.gate_rank4, lg.gate_u_col4, lg.gate_q8, lg.gate_s8, lg.gate_rank8, lg.gate_u_col8,
+                          lg.gate_scale, sm);
+    __syncthreads();
+    if (warp < nr && live0) reduce_sm_packed<RT>(sm, r_slot, lane, two, &dg0, &dg1);
+    if (has_up) __syncthreads();
   }
-  adapt_pair_packed<RT>(lg, I, i, two, r0, nr, g0, g1, u0, u1);
-#pragma unroll
-  for (int r = 0; r < RT; ++r) {
-    if (r >= nr) break;
-    const int row = r0 + r;
-    if (!two) {
-      put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, eval_glu_act(act, exact, g0[r], u0[r]));
-      continue;
-    }
-    const float a = eval_glu_act(act, exact, g0[r], u0[r]);
-    const float b = eval_glu_act(act, exact, g1[r], u1[r]);
-    if (o.also && !o.q8) {
-      o.also[size_t(row) * I + i] = a;
-      o.also[size_t(row) * I + i + 1] = b;
-    }
-    if (o.q8) {
-      put_q8_pairs<true>(o, row, i >> 6, a, b);
-    } else if (o.mid) {
-      uint32_t h, m, l;
-      split3(a, b, &h, &m, &l);
-      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
-      *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
-      *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
-    } else if (o.f32) {
-      *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
-    } else if (o.hi) {
-      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = pack_bf16(a, b);
-    } else {
-      o.y[size_t(row) * ld_out + i] = a;
-      o.y[size_t(row) * ld_out + i + 1] = b;
-    }
+  if (has_up) {
+    accum_half_packed<RT>(lg.u, lg.ldu, I, blk, i, live0, two, r0, nr, warp, lane, lg.up_q4, lg.up_s4, lg.up_rank4,
+                          lg.up_u_col4, lg.up_q8, lg.up_s8, lg.up_rank8, lg.up_u_col8, lg.up_scale, sm);
+    __syncthreads();
+    if (warp < nr && live0) reduce_sm_packed<RT>(sm, r_slot, lane, two, &du0, &du1);
+  }
+  if (warp >= nr || !live0) return;
+
+  const int row = r0 + warp;
+  const float* rr = gu + size_t(row) * ld;
+  float g0, g1, u0, u1;
+  if (!two) {
+    g0 = rr[i];
+    u0 = rr[I + i];
+    g1 = 0.f;
+    u1 = 0.f;
+  } else if (((reinterpret_cast<uintptr_t>(rr + i) | reinterpret_cast<uintptr_t>(rr + I + i)) & 7) == 0) {
+    const float2 gv = *reinterpret_cast<const float2*>(rr + i);
+    const float2 uv = *reinterpret_cast<const float2*>(rr + I + i);
+    g0 = gv.x;
+    g1 = gv.y;
+    u0 = uv.x;
+    u1 = uv.y;
+  } else {
+    g0 = rr[i];
+    g1 = rr[i + 1];
+    u0 = rr[I + i];
+    u1 = rr[I + i + 1];
+  }
+  if (has_gate) {
+    g0 = __fadd_rn(g0, dg0);
+    if (two) g1 = __fadd_rn(g1, dg1);
+  }
+  if (has_up) {
+    u0 = __fadd_rn(u0, du0);
+    if (two) u1 = __fadd_rn(u1, du1);
+  }
+  if (!two) {
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, eval_glu_act(act, exact, g0, u0));
+    return;
+  }
+  const float a = eval_glu_act(act, exact, g0, u0);
+  const float b = eval_glu_act(act, exact, g1, u1);
+  if (o.also && !o.q8) {
+    o.also[size_t(row) * I + i] = a;
+    o.also[size_t(row) * I + i + 1] = b;
+  }
+  if (o.q8) {
+    put_q8_pairs<true>(o, row, blk, a, b);
+  } else if (o.mid) {
+    uint32_t h, m, l;
+    split3(a, b, &h, &m, &l);
+    *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
+    *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
+    *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
+  } else if (o.f32) {
+    *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
+  } else if (o.hi) {
+    *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = pack_bf16(a, b);
+  } else {
+    o.y[size_t(row) * ld_out + i] = a;
+    o.y[size_t(row) * ld_out + i + 1] = b;
   }
 }
 
@@ -1633,10 +1679,10 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
       throw std::logic_error("swiglu_split: invalid packed LoraGlu ranks or pointers");
     if (rows <= 0 || I <= 0) return;
     if (rows == 1) {
-      launch_dependent(k_swiglu_lora_packed<1>, dim3(1, ceil_div(I, 256)), dim3(128), L, gu, ld, I, o, I, rows, lora,
+      launch_dependent(k_swiglu_lora_packed<1>, dim3(1, ceil_div(I, 64)), dim3(256), L, gu, ld, I, o, I, rows, lora,
                        act, exact);
     } else {
-      launch_dependent(k_swiglu_lora_packed<8>, dim3(ceil_div(rows, 8), ceil_div(I, 256)), dim3(128), L, gu, ld, I, o,
+      launch_dependent(k_swiglu_lora_packed<8>, dim3(ceil_div(rows, 8), ceil_div(I, 64)), dim3(256), L, gu, ld, I, o,
                        I, rows, lora, act, exact);
     }
     return;
