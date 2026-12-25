@@ -563,8 +563,10 @@ __global__ void k_planes_embed(const int* tokens, const uint8_t* __restrict__ W,
 }
 
 // out[r ld + c] = W[idx[r ld + c]] . x[r] for c < count[r ld] (k_dots_blocks): a warp a dot, lane l the words of 4
-// values l, l + 32, .. of the row in order, a fmaf chain, the lanes added by the tree xor 16, 8, 4, 2, 1.
-constexpr int kDotsWarps = 4;
+// values l, l + 32, .. of the row in order, a fmaf chain, the lanes added by the tree xor 16, 8, 4, 2, 1.  A lane's
+// kDotsAhead words are read before the chain takes them (a whole row of 2048 values at once): a candidate's row is
+// anywhere in the table, so each read waits on memory, and words read one after another wait one after another.
+constexpr int kDotsWarps = 4, kDotsAhead = 16;
 __global__ void __launch_bounds__(32 * kDotsWarps) k_planes_dots(const uint8_t* __restrict__ W,
                                                                  const uint16_t* __restrict__ D, int K, const int* idx,
                                                                  const int* count, float* out, size_t ld,
@@ -575,15 +577,23 @@ __global__ void __launch_bounds__(32 * kDotsWarps) k_planes_dots(const uint8_t* 
   if (c >= count[size_t(r) * ld]) return;
   const size_t n = size_t(idx[size_t(r) * ld + c]);
   const float4* xr = reinterpret_cast<const float4*>(x + size_t(r) * ldx);
+  const int words = K / 4;
   float s = 0.f;
-  for (int q = lane; q < K / 4; q += 32) {
-    float v[4];
-    word_values(W, D, n, K, q, v);
-    const float4 b = xr[q];
-    s = __fmaf_rn(v[0], b.x, s);
-    s = __fmaf_rn(v[1], b.y, s);
-    s = __fmaf_rn(v[2], b.z, s);
-    s = __fmaf_rn(v[3], b.w, s);
+  for (int q0 = lane; q0 < words; q0 += 32 * kDotsAhead) {
+    float v[kDotsAhead][4];
+#pragma unroll
+    for (int m = 0; m < kDotsAhead; ++m)
+      if (q0 + 32 * m < words) word_values(W, D, n, K, q0 + 32 * m, v[m]);
+#pragma unroll
+    for (int m = 0; m < kDotsAhead; ++m) {
+      const int q = q0 + 32 * m;
+      if (q >= words) break;
+      const float4 b = xr[q];
+      s = __fmaf_rn(v[m][0], b.x, s);
+      s = __fmaf_rn(v[m][1], b.y, s);
+      s = __fmaf_rn(v[m][2], b.z, s);
+      s = __fmaf_rn(v[m][3], b.w, s);
+    }
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
