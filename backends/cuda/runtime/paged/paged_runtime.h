@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/settled_weights.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -19,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -65,6 +67,16 @@ class PagedRuntime {
   // Populate out_tier[0..n_objects) (0 = pinned, 1 = pageable, 2 = no host backing) from live ObjectTable state.
   void fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const;
 
+  // A model whose weights all fit (settled_weights.h).  settle_weights, after a decode publish of `plan` whose weights
+  // are bound: remembers where they are when every weight object of the table holds its pool slot with its bytes there
+  // and nothing of it is still to move, else forgets.  weights_settled: that still holds, any change to a weight
+  // object, its contents or its hold since then ends it.  weights_stayed: the last publish also left them alone.
+  void settle_weights(const flyx_res_pass_plan& plan);
+  bool weights_settled() const noexcept;
+  bool weights_stayed() const noexcept { return last_load_diag_.weights_stayed && weights_settled(); }
+  // Whether publishing `plan` would leave every weight where it is, bindings included.
+  bool plan_keeps_weights(const flyx_res_pass_plan& plan, uint32_t phase) const;
+
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is.
   bool is_resident_object(int tid) const;
@@ -108,6 +120,7 @@ class PagedRuntime {
   // 0 D2H.
   void mark_dual_copy_host(int tid) {
     if (tid >= 0) dual_copy_host_tids_.insert(tid);
+    unsettle();
   }
   bool is_dual_copy_host(int tid) const { return dual_copy_host_tids_.count(tid) != 0; }
 
@@ -142,6 +155,7 @@ class PagedRuntime {
   std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
   size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
+  size_t shared_pool_prefill_reach_bytes() const { return prefill_pool_reach_bytes_; }
   size_t shared_pool_prefill_arena_bytes() const { return prefill_arena_end_ - prefill_arena_begin_; }
   size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
 
@@ -153,7 +167,10 @@ class PagedRuntime {
 
   const flyx_res_vmm_cost& vmm_cost() const { return vmm_cost_; }
   uint32_t active_classes_mask() const { return active_classes_mask_; }
-  void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
+  void set_active_classes_mask(uint32_t mask) {
+    active_classes_mask_ = mask;
+    unsettle();
+  }
 
   bool has_plan() const { return has_plan_; }
   uint32_t plan_phase() const { return plan_phase_; }
@@ -162,8 +179,10 @@ class PagedRuntime {
   // value holds while it stays (bind_kv.h paged_round_backed).  Never 0.
   uint64_t backing_epoch() const { return backing_epoch_.load(std::memory_order_acquire); }
   int plan_pull_ahead() const { return pull_ahead_; }
-  // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
-  const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
+  // Every range pinned as resident at load_plan (the executor never releases one): the objects' own fixed-VA ranges,
+  // and the shared pool's slots, whole objects (object, 0, bytes).
+  const std::vector<StepPiece>& fixed_resident_pieces() const { return fixed_resident_holds_; }
+  const std::vector<StepPiece>& pool_resident_pieces() const { return pool_resident_holds_; }
   // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
@@ -196,12 +215,25 @@ class PagedRuntime {
     uint64_t async_evict_pageable_bytes = 0;
     uint64_t promoted_in_place_bytes = 0;
     double async_evict_arm_ms = 0.0;
+    bool weights_stayed = false;  // the publish took the plan without its weights (settled_weights.h)
   };
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
+  // The device pool's trim, counted in the publish's VMM calls (it may give back the stream arena's held granules).
+  void trim_device_pool(size_t target_free_bytes) { dev_pool_.trim(target_free_bytes, &load_vmm_stats_); }
+  // A decode publish's trim of the idle device pages its plan does not hold, run once the buffers its bind takes from
+  // the pool next (the dense ring and the pageable expert stage: take_pageable_stage) took theirs: they reuse the
+  // pages the trim would give the driver, instead of making them anew.  Nothing pending: no call.
+  void trim_device_pool_after_decode_bind() {
+    const size_t keep = decode_device_keep_;
+    decode_device_keep_ = kNoDecodeDeviceTrim;
+    if (keep != kNoDecodeDeviceTrim && dev_pool_.free_bytes() > keep) dev_pool_.trim(keep, &load_vmm_stats_);
+  }
   size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
-  size_t reserved_host_pool_bytes() const { return reserved_host_pool_bytes_; }
+  // The bound plan's pinned peak: what it holds pinned, the room it keeps past its own peak included (the core's
+  // plan::kept_pinned_bytes); a publish keeps its host pool mapped up to it.
+  size_t plan_pinned_peak_bytes() const { return plan_pinned_peak_bytes_; }
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
@@ -267,13 +299,17 @@ class PagedRuntime {
   // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
   size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
   void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;
+  // The live pinned ceiling the host pool and the transfer buffers share (the backend's compute_live_pinned_ceiling):
+  // a publish takes it again when it budgets the transfers after its copies.  Unset: the ceiling the publish was given
+  // holds throughout.
+  void set_pinned_ceiling(std::function<size_t()> ceiling) { pinned_ceiling_ = std::move(ceiling); }
   size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
-  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t);
+  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t, const StayingWeights*);
   friend class PhaseSwitch;
   bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
                               bool allow_expert_gather);
@@ -282,6 +318,16 @@ class PagedRuntime {
 
   void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
                   size_t live_pinned_ceiling);
+  // The publish of a plan that leaves the settled weights alone.  False where it does not (nothing changed), or where
+  // its budget cuts the pool below their end (its translation has recorded the other objects' intents, which the whole
+  // publish that follows records again).  The weights keep the intents the last whole publish recorded for them (the
+  // planned host tier, releasing a host copy on a move, a drafter's resident flag where a prefill leaves it out): no
+  // byte, binding or budget reads them before the next whole publish records its own, only diagnostics do.
+  bool apply_plan_around_weights(const PlanInput& plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                                 size_t live_pinned_ceiling);
+  void unsettle() noexcept { settled_ = false; }
+  // A record's host copy as fill_live_host_tier codes it.
+  static uint8_t live_host_tier(const ObjectRecord& rec) noexcept;
   void arm_async_evictions(std::vector<EvictSegment> segments);
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
@@ -366,12 +412,22 @@ class PagedRuntime {
   bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
-  std::vector<StepPiece> resident_holds_;
-  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of resident_holds_ indexed by table object id
-  std::vector<StepPiece> fixed_resident_holds_;             // subset of resident_holds_ backed by per-object fixed VAs
+  // What the plan holds resident: ranges backed by per-object fixed VAs, and shared-pool slots (or objects of classes
+  // outside the plan's, carried).  An object is in one of the two.
+  std::vector<StepPiece> fixed_resident_holds_;
+  std::vector<StepPiece> pool_resident_holds_;
+  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of both, indexed by table object id
   void set_resident_bytes_index(int tid, size_t bytes);
-  void rebuild_resident_bytes_index();
+  void add_resident_bytes_index(const std::vector<StepPiece>& holds);
+  // The holds become these two, and the index theirs.
+  void set_resident_holds(std::vector<StepPiece> fixed, std::vector<StepPiece> pool);
+  void set_fixed_resident_holds(std::vector<StepPiece> fixed);
+  // Object `tid`'s fixed-VA holds become `pieces`.
+  void replace_fixed_holds(int tid, const std::vector<StepPiece>& pieces);
   std::vector<StepPiece> last_decode_resident_holds_;
+  SettledWeights settled_weights_;
+  bool settled_ = false;
+  uint64_t settled_changes_ = 0;                            // table_.weight_changes() when they settled
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
   std::unordered_set<int> decode_streamed_tids_;          // phase 1: dense-class weights the decode rounds stream
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
@@ -384,11 +440,12 @@ class PagedRuntime {
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
-  std::vector<StepPiece> decode_resident_specs_;            // all active decode-resident objects (KV/SC + weights)
-  std::unordered_set<int> decode_resident_tids_;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
-  size_t prefill_pool_end_bytes_ = 0;                       // high-water end of what the prefills touched
+  size_t prefill_pool_end_bytes_ = 0;                       // end of what the last prefill touched
+  // The farthest end any prefill since the plan was cleared touched: a decode publish keeps the arena mapped that far
+  // (no farther than it is), so that the next prompt as long maps nothing again.
+  size_t prefill_pool_reach_bytes_ = 0;
   size_t prefill_arena_begin_ = 0;                          // the last prefill's arena, the pool range it overwrote
   size_t prefill_arena_end_ = 0;
   size_t carried_prefill_bytes_ = 0;                        // the arena's first bytes, for the carried prefill bufs
@@ -406,8 +463,12 @@ class PagedRuntime {
   std::map<std::pair<int, size_t>, size_t> direct_span_held_end_;  // (object id, base offset) -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   size_t simulated_peak_dev_bytes_ = 0;
-  size_t reserved_host_pool_bytes_ = 0;
+  size_t plan_pinned_peak_bytes_ = 0;
+  static constexpr size_t kNoDecodeDeviceTrim = std::numeric_limits<size_t>::max();
+  size_t decode_device_keep_ = kNoDecodeDeviceTrim;  // the idle device bytes the bound decode plan keeps once its bind
+                                                     // took its buffers (trim_device_pool_after_decode_bind)
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
+  std::function<size_t()> pinned_ceiling_;  // set_pinned_ceiling
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

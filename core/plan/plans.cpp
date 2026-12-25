@@ -34,6 +34,7 @@ void Plans::clear_handles() {
   adaptive_checkpoints.clear();
   oom = false;
   prefill = nullptr;
+  bound = nullptr;
   vision = nullptr;
 }
 

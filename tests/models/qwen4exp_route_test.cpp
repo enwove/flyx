@@ -752,7 +752,8 @@ void run_tiny(const std::string& dir, const std::string& stem) {
         for (const auto& pt : parts) part_bytes += pt.bytes;
         check(sum_kind(m, ObjectKind::drafter_weights) == part_bytes,
               stem + " +mtp: the parts' objects hold the parts' bytes");
-        // The layer part of an MoE MTP: its HC blocks (when present) plus its MoE FFN weights (paged and evicted during prefill).
+        // The layer part of an MoE MTP: its HC blocks (when present) plus its MoE FFN weights (paged and evicted during
+        // prefill), its routed experts among them unless they are an expert layer of their own (mtp_routed_experts).
         for (int b = 0; parts.size() == want && b < sd.n_blocks; ++b) {
           if (sd.blocks[b].kind != FLYX_BLOCK_MTP || sd.blocks[sd.blocks[b].mtp.mlp].kind != FLYX_BLOCK_MOE) continue;
           const auto pb = [&](int w) { return models::common::packed_weight_bytes(sd, w); };
@@ -761,9 +762,9 @@ void run_tiny(const std::string& dir, const std::string& stem) {
             return pb(h.down) + pb(h.up) + pb(h.inject) + pb(h.norm.w);
           };
           const flyx_moe_block& f = sd.blocks[sd.blocks[b].mtp.mlp].moe;
-          uint64_t moe_b = pb(f.norm.w) + pb(f.router) + pb(f.router_bias) + pb(f.router_logit_b) + pb(f.gate_up) +
-                           pb(f.gate) + pb(f.up) + pb(f.down) + pb(f.gate_b) + pb(f.up_b) + pb(f.down_b) +
-                           pb(f.post_conv) + pb(f.res_query);
+          uint64_t moe_b = pb(f.norm.w) + pb(f.router) + pb(f.router_bias) + pb(f.router_logit_b) + pb(f.gate_b) +
+                           pb(f.up_b) + pb(f.down_b) + pb(f.post_conv) + pb(f.res_query);
+          if (!models::drafters::mtp_routed_experts(sd, b)) moe_b += pb(f.gate_up) + pb(f.gate) + pb(f.up) + pb(f.down);
           if (f.loop_rank > 0) moe_b += pb(f.loop_ctrl_down) + pb(f.loop_ctrl_gain) + pb(f.loop_ctrl_forget);
           if (f.has_shared) moe_b += pb(f.shared_gate) + pb(f.shared_up) + pb(f.shared_down) + pb(f.shared_router);
           if (f.has_router_norm) moe_b += pb(f.router_norm.w) + pb(f.router_in);

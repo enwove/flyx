@@ -521,7 +521,7 @@ PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts)
 
 struct Harness {
   HardwareSpeeds hw = speeds();
-  std::unordered_set<uint64_t> decode_keys;
+  flyx::plan::KeySet decode_keys;
   PrefillPricingInputs in;
   Harness(const PrefillPassSplit& split, bool native, std::shared_ptr<const SessionKvGeometry> g) {
     in.split = &split;

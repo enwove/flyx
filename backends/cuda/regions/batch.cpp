@@ -68,6 +68,8 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
   if (round) {
     GdnBufs replay = bf;
     replay.d.sigmoid_output = gd.sigmoid_output;
+    replay.d.gate_first = gd.gate_first;
+    replay.d.norm_per_head = gd.norm_per_head;
     gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, g.gated.w,
               g.gated.eps, replay, s->P, ps.rows, nullptr, L, g.w_out.q8_inputs(), bp.rows, bp.first[i],
               g.lora.out_rank > 0 ? v.b.act + first * vd : nullptr);
@@ -78,7 +80,7 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
                       s->P, v.b.gdn_o + first * vd, ps.rows, L))
     return;
   const float* b = proj + C + vd;
-  const float* a = b + gd.nv;
+  const float* a = b + gd.updates * gd.nv;  // b: a row's u nv betas' inputs
   gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
            st);
   gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);

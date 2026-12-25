@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
@@ -184,6 +185,9 @@ HardwareSpeeds make_test_speeds() { return flyx::test::default_test_speeds(/*wit
 struct MockBackendState {
   int set_plan_calls = 0;
   int last_phase = -1;
+  std::vector<flyx_expert_move> moves;  // experts that changed places and the core has not taken
+  int moves_calls = 0;
+  int cache_layers = 0;  // the bound decode plan's layers with an expert cache
 };
 
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
@@ -245,9 +249,11 @@ void test_plan_request_from_loop_context() {
   ExpertHeatTable heat;
   HandPlan hand;
   std::vector<std::shared_ptr<const SessionKvGeometry>> built;
+  PromptTouchTable touch;
   LoopContext ctx;
   ctx.speeds = &sp;
   ctx.expert_heat = &heat;
+  ctx.prompt_touch = &touch;
   ctx.hand_plan_override = &hand;
   ctx.model_name = "synthetic";
   ctx.dense_cpu_fits.resize(3);
@@ -343,8 +349,12 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   MockBackendState mock_bm{};
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   LoopContext lctx;
   lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
   lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
   lctx.model = &model;
   lctx.planner = &planner;
@@ -446,7 +456,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   dec.is_decode_round = true;
   dec.rows = 1;
   dec.pos_begin = 4106;
-  CHECK(allocator.last_decode_resident_hash() == flyx::plan::resident_key_hash(allocator.last_decode_resident_keys()));
+  CHECK(allocator.last_decode_resident_hash() == allocator.last_decode_resident_keys().hash());
   const auto launch = loop.prepare_decode_launch(dec);
   CHECK(launch.ok && launch.already_active && launch.phase == 1);
   CHECK(loop.borrowed_decode_launches() == 1);
@@ -2912,7 +2922,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
   CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 4);
-  const std::unordered_set<uint64_t> no_pg;
+  const flyx::plan::KeySet no_pg;
 
   // A second interval independently confirms the new hot set. The first is never billed as rent.
   const DecodeRoutes prefix{{{0, active_delta}}, 80, 3, 17};
@@ -2953,6 +2963,13 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
       cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
   CHECK(ev_go.worth_swapping);
+  // Its only layer has a live expert cache: nothing to move.  Another layer's does not change the price.
+  const RebalanceEval ev_cached = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, 100.0, 200.0, 0.0, 0.0, /*cache_layers=*/{0});
+  CHECK(ev_cached.added_experts == 0 && !ev_cached.worth_swapping);
+  const RebalanceEval ev_other = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, 100.0, 200.0, 0.0, 0.0, /*cache_layers=*/{1});
+  CHECK(ev_other.worth_swapping && ev_other.saving_per_round_ms == ev_go.saving_per_round_ms);
 
   // The engine supplies budgets only. A preview must read resident experts from the allocator,
   // even immediately after a launch that needed only its identity.
@@ -2960,6 +2977,8 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   PlanAllocator allocator;
   MockBackendState backend{};
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  PublishOverhead request_overhead;
+  PromptTouchTable touch;
   LoopContext ctx;
   ctx.model = &model;
   ctx.allocator = &allocator;
@@ -2968,6 +2987,8 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   ctx.bmodel = reinterpret_cast<flyx_bmodel*>(&backend);
   ctx.speeds = &sp;
   ctx.expert_heat = &heat_prompt;
+  ctx.publish_overhead = &request_overhead;
+  ctx.prompt_touch = &touch;
   int builds = 0;
   ctx.build_manifest = [&](const ManifestRequest& mr) {
     ++builds;
@@ -3047,9 +3068,26 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   sample.plan_ms = sample.allocate_ms = 2.0;
   loop.observe_rebalance(4.0, sample);
   CHECK(std::abs(quote().swap_cost_ms - ev_go.swap_cost_ms - expensive / 2) < 1e-9);
+  CHECK(backend.set_plan_calls == 1);
+
+  // The overhead is the context's (the engine's), and outlives a request: the next request's loop, bound anew, prices
+  // its first swap on what the swaps before it measured, until the engine clears its runtime.
+  PublishOverhead engine_overhead;
+  ctx.publish_overhead = &engine_overhead;
   loop.bind(ctx, {});
   CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
-  CHECK(backend.set_plan_calls == 1);
+  sample.plan_ms = expensive / 4;
+  sample.allocate_ms = swap.transfer_ms + expensive - sample.plan_ms;
+  loop.observe_rebalance(swap.transfer_ms, sample);
+  CHECK(engine_overhead.observed_swaps == 1);
+  UnifiedExecutionLoop next_request;
+  next_request.bind(ctx, {});
+  const auto next_quote = next_request.evaluate_mid_decode_rebalance(req_cur.work, prefix, now, 200.0);
+  CHECK(std::abs(next_quote.swap_cost_ms - ev_go.swap_cost_ms - expensive) < 1e-9 && !next_quote.worth_swapping);
+  loop.bind(ctx, {});
+  CHECK(std::abs(quote().swap_cost_ms - ev_go.swap_cost_ms - expensive) < 1e-9);
+  engine_overhead = {};
+  CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
 }
 
 // Seeded multinomial counts: n draws from p by inverse CDF on mt19937_64's fully specified stream (no
@@ -4062,7 +4100,8 @@ void test_shape_guards_budget_drift() {
     return p.ok && p.cache_hit;
   };
   CHECK(hit_under(b));
-  CHECK(solved.ok && solved.held_peak_bytes > band && solved.held_peak_bytes < b.device_bytes);
+  // The winner, a pass-major shape quoted beside the layer-major one ranked first, may fill the device budget exactly.
+  CHECK(solved.ok && solved.held_peak_bytes > band && solved.held_peak_bytes <= b.device_bytes);
   CHECK(hit_under({b.device_bytes + band, b.pinned_bytes + band, b.ram_bytes + band}));
   CHECK(!hit_under({b.device_bytes + band + 1, b.pinned_bytes, b.ram_bytes}));
   CHECK(!hit_under({b.device_bytes, b.pinned_bytes + 64 * MiB, b.ram_bytes}));
@@ -4366,6 +4405,576 @@ void test_decode_bucket_transitions() {
   CHECK(w.decode_bucket_end(INT64_MAX, INT64_MAX) == INT64_MAX);
 }
 
+int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t capacity, uint32_t* n) {
+  auto* st = reinterpret_cast<MockBackendState*>(bm);
+  ++st->moves_calls;
+  *n = std::min<uint32_t>({capacity, uint32_t(st->moves.size()), 1u});  // one at a time: the loop asks until none is left
+  std::copy_n(st->moves.begin(), *n, out);
+  st->moves.erase(st->moves.begin(), st->moves.begin() + *n);
+  return st->moves.empty() ? 0 : 1;
+}
+
+// Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
+int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
+  *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 0, 1};
+  return 0;
+}
+
+// Rounds that replace a layer's experts (flyx_backend_api::expert_cache_moves): a steady round asks nothing, nor does
+// one whose solve gives the bound layout again (a server's sessions, more host memory); the round that publishes a
+// layout anew learns every move first and keeps the experts the device holds, also once the allocator forgot what it
+// bound.  A mid-decode rebalance leaves the live layers out, and where every layer with experts off the device is live,
+// the check reads no routes.  A decode plan the backend gave no live cache layer asks nothing at all.
+void test_expert_moves_learnt_before_a_solve() {
+  auto model = make_synthetic_model();
+  HardwareSpeeds speeds = make_test_speeds();
+  speeds.cpu_cold_bytes_per_ms = 0.0;
+  speeds.cold_layer_caps.clear();
+  ExpertHeatTable heat;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  mock_api.expert_cache_moves = mock_expert_cache_moves;
+  mock_api.expert_cache_layers = mock_expert_cache_layers;
+  mock_bm.cache_layers = 1;
+
+  PublishOverhead publish;
+  PromptTouchTable touch;
+  LoopContext lctx;
+  lctx.api = &mock_api;
+  lctx.publish_overhead = &publish;
+  lctx.prompt_touch = &touch;
+  lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+  lctx.model = &model;
+  lctx.planner = &planner;
+  lctx.allocator = &allocator;
+  lctx.speeds = &speeds;
+  lctx.expert_heat = &heat;
+  lctx.model_name = "synthetic_moe";
+  uint64_t state_epoch = 1, ram_bytes = 8192ull << 20;
+  int snapshots = 0;
+  lctx.decode_state_epoch = [&]() { return state_epoch; };
+  lctx.snapshot_state = [&](const WorkBatch&) {
+    ++snapshots;
+    RuntimeStateSnapshot st;
+    st.budgets.device_bytes = 1800ull << 20;
+    st.budgets.pinned_bytes = 4096ull << 20;
+    st.budgets.ram_bytes = ram_bytes;
+    st.decode_budgets = st.budgets;
+    st.active_classes_mask = ~0u;
+    st.allow_layer_by_layer = true;
+    st.include_lent_in_arena = true;
+    st.expert_cache = true;
+    st.decode_sessions = 2;  // (a server's: its layouts leave a second session room)
+    return st;
+  };
+  UnifiedExecutionLoop loop;
+  SessionBinding sb;
+  sb.session_id = 1;
+  sb.context_cap = 16384;
+  loop.bind(lctx, sb);
+  auto decode_at = [](int64_t pos) {
+    WorkBatch w;
+    w.rows = 1;
+    w.pos_begin = pos;
+    w.max_ctx = 16384;
+    w.session_id = 1;
+    w.is_decode_round = true;
+    return w;
+  };
+  WorkBatch prompt = decode_at(0);
+  prompt.is_decode_round = false;
+  prompt.rows = 512;
+  CHECK(loop.prepare_step(prompt).ok);
+  CHECK(loop.prepare_step(decode_at(512)).ok && allocator.active_phase() == 1 && allocator.expert_cache_live());
+
+  // A layer with experts on both sides.
+  std::vector<uint64_t> in, out;
+  for (int layer = 0; layer < 3 && (in.size() < 2 || out.size() < 2); ++layer) {
+    in.clear();
+    out.clear();
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      (allocator.last_decode_resident_keys().count(k) ? out : in).push_back(k);
+    }
+  }
+  CHECK(in.size() >= 2 && out.size() >= 2);
+  if (in.size() < 2 || out.size() < 2) return;
+  mock_bm.moves = {{out[0], in[0]}, {out[1], in[1]}};
+  const std::vector<flyx_expert_move> moved = mock_bm.moves;
+
+  const int asked = mock_bm.moves_calls, published = mock_bm.set_plan_calls;
+  CHECK(loop.prepare_decode_launch(decode_at(513)).already_active);
+  const int solved = snapshots;
+  for (int i = 1; i < 5; ++i) CHECK(loop.prepare_decode_launch(decode_at(513 + i)).already_active);
+  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published && snapshots == solved);
+  // A solve the bound layout serves (the facts changed, not the layout): the round runs on it, asking nothing.
+  ram_bytes += 64ull << 20;
+  ++state_epoch;
+  CHECK(loop.prepare_decode_launch(decode_at(518)).already_active);
+  CHECK(loop.prepare_step(decode_at(519)).allocated.already_active);
+  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published && mock_bm.moves.size() == moved.size());
+
+  plan::KeySet held = allocator.last_decode_resident_keys();  // what the device holds by then
+  for (const flyx_expert_move& m : moved) {
+    held.erase(m.out_key);
+    held.insert(m.in_key);
+  }
+  CHECK(loop.prepare_decode_launch(decode_at(4096)).ok);  // the next bucket's layout
+  CHECK(mock_bm.moves.empty() && mock_bm.moves_calls > asked);
+  // (Its longer K/V may take some of their room.)
+  const plan::KeySet& next = allocator.last_decode_resident_keys();
+  CHECK(std::all_of(next.begin(), next.end(), [&](uint64_t k) { return held.count(k) == 1; }));
+  CHECK(std::any_of(moved.begin(), moved.end(), [&](const flyx_expert_move& m) { return next.count(m.in_key) == 1; }));
+
+  // The allocator forgets what it bound (a failed publish, a test's invalidate): the backend still holds it, rounds
+  // moved more since, and the layout solved next keeps those too.
+  auto trade = [&](const plan::KeySet& residents) {
+    for (int layer = 0; layer < 3; ++layer) {
+      std::optional<uint64_t> held_one, cold_one;
+      for (int g = 0; g < 8; ++g) {
+        const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+        (residents.count(k) ? held_one : cold_one) = k;
+      }
+      if (held_one && cold_one) return std::vector<flyx_expert_move>{{*held_one, *cold_one}};
+    }
+    return std::vector<flyx_expert_move>{};
+  };
+  mock_bm.moves = trade(next);
+  CHECK(mock_bm.moves.size() == 1);
+  if (mock_bm.moves.empty()) return;
+  const flyx_expert_move again = mock_bm.moves.front();
+  allocator.invalidate();
+  CHECK(loop.prepare_decode_launch(decode_at(4097)).ok && mock_bm.moves.empty());
+  const plan::KeySet& kept = allocator.last_decode_resident_keys();
+  CHECK(kept.count(again.in_key) == 1 && kept.count(again.out_key) == 0);
+
+  // A mid-decode rebalance leaves out the layer whose rounds bring in what they route to (layer 0 here): its routes
+  // alone solve nothing; another layer's are priced.
+  CHECK(allocator.expert_cache_live_layers() == std::vector<int>{0} && !loop.expert_cache_takes_every_miss());
+  DecodeRoutes routed, later;
+  routed.rounds = 16;
+  routed.hits[0] = {64, 64, 0, 0, 0, 0, 0, 0};  // (a skew the heat takes in)
+  later = routed;
+  later.rounds = 80;
+  for (uint64_t& c : later.hits[0]) c += 8;
+  CHECK(later.since(routed).size() == 1);
+  const int quoted = snapshots;
+  CHECK(!loop.evaluate_mid_decode_rebalance(decode_at(4098), routed, later, 200.0).worth_swapping);
+  CHECK(snapshots == quoted);
+  routed.hits[1] = routed.hits[0];
+  later.hits[1] = {64, 64, 64, 64, 0, 0, 0, 0};
+  (void)loop.evaluate_mid_decode_rebalance(decode_at(4098), routed, later, 200.0);
+  CHECK(snapshots == quoted + 1);
+
+  // A decode plan with no live layer (every expert on the device, or none the backend may replace): its rounds move
+  // nothing, and the core does not ask.
+  mock_bm.cache_layers = 0;
+  CHECK(loop.prepare_decode_launch(decode_at(8192)).ok && !allocator.expert_cache_live());
+  mock_bm.moves = trade(allocator.last_decode_resident_keys());
+  const int before = mock_bm.moves_calls;
+  CHECK(loop.prepare_decode_launch(decode_at(12288)).ok && mock_bm.moves_calls == before);
+  mock_bm.moves.clear();
+
+  // Every layer whose experts the plan leaves off the device with a live cache: a rebalance check reads no routes
+  // (Generation::unified_check_mid_decode_heat_rebalance).
+  CHECK(!loop.expert_cache_takes_every_miss());
+  mock_bm.cache_layers = 3;  // (the synthetic manifest's three physical layers)
+  allocator.invalidate();
+  CHECK(loop.prepare_decode_launch(decode_at(12289)).ok && loop.expert_cache_takes_every_miss());
+}
+
+// The synthetic MoE model on the mock backend as the bound decode layout's tests run it: a snapshot of device_bytes on
+// the device beside pinned_bytes pinned and 8 GiB of RAM, layer by layer allowed, the lent memory in the arena and the
+// planner's shapes from 512 rows (min_shape_rows), then what `state` changes; the tree manifest reusable (the engine's
+// for a model with a tree) and one decode state epoch.  work(): session 1's batches (16,384 positions), with the host
+// compute and the bound pass rows the rig's fields give.
+struct BoundDecodeRig {
+  flyx::test::StubModel model = make_synthetic_model();
+  HardwareSpeeds speeds = make_test_speeds();
+  ExpertHeatTable heat;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  uint64_t device_bytes = 1900ull << 20, pinned_bytes = 4096ull << 20;
+  std::function<void(RuntimeStateSnapshot*)> state;  // (none: the snapshot as above)
+  uint64_t snapshot_calls = 0;
+  bool allow_host_compute = false, force_host_compute = false;
+  int bound_pass_rows = 0;
+  PublishOverhead publish;
+  PromptTouchTable touch;
+  LoopContext lctx;
+
+  BoundDecodeRig() {
+    lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
+    lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+    lctx.model = &model;
+    lctx.planner = &planner;
+    lctx.allocator = &allocator;
+    lctx.speeds = &speeds;
+    lctx.expert_heat = &heat;
+    lctx.model_name = "synthetic_moe";
+    lctx.reusable_tree_manifest = true;
+    lctx.decode_state_epoch = [] { return uint64_t(1); };
+    lctx.snapshot_state = [this](const WorkBatch&) {
+      ++snapshot_calls;
+      RuntimeStateSnapshot st;
+      st.budgets.device_bytes = device_bytes;
+      st.budgets.pinned_bytes = pinned_bytes;
+      st.budgets.ram_bytes = 8192ull << 20;
+      st.decode_budgets = st.budgets;
+      st.active_classes_mask = ~0u;
+      st.allow_layer_by_layer = true;
+      st.include_lent_in_arena = true;
+      st.min_shape_rows = 512;
+      if (state) state(&st);
+      return st;
+    };
+  }
+  BoundDecodeRig(const BoundDecodeRig&) = delete;  // its context points into it
+  BoundDecodeRig& operator=(const BoundDecodeRig&) = delete;
+
+  // A loop of session `session`'s, of `context` positions.
+  void bind(UnifiedExecutionLoop& loop, uint64_t session = 1, int64_t context = 16384) {
+    SessionBinding sb;
+    sb.session_id = session;
+    sb.context_cap = context;
+    loop.bind(lctx, sb);
+  }
+
+  // `rows` rows of session 1 from pos: a decode round or a prompt's pass.
+  WorkBatch work(int64_t pos, int rows, bool decode) const {
+    WorkBatch w;
+    w.rows = rows;
+    w.pos_begin = pos;
+    w.max_ctx = 16384;
+    w.session_id = 1;
+    w.is_decode_round = decode;
+    w.allow_host_compute = allow_host_compute;
+    w.force_host_compute = force_host_compute;
+    w.bound_pass_rows = bound_pass_rows;
+    return w;
+  }
+};
+
+// A short prompt on the bound decode layout (prompt_on_bound_decode, then try_bound_decode_launch for its decode
+// home): nothing solved or published for it, and the rounds after it keep that layout even where the prompt's routes
+// moved the heat (UnifiedPlanner::keep_decode_layout): no snapshot, no solve, no publish.  Only a prompt of fewer rows
+// than min_shape_rows qualifies, and only while the decode layout is the one bound.
+void test_prompt_on_bound_decode_keeps_layout() {
+  BoundDecodeRig rig;
+  rig.allow_host_compute = true;
+  UnifiedExecutionLoop loop;
+  rig.bind(loop);
+
+  // A first prompt: its layout solved and published, then the decode home.
+  CHECK(loop.prepare_step(rig.work(0, 600, false)).ok && rig.allocator.active_phase() == 0);
+  CHECK(loop.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.active_phase() == 1);
+  const int publishes = rig.mock_bm.set_plan_calls;
+  // The allocator alone says the session's decode layout is bound, with no snapshot (Generation asks it before the
+  // sequence's bound rows, and the planner only where those take the prompt).
+  const uint64_t snaps_bound = rig.snapshot_calls;
+  CHECK(loop.decode_layout_bound(rig.work(0, 40, false)) && !loop.decode_layout_bound(rig.work(40, 1, true)) &&
+        rig.snapshot_calls == snaps_bound);
+  // The next prompt, short, runs on the bound layout; a wide one would not.
+  CHECK(loop.prompt_on_bound_decode(rig.work(0, 40, false)));
+  CHECK(!loop.prompt_on_bound_decode(rig.work(0, 600, false)));
+  // Its routes move the heat.
+  std::vector<uint64_t> counts(64, 0);
+  counts[63] = 500;
+  const uint64_t heat_before = rig.heat.version();
+  CHECK(rig.heat.observe_prompt(2, counts) && rig.heat.version() != heat_before);
+  const uint64_t misses = rig.planner.decode_layout_cache_misses();
+  const auto home = loop.try_bound_decode_launch(rig.work(40, 1, true));
+  CHECK(home && home->ok && home->already_active);
+  const uint64_t snaps = rig.snapshot_calls;
+  for (int i = 0; i < 8; ++i) {
+    const PreparedExecution round = loop.prepare_decode_launch(rig.work(41 + i, 1, true));
+    CHECK(round.ok && round.already_active);
+  }
+  CHECK(rig.snapshot_calls == snaps && rig.planner.decode_layout_cache_misses() == misses &&
+        rig.mock_bm.set_plan_calls == publishes);
+  // A prompt layout published: the decode layout is not the bound one, and neither holds.
+  CHECK(loop.prepare_step(rig.work(0, 600, false)).ok && rig.allocator.active_phase() == 0);
+  CHECK(!loop.decode_layout_bound(rig.work(0, 40, false)) && !loop.prompt_on_bound_decode(rig.work(0, 40, false)));
+  CHECK(!loop.try_bound_decode_launch(rig.work(600, 1, true)));
+}
+
+// A prompt as wide as the planner's shapes (min_shape_rows) runs on the bound decode layout where its session keeps
+// room there for a pass of its rows (WorkBatch::bound_pass_rows: the width the engine priced, Engine::
+// priced_bound_pass_rows), and solves its own layout where that room is narrower or none; a short prompt takes the
+// layout either way.  Nothing is published for either.
+void test_wide_prompt_on_bound_decode_within_its_room() {
+  constexpr int kRows = 600;  // past min_shape_rows (512)
+  for (const int room : {0, 512, 1024}) {
+    BoundDecodeRig rig;
+    rig.allow_host_compute = true;
+    rig.bound_pass_rows = room;
+    UnifiedExecutionLoop loop;
+    rig.bind(loop);
+    const std::string what = "room for " + std::to_string(room) + " rows: ";
+    flyx::test::check(loop.prepare_step(rig.work(0, kRows, false)).ok && rig.allocator.active_phase() == 0 &&
+                          loop.prepare_step(rig.work(kRows, 1, true)).ok && rig.allocator.active_phase() == 1,
+                      what + "a first prompt and its decode layout");
+    const int publishes = rig.mock_bm.set_plan_calls;
+    const bool wide = loop.prompt_on_bound_decode(rig.work(0, kRows, false));
+    flyx::test::check(wide == (room >= kRows), what + "a prompt of " + std::to_string(kRows) + " rows " +
+                                                   (room >= kRows ? "runs on the bound layout" : "solves its own"));
+    flyx::test::check(loop.prompt_on_bound_decode(rig.work(0, 40, false)), what + "a short prompt runs on the layout");
+    flyx::test::check(rig.mock_bm.set_plan_calls == publishes, what + "nothing published");
+  }
+}
+
+// A session the bound decode layout was not walked for (another context: other K/V) joins it with its first short
+// prompt: the layout walked for its objects with every weight where it is, one publish as the decode home of the round
+// after the prompt, and the prompt runs on it.  The first session stays served (nothing it holds moved), neither
+// session's later prompts or rounds publish, and where the walk does not fit the budget the prompt solves its own
+// layout.
+void test_new_session_joins_bound_decode_layout() {
+  BoundDecodeRig rig;
+  rig.allow_host_compute = true;
+  // Session 1's batches, of 16,384 positions; the others' of 4,096.
+  auto work = [&](uint64_t session, int64_t pos, int rows, bool decode) {
+    WorkBatch w = rig.work(pos, rows, decode);
+    w.max_ctx = session == 1 ? 16384 : 4096;
+    w.session_id = session;
+    return w;
+  };
+  UnifiedExecutionLoop loop1, loop2, loop3;
+  rig.bind(loop1, 1, 16384);
+  rig.bind(loop2, 2, 4096);
+  rig.bind(loop3, 3, 4096);
+
+  // Session 1's first prompt: its layout solved and published, then its decode home.
+  CHECK(loop1.prepare_step(work(1, 0, 600, false)).ok);
+  CHECK(loop1.prepare_step(work(1, 600, 1, true)).ok && rig.allocator.active_phase() == 1);
+  const int publishes = rig.mock_bm.set_plan_calls;
+  const auto weights = rig.allocator.active_weights();
+  const std::vector<LayerResidency2D> layers = rig.allocator.active_layers();
+
+  // Session 2 is not one the layout serves: without the round after its prompt it does not join.
+  const WorkBatch prompt2 = work(2, 0, 40, false);
+  const WorkBatch first2 = work(2, 40, 1, true);
+  CHECK(!loop2.decode_layout_bound(prompt2) && loop2.decode_layout_published(prompt2));
+  CHECK(!loop2.prompt_on_bound_decode(prompt2) && rig.mock_bm.set_plan_calls == publishes);
+  // With it, one publish: its objects placed, no weight moved, session 1 still served.
+  CHECK(loop2.prompt_on_bound_decode(prompt2, &first2));
+  CHECK(rig.mock_bm.set_plan_calls == publishes + 1 && loop2.bound_layout_joins() == 1 &&
+        loop2.prompt_join_ms() >= 0.0);
+  CHECK(rig.allocator.active_phase() == 1 && rig.allocator.has_active_decode_session(1) &&
+        rig.allocator.has_active_decode_session(2));
+  CHECK(same_weight_layout(rig.allocator.active_weights(), weights) &&
+        rig.allocator.active_layers().size() == layers.size());
+  // Its rounds: the joined layout as their home, nothing published.
+  const auto home = loop2.try_bound_decode_launch(first2);
+  CHECK(home && home->ok && home->already_active);
+  for (int i = 0; i < 4; ++i) {
+    const PreparedExecution round = loop2.prepare_decode_launch(work(2, 41 + i, 1, true));
+    CHECK(round.ok && round.already_active);
+  }
+  CHECK(rig.mock_bm.set_plan_calls == publishes + 1);
+
+  // Each session's next short prompt runs on the layout with nothing published, whichever ran last.
+  const WorkBatch first1 = work(1, 650, 1, true);
+  CHECK(loop1.prompt_on_bound_decode(work(1, 610, 40, false), &first1) && loop1.prompt_join_ms() < 0.0);
+  CHECK(loop1.try_bound_decode_launch(first1).value_or(PreparedExecution{}).already_active);
+  const WorkBatch next2 = work(2, 85, 1, true);
+  CHECK(loop2.prompt_on_bound_decode(work(2, 45, 40, false), &next2) && loop2.prompt_join_ms() < 0.0);
+  CHECK(rig.mock_bm.set_plan_calls == publishes + 1 && loop2.bound_layout_joins() == 1);
+
+  // A session whose walk does not fit the budget solves its own layout for its prompt.
+  rig.device_bytes = 64ull << 20;
+  const WorkBatch first3 = work(3, 40, 1, true);
+  CHECK(!loop3.prompt_on_bound_decode(work(3, 0, 40, false), &first3));
+  CHECK(rig.mock_bm.set_plan_calls == publishes + 1 && !rig.allocator.has_active_decode_session(3));
+}
+
+// A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
+// CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.
+void test_prompt_off_decode_layouts_a_pass_cannot_read() {
+  struct Case {
+    const char* what;
+    std::function<void(RuntimeStateSnapshot*)> state;
+    bool cpu_experts;
+    std::function<bool(const PlanAllocator&)> holds;  // the decode layout is of the case
+  };
+  auto any_layer = [](const PlanAllocator& a, auto pred) {
+    for (const auto& l : a.active_layers())
+      if (l.physical_layer >= 0 && pred(l)) return true;
+    return false;
+  };
+  const std::vector<Case> cases = {
+      {"cold experts on the CPU", [](RuntimeStateSnapshot*) {}, true,
+       [&](const PlanAllocator& a) { return any_layer(a, [](const LayerResidency2D& l) { return l.cold_on_cpu; }); }},
+      {"dense layers streamed",
+       [](RuntimeStateSnapshot* st) {
+         st->decode_streamed_weights = true;
+         st->decode_stream_all = true;
+       },
+       false,
+       [&](const PlanAllocator& a) {
+         return any_layer(a, [](const LayerResidency2D& l) { return !l.dense_on_device; });
+       }},
+  };
+  for (const Case& c : cases) {
+    BoundDecodeRig rig;
+    rig.state = c.state;
+    rig.allow_host_compute = true;
+    rig.force_host_compute = c.cpu_experts;
+    UnifiedExecutionLoop loop;
+    rig.bind(loop);
+    const std::string what = c.what;
+    flyx::test::check(loop.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.active_phase() == 1,
+                      what + ": the decode layout bound");
+    flyx::test::check(c.holds(rig.allocator), what + ": the decode layout is of the case");
+    flyx::test::check(
+        !loop.prompt_on_bound_decode(rig.work(0, 40, false)) && !loop.prompt_on_bound_decode(rig.work(0, 8, false)),
+        what + ": a short prompt solves its own layout");
+  }
+}
+
+// A decode layout that keeps experts in pageable host memory (no room to pin them) takes a short prompt where staging
+// the groups its rows route to (core/plan/bound_pass_stage.h) costs less than the prompt's own layout with its two
+// publishes, and where the stage the layout was priced with holds those groups: the pass stages them as the rounds do.
+// Not where a publish costs nothing past its copies (every group routed, the pass's waits for its routers cost more
+// than the copies it saves), and not where the stage was priced for rounds narrower than the prompt; the engine's
+// bound_pass_rows (WorkBatch) prices it for the prompts the layout takes.
+void test_prompt_on_pageable_decode_layout_priced() {
+  struct Case {
+    const char* what;
+    double publish_ms;  // what a publish costs past its copies (PublishOverhead)
+    int top_k;          // the work estimate's routed experts a row (0: unknown, every pageable group of a layer)
+    int bound_rows;     // WorkBatch::bound_pass_rows
+    bool on_bound;
+  };
+  const Case cases[] = {
+      {"a publish costing a second, top_k unknown", 1000.0, 0, 0, true},
+      {"a publish costing nothing past its copies", 0.0, 0, 0, false},
+      {"the stage priced for rounds of one row", 1000.0, 1, 0, false},
+      {"the stage priced for the engine's bound rows", 1000.0, 1, 8, true},
+  };
+  constexpr int kRows = 8;
+  for (const Case& c : cases) {
+    BoundDecodeRig rig;
+    rig.pinned_bytes = 64ull << 20;  // no room to pin them: the rounds stage the ones they route to
+    rig.bound_pass_rows = c.bound_rows;
+    KeySet pageable;
+    for (int l = 0; l < 3; ++l)
+      for (int g = 0; g < 8; ++g)
+        pageable.insert(scoped_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, g, ObjectScope::shared, 0));
+    rig.allocator.seed_host_pageable_keys(pageable);
+    rig.publish = PublishOverhead{c.publish_ms, 1};
+    if (c.top_k > 0)
+      rig.lctx.estimate_step_work = [k = c.top_k](const ResourceManifest&, int, int, int64_t) {
+        StepWorkEstimate w;
+        w.moe_top_k = k;
+        return w;
+      };
+    UnifiedExecutionLoop loop;
+    rig.bind(loop);
+    const std::string what = c.what;
+    flyx::test::check(loop.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.active_phase() == 1,
+                      what + ": the decode layout bound");
+    int off_device = 0;
+    for (const auto& l : rig.allocator.active_layers())
+      if (l.physical_layer >= 0) off_device += l.total_experts - l.resident_experts;
+    flyx::test::check(off_device > 0, what + ": the decode layout keeps experts off the device");
+    const bool on = loop.prompt_on_bound_decode(rig.work(0, kRows, false));
+    const BoundPassStagePrice& st = rig.planner.last_bound_pass_stage();
+    flyx::test::check(on == c.on_bound, what + ": a prompt of " + std::to_string(kRows) + " rows " +
+                                            (c.on_bound ? "runs on the bound layout" : "solves its own layout") +
+                                            " (" + std::to_string(off_device) + " experts off the device)");
+    if (on)
+      flyx::test::check(st.layers > 0 && st.routed_bytes > 0.0 && st.routed_bytes <= double(st.all_bytes) &&
+                            st.routed_ms < st.own_layout_ms,
+                        what + ": priced on its routed groups (" + std::to_string(st.layers) + " layers, " +
+                            std::to_string(st.routed_ms) + " ms against " + std::to_string(st.own_layout_ms) + ")");
+  }
+}
+
+// A dense layer the decode reads in place from host memory: a prompt pass no wider than a round reads it so too, as its
+// own layout would, and runs on the bound decode layout; a wider one would read it once per tile of rows where its own
+// layout streams it, and solves its own layout.
+void test_bound_prompt_wider_than_a_round_over_host_dense_solves() {
+  BoundDecodeRig rig;
+  rig.device_bytes = 128ull << 20;  // room for some of the dense layers alone
+  UnifiedExecutionLoop loop;
+  rig.bind(loop);
+  CHECK(loop.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.active_phase() == 1);
+  bool dense_in_host = false;
+  for (const auto& l : rig.allocator.active_layers()) dense_in_host |= l.physical_layer >= 0 && !l.dense_on_device;
+  CHECK(dense_in_host);
+  CHECK(loop.prompt_on_bound_decode(rig.work(0, FLYX_MAX_ROWS, false)));
+  CHECK(!loop.prompt_on_bound_decode(rig.work(0, FLYX_MAX_ROWS + 1, false)));
+}
+
+// A decode layout kept for prompts' heat (keep_decode_layout) is rented: every round on it pays what it costs more than
+// the layout of the heat as it now is, and once the rounds paid what moving costs, the next prompt solves its own
+// layout and the decode layout of the heat after it (a ski rental across prompts).  With the decode expert cache on,
+// the layers the layout gives it pay none (unified_planner_test's test_heat_gap_skips_expert_cache_layers); this
+// rig's layout gives it no layer (none goes live), so the rent is the cache off's.
+void test_kept_decode_layout_rent() {
+  double rent_without_cache = 0.0;
+  for (const bool cache : {false, true}) {
+    BoundDecodeRig rig;
+    rig.device_bytes = 1000ull << 20;  // about half the experts
+    rig.state = [cache](RuntimeStateSnapshot* st) { st->expert_cache = cache; };
+    UnifiedExecutionLoop loop;
+    rig.bind(loop);
+    const std::string what = cache ? "the expert cache on: " : "the cache off: ";
+    flyx::test::check(loop.prepare_step(rig.work(0, 600, false)).ok && loop.prepare_step(rig.work(600, 1, true)).ok &&
+                          rig.allocator.active_phase() == 1,
+                      what + "the first prompt and its decode layout");
+    // A prompt's routes move the heat to experts the layout leaves in host memory, layer by layer.
+    bool moved = false;
+    for (const auto& l : rig.allocator.active_layers()) {
+      if (l.physical_layer < 0 || l.total_experts <= 0 || l.resident_experts >= l.total_experts) continue;
+      std::vector<uint64_t> counts(size_t(l.total_experts), 1);
+      std::vector<bool> resident(size_t(l.total_experts), false);
+      for (int e : l.resident_expert_ids) resident[size_t(e)] = true;
+      for (int e = 0; e < l.total_experts; ++e)
+        if (!resident[size_t(e)]) counts[size_t(e)] = 400;
+      moved |= rig.heat.observe_prompt(l.physical_layer, counts);
+    }
+    flyx::test::check(moved, what + "the heat moved");
+    flyx::test::check(loop.prompt_on_bound_decode(rig.work(0, 40, false)), what + "a short prompt runs on the layout");
+    const auto home = loop.try_bound_decode_launch(rig.work(40, 1, true));
+    flyx::test::check(home && home->ok && home->already_active, what + "and its decode home keeps it");
+    const KeptDecodeRent first = rig.planner.kept_decode_rent();
+    if (cache)
+      flyx::test::check(rig.allocator.expert_cache_live_layers().empty() && first.rate_ms == rent_without_cache,
+                        what + "no layer the cache's: the cache off's rent (" + std::to_string(first.rate_ms) + " ms)");
+    else
+      rent_without_cache = first.rate_ms;
+    flyx::test::check(first.rate_ms > 0.0 && first.swap_ms > 0.0 && first.rounds == 0,
+                      what + "a round on the kept layout pays rent (" + std::to_string(first.rate_ms) + " ms of " +
+                          std::to_string(first.swap_ms) + ")");
+    const uint64_t due_at = uint64_t(std::ceil(first.swap_ms / first.rate_ms));
+    flyx::test::check(due_at > 1 && due_at < 100000, what + "the rent reaches a move in " + std::to_string(due_at));
+    const int publishes = rig.mock_bm.set_plan_calls;
+    for (uint64_t i = 0; i + 1 < due_at; ++i) {
+      const PreparedExecution round = loop.prepare_decode_launch(rig.work(41, 1, true));
+      if (!round.ok || !round.already_active) break;
+    }
+    flyx::test::check(rig.planner.kept_decode_rent().rounds + 1 == due_at && !rig.planner.kept_decode_rent().due() &&
+                          rig.mock_bm.set_plan_calls == publishes,
+                      what + "the rounds before it run on the kept layout");
+    flyx::test::check(loop.prompt_on_bound_decode(rig.work(0, 40, false)), what + "and a prompt still takes it");
+    (void)loop.prepare_decode_launch(rig.work(41, 1, true));
+    flyx::test::check(rig.planner.kept_decode_rent().due(), what + "one round more and the rent is due");
+    flyx::test::check(!loop.prompt_on_bound_decode(rig.work(0, 40, false)), what + "the next prompt solves");
+    // The normal path: the prompt's layout, then the decode layout of the heat, nothing kept past it.
+    flyx::test::check(loop.prepare_step(rig.work(41, 40, false)).ok && loop.prepare_step(rig.work(81, 1, true)).ok &&
+                          rig.allocator.active_phase() == 1 && rig.planner.kept_decode_rent().layout_hash == 0,
+                      what + "the decode layout solved for the heat");
+  }
+}
+
 // Solo and multi-session batched steady decode fast path: skips snapshot_state() and full re-plan on steady rounds
 // when decode_state_epoch matches, and still invalidates cleanly on phase switch, bucket crossing, heat rebalance,
 // speeds version bump, decode_state_epoch bump, planner cache clear, and multi-session layout eviction.
@@ -4382,9 +4991,13 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
   uint64_t snapshot_calls = 0;
   uint64_t device_bytes = 1900ull << 20;
 
+  PublishOverhead publish;
+  PromptTouchTable touch;
   auto make_ctx = [&]() {
     LoopContext lctx;
     lctx.api = &mock_api;
+    lctx.publish_overhead = &publish;
+    lctx.prompt_touch = &touch;
     lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
     lctx.model = &model;
     lctx.planner = &planner;
@@ -4587,6 +5200,14 @@ int main() {
   test_r6_amortization_policy_keys_home_and_wide();
   test_r6_policy_flip_changes_home_choice();
   test_r6_home_key_reads_rates_through_version_band();
+  test_expert_moves_learnt_before_a_solve();
   test_solo_and_batched_steady_decode_skips_snapshot_state();
+  test_prompt_on_bound_decode_keeps_layout();
+  test_wide_prompt_on_bound_decode_within_its_room();
+  test_new_session_joins_bound_decode_layout();
+  test_prompt_off_decode_layouts_a_pass_cannot_read();
+  test_prompt_on_pageable_decode_layout_priced();
+  test_bound_prompt_wider_than_a_round_over_host_dense_solves();
+  test_kept_decode_layout_rent();
   return flyx::test::finish("unified_execution_loop_test");
 }

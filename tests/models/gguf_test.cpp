@@ -6,7 +6,8 @@
 // what they mean without a backend.  And files no model here can be built
 // from are refused with a message; and NVFP4 matrices take NVFP4 inputs on a
 // device with FP4 tensor cores where their K allows, bf16 ones on a device
-// without them or with another word, NVFP4 ones when asked for by name.
+// without them or with another word, NVFP4 ones when asked for by name.  And
+// GgufMeta's per-block arrays and signed reals, from a header made here.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,11 +16,13 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
+#include "models/gguf.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
@@ -678,12 +681,67 @@ void same_drafter(const std::string& dir) {
   }
 }
 
+// GgufMeta's per-block integer arrays (counts: NemoChonk's per-layer keys, read as llama.cpp's get_key_or_arr reads
+// them) and signed reals (signed_real): an array as it is, its zeros kept; a scalar given for every block; an array of
+// another length, an entry below the minimum, of another kind or past int64 refused, naming the entry; a real of
+// either sign, an integer read as one, the fallback where the key is absent, a string or an infinity refused.
+void meta_arrays() {
+  const nlohmann::json header = {
+      {"source", {{"format", "gguf"}}},
+      {"arch", "nemochonk"},
+      {"gguf",
+       {{"nemochonk.attention.head_count_kv", {0, 1, 0, 0, 1}},
+        {"nemochonk.feed_forward_length", 0},
+        {"nemochonk.expert_feed_forward_length", 1856},
+        {"nemochonk.mixed", {1, -2, 3, 4, 5}},
+        {"nemochonk.texts", {1, "two", 3, 4, 5}},
+        {"nemochonk.huge", std::numeric_limits<uint64_t>::max()},
+        {"nemochonk.ssm.decay_min", -20.0},
+        {"nemochonk.rope.freq_base", 1000000.0},
+        {"nemochonk.far", std::numeric_limits<double>::infinity()},
+        {"nemochonk.name", "tiny"}}}};
+  const models::GgufMeta m(header);
+  // Whether read() throws, its message holding `because`.
+  auto refuses = [](const std::function<void()>& read, const std::string& because) {
+    try {
+      read();
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what()).find(because) != std::string::npos;
+    }
+    return false;
+  };
+  check(m.counts("attention.head_count_kv", 5) == std::vector<int64_t>{0, 1, 0, 0, 1},
+        "a per-block array as it is, its zeros kept");
+  check(m.counts("feed_forward_length", 5) == std::vector<int64_t>(5, 0), "a scalar 0 given for every block");
+  check(m.counts("expert_feed_forward_length", 3, 1) == std::vector<int64_t>(3, 1856),
+        "a scalar given for every block");
+  check(m.counts("mixed", 5, -2) == std::vector<int64_t>{1, -2, 3, 4, 5}, "a minimum below 0 keeps a negative entry");
+  check(refuses([&] { m.counts("attention.head_count_kv", 4); }, "nemochonk.attention.head_count_kv: 5 entries"),
+        "an array of another length than the blocks' is refused");
+  check(refuses([&] { m.counts("attention.head_count_kv", 5, 1); }, "nemochonk.attention.head_count_kv[0]: below 1"),
+        "an entry below the minimum is refused, named");
+  check(refuses([&] { m.counts("mixed", 5); }, "nemochonk.mixed[1]: below 0"), "a negative entry is refused at 0");
+  check(refuses([&] { m.counts("texts", 5); }, "nemochonk.texts[1]: not an integer"),
+        "an entry of another kind is refused");
+  check(refuses([&] { m.counts("huge", 2); }, "nemochonk.huge: not an integer in range"),
+        "an integer past int64 is refused");
+  check(refuses([&] { m.counts("ssm.decay_min", 5); }, "not an integer"), "a real is no integer array");
+  check(refuses([&] { m.counts("block_count", 5); }, "GGUF without nemochonk.block_count"), "an absent key is refused");
+  check(m.signed_real("ssm.decay_min", 0.0) == -20.0, "a negative real");
+  check(m.signed_real("rope.freq_base", 0.0) == 1e6, "a positive real");
+  check(m.signed_real("feed_forward_length", 1.0) == 0.0, "an integer read as a real");
+  check(m.signed_real("ssm.absent", -1.5) == -1.5, "the fallback where the key is absent");
+  check(refuses([&] { m.signed_real("name", 0.0); }, "nemochonk.name: not a finite number"), "a string is refused");
+  check(refuses([&] { m.signed_real("far", 0.0); }, "nemochonk.far: not a finite number"), "an infinity is refused");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 2) return 2;
   const std::string dir = argv[1];
+  meta_arrays();
   for (const char* name : {"tiny_w4a4.flyx", "tiny_w4a4_a16.flyx", "tiny_nvfp4.flyx", "tiny_nvfp4.gguf"})
     fp4_inputs_by_device(dir + "/" + name);
   activations_asked(dir);

@@ -56,6 +56,10 @@ struct PrefillStepSpeeds {
   // uses), never a joint bound. 0/negative/non-finite = pcie_h2d_bytes_per_ms. price_walk_pass runs these reads on the
   // host-to-device link beside the H2D pulls, capped together at the faster of the two single-path rates.
   double pcie_mapped_bytes_per_ms = 0.0;
+  // Per step, the rate of its in-place reads of expert groups (StepWalk::host_read_expert_bytes) where it is not
+  // pcie_mapped_bytes_per_ms: a prompt pass's expert GEMM reading them in place
+  // (HardwareSpeeds::pass_expert_read_bytes_per_ms).  Empty, or one per step; 0 at a step: pcie_mapped_bytes_per_ms.
+  std::vector<double> pass_expert_read_bytes_per_ms;
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
   double host_pin_alloc_bytes_per_ms = 0.0;  // HardwareSpeeds::host_pin_alloc_bytes_per_ms (0 = unmeasured)
 
@@ -155,8 +159,8 @@ struct MoveInCost {
   uint64_t d2h_bytes = 0;           // leaving single-copy residents saved whole to pinned host: an estimate (see
                                     // `estimated`)
   uint64_t d2h_pageable_bytes = 0;  // the same, saved to a pageable host copy (wp.host_pageable / host_tier)
-  uint64_t stage_ring_alloc_bytes = 0;  // the candidate's pinned stage ring (WalkResult::stage_ring_bytes), allocated
-                                        // before its first pull; set by the caller, never by count_move_in
+  uint64_t stage_ring_alloc_bytes = 0;  // the pinned stage ring the candidate page-locks before its first pull
+                                        // (walk_stage_ring_alloc_bytes); set by the caller, never by count_move_in
   uint64_t leave_bytes = 0;         // every leaving resident (clean ones only unmap)
   uint64_t map_granules = 0;        // entering residents' granules (rounding: count_move_in)
   uint64_t unmap_granules = 0;      // leaving residents' granules
@@ -438,6 +442,8 @@ struct ResidencySolverInput {
   uint32_t stream_arena_kind_mask = ~0u;
   // Passed to WalkOptions::include_lent_in_arena (true when backend packs prefill Keep::lent slices into arena).
   bool include_lent_in_arena = false;
+  // Passed to WalkOptions::stage_ring_floor_bytes: the pinned stage ring the passes before this one used.
+  uint64_t stage_ring_floor_bytes = 0;
   // Passed to WalkOptions::pack_resident_weights_in_pool (true when backend packs resident weights 256B-aligned).
   bool pack_resident_weights_in_pool = false;
   // When false, skips building HandPlan rules / JSON text (UnifiedPlanner consumes walk_plan/walk_result directly).

@@ -9,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,7 +32,10 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
@@ -39,6 +44,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/prefill_shapes.h"
+#include "backends/common/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
@@ -48,8 +54,12 @@
 #include "core/plan/stream_arena.h"
 #include "core/speculation/calibrate.h"
 #include "ops/dtype/ggml.h"
+#include "models/common/decoder_tree.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/common/latent_experts.h"
+#include "tests/common/one_block.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -1720,6 +1730,219 @@ void nvfp4_cache_shapes_and_refusals() {
   }
 }
 
+// Opens a description as a model's file gives it, with the backend's `options`: "" where it opens (then closed), else
+// the backend's error (a refusal gives no model back).
+std::string open_refusal(const flyx_model_desc& desc, const char* options = nullptr) {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = options;
+  flyx_bmodel* bm = nullptr;
+  const int rc = api->open(&desc, &opts, &bm);
+  if (rc == 0) {
+    api->close(bm);
+    return "";
+  }
+  if (bm) return "(refused, yet a model given back)";
+  const char* error = api->last_error();
+  return error && *error ? error : "(refused without a message)";
+}
+
+// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
+// rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
+// false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
+template <class Model>
+void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bool opens) {
+  for (const ::flyx::test::RuleCase<Model>& c : cases) {
+    Model model;
+    c.set(model);
+    std::string why = "unset";
+    const bool passes = keeps_mode_rules(model.desc, &why);
+    const bool refused = c.rules && !c.refusal.empty();
+    if (refused) {
+      require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
+    } else {
+      require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
+      if (!opens || !c.refusal.empty()) continue;
+    }
+    const std::string error = open_refusal(model.desc);
+    require(error == (refused ? c.refusal : ""),
+            (std::string(c.what) + (refused ? ": open refuses it (" : ": opens (") + error + ")").c_str());
+  }
+}
+
+// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
+// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
+// cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
+// it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
+// one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
+// Whole models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
+// qwen4exp_cuda).
+void mode_rules_refused() {
+  using ::flyx::test::ExtendedKinds;
+  {
+    const ExtendedKinds zeroed;
+    std::string why = "unset";
+    require(keeps_mode_rules(zeroed.desc, &why) && why.empty(),
+            "the rules take zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
+    // An MTP layer over an MoE without hyper-connections names no new field (drafter_oom_names_drafter opens one)
+    ExtendedKinds moe_mtp;
+    moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
+    require(keeps_mode_rules(moe_mtp.desc, &why) && why.empty(),
+            "the rules take an MTP layer over an MoE without hyper-connections");
+  }
+  // Two rules broken together, refused for the first in cpu_ref's order (one_block.h rule_order_cases); an MTP layer's
+  // MoE without hyper-connections and its side rows (abi_checks.h mtp_rule, mtp_cases); NemoChonk's FFN rules on
+  // cpu_ref's description of its FFN blocks (FLYX_ACT_F32's, a squared-ReLU MLP's and experts', latent experts', side
+  // rows' and the bias on the logits': tests/common/latent_experts.h), each broken alone.  An MLP beside experts on the
+  // hidden rows without its norm after down, which cpu_ref words its own way, is bind's moe(), past the rules.
+  expect_refusals(::flyx::test::rule_order_cases(), false);
+  expect_refusals(::flyx::test::mtp_cases(), false);
+  expect_refusals(::flyx::test::latent_experts_cases(), false);
+  // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
+  // squared-ReLU experts in GGML blocks other than NVFP4 on 8-bit inputs alone, after the experts' own rules;
+  // squared-ReLU experts on the hidden rows (Nemotron-H's) on every input.
+  using M = ::flyx::test::LatentExperts;
+  namespace ac = ::flyx::backends::abi_checks;
+  // block `b`'s experts in GGML blocks of `dtype` (the rule reads the type alone, not the shapes), of inputs
+  // `activations`
+  static constexpr auto relu2_blocks = [](M& m, int b, int32_t dtype, int32_t activations) {
+    const flyx_moe_block& e = m.blocks[size_t(b)].moe;
+    for (const int w : {e.gate_up, e.down}) {
+      m.views[size_t(w)].dtype = dtype;
+      m.weights[size_t(w)].activations = activations;
+    }
+  };
+  const std::string inputs = ac::block_refusal(
+      FLYX_BLOCK_MOE, M::kMoe,
+      "latent RELU2 experts in GGML blocks with inputs other than 8-bit ones (--activations q8), which this backend "
+      "runs them on alone");
+  const std::vector<::flyx::test::RuleCase<M>> own = {
+      {"latent squared-ReLU experts in Q8_0 blocks of 8-bit inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_Q8_0, FLYX_ACT_Q8); }, ""},
+      {"latent squared-ReLU experts in MXFP4 blocks of exact's binary16 inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of bf16 inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, inputs},
+      {"latent squared-ReLU experts in MXFP4 blocks of MXFP8 inputs in passes, 8-bit ones in rounds",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_MXFP8_Q8); }, inputs},
+      {"latent squared-ReLU experts in NVFP4 blocks of their own inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_GGML_NVFP4, FLYX_ACT_FORMAT); }, ""},
+      {"float latent squared-ReLU experts of their own inputs",
+       [](M& m) { relu2_blocks(m, M::kMoe, FLYX_DT_BF16, FLYX_ACT_FORMAT); }, ""},
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of exact's binary16 inputs",
+       [](M& m) { relu2_blocks(m, M::kWide, FLYX_DT_GGML_MXFP4, FLYX_ACT_FORMAT); }, ""},
+      {"squared-ReLU experts on the hidden rows in MXFP4 blocks of bf16 inputs",
+       [](M& m) { relu2_blocks(m, M::kWide, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16); }, ""},
+      {"latent squared-ReLU experts of a limit below 0 in MXFP4 blocks of bf16 inputs: the experts' own rules first",
+       [](M& m) {
+         relu2_blocks(m, M::kMoe, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+       },
+       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Limit)},
+  };
+  expect_refusals(own, false);
+}
+
+// HC READ and WRITE (flyx_hc_block), which this backend runs: the wide residual of
+// tests/common/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
+// broken alone is refused at open, before any device work, in backends/common/abi_checks.h's words, as cpu_ref
+// refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
+void wide_residual_rules() {
+  using ::flyx::test::WideResidual;
+  {
+    const WideResidual wide;
+    std::string why = "unset";
+    require(keeps_mode_rules(wide.desc, &why) && why.empty(),
+            ("the rules take a wide residual of HC READ and WRITE (" + why + ")").c_str());
+    const std::string error = open_refusal(wide.desc);
+    require(error.empty(), ("a wide residual of HC READ and WRITE opens (" + error + ")").c_str());
+    // No stack shares its rounds of several sequences (regions/batch_hc.cpp hc_model): each runs its own.
+    const flyx_backend_api* api = flyx_backend_get_api();
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    require(api->open(&wide.desc, &opts, &bm) == 0 && bm->need.hc_streams > 0 && !shared_stack(bm),
+            "a wide residual of HC READ and WRITE: no shared round");
+    api->close(bm);
+  }
+  expect_refusals(::flyx::test::hc_rule_cases(), true);
+}
+
+// bind_skeleton's FLYX_NODE_RES_MIX vectors (vec_weights) leave alone what a block binds itself (block_owned_weights):
+// every weight an HC READ or WRITE reads, its side read's included, and an MTP layer's side norm, so none
+// is held twice (once in its layer's object, once resident apart).
+void owned_weights_of_side_reads() {
+  using ::flyx::test::ExtendedKinds;
+  using ::flyx::test::WideResidual;
+  WideResidual wide;
+  flyx_hc_block& read = wide.blocks[WideResidual::kRead1].hc;
+  flyx_hc_block& other = wide.blocks[WideResidual::kRead2].hc;
+  read.has_side = 1;
+  read.side_weights = other.weights;  // [streams], read by the other READ too
+  read.side_norm = other.norm;        // a [hidden] vector the side read alone reads
+  other.norm.w = -1;
+  const std::vector<char> owned = block_owned_weights(wide.desc);
+  require(owned[size_t(read.side_norm.w)] == 1, "an HC READ's side norm is its layer's, not a res-mix vector");
+  bool all = true;
+  for (const flyx_block& b : wide.blocks)
+    if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE))
+      for (int w : {b.hc.weights, b.hc.retain, b.hc.norm.w, b.hc.side_weights})
+        all = all && (w < 0 || owned[size_t(w)] == 1);
+  require(all, "every HC READ's and WRITE's weights, retentions and norms are their layer's");
+  ExtendedKinds ext;
+  flyx_mtp_block& mtp = ext.blocks[ExtendedKinds::kMtp].mtp;
+  const int side = ext.blocks[ExtendedKinds::kMlp].mlp.gate;  // a weight no block's own fields mark
+  mtp.side_norm.w = side;
+  require(block_owned_weights(ext.desc)[size_t(side)] == 0, "an MTP layer's side norm without has_side: not read");
+  mtp.has_side = 1;
+  require(block_owned_weights(ext.desc)[size_t(side)] == 1, "an MTP layer's side norm is the layer's");
+}
+
+// The gated delta product, which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
+// updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
+// updates, keep the rules and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
+// broken alone (gdp_rule_cases) is refused before any device work in backends/common/abi_checks.h's words, as cpu_ref
+// refuses it (tests/backends/cpu_ref/open_test.cpp).
+void gated_delta_product_open() {
+  using ::flyx::test::GatedDeltaProduct;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  for (const int updates : {3, 1, 0}) {
+    const GatedDeltaProduct model(updates);
+    const std::string tag = "a gated delta product of " + std::to_string(updates) + " updates";
+    std::string why;
+    require(keeps_mode_rules(model.desc, &why) && why.empty(),
+            (tag + ": the rules take it (" + why + ")").c_str());
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
+    require(rc == 0 && bm, (tag + ": opens (" + error + ")").c_str());
+    if (rc != 0) continue;
+    bool dims = bm->states.gdn.size() == 2;
+    for (size_t i = 0; dims && i < bm->states.gdn.size(); ++i) {
+      const GdnDims& g = bm->states.gdn[i];
+      dims = g.updates == std::max(updates, 1) && g.g_min == -20.f &&
+             g.C() == flyx_gdn_state_channels(&model.states[i]) && g.C() == flyx_gdn_channels(&model.blocks[i].gdn);
+    }
+    require(dims, (tag + ": each state's dims carry the updates, the floor and the channels").c_str());
+    api->close(bm);
+  }
+  expect_refusals(::flyx::test::gdp_rule_cases(), true);
+}
+
+// DSA's open rules (backend_abi.h flyx_attn_block): NemoChonk's attention at test sizes (one_block.h's
+// DsaModel) opens, with index keys of 16 and of 32 bits, and each rule broken alone is refused by name before any
+// device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
+void dsa_rules() {
+  expect_refusals(::flyx::test::dsa_cases(), true);
+  ::flyx::test::DsaModel qsa;
+  qsa.attn().index_mode = FLYX_INDEX_QSA;
+  qsa.attn().index_key_bits = 8;
+  qsa.attn().index_w = -1;
+  qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+  const std::string error = open_refusal(qsa.desc);
+  require(error.empty(), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
+}
+
 // A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
 // block without an indexer may have, is refused at load, not run on the strides of 256.
 void sparse_attention_head_dim() {
@@ -1895,6 +2118,7 @@ void mtp_layer_stages() {
   std::string why;
   static float one = 1.f;  // only the pointers' presence is read
   static const double still = 0.0;
+  t.norm.w = &one;
   auto layer = [&](const AttnBlock& attn, const MlpBlock& mlp) {
     m.blocks = {e, attn, mlp};
     return supported(&m, t, &why);
@@ -1940,6 +2164,41 @@ void mtp_layer_stages() {
   g = f;
   g.per_layer = 0;
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
+  // Its FFN without hyper-connections: an MLP or MoE block that adds to the step's residual, an output norm after it
+  // (open's rule, cpu_ref's: mtp_cases in mode_rules_refused); an MoE's stages those of moe_layer's one row, no
+  // residual bank's or loop's.
+  auto ffn_refused = [&](const Block& ffn, const char* said, const char* what) {
+    m.blocks = {e, a, ffn};
+    require(!supported(&m, t, &why) && why.find(said) != std::string::npos, what);
+  };
+  MoeBlock x;
+  x.hidden = x.inter = 64;
+  x.n_experts = 4;
+  x.top_k = 2;
+  m.blocks = {e, a, x};
+  require(supported(&m, t, &why), "an MTP layer over an MoE block without hyper-connections");
+  MoeBlock y = x;
+  y.post_conv = &one;
+  ffn_refused(y, "an MTP layer's MoE block with a ShortConv", "an MTP layer's MoE before a ShortConv is refused");
+  y = x;
+  y.loop_rank = 2;
+  ffn_refused(y, "loop controls", "an MTP layer's MoE with loop controls is refused");
+  // A DSA indexer: with hyper-connections no draft step runs it.
+  b = a;
+  b.index_state = 0;
+  b.index_mode = FLYX_INDEX_DSA;
+  m.blocks = {e, b, f};
+  require(supported(&m, t, &why), "an MTP layer's DSA attention without hyper-connections");
+  HcBlock h;
+  h.streams = 2;
+  h.hidden = 64;
+  m.states.ring_width = 128;
+  m.blocks = {e, b, f, h};
+  MtpBlock wide = t;
+  wide.has_hc = true;
+  wide.hc_attn = wide.hc_ffn = wide.hc_head = 3;
+  require(!supported(&m, wide, &why) && why.find("a DSA indexer") != std::string::npos,
+          "an MTP layer with hyper-connections and a DSA indexer is refused");
 }
 
 // MTP's and EAGLE-4's drafts gather the target's embedding rows as stored: each is refused beside an embedding
@@ -1955,9 +2214,11 @@ void drafters_beside_scaled_embedding() {
   a.nh = a.nkv = 1;
   a.kv = 0;
   a.scale = 0.125f;  // 1 / sqrt(hd), as bind leaves a block without a scale of its own (an MTP layer's attention)
+  static float one = 1.f;  // only the pointer's presence is read
   MtpBlock t;
   t.embed = 0;
   t.attn = 1;
+  t.norm.w = &one;
   Eagle4Block g;
   g.hidden = g.target_hidden = 64;
   g.vocab = 512;
@@ -1972,6 +2233,199 @@ void drafters_beside_scaled_embedding() {
                                                              : "an MTP layer beside an embedding as stored opens");
     require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
                                                              : "EAGLE-4 beside an embedding as stored opens");
+  }
+}
+
+// The MLP beside an MTP layer's MoE (has_mlp) runs in the MTP's draft step with the experts: a block of the drafter's,
+// as the layer's attention and MoE are.  Its 8-bit inputs are the drafter's (RowNeeds::q8_drafter), the target's NVFP4
+// stack (RowNeeds::fp4) leaves it out, and a load binds it paged at the MTP's precision in the MTP's layer part, the
+// part models/drafters/drafter_tree.h (drafter_weight_parts) names it in.
+void mtp_moe_beside_mlp_is_drafter() {
+  {  // row_needs, from the blocks as bind leaves them: the target's attention NVFP4, the beside MLP's inputs 8 bits
+    enum { kEmbed, kAttn, kHead, kMtpAttn, kMtpMoe, kBeside, kMtp };
+    flyx_bmodel m;
+    m.hidden = m.states.ring_width = 64;
+    m.states.kv = {KvSpec{}, KvSpec{}};
+    uint8_t* const nvfp4 = reinterpret_cast<uint8_t*>(uintptr_t(16));  // only the pointers' presence is read
+    EmbedBlock e;
+    e.hidden = 64;
+    AttnBlock target;
+    target.hidden = target.hd = 64;
+    target.nh = target.nkv = 1;
+    target.kv = 0;
+    target.w_in.q = target.w_out.q = nvfp4;
+    AttnBlock a = target;
+    a.kv = 1;
+    a.w_in.q = a.w_out.q = nullptr;
+    HeadBlock h;
+    h.hidden = 64;
+    MoeBlock x;
+    x.hidden = x.inter = 64;
+    x.n_experts = 4;
+    x.top_k = 2;
+    x.mlp = kBeside;
+    MlpBlock f;
+    f.hidden = f.inter = 64;
+    f.w_gu.blk = f.w_down.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, 0, true}};  // FLYX_ACT_Q8
+    MtpBlock t;
+    t.embed = kEmbed;
+    t.head = kHead;
+    t.attn = kMtpAttn;
+    t.mlp = kMtpMoe;
+    m.blocks = {e, target, h, a, x, f, t};
+    const RowNeeds n = row_needs(&m);
+    require(n.q8_drafter && !n.q8_target && n.load_q8,
+            "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
+    require(n.fp4, "the target's NVFP4 stack leaves out the MLP beside an MTP layer's experts");
+  }
+  // A load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in.  The MTP's
+  // routed experts as Q5_K blocks are the part's too; as MXFP4 blocks they are the drafter's expert layer, the
+  // physical layer past the target's (models/drafters/drafter_tree.h, mtp_routed_experts).
+  for (const bool mxfp4 : {false, true}) {
+    enum { kEmbed, kMtpAttn, kMtpMoe, kBeside, kHead, kMtp, kBlocks };
+    enum { wSquare, wGate, wUp, wDown, wRouter, wTable, wNorm, wFc, kWeights };
+    constexpr int E = 4, MH = 256, MI = 256, V = 64;
+    auto q5k = [](size_t count, uint32_t seed) {
+      std::mt19937 rng(seed);
+      std::vector<uint8_t> b(count * 176);
+      for (auto& v : b) v = uint8_t(rng());
+      for (size_t k = 0; k < count; ++k) {
+        const uint16_t d = ops::float_to_f16_bits(0.0005f), dmin = ops::float_to_f16_bits(0.0004f);
+        std::memcpy(&b[k * 176], &d, 2);
+        std::memcpy(&b[k * 176 + 2], &dmin, 2);
+      }
+      return b;
+    };
+    std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // the attention's q, k, v and o, the MLP's projections
+    std::vector<uint16_t> fc(size_t(MH) * 2 * MH, 0x3C00u);
+    std::vector<uint16_t> table(size_t(V) * MH, 0x3C00u);    // the embedding's, the head's
+    std::vector<uint16_t> norm_w(MH, 0x3F80u);
+    std::vector<float> router(size_t(E) * MH, 0.f);
+    // MXFP4: 17 bytes a 32 values, each block's E8M0 scale 2^-8 and codes at random.
+    auto mxfp4_blocks = [](size_t count, uint32_t seed) {
+      std::mt19937 rng(seed);
+      std::vector<uint8_t> b(count * 17);
+      for (size_t k = 0; k < b.size(); ++k) b[k] = k % 17 == 0 ? uint8_t(119) : uint8_t(rng());
+      return b;
+    };
+    const auto bank = [&](size_t values, uint32_t seed) {
+      return mxfp4 ? mxfp4_blocks(values / 32, seed) : q5k(values / 256, seed);
+    };
+    const int bank_dt = mxfp4 ? FLYX_DT_GGML_MXFP4 : FLYX_DT_GGML_Q5_K;
+    const std::vector<uint8_t> gate = bank(size_t(E) * MI * MH, 701u), up = bank(size_t(E) * MI * MH, 702u),
+                               down = bank(size_t(E) * MH * MI, 703u);
+    const flyx_tensor_view views[kWeights] = {
+        {"square", FLYX_DT_BF16, 2, {MH, MH}, square.data(), square.size() * 2},
+        {"gate", bank_dt, 3, {E, MI, MH}, gate.data(), gate.size()},
+        {"up", bank_dt, 3, {E, MI, MH}, up.data(), up.size()},
+        {"down", bank_dt, 3, {E, MH, MI}, down.data(), down.size()},
+        {"router", FLYX_DT_F32, 2, {E, MH}, router.data(), router.size() * 4},
+        {"table", FLYX_DT_BF16, 2, {V, MH}, table.data(), table.size() * 2},
+        {"norm", FLYX_DT_BF16, 1, {MH}, norm_w.data(), norm_w.size() * 2},
+        {"fc", FLYX_DT_BF16, 2, {MH, 2 * MH}, fc.data(), fc.size() * 2},
+    };
+    flyx_weight weights[kWeights];
+    for (int w = 0; w < kWeights; ++w) weights[w] = flyx_weight{&views[w]};
+    flyx_state states[2]{};
+    states[0].kind = FLYX_STATE_KV;
+    states[0].draft = 1;
+    states[0].layers = 1, states[0].n_kv = 1, states[0].head_dim = MH;
+    states[1].kind = FLYX_STATE_RING;
+    states[1].layers = 1, states[1].width = MH;
+    const flyx_norm norm{wNorm, 0, 0.0, 1e-6}, none{-1, 0, 0.0, 1e-6};
+    flyx_block blocks[kBlocks]{};
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed = {MH, V, wTable, 0, none};
+    blocks[kMtpAttn].kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blocks[kMtpAttn].attn;
+    a.hidden = MH;
+    a.n_heads = a.n_kv = 1;
+    a.head_dim = a.rot_dim = MH;
+    a.theta = 10000.0;
+    a.norm = norm;
+    a.q_norm = a.k_norm = a.post_norm = none;
+    a.q = a.k = a.v = a.o = wSquare;
+    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = a.gate_w = -1;
+    a.kv = 0;
+    blocks[kMtpMoe].kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& x = blocks[kMtpMoe].moe;
+    x.hidden = MH;
+    x.inter = MI;
+    x.n_experts = E;
+    x.top_k = 2;
+    x.route_scale = 1.f;
+    x.norm = norm;
+    x.router = wRouter;
+    x.router_bias = x.router_logit_b = x.router_in = x.expert_scale = x.out_scale = -1;
+    x.post_conv = x.res_query = x.sconv = x.loop_ctrl_down = x.loop_ctrl_gain = x.loop_ctrl_forget = -1;
+    x.shared_gate = x.shared_up = x.shared_down = x.shared_router = -1;
+    x.gate_up = x.gate_b = x.up_b = x.down_b = -1;
+    x.router_norm = none;
+    x.separate_gate_up = 1;
+    x.gate = wGate, x.up = wUp, x.down = wDown;
+    x.has_mlp = 1, x.mlp = kBeside;
+    x.has_post_norm = 1, x.post_norm = norm;
+    x.has_out_norm = 1, x.out_norm = norm;
+    blocks[kBeside].kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = blocks[kBeside].mlp;
+    f.hidden = MH;
+    f.inter = MI;
+    f.norm = norm;
+    f.gate = f.up = f.down = wSquare;
+    f.has_post_norm = 1, f.post_norm = norm;
+    f.out_scale = f.per_layer_input = f.per_layer_gate = f.per_layer_proj = -1;
+    f.per_layer_norm = none;
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head = {MH, V, norm, wTable, V, 0.f, 0.f};
+    blocks[kMtp].kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& t = blocks[kMtp].mtp;
+    t.embed = kEmbed, t.head = kHead, t.attn = kMtpAttn, t.mlp = kMtpMoe;
+    t.norm_emb = t.norm_hidden = t.norm = norm;
+    t.fc = wFc;
+    t.ring = 1;
+    t.hc_attn = t.hc_ffn = t.hc_head = -1;
+    t.expert_layer = mxfp4 ? 1 : 0;  // the models' choice (drafters::mtp_experts_apart)
+    flyx_model_desc desc{};
+    desc.hidden = MH;
+    desc.vocab = V;
+    desc.n_weights = kWeights, desc.weights = weights;
+    desc.n_states = 2, desc.states = states;
+    desc.n_blocks = kBlocks, desc.blocks = blocks;
+    flyx_open_options opts{};
+    opts.max_ctx = 64;
+    flyx_bmodel* bm = nullptr;
+    require(flyx_backend_get_api()->open(&desc, &opts, &bm) == 0 && bm,
+            "an MTP layer over an MoE with an MLP beside its experts opens");
+    struct Closer {
+      flyx_bmodel* m;
+      ~Closer() { flyx_backend_get_api()->close(m); }
+    } closer{bm};
+    require(bm->skeleton != nullptr, "the load keeps its skeleton until the first plan");
+    const SkeletonData& sk = *bm->skeleton;
+    require(sk.is_draft.at(kBeside) && sk.is_mtp.at(kBeside),
+            "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
+    require(sk.block_is_paged.at(kBeside),
+            "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
+    if (!mxfp4)
+      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
+                  sk.drafter_expert_layer < 0 && sk.drafter_expert_block < 0,
+              "an MTP layer's Q5_K experts are the drafter's too (its layer part, whole), never a layer of experts");
+    else
+      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
+                  sk.drafter_expert_layer == int(sk.phys_wls.size()) && sk.expert_layers.size() == 1 &&
+                  sk.expert_layers.count(sk.drafter_expert_layer) == 1,
+              "an MTP layer's MXFP4 experts are the drafter's expert layer, the one past the target's");
+    const std::vector<::flyx::models::drafters::DrafterWeightPart> named =
+        ::flyx::models::drafters::drafter_weight_parts(
+            desc, [&](int w) -> uint64_t { return w >= 0 && w < kWeights ? views[w].nbytes : 0; });
+    require(named.size() == 2 && named[1].blocks == std::vector<int>{kMtpMoe, kBeside},
+            "the model names the MTP layer's MoE and the MLP beside it one part");
+    const std::vector<paged::DrafterPartSpec> bound = paged::drafter_part_blocks(bm);
+    require(bound.size() == named.size(), "the CUDA backend binds the drafter_weights parts the model names");
+    for (size_t k = 0; k < bound.size(); ++k)
+      require(bound[k].blocks == named[k].blocks,
+              ("drafter_weights part " + std::to_string(k) + ": the CUDA backend binds the blocks the model names")
+                  .c_str());
   }
 }
 
@@ -2598,6 +3052,39 @@ void replay_rows_right_sizing() {
             "replay_rows: wide_rows=64 model without wide lookup plans reclaims ~158 MiB GDN replay");
   }
 
+  // 30 gated delta products of NemoChonk Nano's shape (3 updates a row): a row's replay is its u keys, values and
+  // betas wide (GdnBufs::round at u = 3), so an 8-row plan's replay grows past the 1-row plan's by the u = 3 slots'
+  // growth beyond the same layers' at one update (every other buffer: the same in both, or not by rows), up to the
+  // device arena's rounding to the VMM granularity in each of the four sizes.
+  {
+    GdnDims g1{24, 24, 128, 64, 4};
+    GdnDims g3 = g1;
+    g3.updates = 3;
+    auto grow = [&](const GdnDims& gd) {
+      flyx_bmodel m(options);
+      m.hidden = 64;
+      m.vocab = 64;
+      m.wide_rows = FLYX_MAX_ROWS;
+      m.states.gdn.assign(30, gd);
+      flyx_seq_size sz_8{}, sz_1{};
+      m.round_plan_rows = {1, 8};
+      const bool ok8 = seq_size(&m, &layout, &sz_8) == 0;
+      m.round_plan_rows = {1};
+      const bool ok1 = seq_size(&m, &layout, &sz_1) == 0;
+      return ok8 && ok1 ? int64_t(sz_8.device) - int64_t(sz_1.device) : int64_t(-1);
+    };
+    auto replay = [](const GdnDims& gd, int rows) {
+      return int64_t(checkpoint_align(kGdnReplaySlots * GdnBufs::round(rows, gd).slot_stride * sizeof(float)));
+    };
+    const int64_t want = 30 * (replay(g3, 8) - replay(g3, 1) - replay(g1, 8) + replay(g1, 1));
+    const int64_t grow1 = grow(g1), grow3 = grow(g3);
+    const int64_t slack = vmm_supported() ? 2 * int64_t(vmm_granularity()) : 1;
+    require(grow1 >= 0 && grow3 >= 0 && std::llabs(grow3 - grow1 - want) < slack && want > (int64_t(29) << 20),
+            ("replay_rows: 3 updates a row widen an 8-row plan's GDN replay by the u = 3 rows (" +
+             std::to_string(grow3 - grow1) + " bytes, want " + std::to_string(want) + ")")
+                .c_str());
+  }
+
   // ShortConv replay scales with widest lowered round plan too.
   {
     flyx_bmodel m(options);
@@ -2841,18 +3328,79 @@ void backend_abilities_report() {
           "a model whose kernels launch fewer rows: theirs");
 }
 
-// The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
-// MTP drafter (Gemma 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason.
-// Per-layer inputs (E2B's and E4B's) take ordinary passes too.
+// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's
+// squared-ReLU experts on latent rows, and SwiGLU's on latent rows too; squared-ReLU experts on hidden rows are refused
+// nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
+// path, exact (which names no processor) and no option are not refused for it.  An MTP layer's MoE is the drafter's: it
+// refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
+// none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
+void experts_without_cpu_path() {
+  using M = ::flyx::test::LatentExperts;
+  const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
+  M model;
+  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");
+  {
+    M wide;  // its latent layer dense: the squared-ReLU experts on hidden rows alone
+    wide.blocks[M::kMoe] = wide.blocks[M::kSwiglu];
+    require(cpu_path_refusal(wide.desc).empty(), "squared-ReLU experts on the hidden rows: no option refused");
+    wide.blocks[M::kWide].moe.act = FLYX_MOE_SWIGLU;
+    wide.blocks[M::kWide].moe.latent = M::kLatent;
+    require(cpu_path_refusal(wide.desc) ==
+                "moe block " + std::to_string(M::kWide) + ": its experts have no CPU path (latent experts)",
+            "latent experts");
+  }
+  {
+    M draft;  // the latent layer an MTP layer's, the other experts gone
+    draft.blocks[M::kWide] = draft.blocks[M::kSwiglu];
+    draft.blocks[M::kMlp] = flyx_block{};
+    draft.blocks[M::kMlp].kind = FLYX_BLOCK_MTP;
+    draft.blocks[M::kMlp].mtp.mlp = M::kMoe;
+    require(cpu_path_refusal(draft.desc).empty(), "an MTP layer's experts are the drafter's");
+  }
+  for (const char* option : {"expert_path=hybrid", "expert_hybrid=1", "expert_hybrid=2"}) {
+    const std::string error = open_refusal(model.desc, option);
+    require(error == at + "(latent experts). Use expert_path=mapped instead of " + option + ".",
+            (std::string("open refuses ") + option + " (" + error + ")").c_str());
+  }
+  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=mapped,expert_hybrid=0",
+                             "expert_path=exact", "expert_path=exact,moe_nvfp4_rounds=mma"}) {
+    const flyx_backend_api* api = flyx_backend_get_api();
+    flyx_open_options opts{};
+    opts.options = option;
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc ? api->last_error() : "";
+    const int path = rc ? -1 : bm->opt.expert_path, want = option[0] && !std::strstr(option, "auto") ? 1 : 0;
+    if (!rc) api->close(bm);
+    require(rc == 0 && path == want,
+            (std::string("open takes \"") + option + "\", exact as mapped (" + error + ")").c_str());
+  }
+}
+
+// The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  An MTP layer
+// takes layer-major passes, with hyper-connections or without (NemoChonk's: its context runs on each sub-pass in
+// turn); a kv-shared MTP drafter (Gemma 4's assistant) is refused under the drafters' reason.  Per-layer inputs (E2B's
+// and E4B's) take ordinary passes too.
 void new_kinds_in_descriptor_checks() {
+  for (const bool hc : {false, true}) {
+    flyx_block mtp{};
+    mtp.kind = FLYX_BLOCK_MTP;
+    mtp.mtp.has_hc = hc;
+    flyx_model_desc t{};
+    t.blocks = &mtp;
+    t.n_blocks = 1;
+    require(layer_major_refusal(t) == nullptr,
+            hc ? "layer-major passes beside an MTP layer with hyper-connections"
+               : "layer-major passes beside an MTP layer without hyper-connections");
+  }
   flyx_block assistant{};
   assistant.kind = FLYX_BLOCK_KV_SHARED_MTP;
   flyx_model_desc a{};
   a.blocks = &assistant;
   a.n_blocks = 1;
   const char* drafter = layer_major_refusal(a);
-  require(drafter && std::string(drafter) == "an MTP or EAGLE-4 drafter",
-          "layer-major passes are refused beside a kv-shared MTP drafter, as beside MTP");
+  require(drafter && std::string(drafter) == "a kv-shared MTP or EAGLE-4 drafter",
+          "layer-major passes are refused beside a kv-shared MTP drafter");
   flyx_block inputs{};
   inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
   flyx_model_desc d{};
@@ -3371,6 +3919,94 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
 }
 
+// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
+// from its own description: the manifest's workspace of a prompt pass (models' target_workspace, op_sizing's sizing)
+// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no MXFP4 pass
+// experts (mxfp4_pass_block takes gpt-oss's gated ones alone): their stage keeps a bf16 view of up to 256 rows, which
+// the manifest counts too.
+void latent_mxfp4_stage_bounded() {
+  static const uint8_t payload[16] = {};
+  struct Shape {
+    const char* name;
+    int hidden, latent, inter;
+  };
+  constexpr int kExperts = 512, kTopK = 10;
+  for (const Shape& s : {Shape{"Nano", 3072, 768, 4096}, Shape{"Flash", 5632, 1536, 7168}}) {
+    auto experts = [&](int N) {
+      ExpertMat w;
+      w.n_experts = kExperts;
+      w.N = N;
+      w.blk.data = payload;
+      w.blk.dtype = FLYX_DT_GGML_MXFP4;
+      w.blk.q8 = true;
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = s.hidden;
+    f.inter = s.inter;
+    f.n_experts = kExperts;
+    f.top_k = kTopK;
+    f.act.kind = FLYX_MOE_RELU2;
+    f.latent = s.latent;
+    f.gate_up = experts(s.inter);  // up alone: squared-ReLU experts have no gate
+    f.down = experts(s.latent);
+    flyx_bmodel m;
+    m.hidden = s.hidden;
+    m.blocks = {f};
+    m.need = row_needs(&m);
+
+    std::deque<flyx_tensor_view> tensors;
+    std::vector<flyx_weight> weights;
+    auto weight = [&](int32_t dtype, std::initializer_list<int64_t> shape, uint64_t bytes) {
+      flyx_tensor_view t{};
+      t.dtype = dtype;
+      for (int64_t n : shape) t.shape[t.ndim++] = n;
+      t.nbytes = bytes;
+      tensors.push_back(t);
+      weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int(weights.size()) - 1;
+    };
+    const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& e = b.moe;
+    e.hidden = s.hidden, e.inter = s.inter, e.n_experts = kExperts, e.top_k = kTopK;
+    e.act = FLYX_MOE_RELU2, e.act_limit = 8.f;
+    e.norm = {weight(FLYX_DT_BF16, {s.hidden}, 2 * uint64_t(s.hidden)), 0, 0.0, 1e-6};
+    e.router = weight(FLYX_DT_BF16, {kExperts, s.hidden}, 2 * uint64_t(kExperts) * s.hidden);
+    e.router_bias = weight(FLYX_DT_F32, {kExperts}, 4 * uint64_t(kExperts));
+    e.gate = e.up = -1;  // up alone in gate_up: squared-ReLU experts have no gate
+    e.gate_up = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.inter, s.latent}, bank);
+    e.down = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.latent, s.inter}, bank);
+    e.post_conv = e.res_query = e.sconv = e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
+    e.loop_ctrl_down = e.loop_ctrl_gain = e.loop_ctrl_forget = -1;
+    e.shared_gate = e.shared_up = e.shared_down = e.shared_router = -1;
+    e.router_in = e.expert_scale = e.out_scale = e.mlp = -1;
+    e.latent = s.latent;
+    e.latent_down = weight(FLYX_DT_BF16, {s.latent, s.hidden}, 2 * uint64_t(s.latent) * s.hidden);
+    e.latent_up = weight(FLYX_DT_BF16, {s.hidden, s.latent}, 2 * uint64_t(s.hidden) * s.latent);
+    e.latent_norm = {weight(FLYX_DT_BF16, {s.latent}, 2 * uint64_t(s.latent)), 0, 0.0, 1e-6};
+    flyx_model_desc d{};
+    d.hidden = s.hidden;
+    d.n_weights = int(weights.size());
+    d.weights = weights.data();
+    d.n_blocks = 1;
+    d.blocks = &b;
+    const interfaces::op_sizing::GenericWorkspaceDims dims = models::common::target_workspace(d);
+
+    for (const int rows : {40, 195, 256, 372}) {
+      const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, dims, /*prefill=*/true);
+      const size_t carve = prefill_max_workspace_bytes(&m, rows, 0);
+      if (manifest < carve)
+        std::fprintf(stderr, "%s, %d rows: the manifest's %llu B, the carve's %zu B\n", s.name, rows,
+                     static_cast<unsigned long long>(manifest), carve);
+      require(manifest >= carve, (std::string(s.name) + "'s MoE layer, a pass of " + std::to_string(rows) +
+                                  " rows: the manifest's workspace bounds the carve")
+                                     .c_str());
+    }
+  }
+}
+
 // A prefill pass's generic carve of a MoE model (carve_prefill_workspace): the experts' execution buffers (gate|up then
 // down rows, activations, pairs, tasks, task classes, input stage) overlay slots p, a and b, h taken apart from slot b,
 // and what lives across the experts (h, post_raw, the routes' ids and weights) stays outside the overlay.  On a
@@ -3734,6 +4370,17 @@ void layer_major_carried_enclosing_rows() {
                 pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
             "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
   }
+  // A gated delta product's prefill (3 updates a token): gdn_chunk's pseudo-rows, a set at one update of 3 rows a
+  // token (GdnBufs::pseudo), and those rows' outputs (RowBufs::gdp_out) are core's term.
+  GdnDims gd3{24, 24, 128, 64, 4};
+  gd3.updates = 3;
+  for (const int rows : {1, 64, 8192, 16384}) {
+    const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * std::max(rows, gdn_chunk_rows()) &&
+                ps.floats() + size_t(ps.rows_cap) * size_t(gd3.nv) * size_t(gd3.dv) ==
+                    interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
+            "a gated delta product's GdnBufs::pseudo and its outputs match op_sizing::gdn_prefill_floats at 3 updates");
+  }
 }
 
 // prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
@@ -3887,6 +4534,47 @@ void decode_once_quote_dry_sizing() {
   require(prefill_rows_bytes(&m, 385) - prefill_rows_bytes(&m, 384) + vmm_granularity() > stage_gu &&
               prefill_rows_bytes(&m, 513) == prefill_rows_bytes(&m, 512),
           "the staging steps in at gate|up's 385 rows, once");
+}
+
+// The layers whose prompt passes copy their experts (paged_pass_gather_layer) are the ones the planner prices as copies
+// (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER), a sequence reserves the ring for whatever layout is bound as it is
+// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters, whose GEMMs run without the
+// group tables.
+void pass_gather_layer_rule() {
+  flyx_bmodel m;
+  m.paged_weights.reset(new paged::PagedWeightsState());
+  m.paged_weights->migrated = true;
+  m.paged_weights->gather_flags_published = true;  // a decode layout bound, every expert of the layer on the device
+  MoeBlock f;
+  f.hidden = 256;
+  f.inter = 256;
+  f.n_experts = 8;
+  f.top_k = 2;
+  f.described_experts = std::make_shared<PagedExpertLayer>();
+  static const uint8_t payload[1] = {};
+  for (ExpertMat* w : {&f.gate_up, &f.down}) {
+    w->blk.data = payload;
+    w->blk.dtype = FLYX_DT_GGML_Q4_K;
+    w->blk.q8 = true;
+  }
+  require(paged_pass_gather_layer(&m, f), "a paged layer of Q4_K experts: its prompt passes copy them");
+  require(paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true),
+          "a sequence reserves its ring, though no layout leaves its experts off the device");
+  f.lora.rank[0] = f.lora.in_rank = f.lora.max_rank = 8;
+  require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
+  require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
+}
+
+// A gathered slice's host waits for its count of copies (paged_pass_gather.h) only where no other stream waits for
+// the pass: not while the decode expert cache is live, whose turn (ExpertCacheTurn) the pass then holds.
+void pass_count_wait_rule() {
+  flyx_bmodel m;
+  m.paged_weights.reset(new paged::PagedWeightsState());
+  m.paged_weights->migrated = true;
+  require(paged::pass_waits_for_counts(&m), "no expert cache live: a gathered slice's host may wait for its count");
+  m.paged_weights->expert_cache.live_layers = 1;
+  require(!paged::pass_waits_for_counts(&m), "the expert cache live: the pass holds its turn, so it never waits");
+  m.paged_weights->expert_cache.live_layers = 0;
 }
 
 // prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
@@ -4043,6 +4731,61 @@ void prefill_floor_staging() {
                   "a float drafter or a target's own 8-bit inputs name no floor");
     }
   }
+}
+
+// The workspace a sequence keeps for a prompt pass on its bound decode layout (bound_pass_rows) covers every op such
+// a pass carves: the layers' (prefill_max_workspace_bytes), a DFlash drafter's paged context, whose tap stage of up to
+// 256 rows of n_taps target rows can be the widest of them, and the head's last row.  A reserve sized on the layers
+// alone is short where the context's carve is the widest, and the pass would fail (own_workspace).
+void bound_pass_workspace() {
+  const auto describe = [](flyx_bmodel& m) {
+    m.hidden = 512;
+    m.vocab = 4096;
+    m.wide_rows = FLYX_MAX_ROWS;
+    MlpBlock mlp;
+    mlp.hidden = 512;
+    mlp.inter = 1024;
+    m.blocks.push_back(mlp);
+    m.blocks.push_back(DFlashLayer{});
+    DFlashBlock df;
+    df.hidden = 512;
+    df.nh = 8;
+    df.nkv = 2;
+    df.hd = 64;
+    df.inter = 512;
+    df.block = 8;
+    df.n_taps = 8;
+    df.target_hidden = 4096;
+    df.first_layer = 1;
+    df.n_layers = 1;
+    m.blocks.push_back(df);
+    m.drafters.set(DrafterKind::kDFlash, 2);
+    m.need = row_needs(&m);
+  };
+  flyx_bmodel m;
+  describe(m);
+  bool context_widest = false;
+  for (const int w : {1, 16, 17, 64, 255, 256, 1024}) {
+    const size_t layers = prefill_max_workspace_bytes(&m, w, 0);
+    const size_t context =
+        carve_prefill_workspace(&m, w, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr, nullptr);
+    const size_t head = carve_prefill_workspace(&m, 1, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr);
+    require(prefill_pass_workspace_bytes(&m, w) == std::max({layers, context, head}),
+            "a pass's workspace is the widest of the layers', the drafter context's and the head's carves");
+    context_widest = context_widest || context > layers;
+  }
+  require(context_widest, "the drafter's context carves more than the layers at some width");
+  // The rows a sequence keeps room for are the ones its layout asks, no more than one pass of it takes, and none
+  // without a paged runtime or where none are asked.
+  BackendOptions o;
+  flyx_bmodel sized(o);
+  describe(sized);
+  require(bound_pass_rows(&sized, 1024, 4096) == 0, "no paged runtime: no room kept");
+  sized.paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {},
+                                            /*register_audit=*/false));
+  require(bound_pass_rows(&sized, 1024, 4096) == 1024 && bound_pass_rows(&sized, 1024, 300) == 300 &&
+              bound_pass_rows(&sized, 0, 4096) == 0,
+          "the layout's rows, no wider than a pass of the sequence, none where it asks none");
 }
 
 // prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
@@ -4593,7 +5336,7 @@ void drafter_oom_names_drafter() {
     mtp_blocks[2].moe.separate_gate_up = 1;
     mtp_blocks[2].moe.gate = 1, mtp_blocks[2].moe.up = 2, mtp_blocks[2].moe.down = 3, mtp_blocks[2].moe.gate_up = -1;
     mtp_blocks[2].moe.router = 4, mtp_blocks[2].moe.router_bias = -1;
-    mtp_blocks[2].moe.norm.w = -1;
+    mtp_blocks[2].moe.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[2].moe.post_conv = mtp_blocks[2].moe.res_query = mtp_blocks[2].moe.sconv = -1;
     mtp_blocks[2].moe.shared_router = -1;
     mtp_blocks[3].kind = FLYX_BLOCK_HEAD;
@@ -4602,7 +5345,8 @@ void drafter_oom_names_drafter() {
     mtp_blocks[4].mtp.embed = 0, mtp_blocks[4].mtp.head = 3, mtp_blocks[4].mtp.attn = 1;
     mtp_blocks[4].mtp.mlp = 2;
     mtp_blocks[4].mtp.ring = 1;
-    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = mtp_blocks[4].mtp.norm.w = -1;
+    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = -1;
+    mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[4].mtp.fc = -1;
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;
@@ -6500,7 +7244,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "prefill-quote") {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
+      pass_gather_layer_rule();
+      pass_count_wait_rule();
       prefill_floor_staging();
+      bound_pass_workspace();
       prefill_floor_nvfp4_pass_stage();
       stack_runs();
       generic_prefill_moe_overlay();
@@ -6528,6 +7275,7 @@ int main(int argc, char** argv) {
     backend_abilities_report();
     pinned_budget_left();
     copy_layout();
+    experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     pool_vmm_buf_lifecycle();
@@ -6538,6 +7286,7 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     mxfp4_pass_needs();
     moe_stage_views();
+    latent_mxfp4_stage_bounded();
     generic_prefill_moe_overlay();
     generic_prefill_hc_ple_slots();
     layer_major_carried_enclosing_rows();
@@ -6556,17 +7305,26 @@ int main(int argc, char** argv) {
     nvfp4_cache_shapes_and_refusals();
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
+    mode_rules_refused();
+    wide_residual_rules();
+    owned_weights_of_side_reads();
+    gated_delta_product_open();
+    dsa_rules();
     sparse_attention_head_dim();
     post_norm_adapters();
     variable_rank_adapters_sizing();
     mtp_layer_stages();
     drafters_beside_scaled_embedding();
+    mtp_moe_beside_mlp_is_drafter();
     batched_attention();
     staging_width();
     staging_file_ranges();
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
+    pass_gather_layer_rule();
+    pass_count_wait_rule();
     prefill_floor_staging();
+    bound_pass_workspace();
     prefill_floor_nvfp4_pass_stage();
     stack_runs();
     memory_granularity();

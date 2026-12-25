@@ -11,8 +11,8 @@ std::vector<uint16_t> split_bits(int rows, int n) {
   const size_t count = size_t(rows) * n;
   std::vector<uint16_t> parts(3 * count);
   for (int p = 0; p < 3; ++p)
-    CK(cudaMemcpy(parts.data() + p * count, sc.plane(p, rows, n, "the test"), count * sizeof(uint16_t),
-                  cudaMemcpyDeviceToHost));
+    CK(cuda_copy(parts.data() + p * count, sc.plane(p, rows, n, "the test"), count * sizeof(uint16_t),
+                 cudaMemcpyDeviceToHost));
   return parts;
 }
 
@@ -260,12 +260,12 @@ void test_rmsnorm() {
         const size_t cnt = size_t(R) * H;
         rmsnorm_split(dx, H, dw, 1.f, 1e-6f, R, H, Ls, false, nullptr, /*hi_only=*/false);
         std::vector<uint16_t> ref_hi(cnt), got_hi(cnt), got_mid(cnt), got_lo(cnt);
-        CK(cudaMemcpy(ref_hi.data(), sc.plane(0, R, H, "ref"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ref_hi.data(), sc.plane(0, R, H, "ref"), cnt * 2, cudaMemcpyDeviceToHost));
         for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, R, H, "clr"), 0xA5, cnt * 2));
         rmsnorm_split(dx, H, dw, 1.f, 1e-6f, R, H, Ls, false, nullptr, /*hi_only=*/true);
-        CK(cudaMemcpy(got_hi.data(), sc.plane(0, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(got_mid.data(), sc.plane(1, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(got_lo.data(), sc.plane(2, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got_hi.data(), sc.plane(0, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got_mid.data(), sc.plane(1, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got_lo.data(), sc.plane(2, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
         const bool ok = got_hi == ref_hi &&
                         std::all_of(got_mid.begin(), got_mid.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
                         std::all_of(got_lo.begin(), got_lo.end(), [](uint16_t v) { return v == 0xA5A5u; });
@@ -503,13 +503,13 @@ void test_round_rows_bf16() {
     const Vec rx = randv(size_t(many) * ldm, 50.0), ry = randv(rx.size(), 5.0);
     std::vector<float> hx(rx.begin(), rx.end()), hy(ry.begin(), ry.end());
     float *mx = dev<float>(hx.size()), *my = dev<float>(hy.size());
-    CK(cudaMemcpy(mx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(my, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(mx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(my, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
     round_rows_bf16(mx, ldm, nm, many, 0);
     add_rows_bf16(mx, ldm, my, ldm, nm, many, 0);
     CK(cudaGetLastError());
     std::vector<float> got_m(hx.size());
-    CK(cudaMemcpy(got_m.data(), mx, got_m.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(got_m.data(), mx, got_m.size() * 4, cudaMemcpyDeviceToHost));
     bool many_same = true;
     for (int r = 0; r < many; ++r)
       for (int c = 0; c < ldm; ++c) {
@@ -798,8 +798,8 @@ void test_lora_kernels() {
           bool same = true;
           for (int row = 0; row < rows; ++row) {
             const Vec base(y0.begin() + size_t(row) * N, y0.begin() + size_t(row + 1) * N);
-            CK(cudaMemcpy(y3, std::vector<float>(base.begin(), base.end()).data(), sizeof(float) * N,
-                          cudaMemcpyHostToDevice));
+            CK(cuda_copy(y3, std::vector<float>(base.begin(), base.end()).data(), sizeof(float) * N,
+                         cudaMemcpyHostToDevice));
             lora_up(u1 + size_t(row) * n, n, r, scale, lu, y3, N, 1, TL);
             const Vec one = down(y3, size_t(N));
             same &= std::equal(one.begin(), one.end(), all.begin() + size_t(row) * N);
@@ -882,7 +882,7 @@ void moe_lora_case(int E, int K, int I, int rg, int ru, int rd, float sg, float 
   const Vec u = ldu > 0 ? randv(size_t(rows) * ldu) : Vec{};
   const Vec y0 = randv(size_t(pairs) * ldy), x = randv(size_t(pairs) * I);
   int* d_ids = dev<int>(size_t(pairs));
-  CK(cudaMemcpy(d_ids, ids.data(), sizeof(int) * size_t(pairs), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_ids, ids.data(), sizeof(int) * size_t(pairs), cudaMemcpyHostToDevice));
   bf16* dbg = rg > 0 ? up_bf16(bg) : nullptr;
   bf16* dbu = ru > 0 ? up_bf16(bu) : nullptr;
   bf16* da = rd > 0 ? up_bf16(a) : nullptr;

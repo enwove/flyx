@@ -215,7 +215,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   float* d_dnb = up(dn_b);
   float* d_ew = up(ew);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* d_gu = dev<float>(size_t(R) * top_k * 2 * I);
   float* d_act = dev<float>(size_t(R) * top_k * I);
   float* d_fused = dev<float>(size_t(R) * top_k * I);
@@ -437,9 +437,9 @@ ExpertMat nvfp4_experts(int E, int N, int K, Vec* f64) {
     CK(cudaDeviceSynchronize());
     uint8_t* hq = q.data() + size_t(e) * N * (K / 2);
     uint8_t* hs = s.data() + size_t(e) * N * (K / 16);
-    CK(cudaMemcpy(hq, dq, size_t(N) * (K / 2), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(hs, ds, size_t(N) * (K / 16), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(&rs[size_t(e)], drs, sizeof(float), cudaMemcpyDeviceToHost));  // the matrix's scale, every row's
+    CK(cuda_copy(hq, dq, size_t(N) * (K / 2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hs, ds, size_t(N) * (K / 16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&rs[size_t(e)], drs, sizeof(float), cudaMemcpyDeviceToHost));  // the matrix's scale, every row's
     rs[size_t(e)] *= 0.5f + 0.25f * float(e);
     flyx_tensor_view qv{}, sv{}, s2v{};
     qv.dtype = FLYX_DT_U8;
@@ -501,7 +501,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   float* d_dnb = up(dn_b);
   float* d_ew = up(ew);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* d_raw = dev<float>(size_t(kR) * top_k * 2 * I);
   float* d_act = dev<float>(size_t(kR) * top_k * I);
   float* d_fused = dev<float>(size_t(kR) * top_k * I);
@@ -630,8 +630,8 @@ void nvfp4_case(int E, int top_k, int H, int I) {
 void expect_bits(const std::string& what, const float* a, const float* b, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<float> x(n), y(n);
-  CK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
   size_t diff = 0;
   for (size_t i = 0; i < n; ++i) diff += std::memcmp(&x[i], &y[i], 4) != 0;
   std::printf("  %-4s %-48s %zu of %zu differ\n", diff ? "FAIL" : "ok", what.c_str(), diff, n);
@@ -663,7 +663,7 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
                    &ew[size_t(r) * top_k]);
   float *d_x = up(x), *d_gub = up(gu_b), *d_dnb = up(dn_b), *d_ew = up(ew);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   const size_t n_act = size_t(R) * top_k * I, n_y = size_t(R) * H;
   float *d_act = dev<float>(n_act), *d_y = dev<float>(n_y), *d_act1 = dev<float>(n_act), *d_y1 = dev<float>(n_y);
   float *d_gu = dev<float>(size_t(R) * top_k * 2 * I), *d_act2 = dev<float>(n_act), *d_y2 = dev<float>(n_y);
@@ -729,7 +729,7 @@ void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
                    &ew[size_t(r) * top_k]);
   float *d_x = up(x), *d_gub = up(gu_b), *d_dnb = up(dn_b), *d_ew = up(ew);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   // A group: each projection's codes, then its scales, G experts each (an expert's planes as the matrix holds them)
   const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
   const size_t gu_d = size_t(2 * I) * H / l.values * l.stride, gu_s = size_t(2 * I) * H / l.values * l.scales * 2;
@@ -755,7 +755,7 @@ void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
     const cudaMemcpyKind kind = host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     const size_t e0 = size_t(g) * G;
     auto put = [&](size_t at, const void* plane, size_t stride) {
-      CK(cudaMemcpy(p + at, static_cast<const uint8_t*>(plane) + e0 * stride, G * stride, kind));
+      CK(cuda_copy(p + at, static_cast<const uint8_t*>(plane) + e0 * stride, G * stride, kind));
     };
     put(gu_data, w_gu.blk.data, gu_d);
     put(gu_scales, w_gu.blk.scales, gu_s);
@@ -763,7 +763,7 @@ void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
     put(dn_scales, w_dn.blk.scales, dn_s);
   }
   const uint8_t** d_bases = dev<const uint8_t*>(size_t(n_groups));
-  CK(cudaMemcpy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
   const ExpertGroupTable gu_gt{d_bases, gu_data, gu_scales, 0, G, 0}, dn_gt{d_bases, dn_data, dn_scales, 0, G, 0};
   MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
@@ -841,8 +841,8 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
     }
   kv16* dk = dev<kv16>(k16.size());
   kv16* dv = dev<kv16>(v16.size());
-  CK(cudaMemcpy(dk, k16.data(), k16.size() * sizeof(kv16), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dv, v16.data(), v16.size() * sizeof(kv16), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dk, k16.data(), k16.size() * sizeof(kv16), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dv, v16.data(), v16.size() * sizeof(kv16), cudaMemcpyHostToDevice));
   KvRef kv{dk, dv, nullptr, nullptr};
   kv.ring = ring;
   float* dq = up(q);
@@ -852,7 +852,7 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
   DevParams P{};
   P.position = base;
   DevParams* dP = dev<DevParams>(1);
-  CK(cudaMemcpy(dP, &P, sizeof(P), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dP, &P, sizeof(P), cudaMemcpyHostToDevice));
   attention(dq, kv, nh, nkv, hd, R, true, 0, float(scale), dP, nullptr, 0, d_out, nh * hd, d_part, splits, TL, 0,
             window, nullptr, ds);
   const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + " pos " +
@@ -881,7 +881,7 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
     DevParams P2{};
     P2.position = base + split;
     DevParams* dP2 = dev<DevParams>(1);
-    CK(cudaMemcpy(dP2, &P2, sizeof(P2), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dP2, &P2, sizeof(P2), cudaMemcpyHostToDevice));
     attention(dq, kv, nh, nkv, hd, split, true, 0, float(scale), dP, nullptr, 0, d_two, nh * hd, d_part, splits, TL, 0,
               window, nullptr, ds);
     attention(dq + size_t(split) * nh * hd, kv, nh, nkv, hd, R - split, true, 0, float(scale), dP2, nullptr, 0,
@@ -992,8 +992,8 @@ void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gat
       const int w1 = std::min(T, w0 == 0 ? first : w0 + len);
       KvRef kw = kv;
       if (w0 > 0) {  // staged: the window's keys alone, read at their own positions
-        CK(cudaMemcpy(sk, dk + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
-        CK(cudaMemcpy(sv, dv + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(sk, dk + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(sv, dv + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
         kw.k = sk - w0 * row;
         kw.v = sv - w0 * row;
       }
@@ -1023,7 +1023,7 @@ void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gat
       expect("flash pipe " + tag + ": float32 rows, the output's bits", down(sc.af32, n), one, 0.0);
     } else {
       std::vector<uint16_t> rows16(n);
-      CK(cudaMemcpy(rows16.data(), sc.abuf, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(rows16.data(), sc.abuf, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
       size_t bad = 0;
       for (size_t i = 0; i < n; ++i) bad += rows16[i] != to_bf16(one[i]);
       const std::string what = "flash pipe " + tag + ": bf16 rows, the output's rounded";
@@ -1034,8 +1034,8 @@ void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gat
         CK(cudaDeviceSynchronize());
         std::vector<int8_t> v(n);
         std::vector<float> d(n / 32);
-        CK(cudaMemcpy(v.data(), sc.q8, n, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(d.data(), sc.q8_scale, d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(v.data(), sc.q8, n, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(d.data(), sc.q8_scale, d.size() * sizeof(float), cudaMemcpyDeviceToHost));
         return std::pair{v, d};
       };
       FlashForms forms;
@@ -1078,7 +1078,7 @@ void route_case() {
   float* dw = dev<float>(want_w.size());
   moe_route(dl, nullptr, R, E, top_k, false, true, 0.f, 1.f, di, dw, TL, db);
   std::vector<int> got_i(want_i.size());
-  CK(cudaMemcpy(got_i.data(), di, got_i.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(got_i.data(), di, got_i.size() * sizeof(int), cudaMemcpyDeviceToHost));
   const bool same = got_i == want_i;
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "moe_route with the router's logit bias: the experts");
   g_fail += !same;
@@ -1376,7 +1376,7 @@ void yarn_case() {
   DevParams P{};
   P.position = base;
   DevParams* dP = dev<DevParams>(1);
-  CK(cudaMemcpy(dP, &P, sizeof(P), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dP, &P, sizeof(P), cudaMemcpyHostToDevice));
   KvRef kv{k16, v16, nullptr, nullptr};
   const int ld = (nh + 2 * nkv) * hd;
   MRoPE mrope{};
@@ -1388,7 +1388,7 @@ void yarn_case() {
               kPosPosition, false, d_q, kv, 0, 0, nullptr, 0, mrope, d_bias);
     const std::string how = table ? "rope_register's table" : "no table";
     expect("YaRN rotary of q (" + how + ")", down(d_q, want_q.size()), want_q, 2e-6);
-    CK(cudaMemcpy(got16.data(), k16 + size_t(base) * nkv * hd, got16.size() * sizeof(kv16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(got16.data(), k16 + size_t(base) * nkv * hd, got16.size() * sizeof(kv16), cudaMemcpyDeviceToHost));
     Vec got_k(got16.size());
     for (size_t i = 0; i < got16.size(); ++i) got_k[i] = __half2float(got16[i]);
     expect("YaRN rotary of k (binary16 cache, " + how + ")", got_k, want_k, 1e-3);
@@ -1397,7 +1397,7 @@ void yarn_case() {
   for (int r = 0; r < R; ++r)
     for (int i = 0; i < nkv * hd; ++i)
       want_v[size_t(r) * nkv * hd + i] = qkv[size_t(r) * ld + (nh + nkv) * hd + i] + bias[size_t(nh + nkv) * hd + i];
-  CK(cudaMemcpy(got16.data(), v16 + size_t(base) * nkv * hd, got16.size() * sizeof(kv16), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(got16.data(), v16 + size_t(base) * nkv * hd, got16.size() * sizeof(kv16), cudaMemcpyDeviceToHost));
   for (size_t i = 0; i < got16.size(); ++i) got_v[i] = __half2float(got16[i]);
   expect("q, k and v biases as attn_prep reads the rows (v in the cache)", got_v, want_v, 1e-3);
   CK(cudaFree(d_bias));
@@ -1454,7 +1454,7 @@ void act_rows_pairs_case() {
   float* d_x = up(x);
   float* d_gub = up(gu_b);
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   const size_t pairs = size_t(R) * top_k;
   float* d_gu = dev<float>(pairs * 2 * I);
   float* d_act = dev<float>(pairs * I);
@@ -1502,7 +1502,7 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
   for (int r = 0; r < R; ++r)
     for (int k = 0; k < top_k; ++k) eidx[size_t(r) * top_k + k] = seq[size_t(k) * R + r];
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* d_x = up(randv(size_t(R) * H, 0.02));
   float* d_gub = up(randv(size_t(E) * 2 * I, 1.0));
   float* d_ew = up(randv(size_t(M), 0.3));
@@ -1515,7 +1515,7 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
   const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(tuning, M, E, R);
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, nullptr, I, &msc, Lt, false, a16);
   std::vector<int> per(static_cast<size_t>(kMoeTaskClasses), 0);
-  CK(cudaMemcpy(per.data(), msc.n_tasks, per.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(per.data(), msc.n_tasks, per.size() * sizeof(int), cudaMemcpyDeviceToHost));
   moe_down(nullptr, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, Lt, a16, grouped, nullptr);
   // one class of ref-row tasks, ascending experts, an expert's pairs in order
   const int ref = plan.n == 1 && plan.tok[0] == 64 ? 32 : 64;
@@ -1531,9 +1531,9 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
     }
   }
   const int n_tasks = int(tasks.size());
-  CK(cudaMemcpy(sref.pairs, pairs.data(), pairs.size() * sizeof(int), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(sref.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(sref.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(sref.pairs, pairs.data(), pairs.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(sref.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
+  CK(cuda_copy(sref.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
   moe_mxfp4_bf16_stage(d_x, H, H, R, sref.bf16_a, TL);
   moe_mxfp4_bf16_pass(true, false, ref, sref.bf16_a, w_gu, I, I, H, sref, n_tasks, top_k, act, nullptr, I, TL, a16_ref);
   moe_mxfp4_bf16_pass(false, true, ref, a16_ref, w_dn, H, H, I, sref, n_tasks, top_k, MoeAct{}, sref.down_buf, H, TL);
@@ -1614,7 +1614,7 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   for (int r = 0; r < R; ++r)
     for (int k = 0; k < top_k; ++k) eidx[size_t(r) * top_k + k] = seq[size_t(k) * R + r];
   int* d_eidx = dev<int>(eidx.size());
-  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* d_x = up(randv(size_t(R) * H, 0.02));
   float* d_gub = up(randv(size_t(E) * 2 * I, 1.0));
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
@@ -1645,8 +1645,8 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   std::vector<int8_t> q_ref(size_t(M) * I), q_got(q_ref.size());
   std::vector<float> s_ref(size_t(M) * (I / 32)), s_got(s_ref.size());
   if (dn) {
-    CK(cudaMemcpy(q_ref.data(), sref.q8_a, q_ref.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(s_ref.data(), sref.q8_d, s_ref.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(q_ref.data(), sref.q8_a, q_ref.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(s_ref.data(), sref.q8_d, s_ref.size() * 4, cudaMemcpyDeviceToHost));
   }
   auto same = [](const Vec& a, const Vec& b) {  // the float32 values' bits (down() widens them exactly)
     if (a.size() != b.size()) return false;
@@ -1673,9 +1673,9 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
       }
     }
     const int n_tasks = int(tasks.size());
-    CK(cudaMemcpy(msc.pairs, pairs.data(), pairs.size() * sizeof(int), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(msc.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(msc.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(msc.pairs, pairs.data(), pairs.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(msc.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
+    CK(cuda_copy(msc.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
     bool s_gu = true, s_act = true, s_q8 = true, s_dn = true;
     if (f32) {
       CK(cudaMemset(d_out, 0xFF, n_out * sizeof(float)));
@@ -1690,8 +1690,8 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
       CK(cudaMemset(d_os, 0x55, s_got.size() * 4));
       moe_mxfp4_q8_pass(true, false, tok, msc.q8_a, msc.q8_d, w_gu, I, I, H, msc, n_tasks, top_k, act, nullptr, I,
                         TL, d_oq, d_os);
-      CK(cudaMemcpy(q_got.data(), d_oq, q_got.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(s_got.data(), d_os, s_got.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(q_got.data(), d_oq, q_got.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(s_got.data(), d_os, s_got.size() * 4, cudaMemcpyDeviceToHost));
       s_q8 = q_got == q_ref && std::memcmp(s_got.data(), s_ref.data(), s_got.size() * 4) == 0;
       CK(cudaMemset(d_out, 0xFF, n_out * sizeof(float)));
       moe_mxfp4_q8_pass(false, true, tok, sref.q8_a, sref.q8_d, w_dn, H_dn, H_dn, I, msc, n_tasks, top_k, MoeAct{},
@@ -1838,7 +1838,7 @@ void staging_helpers_case() {
   unsigned* bad = dev<unsigned>(2);
   auto counts = [&] {
     unsigned h[2];
-    CK(cudaMemcpy(h, bad, sizeof h, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(h, bad, sizeof h, cudaMemcpyDeviceToHost));
     CK(cudaMemset(bad, 0, 2 * sizeof(unsigned)));
     return std::pair{h[0], h[1]};
   };
@@ -1907,7 +1907,7 @@ void staging_helpers_case() {
     int* d_e = dev<int>(256);
     k_mxfp8_exps<<<1, 256>>>(d_e);
     std::vector<int> exps(256);
-    CK(cudaMemcpy(exps.data(), d_e, exps.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(exps.data(), d_e, exps.size() * sizeof(int), cudaMemcpyDeviceToHost));
     int exp_bad = 0;
     for (uint32_t e = 0; e < 256; ++e) exp_bad += exps[e] != int(ops::mxfp8_exponent(of_bits(e << 23 | 0x400000u)));
     const bool ok = differ == 0 && exp_bad == 0;
@@ -1935,7 +1935,7 @@ void tree_prep_case(int R, int base) {
   for (int r = 1; r < R; ++r) t.depth[r] = t.depth[int(rng() % uint32_t(r))] + 1;
   auto up_tree = [](const TreeRows& h) {
     TreeRows* d = dev<TreeRows>(1);
-    CK(cudaMemcpy(d, &h, sizeof h, cudaMemcpyHostToDevice));
+    CK(cuda_copy(d, &h, sizeof h, cudaMemcpyHostToDevice));
     return d;
   };
   TreeRows* d_tree = up_tree(t);
@@ -1961,8 +1961,8 @@ void tree_prep_case(int R, int base) {
   for (int r = 0; r < R; ++r) {  // a row alone at its depth's position, its K and V moved to the row's slot
     prep(r, 1, q3, ka, va, t.depth[r], nullptr);
     const size_t from = size_t(base + t.depth[r]) * row, to = size_t(base + r) * row;
-    CK(cudaMemcpy(k3 + to, ka + from, row * sizeof(kv16), cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(v3 + to, va + from, row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(k3 + to, ka + from, row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(v3 + to, va + from, row * sizeof(kv16), cudaMemcpyDeviceToDevice));
   }
   const std::string tag = std::to_string(R) + " rows (" + std::to_string(R - 1) + " drafts) at " + std::to_string(base);
   const Vec q = down(q1, qn), K = down_f16(k1, kvn), V = down_f16(v1, kvn);
@@ -2008,7 +2008,7 @@ void test_moe_weighted_sum_norm() {
     for (int& e : eidx) e = int(rng() % E);
     float *d_slots = up(slots), *d_ew = up(ew), *d_nw = up(nw), *d_bias = cs.bias ? up(bias) : nullptr;
     int* d_eidx = dev<int>(eidx.size());
-    CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
     const NextNorm then{d_nw, 0.f, 1e-5f};
     // the unfused pass: the weighted sum, then the next block's norm in 8 bits
     float* d_want = up(x0);
@@ -2276,8 +2276,8 @@ void test_gpt_oss() {
       }
       int* eidx = dev<int>(ids.size());
       float* ew = dev<float>(weights.size());
-      CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(ew, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(ew, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
       float* x = up(randv(size_t(R) * H, 0.25));
       float* gu_b = up(randv(size_t(E) * 2 * I, 0.2));
       float* dn_b = up(randv(size_t(E) * H, 0.2));
@@ -2299,8 +2299,8 @@ void test_gpt_oss() {
         const size_t de = size_t(m.N) * rb * l.stride;
         const size_t se = size_t(m.N) * rb * l.scales * sizeof(uint16_t);
         std::vector<uint8_t> hd(size_t(E) * de), hs(size_t(E) * se);
-        CK(cudaMemcpy(hd.data(), m.blk.data, hd.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hs.data(), m.blk.scales, hs.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hd.data(), m.blk.data, hd.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hs.data(), m.blk.scales, hs.size(), cudaMemcpyDeviceToHost));
         auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
         *d_off = 0;
         *s_off = align256(size_t(G) * de);
@@ -2316,7 +2316,7 @@ void test_gpt_oss() {
           std::memcpy(h + *d_off, hd.data() + size_t(e0) * de, size_t(cnt) * de);
           std::memcpy(h + *s_off, hs.data() + size_t(e0) * se, size_t(cnt) * se);
           if (g == 0) {
-            CK(cudaMemcpy(*vram0, h, *grp_bytes, cudaMemcpyHostToDevice));
+            CK(cuda_copy(*vram0, h, *grp_bytes, cudaMemcpyHostToDevice));
             bh[g] = *vram0;
           } else {
             void* dp = nullptr;
@@ -2325,7 +2325,7 @@ void test_gpt_oss() {
           }
         }
         *bases_d = dev<const uint8_t*>(groups);
-        CK(cudaMemcpy(*bases_d, bh.data(), size_t(groups) * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+        CK(cuda_copy(*bases_d, bh.data(), size_t(groups) * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
       };
       size_t gu_do = 0, gu_so = 0, gu_gb = 0, dn_do = 0, dn_so = 0, dn_gb = 0;
       std::vector<uint8_t*> gu_hosts, dn_hosts;
@@ -2370,8 +2370,8 @@ void test_gpt_oss() {
                     {BankRange{}, false}, dn_b, false, &gt_dn, act8);
       CK(cudaDeviceSynchronize());
       std::vector<float> wr(size_t(R) * H), gr(size_t(R) * H);
-      CK(cudaMemcpy(wr.data(), out_ref, wr.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(gr.data(), out_got, gr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(wr.data(), out_ref, wr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(gr.data(), out_got, gr.size() * sizeof(float), cudaMemcpyDeviceToHost));
       const bool same = takes && std::memcmp(wr.data(), gr.data(), wr.size() * sizeof(float)) == 0;
       const std::string what = std::string("grouped paged MXFP4 biased pass ") + (bf16_mode ? "bf16" : "q8+act8") +
                                " R=" + std::to_string(R) + " == unified, bit for bit";

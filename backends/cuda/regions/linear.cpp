@@ -108,10 +108,12 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   // rows or fewer (linear_f32).  Longer passes use the usual bf16 GEMM below (a router's too where moe_route_pass does
   // not take it, moe_layer), which on few outputs and many rows beats a float32 pass (Inkling-2-Mini's loop
   // controllers, 64 x 4608, 4096 rows on an A100: 177 us staged to bf16 and on the tensor cores against 664 us on
-  // linear_f32_pass).
-  if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
+  // linear_f32_pass), but FLYX_ACT_F32's (f32_inputs), whose inputs stay float32 in every pass: linear_f32_pass, a
+  // row's bits the same in a pass of any length.
+  if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows || W.f32_inputs)) {
     log_shape(L.opt, "f32", N, K, rows);
-    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st, &L);
+    if (rows <= 16 || L.round_rows) linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st, &L);
+    else linear_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
     return add_b();
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);

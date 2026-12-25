@@ -15,6 +15,7 @@
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
 #include "models/muse_glimmer/muse_glimmer.h"
+#include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4exp/qwen4exp.h"
 
@@ -662,6 +663,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"gemma4", gemma4::open, true, false, false, nullptr},
     {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
     {"nemotron_h_moe", nemotron_h::open, true, false, false, nullptr},
+    {"nemochonk", nemochonk::open, true, true, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a

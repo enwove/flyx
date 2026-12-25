@@ -13,6 +13,9 @@ namespace flyx::plan {
 struct Plans {
   flyx_plan* prefill = nullptr;   // prompt rows, prefill_chunk at a time
   flyx_plan* vision = nullptr;    // optional vision encoder (FLYX_PHASE_VISION)
+  // Prompt passes on a session's bound decode layout wider than `prefill`, up to the rows every session keeps room for
+  // (flyx_seq_layout::bound_pass_rows), in the sessions' own row buffers (flyx_program::bound); null: none.
+  flyx_plan* bound = nullptr;
   // The rounds to choose from: plain decoding, then each drafter's widths, ascending, then the trees its drafter
   // drafts (draft_tree_widths(), where the backend has them).
   std::vector<int> widths;           // drafts a round verifies (0 = plain decoding)

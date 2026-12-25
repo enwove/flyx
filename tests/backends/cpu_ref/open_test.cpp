@@ -6,25 +6,37 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel).
+// once open (BesideExpertsModel); and NemoChonk's modes and fields: blocks built zeroed of the kinds they extend
+// open (one_block.h ExtendedKinds), and each mode is held to its rules: a wide residual of HC READ and WRITE opens,
+// and each rule broken alone is refused in backends/common/abi_checks.h's words (one_block.h WideResidual,
+// hc_rule_cases);
+// the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
+// broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases);
+// latent_experts.h's (NemoChonk's squared-ReLU MLP and latent experts, the bias on the logits, FLYX_ACT_F32), each
+// refused alone in those words; and an MTP layer over an MoE without hyper-connections, its experts routed from the
+// layer's side rows or not, each of its rules refused alone in those words (one_block.h mtp_cases).
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include "backends/common/abi_checks.h"
 #include "core/exec/engine.h"
-#include "tests/backends/cpu_ref/one_block.h"
+#include "tests/common/latent_experts.h"
+#include "tests/common/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-using flyx::test::cpu_ref::kHead;
-using flyx::test::cpu_ref::kHidden;
-using flyx::test::cpu_ref::kInter;
-using flyx::test::cpu_ref::OneBlock;
+using flyx::test::kHead;
+using flyx::test::kHidden;
+using flyx::test::kInter;
+using flyx::test::OneBlock;
 
 // act a flyx_moe_act; adapters: one on gate, up and down; the stages ABI 91 adds, each where asked.
 struct MlpModel : OneBlock {
@@ -197,6 +209,15 @@ int main() {
         check(why.find(c.because) != std::string::npos, std::string(c.what) + ": refused (" + why + ")");
     }
   };
+  // one_block.h's RuleCases: each description changed and opened, refused in exactly the case's words, or opened.
+  auto expect_refusals = [&](const auto& cases) {
+    for (const auto& c : cases) {
+      typename std::decay_t<decltype(c)>::Model model;
+      c.set(model);
+      const std::string got = refusal(model);
+      check(got == c.refusal, std::string(c.what) + (got.empty() ? ": opens" : ": refused (" + got + ")"));
+    }
+  };
   const std::string adapters = "adapters on an MLP block of another activation, a post-norm or an out scale";
   const Case<MlpModel> mlps[] = {
       {"a SwiGLU MLP with adapters (Qwen's, Llama's)", MlpModel(FLYX_MOE_SWIGLU, true), ""},
@@ -302,6 +323,87 @@ int main() {
       check(api->enter_decode(bm, &plan) == 0, what + ": the same plan on the GPU's path is taken");
       api->close(bm);
     }
+  }
+  // NemoChonk's modes and fields: blocks built zeroed of each kind they extend open; each mode and field is held to
+  // its rules (below).
+  {
+    using flyx::test::ExtendedKinds;
+    const ExtendedKinds zeroed;
+    const std::string why = refusal(zeroed);
+    check(why.empty(), "zeroed HC, GDN, attention, MLP, MoE and MTP blocks: open" +
+                           (why.empty() ? std::string() : " (refused: " + why + ")"));
+    // Two modes' rules broken together: refused for the first in the reference's order, the weights' (FLYX_ACT_F32's)
+    // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's rules refuse them
+    // (one_block.h rule_order_cases, which tests/backends/cuda/loader_test.cpp runs too).
+    expect_refusals(flyx::test::rule_order_cases());
+    // NemoChonk's FFN blocks open; each of their rules, broken alone, is refused in its words.
+    expect_refusals(flyx::test::latent_experts_cases());
+    // DSA (the reference runs it): NemoChonk's attention opens, and each rule broken alone is refused by name.
+    expect_refusals(flyx::test::dsa_cases());
+    // QSA reads none of DSA's fields: an index_key_bits of 8, no head weights and no LayerNorms beside it open.
+    flyx::test::DsaModel qsa;
+    qsa.attn().index_mode = FLYX_INDEX_QSA;
+    qsa.attn().index_key_bits = 8;
+    qsa.attn().index_w = -1;
+    qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+    const std::string qsa_why = refusal(qsa);
+    check(qsa_why.empty(), "QSA beside DSA's fields, unread: opens" +
+                               (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
+    // An MTP layer over an MoE without hyper-connections (abi_checks.h mtp_rule), its experts routed from its own norm's
+    // rows or from the layer's side rows (has_side), opens; each rule broken alone is refused in
+    // backends/common/abi_checks.h's words.
+    expect_refusals(flyx::test::mtp_cases());
+  }
+  // HC READ and WRITE (flyx_hc_block), which the reference runs: the wide residual opens, and each rule broken alone
+  // is refused in backends/common/abi_checks.h's words (one_block.h hc_rule_cases).
+  {
+    using flyx::test::WideResidual;
+    const WideResidual wide;
+    const std::string why = refusal(wide);
+    check(why.empty(), "a wide residual of HC READ and WRITE (float32 and bf16 retentions): opens" +
+                           (why.empty() ? std::string() : " (refused: " + why + ")"));
+    expect_refusals(flyx::test::hc_rule_cases());
+  }
+  // The gated delta product, which the reference runs: two blocks of 3 updates (q, k and v apart, the decay
+  // floor, the gate before a norm per value head) open, as do 1 and 0 updates with those fields; its states' windows
+  // are nk dk + u (nk dk + nv dv) wide (flyx_gdn_state_channels); each rule broken alone is refused in
+  // backends/common/abi_checks.h's words, as the CUDA backend refuses it.
+  {
+    using flyx::test::GatedDeltaProduct;
+    for (const int updates : {3, 1, 0}) {
+      const GatedDeltaProduct model(updates);
+      const std::string why = refusal(model);
+      check(why.empty(), "two gated delta product blocks (updates " + std::to_string(updates) +
+                             "), q, k and v apart, a floor, the gate first, a norm per head: open" +
+                             (why.empty() ? "" : " (refused: " + why + ")"));
+    }
+    {
+      GatedDeltaProduct shared;  // one state, one floor
+      shared.blocks[1].gdn.state = 0;
+      const std::string why = refusal(shared);
+      check(why.empty(), "two gated delta product blocks on one state with one floor: open" +
+                             (why.empty() ? std::string() : " (refused: " + why + ")"));
+    }
+    // A session's host bytes: the two states' FLYX_ROUND_SLOTS slots, each a window of conv - 1 rows of the channels
+    auto host_bytes = [&](const GatedDeltaProduct& m) -> uint64_t {
+      flyx_open_options opts{};
+      flyx_bmodel* bm = nullptr;
+      if (api->open(&m.desc, &opts, &bm) != 0) return 0;
+      flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      const bool ok = api->seq_size(bm, &layout, &size) == 0;
+      api->close(bm);
+      return ok ? size.host : 0;
+    };
+    constexpr int K = GatedDeltaProduct::kHeads * GatedDeltaProduct::kDk;
+    constexpr int V = GatedDeltaProduct::kHeads * GatedDeltaProduct::kDv;
+    const uint64_t one = host_bytes(GatedDeltaProduct(1)), three = host_bytes(GatedDeltaProduct(3));
+    const uint64_t wider = uint64_t(2) * FLYX_ROUND_SLOTS * (GatedDeltaProduct::kConv - 1) * (2 * (K + V)) *
+                           sizeof(double);  // 3 updates' channels K + 3 (K + V), one's 2 K + V
+    check(one > 0 && three == one + wider, "a session of 3 updates holds windows of nk dk + 3 (nk dk + nv dv) "
+                                           "channels: " + std::to_string(three - one) + " bytes more than one "
+                                           "update's (" + std::to_string(wider) + ")");
+    expect_refusals(flyx::test::gdp_rule_cases());
   }
   return flyx::test::finish("cpu_ref_open_test");
 }

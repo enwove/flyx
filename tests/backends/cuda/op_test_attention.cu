@@ -118,9 +118,9 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
     const size_t left = size_t(split) * nkv;
     for (int v = 0; v < 2; ++v) {
       const float* src = v ? dVs : dKs;
-      CK(cudaMemcpy(scale_buf + v * scales, src, left * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(scale_buf + (2 + v) * scales + left, src + left, (scales - left) * sizeof(float),
-                    cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(scale_buf + v * scales, src, left * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(scale_buf + (2 + v) * scales + left, src + left, (scales - left) * sizeof(float),
+                   cudaMemcpyDeviceToDevice));
     }
   }
   const float sc = float(1.0 / std::sqrt(hd));
@@ -130,8 +130,8 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
     const int w1 = std::min(total, w0 == 0 ? first : w0 + W);
     KvRef kv{const_cast<T*>(dK), const_cast<T*>(dV), const_cast<float*>(dKs), const_cast<float*>(dVs)};
     if (w0 > 0) {  // staged
-      CK(cudaMemcpy(sk, dK + w0 * row, (w1 - w0) * row * sizeof(T), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(sv, dV + w0 * row, (w1 - w0) * row * sizeof(T), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(sk, dK + w0 * row, (w1 - w0) * row * sizeof(T), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(sv, dV + w0 * row, (w1 - w0) * row * sizeof(T), cudaMemcpyDeviceToDevice));
       kv.k = sk - w0 * row;
       kv.v = sv - w0 * row;
     }
@@ -172,7 +172,7 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
   }
   std::vector<float> actual(whole.size());
   const auto expected = as_f32(whole);
-  CK(cudaMemcpy(actual.data(), dw, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(actual.data(), dw, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
   const bool same = std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0;
   std::printf("  %-4s %s in %d windows of keys: same bits\n", same ? "ok" : "FAIL", what.c_str(), windows);
   if (!same) ++g_fail;
@@ -247,7 +247,7 @@ void test_kv16_saturation() {
   ring.v = dV;
   ring.ring = rows;
   const float nan = std::numeric_limits<float>::quiet_NaN();
-  CK(cudaMemcpy(dqkv + v_off, &nan, sizeof(nan), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dqkv + v_off, &nan, sizeof(nan), cudaMemcpyHostToDevice));
   attn_prep(dqkv, ld, 0, k_off, v_off, nullptr, nullptr, 1.0f, 1e-6f, theta, rot, nh, nkv, hd, rows, P, kPosPosition,
             false, dq, ring.draft_ref(0), 0);
   const Vec ring_v = down_f16(dV, zeros.size());
@@ -527,14 +527,14 @@ void test_attention_staged(int nh, int nkv, int ctx) {
           expect("attention()'s float32 staged rows: its float32 rows' bits, " + tag, down(sc.af32, n), rows32, 0);
         } else {
           CK(cudaDeviceSynchronize());
-          CK(cudaMemcpy(staged16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(staged16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
         }
         gemm_presplit(dw, N, qw, y_staged, N, rows, false, L);
         if (!f32_rows) CK(cudaMemsetAsync(sc.abuf, 0xff, n * 2, L.st));  // NaNs: the rows read back are gemm's staging
         gemm(d_rows, qw, dw, N, qw, y_rows, N, rows, false, L);  // the float32 rows staged in bf16 (abuf), the GEMM
         if (!f32_rows) {
           CK(cudaDeviceSynchronize());
-          CK(cudaMemcpy(gemm16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(gemm16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
           verdict(staged16 == gemm16, "attention()'s bf16 staged rows: the GEMM's staging of its float32 rows, " + tag);
         }
         expect("gemm_presplit on attention()'s " + form + " staged rows: gemm's bits on its float32 rows, " + tag,
@@ -595,10 +595,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
     CK(cudaDeviceSynchronize());
     std::vector<uint16_t> swb(256), refb(256);
     std::vector<float> swf(256), reff(256);
-    CK(cudaMemcpy(swb.data(), d_swb, 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(refb.data(), d_refb, 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(swf.data(), d_swf, 256 * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(reff.data(), d_reff, 256 * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(swb.data(), d_swb, 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(refb.data(), d_refb, 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(swf.data(), d_swf, 256 * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(reff.data(), d_reff, 256 * sizeof(float), cudaMemcpyDeviceToHost));
     bool ok = true;
     for (int b = 0; b < 256; ++b) {
       if ((b & 0x7f) == 0x7f) continue;  // NaN codes are never emitted by __NV_SATFINITE
@@ -636,10 +636,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       }
   uint8_t *dK = dev<uint8_t>(K8.size()), *dV = dev<uint8_t>(V8.size());
   float *dKs = dev<float>(Ks.size()), *dVs = dev<float>(Vs.size());
-  CK(cudaMemcpy(dK, K8.data(), K8.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dV, V8.data(), V8.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dKs, Ks.data(), Ks.size() * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVs, Vs.data(), Vs.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dK, K8.data(), K8.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dV, V8.data(), V8.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dKs, Ks.data(), Ks.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dVs, Vs.data(), Vs.size() * 4, cudaMemcpyHostToDevice));
   const KvRef kv{dK, dV, dKs, dVs};
   float *dqkv = up(qkv), *dq = dev<float>(size_t(rows) * nh * hd), *dout = dev<float>(size_t(rows) * nh * hd);
   float *dqn = qk_norm ? up(qn) : nullptr, *dkn = qk_norm ? up(kn) : nullptr;
@@ -647,10 +647,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, rows, P,
             kPosPosition, false, dq, kv, 0);
   // the cache as stored, decoded
-  CK(cudaMemcpy(K8.data(), dK, K8.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(V8.data(), dV, V8.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(Ks.data(), dKs, Ks.size() * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(Vs.data(), dVs, Vs.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(K8.data(), dK, K8.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(V8.data(), dV, V8.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(Ks.data(), dKs, Ks.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(Vs.data(), dVs, Vs.size() * 4, cudaMemcpyDeviceToHost));
   Vec Kr(K8.size()), Vr(V8.size());
   for (size_t i = 0; i < K8.size(); ++i) {
     Kr[i] = e4m3_value(K8[i]) * Ks[i / hd];
@@ -832,9 +832,9 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
         for (int h = 0; h < nkv; ++h) vs_edge[size_t(pos) * nkv + h] = sv;
       }
       float* dVs_edge = dev<float>(vs_edge.size());
-      CK(cudaMemcpy(dVs_edge, vs_edge.data(), vs_edge.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dVs_edge, vs_edge.data(), vs_edge.size() * sizeof(float), cudaMemcpyHostToDevice));
       std::vector<uint8_t> v_bytes(size_t(total_k) * nkv * hd);
-      CK(cudaMemcpy(v_bytes.data(), dV, v_bytes.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v_bytes.data(), dV, v_bytes.size(), cudaMemcpyDeviceToHost));
       Vec Vr_edge(v_bytes.size());
       for (int pos = 0; pos < total_k; ++pos)
         for (int h = 0; h < nkv; ++h) {
@@ -918,8 +918,8 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     k_check_nvfp4_decode<<<127, 1>>>(df16, df32);
     CK(cudaDeviceSynchronize());
     std::vector<float> hf16(n), hf32(n);
-    CK(cudaMemcpy(hf16.data(), df16, n * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(hf32.data(), df32, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hf16.data(), df16, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hf32.data(), df32, n * sizeof(float), cudaMemcpyDeviceToHost));
     bool ok = true;
     for (int s = 0; s <= 0x7E; ++s) {
       const double sv = ops::e4m3_to_double(uint8_t(s));
@@ -975,10 +975,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
   }
   uint8_t *dK = dev<uint8_t>(K4.size()), *dV = dev<uint8_t>(V4.size());
   float *dKs = dev<float>(Ks.size()), *dVs = dev<float>(Vs.size());
-  CK(cudaMemcpy(dK, K4.data(), K4.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dV, V4.data(), V4.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dKs, Ks.data(), Ks.size() * sizeof(float), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVs, Vs.data(), Vs.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dK, K4.data(), K4.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dV, V4.data(), V4.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dKs, Ks.data(), Ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dVs, Vs.data(), Vs.size() * sizeof(float), cudaMemcpyHostToDevice));
   KvRef kv{dK, dV, dKs, dVs};
   kv.fmt = kv_storage::KvFormat::nvfp4;
 
@@ -990,10 +990,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
   CK(cudaDeviceSynchronize());
 
   // Download written NVFP4 cache and verify bit-exact match vs ops::kv_nvfp4_pack (including zeroed pad bytes).
-  CK(cudaMemcpy(K4.data(), dK, K4.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(V4.data(), dV, V4.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(Ks.data(), dKs, Ks.size() * sizeof(float), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(Vs.data(), dVs, Vs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(K4.data(), dK, K4.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(V4.data(), dV, V4.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(Ks.data(), dKs, Ks.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(Vs.data(), dVs, Vs.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
   const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(nh / nkv) + " rows " +
                           std::to_string(rows) + " ctx " + std::to_string(ctx) + (qk_norm ? "" : " no q/k norms");
@@ -1015,10 +1015,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     CK(cudaDeviceSynchronize());
     std::vector<uint8_t> K1(size_t(rows) * pr), V1(size_t(rows) * pr);
     std::vector<float> Ks1(size_t(rows) * nkv), Vs1(size_t(rows) * nkv);
-    CK(cudaMemcpy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
     bool same_r1 = std::memcmp(K1.data(), K4.data() + size_t(ctx) * pr, K1.size()) == 0 &&
                    std::memcmp(V1.data(), V4.data() + size_t(ctx) * pr, V1.size()) == 0 &&
                    std::memcmp(Ks1.data(), Ks.data() + size_t(ctx) * nkv, Ks1.size() * sizeof(float)) == 0 &&
@@ -1034,10 +1034,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
                   theta, rot, nh, nkv, hd, counts[ci], P, kPosPosition, false, dq1 + size_t(starts[ci]) * nh * hd, kv1,
                   0, starts[ci]);
       CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
       same_r1 &= std::memcmp(K1.data(), K4.data() + size_t(ctx) * pr, K1.size()) == 0 &&
                  std::memcmp(V1.data(), V4.data() + size_t(ctx) * pr, V1.size()) == 0 &&
                  std::memcmp(Ks1.data(), Ks.data() + size_t(ctx) * nkv, Ks1.size() * sizeof(float)) == 0 &&
@@ -1153,13 +1153,13 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       for (int d = 1; d <= dep; ++d) htree.path[r][d] = static_cast<unsigned char>(mid + d);
     }
     TreeRows* dtree = dev<TreeRows>(1);
-    CK(cudaMemcpy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
     uint8_t *dKt = dev<uint8_t>(K4.size()), *dVt = dev<uint8_t>(V4.size());
     float *dKst = dev<float>(Ks.size()), *dVst = dev<float>(Vs.size());
-    CK(cudaMemcpy(dKt, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(dVt, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(dKst, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(dVst, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dKt, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVt, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dKst, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVst, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
     KvRef kvt{dKt, dVt, dKst, dVst};
     kvt.fmt = kv_storage::KvFormat::nvfp4;
     float* dqt = dev<float>(size_t(rows) * nh * hd);
@@ -1178,10 +1178,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       // Decode branch B's last leaf (row rows-1) as a chain along its path and compare bit-for-bit.
       uint8_t *dKc = dev<uint8_t>(K4.size()), *dVc = dev<uint8_t>(V4.size());
       float *dKsc = dev<float>(Ks.size()), *dVsc = dev<float>(Vs.size());
-      CK(cudaMemcpy(dKc, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dVc, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dKsc, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dVsc, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dKc, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dVc, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dKsc, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dVsc, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
       KvRef kvc{dKc, dVc, dKsc, dVsc};
       kvc.fmt = kv_storage::KvFormat::nvfp4;
       const int leaf = rows - 1, dep = htree.depth[leaf];
@@ -1206,28 +1206,28 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     {
       htree.n_taken = htree.depth[rows - 1];
       for (int d = 0; d <= htree.n_taken; ++d) htree.taken[d] = int(htree.path[rows - 1][d]);
-      CK(cudaMemcpy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
       DevParams hp{};
       hp.start = ctx;
       DevParams* dP_start = dev<DevParams>(1);
-      CK(cudaMemcpy(dP_start, &hp, sizeof(DevParams), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dP_start, &hp, sizeof(DevParams), cudaMemcpyHostToDevice));
       std::vector<uint8_t> beforeK(size_t(total) * pr), beforeV(size_t(total) * pr);
       std::vector<float> beforeKs(size_t(total) * nkv), beforeVs(size_t(total) * nkv);
-      CK(cudaMemcpy(beforeK.data(), dKt, beforeK.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(beforeV.data(), dVt, beforeV.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(beforeKs.data(), dKst, beforeKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(beforeVs.data(), dVst, beforeVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(beforeK.data(), dKt, beforeK.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(beforeV.data(), dVt, beforeV.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(beforeKs.data(), dKst, beforeKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(beforeVs.data(), dVst, beforeVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
       KvRows row_desc{int(pr), nkv, kvt};
       KvRows* d_desc = dev<KvRows>(1);
-      CK(cudaMemcpy(d_desc, &row_desc, sizeof(KvRows), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_desc, &row_desc, sizeof(KvRows), cudaMemcpyHostToDevice));
       compact_kv(d_desc, 1, int(pr), dP_start, dtree, 0);
       CK(cudaDeviceSynchronize());
       std::vector<uint8_t> afterK(size_t(total) * pr), afterV(size_t(total) * pr);
       std::vector<float> afterKs(size_t(total) * nkv), afterVs(size_t(total) * nkv);
-      CK(cudaMemcpy(afterK.data(), dKt, afterK.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(afterV.data(), dVt, afterV.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(afterKs.data(), dKst, afterKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(afterVs.data(), dVst, afterVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(afterK.data(), dKt, afterK.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(afterV.data(), dVt, afterV.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(afterKs.data(), dKst, afterKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(afterVs.data(), dVst, afterVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
       bool ok = true;
       for (int d = 1; d <= htree.n_taken; ++d) {
         const int src = ctx + htree.taken[d], dst = ctx + d;
@@ -1304,8 +1304,8 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         fw.history = hi <= ctx;
         KvRef wk = kv;
         if (lo > 0) {
-          CK(cudaMemcpy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(sv, dV + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sv, dV + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
           wk.k = sk - size_t(lo) * pr;
           wk.v = sv - size_t(lo) * pr;
         }
@@ -1332,14 +1332,14 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       CK(cudaMemset(dV5, 0, size_t(big_total) * pr));
       CK(cudaMemset(dKs5, 0, size_t(big_total) * nkv * sizeof(float)));
       CK(cudaMemset(dVs5, 0, size_t(big_total) * nkv * sizeof(float)));
-      CK(cudaMemcpy(dq5, dq, size_t(rows) * nh * hd * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dq5, dq, size_t(rows) * nh * hd * sizeof(float), cudaMemcpyDeviceToDevice));
       for (int r = 0; r < rows; ++r)
-        CK(cudaMemcpy(dg5 + size_t(r) * nh * hd, dqkv + size_t(r) * ld + nh * hd, size_t(nh) * hd * sizeof(float),
-                      cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dK5, dK, size_t(total) * pr, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dV5, dV, size_t(total) * pr, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dKs5, dKs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(dVs5, dVs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(dg5 + size_t(r) * nh * hd, dqkv + size_t(r) * ld + nh * hd, size_t(nh) * hd * sizeof(float),
+                     cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dK5, dK, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dV5, dV, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dKs5, dKs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(dVs5, dVs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
       KvRef kv5{dK5, dV5, dKs5, dVs5};
       kv5.fmt = kv_storage::KvFormat::nvfp4;
       attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL);
@@ -1379,8 +1379,8 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     }
     uint8_t* dVe = dev<uint8_t>(V4e.size());
     float* dVse = dev<float>(Vse.size());
-    CK(cudaMemcpy(dVe, V4e.data(), V4e.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dVse, Vse.data(), Vse.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dVe, V4e.data(), V4e.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dVse, Vse.data(), Vse.size() * sizeof(float), cudaMemcpyHostToDevice));
     Vec Vre(size_t(total) * nkv * hd);
     for (int pos = 0; pos < total; ++pos)
       ops::kv_nvfp4_unpack(V4e.data() + size_t(pos) * pr, Vse.data() + size_t(pos) * nkv, nkv, hd,
@@ -1430,10 +1430,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     const int n = std::max(0, head + qpos - from + 1);
     std::vector<uint8_t> wK(size_t(n) * pr), wV(size_t(n) * pr);
     std::vector<float> wKs(size_t(n) * nkv), wVs(size_t(n) * nkv);
-    CK(cudaMemcpy(wK.data(), dKw, wK.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(wV.data(), dVw, wV.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(wKs.data(), dKsw, wKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(wVs.data(), dVsw, wVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(wK.data(), dKw, wK.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(wV.data(), dVw, wV.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(wKs.data(), dKsw, wKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(wVs.data(), dVsw, wVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
     bool ok = true;
     for (int r = 0; r < n; ++r) {
       const int lp = r < head ? r : from + (r - head);
@@ -1497,10 +1497,10 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   // the copy as stored, decoded: Kq and Vq [total][nkv][hd] (rotated basis)
   std::vector<uint32_t> kq(ncode), vq(ncode);
   std::vector<__half2> kqs(size_t(cap) * nkv), vqs(kqs.size());
-  CK(cudaMemcpy(kq.data(), dkq, ncode * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(vq.data(), dvq, ncode * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(kqs.data(), dkqs, kqs.size() * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(vqs.data(), dvqs, vqs.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(kq.data(), dkq, ncode * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(vq.data(), dvq, ncode * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(kqs.data(), dkqs, kqs.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(vqs.data(), dvqs, vqs.size() * 4, cudaMemcpyDeviceToHost));
   KvRef native = kv;
   if (compact) {
     const size_t tiles = ncode / 384, canonical = tiles * 416;
@@ -1522,14 +1522,14 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     native.vqs = dev<__half2>(vqs.size());
     attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd,
               total, params(0), kPosPosition, false, dq, native, 0);
-    CK(cudaMemcpy(baseline.data(), native.kq, canonical * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(baseline.data(), native.kq, canonical * 4, cudaMemcpyDeviceToHost));
     bool equal = kq == baseline;
-    CK(cudaMemcpy(baseline.data(), native.vq, canonical * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(baseline.data(), native.vq, canonical * 4, cudaMemcpyDeviceToHost));
     equal &= vq == baseline;
     std::vector<__half2> grids(kqs.size());
-    CK(cudaMemcpy(grids.data(), native.kqs, grids.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(grids.data(), native.kqs, grids.size() * 4, cudaMemcpyDeviceToHost));
     equal &= std::memcmp(kqs.data(), grids.data(), grids.size() * 4) == 0;
-    CK(cudaMemcpy(grids.data(), native.vqs, grids.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(grids.data(), native.vqs, grids.size() * 4, cudaMemcpyDeviceToHost));
     equal &= std::memcmp(vqs.data(), grids.data(), grids.size() * 4) == 0;
     std::printf("  %s compact3 writer matches every canonical K/V word and grid\n", equal ? "ok" : "FAIL");
     if (!equal) ++g_fail;
@@ -1553,10 +1553,10 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
               base);
     std::vector<uint32_t> skq(sw), svq(sw);
     std::vector<__half2> skqs(sg), svqs(sg);
-    CK(cudaMemcpy(skq.data(), staged.kq, sw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(svq.data(), staged.vq, sw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(skqs.data(), staged.kqs, sg * sizeof(__half2), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(svqs.data(), staged.vqs, sg * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(skq.data(), staged.kq, sw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(svq.data(), staged.vq, sw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(skqs.data(), staged.kqs, sg * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(svqs.data(), staged.vqs, sg * sizeof(__half2), cudaMemcpyDeviceToHost));
     const size_t woff = strata_words_at(base, 0, nkv, stored_words), goff = size_t(base) * size_t(nkv);
     bool stg_eq = std::equal(skq.begin(), skq.end(), kq.begin() + woff) &&
                   std::equal(svq.begin(), svq.end(), vq.begin() + woff) &&
@@ -1657,17 +1657,17 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   CK(cudaDeviceSynchronize());
   const Vec pa = down(part, np), all = down(dout, size_t(rows) * nh * hd);
   std::vector<uint16_t> lse(size_t(rows) * nh * sc.lse_stride);
-  CK(cudaMemcpy(lse.data(), sc.lse, lse.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(lse.data(), sc.lse, lse.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
   if (compact) {
     std::vector<uint32_t> packed_out(all.size()), native_out(all.size()), packed_part(np), native_part(np);
     std::vector<uint16_t> native_lse(lse.size());
-    CK(cudaMemcpy(packed_out.data(), dout, packed_out.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(packed_part.data(), part, np * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(packed_out.data(), dout, packed_out.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(packed_part.data(), part, np * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemset(sc.lse, 0x7f, lse.size() * sizeof(uint16_t)));
     attention_strata(dqr, native, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, TL);
-    CK(cudaMemcpy(native_out.data(), dout, native_out.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(native_part.data(), part, np * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(native_lse.data(), sc.lse, native_lse.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(native_out.data(), dout, native_out.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(native_part.data(), part, np * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(native_lse.data(), sc.lse, native_lse.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     const bool equal = packed_out == native_out && packed_part == native_part && lse == native_lse;
     verdict(equal, "compact3 native scan partials, pair scores and corrected output bits " + tag, equal ? 0 : 2);
     attention_strata(dqr, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, TL);
@@ -1726,8 +1726,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       attention_strata(dqr, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part,
                        split_slots, TL, 0, ready);
       std::vector<uint32_t> bits_out(pn + on);
-      CK(cudaMemcpy(bits_out.data(), part, pn * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits_out.data() + pn, dout, on * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data(), part, pn * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data() + pn, dout, on * sizeof(float), cudaMemcpyDeviceToHost));
       return bits_out;
     };
     const auto original = result(nullptr);
@@ -1744,11 +1744,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       attention_strata(dqr, kv, x, nh, nkv, hd, run_rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, TL);
       const int k = x.how.groups(ctx + 1);
       std::vector<uint32_t> bits(size_t(nkv) * (k + 1) + nh * hd);
-      CK(cudaMemcpy(bits.data(), x.sel_n, nkv * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data(), x.sel_n, nkv * sizeof(int), cudaMemcpyDeviceToHost));
       for (int h = 0; h < nkv; ++h)
-        CK(cudaMemcpy(bits.data() + nkv + h * k, x.sel + size_t(h) * x.sel_stride, k * sizeof(int),
-                      cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits.data() + nkv * (k + 1), dout, nh * hd * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(bits.data() + nkv + h * k, x.sel + size_t(h) * x.sel_stride, k * sizeof(int),
+                     cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + nkv * (k + 1), dout, nh * hd * sizeof(float), cudaMemcpyDeviceToHost));
       return bits;
     };
     const auto expected = first_row(sc, rows);
@@ -1778,9 +1778,9 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       attention_strata(dqr, kv, recent, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
                        launch);
       std::vector<uint32_t> bits(counts + pairs + outputs);
-      CK(cudaMemcpy(bits.data(), recent.sel_n, counts * sizeof(int), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits.data() + counts, recent.sel, pairs * sizeof(int), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits.data() + counts + pairs, dout, outputs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data(), recent.sel_n, counts * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + counts, recent.sel, pairs * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + counts + pairs, dout, outputs * sizeof(float), cudaMemcpyDeviceToHost));
       return bits;
     };
     const auto generic = selected(sc.lse);
@@ -1821,9 +1821,9 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
         attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
                          launch, 0, nullptr, nullptr, {}, chunks);
         std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
-        CK(cudaMemcpy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
         return bits;
       };
       const auto whole = run(kv, nullptr);
@@ -1853,9 +1853,9 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
       attention_strata(dqr, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, launch);
       std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
-      CK(cudaMemcpy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
       return bits;
     };
     // (The default, CTA-packed where it applies, is the scan checked against float64 above.)
@@ -1872,10 +1872,10 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     if (scaled) {
       std::vector<uint8_t> k_raw(size_t(cap) * row_bytes), v_raw(size_t(cap) * row_bytes);
       std::vector<float> ks(size_t(cap) * nkv), vs(ks.size());
-      CK(cudaMemcpy(k_raw.data(), dK, k_raw.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(v_raw.data(), dV, v_raw.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(ks.data(), dKs, ks.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(vs.data(), dVs, vs.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(k_raw.data(), dK, k_raw.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v_raw.data(), dV, v_raw.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(ks.data(), dKs, ks.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vs.data(), dVs, vs.size() * 4, cudaMemcpyDeviceToHost));
       if (nvfp4) {
         for (int pos = 0; pos < total; ++pos) {
           ops::kv_nvfp4_unpack(k_raw.data() + size_t(pos) * row_bytes, ks.data() + size_t(pos) * nkv, nkv, hd,
@@ -1900,17 +1900,17 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
         CK(cudaMemset(cached.hot_tag, 0xff, slots_total * sizeof(int32_t)));
         CK(cudaMemset(cached.hot_claim, 0x7f, slots_total * sizeof(int32_t)));
         std::vector<uint32_t> cold(exact.size()), held(exact.size());
-        CK(cudaMemcpy(cold.data(), dout, cold.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(cold.data(), dout, cold.size() * sizeof(float), cudaMemcpyDeviceToHost));
         attention_strata(dqr, cached, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
                          TL);
-        CK(cudaMemcpy(held.data(), dout, held.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(held.data(), dout, held.size() * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<int32_t> tags(slots_total), claims(slots_total), winners(columns, INT_MAX);
         std::vector<uint8_t> bytes(size_t(slots_total) * 4 * head_bytes);
         std::vector<float> scales(slots_total * 4);
-        CK(cudaMemcpy(tags.data(), cached.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(claims.data(), cached.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(bytes.data(), cached.hot, bytes.size(), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(scales.data(), cached.hot_scale, scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(tags.data(), cached.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(claims.data(), cached.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(bytes.data(), cached.hot, bytes.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(scales.data(), cached.hot_scale, scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
         for (int q = 0; 2 * q + 1 < ctx; ++q) {
           const int sl = cached.hot_slot(q);
           winners[sl] = std::min(winners[sl], q);
@@ -1952,9 +1952,9 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
         DevParams* P_hot = params(ctx - 4);
         attention_strata(dqr, shifted, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part,
                          slots, TL, 0, nullptr, P_hot);
-        CK(cudaMemcpy(held.data(), dout, held.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(tags.data(), shifted.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(claims.data(), shifted.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(held.data(), dout, held.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(tags.data(), shifted.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(claims.data(), shifted.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         bool clean = cold == held;
         for (int sl = 0; sl < slots_total; ++sl) clean &= tags[sl] == -1 && claims[sl] == kHotFree;
         verdict(clean, "strata shifted P_hot refuses uncommitted draft pairs " + tag, clean ? 0.0 : 2.0);
@@ -1967,14 +1967,14 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       // Pageable host K/V gather (cold miss with forced hot collisions, warm hit, CUDA graph host node, and hot=null):
       // cold positions [sink, ring_lo) live ONLY in pageable RAM (absent from the GPU tail ring).
       std::vector<uint8_t> k_page(size_t(cap) * row_bytes), v_page(size_t(cap) * row_bytes);
-      CK(cudaMemcpy(k_page.data(), dK, k_page.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(v_page.data(), dV, v_page.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(k_page.data(), dK, k_page.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(v_page.data(), dV, v_page.size(), cudaMemcpyDeviceToHost));
       std::vector<float> ks_page, vs_page;
       if (scaled) {
         ks_page.resize(size_t(cap) * nkv);
         vs_page.resize(size_t(cap) * nkv);
-        CK(cudaMemcpy(ks_page.data(), dKs, ks_page.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(vs_page.data(), dVs, vs_page.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ks_page.data(), dKs, ks_page.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(vs_page.data(), dVs, vs_page.size() * sizeof(float), cudaMemcpyDeviceToHost));
       }
       const int sink = 8, ring_safe = 16, ring_tail = 32, ring_slots = sink + ring_tail;
       std::vector<uint8_t> k_ring_h(size_t(ring_slots) * row_bytes, 0x5au), v_ring_h(size_t(ring_slots) * row_bytes, 0x5au);
@@ -1993,14 +1993,14 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       for (int p = std::max(sink, total - ring_tail); p < total; ++p) put_ring(p);
       uint8_t* dK_ring = dev<uint8_t>(k_ring_h.size());
       uint8_t* dV_ring = dev<uint8_t>(v_ring_h.size());
-      CK(cudaMemcpy(dK_ring, k_ring_h.data(), k_ring_h.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dV_ring, v_ring_h.data(), v_ring_h.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dK_ring, k_ring_h.data(), k_ring_h.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dV_ring, v_ring_h.data(), v_ring_h.size(), cudaMemcpyHostToDevice));
       float *dKs_ring = nullptr, *dVs_ring = nullptr;
       if (scaled) {
         dKs_ring = dev<float>(ks_ring_h.size());
         dVs_ring = dev<float>(vs_ring_h.size());
-        CK(cudaMemcpy(dKs_ring, ks_ring_h.data(), ks_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dVs_ring, vs_ring_h.data(), vs_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dKs_ring, ks_ring_h.data(), ks_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dVs_ring, vs_ring_h.data(), vs_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
       }
       const size_t max_misses = size_t(rows) * size_t(nkv) * size_t(every.sel_stride);
       int32_t* miss_map = dev<int32_t>(max_misses + 1);
@@ -2036,7 +2036,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       pctx.device_positions = sink;
 
       std::vector<uint32_t> ref_bits(exact.size()), got_bits(exact.size());
-      CK(cudaMemcpy(ref_bits.data(), dout, ref_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(ref_bits.data(), dout, ref_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
       KvRef pkv = kv;
       pkv.k = dK_ring;
@@ -2071,11 +2071,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       CK(cudaMemsetAsync(dout, 0, got_bits.size() * sizeof(float), pst));
       attention_strata(dqr, pkv, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, PL);
       CK(cudaStreamSynchronize(pst));
-      CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
       const bool bits1 = ref_bits == got_bits;
       std::vector<int32_t> tags(slots_total), claims(slots_total), winners(cols, INT_MAX);
-      CK(cudaMemcpy(tags.data(), pkv.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(claims.data(), pkv.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(tags.data(), pkv.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(claims.data(), pkv.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
       const int ring_lo = std::max(sink, (ctx > ring_safe ? (ctx - ring_safe) : 0) & ~1);
       for (int q = sink / 2; 2 * q + 1 < ring_lo; ++q) {
         const int sl = pkv.hot_slot(q);
@@ -2102,7 +2102,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       *pctx.miss_count_host = -1;
       CK(cudaGraphLaunch(ge, pst));
       CK(cudaStreamSynchronize(pst));
-      CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
       const bool bits2 = ref_bits == got_bits;
       const int misses2 = *pctx.miss_count_host;
       CK(cudaGraphExecDestroy(ge));
@@ -2115,7 +2115,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
       attention_strata(dqr, pkv_nohot, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
                        PL);
       CK(cudaStreamSynchronize(pst));
-      CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
       const bool bits3 = ref_bits == got_bits;
       const int misses3 = *pctx.miss_count_host;
       const int want1 = warm_misses + installs, want2 = warm_misses, want3 = rows * nkv * cold_pairs;
@@ -2127,7 +2127,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
                     misses3, want1, want2, want3, slots1 ? "right" : "wrong");
       verdict(ok_page, "strata pageable host gather (cold, graph+warm, no-hot) " + tag, ok_page ? 0.0 : 2.0);
       // Restore dout for the float64 reference comparison below.
-      CK(cudaMemcpy(dout, ref_bits.data(), ref_bits.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dout, ref_bits.data(), ref_bits.size() * sizeof(float), cudaMemcpyHostToDevice));
 
       CK(cudaStreamDestroy(pst));
       CK(cudaFreeHost(ph));
@@ -2199,7 +2199,7 @@ void strata_select_chunks_case() {
     const size_t n_cnt = size_t(rows) * nkv;
     const size_t n_out = size_t(rows) * nh * hd;
     std::vector<int> sel_n(n_cnt);
-    CK(cudaMemcpy(sel_n.data(), x.sel_n, n_cnt * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sel_n.data(), x.sel_n, n_cnt * sizeof(int), cudaMemcpyDeviceToHost));
     std::vector<uint32_t> bits_out;
     bits_out.reserve(n_cnt + n_cnt * size_t(x.sel_stride) + n_out);
     for (int v : sel_n) bits_out.push_back(uint32_t(v));
@@ -2212,15 +2212,15 @@ void strata_select_chunks_case() {
       }
       if (n_sel > 0) {
         std::vector<int> row_sel(static_cast<size_t>(n_sel));
-        CK(cudaMemcpy(row_sel.data(), x.sel + rh * x.sel_stride, static_cast<size_t>(n_sel) * sizeof(int),
-                      cudaMemcpyDeviceToHost));
+        CK(cuda_copy(row_sel.data(), x.sel + rh * x.sel_stride, static_cast<size_t>(n_sel) * sizeof(int),
+                     cudaMemcpyDeviceToHost));
         for (int s : row_sel) bits_out.push_back(uint32_t(s));
       }
     }
     if (valid) {
       const size_t off = bits_out.size();
       bits_out.resize(off + n_out);
-      CK(cudaMemcpy(bits_out.data() + off, dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data() + off, dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
     } else {
       bits_out.clear();
     }
@@ -2233,7 +2233,7 @@ void strata_select_chunks_case() {
     const Vec& Kh = tied ? K_tied : K_rand;
     std::vector<uint16_t> kh16(Kh.size());
     for (size_t i = 0; i < Kh.size(); ++i) kh16[i] = to_f16(Kh[i]);
-    CK(cudaMemcpy(dK, kh16.data(), kh16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dK, kh16.data(), kh16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
     materialize_strata_from_kv(kv, nkv, hd, 0, total, 0);
 
     // 0 < k < ng with recent_pairs > 0: per_chunk = 16384 (chunks=1 direct, PER=32), 8192 (chunks=2, PER=16),
@@ -2346,9 +2346,9 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
       attention_strata(dq + size_t(ctx) * nh * hd, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout,
                        nh * hd, part, slots, launch);
       std::vector<uint32_t> bits_out(outs + np + (scores + 1) / 2);
-      CK(cudaMemcpy(bits_out.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits_out.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(bits_out.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits_out.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
       return bits_out;
     };
     const bool ok = run(true) == run(false);
@@ -2437,9 +2437,9 @@ void strata_g16_unpacked_case() {
         out_bits.resize(n_out);
         part_bits.resize(n_part);
         lse_bits.resize(n_lse);
-        CK(cudaMemcpy(out_bits.data(), dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(part_bits.data(), part, n_part * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(lse_bits.data(), sc.lse, n_lse * sizeof(__half), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(out_bits.data(), dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(part_bits.data(), part, n_part * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(lse_bits.data(), sc.lse, n_lse * sizeof(__half), cudaMemcpyDeviceToHost));
       };
 
       for (int mode = 0; mode < 2; ++mode) {
@@ -2557,8 +2557,8 @@ void test_pageable_kv_ops() {
     uint8_t* dv = dev<uint8_t>(v_ring.size());
     uint8_t* dvk = dev<uint8_t>(size_t(cap) * row_bytes);
     uint8_t* dvv = dev<uint8_t>(size_t(cap) * row_bytes);
-    CK(cudaMemcpy(dk, k_ring.data(), k_ring.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dv, v_ring.data(), v_ring.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dk, k_ring.data(), k_ring.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dv, v_ring.data(), v_ring.size(), cudaMemcpyHostToDevice));
     CK(cudaMemset(dvk, 0, size_t(cap) * row_bytes));
     CK(cudaMemset(dvv, 0, size_t(cap) * row_bytes));
     float *dks = nullptr, *dvs = nullptr, *dvks = nullptr, *dvvs = nullptr;
@@ -2568,8 +2568,8 @@ void test_pageable_kv_ops() {
       dvs = dev<float>(vs_ring.size());
       dvks = dev<float>(size_t(cap) * nkv);
       dvvs = dev<float>(size_t(cap) * nkv);
-      CK(cudaMemcpy(dks, ks_ring.data(), ks_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dvs, vs_ring.data(), vs_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dks, ks_ring.data(), ks_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dvs, vs_ring.data(), vs_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
       CK(cudaMemset(dvks, 0, size_t(cap) * nkv * sizeof(float)));
       CK(cudaMemset(dvvs, 0, size_t(cap) * nkv * sizeof(float)));
       sc = {dks, dvs, dvks, dvvs, nkv};
@@ -2579,12 +2579,12 @@ void test_pageable_kv_ops() {
                   sc);
     CK(cudaDeviceSynchronize());
     std::vector<uint8_t> gk(size_t(cap) * row_bytes), gv(size_t(cap) * row_bytes);
-    CK(cudaMemcpy(gk.data(), dvk, gk.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(gv.data(), dvv, gv.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(gk.data(), dvk, gk.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(gv.data(), dvv, gv.size(), cudaMemcpyDeviceToHost));
     std::vector<float> gks(fp8 ? size_t(cap) * nkv : 0), gvs(fp8 ? size_t(cap) * nkv : 0);
     if (fp8) {
-      CK(cudaMemcpy(gks.data(), dvks, gks.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(gvs.data(), dvvs, gvs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(gks.data(), dvks, gks.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(gvs.data(), dvvs, gvs.size() * sizeof(float), cudaMemcpyDeviceToHost));
     }
     bool ok_stage = true;
     for (int p = pos0 - 6; p < pos0 + span; ++p) {
@@ -2610,13 +2610,13 @@ void test_pageable_kv_ops() {
     DevParams hp{};
     hp.position = pos0 + span;
     hp.seq_no = seq_no;
-    CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     flyx_round_result hring[kRing]{};
     hring[rslot].position = pos0 + span;
     hring[rslot].n_tokens = span;
     hring[rslot].seq_no = seq_no;
     flyx_round_result* dring = dev<flyx_round_result>(kRing);
-    CK(cudaMemcpy(dring, hring, sizeof(hring), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dring, hring, sizeof(hring), cudaMemcpyHostToDevice));
     const size_t kv_sz = size_t(kRing) * max_rows * row_bytes;
     const size_t sc_sz = fp8 ? size_t(kRing) * max_rows * nkv * sizeof(float) : 0;
     void *dh = nullptr, *dd = nullptr;
@@ -2639,7 +2639,7 @@ void test_pageable_kv_ops() {
     dl.ring = ring;
     dl.nkv = nkv;
     PageDrainLayer* ddl = dev<PageDrainLayer>(1);
-    CK(cudaMemcpy(ddl, &dl, sizeof(dl), cudaMemcpyHostToDevice));
+    CK(cuda_copy(ddl, &dl, sizeof(dl), cudaMemcpyHostToDevice));
     kv_drain_pageable(ddl, 1, P, dring, max_rows, nullptr);
     CK(cudaDeviceSynchronize());
     bool ok_drain = true;
@@ -2730,13 +2730,13 @@ void test_pageable_kv_ops() {
           kr.sink = device_rows;
           kr.ring_pad = ring_pad;
           const int wrapped_slot = kr.slot_of(device_rows + tail);
-          CK(cudaMemcpy(reinterpret_cast<uint8_t*>(va) + size_t(wrapped_slot) * row, recent_tok.data(), row,
-                        cudaMemcpyHostToDevice));
+          CK(cuda_copy(reinterpret_cast<uint8_t*>(va) + size_t(wrapped_slot) * row, recent_tok.data(), row,
+                       cudaMemcpyHostToDevice));
           // Staging old token `device_rows` into `vw + device_rows * row` writes into shared `hd` tail bytes.
-          CK(cudaMemcpy(reinterpret_cast<uint8_t*>(vw) + size_t(device_rows) * row, old_tok.data(), row,
-                        cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(got_recent.data(), reinterpret_cast<uint8_t*>(va) + size_t(wrapped_slot) * row, row,
-                        cudaMemcpyDeviceToHost));
+          CK(cuda_copy(reinterpret_cast<uint8_t*>(vw) + size_t(device_rows) * row, old_tok.data(), row,
+                       cudaMemcpyHostToDevice));
+          CK(cuda_copy(got_recent.data(), reinterpret_cast<uint8_t*>(va) + size_t(wrapped_slot) * row, row,
+                       cudaMemcpyDeviceToHost));
           const bool ok_vmm = (ring_pad == 1) && (wrapped_slot == device_rows + 1) && (got_recent == recent_tok);
           std::printf("  %-4s VMM unaligned row=2560 view staging preserves wrapped tail ring\n",
                       ok_vmm ? "ok" : "FAIL");
@@ -2803,12 +2803,12 @@ void test_pageable_kv_ops() {
           }
         dK = dev<uint8_t>(kq.size());
         dV = dev<uint8_t>(vq.size());
-        CK(cudaMemcpy(dK, kq.data(), kq.size(), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dV, vq.data(), vq.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dK, kq.data(), kq.size(), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dV, vq.data(), vq.size(), cudaMemcpyHostToDevice));
         dKs = dev<float>(ks.size());
         dVs = dev<float>(vs.size());
-        CK(cudaMemcpy(dKs, ks.data(), ks.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dVs, vs.data(), vs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dKs, ks.data(), ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dVs, vs.data(), vs.size() * sizeof(float), cudaMemcpyHostToDevice));
         dKw = dev<uint8_t>(size_t(win_len) * row_bytes);
         dVw = dev<uint8_t>(size_t(win_len) * row_bytes);
         dKsw = dev<float>(size_t(win_len) * nkv);
@@ -2841,7 +2841,7 @@ void test_pageable_kv_ops() {
         CK(cudaMemset(dref, 0, size_t(rows) * nh * hd * sizeof(float)));
         attention_split(dq, full, nh, nkv, hd, rows, true, 0, scale, P, dgate, nh * hd, dref, nh * hd, part, splits, L);
         std::vector<uint32_t> ref_bits(size_t(rows) * nh * hd), got_bits(size_t(rows) * nh * hd);
-        CK(cudaMemcpy(ref_bits.data(), dref, ref_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(ref_bits.data(), dref, ref_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
         CK(cudaMemset(part, 0xaa, attention_partial_floats(rows, nh, hd, splits) * sizeof(float)));
         CK(cudaMemset(split_st, 0x55, 2 * plane * sizeof(float)));
@@ -2865,15 +2865,15 @@ void test_pageable_kv_ops() {
         const int nwin = (end - from + win_len - 1) / win_len;
         for (int wi = 0; wi < nwin; ++wi) {
           const int w0 = from + wi * win_len, w1 = std::min(end, w0 + win_len), wn = w1 - w0;
-          CK(cudaMemcpy(dKw, static_cast<const uint8_t*>(dK) + size_t(w0) * row_bytes, size_t(wn) * row_bytes,
-                        cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(dVw, static_cast<const uint8_t*>(dV) + size_t(w0) * row_bytes, size_t(wn) * row_bytes,
-                        cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(dKw, static_cast<const uint8_t*>(dK) + size_t(w0) * row_bytes, size_t(wn) * row_bytes,
+                       cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(dVw, static_cast<const uint8_t*>(dV) + size_t(w0) * row_bytes, size_t(wn) * row_bytes,
+                       cudaMemcpyDeviceToDevice));
           KvRef wkv{reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dKw) - size_t(w0) * row_bytes),
                     reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dVw) - size_t(w0) * row_bytes), dKs, dVs};
           if (fp8) {
-            CK(cudaMemcpy(dKsw, dKs + size_t(w0) * nkv, size_t(wn) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-            CK(cudaMemcpy(dVsw, dVs + size_t(w0) * nkv, size_t(wn) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(dKsw, dKs + size_t(w0) * nkv, size_t(wn) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(dVsw, dVs + size_t(w0) * nkv, size_t(wn) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
             wkv.ks_far = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(dKsw) - size_t(w0) * nkv * sizeof(float));
             wkv.vs_far = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(dVsw) - size_t(w0) * nkv * sizeof(float));
             wkv.scale_split = from;
@@ -2885,7 +2885,7 @@ void test_pageable_kv_ops() {
           attention_split(dq, wkv, nh, nkv, hd, rows, true, 0, scale, P, dgate, nh * hd, dgot, nh * hd, part, splits, L,
                           0, 0, nullptr, sw);
         }
-        CK(cudaMemcpy(got_bits.data(), dgot, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(got_bits.data(), dgot, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
         const bool ok_sw = (got_bits == ref_bits);
         std::printf("  %-4s SplitWindow bit-identical (%s, %s, %d keys, windows of %d)\n", ok_sw ? "ok" : "FAIL",
                     md.name, fp8 ? "fp8" : "binary16", ctx, win_len);
@@ -2905,7 +2905,7 @@ void test_ring_publish() {
   std::vector<unsigned char> ring(kBytes);
   for (size_t i = 0; i < kBytes; ++i) ring[i] = static_cast<unsigned char>(i * 131 + 7);
   flyx_round_result* ring_dev = dev<flyx_round_result>(kRing);
-  CK(cudaMemcpy(ring_dev, ring.data(), kBytes, cudaMemcpyHostToDevice));
+  CK(cuda_copy(ring_dev, ring.data(), kBytes, cudaMemcpyHostToDevice));
   unsigned char* host = nullptr;
   CK(cudaHostAlloc(reinterpret_cast<void**>(&host), kBytes, cudaHostAllocMapped));
   flyx_round_result* host_dev = nullptr;
@@ -2914,7 +2914,7 @@ void test_ring_publish() {
   bool ok = true;
   for (unsigned long long seq : {1ull, 2ull, static_cast<unsigned long long>(kRing), kRing + 5ull, 3ull * kRing - 1}) {
     std::memset(host, 0xA5, kBytes);
-    CK(cudaMemcpy(&P->seq_no, &seq, sizeof(seq), cudaMemcpyHostToDevice));
+    CK(cuda_copy(&P->seq_no, &seq, sizeof(seq), cudaMemcpyHostToDevice));
     ring_publish(ring_dev, host_dev, P, 0);
     CK(cudaDeviceSynchronize());
     const size_t slot = size_t(seq % kRing);
@@ -2969,7 +2969,7 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
     }
     int deepest = 0;
     for (int r = 0; r < rows; ++r) deepest = std::max(deepest, t.depth[r]);
-    CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
     const Vec q = randv(size_t(rows) * row);
     float* dq = up(q);
     const std::string tag = std::string(sh.name) + " of " + std::to_string(rows) + " rows (depth " +
@@ -3019,12 +3019,12 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
       bool same = true;
       for (int r = 0; r < rows; ++r) {
         for (int d = 0; d <= t.depth[r]; ++d) {  // the path's K/V where decoding it alone has them
-          CK(cudaMemcpy(reinterpret_cast<char*>(dKr) + size_t(ctx + d) * slot_bytes,
-                        reinterpret_cast<char*>(dK) + size_t(ctx + t.path[r][d]) * slot_bytes, slot_bytes,
-                        cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(reinterpret_cast<char*>(dVr) + size_t(ctx + d) * slot_bytes,
-                        reinterpret_cast<char*>(dV) + size_t(ctx + t.path[r][d]) * slot_bytes, slot_bytes,
-                        cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(reinterpret_cast<char*>(dKr) + size_t(ctx + d) * slot_bytes,
+                       reinterpret_cast<char*>(dK) + size_t(ctx + t.path[r][d]) * slot_bytes, slot_bytes,
+                       cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(reinterpret_cast<char*>(dVr) + size_t(ctx + d) * slot_bytes,
+                       reinterpret_cast<char*>(dV) + size_t(ctx + t.path[r][d]) * slot_bytes, slot_bytes,
+                       cudaMemcpyDeviceToDevice));
         }
         attention(dq + size_t(r) * row, KvRef{dKr, dVr, nullptr, nullptr}, nh, nkv, hd, 1, true, 1, scale, P, nullptr,
                   0, d1, row, part1, splits, L, t.depth[r]);
@@ -3309,7 +3309,7 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
   float *part1 = dev<float>(attention_partial_floats(1, nh, hd, kRoundSplits));
   DevParams* P = params(pos);
   TreeRows* dtree = dev<TreeRows>(1);
-  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
   KvRef kv{dK, dV, nullptr, nullptr};
   kv.ring = ring;
   KvRef kvr{dKr, dVr, nullptr, nullptr};
@@ -3331,15 +3331,15 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
 
   bool same = true;
   for (int r = 0; r < rows; ++r) {
-    CK(cudaMemcpy(dKr, dK, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpy(dVr, dV, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dKr, dK, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVr, dV, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
     for (int d = 0; d <= t.depth[r]; ++d) {
       const int dst_slot = (pos + d) % ring;
       const int src_slot = (pos + int(t.path[r][d])) % ring;
-      CK(cudaMemcpy(reinterpret_cast<char*>(dKr) + size_t(dst_slot) * slot_bytes,
-                    reinterpret_cast<char*>(dK) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
-      CK(cudaMemcpy(reinterpret_cast<char*>(dVr) + size_t(dst_slot) * slot_bytes,
-                    reinterpret_cast<char*>(dV) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(reinterpret_cast<char*>(dKr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dK) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(reinterpret_cast<char*>(dVr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dV) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
     }
     attention(dq + size_t(r) * qw, kvr, nh, nkv, hd, 1, true, 0, float(scale), P, nullptr, 0, d1, qw, part1,
               kRoundSplits, LR, t.depth[r], window, nullptr, ds);
@@ -3928,7 +3928,7 @@ void rows_packed_case(int hd, int G, int nkv, int ctx, bool fp8, int window, boo
   }
   {  // the round of kMost rows just run: no partial past a row's own splits written
     std::vector<uint32_t> bits(part_n);
-    CK(cudaMemcpy(bits.data(), part, part_n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(bits.data(), part, part_n * sizeof(float), cudaMemcpyDeviceToHost));
     bool untouched = true;
     for (int r = 0; r < kMost; ++r) {
       int lo = 0;
@@ -4003,7 +4003,7 @@ void rows_packed_tree_case(int hd, int G, int nkv, int ctx, bool fp8, int window
   float *dq = up(q), *dout = dev<float>(want.size()), *d1 = dev<float>(size_t(qw));
   float* part = dev<float>(attention_partial_floats(rows, nh, hd, splits));
   TreeRows* dtree = dev<TreeRows>(1);
-  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
   DevParams* P = params(ctx);
   KernelOptions o = opts(TL);
   o.rows_mma = true;
@@ -4017,8 +4017,8 @@ void rows_packed_tree_case(int hd, int G, int nkv, int ctx, bool fp8, int window
   // a position's bytes in each plane: binary16 or e4m3 K and V, and FP8's scales
   const size_t kv_bytes = kv_row * (fp8 ? 1 : sizeof(kv16)), sc_bytes = size_t(nkv) * sizeof(float);
   auto move = [&](void* dst, const void* src, size_t bytes, int to, int from) {
-    CK(cudaMemcpy(static_cast<char*>(dst) + size_t(to) * bytes, static_cast<const char*>(src) + size_t(from) * bytes,
-                  bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(static_cast<char*>(dst) + size_t(to) * bytes, static_cast<const char*>(src) + size_t(from) * bytes,
+                 bytes, cudaMemcpyDeviceToDevice));
   };
   bool same = true;
   for (int r = 0; r < rows; ++r) {

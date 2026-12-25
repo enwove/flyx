@@ -454,6 +454,53 @@ int main(int argc, char** argv) {
           "tekken pretokenizer: punctuation takes the newline and slash after it");
   }
 
+  // Mistral's Tekken (tekken-num3): o200k's split without its contractions (an apostrophe goes with what follows it,
+  // as punctuation), and a run of numbers of any kind (Arabic-Indic digits, superscripts, Roman numerals, mixed)
+  // cut into threes from its right end.  The pieces are those of the pattern in Mistral's tekken.json.
+  {
+    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kTekkenNum3); };
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
+        {"1", {"1"}},
+        {"12", {"12"}},
+        {"123", {"123"}},
+        {"1234", {"1", "234"}},
+        {"12345", {"12", "345"}},
+        {"123456", {"123", "456"}},
+        {"1234567", {"1", "234", "567"}},
+        {"3.14159", {"3", ".", "14", "159"}},
+        {"1,000,000", {"1", ",", "000", ",", "000"}},
+        {"x1234y", {"x", "1", "234", "y"}},
+        {" 2024-12-19", {" ", "2", "024", "-", "12", "-", "19"}},
+        {"٠١٢٣٤", {"٠١", "٢٣٤"}},
+        {"¹²³⁴", {"¹", "²³⁴"}},
+        {"ⅠⅡⅢⅣ", {"Ⅰ", "ⅡⅢⅣ"}},
+        {"12٣٤5", {"12", "٣٤5"}},
+        {"it's", {"it", "'s"}},
+        {"don't", {"don", "'t"}},
+        {"I'LL", {"I", "'LL"}},
+        {"She'd", {"She", "'d"}},
+        {"HelloWorld's 12345", {"Hello", "World", "'s", " ", "12", "345"}},
+        {"HTTP_Server don't\n/foo", {"HTTP", "_Server", " don", "'t", "\n", "/foo"}},
+        {"HTTPServer", {"HTTPServer"}},
+        {"écoleÉCOLE", {"école", "ÉCOLE"}},
+        {"приветМИР", {"привет", "МИР"}},
+        {"αβγΑΒΓ", {"αβγ", "ΑΒΓ"}},
+        {"你好World 42", {"你好World", " ", "42"}},
+        {"你好ABC", {"你好", "ABC"}},
+        {"!!!\n/a", {"!!!\n/", "a"}},
+        {"a\r\n\r\nb", {"a", "\r\n\r\n", "b"}},
+        {"path/to/x\n/", {"path", "/to", "/x", "\n", "/"}},
+        {"  x  ", {" ", " x", "  "}},
+        {"", {}},
+    };
+    for (const auto& [text, pieces] : cases) check(split(text) == pieces, "tekken-num3 pretokenizer: " + text);
+    // A long run is measured once: a million digits, cut 1 then threes, in well under the time allowed.
+    const std::string digits(1000000, '7');
+    const auto long_run = split(digits);
+    check(long_run.size() == 333334 && long_run.front() == "7" && long_run.back() == "777",
+          "tekken-num3 pretokenizer: a run of a million digits cut as 1 + 333333 threes");
+  }
+
   // Gemma 4's split (its spaces written U+2581 already): runs of newlines cut from the rest, nothing else; a carriage
   // return stays with its text.
   {

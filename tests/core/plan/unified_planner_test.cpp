@@ -8,15 +8,20 @@
 //     never count);
 //   - holds_all_of over hand-made layouts: rounds of other rows alike, a weight held where the other reads it in place,
 //     run otherwise off the device, its host copy or the cold experts' split otherwise;
+//   - the settled decode layout (UnifiedPlanner::SettledLayout): each reuse against the plan a planner without it
+//     solves, and each request it leaves to the solve (another budget, host tier, low-bit or native K/V placement);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
-//     against such a file (from the same platform: these digests include every priced double).
+//     against such a file (from the same platform: these digests include every priced double);
+//   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
+//     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -25,7 +30,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -34,8 +41,10 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/bound_pass_stage.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -229,7 +238,7 @@ uint64_t mixd(uint64_t h, double d) {
   std::memcpy(&b, &d, sizeof(b));
   return mix(h, b);
 }
-uint64_t set_hash(const std::unordered_set<uint64_t>& s) {
+uint64_t set_hash(const flyx::plan::KeySet& s) {
   std::vector<uint64_t> v(s.begin(), s.end());
   std::sort(v.begin(), v.end());
   uint64_t h = v.size();
@@ -443,11 +452,12 @@ void test_active_state_bytes_match_reference() {
 
 // ---- walk, price_walk_pass and project_pass_walk_plan over random manifests: a digest recorded before ----
 
-// The digest of test_walk_digest's results as walk(), price_walk_pass() and project_pass_walk_plan() returned them
-// before their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim, staged-piece
-// chains); any change to what they return changes it.  Recorded again since for one change: a detailed walk of a
-// manifest broken in two ways names a missing object before a bad range, as any other walk always did.
-constexpr uint64_t kWalkDigest = 0xfbeb7a8a1e56ee78ull;
+// The digest of test_walk_digest's results, what walk(), price_walk_pass() and project_pass_walk_plan() return over its
+// random manifests: their fast paths (intervals merged in place, flat per-object tables, per-slot ring reclaim,
+// staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
+// detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
+// device counts its host copy whether a step pulls it or none does.
+constexpr uint64_t kWalkDigest = 0x87f6dddfb392c001ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -720,7 +730,7 @@ void test_walk_digest() {
       o.bytes = 65536;
       target.add_object(o);
     }
-    std::unordered_set<uint64_t> resident, host_read, host_compute, off_gpu, pinned, fixed_pg;
+    flyx::plan::KeySet resident, host_read, host_compute, off_gpu, pinned, fixed_pg;
     for (size_t id = 0; id < c.m.objects.size(); ++id) {
       const uint64_t k = c.m.objects[id].key;
       if (c.wp.keep[id] == Keep::resident) resident.insert(k);
@@ -871,6 +881,392 @@ void test_long_prompt_layer_major() {
                        std::to_string(trips) + " < 4)");
 }
 
+// The width ranking prices a layer-major pass by its kernel width and its sub-passes' weight reads.  Work a layer step
+// does whatever its rows (here a fixed amount every layer step computes, as a drafter's context or an in-place read of
+// a cold weight repeats on each sub-pass) only the quote sees.  With the host links at a tenth, a 16K prompt quotes
+// lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking still quotes a layer-major
+// shape first, which now quotes above the whole-prompt pass: the planner takes the pass-major shape.
+void test_layer_major_winner_against_pass_major() {
+  constexpr int kRows = 16384;
+  constexpr double kStepFlops = 1.0e12;  // ~7 ms a layer step at the rig's 140 TFLOP/s
+  MoeShape sh;
+  MoeRig rig(sh);
+  for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
+                       &rig.hw.pcie_mapped_bytes_per_ms})
+    *rate *= 0.1;
+  const auto plan_with = [&](double step_flops, std::vector<ShapeCandidateSummary>* trace) {
+    PlanRequest req = rig.req;
+    req.work.rows = kRows;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    req.estimate_step_work = [step_flops](const ResourceManifest& m, int s, int, int64_t ctx) {
+      StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+      if (m.steps[size_t(s)].kind == interfaces::StepKind::layer) w.compute_flops += step_flops;
+      return w;
+    };
+    req.evaluated_shapes = trace;
+    UnifiedPlanner planner;
+    return planner.plan(req);
+  };
+  const auto layered = [](const HandPlanShape& s) {
+    const int pass = s.pass_rows > 0 && s.pass_rows < s.rows ? s.pass_rows : s.rows;
+    return s.order == ManifestOrder::layer_by_layer && s.sub_rows > 0 && s.sub_rows < pass;
+  };
+  const auto name = [&](const HandPlanShape& s) {
+    return std::string(layered(s) ? "lbl" : "pbp") + " pass " + std::to_string(s.pass_rows) + " sub " +
+           std::to_string(s.sub_rows);
+  };
+  const auto show = [&](const char* what, const UnifiedPlan& p, const std::vector<ShapeCandidateSummary>& trace) {
+    std::printf("  %s: %s, %.1f ms; quoted:", what, name(p.shape).c_str(), p.total_cost_ms);
+    for (const ShapeCandidateSummary& c : trace)
+      std::printf(" %s %s;", name(c.shape).c_str(), c.feasible ? std::to_string(c.total_ms).c_str() : "refused");
+    std::printf("\n");
+  };
+
+  std::vector<ShapeCandidateSummary> lean_trace;
+  const UnifiedPlan lean = plan_with(0.0, &lean_trace);
+  check(lean.ok, "layer-major against pass-major: plan ok: " + lean.error);
+  show("no per-step work", lean, lean_trace);
+  check(layered(lean.shape), "without per-step work the layer-major shape wins (" + name(lean.shape) + ")");
+
+  std::vector<ShapeCandidateSummary> trace;
+  const UnifiedPlan p = plan_with(kStepFlops, &trace);
+  check(p.ok, "layer-major against pass-major, per-step work: plan ok: " + p.error);
+  show("per-step work", p, trace);
+  check(!trace.empty() && trace[0].feasible && layered(trace[0].shape),
+        "per-step work: the ranking quotes a layer-major shape first");
+  if (trace.empty()) return;
+  check(!layered(p.shape) && p.total_cost_ms < trace[0].total_ms,
+        "per-step work: the planner takes the pass-major shape that quotes lower (" + name(p.shape) + ", " +
+            std::to_string(p.total_cost_ms) + " < " + std::to_string(trace[0].total_ms) + " ms)");
+}
+
+// The expert cache tests' MoE: 12 layers of 64 experts, 256 MiB of them a layer.
+MoeShape expert_cache_moe() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  return sh;
+}
+
+// The expert cache tests' round: a decode round of one row at position 4,096 with host compute allowed, on a CPU that
+// beats the bus where misses are not rare and every layer's cold experts read every way (the CPU's gate|up, whole and
+// exact reads, the GPU's mapped ones).
+void expert_cache_round(MoeRig& rig) {
+  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;
+  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
+  rig.hw.cpu_cold_bit_exact_with_gpu = true;
+  rig.hw.cold_layer_caps.assign(size_t(rig.shape.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
+                                                              FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.work.allow_host_compute = true;
+}
+
+// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
+// same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
+// already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
+// leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
+// read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
+void test_expert_cache_layout() {
+  const MoeShape sh = expert_cache_moe();
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  auto solve = [&](UnifiedPlanner& planner, bool use_cache = false) {
+    UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), use_cache);
+    check(p.ok, "expert cache: plan ok: " + p.error);
+    check(p.walk_result.peak_bytes <= rig.req.state.budgets.device_bytes, "expert cache: within the device budget");
+    return p;
+  };
+  struct Held {
+    std::vector<int> n;
+    uint64_t bytes = 0;
+    bool hottest = true;  // no cold expert of a layer has a higher prior than a resident one
+  };
+  auto held = [&](const UnifiedPlan& p) {
+    Held h;
+    h.n.assign(size_t(sh.layers), 0);
+    std::vector<double> least(size_t(sh.layers), 1e300), most(size_t(sh.layers), -1.0);
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      const size_t l = size_t(o.owner.index);
+      if (p.resident_keys.count(o.key)) {
+        ++h.n[l];
+        h.bytes += o.bytes;
+        least[l] = std::min(least[l], double(o.prior_heat));
+      } else {
+        most[l] = std::max(most[l], double(o.prior_heat));
+      }
+    }
+    for (size_t l = 0; l < h.n.size(); ++l) h.hottest &= most[l] <= least[l];
+    return h;
+  };
+  auto spread = [](const std::vector<int>& n) {
+    return *std::max_element(n.begin(), n.end()) - *std::min_element(n.begin(), n.end());
+  };
+  UnifiedPlanner planner;
+  const UnifiedPlan fixed = solve(planner, /*use_cache=*/true);
+  const Held a = held(fixed);
+  rig.req.state.expert_cache = true;
+  const UnifiedPlan cached = solve(planner, /*use_cache=*/true);  // (the layout cache tells the two apart)
+  const Held b = held(cached);
+  std::printf("  expert cache: %d..%d experts a layer (fixed set %d..%d of %d), %.0f MiB (%.0f)\n",
+              *std::min_element(b.n.begin(), b.n.end()), *std::max_element(b.n.begin(), b.n.end()),
+              *std::min_element(a.n.begin(), a.n.end()), *std::max_element(a.n.begin(), a.n.end()), sh.experts,
+              double(b.bytes) / double(kMiB), double(a.bytes) / double(kMiB));
+  check(spread(a.n) > 1, "expert cache: the fixed set's layers differ");
+  check(spread(b.n) <= 1, "expert cache: every layer holds the same number of experts");
+  check(b.n[0] >= sh.top_k && b.n[0] < sh.experts,
+        "expert cache: some of the experts, no fewer than a round routes to");
+  check(b.hottest, "expert cache: a layer's hottest experts");
+  std::vector<int> every_layer(size_t(sh.layers));
+  std::iota(every_layer.begin(), every_layer.end(), 0);
+  check(fixed.expert_cache_layers.empty() && cached.expert_cache_layers == every_layer,
+        "expert cache: the plan names the layers it gave the cache");
+
+  // What the device holds stays, whatever the priors say: here each layer's hottest resident was replaced by its coldest
+  // expert.  And with no priors at all, where the layout would else be the first experts of each layer.
+  auto traded = [&](const UnifiedPlan& p) {
+    std::vector<const interfaces::ResourceObject*> out(size_t(sh.layers)), in(size_t(sh.layers));
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      const size_t l = size_t(o.owner.index);
+      if (p.resident_keys.count(o.key)) {
+        if (!out[l] || o.prior_heat > out[l]->prior_heat) out[l] = &o;
+      } else if (!in[l] || o.prior_heat <= in[l]->prior_heat) {
+        in[l] = &o;
+      }
+    }
+    KeySet holds = p.resident_keys;
+    for (size_t l = 0; l < out.size(); ++l) {
+      holds.erase(out[l]->key);
+      holds.insert(in[l]->key);
+    }
+    return holds;
+  };
+  rig.req.amortization.expert_swap_rounds = 4096;  // (a fixed set's residents would go for any hotter expert)
+  rig.req.state.prev_decode_resident_keys = traded(cached);
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: a layout solved anew keeps the experts the rounds brought in");
+  rig.req.state.prev_decode_resident_keys.clear();
+  const auto with_priors = rig.req.build_manifest;
+  rig.req.build_manifest = [&](const ManifestRequest& mr) {
+    ResourceManifest m = with_priors(mr);
+    for (auto& o : m.objects) o.prior_heat = 0.0;
+    return m;
+  };
+  rig.req.state.prev_decode_resident_keys = traded(solve(planner));
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: and where nothing ranks a layer's experts");
+  rig.req.state.prev_decode_resident_keys.clear();
+  rig.req.build_manifest = with_priors;
+
+  // At most so many experts a layer (the diagnostic option), with the cache and without it: the many misses then go to
+  // the CPU, but for the cache's layers.
+  rig.req.state.decode_experts = sh.top_k + 3;
+  const UnifiedPlan few = solve(planner);
+  for (int n : held(few).n) check(n == sh.top_k + 3, "expert cache: decode_experts bounds every layer");
+  check(few.host_compute_keys.empty(), "expert cache: no layer computes its misses on the CPU");
+  rig.req.state.expert_cache = false;
+  const UnifiedPlan few_fixed = solve(planner);
+  for (int n : held(few_fixed).n) check(n <= sh.top_k + 3, "decode_experts bounds a fixed set of residents");
+  check(!few_fixed.host_compute_keys.empty(), "a fixed set of few residents leaves its misses to the CPU here");
+  rig.req.state.expert_cache = true;
+  // The layers the backend names once it packed the experts, and the slots their options leave each: a layer it does
+  // not name, or whose options leave it fewer slots than a round routes to, is a fixed set's (here: its misses go to
+  // the CPU), and the others keep the cache.
+  auto cpu_layers = [&](const UnifiedPlan& p) {
+    std::set<int> out;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::expert_group && p.host_compute_keys.count(o.key)) out.insert(o.owner.index);
+    return out;
+  };
+  const auto bounded = [&](int odd, int most_slots, int fixed_percent) {
+    rig.req.state.expert_cache_layers.clear();
+    for (int l = 0; l < sh.layers; ++l)
+      if (l != odd || most_slots > 0)
+        rig.req.state.expert_cache_layers.push_back(
+            {l, l == odd ? most_slots : 0x7fffffff, l == odd ? fixed_percent : 0});
+    const std::set<int> cpu = cpu_layers(solve(planner));
+    rig.req.state.expert_cache_layers.clear();
+    return cpu;
+  };
+  check(bounded(-1, 0, 0).empty(), "expert cache: every layer the backend names takes it");
+  check(bounded(3, 0, 0) == std::set<int>{3}, "expert cache: a layer the backend does not name is a fixed set's");
+  check(bounded(5, sh.top_k - 1, 0) == std::set<int>{5},
+        "expert cache: expert_cache_mb leaving fewer than top_k slots");
+  check(bounded(5, sh.top_k, 0).empty(), "expert cache: expert_cache_mb leaving top_k slots");
+  check(bounded(7, 0x7fffffff, 50) == std::set<int>{7},
+        "expert cache: expert_cache_static leaving fewer than top_k slots (11 residents, 5 fixed)");
+  check(bounded(7, 0x7fffffff, 20).empty(),
+        "expert cache: expert_cache_static leaving top_k slots (11 residents, 2 fixed)");
+  rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
+  check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
+  rig.req.state.decode_experts = -1;
+
+  // One layer's experts have pageable host copies, which no kernel reads: it keeps the split it has without the cache,
+  // and the other layers share the rest.
+  const size_t odd = size_t(std::max_element(a.n.begin(), a.n.end()) - a.n.begin());
+  rig.req.state.host_tiers_fixed = true;
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group && size_t(o.owner.index) == odd)
+      rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  rig.req.state.expert_cache = false;
+  const int alone = held(solve(planner)).n[odd];
+  rig.req.state.expert_cache = true;
+  std::vector<int> others = held(solve(planner)).n;
+  const int beside = others[odd];
+  others.erase(others.begin() + std::ptrdiff_t(odd));
+  check(beside == alone && beside > *std::max_element(others.begin(), others.end()) + 1 && spread(others) <= 1,
+        "expert cache: a layer without pinned host copies keeps its split (" + std::to_string(beside) + " of " +
+            std::to_string(alone) + "), the others share");
+
+  // No layer takes the cache (here every layer's host copies are pageable): the layout is the one without it, the
+  // experts the device holds priced as a fixed set's residents, which go for hotter experts.
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  rig.req.state.prev_decode_resident_keys = traded(cached);
+  rig.req.state.expert_cache = false;
+  const UnifiedPlan none = solve(planner);
+  rig.req.state.expert_cache = true;
+  const UnifiedPlan none_cached = solve(planner);
+  check(none_cached.resident_keys == none.resident_keys && none_cached.host_compute_keys == none.host_compute_keys &&
+            none.resident_keys != rig.req.state.prev_decode_resident_keys,
+        "expert cache: where no layer takes it, the layout it has without it");
+}
+
+// A layer is planned as the cache's only where the backend seeds one (paged/expert_cache.cpp): its cold experts read in
+// place from pinned pages, fewer residents than experts, and at least a round's worth of them keeping a pinned host copy
+// to read again once another expert took their place.  Once the host tiers are fixed, the cached layers' residents keep
+// those copies where the pinned budget holds them beside the cold experts it keeps pinned (all of them where nothing
+// caps pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In the load's plan (tiers not fixed), a layer the tier solve
+// left a pageable cold expert has no cache either: its pinned ones go to the CPU.
+void test_expert_cache_slot_copies() {
+  const MoeShape sh = expert_cache_moe();
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.req.state.expert_cache = true;
+  rig.req.state.decode_experts = sh.top_k + 3;  // (few residents: a fixed set's misses go to the CPU here)
+  struct Layer {
+    int residents = 0, copies = 0, cold = 0, cold_pinned = 0, cpu = 0;
+    bool cold_in_place() const { return cold_pinned == cold && cpu == 0; }
+  };
+  UnifiedPlanner planner;
+  std::vector<int> named;  // the last plan's expert_cache_layers
+  auto layers = [&](uint64_t pinned_bytes) {
+    rig.req.state.budgets.pinned_bytes = pinned_bytes;
+    const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+    check(p.ok, "slot copies: plan ok: " + p.error);
+    named = p.expert_cache_layers;
+    std::vector<Layer> out(size_t(sh.layers));
+    const WalkPlan& wp = p.walk_plan;
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      Layer& l = out[size_t(o.owner.index)];
+      const size_t id = size_t(o.id);
+      // The tier the plan publishes: its explicit host tier where it has one, else its host_pageable flag.
+      const bool pinned = id < wp.host_tier.size() && wp.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED)
+                              ? wp.host_tier[id] == int8_t(FLYX_RES_HOST_PINNED)
+                              : !(id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+      if (wp.keep[id] == Keep::resident) {
+        ++l.residents;
+        l.copies += pinned && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming;
+      } else {
+        ++l.cold;
+        l.cold_pinned += pinned && wp.keep[id] == Keep::host_read;
+        l.cpu += p.host_compute_keys.count(o.key) != 0;
+      }
+    }
+    return out;
+  };
+  // The tiers fixed: every layer the planner keeps as the cache's (here: one whose pinned misses no CPU job reads) is
+  // one the backend seeds, and the other way round; the plan names those (UnifiedPlan::expert_cache_layers).
+  rig.req.state.host_tiers_fixed = true;
+  int partly = 0;
+  for (const uint64_t pinned_mib : {0, 10240, 3584, 2560, 2048, 1536, 1024}) {
+    int cached = 0, seeded = 0, agree = 0;
+    std::vector<int> seeding;
+    const std::vector<Layer> planned_layers = layers(pinned_mib * kMiB);
+    for (size_t i = 0; i < planned_layers.size(); ++i) {
+      const Layer& l = planned_layers[i];
+      const bool planned = l.cold_in_place();
+      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.copies >= sh.top_k;
+      cached += planned;
+      seeded += seeds;
+      agree += planned == seeds;
+      if (seeds) seeding.push_back(int(i));
+    }
+    check(named == seeding, "slot copies: the plan names the layers the backend seeds (pinned " +
+                                std::to_string(pinned_mib) + " MiB)");
+    std::printf("  slot copies, pinned %" PRIu64 " MiB: %d layers cached, %d seeded\n", pinned_mib, cached, seeded);
+    check(agree == sh.layers, "slot copies: the planner's cached layers are the ones the backend seeds (pinned " +
+                                  std::to_string(pinned_mib) + " MiB)");
+    if (pinned_mib == 10240) check(cached == sh.layers, "slot copies: a pinned budget that holds every copy");
+    if (pinned_mib == 0) check(cached == sh.layers, "slot copies: no cap on pinned memory (budget 0) holds every copy");
+    partly += cached > 0 && cached < sh.layers;
+  }
+  check(partly > 0, "slot copies: a pinned budget that holds some layers' copies caches those");
+
+  // The load's plan: a layer whose cold experts the tier solve spilled in part to pageable memory has no cache, and the
+  // CPU computes its pinned ones where it beats the bus.
+  rig.req.state.host_tiers_fixed = false;
+  int spilled = 0, on_cpu = 0;
+  for (const Layer& l : layers(2816 * kMiB)) {
+    if (l.cold_pinned == 0 || l.cold_pinned == l.cold) continue;
+    ++spilled;
+    on_cpu += l.cpu > 0;
+  }
+  std::printf("  slot copies, the load's plan: %d layers with pageable cold experts, %d of them on the CPU\n", spilled,
+              on_cpu);
+  check(spilled > 0 && on_cpu > 0, "slot copies: a layer the tier solve left pageable cold experts has no cache");
+}
+
+// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first: a layer it
+// leaves fewer residents than a round routes to has no cache (the backend seeds none on it), and its misses are priced as
+// a fixed set's (here the CPU computes them); the layers it leaves enough keep the cache.
+void test_expert_cache_beside_the_dense_ring() {
+  const MoeShape sh = expert_cache_moe();
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  WeightBlock& big = rig.tree.children[1].children[0].children[0].weights[0];  // layer 0's mixer
+  check(big.name == "L0 mixer dense", "dense ring: layer 0's mixer weights");
+  big.bytes = 512 * kMiB;  // a ring of two such slots
+  rig.req.state.budgets.device_bytes = 1950 * kMiB;
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.state.decode_stream_all = true;
+  rig.req.state.expert_cache = true;
+  UnifiedPlanner planner;
+  const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), true);
+  check(p.ok && p.manifest, "dense ring: plan ok: " + p.error);
+  if (!p.ok || !p.manifest) return;
+  std::vector<int> residents(size_t(sh.layers), 0), cpu(size_t(sh.layers), 0);
+  for (const auto& o : p.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    residents[size_t(o.owner.index)] += p.resident_keys.count(o.key) != 0;
+    cpu[size_t(o.owner.index)] += p.host_compute_keys.count(o.key) != 0;
+  }
+  int few = 0, enough = 0;
+  bool priced = true;
+  for (int l = 0; l < sh.layers; ++l) {
+    if (residents[size_t(l)] < sh.top_k) {
+      ++few;
+      priced &= cpu[size_t(l)] == sh.experts - residents[size_t(l)];
+    } else {
+      ++enough;
+      priced &= cpu[size_t(l)] == 0;
+    }
+  }
+  std::printf("  expert cache beside the dense ring: %d layers left fewer residents than top_k, %d enough\n", few,
+              enough);
+  check(few > 0 && enough > 0, "dense ring: it leaves some cached layers fewer residents than a round routes to");
+  check(priced, "dense ring: those compute their misses on the CPU, the layers that keep the cache none");
+}
+
 void test_dflash2_host_codebooks_placement() {
   auto make_rig = [](bool sparse_codebooks) {
     MoeShape sh;
@@ -1018,6 +1414,21 @@ void test_dflash2_host_codebooks_placement() {
         if (u.object == p3) used_in_prefill = true;
     }
     check(p3 >= 0 && !used_in_prefill, "prefill pass never uses DFlash2 selector codebooks");
+    // Off the device for the pass, an unread drafter part lives in its host copy, read in place or not: kept off the
+    // device without a reader, its copy stays in the prompt's pinned peak.
+    if (p3 >= 0 && pp.walk_plan.keep[size_t(p3)] != Keep::resident) {
+      plan::WalkPlan unread = pp.walk_plan;
+      unread.keep[size_t(p3)] = Keep::streamed;
+      if (size_t(p3) < unread.host_pageable.size()) unread.host_pageable[size_t(p3)] = 0;
+      if (size_t(p3) < unread.host_tier.size()) unread.host_tier[size_t(p3)] = int8_t(FLYX_RES_HOST_PINNED);
+      plan::WalkPlan on_device = unread;
+      on_device.keep[size_t(p3)] = Keep::resident;
+      const plan::WalkResult off = plan::walk(*pp.manifest, unread);
+      const plan::WalkResult on = plan::walk(*pp.manifest, on_device);
+      check(off.valid && on.valid && off.h2d_total == on.h2d_total &&
+                off.host_peak_bytes == on.host_peak_bytes + pp.manifest->objects[size_t(p3)].bytes,
+            "tight VRAM prefill: the unread codebooks kept off the device, never pulled, count their pinned copy");
+    }
   }
 }
 
@@ -1185,6 +1596,88 @@ void test_drafter_weights_by_draft_share() {
         "draft share: a cached layout of one share or kept rows is not served for another");
 }
 
+// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack
+// fallback (a forced CPU split, which the search leaves to it): valued at the experts a row routes to by its MoE node,
+// as the search values them.  The model's 8 layers route to 2 of 32 experts, the MTP to 8 of 32: a round's rows touch
+// more of the MTP's than of a layer's, so on a device that holds part of the experts the MTP's come first, and at
+// draft share 0 none of them is held.
+void test_drafter_experts_in_the_fallback() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 2;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 37);
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = 2048;
+  WeightBlock part;
+  part.name = "drafter 0 layer weights";
+  part.kind = ObjectKind::drafter_weights;
+  part.bytes = 32 * kMiB;
+  drafter.weights.push_back(std::move(part));
+  const int own = sh.layers;
+  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
+  moe.dims.hidden = 2048;
+  moe.dims.n_experts = 32;
+  moe.dims.top_k = 8;
+  moe.dims.expert_inter = 512;
+  tb.add_packed_experts(moe, own, "drafter 0 MTP", 32, 8, 256 * kMiB, FLYX_DT_GGML_Q4_K);
+  drafter.children.push_back(std::move(moe));
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+  // Bound to its tree: the planner reads the MTP's top_k from its MoE node.
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  bound.session.session_id = rig.req.work.session_id;
+  bound.session.pos_begin = 2048;
+  bound.session.context_cap = 8192;
+  bound.session.speculation = true;
+  bound.session.expert_group_size = rig.req.work.expert_group_size;
+  rig.req.bound_model = &bound;
+
+  auto request = [&](double share) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 2 * kGiB;
+    r.state.budgets.pinned_bytes = 6 * kGiB;
+    r.state.budgets.ram_bytes = 16 * kGiB;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.force_host_compute = true;
+    r.work.round_width = 3;
+    r.work.rows = 4;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    return r;
+  };
+  // Of a layer's expert bytes, the share the plan holds on the device.
+  auto held_share = [](const UnifiedPlan& p, bool drafters) {
+    uint64_t held = 0, all = 0;
+    for (size_t i = 0; i < p.manifest->objects.size(); ++i) {
+      const auto& o = p.manifest->objects[i];
+      if (o.kind != ObjectKind::expert_group || (o.owner.index == 8) != drafters) continue;
+      all += o.bytes;
+      if (p.walk_plan.keep[i] == Keep::resident) held += o.bytes;
+    }
+    return all ? double(held) / double(all) : -1.0;
+  };
+
+  UnifiedPlanner planner;
+  const PlanRequest drafting = request(1.0), plain = request(0.0);
+  const UnifiedPlan one = planner.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/false);
+  const UnifiedPlan zero = planner.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/false);
+  check(one.ok && one.manifest && zero.ok && zero.manifest, "fallback: both shares solved: " + one.error + zero.error);
+  if (!one.manifest || !zero.manifest) return;
+  const double mtp = held_share(one, true), layers = held_share(one, false);
+  check(mtp == 1.0 && layers > 0.0 && layers < 1.0,
+        "fallback, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
+            " of the MTP's, " + std::to_string(layers) + " of the layers')");
+  check(held_share(zero, true) == 0.0 && held_share(zero, false) > layers,
+        "fallback, share 0: none of the MTP's held, their room to the layers' (" +
+            std::to_string(held_share(zero, false)) + ")");
+}
+
 // Draft trees on by default stay only where the decode layout holds every weight on the device
 // (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
 // experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
@@ -1254,6 +1747,450 @@ void test_default_trees_need_every_weight_on_device() {
   }
 }
 
+// A plan's digest without the order a layer lists its experts in, which follows the heat a layout was solved with.
+uint64_t settled_digest(UnifiedPlan p) {
+  for (LayerResidency2D& l : p.layers) std::sort(l.resident_expert_ids.begin(), l.resident_expert_ids.end());
+  return plan_hash(p);
+}
+// Less the price too, which a settled layout keeps from the position that solved it.
+uint64_t settled_layout_digest(UnifiedPlan p) {
+  p.exec_ms = p.total_cost_ms = 0.0;
+  return settled_digest(std::move(p));
+}
+
+// A decode layout that holds every weight answers later requests whatever their session and the experts' heat
+// (UnifiedPlanner::SettledLayout), with the plan a planner that never saw the first request solves; anything else a
+// request changes, and a layout that leaves experts in host memory, is solved.
+void test_settled_decode_layout() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  ExpertHeatTable heat;
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  rig.req.bound_model = &bound;
+  rig.req.reusable_tree_manifest = true;
+  rig.req.expert_heat = &heat;
+  const auto warm_up = [&](int seed) {
+    std::vector<uint64_t> hits(size_t(sh.experts), 1);
+    hits[size_t(seed * 7 % sh.experts)] += 1000;
+    for (int l = 0; l < sh.layers; ++l) (void)heat.observe_prompt(l, hits);
+  };
+  const auto solve = [&](UnifiedPlanner& planner, uint64_t session, uint64_t device_bytes, const KeySet& prev,
+                         int64_t pos = 1) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = device_bytes;
+    r.state.prev_decode_resident_keys = prev;
+    r.work.session_id = bound.session.session_id = session;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = pos;
+    return planner.solve_decode_layout(r, r.work.post_ctx());
+  };
+
+  UnifiedPlanner planner;
+  warm_up(1);
+  const UnifiedPlan first = solve(planner, 3, 8 * kGiB, {});
+  check(first.ok && holds_every_weight(first) && planner.decode_layout_reuses() == 0,
+        "settled decode layout: the first request's is solved and holds every weight: " + first.error);
+  UnifiedPlan last = first;
+  for (uint64_t session = 4; session < 7; ++session) {
+    warm_up(int(session));
+    const uint64_t misses = planner.decode_layout_cache_misses();
+    const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys);
+    check(planner.decode_layout_reuses() == session - 3 && planner.decode_layout_cache_misses() == misses + 1,
+          "settled decode layout: another session's request is answered from it");
+    UnifiedPlanner fresh;
+    const UnifiedPlan solved = solve(fresh, session, 8 * kGiB, last.resident_keys);
+    check(fresh.decode_layout_reuses() == 0 && solved.ok && settled_digest(again) == settled_digest(solved),
+          "settled decode layout: the plan a planner without it solves");
+    check(again.manifest_req.session_id == session && again.layout_hash != last.layout_hash &&
+              !(again.resident_keys == last.resident_keys),
+          "settled decode layout: the session's own objects");
+    last = again;
+  }
+
+  // Sessions of two lengths, each in its own context bucket.
+  uint64_t reuses = planner.decode_layout_reuses();
+  constexpr int64_t kNextBucket = 5000;
+  check(solve(planner, 20, 8 * kGiB, {}, kNextBucket).ok && planner.decode_layout_reuses() == reuses,
+        "settled decode layout: another context bucket is solved");
+  for (uint64_t session = 21; session < 25; ++session) {
+    warm_up(int(session));
+    const int64_t pos = session % 2 ? 1 : kNextBucket;
+    const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys, pos);
+    UnifiedPlanner fresh;
+    check(planner.decode_layout_reuses() == reuses + (session - 20) &&
+              settled_digest(again) == settled_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
+          "settled decode layout: each context bucket keeps its own");
+  }
+
+  reuses = planner.decode_layout_reuses();
+  const UnifiedPlan smaller = solve(planner, 7, 7 * kGiB, last.resident_keys);
+  check(smaller.ok && planner.decode_layout_reuses() == reuses, "settled decode layout: a smaller budget is solved");
+  for (uint64_t session = 8; session < 10; ++session) {
+    warm_up(int(session));
+    const UnifiedPlan part = solve(planner, session, 2200 * kMiB, {});
+    check(part.ok && !holds_every_weight(part) && planner.decode_layout_reuses() == reuses,
+          "settled decode layout: a layout with experts in host memory is solved for every heat");
+  }
+  const UnifiedPlan roomy = solve(planner, 10, 7 * kGiB, {});
+  check(roomy.ok && planner.decode_layout_reuses() == reuses + 1,
+        "settled decode layout: layouts solved in between leave the settled one");
+  const UnifiedPlan larger = solve(planner, 12, 9 * kGiB, last.resident_keys);
+  UnifiedPlanner fresh;
+  check(planner.decode_layout_reuses() == reuses + 2 &&
+            settled_digest(larger) == settled_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
+        "settled decode layout: a larger budget is answered from it as a planner without it solves");
+  planner.clear_cache();
+  check(solve(planner, 11, 7 * kGiB, {}).ok && planner.decode_layout_reuses() == reuses + 2,
+        "settled decode layout: a cleared planner solves");
+}
+
+// A settled layout's request on a small MoE (8 layers x 32 experts) with every weight in 8 GiB, and its variants.
+struct SettledCase {
+  enum class Kv {
+    plain,
+    low_bit_copy,   // a 2-bit K/V copy, read from min_read_ctx 2048 on and cheap to scan
+    native_indexer  // a native grouped indexer, whose rounds read 1 / native_read_share of its K/V in place
+  };
+  MoeRig rig;
+  ExpertHeatTable heat;
+  interfaces::BoundModelTree bound;
+  explicit SettledCase(Kv kv = Kv::plain, uint64_t native_read_share = 64) : rig(shape(), 23), bound{&rig.tree, {}} {
+    if (kv == Kv::low_bit_copy) {
+      const std::function<void(ModuleNode&)> add = [&](ModuleNode& n) {
+        if (n.kind == ModuleKind::attention && !n.states.empty()) {
+          KvCache cache{};
+          cache.n_kv = 2;
+          cache.head_dim = 256;
+          n.states.clear();
+          models::common::ModelTreeBuilder::add_kv_states(n, cache, /*attach_rebuildable_draft_2bit=*/true);
+        }
+        for (ModuleNode& c : n.children) add(c);
+      };
+      add(rig.tree);
+      rig.req.work.kv_draft = bound.session.kv_draft = true;
+      interfaces::KvIndexerSpec spec;
+      spec.min_quality_ctx = 0;
+      spec.min_read_ctx = 2048;
+      rig.req.work.kv_indexer = spec;
+      rig.hw.kv_index_scan_overhead_ms = 1e-6;
+    }
+    if (kv == Kv::native_indexer) {
+      rig.req.build_manifest = [this, native_read_share](const ManifestRequest& mr) {
+        ResourceManifest m = models::common::generate_tree_manifest(rig.tree, mr, {}).manifest;
+        const int id = int(m.kv_indexers.size());
+        m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
+        for (interfaces::ResourceStep& s : m.steps) {
+          if (s.kind != interfaces::StepKind::layer) continue;
+          for (interfaces::StepUse& u : s.uses)
+            if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
+              s.kv_indexer = id;
+              u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / native_read_share);
+            }
+        }
+        return m;
+      };
+      rig.req.amortization.kv_switch_rounds = 1;  // moving the K/V pays off in no round: the previous home stays
+    }
+    rig.req.bound_model = &bound;
+    rig.req.reusable_tree_manifest = true;
+    rig.req.expert_heat = &heat;
+    std::vector<uint64_t> hits(32, 1);
+    hits[5] += 1000;
+    for (int l = 0; l < 8; ++l) (void)heat.observe_prompt(l, hits);
+  }
+  static MoeShape shape() {
+    MoeShape sh;
+    sh.layers = 8;
+    sh.experts = 32;
+    sh.top_k = 4;
+    sh.attention_every = 4;
+    sh.expert_bytes_per_layer = 256 * kMiB;
+    return sh;
+  }
+  // A decode round of `session` at `pos`; `edit` changes the request first.
+  UnifiedPlan solve(UnifiedPlanner& planner, uint64_t session, int64_t pos,
+                    const std::function<void(PlanRequest&)>& edit = {}) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 8 * kGiB;
+    r.work.session_id = bound.session.session_id = session;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = pos;
+    if (edit) edit(r);
+    return planner.solve_decode_layout(r, r.work.post_ctx());
+  }
+  // The request as a planner with no settled layout solves it.
+  UnifiedPlan solve_fresh(uint64_t session, int64_t pos, const std::function<void(PlanRequest&)>& edit = {}) {
+    UnifiedPlanner fresh;
+    return solve(fresh, session, pos, edit);
+  }
+};
+
+KeySet kv_keys(const UnifiedPlan& p) {
+  KeySet keys;
+  for (const interfaces::ResourceObject& o : p.manifest->objects)
+    if (o.kind == ObjectKind::kv_exact) keys.insert(o.key);
+  return keys;
+}
+bool kv_on_device(const UnifiedPlan& p) {
+  const KeySet kv = kv_keys(p);
+  return !kv.empty() && std::all_of(kv.begin(), kv.end(), [&](uint64_t k) { return p.resident_keys.contains(k); });
+}
+
+// The requests a settled layout answers only as the solve would, or leaves to it: each against a planner without one.
+// A decode layout walked again for another session (decode_layout_for_session): every weight where the layout put
+// it, the session's own objects placed as the layout placed the first session's, the walk the session's own (a
+// quarter of the context: smaller K/V).  Walked for its own session, it is the layout itself.  Refused where the
+// manifests do not list the same objects, a weight is in the session's scope, or the layout carries a decode dense
+// ring.
+void test_decode_layout_for_session() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  rig.req.bound_model = &bound;
+  rig.req.reusable_tree_manifest = true;
+  const auto solve = [&](uint64_t session, int64_t max_ctx) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 2200 * kMiB;  // experts in host memory too
+    r.work.session_id = bound.session.session_id = session;
+    r.work.max_ctx = max_ctx;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = 1;
+    UnifiedPlanner planner;
+    return std::pair{planner.solve_decode_layout(r, r.work.post_ctx()), r.state};
+  };
+  const auto [from, state] = solve(3, 65536);
+  const auto [other, other_state] = solve(4, 16384);
+  check(from.ok && other.ok && !holds_every_weight(from), "join walk: two sessions' layouts are solved");
+  if (!from.ok || !other.ok) return;
+
+  const UnifiedPlan joined = decode_layout_for_session(from, other.manifest, other.manifest_req, state);
+  check(joined.ok && joined.manifest == other.manifest && joined.manifest_req.session_id == 4,
+        "join walk: walked on the session's manifest: " + joined.error);
+  if (!joined.ok) return;
+  std::unordered_map<uint64_t, Keep> keep_of;  // `from`'s decisions by key, its session objects by kind, owner, part
+  const auto key = [](const interfaces::ResourceObject& o) {
+    return o.scope != interfaces::ObjectScope::session ? object_key_of(o)
+                                                        : interfaces::default_object_key(o.kind, o.owner, o.part);
+  };
+  for (const auto& o : from.manifest->objects) keep_of[key(o)] = from.walk_plan.keep[size_t(o.id)];
+  bool same = joined.walk_plan.keep.size() == joined.manifest->objects.size();
+  uint64_t kv_from = 0, kv_joined = 0;
+  for (const auto& o : joined.manifest->objects) {
+    const auto it = keep_of.find(key(o));
+    same = same && it != keep_of.end() && it->second == joined.walk_plan.keep[size_t(o.id)];
+    if (o.kind == ObjectKind::kv_exact) kv_joined += o.bytes;
+  }
+  for (const auto& o : from.manifest->objects)
+    if (o.kind == ObjectKind::kv_exact) kv_from += o.bytes;
+  check(same, "join walk: every object placed where the layout placed the object of its key, or of its session's");
+  // (A decode walk leaves the K/V to the sequence's own memory: the pool it holds is no larger.)
+  check(kv_joined > 0 && kv_joined < kv_from && joined.walk_result.valid &&
+            joined.held_peak_bytes <= from.held_peak_bytes,
+        "join walk: the walk is the session's own, its K/V those of a quarter of the context");
+  check(joined.layers.size() == from.layers.size() && joined.exec_ms == from.exec_ms &&
+            joined.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
+        "join walk: its layers, prices and pageable stage are the layout's");
+  check(joined.layout_hash != from.layout_hash &&
+            joined.layout_hash == compute_plan_layout_hash(*joined.manifest, joined.walk_plan, joined.shape, 1,
+                                                           state.active_classes_mask, joined.kv_indexed),
+        "join walk: named by its own walk");
+  std::vector<uint64_t> weights_from, weights_joined;
+  for (const auto& o : from.manifest->objects)
+    if (is_weight_object_kind(o.kind) && from.resident_keys.contains(object_key_of(o)))
+      weights_from.push_back(object_key_of(o));
+  for (const auto& o : joined.manifest->objects)
+    if (is_weight_object_kind(o.kind) && joined.resident_keys.contains(object_key_of(o)))
+      weights_joined.push_back(object_key_of(o));
+  std::sort(weights_from.begin(), weights_from.end());
+  std::sort(weights_joined.begin(), weights_joined.end());
+  check(!weights_from.empty() && weights_from == weights_joined, "join walk: the same weights on the device");
+
+  const UnifiedPlan itself = decode_layout_for_session(from, from.manifest, from.manifest_req, state);
+  check(itself.ok && itself.layout_hash == from.layout_hash &&
+            itself.walk_result.held_peak_bytes == from.walk_result.held_peak_bytes &&
+            itself.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
+        "join walk: walked for its own session it is the layout itself");
+
+  auto fewer = std::make_shared<ResourceManifest>(*other.manifest);
+  fewer->objects.pop_back();
+  check(!decode_layout_for_session(from, fewer, other.manifest_req, state).ok,
+        "join walk: refused where the session's manifest lacks an object of the layout");
+  UnifiedPlan scoped = from;
+  auto scoped_manifest = std::make_shared<ResourceManifest>(*from.manifest);
+  for (auto& o : scoped_manifest->objects) {
+    if (!is_weight_object_kind(o.kind)) continue;
+    o.scope = interfaces::ObjectScope::session;
+    break;
+  }
+  scoped.manifest = scoped_manifest;
+  check(!decode_layout_for_session(scoped, other.manifest, other.manifest_req, state).ok,
+        "join walk: refused for a weight in its session's scope");
+  UnifiedPlan ring = from;
+  ring.decode_ring_bytes = 1;
+  check(!decode_layout_for_session(ring, other.manifest, other.manifest_req, state).ok,
+        "join walk: refused for a layout with a decode dense ring");
+}
+
+// heat_layout_gap prices a decode layout against the layout of the heat as it now is on the layers the layout does not
+// give the expert cache (UnifiedPlan::expert_cache_layers): with the heat moved to the experts it leaves in host memory
+// a round on it costs more, and the same layout giving each such layer to the cache costs nothing more, the rounds
+// bringing in the experts they route to.
+void test_heat_gap_skips_expert_cache_layers() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  ExpertHeatTable heat;
+  rig.req.expert_heat = &heat;
+  rig.req.state.budgets.device_bytes = 1 * kGiB;  // about half the experts
+  rig.req.work.is_decode_round = true;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 1;
+  UnifiedPlanner planner;
+  const UnifiedPlan d = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(d.ok, "heat gap and the expert cache: plan ok: " + d.error);
+  if (!d.ok) return;
+  std::vector<int> off;  // the layers whose experts the layout leaves some of in host memory
+  for (const LayerResidency2D& l : d.layers) {
+    if (l.physical_layer < 0 || l.total_experts <= 0 || l.resident_experts >= l.total_experts ||
+        std::find(off.begin(), off.end(), l.physical_layer) != off.end())
+      continue;
+    off.push_back(l.physical_layer);
+    std::vector<uint64_t> hits(size_t(l.total_experts), 400);
+    for (int e : l.resident_expert_ids) hits[size_t(e)] = 1;
+    (void)heat.observe_prompt(l.physical_layer, hits);
+  }
+  std::sort(off.begin(), off.end());
+  check(!off.empty(), "heat gap and the expert cache: the layout leaves experts in host memory");
+  const int64_t ctx = rig.req.work.post_ctx();
+  const RebalanceEval priced = heat_layout_gap(d, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
+  check(priced.saving_per_round_ms > 0.0, "heat gap and the expert cache: without it a round costs more (" +
+                                              std::to_string(priced.saving_per_round_ms) + " ms)");
+  UnifiedPlan cached = d;
+  cached.expert_cache_layers = off;
+  const RebalanceEval free = heat_layout_gap(cached, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
+  check(free.saving_per_round_ms == 0.0, "heat gap and the expert cache: every such layer the cache's, nothing more (" +
+                                             std::to_string(free.saving_per_round_ms) + " ms)");
+}
+
+void test_settled_decode_layout_guards() {
+  using Kv = SettledCase::Kv;
+  {
+    SettledCase c;
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan later = c.solve(planner, 4, 3900);
+    const UnifiedPlan solved = c.solve_fresh(4, 3900);
+    check(first.ok && planner.decode_layout_reuses() == 1 &&
+              settled_layout_digest(later) == settled_layout_digest(solved) && later.exec_ms == first.exec_ms &&
+              later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
+          "settled decode layout: another position of its context bucket, at the price of the one that solved it");
+  }
+  for (const bool fixed_pageable : {false, true}) {
+    // A weight the session holds, or a fixed tier's pageable host copy, changes the host copies decode keeps.
+    SettledCase c;
+    c.rig.req.state.host_tiers_fixed = true;
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    uint64_t dense = 0;
+    for (const interfaces::ResourceObject& o : first.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && dense == 0) dense = o.key;
+    const auto change = [&](PlanRequest& r) {
+      (fixed_pageable ? r.state.fixed_host_pageable_keys : r.state.session_resident_keys).insert(dense);
+    };
+    const UnifiedPlan changed = c.solve(planner, 4, 1, change);
+    const UnifiedPlan solved = c.solve_fresh(4, 1, change);
+    check(first.ok && holds_every_weight(first) && dense != 0 &&
+              settled_digest(solved) != settled_digest(c.solve_fresh(4, 1)) &&
+              settled_digest(changed) == settled_digest(solved),
+          fixed_pageable ? "settled decode layout: another fixed pageable host copy is solved"
+                         : "settled decode layout: another weight the session holds is solved");
+  }
+  {
+    SettledCase c(Kv::low_bit_copy);
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan past = c.solve(planner, 4, 3900);
+    const UnifiedPlan solved = c.solve_fresh(4, 3900);
+    check(first.ok && !first.kv_indexed && solved.kv_indexed && settled_digest(past) == settled_digest(solved),
+          "settled decode layout: a position that reads the low-bit K/V copy is solved");
+  }
+  {
+    // Over a link slower than device memory a native indexer's K/V stays on the device at every position...
+    SettledCase c(Kv::native_indexer);
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan again = c.solve(planner, 4, 100);
+    check(kv_on_device(first) && planner.decode_layout_reuses() == 1 &&
+              settled_layout_digest(again) == settled_layout_digest(c.solve_fresh(4, 100)),
+          "settled decode layout: a native indexer's K/V on the device settles");
+    // ...but where the previous layout kept it in host memory, moving it back is weighed.
+    const UnifiedPlan own = c.solve_fresh(5, 100);
+    KeySet hosted = own.resident_keys;
+    for (uint64_t k : kv_keys(own)) hosted.erase(k);
+    const auto after_hosted = [&](PlanRequest& r) {
+      r.state.active_phase = 1;
+      r.state.prev_decode_resident_keys = hosted;
+    };
+    const UnifiedPlan kept = c.solve(planner, 5, 100, after_hosted);
+    const UnifiedPlan kept_solved = c.solve_fresh(5, 100, after_hosted);
+    check(!kv_on_device(kept_solved) && settled_digest(kept) == settled_digest(kept_solved),
+          "settled decode layout: a native indexer's K/V the previous layout hosted is solved");
+    // That layout never answers a request without such a previous layout.
+    UnifiedPlanner after;
+    (void)c.solve(after, 5, 100, after_hosted);
+    const UnifiedPlan plain = c.solve(after, 6, 100);
+    const UnifiedPlan plain_solved = c.solve_fresh(6, 100);
+    check(kv_on_device(plain_solved) && settled_digest(plain) == settled_digest(plain_solved),
+          "settled decode layout: a layout with a native indexer's K/V in host memory is not settled");
+  }
+  {
+    // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
+    // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
+    // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
+    // hosted the K/V, and every weight is the session's to hold (over such a link none saves a round anything).
+    SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
+    c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
+    c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
+      constexpr double kKvBytesPerToken = 2 * 256 * 2;  // 2 K/V heads of 256, K and V, a byte each
+      StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+      w.kv_read_bytes = std::min(w.kv_read_bytes, double(ctx) * kKvBytesPerToken);
+      return w;
+    };
+    const UnifiedPlan plain = c.solve_fresh(3, 1);
+    KeySet weights;
+    for (const interfaces::ResourceObject& o : plain.manifest->objects)
+      if (is_weight_object_kind(o.kind)) weights.insert(o.key);
+    const auto held = [&](PlanRequest& r) {
+      r.state.session_resident_keys = weights;
+      r.state.prev_decode_resident_keys = weights;
+    };
+    UnifiedPlanner planner;
+    const UnifiedPlan early = c.solve(planner, 3, 1, held);
+    const UnifiedPlan late = c.solve(planner, 4, 3900, held);
+    const UnifiedPlan late_solved = c.solve_fresh(4, 3900, held);
+    check(holds_every_weight(early) && kv_on_device(early) && !kv_on_device(late_solved) &&
+              settled_digest(late) == settled_digest(late_solved),
+          "settled decode layout: a native indexer's K/V placed by one position's prices is solved at another");
+  }
+}
+
 // Regression test for shared-pool repack avoidance and shared-pool VMM pricing in UnifiedPlanner::plan():
 // 1. On a narrow stay-home prefill (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
 //    pool and collides with the prefill stream arena, eval_stay_home evicts the overlapping bottom slot so the rest
@@ -1292,7 +2229,7 @@ void test_shared_pool_repack_beats_stay_home() {
   live->known_classes_mask = dr.state.active_classes_mask;
   for (const auto& o : dec.manifest->objects) {
     if (is_weight_object_kind(o.kind) && o.bytes > 0 && dec.walk_plan.keep[size_t(o.id)] == Keep::resident) {
-      live->resident.emplace(object_key_of(o), ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false});
+      live->resident[object_key_of(o)] = ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false};
     }
   }
 
@@ -1487,10 +2424,499 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     check(tight_ram <= tight_pr.state.budgets.ram_bytes,
           "stay-home dual-copy preserve: tight ram_bytes respected (" + std::to_string(tight_ram) + " <= " +
               std::to_string(tight_pr.state.budgets.ram_bytes) + ")");
+
+    // 6. Nothing capping pinned memory (a pinned budget of 0, as the backend reports where neither a WDDM budget nor
+    //    a commit limit applies) holds what a budget that fits does: the decode layout keeps the dense mirrors, and a
+    //    stay-home prompt keeps decode's dual copies.
+    const auto dense_resident = [](const UnifiedPlan& p, OwnershipPolicy own) {
+      int n = 0;
+      for (const auto& o : p.manifest->objects)
+        n += o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+             p.walk_plan.ownership[size_t(o.id)] == own;
+      return n;
+    };
+    UnifiedPlanner free_planner;
+    PlanRequest fdr = kdr;
+    fdr.state.budgets.pinned_bytes = 0;
+    const UnifiedPlan fdec = free_planner.solve_decode_layout(fdr, fdr.work.post_ctx(), /*use_cache=*/false);
+    check(fdec.ok && fdec.manifest, "pinned budget 0: decode layout ok: " + fdec.error);
+    check(fdec.ok && dense_resident(fdec, OwnershipPolicy::keep_host_for_streaming) == dec_dual_res,
+          "pinned budget 0: the decode layout keeps the dual-copy dense mirrors (" +
+              std::to_string(fdec.ok ? dense_resident(fdec, OwnershipPolicy::keep_host_for_streaming) : -1) + " of " +
+              std::to_string(dec_dual_res) + ")");
+    PlanRequest fpr = kpr;
+    fpr.state.budgets.pinned_bytes = 0;
+    const UnifiedPlan fpf = keep_planner.plan(fpr);
+    check(fpf.ok && fpf.manifest, "pinned budget 0: prefill plan ok: " + fpf.error);
+    check(fpf.ok && dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) == dec_dual_res &&
+              dense_resident(fpf, OwnershipPolicy::single_copy) == 0,
+          "pinned budget 0: a stay-home prompt keeps decode's dual copies (dual=" +
+              std::to_string(fpf.ok ? dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) : -1) +
+              ", single=" + std::to_string(fpf.ok ? dense_resident(fpf, OwnershipPolicy::single_copy) : -1) + ")");
   }
 }
 
+// A wide stay-home prompt prices its host-read cold experts as the backend says its passes read them.  The backend
+// names the layers whose passes copy the routed experts onto the device once (FLYX_COLD_CAP_PASS_GATHER): there a
+// prompt reads each touched expert once, at the mapped rate, and with the link's copy and mapped rates alike that beats
+// streaming every cold expert through the arena, so the pass keeps reading them in place.  So does a layer that reads
+// them in place at a measured pass rate.  The same rig with no caps stated, or in-place reads at no measured rate,
+// takes the kernels to read every touched expert once per tile of rows, and streams them.
+void test_stay_home_prices_the_backends_cold_reads() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
+  rig.hw.host_read_bytes_per_ms = 24.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 300.0e9;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "stay-home cold reads: decode layout ok: " + dec.error);
+  check(!dec.host_read_keys.empty(), "stay-home cold reads: decode has cold host_read experts");
+
+  const auto expert_keeps = [&](const HardwareSpeeds& hw) {
+    UnifiedPlanner p;
+    PlanRequest pr = dr;
+    pr.speeds = &hw;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 154;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pf = p.plan(pr);
+    check(pf.ok && pf.manifest, "stay-home cold reads: 154-row plan ok: " + pf.error);
+    std::pair<int, int> hr_st{0, 0};
+    if (!pf.manifest) return hr_st;
+    for (const auto& o : pf.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      hr_st.first += pf.walk_plan.keep[size_t(o.id)] == Keep::host_read;
+      hr_st.second += pf.walk_plan.keep[size_t(o.id)] == Keep::streamed;
+    }
+    return hr_st;
+  };
+  HardwareSpeeds gather = rig.hw;
+  gather.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
+  const auto [g_hr, g_st] = expert_keeps(gather);
+  check(g_hr > 0 && g_st == 0, "stay-home cold reads: passes that copy the routed experts once read them in place (hr=" +
+                                   std::to_string(g_hr) + ", st=" + std::to_string(g_st) + ")");
+  const auto [u_hr, u_st] = expert_keeps(rig.hw);
+  check(u_st > 0 && u_hr == 0, "stay-home cold reads: with no caps stated the tiled reads stream them (hr=" +
+                                   std::to_string(u_hr) + ", st=" + std::to_string(u_st) + ")");
+  // Layers whose passes read in place: stated only with the pass rate measured (the walk prices their expert reads at
+  // it, HardwareSpeeds::pass_expert_read_bytes_per_ms; here it is the mapped rate).
+  HardwareSpeeds in_place = rig.hw;
+  in_place.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED);
+  const auto [n_hr, n_st] = expert_keeps(in_place);
+  check(n_st > 0 && n_hr == 0, "stay-home cold reads: in-place passes at no measured rate stream them (hr=" +
+                                   std::to_string(n_hr) + ", st=" + std::to_string(n_st) + ")");
+  in_place.pass_host_read_bytes_per_ms = in_place.pcie_mapped_bytes_per_ms;
+  const auto [m_hr, m_st] = expert_keeps(in_place);
+  check(m_hr > 0 && m_st == 0, "stay-home cold reads: in-place passes at a measured rate read them in place (hr=" +
+                                   std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
+}
+
+// A stay-home prompt bills its host-read cold experts at the share of them a pass of its rows touches as measured on
+// earlier prompts of its size (PromptTouchTable, priced into the prompt manifests the way the engine's builder does),
+// not the model's share of independent uniform rows, which is ~1 at 154 rows of top-6 of 64.  One measured prompt that
+// touched three experts in four: a touched expert's use reads its bytes, an untouched one's a byte, and the pass's
+// host reads drop by exactly the difference.  The same planner serves the second prompt from no cache built under the
+// model's share (PlanRequest::manifest_revision: here its wide-plan cache); a size no prompt was measured at keeps the
+// model's share.
+void test_stay_home_bills_the_measured_touch() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.top_k = 6;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 43);
+  rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
+  rig.hw.host_read_bytes_per_ms = 24.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
+  rig.hw.gpu_compute_flops_per_ms = 300.0e9;
+  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
+  constexpr int kRows = 154;
+
+  PromptTouchTable touch;
+  const auto touched = [](int e) { return e % 4 != 0; };
+  {
+    std::vector<uint64_t> counts(size_t(sh.experts), 0);
+    for (int e = 0; e < sh.experts; ++e) counts[size_t(e)] = touched(e) ? uint64_t(3 + e) : 0;
+    for (int l = 0; l < sh.layers; ++l) touch.observe(l, kRows, counts);
+  }
+  check(touch.version() > 0, "measured touch: a size's first prompt moves the version");
+  check(touch.share(0, 200, 0, 4) == std::optional<double>(0.75) && touch.share(0, 1, 1, 1) == std::nullopt &&
+            touch.share(0, 4096, 1, 1) == std::nullopt,
+        "measured touch: a range's share is its experts' mean at the measured size, none at another");
+
+  const BuildManifestForRequestFn model_share = rig.req.build_manifest;
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2400 * kMiB;
+  dr.state.budgets.pinned_bytes = 6 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest && !dec.host_read_keys.empty(), "measured touch: decode has cold host_read experts");
+
+  PlanRequest pr = dr;
+  pr.state.decode_budgets = dr.state.budgets;
+  pr.state.weights_on_disk = false;
+  pr.work.is_decode_round = false;
+  pr.work.rows = kRows;
+  pr.work.pos_begin = 0;
+  const UnifiedPlan uni = planner.plan(pr);
+  pr.build_manifest = [&](const ManifestRequest& mr) {
+    ResourceManifest m = model_share(mr);
+    if (mr.phase == interfaces::ManifestPhase::prefill) price_measured_expert_touch(&m, touch);
+    return m;
+  };
+  pr.manifest_revision = touch.version();
+  const UnifiedPlan mea = planner.plan(pr);
+  check(uni.ok && uni.manifest && mea.ok && mea.manifest, "measured touch: both 154-row plans ok: " + uni.error +
+                                                              mea.error);
+  if (!uni.ok || !uni.manifest || !mea.ok || !mea.manifest) return;
+
+  // Each plan's host-read expert uses as its walk bills them, and what the measured share makes of them.
+  struct Reads {
+    uint64_t billed = 0, measured = 0;
+    std::set<uint64_t> keys;
+  };
+  const auto expert_reads = [&](const UnifiedPlan& p) {
+    Reads r;
+    for (const auto& st : p.manifest->steps) {
+      for (const auto& u : st.uses) {
+        const auto& o = p.manifest->objects[size_t(u.object)];
+        if (o.kind != ObjectKind::expert_group || p.walk_plan.keep[size_t(u.object)] != Keep::host_read) continue;
+        r.billed += u.read_in_place_bytes ? u.read_in_place_bytes : o.bytes;
+        r.measured += touched(int(o.expert_first)) ? u.bytes : 1;
+        r.keys.insert(object_key_of(o));
+      }
+    }
+    return r;
+  };
+  const Reads ru = expert_reads(uni), rm = expert_reads(mea);
+  check(!ru.keys.empty() && ru.keys == rm.keys, "measured touch: the stay-home plans read the same cold experts (" +
+                                                    std::to_string(ru.keys.size()) + " and " +
+                                                    std::to_string(rm.keys.size()) + ")");
+  check(rm.billed == rm.measured && ru.billed > rm.billed,
+        "measured touch: a touched expert bills its bytes, an untouched one a byte (billed " +
+            std::to_string(rm.billed) + ", measured " + std::to_string(rm.measured) + ", model " +
+            std::to_string(ru.billed) + ")");
+  check(uni.walk_result.host_read_total - mea.walk_result.host_read_total == ru.billed - rm.billed,
+        "measured touch: the pass's host reads drop by what the measured share leaves unread (" +
+            std::to_string(uni.walk_result.host_read_total) + " -> " +
+            std::to_string(mea.walk_result.host_read_total) + ")");
+
+  // Another size: the measured prompt says nothing about it.
+  PromptTouchTable other;
+  std::vector<uint64_t> counts(size_t(sh.experts), 1);
+  for (int l = 0; l < sh.layers; ++l) other.observe(l, 4096, counts);
+  ManifestRequest mr;
+  mr.rows = kRows;
+  mr.pass_rows = kRows;
+  mr.context = pr.work.max_ctx;
+  mr.session_id = pr.work.session_id;
+  ResourceManifest a = model_share(mr);
+  ResourceManifest b = a;
+  price_measured_expert_touch(&b, other);
+  bool same = a.steps.size() == b.steps.size();
+  for (size_t s = 0; same && s < a.steps.size(); ++s)
+    for (size_t i = 0; same && i < a.steps[s].uses.size(); ++i)
+      same = a.steps[s].uses[i].read_in_place_bytes == b.steps[s].uses[i].read_in_place_bytes;
+  check(same, "measured touch: a prompt of another size keeps the model's share");
+}
+
+// A prompt's arena is placed against the decode pool as it is bound (RuntimeStateSnapshot::decode_pool), not against a
+// fresh layout of the home plan's residents: earlier publishes and the expert cache's swaps leave the bound slots
+// elsewhere.  The rig of test_shared_pool_repack_beats_stay_home, whose fresh layout puts head_weights at offset 0,
+// where a 64-row stay-home arena evicts it; here the bound pool holds the head at the top instead, with the slots above
+// it moved down, so the head stays resident and the slot now at offset 0 leaves the device.
+void test_stay_home_places_the_arena_in_the_bound_pool() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 31);
+  rig.hw.vmm = VmmCostModel{2 * kMiB, 0.05, 0.25, 0.10};
+  rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
+  rig.hw.host_read_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2200 * kMiB;
+  dr.state.budgets.pinned_bytes = 4 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.state.vmm_cost = rig.hw.vmm;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "bound pool arena: decode layout ok: " + dec.error);
+  if (!dec.ok || !dec.manifest) return;
+
+  auto live = std::make_shared<ActiveWeightLayout>();
+  live->known_classes_mask = dr.state.active_classes_mask;
+  PoolLayoutRequest lreq;
+  for (const auto& o : dec.manifest->objects) {
+    if (is_weight_object_kind(o.kind) && o.bytes > 0 && dec.walk_plan.keep[size_t(o.id)] == Keep::resident) {
+      live->resident[object_key_of(o)] = ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false};
+      lreq.objects.push_back(o.id);
+    }
+  }
+  const PoolLayout fresh = build_pool_layout(*dec.manifest, lreq);
+  check(fresh.valid && !fresh.slots.empty() &&
+            dec.manifest->objects[size_t(fresh.slots.front().object_id)].kind == ObjectKind::head_weights,
+        "bound pool arena: a fresh layout puts head_weights at offset 0");
+  if (!fresh.valid || fresh.slots.empty()) return;
+  // The bound pool: the head at the top, every other slot moved down by the head's slot.
+  auto bound = std::make_shared<BoundPool>();
+  const uint64_t head_room = (fresh.slots.front().bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  for (size_t i = 1; i < fresh.slots.size(); ++i) {
+    const PoolSlotLayout& s = fresh.slots[i];
+    bound->slots.push_back({object_key_of(dec.manifest->objects[size_t(s.object_id)]), s.offset - head_room, s.bytes,
+                            s.object_id, false});
+  }
+  const PoolSlotLayout& head = fresh.slots.front();
+  const uint64_t head_at = (fresh.end_bytes - head_room + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  bound->slots.push_back(
+      {object_key_of(dec.manifest->objects[size_t(head.object_id)]), head_at, head.bytes, head.object_id, false});
+  bound->end_bytes = head_at + head.bytes;
+  bound->seal();
+  const uint64_t low_key = bound->slots.front().key;
+
+  PlanRequest pr = dr;
+  pr.state.decode_budgets = dr.state.budgets;
+  pr.state.weights_on_disk = false;
+  pr.state.active_weights = live;
+  pr.state.decode_pool = bound;
+  pr.work.is_decode_round = false;
+  pr.work.rows = 64;
+  pr.work.pos_begin = 0;
+  const UnifiedPlan pf = planner.plan(pr);
+  check(pf.ok && pf.manifest, "bound pool arena: 64-row stay-home plan ok: " + pf.error);
+  if (!pf.ok || !pf.manifest) return;
+  Keep head_keep = Keep::lent, low_keep = Keep::lent;
+  for (const auto& o : pf.manifest->objects) {
+    if (o.kind == ObjectKind::head_weights) head_keep = pf.walk_plan.keep[size_t(o.id)];
+    if (object_key_of(o) == low_key) low_keep = pf.walk_plan.keep[size_t(o.id)];
+  }
+  check(head_keep == Keep::resident, "bound pool arena: head_weights, at the top of the bound pool, stays resident");
+  check(low_keep != Keep::resident && low_keep != Keep::lent,
+        "bound pool arena: the weight at offset 0 of the bound pool leaves the device for the arena");
+}
+
 }  // namespace
+
+// The room every session keeps for prompt passes on its bound decode layout (Engine::priced_bound_pass_rows), on a
+// MoE whose decode layout keeps the experts it leaves off the device in pageable host memory, a publish costing half a
+// second past its copies.  A width's quote: the decode layout solved with what that room takes for three sessions off
+// the device, and what a pass of its rows saves on it (bound_pass_saving_ms: the groups its rows route to staged, where
+// the prompt's own layout streams every pageable group and publishes twice; on a layout holding every expert, the two
+// publishes alone; on both, the round graphs the publish back drops).  Where a row's room displaces few experts (here
+// 48 KiB a row for 18 GiB of experts; NemoChonk Flash: about a MiB a row for each session against 210 GB) the room for
+// passes of 1,024 rows and more pays over a conversation's rounds; where a row displaces many experts every round
+// slows more, over those rounds, than its passes save, and none is kept.
+void test_bound_pass_width_quotes() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 128;
+  sh.top_k = 10;
+  sh.expert_bytes_per_layer = 128 * 12 * kMiB;  // 12 MiB an expert
+  MoeRig rig(sh);
+  // The routed experts a row, which the pageable stage's price reads (bound_pass_stage.h).
+  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
+    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+    w.moe_top_k = k;
+    return w;
+  };
+  rig.req.state.budgets.device_bytes = 12 * kGiB;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.publish_overhead_ms = 500.0;
+  UnifiedPlanner planner;
+  // A decode layout holding every expert on the device: a pass on it saves its own layout's two publishes.
+  {
+    PlanRequest all = rig.req;
+    all.state.budgets.device_bytes = 64 * kGiB;
+    all.state.decode_budgets = all.state.budgets;
+    const UnifiedPlan d = planner.solve_decode_layout(all, all.work.post_ctx(), /*use_cache=*/false);
+    PlanRequest pass = all;
+    pass.work.rows = 64;
+    pass.work.pos_begin = 0;
+    pass.work.is_decode_round = false;
+    const auto saved = d.ok ? bound_pass_saving_ms(d, pass, 64) : std::nullopt;
+    check(saved && std::abs(*saved - (2.0 * all.publish_overhead_ms + kLayoutGraphRecaptureMs)) < 1e-9,
+          "bound pass room: every expert on the device, a pass saves its own layout's two publishes and the round "
+          "graphs the publish back drops (" +
+              std::to_string(saved.value_or(-1.0)) + " ms)");
+  }
+  const UnifiedPlan first = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(first.ok, "bound pass room: plan ok: " + first.error);
+  if (!first.ok) return;
+  rig.req.state.host_tiers_fixed = true;
+  for (const auto& o : first.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  const uint64_t budget = rig.req.state.budgets.device_bytes;
+  constexpr uint64_t kSessions = 3;
+  auto quote = [&](int rows, uint64_t row_bytes) {
+    PlanRequest r = rig.req;
+    BoundPassWidthQuote q{rows, uint64_t(rows) * row_bytes * kSessions, 0.0, std::nullopt};
+    r.state.budgets.device_bytes = budget - std::min(budget, q.device_bytes);
+    r.state.decode_budgets = r.state.budgets;
+    r.work.bound_pass_rows = rows;
+    const UnifiedPlan d = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    q.token_ms = d.ok ? d.exec_ms : 1e300;
+    if (!d.ok) return q;
+    PlanRequest pass = r;
+    pass.work.rows = rows;
+    pass.work.pos_begin = 0;
+    pass.work.is_decode_round = false;
+    q.saved_ms = bound_pass_saving_ms(d, pass, rows);
+    return q;
+  };
+  const double base_ms = quote(0, 0).token_ms;
+  auto choose = [&](const char* what, uint64_t row_bytes) {
+    std::vector<BoundPassWidthQuote> quotes;
+    for (int rows = 2 * FLYX_MAX_ROWS; rows <= 4096 && uint64_t(rows) * row_bytes * kSessions < budget; rows *= 2)
+      quotes.push_back(quote(rows, row_bytes));
+    const int chosen = choose_bound_pass_rows(quotes, base_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+    std::printf("bound pass room, %s (a token %.3f ms without it): %d rows;", what, base_ms, chosen);
+    for (const auto& q : quotes)
+      std::printf(" %d: %.0f MiB, a token %.3f ms, saves %.0f ms;", q.rows, double(q.device_bytes) / double(kMiB),
+                  q.token_ms, q.saved_ms.value_or(-1.0));
+    std::printf("\n");
+    return std::make_pair(chosen, quotes);
+  };
+  const auto [cheap, cheap_quotes] = choose("16 KiB a row", 16 * 1024);
+  const auto [dear, dear_quotes] = choose("64 MiB a row", 64 * kMiB);
+  bool saves = !cheap_quotes.empty();
+  for (const auto& q : cheap_quotes) saves = saves && q.saved_ms && *q.saved_ms > 0.0;
+  check(saves, "bound pass room: a pass on the bound layout saves what its own layout costs more, at every width");
+  check(cheap >= 1024, "bound pass room: 16 KiB a row keeps room for passes of 1,024 rows or more (" +
+                           std::to_string(cheap) + ")");
+  check(!dear_quotes.empty() && dear == 0,
+        "bound pass room: where a row displaces 64 MiB of experts the rounds lose more than the passes save: none (" +
+            std::to_string(dear) + " rows)");
+}
+
+// The room on a model the device holds whole (NemoChonk Nano resident: 54 GB of weights, 41 GB past them): the
+// rounds lose nothing to it, and what keeps it from growing is what the load promises.  The load holds eight
+// full-context sessions there (Scheduler::load's count, kDefaultSessions); a width is quoted only while eight sessions
+// keep their K/V and its room beside every weight (BoundPassSessionPromise), however little a round would lose: the
+// widest such, not the widest the decode budget holds for two.  Where the K/V of the eight takes all the device holds
+// past the weights, no width; where the layout keeps experts off the device, the committed session is the promise and
+// the rounds price the room.
+void test_bound_pass_room_keeps_full_context_sessions() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 128;
+  sh.top_k = 10;
+  sh.expert_bytes_per_layer = 128 * 12 * kMiB;
+  MoeRig rig(sh);
+  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
+    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+    w.moe_top_k = k;
+    return w;
+  };
+  rig.req.state.budgets.device_bytes = 64 * kGiB;
+  rig.req.state.decode_budgets = rig.req.state.budgets;
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.publish_overhead_ms = 500.0;
+  UnifiedPlanner planner;
+  const UnifiedPlan decode = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(decode.ok && holds_every_weight(decode), "full-context room: the decode layout holds every weight");
+  if (!decode.ok) return;
+  constexpr uint64_t kRowBytes = kMiB;  // a session's room a row
+  BoundPassSessionPromise promise;
+  promise.decode_budget = rig.req.state.budgets.device_bytes;
+  promise.held_bytes = decode.held_peak_bytes;
+  promise.holds_every_weight = holds_every_weight(decode);
+  promise.bill_bytes = 256 * kMiB;
+  promise.committed_sessions = 1;
+  promise.decode_sessions = 2;
+  promise.ceiling = 8;
+  // Eight sessions' K/V and arenas leave 1.5 GiB a session past the weights: room for 1,024 rows, not 2,048.
+  const uint64_t beside = promise.decode_budget + promise.bill_bytes - promise.held_bytes;
+  promise.session_bytes = (beside - 8 * (kGiB + kGiB / 2)) / 8;
+  check(promise.full_sessions() == 8, "full-context room: eight sessions at full context beside every weight (" +
+                                          std::to_string(promise.full_sessions()) + ")");
+  auto choose = [&](const BoundPassSessionPromise& p, uint64_t* widest_quoted) {
+    std::vector<BoundPassWidthQuote> quotes;
+    for (int rows = 2 * FLYX_MAX_ROWS; rows <= 4096; rows *= 2) {
+      const uint64_t room = uint64_t(rows) * kRowBytes;
+      const std::optional<uint64_t> budget = p.budget_with_room(room);
+      if (!budget) break;
+      PlanRequest r = rig.req;
+      r.state.budgets.device_bytes = *budget;
+      r.state.decode_budgets = r.state.budgets;
+      r.work.bound_pass_rows = rows;
+      const UnifiedPlan d = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+      if (!d.ok) break;
+      PlanRequest pass = r;
+      pass.work.rows = rows;
+      pass.work.pos_begin = 0;
+      pass.work.is_decode_round = false;
+      quotes.push_back({rows, room * uint64_t(p.full_sessions()), d.exec_ms, bound_pass_saving_ms(d, pass, rows)});
+      *widest_quoted = uint64_t(rows);
+    }
+    return choose_bound_pass_rows(quotes, decode.exec_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+  };
+  uint64_t quoted = 0;
+  const int kept = choose(promise, &quoted);
+  check(kept == 1024 && quoted == 1024,
+        "full-context room: the widest room eight full-context sessions keep beside every weight, 1,024 rows (" +
+            std::to_string(kept) + " kept, " + std::to_string(quoted) + " quoted)");
+  check(8 * (promise.session_bytes + uint64_t(kept) * kRowBytes) <= beside,
+        "full-context room: the eight sessions' K/V and rooms fit beside every weight");
+  // Priced for the two sessions the decode layouts are solved for alone, the room would grow to 4,096 rows.
+  BoundPassSessionPromise two = promise;
+  two.ceiling = 1;
+  two.session_bytes = 0;
+  uint64_t two_quoted = 0;
+  check(choose(two, &two_quoted) == 4096,
+        "full-context room: without the promise, the decode budget for two sessions holds 4,096 rows");
+  // The eight sessions' K/V takes all there is past the weights: no room at all, however cheap for the rounds.
+  BoundPassSessionPromise full = promise;
+  full.session_bytes = beside / 8;
+  uint64_t full_quoted = 0;
+  check(full.full_sessions() == 8 && !full.budget_with_room(kMiB) && choose(full, &full_quoted) == 0,
+        "full-context room: eight sessions' K/V taking all past the weights leaves no room");
+  // A layout keeping weights off the device promises the committed session: its room comes off the decode budget, as
+  // the rounds price it.
+  BoundPassSessionPromise off = promise;
+  off.holds_every_weight = false;
+  const auto off_budget = off.budget_with_room(kGiB);
+  check(off.full_sessions() == 1 && off_budget && *off_budget == off.decode_budget - 2 * kGiB,
+        "full-context room: experts off the device, the committed session promised, two rooms off the budget");
+}
 
 int main(int argc, char** argv) {
   FILE* dump = nullptr;
@@ -1508,14 +2934,28 @@ int main(int argc, char** argv) {
   }
   test_active_state_bytes_match_reference();
   test_walk_digest();
+  test_expert_cache_layout();
+  test_expert_cache_slot_copies();
+  test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
   test_drafter_weights_by_draft_share();
+  test_drafter_experts_in_the_fallback();
   test_default_trees_need_every_weight_on_device();
+  test_settled_decode_layout();
+  test_heat_gap_skips_expert_cache_layers();
+  test_settled_decode_layout_guards();
+  test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
+  test_stay_home_prices_the_backends_cold_reads();
+  test_stay_home_bills_the_measured_touch();
+  test_stay_home_places_the_arena_in_the_bound_pool();
+  test_bound_pass_width_quotes();
+  test_bound_pass_room_keeps_full_context_sessions();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
+  test_layer_major_winner_against_pass_major();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

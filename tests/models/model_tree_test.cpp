@@ -191,6 +191,26 @@ void test_typed_ports_and_valid_bytes() {
   dec_step.rows = 1;
   check(ew.read_in_place_bytes(dec_step) == uint64_t(std::ceil(100000.0 * (8.0 / 128.0))),
         "Decode 1-row expert read_in_place_bytes matches top_k / n_experts");
+  // A prompt pass of more rows than one MoE slice reads, or copies, the experts each slice routes to: once a slice,
+  // three slices here (two whole, one of 1000 rows); MXFP4 experts' passes run in one.
+  ew.n_experts = 16384;
+  ew.top_k = 1;
+  StepContext wide;
+  wide.phase = ManifestPhase::prefill;
+  wide.rows = 2 * op_sizing::kMoePrefillSliceRows + 1000;
+  auto touched = [&](int rows) { return op_sizing::expected_expert_touch_share(rows, 1, 16384); };
+  const double sliced = 2 * touched(op_sizing::kMoePrefillSliceRows) + touched(1000);
+  check(op_sizing::moe_prefill_slices(wide.rows, true, false) == 3 && sliced > 1.0,
+        "a wide pass's slices touch more than the whole group between them");
+  check(ew.read_in_place_bytes(wide) == uint64_t(std::ceil(100000.0 * sliced)),
+        "a sliced prompt pass reads its experts once a slice");
+  ew.dtype = FLYX_DT_GGML_MXFP4;
+  check(ew.read_in_place_bytes(wide) == uint64_t(std::ceil(100000.0 * touched(wide.rows))),
+        "MXFP4 experts' prompt passes run in one slice");
+  ew.dtype = FLYX_DT_BF16;
+  wide.rows = op_sizing::kMoePrefillSliceRows;
+  check(ew.read_in_place_bytes(wide) == uint64_t(std::ceil(100000.0 * touched(wide.rows))),
+        "a pass of one slice reads its experts once");
 }
 
 void test_op_sizing_formulas() {

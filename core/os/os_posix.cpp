@@ -547,7 +547,13 @@ DiskBytes system_disk_bytes() {
 #endif
 }
 
-bool load_reads_unbuffered() { return false; }
+bool load_reads_unbuffered() {
+#if defined(__linux__)
+  return true;
+#else
+  return false;
+#endif
+}
 
 int process_id() { return static_cast<int>(getpid()); }
 

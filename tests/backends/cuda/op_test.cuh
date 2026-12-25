@@ -16,8 +16,14 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
+
+namespace flyx::cuda {
+struct Lin;       // backends/cuda/blocks.h
+struct MlpBlock;
+}  // namespace flyx::cuda
 
 namespace flyx::optest {
 
@@ -34,6 +40,49 @@ bool windows_hosts_gpu();
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).
 inline std::mt19937 rng;
+
+// cuda_op_test --bits FILE: every buffer a test copies back from the device (cuda_copy, cuda_copy_async), which is how
+// every output reaches the check, is hashed (FNV-1a 64) into FILE as "<seed key> #<n> <hash>", n counting the copies
+// since the test's seed().
+// A change that must leave existing kernels' bits alone (a template's new parameter, a launcher's new mode) shows it
+// with equal files from the tree before and after, on one GPU and build configuration (tools/compare_bits.py).
+inline FILE* g_bits = nullptr;
+inline std::string g_bits_key = "(before the first seed)";
+inline int g_bits_copies = 0;
+inline void record_bits(const void* p, size_t bytes) {
+  if (!g_bits) return;
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const unsigned char*>(p)[i]) * 1099511628211ull;
+  std::fprintf(g_bits, "%s #%d %016llx\n", g_bits_key.c_str(), g_bits_copies++, static_cast<unsigned long long>(h));
+}
+// The copy's destination is host memory (cudaMemcpyDefault names no direction).
+inline bool to_host(void* dst, cudaMemcpyKind kind) {
+  if (kind == cudaMemcpyDeviceToHost) return true;
+  if (kind != cudaMemcpyDefault) return false;
+  cudaPointerAttributes a{};
+  if (cudaPointerGetAttributes(&a, dst) != cudaSuccess) {
+    cudaGetLastError();  // an unregistered host pointer, on older runtimes
+    return true;
+  }
+  return a.type == cudaMemoryTypeHost || a.type == cudaMemoryTypeUnregistered;
+}
+// The tests' cudaMemcpy and cudaMemcpyAsync: a copy into host memory recorded (--bits).
+inline cudaError_t cuda_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+  const cudaError_t e = cudaMemcpy(dst, src, bytes, kind);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) record_bits(dst, bytes);
+  return e;
+}
+inline cudaError_t cuda_copy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind,
+                                   cudaStream_t stream = 0) {
+  const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, stream);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) {
+    const cudaError_t s = cudaStreamSynchronize(stream);  // the bytes are there once the copy is
+    if (s != cudaSuccess) return s;
+    record_bits(dst, bytes);
+  }
+  return e;
+}
+
 template <class... A>
 inline void seed(const char* test, A... params) {
   std::string key = test;
@@ -42,6 +91,8 @@ inline void seed(const char* test, A... params) {
   uint32_t h = 2166136261u;
   for (const unsigned char c : key) h = (h ^ c) * 16777619u;
   rng.seed(h);
+  g_bits_key = key;
+  g_bits_copies = 0;
 }
 
 #define CK(x)                                                                          \
@@ -102,21 +153,21 @@ inline std::vector<float> as_f32(const Vec& v) {
 inline float* up(const Vec& v) {
   const auto f = as_f32(v);
   float* p = dev<float>(f.size());
-  CK(cudaMemcpy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
   return p;
 }
 inline bf16* up_bf16(const Vec& v) {
   std::vector<uint16_t> h(v.size());
   for (size_t i = 0; i < v.size(); ++i) h[i] = to_bf16(v[i]);
   bf16* p = dev<bf16>(h.size());
-  CK(cudaMemcpy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
   return p;
 }
 inline kv16* up_f16(const Vec& v) {
   std::vector<uint16_t> h(v.size());
   for (size_t i = 0; i < v.size(); ++i) h[i] = to_f16(v[i]);
   kv16* p = dev<kv16>(h.size());
-  CK(cudaMemcpy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+  CK(cuda_copy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
   return p;
 }
 // A host vector's elements on the device as they are (nullptr for none: a plane the kernel must not read).
@@ -124,19 +175,19 @@ template <class T>
 T* up_plane(const std::vector<T>& v) {
   if (v.empty()) return nullptr;
   T* d = dev<T>(v.size());
-  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
   return d;
 }
 inline Vec down(const float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<float> f(n);
-  CK(cudaMemcpy(f.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(f.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return Vec(f.begin(), f.end());
 }
 inline Vec down_f16(const kv16* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint16_t> h(n);
-  CK(cudaMemcpy(h.data(), p, n * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(h.data(), p, n * 2, cudaMemcpyDeviceToHost));
   Vec v(n);
   for (size_t i = 0; i < n; ++i) v[i] = from_f16(h[i]);
   return v;
@@ -144,7 +195,7 @@ inline Vec down_f16(const kv16* p, size_t n) {
 inline Vec down_bf16(const bf16* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint16_t> h(n);
-  CK(cudaMemcpy(h.data(), p, n * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(h.data(), p, n * 2, cudaMemcpyDeviceToHost));
   Vec v(n);
   for (size_t i = 0; i < n; ++i) v[i] = from_bf16(h[i]);
   return v;
@@ -152,7 +203,7 @@ inline Vec down_bf16(const bf16* p, size_t n) {
 inline std::vector<int> down_i(const int* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<int> v(n);
-  CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return v;
 }
 
@@ -176,6 +227,14 @@ inline void expect(const std::string& what, const Vec& got, const Vec& want, dou
 
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
+
+// The backend's regions as it runs them, from a host translation unit (op_test_regions.cpp: the region headers include
+// core headers, which no CUDA translation unit includes): gemm on a weight of any format (regions/linear.cpp) and an
+// MLP block (regions/layers.cpp mlp_body; branch: down's rows into it, not added to x, as beside experts).
+void region_gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                 const Launch& L);
+void region_mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
+                     const Launch& L, bool fused, float* branch = nullptr);
 
 // GGML block weights (op_test_blocks.cu): a type and where a file block of it keeps its binary16 scales; n random
 // blocks of it as a file stores them; the file's blocks on the device as the kernels read them.
@@ -208,11 +267,11 @@ inline Q8Rows q8_rows_of(const Scratch& sc, size_t first_row, int rows, int K, b
   Q8Rows r;
   r.q.resize(count);
   r.d.resize(count / 32);
-  CK(cudaMemcpy(r.q.data(), sc.q8 + at, count, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(r.d.data(), sc.q8_scale + at / 32, r.d.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.q.data(), sc.q8 + at, count, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(r.d.data(), sc.q8_scale + at / 32, r.d.size() * 4, cudaMemcpyDeviceToHost));
   if (sums) {
     r.sums.resize(count / 16);
-    CK(cudaMemcpy(r.sums.data(), sc.q8_sums + at / 16, r.sums.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(r.sums.data(), sc.q8_sums + at / 16, r.sums.size() * 4, cudaMemcpyDeviceToHost));
   }
   return r;
 }
@@ -227,6 +286,23 @@ inline void poison_q8(const Scratch& sc, size_t count) {
   CK(cudaMemset(sc.q8, 0x80, count));
   CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
   CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
+}
+// What a fused producer stages for the next GEMM of `rows` rows of K values, where split_out puts them (the 8-bit rows
+// with a round's sums, or the bf16 parts or float32 rows), overwritten: no check passes on what an earlier launch left
+// there.
+inline void poison_staged(int rows, int K, bool q8) {
+  const Out o = split_out(TL, rows, K, q8);
+  const size_t n = size_t(rows) * K;
+  CK(cudaDeviceSynchronize());
+  if (q8) {
+    CK(cudaMemset(o.q8, 0x5a, n));
+    CK(cudaMemset(o.q8_d, 0x5a, n / 32 * sizeof(float)));
+    if (o.q8_sums) CK(cudaMemset(o.q8_sums, 0x5a, n / 16 * sizeof(float)));
+  } else {
+    for (bf16* p : {o.hi, o.mid, o.lo})
+      if (p) CK(cudaMemset(p, 0x5a, n * sizeof(bf16)));
+    if (o.f32) CK(cudaMemset(o.f32, 0x5a, n * sizeof(float)));
+  }
 }
 
 // What a round's 8-bit producer writes of rows of K values by the float64 reference (ops::round_q8 a row): the
@@ -264,7 +340,7 @@ inline DevParams* params(int position, int round = 0) {
   p.position = position;
   p.round = round;
   DevParams* d = dev<DevParams>(1);
-  CK(cudaMemcpy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -273,7 +349,7 @@ template <class T>
 T* host_mapped(const T* src, size_t n) {
   void* h = nullptr;
   CK(cudaHostAlloc(&h, n * sizeof(T), cudaHostAllocMapped));
-  CK(cudaMemcpy(h, src, n * sizeof(T), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(h, src, n * sizeof(T), cudaMemcpyDeviceToHost));
   return static_cast<T*>(h);
 }
 
@@ -327,7 +403,7 @@ inline StrataChunks chunked_copy(const KvRef& src, int nkv, int cap, int words, 
     const size_t code_off = size_t(k.lo / 16) * group, codes = size_t((top - k.lo) / 16) * group;
     const size_t grid_off = size_t(k.lo) * grid, grids = size_t(k.hi - k.lo) * grid;
     auto copy = [&](const void* from, void* to, size_t off, size_t bytes) {
-      CK(cudaMemcpyAsync(static_cast<uint8_t*>(to) + off, static_cast<const uint8_t*>(from) + off, bytes,
+      CK(cuda_copy_async(static_cast<uint8_t*>(to) + off, static_cast<const uint8_t*>(from) + off, bytes,
                          cudaMemcpyDeviceToDevice, st));
     };
     copy(src.kq, k.v.kq, code_off, codes);
@@ -460,6 +536,7 @@ void test_moe_lora();
 void test_grouped_conv();
 void test_fp4();
 void sweep_hybrid_split();
+void test_expert_cache();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_dense_cpu_mlp_exact();  // op_test_hybrid.cu
 void test_penalize();
@@ -509,5 +586,33 @@ void test_gpt_oss();
 void test_gemma4();
 void test_nemotron_h();
 void test_prefill_shapes();  // op_test_prefill_shapes.cu
+
+// NemoChonk's families, shard nemochonk: one section a family, its tests in its own file, each unit adding inside its
+// section alone.
+// ---- HC READ/WRITE (op_test_nemochonk_wr.cu) ----
+void test_hc_read_write();
+// ---- GDP (op_test_nemochonk_gdp.cu) ----
+void test_gdp_recur();
+void test_gdp_round();
+void test_gdp_tree_fold();
+void test_gdp_gated_norm();
+void test_gdp_gated_norm_fours();
+void test_gdp_prefill();
+void test_gdp_chunk_extreme();
+// ---- DSA (op_test_nemochonk_dsa.cu) ----
+void test_attention_mqa256();
+void test_dsa_index();
+void test_dsa_select();
+void test_dsa_attention();
+void test_dsa_context();
+// ---- RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
+void test_linear_f32_act();
+void test_moe_route_logit_bias();
+void test_relu2();
+void test_mlp_relu2();
+void test_relu2_experts();
+void test_pass_gather();
+void test_moe_latent();
+// ---- end of NemoChonk's families ----
 
 }  // namespace flyx::optest

@@ -60,6 +60,14 @@ std::string node_name(const flyx_node& n, const Block* b) {
 }
 
 // ---- which blocks the kernels take ----------------------------------------------------------
+namespace {
+// Whether an HC block's kernels read its rank (the MIX family's GEMMs): the static READ and WRITE never do, nor the
+// EXPAND of a model of them (statics: the model has a READ or WRITE), which copies x into the streams.
+bool hc_reads_rank(int phase, bool statics) {
+  return phase != FLYX_HC_READ && phase != FLYX_HC_WRITE && !(phase == FLYX_HC_EXPAND && statics);
+}
+}  // namespace
+
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's) take them as
@@ -117,7 +125,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
     if (e->n_experts < 1 || e->top_k < 1 || e->top_k > e->n_experts || (e->post_conv && (e->conv < 2 || e->conv > 64)))
       return no("MoE dimensions outside what the CUDA kernels support");
-    if (e->mlp >= 0) {  // Gemma 4's MLP beside the experts: of their width, its norm after it
+    if (e->mlp >= 0 && e->latent > 0) {  // beside latent experts, its output added after theirs (moe_layer)
+      const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
+      if (!sm || sm->hidden != e->hidden || sm->lora)
+        return no("an MoE block's MLP beside its latent experts: an MLP of their width without adapters");
+    } else if (e->mlp >= 0) {  // Gemma 4's MLP beside the experts: of their width, its norm after it
       const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
       if (!sm || sm->hidden != e->hidden || !sm->post_norm.w || sm->lora)
         return no("an MoE block's MLP beside its experts: an MLP of their width with its norm after it");
@@ -130,13 +142,23 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                 ", up to " + std::to_string(kMoeRouteMaxExperts) + " experts)");
   } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
     // a body's rows are its down projection's alone (mlp_body, mlp_layer): its paths run SwiGLU and nothing after it,
-    // which would add to a residual a body does not write (backend_abi.h)
-    if (f->body_only && !f->plain())
+    // which would add to a residual a body does not write (backend_abi.h); or squared ReLU (relu2_body), beside which
+    // open's rules allow nothing after down (abi_checks.h relu2_mlp_rule)
+    if (f->body_only && !f->plain() && f->act != FLYX_MOE_RELU2)
       return no("an MLP body (body_only) of another activation, a post-norm or an out scale");
   } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
     if (g->gd.dk > 128 || g->gd.ck > 8 || g->gd.nk < 1 || g->gd.nv % g->gd.nk)
       return no("gated delta net dimensions outside what the CUDA kernels support (key head dim up to 128, conv up to 8)");
     if (g->gated.offset != 0.f) return no("the gated delta net's output norm takes w, not offset + w");
+    if (!GdnDims::updates_built(g->gd.updates))
+      return no("a gated delta product of " + std::to_string(g->gd.updates) +
+                " updates (the CUDA kernels take 1 and 3)");
+    // gdp_gated_norm (a gated delta product's prefill reads its outputs from gdn_chunk's pseudo-rows with it): a warp a
+    // value head, up to 4 values a lane; 8-bit rows a group of 32 within a head
+    if ((g->gd.updates > 1 || g->gd.gate_first || g->gd.norm_per_head) &&
+        (g->gd.dv > 128 || (g->gd.dv % 32 && g->w_out.q8_inputs())))
+      return no("a gated delta product, or a gated delta net's gate before its norm or norm per head, beside a value "
+                "head dim over 128, or one not a multiple of 32 beside 8-bit out-projection inputs");
   } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
     if (t->norm_emb.offset != t->norm_hidden.offset || t->norm_emb.eps != t->norm_hidden.eps)
       return no("the MTP gather takes one offset and eps for its two norms");
@@ -152,9 +174,16 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
         ta.scale != 1.f / std::sqrt(float(ta.hd)))
       return no("an MTP layer's attention of head dim 512, or with proportional rotary, v of k's projection, a v "
                 "norm, another block's K/V, a norm after o or a scale of its own");
+    // (the hyper-connection steps and context run no indexer: mtp_draft's, mtp_context's)
+    if (t->has_hc && ta.dsa()) return no("an MTP layer with hyper-connections and a DSA indexer");
     // A step's MLP is SwiGLU and nothing after it: the hyper-connection steps run it so (mtp_draft's swiglu), as the
-    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  (An MoE block: a body.)
+    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  An MoE block is
+    // moe_layer's of one row, without the residual bank or loop state of a pass's.  Without hyper-connections either
+    // adds to the step's residual, which the output norm then reads (open's rule: abi_checks.h mtp_rule).
     const auto* tf = t->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
+    const auto* te = t->mlp >= 0 ? std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
+    if (te && (te->post_conv || te->res_query || te->loop_rank))
+      return no("an MTP layer's MoE block with a ShortConv after it, a residual query or loop controls");
     if (tf && !tf->plain())
       return no("an MTP layer's MLP of another activation, or with a norm after down, an out scale or a per-layer "
                 "stage");
@@ -208,7 +237,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
-    if ((va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH) && va->hd % 4 != 0)
+    if (va->rope_mode != FLYX_VROPE_NONE && va->hd % 4 != 0)
       return no("vit_attn 2D axial RoPE requires head_dim divisible by 4");
   } else if (const auto* vf = std::get_if<VitMlpBlock>(&blk)) {
     if (vf->hidden % 8 || vf->inter % 8)
@@ -221,7 +250,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8) || vm->fc2_out % 8)
       return no("vision_merge dimensions must be multiples of 8");
   } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
-    if (hc->rank <= 0 || hc->rank % 8 || hc->hidden <= 0 || hc->hidden % 8)
+    const bool ranked = hc_reads_rank(hc->phase, m->hc_static);
+    if ((ranked && (hc->rank <= 0 || hc->rank % 8)) || hc->hidden <= 0 || hc->hidden % 8)
       return no("hyper-connection dimensions must be positive multiples of 8 (rank " + std::to_string(hc->rank) +
                 ", hidden " + std::to_string(hc->hidden) + ")");
   }
@@ -249,6 +279,10 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
       const flyx_tensor_view* t = b.moe.down >= 0 && b.moe.down < d.n_weights ? d.weights[b.moe.down].t : nullptr;
       mxfp4_downs = mxfp4_downs && t && t->dtype == FLYX_DT_GGML_MXFP4 && t->ndim == 3;
     }
+  bool hc_statics = false;  // an HC READ or WRITE: their model's EXPAND reads no rank either (hc_reads_rank)
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_HC)
+      hc_statics = hc_statics || b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE;
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPARK ||
@@ -312,7 +346,7 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
       }
     } else if (b.kind == FLYX_BLOCK_HC) {
       const flyx_hc_block& hc = b.hc;
-      if (hc.rank <= 0 || hc.rank % 8 || hc.hidden <= 0 || hc.hidden % 8)
+      if ((hc_reads_rank(hc.phase, hc_statics) && (hc.rank <= 0 || hc.rank % 8)) || hc.hidden <= 0 || hc.hidden % 8)
         return no("HC block " + std::to_string(i) + ": rank (" + std::to_string(hc.rank) + ") and hidden (" +
                   std::to_string(hc.hidden) + ") must be positive multiples of 8 for CUDA GEMM");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
@@ -597,10 +631,31 @@ std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
   return any ? last : std::vector<char>{};
 }
 
-bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
+// An MoE block the compact carve (WorkspaceOpKind::moe) holds: not latent experts, whose rows the generic carve alone
+// holds (latent_in, latent_out)
+bool is_compact_moe(const MoeBlock& f) {
+  return f.mlp < 0 && f.shared_inter == 0 && !f.router_in && f.latent == 0;
+}
 
 bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_CONTEXT && blk && drafter_paradigm(*blk) == DrafterParadigm::kBlock;
+}
+
+// Whether HC READ `block` is the head's input: the READ the load placed with the head's weights (weight_layers()).
+bool head_read(const flyx_bmodel* m, int block) {
+  for (const WeightLayer& l : m->weight_layers)
+    if (l.kind == WeightLayerKind::head && std::find(l.blocks.begin(), l.blocks.end(), block) != l.blocks.end())
+      return true;
+  return false;
+}
+
+// Whether an HC block of a static wide residual runs on the carried rows alone (x, the side rows and the streams), no
+// workspace of its step's: the EXPAND, a WRITE, and the head's READ.  A body's READ stages that body's input in the
+// GEMM scratch (hc_read_stages), so it binds the workspace the body does.
+bool hc_carried_rows_alone(const flyx_bmodel* m, const HcBlock& hc, int block) {
+  if (!m->hc_static) return false;
+  if (hc.phase == FLYX_HC_EXPAND || hc.phase == FLYX_HC_WRITE) return true;
+  return hc.phase == FLYX_HC_READ && head_read(m, block);
 }
 
 void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
@@ -633,6 +688,10 @@ void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Bl
     return;
   }
   if (nd.kind != FLYX_NODE_RUN || !blk) return;
+  if (const auto* hc = std::get_if<HcBlock>(blk); hc && hc_carried_rows_alone(m, *hc, nd.block)) {
+    *leave_unchanged = true;
+    return;
+  }
   if (const auto* e = std::get_if<EmbedBlock>(blk)) {
     *kind = e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed;
     return;
@@ -729,14 +788,30 @@ WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
     } else if (const auto* f = std::get_if<MoeBlock>(&b)) {
       o.part = LayerPart::ffn;
       o.beside = f->mlp;
-    } else if (const auto* h = std::get_if<HcBlock>(&b); h && h->phase == FLYX_HC_MIX) {
-      o.part = LayerPart::hc_mix;
+    } else if (const auto* h = std::get_if<HcBlock>(&b)) {
+      // a body's input from the streams (a MIX, a READ: the head's below) and its output into them (a WRITE)
+      if (h->phase == FLYX_HC_MIX || h->phase == FLYX_HC_READ) o.part = LayerPart::hc_mix;
+      else if (h->phase == FLYX_HC_WRITE) o.part = LayerPart::hc_tail;
     } else if (std::holds_alternative<PleBlock>(b)) {
       o.part = LayerPart::lead;  // its layer's: weight_layers() moves the PLE's weights with the mixer after it
     }
   }
+  // The head's READ (its next target block the head) is the head's input, no body's: a head lead (program_nodes).
+  for (size_t i = 0; i < nb; ++i) {
+    const auto* h = std::get_if<HcBlock>(&m->blocks[i]);
+    if (!h || h->phase != FLYX_HC_READ || !lb[i].target) continue;
+    size_t next = i + 1;
+    while (next < nb && !lb[next].target) ++next;
+    if (next < nb && std::holds_alternative<HeadBlock>(m->blocks[next])) lb[i].part = LayerPart::none;
+  }
   WeightLayers wl = block_weight_layers(lb);
   wl.mtp_context_block = paged::paged_mtp_part_block(m);
+  // An MTP without hyper-connections takes its context's rows through its head block's norm: the program's own head's
+  // where it borrows the target's (its context step then binds the head object: weight_rebind.cpp).
+  if (wl.mtp_context_block >= 0) {
+    const auto& t = std::get<MtpBlock>(m->blocks[size_t(wl.mtp_context_block)]);
+    wl.context_reads_head = !t.has_hc && t.head >= 0 && size_t(t.head) < nb && runs[size_t(t.head)];
+  }
   return wl;
 }
 
@@ -763,6 +838,8 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
           o.kind = NodeKind::hc_expand;
         } else if (h && h->phase == FLYX_HC_COLLAPSE) {
           o.kind = NodeKind::head_lead;  // output_hc's (a drafter's COLLAPSE runs in its draft, never as a node here)
+        } else if (h && h->phase == FLYX_HC_READ) {
+          o.kind = NodeKind::head_lead;  // the head's (a body's READ is its layer's, a run node above)
         } else if (std::holds_alternative<PleBlock>(*blk) || std::holds_alternative<PerLayerInputBlock>(*blk)) {
           // (every layer's inputs, which no weight layer holds: carved as a layer's own blocks carve, so in the first
           // visit's workspace they add nothing to its step; outside every step their workspace is mapped for them
@@ -793,6 +870,12 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
   return out;
 }
 
+// A node that runs the head's READ (head_read).
+bool head_weights_read(const flyx_bmodel* m, const flyx_node& nd, const Block* blk) {
+  const auto* h = blk && nd.kind == FLYX_NODE_RUN ? std::get_if<HcBlock>(blk) : nullptr;
+  return h && h->phase == FLYX_HC_READ && head_read(m, nd.block);
+}
+
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
 // opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
 // classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
@@ -811,6 +894,12 @@ PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t
   const std::vector<ProgramNode> nodes = program_nodes(p, begin, end, wl);
   out.plan = plan_steps(nodes, wl);
   if (!out.plan.error.empty()) throw std::logic_error("cuda: prefill steps: " + out.plan.error);
+  // The head's READ reads the head object's weights (weight_layers() places it with the head), which the head's step
+  // binds, and that of contexts that read the head.
+  for (size_t i : leads_outside_steps(nodes, out.plan, NodeKind::head_lead))
+    if (head_weights_read(m, p->nodes[begin + i], p->block[begin + i]))
+      throw std::logic_error("cuda: prefill steps: the head's HC READ (node " + std::to_string(begin + i) +
+                             ") runs in no step that binds the head's weights");
   const size_t n = out.plan.spans.size();
   out.first_need.assign(n, 0);
   out.need_count.assign(n, 0);
@@ -873,15 +962,17 @@ bool last_row_head(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
 }
 
+// The streams collapsed into the head's input, a head span's lead: output_hc's COLLAPSE, or a static wide residual's
+// READ (the head's: a body's READ runs in its layer's span).
 bool head_hc_collapse(const flyx_node& nd, const Block* blk) {
   if (nd.kind != FLYX_NODE_RUN || !blk) return false;
   const auto* hc = std::get_if<HcBlock>(blk);
-  return hc && hc->phase == FLYX_HC_COLLAPSE;
+  return hc && (hc->phase == FLYX_HC_COLLAPSE || hc->phase == FLYX_HC_READ);
 }
 
-// When a head span holds only an output_hc COLLAPSE lead and a last-row HeadBlock (no post-norm tap or res_mix
-// reading collapsed x on earlier sub-passes), COLLAPSE also runs on the last sub-pass alone, matching
-// model_tree_builder.cpp's single-slice head step.
+// When a head span holds only its collapse (output_hc's COLLAPSE, the head's READ) and a last-row HeadBlock (no
+// post-norm tap or res_mix reading collapsed x on earlier sub-passes), the collapse also runs on the last sub-pass
+// alone, matching model_tree_builder.cpp's single-slice head step.
 bool span_skips_collapse_before_last(const flyx_plan* p, const StepSpan& sp) {
   if (sp.kind != FLYX_RES_STEP_HEAD) return false;
   bool has_last_head = false;
@@ -971,6 +1062,15 @@ bool node_takes_moe_sum(const flyx_plan* p, size_t i) {
   return hc && (hc->phase == FLYX_HC_SCATTER || hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
 }
 
+// A fused HC READ: it runs the WRITE its layer's mixer left for it (ResState::pending_hc_write) in its own launch.
+bool node_takes_hc_write(const flyx_plan* p, size_t i) {
+  const flyx_node& nd = p->nodes[i];
+  const Block* blk = p->block[i];
+  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
+  const auto* hc = std::get_if<HcBlock>(blk);
+  return hc && hc->phase == FLYX_HC_READ;
+}
+
 bool node_takes_staged_x(const flyx_plan* p, size_t i) {
   const flyx_node& nd = p->nodes[i];
   const Block* blk = p->block[i];
@@ -995,6 +1095,7 @@ void before_node(Pass& cur, size_t i, size_t next) {
   if (!node_takes_post_conv(p, i)) flush_pending_post_conv(cur, true);
   if (!node_takes_hc_scatter(p, i)) flush_pending_hc_scatter(cur);
   if (!node_takes_moe_sum(p, i)) flush_pending_moe_sum(cur);
+  if (!node_takes_hc_write(p, i)) flush_pending_hc_write(cur);
   if (!node_takes_staged_x(p, i)) {
     cur.res->x_staged = false;
     cur.res->x_staged_moe_q8 = false;
@@ -1172,6 +1273,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto close_step = [&] {
     paged_pass.issue_next_pull();
     flush_pending_post_conv(cur, false);
+    flush_pending_hc_write(cur);  // its weights are the step's layer's
     if (row_scope.rows_active()) {
       flush_pending_hc_scatter(cur);
       flush_pending_moe_sum(cur);
@@ -1273,6 +1375,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         }
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
+        flush_pending_hc_write(cur);
         flush_pending_post_conv(cur, true);
         res_state.x_staged = false;
         res_state.x_staged_moe_q8 = false;
@@ -1303,6 +1406,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
+  flush_pending_hc_write(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
@@ -1486,6 +1590,7 @@ void forward_layer_major(const Pass& ps) {
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
       ps.p->impl[i]->fn(cur, nd, blk);
+      flush_pending_hc_write(cur);  // the next sub-pass's rows run next
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
@@ -1531,6 +1636,7 @@ void forward_layer_major(const Pass& ps) {
         if (i == pull_after) paged_pass.issue_next_pull();
       }
       flush_pending_post_conv(cur, false);
+      flush_pending_hc_write(cur);
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
@@ -1566,6 +1672,7 @@ void forward_layer_major(const Pass& ps) {
     ahead_work = ahead_work || res[size_t(j)].ahead_work;
     flush_pending_hc_scatter(sub[size_t(j)]);
     flush_pending_moe_sum(sub[size_t(j)]);
+    flush_pending_hc_write(sub[size_t(j)]);
     flush_pending_post_conv(sub[size_t(j)], true);
   }
   s->position = pos0;
@@ -2004,6 +2111,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (window && window != attn->window) return fail("lower: attention windows of more than one size");
         window = attn->window;
       }
+      if (const auto* merge = std::get_if<VisionMergeBlock>(b); merge && !ops::vision_merge_supported(merge->merge_mode))
+        return fail("lower: unsupported merge mode");
       p->block.push_back(b);
       p->impl.push_back(&kGeneric);
     }
@@ -2031,6 +2140,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   p->width = prog->width;
   p->max_rows = prog->max_rows;
   p->temporary = prog->temporary != 0;
+  p->bound = prog->bound != 0;
+  if (p->bound && (prog->phase != FLYX_PHASE_PREFILL || p->temporary || prog->order != FLYX_PROGRAM_ORDER_PASS_BY_PASS))
+    return fail("lower: a bound plan is a pass-by-pass prefill plan of no buffers of its own");
   p->pass_by_pass = prog->order == FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
   std::map<std::string, int> used;
@@ -2132,13 +2244,17 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (owns_prefill_buffers(*prog)) {
+    if (p->bound) {
+      // Its passes run in their sequence's own row buffers (flyx_seq::bound_bufs, laid out as one pass), or the shared
+      // ones where the sequence keeps none: neither are this plan's, nor counted among prefill_plans.
+      p->owned_layer_major = LayerMajor{};
+    } else if (owns_prefill_buffers(*prog)) {
       p->owned_layer_major = explicit_layout;
       p->owned_layer_major.pass_rings = true;
       if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
       if (!p->temporary) {
         try {
-          std::lock_guard<std::mutex> lock(m->prefill_mu);
+          std::lock_guard lock(m->prefill_mu);
           m->owned_prefill_widths.insert(explicit_layout.sub_rows ? explicit_layout.sub_rows : p->max_rows);
         } catch (const std::exception& e) {
           free_prefill_buffers(m, p.get());
@@ -2147,7 +2263,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
     } else {
       if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       m->prefill_plans.insert(prog->max_rows);
     }
   }
@@ -2162,7 +2278,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
   if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
   if (p->phase == FLYX_PHASE_ROUND) {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     m->round_plan_rows.insert(p->max_rows);
   }
   // (a wide tree reads no strata copy: validate_round)
@@ -2174,20 +2290,21 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
   if (p && p->phase == FLYX_PHASE_ROUND && p->m) {
-    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    std::lock_guard lock(p->m->prefill_mu);
     if (const auto it = p->m->round_plan_rows.find(p->max_rows); it != p->m->round_plan_rows.end())
       p->m->round_plan_rows.erase(it);
   }
   if (p && p->owned_prefill_alloc) {
     if (!p->temporary) {
       const int width = p->owned_layer_major.sub_rows ? p->owned_layer_major.sub_rows : p->max_rows;
-      std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+      std::lock_guard lock(p->m->prefill_mu);
       auto& widths = p->m->owned_prefill_widths;
       if (const auto at = widths.find(width); at != widths.end()) widths.erase(at);
     }
     free_prefill_buffers(p->m, p);
-  } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
-    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+  } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m && !p->bound) {
+    // The buffers keep its rows until a narrower plan is lowered (a bound plan's passes run in their sequences').
+    std::lock_guard lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
       p->m->prefill_plans.erase(it);
   }
