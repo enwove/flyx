@@ -1667,10 +1667,13 @@ int main() {
     const auto reads = [](const DrafterWeightPart& p, EmbedRead draft, EmbedRead context) {
       return p.draft_embed_read == draft && p.context_embed_read == context;
     };
-    Model df_tied, df_untied, mtp_tied, mtp_untied, both_untied, two_tables;
+    Model df_tied, df_untied, mtp_tied, mtp_untied, both_untied, two_tables, df_all_rows;
     make(&df_tied, 0, true);
     make(&df_untied, 0, true);
     untie(&df_untied);
+    make(&df_all_rows, 0, true);
+    untie(&df_all_rows);
+    df_all_rows.d.blocks[size_t(df_all_rows.pass.head_block)].head.vocab_out = 0;  // samples all its rows
     make(&mtp_tied, 0, false);
     add_mtp(&mtp_tied, true, false, false);
     make(&mtp_untied, 0, false);
@@ -1702,6 +1705,53 @@ int main() {
           "an MTP layer under its own head: context and draft gather their rows");
     check(p2.size() == 3 && reads(p2[0], EmbedRead::none, EmbedRead::none),
           "beside a second embedding, no read is stated (the manifest's embed object is no longer the only table)");
+    // The pick through the target's head (DrafterWeightPart::draft_reads_target_head): DFlash2's header and an MTP
+    // layer's context part under an untied head; under a tied one the whole table's read stands for it.  Through the
+    // generator: the round reads what a pick of the untied head reads, once a draft step where an MTP layer drafts
+    // (the head's draft_step_bytes), else once; the whole head where the backend scans no 1-bit copy of it
+    // (ManifestGenOptions::draft_pick_rows 0), else the rows it scores (read in place), of all V rows of the head
+    // (a head that names no vocabulary of its own too: the embedding table's).
+    check(pdt.size() == 3 && pdu.size() == 3 && pmt.size() == 2 && pmu.size() == 2 &&
+              !pdt[0].draft_reads_target_head && pdu[0].draft_reads_target_head && !pdu[1].draft_reads_target_head &&
+              !pdu[2].draft_reads_target_head && !pmt[0].draft_reads_target_head && pmu[0].draft_reads_target_head &&
+              !pmu[1].draft_reads_target_head,
+          "DFlash2's header and an MTP layer's context part pick through an untied target head, no part a tied one");
+    for (const int pick_rows : {0, 16}) {  // 16 rows of the 512 a drafted row: a share of the head
+      interfaces::ManifestGenOptions popts = opts;
+      popts.draft_pick_rows = pick_rows;
+      for (const Model* mm : {&df_untied, &mtp_untied, &both_untied, &df_tied, &mtp_tied, &df_all_rows}) {
+        const bool tied = mm == &df_tied || mm == &mtp_tied, steps = mm == &mtp_untied || mm == &both_untied;
+        const ModuleNode t = tree(*mm);
+        const ResourceManifest rm = models::common::generate_tree_manifest(t, round, popts).manifest;
+        int h = -1, round_reads = 0;
+        uint64_t round_read = 0;
+        const int vocab = V;
+        for (const auto& o : rm.objects)
+          if (o.kind == ObjectKind::head_weights) h = o.id;
+        const uint64_t hb = h >= 0 ? rm.objects[size_t(h)].bytes : 0;
+        // A pick of a row: the rows it scores, of every row of the head.
+        const uint64_t row_pick =
+            pick_rows && vocab > pick_rows ? uint64_t(std::ceil(double(hb) * (double(pick_rows) / double(vocab)))) : hb;
+        for (const auto& st : rm.steps)
+          for (const auto& u : st.uses) {
+            if (st.kind != StepKind::drafter_round || h < 0 || u.object != h || u.bytes != hb) continue;
+            const uint64_t want = pick_rows ? std::min<uint64_t>(
+                                                  hb, uint64_t(std::ceil(double(hb) * (double(pick_rows) *
+                                                                                       double(std::max(st.rows, 1)) /
+                                                                                       double(vocab)))))
+                                            : hb;
+            round_reads += u.read_in_place_bytes == want;
+            round_read = u.read_in_place_bytes;
+          }
+        check(h >= 0 && round_reads == (tied ? 0 : 1) && (tied || !pick_rows || round_read < hb) &&
+                  rm.objects[size_t(h)].draft_step_bytes == (steps ? row_pick : 0),
+              std::string(tied ? "tied head: the round reads it through the table alone"
+                               : steps ? "untied head, an MTP layer drafting: the round reads a pick, once a draft step"
+                               : mm == &df_all_rows ? "untied head of no vocabulary of its own, DFlash2 alone: a pick, once"
+                                                    : "untied head, DFlash2 alone: the round reads a pick, once") +
+                  (pick_rows ? " (16 rows a drafted row)" : " (the whole head)"));
+      }
+    }
     const ModuleNode tmt = tree(mtp_tied);
     check(tmt.children.size() == 4 && tmt.children[2].weights.size() == 2 &&
               tmt.children[2].weights[0].embed_read == EmbedRead::whole_table &&

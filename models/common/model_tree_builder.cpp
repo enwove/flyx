@@ -427,6 +427,21 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   std::vector<int> drafter_w;
   bool any_drafter_context_part = false;
   bool drafter_context_reads_target_head = false;
+  // A drafter that picks its drafts through the target's untied head: its round reads what a pick reads of the head,
+  // once a draft step where a part of it is read a step at a time (WeightBlock::draft_reads_target_head).
+  bool drafter_round_reads_target_head = false, drafter_steps_read_target_head = false;
+  // What a pick of `rows` drafted rows reads of a head of `bytes` and `vocab` rows: where the backend scans a 1-bit
+  // copy of it (held in a drafter part's bound bytes), the rows it scores exactly for each; else the whole head.
+  const auto pick_read = [&](uint64_t bytes, int vocab, int rows) -> uint64_t {
+    if (opts.draft_pick_rows <= 0 || vocab <= 0) return bytes;
+    const double share = double(opts.draft_pick_rows) * double(std::max(rows, 1)) / double(vocab);
+    return share >= 1.0 ? bytes : std::max<uint64_t>(1, uint64_t(std::ceil(double(bytes) * share)));
+  };
+  // The head's rows: its vocabulary (make_head), or where it names none (a head block's vocab_out 0: all of them) the
+  // embedding table's.
+  const int head_rows = unfolded.head_node && unfolded.head_node->dims.inter > 0 ? unfolded.head_node->dims.inter
+                        : unfolded.embed_node                                    ? unfolded.embed_node->dims.inter
+                                                                                 : 0;
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
@@ -456,13 +471,22 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k)));
       m.objects[size_t(drafter_w.back())].read_by_context = w.read_by_context;
       m.objects[size_t(drafter_w.back())].context_may_wait = w.context_may_wait;
-      m.objects[size_t(drafter_w.back())].draft_step_bytes = w.draft_step_bytes;
+      // A step's pick through a head of the drafter's own reads what the backend's pick does of it.
+      m.objects[size_t(drafter_w.back())].draft_step_bytes =
+          w.draft_step_bytes > 0 && w.draft_head_bytes > 0 && w.draft_head_bytes <= w.draft_step_bytes
+              ? w.draft_step_bytes - w.draft_head_bytes + pick_read(w.draft_head_bytes, w.draft_head_rows, 1)
+              : w.draft_step_bytes;
       any_drafter_context_part = any_drafter_context_part || w.read_by_context;
       drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
+      drafter_round_reads_target_head = drafter_round_reads_target_head || w.draft_reads_target_head;
+      drafter_steps_read_target_head =
+          drafter_steps_read_target_head || (w.draft_reads_target_head && w.draft_step_bytes > 0);
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
       if (w.read_by_context)
         drafter_context_embed_read = wider_embed_read(drafter_context_embed_read, w.context_embed_read);
     }
+    if (drafter_steps_read_target_head && head_w >= 0)
+      m.objects[size_t(head_w)].draft_step_bytes = pick_read(m.objects[size_t(head_w)].bytes, head_rows, 1);
     // A sliding block drafter computes each context row from that row's taps alone. The
     // session tells us which rows can survive this pass. A window does not imply a ring.
     const auto* g = unfolded.drafter_node->dims.sliding_window > 0 ? interfaces::bound_kv_geometry(req) : nullptr;
@@ -966,6 +990,12 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // The round gathers its tokens' rows (a block of B, or an MTP chain as wide as the round) from the target's
       // table, or reads it whole through a tied target head.
       add_embed_read(st, drafter_round_embed_read, std::max(B, req.round_rows));
+      // ... and picks its drafts through the target's untied head: the rows the pick of each of its first step's rows
+      // scores, read in place, or the whole head.
+      if (drafter_round_reads_target_head && head_w >= 0) {
+        const uint64_t hb = m.objects[size_t(head_w)].bytes;
+        st.uses.push_back({head_w, 0, hb, Access::read, 0, pick_read(hb, head_rows, B), 0, 0});
+      }
       for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx0, Access::read);
       const uint64_t proj = std::max<uint64_t>(u(dnh + 2 * dnkv) * u(dhd), 2 * u(dinter));
       const uint64_t ws_b = u(B) * (2 * u(dh) + proj + std::max<uint64_t>(u(dnh) * u(dhd), u(dinter)) +

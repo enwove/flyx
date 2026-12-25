@@ -763,7 +763,7 @@ void test_compile_ahead_binds_the_same() {
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 150u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 151u);
   CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 

@@ -190,6 +190,7 @@ struct MoeRig {
   HardwareSpeeds hw = moe_speeds();
   int builds = 0;
   double build_ms = 0.0;
+  int draft_pick_rows = 0;  // ManifestGenOptions::draft_pick_rows
   PlanRequest req;
 
   explicit MoeRig(const MoeShape& sh, uint32_t seed = 7) : shape(sh), tree(build_moe_tree(sh, seed)) {
@@ -197,6 +198,7 @@ struct MoeRig {
     req.build_manifest = [this](const ManifestRequest& mr) {
       const double t0 = now_ms();
       interfaces::ManifestGenOptions opts;
+      opts.draft_pick_rows = draft_pick_rows;
       auto m = models::common::generate_tree_manifest(tree, mr, opts).manifest;
       build_ms += now_ms() - t0;
       ++builds;
@@ -1824,6 +1826,87 @@ void test_sequential_drafter_steps_priced_a_draft() {
         "draft steps: a layout no round of which drafts costs a round what it did");
 }
 
+// A drafter that picks its drafts through the target's head (WeightBlock::draft_reads_target_head) reads the head in
+// its round as well, as the backend's pick does (ManifestGenOptions::draft_pick_rows): a block drafter's pass once, a
+// drafter that drafts a step at a time once a draft (the head's ResourceObject::draft_step_bytes, priced as the
+// drafter's further steps are), each pick the whole head where the backend scans no 1-bit copy of it, else the rows it
+// scores for a row drafted.  The head on the device and every GEMM far under its reads: each read costs a round its
+// bytes over the device's rate.
+void test_drafter_picks_priced_through_the_target_head() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  auto rig_of = [&](bool sequential, bool picks, int pick_rows) {
+    auto rig = std::make_unique<MoeRig>(sh, 43);
+    rig->draft_pick_rows = pick_rows;
+    rig->hw.gemm_anchors = {ComputeAnchor{1, 1e15}, ComputeAnchor{64, 1e15}, ComputeAnchor{512, 1e15}};
+    rig->hw.gpu_compute_flops_per_ms = 1e15;
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    WeightBlock w;
+    w.name = sequential ? "drafter 0 MTP context weights" : "drafter 0 DFlash2 weights";
+    w.kind = ObjectKind::drafter_weights;
+    w.bytes = 96 * kMiB;
+    w.draft_step_bytes = sequential ? w.bytes : 0;
+    w.draft_reads_target_head = picks;
+    drafter.weights.push_back(std::move(w));
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+    return rig;
+  };
+  // A round's price at `steps` draft steps and draft share `share`, and the head's bytes, in a layout that holds every
+  // weight on the device.
+  auto round_ms = [](MoeRig& rig, int steps, double share, uint64_t* head_bytes, const char* what) {
+    PlanRequest r = rig.req;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = 5;
+    r.work.rows = 6;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    r.work.draft_steps = steps;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    bool held = p.ok && p.manifest;
+    for (size_t i = 0; held && i < p.manifest->objects.size(); ++i) {
+      const ObjectKind k = p.manifest->objects[i].kind;
+      if (k == ObjectKind::head_weights) *head_bytes = p.manifest->objects[i].bytes;
+      held = share == 0.0 || (k != ObjectKind::head_weights && k != ObjectKind::drafter_weights) ||
+             p.walk_plan.keep[i] == Keep::resident;
+    }
+    const char* where = share > 0.0 ? ", the head and the drafter on the device" : "";
+    check(held, std::string("head picks, ") + what + ": solved" + where + ": " + p.error);
+    return p.exec_ms;
+  };
+  for (const int pick_rows : {0, 512}) {
+    const std::string how = pick_rows ? " (a 1-bit copy, 512 rows a pick)" : " (the whole head a pick)";
+    auto mtp = rig_of(true, false, pick_rows), mtp_picks = rig_of(true, true, pick_rows);
+    auto block = rig_of(false, false, pick_rows), block_picks = rig_of(false, true, pick_rows);
+    uint64_t head = 0;
+    const double plain1 = round_ms(*mtp, 1, 1.0, &head, "MTP"), plain5 = round_ms(*mtp, 5, 1.0, &head, "MTP");
+    const double picks1 = round_ms(*mtp_picks, 1, 1.0, &head, "MTP, picks"),
+                 picks5 = round_ms(*mtp_picks, 5, 1.0, &head, "MTP, picks");
+    // The make_head of build_moe_tree: 248320 rows.
+    const double read = pick_rows ? std::ceil(double(head) * (double(pick_rows) / 248320.0)) : double(head);
+    const double pick_ms = read / mtp->hw.gpu_hbm_bytes_per_ms;
+    check(head > 0 && std::abs((picks1 - plain1) - pick_ms) < 1e-9 &&
+              std::abs((picks5 - plain5) - 5.0 * pick_ms) < 1e-9,
+          "head picks: an MTP's round reads a pick once a draft step (" + std::to_string(picks5 - plain5) +
+              " ms more at five steps against " + std::to_string(5.0 * pick_ms) + ")" + how);
+    const double bplain = round_ms(*block, 5, 1.0, &head, "block"),
+                 bpicks5 = round_ms(*block_picks, 5, 1.0, &head, "block");
+    check(std::abs((bpicks5 - bplain) - pick_ms) < 1e-9 && bpicks5 == round_ms(*block_picks, 1, 1.0, &head, "block"),
+          "head picks: a block drafter's pass reads a pick once a round, whatever the steps" + how);
+    check(round_ms(*mtp_picks, 5, 0.0, &head, "share 0") == round_ms(*mtp_picks, 1, 0.0, &head, "share 0"),
+          "head picks: a layout no round of which drafts reads the head no more for its steps" + how);
+  }
+}
+
 // What a layout says of the device (holds_every_weight; to --auto, holds_weights_and_kv and bytes_off_gpu): the same
 // model, its budget room for all of it or for its dense weights and part of its experts.
 void test_what_a_layout_holds() {
@@ -3168,6 +3251,7 @@ int main(int argc, char** argv) {
   test_drafter_weights_by_draft_share();
   test_drafter_experts_in_the_fallback();
   test_sequential_drafter_steps_priced_a_draft();
+  test_drafter_picks_priced_through_the_target_head();
   test_what_a_layout_holds();
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();

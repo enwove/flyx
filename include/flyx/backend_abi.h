@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 150u
+#define FLYX_BACKEND_ABI_VERSION 151u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1680,6 +1680,10 @@ typedef struct {
   /* > 0 (with context_kept_rows): the kept rows that step reads the block's weights once for, at most
    * context_kept_rows; a round that does not draft reads them once in so many of its rows. */
   int32_t context_read_rows;
+  /* > 0: a drafter's pick through a head (the target's, or one of its own) scans a 1-bit copy of the head that the
+   * backend packs with the drafter's weights, in their bytes, and scores at most this many of the head's rows exactly
+   * for each row it drafts.  0: a pick reads the whole head. */
+  int32_t draft_pick_rows;
 } flyx_backend_abilities;
 
 /* manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */

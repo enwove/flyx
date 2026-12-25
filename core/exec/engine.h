@@ -837,6 +837,8 @@ class Engine {
   // The kept rows of taps one read of the drafter's waiting context weights serves (flyx_backend_abilities::
   // context_read_rows; 0: the backend keeps none, every round runs the step).
   int context_read_rows_ = 0;
+  // The rows of a head a drafter's pick scores for each row it drafts (flyx_backend_abilities, 0: the whole head).
+  int draft_pick_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;

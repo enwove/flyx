@@ -72,11 +72,12 @@ struct WorkBatch {
   bool speculation = false;
   // Of the decode rounds, the share that draft (draft_steps steps of a drafter each: a block drafter's one pass, a
   // sequential drafter's step a draft): what the drafter's weights its draft step alone reads save a round held on the
-  // device, and what a round's price reads of a sequential drafter's parts (ResourceObject::draft_step_bytes).  Its
-  // context step runs every round, a plain one too (ResourceObject::read_by_context), but where the backend keeps a
-  // round's taps for a later round (context_read_rows > 0, flyx_backend_abilities): a part whose context may wait
-  // (ResourceObject::context_may_wait) is read by the rounds that draft, and by the others once in context_read_rows
-  // of their rows (1 + round_width a round).
+  // device, and what a round's price reads of a sequential drafter's parts and of the target's head it picks through
+  // (ResourceObject::draft_step_bytes).  Its context step runs every round, a plain one too
+  // (ResourceObject::read_by_context), but where the backend keeps a round's taps for a later round
+  // (context_read_rows > 0, flyx_backend_abilities): a part whose context may wait (ResourceObject::context_may_wait)
+  // is read by the rounds that draft, and by the others once in context_read_rows of their rows (1 + round_width a
+  // round).
   double draft_share = 1.0;
   int draft_steps = 1;
   int context_read_rows = 0;

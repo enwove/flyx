@@ -908,7 +908,7 @@ void test_mtp_layer() {
               dearer.opened() == 2 && dearer.chosen() &&
               dearer.reason().find("block drafters left out: they cost the model nothing, 4.82 tokens a round in 15.4 "
                                    "ms against 4.65 in 14.2") != std::string::npos,
-          "the RTX 5090's quotes at 256K, DFlash2's round 8.5% dearer: the MTP layer alone");
+          "DFlash2's round quoted 8.5% dearer: the MTP layer alone");
     SetupSearch cheaper = search(qwen38);
     check(walk(cheaper, {{alone, quote(kFull, 11.4, 16.4, true)}, {mtp, quote(kFull, 11.4, 17.0, true)}}) == alone &&
               cheaper.opened() == 3 && cheaper.chosen() &&

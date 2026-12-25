@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/cuda_alloc.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 namespace flyx::cuda {
 
@@ -54,6 +55,9 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) {
   out->context_kept_rows = m->kept_tap_rows;
   // settle_kept runs the step on the kept rows FLYX_MAX_ROWS at a time, each chunk a read of the block's weights.
   out->context_read_rows = std::min(m->kept_tap_rows, FLYX_MAX_ROWS);
+  // draft_head_pick: a head with its 1-bit copy (packed in a drafter part's tail) scores its kDraftCands best and
+  // their ties exactly.
+  out->draft_pick_rows = paged::plan_paged_sign_heads(m).head_ids.empty() ? 0 : kDraftCandCap;
   return 0;
 }
 

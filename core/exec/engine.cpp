@@ -275,6 +275,7 @@ void Engine::close_model() {
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
   context_read_rows_ = 0;
+  draft_pick_rows_ = 0;
   draft_share_ = 1.0;
   draft_layouts_apart_ = false;
   draft_layouts_[0] = draft_layouts_[1] = {};
@@ -2403,8 +2404,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
-  if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
+  if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0) {
     context_read_rows_ = ab.context_read_rows;
+    // The manifests the planner keeps from before the open price a pick as a read of the whole head.
+    if (ab.draft_pick_rows != draft_pick_rows_) unified_planner_.clear_cache();
+    draft_pick_rows_ = ab.draft_pick_rows;
+  }
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -3704,6 +3709,7 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
   interfaces::ManifestGenOptions opts{};
   opts.force_q8_workspace = exec::draft_needs_q8_workspace(
       active_draft_weights_, interfaces::backend_opt_get(opt_.backend_options, "draft_weights"));
+  opts.draft_pick_rows = draft_pick_rows_;
   // Every caller (the load's shapes, the planners, hand plans) builds through here.  A request that names no K/V
   // geometry gets the load's snapshot (the primary session's, refresh_load_kv_geometry); one that names its own, a
   // session's off the paged slots among them, keeps it.  No backend call: the snapshot was asked at load.
