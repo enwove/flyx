@@ -370,6 +370,16 @@ inline DevParams* params(int position, int round = 0) {
   return d;
 }
 
+// Which of a row's n scores k_select_long's bracket samples: min(n, 4096) of them (its kLongSample), evenly spaced.
+// The select tests put a row's largest scores off them or on them, where the bracket misses.
+inline std::vector<char> select_long_sampled(int n) {
+  constexpr int kSample = 4096;
+  const int S = std::min(n, kSample);
+  std::vector<char> sampled(size_t(n), 0);
+  for (int j = 0; j < S; ++j) sampled[size_t(int64_t(j) * n / S)] = 1;
+  return sampled;
+}
+
 // `bytes` of device memory copied to page-locked host memory the device reads in place (a copy in host memory's home).
 template <class T>
 T* host_mapped(const T* src, size_t n) {

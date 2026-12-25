@@ -236,7 +236,9 @@ void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows,
 // Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
 // and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
 // (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
-// (qsa_select_groups, past kQsaSelectSplitMin groups in chunks where `select_scratch` takes them).
+// (qsa_select_groups: at a score_stride past kQsaSelectSplitMin, a launch of up to FLYX_MAX_ROWS rows in chunks where
+// `select_scratch` takes them; any other launch whose score_stride passes 16385 (rows that may hold more groups than
+// a block's registers, 16384) on k_select_long, its rows however short; the rest a block a row).
 void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                       int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                       bool prefill_tc = false, const Launch* L = nullptr);
@@ -307,7 +309,7 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     a row's scores do not depend on its pass.
 //   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
-//     with ratio 1); the 2-stage select past kQsaSelectSplitMin positions as QSA's.
+//     with ratio 1); QSA's select paths (the 2-stage, k_select_long, a block a row) by the same strides.
 //   * qsa_selected_attention, indexed_attention: QSA's kernels at group 1 (no trailing partial group).
 
 }  // namespace flyx::cuda

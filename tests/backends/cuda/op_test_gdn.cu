@@ -1688,7 +1688,7 @@ void test_qsa_decode_tc() {
 }
 
 // Partial-group rollback/re-materialization across FP32, FP16, and FP8 group_keys + 2-stage chunked select (n > 16384
-// with cutoff ties) bit-identical to 1-stage select.
+// with cutoff ties) bit-identical to k_select_long.
 void test_sparse_index_rollback_and_prec() {
   std::printf("sparse index rollback, precision & 2-stage select\n");
   constexpr int D = 128, Q = 4, G = 4, keep = 6, rot = 64, total = 51, ckp = 34, nh = 8, nkv = 2, hd = 128;
@@ -1742,7 +1742,7 @@ void test_sparse_index_rollback_and_prec() {
            down(out_clean, size_t(total) * nh * hd), 0);
   }
 
-  // 2-stage chunked select (20000 groups > kQsaSelectSplitMin = 16384) vs 1-stage select with intentional cutoff ties.
+  // 2-stage chunked select (20000 groups > kQsaSelectSplitMin = 16384) vs k_select_long with intentional cutoff ties.
   {
     constexpr int ng = 20000, k2 = 64, R2 = 3;
     SparseIndex ix2{D, Q, G, k2, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
@@ -1767,7 +1767,7 @@ void test_sparse_index_rollback_and_prec() {
     qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel1, params(ng * G), nullptr, 0, false, nullptr);
     qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel2, params(ng * G), nullptr, 0, false, scratch);
     const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
-    std::printf("  %-4s 2-stage chunked select == 1-stage (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
+    std::printf("  %-4s 2-stage chunked select == k_select_long (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
     if (!exact) ++g_fail;
   }
 }
@@ -1778,32 +1778,56 @@ void test_sparse_index_rollback_and_prec() {
 // radix passes), all zeros and zeros at the cut (bin 0 of equal keys), denormals beside the zeros at the cut (bin 0 of
 // unequal keys), a bin taken whole at the first pass and at the second.  Rows of 8192 groups keeping 2048 and 512
 // (Qwen4's 32K), short rows and rows that keep every group (n <= keep), 16384 (the most registers), 20000 without
-// scratch (the select reading its scores again a sweep) and with it (2-stage), 65539 keeping 512 (sweeps of eight
-// steps, the last batch partial), and 2-stage rows whose merge holds its keys in registers, 40000, 20000 and 33000
-// keeping 1024 (every chunk full; every chunk short of keep; the last chunk alone short), or sweeps past them, 66000
-// and 70000 keeping 2048 (the last chunk short; every chunk full, read in place).  Every row's groups, bit for bit.
+// scratch (k_select_long: its bracket, or where that overflows the radix select reading its scores again a sweep) and
+// with it (2-stage), 65539 keeping 512 (k_select_long's sweeps of 32 steps, the last batch partial), and 2-stage rows
+// whose merge holds its keys in registers, 40000, 20000 and 33000 keeping 1024 (every chunk full; every chunk short of
+// keep; the last chunk alone short), or sweeps past them, 66000 and 70000 keeping 2048 (the last chunk short; every
+// chunk full, read in place).  Every row's groups, bit for bit.
 void test_qsa_select() {
   std::printf("qsa select\n");
   struct Config {
     int n_max, keep, rows;
     bool scratch;
+    int stride = 0;  // 0: n_max + 1
   };
+  // Past a stride of 16385 a launch without scratch runs k_select_long whatever its rows' lengths: rows far shorter
+  // than the stride (600 keeping 300 with warps of no keys, 2100 and 3000 keeping 2048 sampled whole, 2100 with no
+  // lower bracket, 5000 and 16384 sampled in part), a bracket with no upper end (70000 keeping 16), and at 20000 and
+  // 262150 groups the keep largest off or on the sample (its bracket missing them either way).  The 2-stage rows
+  // again without scratch (k_select_long), and every launch again programmatic: the same groups.
   const Config configs[] = {
-      {8192, 2048, 4, false}, {8192, 512, 4, false}, {3000, 64, 3, false},  {66, 64, 4, false},
-      {16384, 512, 2, false}, {20000, 300, 2, false}, {20000, 300, 3, true}, {40000, 1024, 2, true},
-      {65539, 512, 2, false}, {20000, 1024, 2, true}, {33000, 1024, 2, true},
-      {66000, 2048, 2, true}, {70000, 2048, 2, true},
+      {8192, 2048, 4, false},        {8192, 512, 4, false},         {3000, 64, 3, false},
+      {66, 64, 4, false},            {16384, 512, 2, false},        {20000, 300, 2, false},
+      {20000, 300, 3, true},         {40000, 1024, 2, true},        {65539, 512, 2, false},
+      {20000, 1024, 2, true},        {33000, 1024, 2, true},        {66000, 2048, 2, true},
+      {70000, 2048, 2, true},        {20000, 2048, 2, false},       {262150, 2048, 2, false},
+      {70000, 16, 2, false},         {600, 300, 2, false, 20001},   {2100, 2048, 2, false, 20001},
+      {3000, 2048, 2, false, 20001}, {5000, 2048, 2, false, 20001}, {16384, 2048, 2, false, 20001},
   };
-  enum Pattern { kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kPatterns };
-  const char* names[kPatterns] = {"distinct", "ties at the cut",       "all zeros",         "zeros at the cut",
-                                  "denormals at the cut", "bin whole at pass 0", "bin whole at pass 1"};
+  enum Pattern {
+    kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kOffSample, kOnSample, kPatterns
+  };
+  const char* names[kPatterns] = {"distinct",
+                                  "ties at the cut",
+                                  "all zeros",
+                                  "zeros at the cut",
+                                  "denormals at the cut",
+                                  "bin whole at pass 0",
+                                  "bin whole at pass 1",
+                                  "the keep largest off the sample",
+                                  "the keep largest on the sample"};
   auto key_of = [](float v) {
     uint32_t u;
     std::memcpy(&u, &v, 4);
     return v > 0.f ? u : 0u;
   };
+  KernelOptions ko_pdl = opts(TL);
+  ko_pdl.pdl = true;
+  Launch L_pdl = TL;
+  L_pdl.opt = &ko_pdl;
   for (const Config& c : configs) {
-    const int stride = c.n_max + 1, position = c.n_max - c.rows;  // groups of 1: row r sees position + r + 1
+    // groups of 1: row r sees position + r + 1
+    const int stride = c.stride ? c.stride : c.n_max + 1, position = c.n_max - c.rows;
     float* d_scores = dev<float>(size_t(c.rows) * stride);
     int* d_selected = dev<int>(size_t(c.rows) * c.keep);
     void* scratch = c.scratch ? dev<uint8_t>(qsa_select_scratch_bytes(c.rows, c.keep)) : nullptr;
@@ -1811,6 +1835,11 @@ void test_qsa_select() {
     ix.group = 1;
     ix.keep = c.keep;
     const DevParams* p = params(position);
+    auto run_select = [&](void* with_scratch, const Launch* L) {
+      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
+      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, with_scratch, L);
+      return down_i(d_selected, size_t(c.rows) * c.keep);
+    };
     for (int pattern = 0; pattern < kPatterns; ++pattern) {
       seed("qsa select", c.n_max, c.keep, pattern);
       std::uniform_real_distribution<float> u01(0.f, 1.f);
@@ -1858,12 +1887,20 @@ void test_qsa_select() {
               return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(float(k - c.keep + 4), -8);
             });
             break;
+          case kOffSample:  // the keep largest off the sample: the bracket below them, more than keep above it
+          case kOnSample: {  // the keep largest on it: the bracket among them, fewer than keep at or above it
+            const std::vector<char> sampled = select_long_sampled(n);
+            std::vector<int> ids;
+            for (int i = 0; i < n; ++i)
+              if ((sampled[i] != 0) == (pattern == kOnSample)) ids.push_back(i);
+            std::shuffle(ids.begin(), ids.end(), rng);
+            for (int i = 0; i < n; ++i) s[i] = u01(rng);
+            for (int k = 0; k < std::min(c.keep, int(ids.size())); ++k) s[ids[k]] = 10.f + float(k);
+            break;
+          }
         }
       }
       CK(cuda_copy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
-      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
-      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, scratch);
-      const auto got = down_i(d_selected, size_t(c.rows) * c.keep);
       std::vector<int> want(size_t(c.rows) * c.keep, -1);
       for (int r = 0; r < c.rows; ++r) {
         const int n = position + r + 1;
@@ -1880,9 +1917,12 @@ void test_qsa_select() {
         }
         std::copy(order.begin(), order.end(), want.begin() + size_t(r) * c.keep);
       }
-      const bool ok = got == want;
-      std::printf("  %-4s select %5d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep,
-                  c.scratch ? " (2-stage)" : "", names[pattern]);
+      bool ok = run_select(scratch, nullptr) == want && run_select(scratch, &L_pdl) == want;
+      if (c.scratch) ok = ok && run_select(nullptr, nullptr) == want && run_select(nullptr, &L_pdl) == want;
+      const std::string how = (c.stride ? " at stride " + std::to_string(stride) : std::string()) +
+                              (c.scratch ? " (2-stage, k_select_long)" : stride > 16385 ? " (k_select_long)" : "");
+      std::printf("  %-4s select %6d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep, how.c_str(),
+                  names[pattern]);
       if (!ok) ++g_fail;
     }
   }

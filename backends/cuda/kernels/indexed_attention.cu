@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // QSA (Query-Selected Attention): materialized group_keys indexer cache, Tensor Core & vectorized scoring,
-// 1-stage / 2-stage radix selection, and GQA-grouped decode (Split-K) + prefill (Tensor Core) selected attention,
-// reading a QSA cache's cells where its K/V is in host memory (qsa_cache.cu: group_to_slot, its spill cells, the ring).
+// 1-stage / 2-stage radix selection and a long row's bracketed select (k_select_long), and GQA-grouped decode
+// (Split-K) + prefill (Tensor Core) selected attention, reading a QSA cache's cells where its K/V is in host memory
+// (qsa_cache.cu: group_to_slot, its spill cells, the ring).
 // DeepSeek's lightning indexer (DSA: SparseIndex::mode) runs on the same stages at group 1: its keys
 // (k_dsa_write_keys), its weighted scores (a prompt pass's chain at 128 dims on the lane-octet scorer's DSA instance,
 // every other launch on the vector scorer's: the same bits) and a select over a 32-bit key (DsaKey).
@@ -1389,8 +1390,10 @@ struct DsaKey {
   }
 };
 
-// Steps a sweep reads at once where a row's keys do not fit in registers.
+// Steps a sweep reads at once where a row's keys do not fit in registers: kSweepBatch, or kSweepBatchLong in
+// k_select_long (one block an SM, its rows' sweeps four times the reads in flight).
 constexpr int kSweepBatch = 8;
+constexpr int kSweepBatchLong = 32;
 
 // Select the `want` largest of `n` keys (fetch(i): key i, of Key's encoding), ties to the earliest index, and emit
 // them in ascending index order: emit(out_i, i) for the out_i-th kept index i.
@@ -1398,7 +1401,7 @@ constexpr int kSweepBatch = 8;
 // Warp w of the block takes the contiguous run of 32 * steps keys from w * 32 * steps (steps = ceil(n / THREADS)),
 // its lanes reading 32 consecutive keys at a time: every read is coalesced, and a warp's ballots rank its keys in the
 // block's ascending order without shared memory.  Where steps <= MAXJ each lane reads its keys once into registers
-// and every sweep after that runs out of them; otherwise every sweep reads them again, kSweepBatch steps' reads issued
+// and every sweep after that runs out of them; otherwise every sweep reads them again, BATCH steps' reads issued
 // before the first of them is used (a sweep that waits on each read in turn is bound by L2 latency, not bandwidth).
 //
 // The kth key comes from a radix select over Key's three runs of bits (QsaKey: 30..20, 19..10, 9..0; DsaKey:
@@ -1407,7 +1410,7 @@ constexpr int kSweepBatch = 8;
 // (bin 0 with no key setting a lower bit): every key outside the kept set is then below every key in the bin, so the
 // compare on the bits chosen so far keeps exactly the keys a full select keeps (the keys above the kth and its
 // earliest equals).
-template <int THREADS, int MAXJ, class Key, class FetchKey, class Emit>
+template <int THREADS, int MAXJ, class Key, int BATCH = kSweepBatch, class FetchKey, class Emit>
 __device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
   static_assert(THREADS % 32 == 0 && 1024 % THREADS == 0 && 2048 % THREADS == 0 && THREADS >= 64);
   static_assert(Key::kShift1 == 10 && Key::kShift0 - Key::kShift1 <= 11 && (~Key::kFixed >> Key::kShift0) <= 0x7ffu);
@@ -1436,14 +1439,14 @@ __device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
       for (int j = 0; j < MAXJ; ++j)
         if (j < steps) body(first_i + 32 * j, keys[j]);
     } else {
-      for (int j0 = 0; j0 < steps; j0 += kSweepBatch) {
+      for (int j0 = 0; j0 < steps; j0 += BATCH) {
         // Unconditional reads (an index past the row reads its last key, then dropped): a read under a branch waits
         // for the one before it.
-        unsigned batch[kSweepBatch];
+        unsigned batch[BATCH];
 #pragma unroll
-        for (int u = 0; u < kSweepBatch; ++u) batch[u] = fetch(min(first_i + 32 * (j0 + u), n - 1));
+        for (int u = 0; u < BATCH; ++u) batch[u] = fetch(min(first_i + 32 * (j0 + u), n - 1));
 #pragma unroll
-        for (int u = 0; u < kSweepBatch; ++u) {
+        for (int u = 0; u < BATCH; ++u) {
           const int i = first_i + 32 * (j0 + u);
           if (j0 + u < steps) body(i, i < n ? batch[u] : Key::kNoKey);
         }
@@ -1681,6 +1684,235 @@ __global__ void __launch_bounds__(kSelectStage2Threads, 1)
   select_top_ordered<kSelectStage2Threads, MAXJ, Key>(
       total, ix.keep, [&](int i) { return Key::of(row_cs[locate(i)]); },
       [&](int out_i, int i) { selected[out_i] = row_ci[locate(i)]; });
+}
+
+// ---- A long row's select (k_select_long) ----------------------------------------------------------------------
+// select_top_ordered re-reads a row longer than its registers hold in each of its radix passes and in both emit
+// sweeps, with an atomic a key into a shared histogram.  k_select_long brackets the want-th key first: a sample of
+// the row's keys at fixed, evenly spaced indices gives lo and hi, keys at or below and at or above the sample's order
+// statistics on either side of the rank the want-th key is expected to have in it; one sweep counts the keys above hi
+// and gathers the keys in [lo, hi] with their indices into shared memory.  Where fewer than want keys are above hi,
+// at least want are at lo or above and every gathered key fits, the want-th key is a gathered one: the gathered keys'
+// radix select gives it and the ties kept, and one sweep emits as select_top_ordered does.  Otherwise
+// select_top_ordered selects.  Either way the want largest keys, ties to the earliest index, in ascending index
+// order: the same indices as select_top_ordered's whatever the sample, the bracket or the path taken.
+constexpr int kLongThreads = 1024;
+constexpr int kLongSample = 4096;
+constexpr int kLongGather = 6144;  // keys gathered at most: (key, index) pairs, 48 KB
+constexpr size_t kLongSmem = size_t(2) * kLongGather * sizeof(unsigned);
+static_assert(kLongSample <= 2 * kLongGather, "k_select_long: the sample's keys share the gathered keys' memory");
+
+// Whether key a is above key b in Key's order (a is kept first).
+template <class Key>
+__device__ __forceinline__ bool key_above(unsigned a, unsigned b) {
+  if constexpr (Key::kSigned) return int(a) > int(b);
+  else return a > b;
+}
+
+// What the first `passes` (1 .. 3) of select_top_ordered's radix passes fix of the want-th largest of the m keys in
+// shared memory at keys (1 <= want <= m): its bits under mask (prefix) and its rank among the keys with them.  After
+// three passes mask is every bit: prefix is the want-th largest key itself and rank the ties of it kept.  Every
+// thread of the block calls it.
+struct RadixFix {
+  unsigned prefix, mask;
+  int rank;
+};
+template <int THREADS, class Key>
+__device__ RadixFix radix_fix(int m, int want, int passes, const unsigned* keys) {
+  static_assert(THREADS % 32 == 0 && THREADS <= 1024 && 1024 % THREADS == 0);
+  constexpr int NW = THREADS / 32, BINS1 = 1 << (Key::kShift0 - Key::kShift1);
+  constexpr unsigned kAll = 0xffffffffu;
+  __shared__ unsigned hist[2048], warp_c[NW];
+  __shared__ unsigned s_prefix, s_mask, s_rank;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  if (!t) {
+    s_prefix = 0u;
+    s_mask = Key::kFixed;
+    s_rank = unsigned(want);
+  }
+  auto pass = [&](auto pass_tag) {
+    constexpr int PASS = decltype(pass_tag)::value;
+    constexpr int SHIFT = PASS == 0 ? Key::kShift0 : PASS == 1 ? Key::kShift1 : 0;
+    constexpr int NBINS = PASS == 0 ? 2048 : PASS == 1 ? BINS1 : 1024;
+    constexpr int PER = NBINS / THREADS;
+    constexpr unsigned BMASK = unsigned(NBINS - 1);
+    for (int i = t; i < NBINS; i += THREADS) hist[i] = 0u;
+    __syncthreads();
+    const unsigned prefix = s_prefix, mask = s_mask, need = s_rank;
+    // The keys of a narrow range share a bin: a warp's lanes of one bin add once.
+    for (int i0 = warp * 32; i0 < m; i0 += THREADS) {
+      const int i = i0 + lane;
+      const unsigned k = i < m ? keys[i] : 0u;
+      const bool in = i < m && (k & mask) == prefix;
+      const unsigned bin = in ? (k >> SHIFT) & BMASK : 0xffffffffu;
+      const unsigned peers = __match_any_sync(kAll, bin);
+      if (in && lane == __ffs(peers) - 1) atomicAdd(hist + bin, unsigned(__popc(peers)));
+    }
+    __syncthreads();
+    // Thread t holds bins top .. top - PER + 1 (top = NBINS - 1 - t * PER): a block scan from the highest bin.
+    const int top = NBINS - 1 - t * PER;
+    unsigned c[PER], lsum = 0;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) lsum += c[k] = hist[top - k];
+    unsigned incl = lsum;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const unsigned u = __shfl_up_sync(kAll, incl, o);
+      if (lane >= o) incl += u;
+    }
+    if (lane == 31) warp_c[warp] = incl;
+    __syncthreads();
+    unsigned w = lane < NW ? warp_c[lane] : 0u;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const unsigned u = __shfl_up_sync(kAll, w, o);
+      if (lane >= o) w += u;
+    }
+    const unsigned before = __shfl_sync(kAll, w, (warp + 31) & 31);
+    const unsigned excl = (warp ? before : 0u) + incl - lsum;
+    if (excl < need && excl + lsum >= need) {  // exactly one thread: its bins hold the need-th key
+      unsigned left = need - excl;
+      int chosen = top;
+      bool found = false;
+#pragma unroll
+      for (int k = 0; k < PER; ++k) {
+        if (!found) {
+          if (left > c[k]) {
+            left -= c[k];
+          } else {
+            found = true;
+            chosen = top - k;
+          }
+        }
+      }
+      s_prefix = prefix | (unsigned(chosen) << SHIFT);
+      s_mask = mask | (BMASK << SHIFT);
+      s_rank = left;
+    }
+    __syncthreads();
+  };
+  pass(std::integral_constant<int, 0>{});
+  if (passes >= 2) pass(std::integral_constant<int, 1>{});
+  if (passes >= 3) pass(std::integral_constant<int, 2>{});
+  const RadixFix fix{s_prefix, s_mask, int(s_rank)};
+  __syncthreads();  // every thread has read them before another call sets them
+  return fix;
+}
+
+template <class Key>
+__global__ void __launch_bounds__(kLongThreads, 1)
+    k_select_long(SparseIndex ix, const float* scores, int stride, int* __restrict__ selected, int first,
+                  const DevParams* p, const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
+  constexpr int NW = kLongThreads / 32;
+  constexpr unsigned kAll = 0xffffffffu;
+  extern __shared__ unsigned long_smem[];
+  unsigned* const gkeys = long_smem;                // the sample's keys, then the gathered keys
+  unsigned* const gidx = long_smem + kLongGather;  // the gathered keys' indices
+  __shared__ unsigned s_count, s_above[NW], s_ties[NW];
+  const int r = first + blockIdx.x, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
+  const int want = ix.keep;
+  selected += size_t(blockIdx.x) * want;
+  if (n <= want) {
+    for (int i = threadIdx.x; i < n; i += kLongThreads) selected[i] = i;
+    return;
+  }
+  scores += size_t(blockIdx.x) * stride;
+  auto fetch = [&](int i) { return Key::of(scores[i]); };
+  auto emit = [&](int out_i, int i) { selected[out_i] = i; };
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const unsigned lower = (1u << lane) - 1u;
+  if (t < NW) s_above[t] = s_ties[t] = 0u;
+  if (!t) s_count = 0u;
+
+  // The bracket: the sample's keys at ranks hi_rank and lo_rank, their low bits past two radix passes widening it.
+  const int S = min(n, kLongSample);
+  for (int j = t; j < S; j += kLongThreads) gkeys[j] = fetch(int(int64_t(j) * n / S));
+  __syncthreads();
+  const float expect = float(want) * float(S) / float(n), margin = 4.f * sqrtf(expect) + 8.f;
+  const int hi_rank = int(floorf(expect - margin)), lo_rank = int(ceilf(expect + margin));
+  const bool has_hi = hi_rank >= 1, has_lo = lo_rank <= S;
+  unsigned hi = 0u, lo = 0u;
+  if (has_hi) {
+    const RadixFix f = radix_fix<kLongThreads, Key>(S, hi_rank, 2, gkeys);
+    hi = f.prefix | ~f.mask;
+  }
+  if (has_lo) lo = radix_fix<kLongThreads, Key>(S, lo_rank, 2, gkeys).prefix;
+  __syncthreads();  // the sample's keys read before the gather writes over them
+
+  // Warp w sweeps the keys [w * 32 * steps, (w + 1) * 32 * steps) as select_top_ordered's warp w does: its lanes 32
+  // consecutive keys at a time, kSweepBatchLong steps' reads issued at once.
+  const int steps = (n + kLongThreads - 1) / kLongThreads;
+  const int first_i = warp * 32 * steps + lane;
+  auto sweep = [&](auto&& body) {
+    for (int j0 = 0; j0 < steps; j0 += kSweepBatchLong) {
+      unsigned batch[kSweepBatchLong];
+#pragma unroll
+      for (int u = 0; u < kSweepBatchLong; ++u) batch[u] = fetch(min(first_i + 32 * (j0 + u), n - 1));
+#pragma unroll
+      for (int u = 0; u < kSweepBatchLong; ++u) {
+        const int i = first_i + 32 * (j0 + u);
+        if (j0 + u < steps) body(i, i < n ? batch[u] : Key::kNoKey, i < n);
+      }
+    }
+  };
+  unsigned above_hi = 0;
+  sweep([&](int i, unsigned key, bool real) {
+    const bool up = real && has_hi && key_above<Key>(key, hi);
+    const bool mid = real && !up && (!has_lo || !key_above<Key>(lo, key));
+    above_hi += __popc(__ballot_sync(kAll, up));
+    const unsigned mb = __ballot_sync(kAll, mid);
+    if (mb) {
+      unsigned base = 0u;
+      if (!lane) base = atomicAdd(&s_count, unsigned(__popc(mb)));
+      base = __shfl_sync(kAll, base, 0);
+      const unsigned at = base + __popc(mb & lower);
+      if (mid && at < unsigned(kLongGather)) {
+        gkeys[at] = key;
+        gidx[at] = unsigned(i);
+      }
+    }
+  });
+  if (!lane) s_above[warp] = above_hi;
+  __syncthreads();
+  unsigned total_above = 0;
+#pragma unroll
+  for (int w = 0; w < NW; ++w) total_above += s_above[w];
+  const unsigned count = s_count;
+  if (total_above >= unsigned(want) || total_above + count < unsigned(want) || count > unsigned(kLongGather)) {
+    select_top_ordered<kLongThreads, 1, Key, kSweepBatchLong>(n, want, fetch, emit);
+    return;
+  }
+
+  // The want-th key and the ties of it kept, from the gathered keys; then each warp's keys above it and equal to it.
+  const RadixFix kth = radix_fix<kLongThreads, Key>(int(count), want - int(total_above), 3, gkeys);
+  const unsigned kth_key = kth.prefix;
+  const int ties_kept = kth.rank;
+  const unsigned run = 32u * unsigned(steps);
+  for (int c = t; c < int(count); c += kLongThreads) {
+    const unsigned key = gkeys[c], w = gidx[c] / run;
+    if (key_above<Key>(key, kth_key)) atomicAdd(&s_above[w], 1u);
+    else if (key == kth_key) atomicAdd(&s_ties[w], 1u);
+  }
+  __syncthreads();
+  unsigned a = s_above[lane], b = s_ties[lane];
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned x = __shfl_up_sync(kAll, a, o), y = __shfl_up_sync(kAll, b, o);
+    if (lane >= o) a += x, b += y;
+  }
+  const unsigned a_prev = __shfl_sync(kAll, a, (warp + 31) & 31), b_prev = __shfl_sync(kAll, b, (warp + 31) & 31);
+  int above_before = warp ? int(a_prev) : 0, ties_before = warp ? int(b_prev) : 0;
+  sweep([&](int i, unsigned key, bool) {
+    const bool gt = key_above<Key>(key, kth_key), eq = key == kth_key;
+    const unsigned bg = __ballot_sync(kAll, gt), be = __ballot_sync(kAll, eq);
+    const int a_at = above_before + __popc(bg & lower), t_at = ties_before + __popc(be & lower);
+    if (gt) emit(a_at + min(t_at, ties_kept), i);
+    else if (eq && t_at < ties_kept) emit(a_at + t_at, i);
+    above_before += __popc(bg);
+    ties_before += __popc(be);
+  });
 }
 
 // ---- Stage 3: selected_attention (Decode/Narrow GQA Split-K + Prefill/Wide GQA Tensor Core) ----------
@@ -4384,6 +4616,15 @@ void select_groups(SparseIndex ix, const float* scores, int stride, int* selecte
         k_select_groups_stage2<S, Key><<<n, kSelectStage2Threads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts,
                                                                            selected, first, p, tree);
     });
+  } else if (max_groups > kSelectThreads * 32) {
+    // Rows past the registers of k_select_groups_1stage's block: k_select_long's bracket and two sweeps.
+    static const bool smem_set = set_dynamic_smem(k_select_long<Key>, kLongSmem);
+    if (!smem_set) throw std::runtime_error("k_select_long: its shared memory");
+    if (L)
+      launch_dependent_smem(k_select_long<Key>, dim3(n), dim3(kLongThreads), kLongSmem, qsa_launch(*L, st), ix, scores,
+                            stride, selected, first, p, tree);
+    else
+      k_select_long<Key><<<n, kLongThreads, kLongSmem, st>>>(ix, scores, stride, selected, first, p, tree);
   } else {
     with_select_slots(max_groups, [&](auto slots) {
       constexpr int S = decltype(slots)::value;
