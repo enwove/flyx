@@ -41,9 +41,9 @@
 // same column property.
 //
 // A round's row whose split this block is past its own attn_split_used(len) splits has no partial there that
-// k_attention_combine reads: a block with no other rows returns before it waits for the kernel before, and no row
-// writes such a slot (at 16 rows and 1.5K keys about 54 of the 64 splits, some 14 MB a layer at G = 16 that went to
-// memory unread).
+// k_attention_combine reads: a block with no other rows returns before it waits for the kernel before (the grid's
+// first block after waiting, so the kernel's end follows that one's), and no row writes such a slot (at 16 rows and
+// 1.5K keys about 54 of the 64 splits, some 14 MB a layer at G = 16 that went to memory unread).
 //
 // A tree round's tiles from the one holding the round's first key are each row's own (its round keys through its
 // ancestors' slots): they run as one sequence of steps with the shared tiles before them, a row at a time, each loaded
@@ -186,8 +186,13 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
   auto mine = [&](int i) { return i < nr && ((own >> i) & 1u); };  // i < nr <= ROWS: a shift below 32
   auto out_of = [&](int i, int h) { return ((size_t(r0 + i) * nh + kvh * G + h) * splits + split) * (HD + 2); };
   const int orig_ks = sks[0], orig_ke = ske[0];
-  if (!need) return;  // the float32 kernels' rows, or splits past each row's: gone while the kernel before still runs
-  pdl_wait();         // q and the round's keys come from the kernels before
+  // The float32 kernels' rows, or splits past each row's: gone while the kernel before still runs (the first block
+  // after waiting for it: the kernels after wait for that one through this one's end)
+  if (!need) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) pdl_wait();
+    return;
+  }
+  pdl_wait();  // q and the round's keys come from the kernels before
   if (sw.state) {
     // Windowed launch always passes rows_per_block = 1 (nr = 1, single row r0).
     if (orig_ks >= orig_ke) {

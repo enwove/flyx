@@ -114,6 +114,13 @@ void test_attention_family() {
   test_attention(256, 256, 16, 4, 16, 200, false, 1e4); // drafter block
   test_attention(128, 128, 32, 8, 16, 300, false, 1e7, 100);  // drafter block, a sliding window (z-lab's drafters)
   test_attention(32, 8, 4, 2, 16, 9, false, 1e4, 8);    // a window shorter than the block (the tiny drafter's)
+  // DFlash2's block (16 query heads over 2 KV heads of 128, 8 rows) attending both ways: every row's keys on the
+  // per-head kernel (fewer than 512), rows on both sides of 512 (a window of 510), every row's on the tensor cores;
+  // then causal over a window of 2048, as the drafter attends, its rows' 506 to 513 keys on both sides of 512
+  test_attention(128, 128, 16, 2, 8, 100, false, 1e7, 2048);
+  test_attention(128, 128, 16, 2, 8, 600, false, 1e7, 510);
+  test_attention(128, 128, 16, 2, 8, 3000, false, 1e7, 2048);
+  test_attention(128, 128, 16, 2, 8, 505, true, 1e7, 2048);
   test_attention(32, 8, 4, 2, 5, 9, true, 1e7);         // tiny model
   test_attention(256, 64, 16, 4, 256, 3000, true, 1e7);  // prefill chunk deep in the context
   test_attention(128, 128, 8, 2, 100, 0, true, 1e4);     // first chunk, rows not a multiple of 64

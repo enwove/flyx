@@ -375,6 +375,24 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                     nh * hd, part, splits, TL, 0, window);
     expect("attention, sliding-window ring: same bits " + tag, down(doutr, out.size()), down(dout, out.size()), 0);
     for (void* p : std::initializer_list<void*>{dKr, dVr, dqr, doutr}) CK(cudaFree(p));
+    // A block drafter's (no gate): the prep, then the attention on programmatic dependent launches, the per-head
+    // kernel the tensor-core one's dependent, right after the prep that writes its q and keys: the bits of plain
+    // launches on the q and caches made before.
+    KernelOptions dep = opts(TL);
+    dep.pdl = true;
+    Launch LD = TL;
+    LD.opt = &dep;
+    float *dqd = dev<float>(q.size()), *dplain = dev<float>(out.size()), *ddep = dev<float>(out.size());
+    kv16 *dKd = up_f16(Kc), *dVd = up_f16(Vc);
+    attention_split(dq, dK, dV, nh, nkv, hd, rows, causal, rows, float(1.0 / std::sqrt(hd)), P, nullptr, 0, dplain,
+                    nh * hd, part, splits, TL, 0, window);
+    attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, rows,
+              P, kPosPosition, false, dqd, dKd, dVd, 0);
+    attention_split(dqd, dKd, dVd, nh, nkv, hd, rows, causal, rows, float(1.0 / std::sqrt(hd)), P, nullptr, 0, ddep,
+                    nh * hd, part, splits, LD, 0, window);
+    expect("attention, no gate, after the prep on dependent launches: same bits " + tag, down(ddep, out.size()),
+           down(dplain, out.size()), 0);
+    for (void* p : std::initializer_list<void*>{dqd, dplain, ddep, dKd, dVd}) CK(cudaFree(p));
   }
   Vec alone;  // causal: each row's bits decoded alone
   if (causal) {  // each row alone (decoding) gives the bits of all rows together (verification)
