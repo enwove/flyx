@@ -58,6 +58,16 @@ Differences from upstream, each marked `flyx:` in the source and tested by
     exclude-token wildcard); `FillNextTokenBitmask` sets its bit by trying
     the same edges on a row it pops again; one that is also a stop id is
     taken as a delimiter only where that completes the grammar.
+* `cpp/json_schema_converter.cc` (`GetAnyOrderRuleForProperties`): enforce
+  `required` keys under `any_order: true` rather than constraining only the
+  total property count. For `1 <= R <= 6` declared required keys (with no
+  undeclared required keys, `minProperties <= R`, and `maxProperties`
+  unbounded, equal to `R`, or with no optional/additional properties), build
+  an exact `2^R`-state subset automaton so every required key appears once in
+  any order while optional/additional keys remain freely interleaved when
+  permitted; otherwise (for `R > 6` or wider `minProperties`/`maxProperties`
+  bounds), fall back to requiring at least one declared required key together
+  with the `[max(minProperties, |required|), maxProperties]` count bounds.
 
 Everything else is byte-for-byte upstream.
 
