@@ -7,6 +7,7 @@
 
 #include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
+#include "models/common/kv_indexers.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 
@@ -311,14 +312,7 @@ void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHom
     const interfaces::KvIndexerSpec s =
         interfaces::KvIndexerSpec::grouped_indexer_of_budget(L.index_group, L.index_budget);
     if (!s.valid()) continue;
-    int id = -1;
-    for (size_t k = 0; k < m->kv_indexers.size() && id < 0; ++k)
-      if (m->kv_indexers[k].same_selection(s)) id = int(k);
-    if (id < 0) {
-      id = int(m->kv_indexers.size());
-      m->kv_indexers.push_back(s);
-    }
-    spec_of[size_t(L.layer)] = id;
+    spec_of[size_t(L.layer)] = common::native_indexer_id(m, s);
   }
   if (m->kv_indexers.empty()) return;
   for (interfaces::ResourceStep& st : m->steps) {
@@ -779,7 +773,7 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st) {
   switch (st.kind) {
     case FLYX_STATE_GDN: {
       const uint64_t values = u(st.nv) * u(st.dv);
-      return (values * u(st.dk) + u(st.conv - 1) * (2 * u(st.nk) * u(st.dk) + values)) * sizeof(float);
+      return (values * u(st.dk) + u(st.conv - 1) * u(flyx_gdn_state_channels(&st))) * sizeof(float);
     }
     case FLYX_STATE_PLE:
       return (u(st.conv - 1) * u(st.channels) + u(st.width)) * sizeof(float);

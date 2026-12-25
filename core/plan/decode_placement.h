@@ -10,7 +10,9 @@
 //       C(k) = max(touched held bytes / HBM rate, FLOPs / GEMM rate) + the touched cold experts' reads in place,
 //     where the touched bytes are expectations at the round's rows and the reads take the mapped read's time or, where
 //     it is faster, a gather's (a copy of the touched cold experts into device scratch).  The curve
-//     G(k) = visits x (C(0) - C(k)) is cut into the segments of its upper concave hull, each taken at its slope.
+//     G(k) = visits x (C(0) - C(k)) is cut into the segments of its upper concave hull, each taken at its slope.  A
+//     drafter's own routed experts (an expert layer only its draft round reads: an MTP's) save that in the rounds
+//     that draft alone, G(k) x their share.
 //
 // This is the greedy fill of a multiple-choice knapsack's LP relaxation; the caller's fallback solves the same choice
 // by dynamic programming (steady_knapsack_dp.h).  Where the weights held whole leave room beside one that did not fit,
@@ -56,6 +58,7 @@ struct PlacementIndex {
     int top_k = 1;
     double flops_per_route = 0.0;
     int visits = 0;
+    bool drafter = false;  // only a drafter's round reads them (StepKind::drafter_round): DecodeStep::draft_share
     std::vector<Expert> experts;
     std::vector<uint64_t> packed;  // bytes of the first k in the pool's slots, k = 0 .. experts.size()
     double routes_per_row = 0.0;
@@ -84,6 +87,7 @@ struct PlacementIndex {
   std::vector<Segment> segments;
   Rates priced_rates;
   int priced_rows = 0;  // 0: not priced since the groups last moved
+  double priced_draft_share = 1.0;
   std::vector<double> priced_reads;  // per weight
 };
 
@@ -122,6 +126,7 @@ class PlacementIndexCache {
 struct DecodeStep {
   const HardwareSpeeds* speeds = nullptr;  // valid()
   int rows = 1;                            // the round's rows (1 + its drafts)
+  double draft_share = 1.0;                // the rounds that draft, of all (plan::WorkBatch::draft_share)
   std::span<const double> expert_share;    // an expert object's part of its layer's routes (all 0: uniform)
   std::span<const double> expert_bonus;    // what holding it on is worth besides, in share units (order only)
   std::span<const double> read_bytes;      // the bytes the round reads of a weight that is no routed expert

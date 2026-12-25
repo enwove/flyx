@@ -467,8 +467,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
             elapsed_ms, cache_hit ? "cached" : "probed", out.pcie_h2d_bytes_per_ms / 1e6,
             out.pcie_d2h_bytes_per_ms / 1e6, out.pcie_mapped_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6,
             out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6,
-            out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6, out.gpu_hbm_bytes_per_ms / 1e6,
-            out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
+            out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6,
+            out.gpu_hbm_bytes_per_ms / 1e6, out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
   return out;
 }
 

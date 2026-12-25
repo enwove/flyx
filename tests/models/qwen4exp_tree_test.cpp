@@ -2075,7 +2075,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
 // reader refuses a state of another kind; and open()'s Decoder carries the same fixed objects.
 uint64_t floor_from_desc(const flyx_state& st) {
   if (st.kind == FLYX_STATE_GDN)
-    return 4ull * (uint64_t(st.nv) * st.dv * st.dk + uint64_t(st.conv - 1) * (2ull * st.nk * st.dk + uint64_t(st.nv) * st.dv));
+    return 4ull * (uint64_t(st.nv) * st.dv * st.dk + uint64_t(st.conv - 1) * uint64_t(flyx_gdn_state_channels(&st)));
   if (st.kind == FLYX_STATE_PLE) return 4ull * (uint64_t(st.conv - 1) * st.channels + uint64_t(st.width));
   return 0;
 }

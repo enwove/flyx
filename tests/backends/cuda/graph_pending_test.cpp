@@ -12,13 +12,22 @@
 //   flipped:  a count made before a decode publish changed a gather flag (flyx_bmodel::gather_flips) keeps its bytes
 //             in the room until the plan's next count takes its place; a count made since stays.  A capture begun
 //             before the flip and counted after it (a prewarm's, beside the publish) is a count made before it.
+//   cached:   a count made while a layer's decode rounds ran no expert cache keeps room for the cache's kernels (its plan
+//             and fill ahead of each MoE block's GEMMs, and a latent block's fork, its copies beside its projections) a
+//             later decode plan may give the layer, as long as that count stays: on a model whose gather flags do not
+//             change, the count made at load, before any decode plan.  No room for a layer no plan can give one: the
+//             options leave it fewer than top-k slots, or the last decode plan left its cold experts to other reads
+//             than the GPU's of pinned memory.
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 using namespace flyx::cuda;
 
@@ -193,6 +202,121 @@ void ceiling_shapes() {
   }
 }
 
+// Three expert layers of 8 experts, 2 a token, 1 MiB each, a MoE block each (1, 2, 3): the first two take the cache
+// (the second's block a latent one), the third's experts sit two to an object (no one-for-one exchange); a fourth layer
+// whose experts have no cache tables (block 4).
+void cache_model(flyx_bmodel& m) {
+  static uint8_t page;  // an address the host never reads
+  static const uint8_t* const bases[1] = {&page};
+  m.blocks.resize(5);
+  for (int b = 1; b <= 4; ++b) {
+    auto& moe = m.blocks[size_t(b)].emplace<MoeBlock>();
+    moe.paged_group_bases_dev = bases;
+    moe.paged_group_experts = b == 3 ? 2 : 1;
+    moe.latent = b == 2 ? 32 : 0;
+    for (ExpertMat* w : {&moe.gate_up, &moe.down}) {
+      w->blk.data = &page;
+      w->blk.q8 = true;
+    }
+  }
+  m.paged_weights.reset(new paged::PagedWeightsState);
+  paged::PagedWeightsState& st = *m.paged_weights;
+  paged::ExpertCacheState& cache = st.expert_cache;
+  static ExpertCacheHead head;
+  st.expert_layers.resize(4);
+  cache.layers.resize(4);
+  for (size_t li = 0; li < 4; ++li) {
+    st.expert_layers[li].moe_blocks = {int(li) + 1};
+    st.expert_layers[li].n_experts = 8;
+    st.expert_layers[li].top_k = 2;
+    if (li < 3) cache.layers[li].tables.head = &head;
+    cache.layers[li].tables.bytes = size_t(1) << 20;
+  }
+}
+
+void cached() {
+  BackendOptions options;
+  options.graphs = true;
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  cache_model(m);
+  paged::ExpertCacheState& cache = m.paged_weights->expert_cache;
+  const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(&m, false, 0);
+  const paged::ExpertCacheBlocks live = paged::expert_cache_blocks(&m, true, 0);
+  require(cacheable.blocks == 2 && cacheable.beside == 1 && live.blocks == 0 && live.beside == 0,
+          "cached: the blocks of the layers that take the cache");
+  // The second layer an MTP's: its latent block launches once a draft step.
+  const int physical = m.paged_weights->expert_layers[1].physical_layer;
+  m.paged_weights->expert_layers[1].physical_layer = 1;
+  m.paged_weights->drafter_expert_layer = 1;
+  const paged::ExpertCacheBlocks drafting = paged::expert_cache_blocks(&m, false, 3);
+  require(drafting.blocks == 1 + 3 && drafting.beside == 3, "cached: an MTP's block once a draft step");
+  m.paged_weights->drafter_expert_layer = -1;
+  m.paged_weights->expert_layers[1].physical_layer = physical;
+  flyx_plan round{};
+  make_round(round, &m, 10);
+  plan_lowered(&m, &round);
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+  const size_t per_block = paged::kExpertCacheKernels * m.graph_prices.kernel;
+  const size_t first = size_t(1) << 20, next = size_t(2) << 20;
+  plan_counted(&m, &round, first, m.gather_flips.load());  // the load's count, before a decode plan gives a cache
+  // the latent block's two branches (the plan's count holds no other)
+  const size_t fork = kGraphForkBytes + (kExpertCacheBesideForks - 1) * kGraphForkMoreBytes;
+  require(graph_keep(s, false) == first + heads + 2 * per_block + fork,
+          "cached: a count without the cache, room for it");
+  // A decode plan gives the first layer its cache; no gather flag changes: the load's count stays, and so does the room.
+  cache.layers[0].live = true;
+  cache.live_layers = 1;
+  plan_counted(&m, &round, next, m.gather_flips.load());
+  require(count_of(m, &round) == first && graph_keep(s, false) == first + heads + 2 * per_block + fork,
+          "cached: the count made without the cache stays, and the room beside it");
+  // A count made with that layer's cache holds its kernels: room for the other layer's alone.
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &round, next, m.gather_flips.load());
+  require(count_of(m, &round) == next && graph_keep(s, false) == next + heads + per_block + fork,
+          "cached: a count with one layer's cache, room for the other's and its fork");
+  // Every layer that takes it with the cache: nothing past the count.
+  cache.layers[1].live = true;
+  cache.live_layers = 2;
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &round, first, m.gather_flips.load());
+  require(count_of(m, &round) == first && graph_keep(s, false) == first + heads, "cached: every cache counted");
+
+  // The size seq_size reports under a decode plan that leaves the second layer's cold experts to other reads (pageable
+  // copies, the CPU), its count holding the first layer's cache alone, holds the graphs of a later plan that gives the
+  // second layer its cache too.
+  cache.layers[1].live = false;
+  cache.live_layers = 1;
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &round, first + per_block, m.gather_flips.load());
+  const size_t reported = graph_keep(s, true);
+  cache.layers[1].live = true;
+  cache.live_layers = 2;
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &round, first + 2 * per_block + fork, m.gather_flips.load());
+  require(count_of(m, &round) == first + 2 * per_block + fork && graph_keep(s, false) <= reported,
+          "cached: a plan that gives another layer its cache stays within the size seq_size reported");
+  forget_graphs(&m, &round);
+  for (auto& l : cache.layers) l.live = false;
+  cache.live_layers = 0;
+  // Options that leave a layer fewer than top-k slots at its most residents (7 of 8): none of its room either.
+  // (static 85: 7 - 7 * 85 / 100 = 2 slots, 86: 1; 6 MiB shared by the three layers with tables: 2 slots, 5 MiB: 1)
+  for (const auto& [mb, fixed, layers] : {std::tuple{0, 85, 2}, std::tuple{0, 86, 0}, std::tuple{6, 0, 2},
+                                          std::tuple{5, 0, 0}}) {
+    BackendOptions o = options;
+    o.expert_cache_mb = mb ? mb : -1;
+    o.expert_cache_static = fixed;
+    flyx_bmodel capped(o);
+    cache_model(capped);
+    const paged::ExpertCacheBlocks n = paged::expert_cache_blocks(&capped, false, 0);
+    const std::string what =
+        "cached: the options' slots against top-k (mb " + std::to_string(mb) + ", static " + std::to_string(fixed) + ")";
+    require(int(n.blocks) == layers, what.c_str());
+  }
+}
+
 void refusals() {
   flyx_bmodel m;
   m.hidden = m.vocab = m.need.k_max = 64;
@@ -216,6 +340,7 @@ int main() {
     pending_and_packed();
     flipped();
     ceiling_shapes();
+    cached();
     refusals();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

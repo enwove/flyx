@@ -177,17 +177,22 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     for (const auto& [p, tids] : expert_tids) {
       auto lit = sk.expert_layers.find(p);
       if (lit == sk.expert_layers.end() || !lit->second) continue;
-      if (p < 0 || size_t(p) >= sk.phys_wls.size())
+      const bool drafter_layer = p == sk.drafter_expert_layer;
+      if (p < 0 || (size_t(p) >= sk.phys_wls.size() && !drafter_layer))
         throw std::out_of_range("paged bind_weights: expert_group layer " + std::to_string(p) + " out of range");
       PendingSkelExpert pe;
       pe.phys = p;
       pe.layer = lit->second;
       pe.tids = &tids;
       pe.el.physical_layer = p;
-      pe.el.weight_layers = sk.phys_wls[size_t(p)];
-      for (int wl : sk.phys_wls[size_t(p)]) {
-        for (int bi : wlayers[size_t(wl)].blocks) {
-          if (sd.blocks[bi].kind == FLYX_BLOCK_MOE) pe.el.moe_blocks.push_back(bi);
+      if (drafter_layer) {
+        pe.el.moe_blocks.push_back(sk.drafter_expert_block);  // the MTP's MoE: in no weight layer
+      } else {
+        pe.el.weight_layers = sk.phys_wls[size_t(p)];
+        for (int wl : sk.phys_wls[size_t(p)]) {
+          for (int bi : wlayers[size_t(wl)].blocks) {
+            if (sd.blocks[bi].kind == FLYX_BLOCK_MOE) pe.el.moe_blocks.push_back(bi);
+          }
         }
       }
       if (pe.el.moe_blocks.empty())
@@ -513,7 +518,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
         std::shared_ptr<const PagedExpertLayer> def;
         if (sd.blocks[bi].kind == FLYX_BLOCK_MOE) {
-          auto it = sk.expert_layers.find(pd.layer_index);
+          // A layer's MoE, or the MTP's in its layer part, whose experts are an expert layer of their own.
+          const int layer = bi == sk.drafter_expert_block ? sk.drafter_expert_layer : pd.layer_index;
+          auto it = sk.expert_layers.find(layer);
           if (it != sk.expert_layers.end()) def = it->second;
         }
         const PleBlock* existing_ple =
@@ -763,9 +770,12 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       moe.paged_groups.resize(size_t(n_groups));
     }
     st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
+    if (pe.el.physical_layer == sk.drafter_expert_layer) st.drafter_expert_layer = sk.drafter_expert_layer;
     st.expert_layers.push_back(std::move(pe.el));
     fin_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - f0).count();
   }
+
+  alloc_expert_cache(m, st);
 
   // 7. Single join & sync, build optional 1-bit draft head, lock pageable working set, and free skeleton metadata.
   access_pipe.wait_open(access_pipe.pieces.size());
@@ -893,7 +903,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   size_t ws_locked_total = 0;
   if (pageable_total > 0) {
     const size_t rem_pinned_need =
-        rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
+        rt.plan_pinned_peak_bytes() > pinned_total ? (rt.plan_pinned_peak_bytes() - pinned_total) : 0;
     const size_t lock_budget = pageable_ws_lock_budget(pageable_total, sample_process_memory(), rem_pinned_need);
     if (lock_budget > 0) ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     rt.transfer_engine().ensure_wc_ring();

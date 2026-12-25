@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Reply grammars (models/formats/grammar.cpp through core/grammar): which
-// replies a tool_choice or response_format admits, in both call languages and
-// in Gemma 4's (its thought channel, its calls' arguments), spelled with a
-// real byte-level tokenizer.
+// replies a tool_choice or response_format admits, in both call languages, in
+// Gemma 4's (its thought channel, its calls' arguments) and in Mistral's (calls
+// with no end mark, back to back), spelled with a real byte-level tokenizer;
+// and Mistral's marks as the control tokens of a Tekken vocabulary.
 //
-//   grammar_test MODEL.flyx
+//   grammar_test MODEL.flyx TEKKEN_TOK.gguf
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -14,6 +15,8 @@
 #include "core/tokenizer/tokenizer.h"
 #include "models/formats/calls.h"
 #include "models/formats/gemma4.h"
+#include "models/formats/inkling2.h"
+#include "models/formats/mistral.h"
 #include "models/formats/tags.h"
 
 using namespace flyx;
@@ -35,7 +38,7 @@ const TagSyntax kXml{true, read_xml_call, &kXmlCallSyntax};
 const TagSyntax kJson{true, read_json_call, &kJsonCallSyntax};
 
 // Whether the grammar takes the whole reply, token by token, and lets it end there.
-bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std::string& reply) {
+bool admits(Grammar& g, const std::string& tag, const std::vector<int32_t>& reply) {
   std::string err;
   auto m = g.matcher(tag, &err);
   if (!m) {
@@ -44,7 +47,7 @@ bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std:
     return false;
   }
   std::vector<uint32_t> mask(size_t(g.words()));
-  for (int32_t t : tok.encode(reply)) {
+  for (int32_t t : reply) {
     m->allowed(mask.data());  // the mask and accept() agree on every token
     const bool in_mask = (mask[size_t(t) >> 5] >> (t & 31)) & 1u;
     const bool ok = m->accept(t);
@@ -57,15 +60,21 @@ bool admits(Grammar& g, const Tokenizer& tok, const std::string& tag, const std:
   return m->can_end();
 }
 
-void expect(Grammar& g, const Tokenizer& tok, const char* what, const std::string& tag, const std::string& reply,
-            bool want) {
-  if (admits(g, tok, tag, reply) == want) {
+// The reply as its tokens; `shown`, its text.
+void expect(Grammar& g, const char* what, const std::string& tag, const std::vector<int32_t>& reply,
+            const std::string& shown, bool want) {
+  if (admits(g, tag, reply) == want) {
     ++passed;
     return;
   }
   ++failures;
-  std::printf("FAIL %s: %s\n  reply: %s\n  tag: %s\n", what, want ? "rejected" : "admitted", reply.c_str(),
+  std::printf("FAIL %s: %s\n  reply: %s\n  tag: %s\n", what, want ? "rejected" : "admitted", shown.c_str(),
               tag.c_str());
+}
+
+void expect(Grammar& g, const Tokenizer& tok, const char* what, const std::string& tag, const std::string& reply,
+            bool want) {
+  expect(g, what, tag, tok.encode(reply), reply, want);
 }
 
 Rules rules(Rules::Tools t, const std::string& forced = "", bool parallel = true) {
@@ -90,11 +99,20 @@ std::string gemma_call(const std::string& name, const std::string& args) {
   return "<|tool_call>call:" + name + args + "<tool_call|>";
 }
 
+std::string inkling2_call(const std::string& name, const std::string& args) {
+  return "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":\"" + name + "\",\"args\":" + args +
+         "}<|end_message|>";
+}
+
+std::string mistral_call(const std::string& name, const std::string& args) {
+  return "[TOOL_CALLS]" + name + "[ARGS]" + args;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: grammar_test MODEL.flyx\n");
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: grammar_test MODEL.flyx TEKKEN_TOK.gguf\n");
     return 2;
   }
   ModelFile file;
@@ -164,6 +182,8 @@ int main(int argc, char** argv) {
   std::string person = reply_grammar(kXml, {}, json, true);
   expect(g, tok, "json: fits", person, think + R"({"name": "Ada", "age": 36})", true);
   expect(g, tok, "json: a field missing", person, think + R"({"name": "Ada"})", false);
+  expect(g, tok, "json: duplicate key cannot satisfy missing required field", person,
+         think + R"({"name": "Ada", "name": "Ada"})", false);
   expect(g, tok, "json: text", person, think + "Ada, 36", false);
   json.thinking = false;  // thinking off: the answer at once, no block before it
   std::string person_off = reply_grammar(kJson, {}, json, false);
@@ -342,6 +362,347 @@ int main(int argc, char** argv) {
     expect(g, tok, "gemma, json+tools: two calls back to back", both, thought + paris + tokyo, true);
     expect(g, tok, "gemma, json+tools: a newline between calls", both, thought + paris + "\n" + tokyo, false);
     expect(g, tok, "gemma, json+tools: free text", both, thought + "hello", false);
+  }
+
+  // Mistral (NemoChonk): the thought between [THINK] and [/THINK] with nothing after its end, a call
+  // [TOOL_CALLS]NAME[ARGS] and its JSON arguments with no mark after them (the call ends where they close), calls back
+  // to back.  First its marks as text (the tiny model has none of them), then as its vocabulary's control tokens.
+  {
+    const std::string thought = "[THINK]ok[/THINK]";
+    const std::string paris = mistral_call("get_weather", R"({"city": "Paris"})");
+    const std::string tokyo = mistral_call("get_time", R"({"tz": "Asia/Tokyo"})");
+    const std::string answer = R"({"name": "Ada", "age": 36})";
+    std::string required = reply_grammar(kMistralSyntax, kTools, rules(Rules::kRequired), false);
+    expect(g, tok, "mistral, required: a thought, then a call", required, thought + paris, true);
+    expect(g, tok, "mistral, required: a call alone", required, paris, true);
+    expect(g, tok, "mistral, required: arguments without spaces", required,
+           mistral_call("get_weather", R"({"city":"Paris"})"), true);
+    expect(g, tok, "mistral, required: two calls back to back", required, thought + paris + tokyo, true);
+    expect(g, tok, "mistral, required: text only", required, thought + "Hello!", false);
+    expect(g, tok, "mistral, required: an enum value", required,
+           thought + mistral_call("get_weather", R"({"city": "Oslo", "unit": "celsius"})"), true);
+    expect(g, tok, "mistral, required: a value outside the enum", required,
+           thought + mistral_call("get_weather", R"({"city": "Oslo", "unit": "kelvin"})"), false);
+    expect(g, tok, "mistral, required: an unknown tool", required,
+           thought + mistral_call("get_stock", R"({"sym": "X"})"), false);
+    expect(g, tok, "mistral, required: a required parameter missing", required,
+           thought + mistral_call("get_weather", "{}"), false);
+    expect(g, tok, "mistral, required: no [ARGS]", required,
+           thought + "[TOOL_CALLS]get_weather" + R"({"city": "Paris"})", false);
+    expect(g, tok, "mistral, required: arguments not JSON", required,
+           thought + mistral_call("get_weather", "{city: Paris}"), false);
+    expect(g, tok, "mistral, required: a <think> block, not its marks", required, "<think>\nok\n</think>\n\n" + paris,
+           false);
+
+    std::string forced = reply_grammar(kMistralSyntax, kTools, rules(Rules::kForced, "get_time"), false);
+    expect(g, tok, "mistral, forced: the named tool", forced, thought + tokyo, true);
+    expect(g, tok, "mistral, forced: another tool", forced, thought + paris, false);
+    expect(g, tok, "mistral, forced: text first", forced, thought + "Sure. " + tokyo, false);
+
+    std::string single = reply_grammar(kMistralSyntax, kTools, rules(Rules::kRequired, "", false), false);
+    expect(g, tok, "mistral, one call: one", single, thought + paris, true);
+    expect(g, tok, "mistral, one call: two", single, thought + paris + tokyo, false);
+
+    std::string auto_tag = reply_grammar(kMistralSyntax, kTools, rules(Rules::kAuto), false);
+    expect(g, tok, "mistral, auto: text", auto_tag, thought + "Hello!", true);
+    expect(g, tok, "mistral, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
+    expect(g, tok, "mistral, auto: a second thought", auto_tag, thought + "[THINK]again[/THINK]Hi", false);
+    expect(g, tok, "mistral, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
+
+    Rules off = rules(Rules::kRequired);
+    off.thinking = false;
+    std::string no_think = reply_grammar(kMistralSyntax, kTools, off, false);
+    expect(g, tok, "mistral, thinking off: a call alone", no_think, paris, true);
+    expect(g, tok, "mistral, thinking off: a thought, then a call", no_think, thought + paris, false);
+
+    std::string person = reply_grammar(kMistralSyntax, {}, json, false);
+    expect(g, tok, "mistral, json: a thought, then the answer", person, thought + answer, true);
+    expect(g, tok, "mistral, json: the answer alone", person, answer, true);
+    expect(g, tok, "mistral, json: text", person, thought + "Ada, 36", false);
+
+    // A JSON answer with tools (tool_choice auto, parallel calls): the answer, or calls alone and back to back, as
+    // the template writes them.
+    std::string both = reply_grammar(kMistralSyntax, kTools, json, false);
+    expect(g, tok, "mistral, json+tools: a JSON answer", both, thought + answer, true);
+    expect(g, tok, "mistral, json+tools: two calls back to back", both, thought + paris + tokyo, true);
+    expect(g, tok, "mistral, json+tools: a newline between calls", both, thought + paris + "\n" + tokyo, false);
+    expect(g, tok, "mistral, json+tools: free text", both, thought + "hello", false);
+
+    // The marks as control tokens (the Tekken fixture): each taken as its token where the grammar writes it and
+    // nowhere else, its text spelled in ordinary tokens never; a call with no end mark compiles with them too.
+    ModelFile tfile;
+    Tokenizer ttok;
+    if (!tfile.open(argv[2], &err) || !ttok.load(tfile, &err)) {
+      std::fprintf(stderr, "%s: %s\n", argv[2], err.c_str());
+      return 1;
+    }
+    std::vector<int32_t> markers;
+    for (const std::string& mark : mistral_reply_tokens()) {
+      const int32_t id = ttok.added_id(mark);
+      if (!ttok.special(id)) {
+        ++failures;
+        std::printf("FAIL %s is no control token of %s\n", mark.c_str(), argv[2]);
+      }
+      markers.push_back(id);
+    }
+    Grammar tg;
+    tg.init(ttok, ttok.n_tokens() + 64, tfile.eos_ids(), markers);
+    const std::vector<TextSpan> no_spans;  // where special tokens are read: nowhere, every mark spelled out
+    auto expect_marks = [&](const char* what, const std::string& tag, const std::string& reply, bool want) {
+      expect(tg, what, tag, ttok.encode(reply), reply, want);
+      if (want)
+        expect(tg, (std::string(what) + ", its marks spelled out").c_str(), tag, ttok.encode(reply, &no_spans),
+               reply, false);
+    };
+    expect_marks("mistral tokens, required: a thought, then two calls", required, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, required: a call alone", required, paris, true);
+    expect_marks("mistral tokens, required: text only", required, thought + "Hello!", false);
+    expect_marks("mistral tokens, one call: one", single, thought + paris, true);
+    expect_marks("mistral tokens, one call: two", single, thought + paris + tokyo, false);
+    expect_marks("mistral tokens, auto: text, then a call", auto_tag, thought + "Checking." + paris, true);
+    expect_marks("mistral tokens, auto: a call's mark with no call", auto_tag, thought + "[TOOL_CALLS]Hi", false);
+    expect_marks("mistral tokens, json+tools: two calls back to back", both, thought + paris + tokyo, true);
+    expect_marks("mistral tokens, json+tools: a JSON answer", both, thought + answer, true);
+  }
+
+  // Tool arguments in arbitrary property order (any_order: true) across XML (qwen_xml), JSON (hermes), Gemma 4
+  // (gemma), and Inkling-2 (inkling2): top-level reversed optional/required fields, nested objects, arrays of objects,
+  // zero-parameter tools, strict: false, and full constraint enforcement (enum, type, unknown keys, required count).
+  {
+    const std::vector<ojson> rich_tools = {
+        kTools[0],
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "update_card",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "contentType": {"type": "string", "enum": ["text", "html"]},
+                "content": {"type": "string"},
+                "textColor": {"type": "string"},
+                "backgroundColor": {"type": "string"},
+                "count": {"type": "integer"},
+                "color": {
+                  "type": "object",
+                  "properties": {
+                    "textColor": {"type": "string"},
+                    "backgroundColor": {"type": "string"}
+                  },
+                  "additionalProperties": false
+                },
+                "body": {
+                  "type": "object",
+                  "properties": {
+                    "contentType": {"type": "string", "enum": ["text", "html"]},
+                    "content": {"type": "string"}
+                  },
+                  "required": ["content"],
+                  "additionalProperties": false
+                },
+                "members": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "roles": {"type": "array", "items": {"type": "string"}},
+                      "displayName": {"type": "string"}
+                    },
+                    "required": ["displayName"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["content"],
+              "additionalProperties": false
+            }
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "ping",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "freeform",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {"a": {"type": "integer"}},
+              "required": ["a"],
+              "additionalProperties": false
+            }
+          }
+        })")};
+
+    // 1. XML (qwen_xml): auto, required, forced.
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kXml, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), true);
+      expect(g, tok, "xml any_order: optional unit before required city", tag,
+             think + xml_call("get_weather", {{"unit", "celsius"}, {"city", "Oslo"}}), true);
+      expect(g, tok, "xml any_order: reversed order still rejects bad enum", tag,
+             think + xml_call("get_weather", {{"unit", "kelvin"}, {"city", "Oslo"}}), false);
+    }
+    const std::string xml_req = reply_grammar(kXml, rich_tools, rules(Rules::kRequired), true);
+    expect(g, tok, "xml any_order: later field before earlier optional fields", xml_req,
+           think + xml_call("update_card", {{"content", "Hello"},
+                                            {"contentType", "html"},
+                                            {"backgroundColor", "#000"},
+                                            {"textColor", "#fff"}}),
+           true);
+    expect(g, tok, "xml any_order: nested object and array-of-objects reversed", xml_req,
+           think + xml_call("update_card", {{"members", R"([{"displayName": "Ada", "roles": ["owner"]}])"},
+                                            {"body", R"({"content": "hi", "contentType": "html"})"},
+                                            {"color", R"({"backgroundColor": "#111", "textColor": "#eee"})"},
+                                            {"count", "3"},
+                                            {"content", "Main"}}),
+           true);
+    expect(g, tok, "xml any_order: nested bad enum rejected", xml_req,
+           think + xml_call("update_card", {{"body", R"({"content": "hi", "contentType": "markdown"})"},
+                                            {"content", "Main"}}),
+           false);
+    expect(g, tok, "xml any_order: wrong type rejected", xml_req,
+           think + xml_call("update_card", {{"count", "five"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown top-level parameter rejected", xml_req,
+           think + xml_call("update_card", {{"bogus", "x"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown nested property rejected", xml_req,
+           think + xml_call("update_card", {{"color", R"({"borderColor": "#f00"})"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: unknown array item property rejected", xml_req,
+           think + xml_call("update_card", {{"members", R"([{"displayName": "Ada", "extra": 1}])"},
+                                            {"content", "Main"}}),
+           false);
+    expect(g, tok, "xml any_order: empty args when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {}), false);
+    expect(g, tok, "xml any_order: empty nested object when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {{"body", "{}"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: empty array item object when required>=1 rejected", xml_req,
+           think + xml_call("update_card", {{"members", "[{}]"}, {"content", "Main"}}), false);
+    expect(g, tok, "xml any_order: zero-param ping accepted", xml_req, think + xml_call("ping", {}), true);
+    expect(g, tok, "xml any_order: zero-param ping rejects extra parameter", xml_req,
+           think + xml_call("ping", {{"x", "1"}}), false);
+    expect(g, tok, "xml any_order: strict:false accepts free parameters", xml_req,
+           think + xml_call("freeform", {{"z", "any"}, {"a", "not_int"}}), true);
+    expect(g, tok, "xml any_order: strict:false accepts empty parameters", xml_req,
+           think + xml_call("freeform", {}), true);
+
+    // 2. JSON (hermes): auto, required, forced.
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kJson, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), true);
+      expect(g, tok, "hermes any_order: optional unit before required city", tag,
+             think + json_call("get_weather", R"({"unit": "fahrenheit", "city": "Oslo"})"), true);
+      expect(g, tok, "hermes any_order: reversed order still rejects bad enum", tag,
+             think + json_call("get_weather", R"({"unit": "kelvin", "city": "Oslo"})"), false);
+    }
+    const std::string hermes_req = reply_grammar(kJson, rich_tools, rules(Rules::kRequired), true);
+    expect(g, tok, "hermes any_order: later field before earlier optional fields", hermes_req,
+           think + json_call("update_card",
+                             R"({"content": "Hello", "contentType": "text", "backgroundColor": "#000", "textColor": "#fff"})"),
+           true);
+    expect(g, tok, "hermes any_order: nested object and array-of-objects reversed", hermes_req,
+           think + json_call("update_card",
+                             R"({"members": [{"displayName": "Ada", "roles": ["owner"]}], "body": {"content": "hi", "contentType": "html"}, "color": {"backgroundColor": "#111", "textColor": "#eee"}, "count": 3, "content": "Main"})"),
+           true);
+    expect(g, tok, "hermes any_order: top-level bad enum rejected", hermes_req,
+           think + json_call("update_card", R"({"content": "hi", "contentType": "markdown"})"), false);
+    expect(g, tok, "hermes any_order: nested bad enum rejected", hermes_req,
+           think + json_call("update_card", R"({"body": {"content": "hi", "contentType": "markdown"}, "content": "Main"})"),
+           false);
+    expect(g, tok, "hermes any_order: wrong type rejected", hermes_req,
+           think + json_call("update_card", R"({"count": "five", "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown top-level property rejected", hermes_req,
+           think + json_call("update_card", R"({"bogus": "x", "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown nested property rejected", hermes_req,
+           think + json_call("update_card", R"({"color": {"borderColor": "#f00"}, "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: unknown array item property rejected", hermes_req,
+           think + json_call("update_card", R"({"members": [{"displayName": "Ada", "extra": 1}], "content": "Main"})"),
+           false);
+    expect(g, tok, "hermes any_order: empty args when required>=1 rejected", hermes_req,
+           think + json_call("update_card", "{}"), false);
+    expect(g, tok, "hermes any_order: empty nested object when required>=1 rejected", hermes_req,
+           think + json_call("update_card", R"({"body": {}, "content": "Main"})"), false);
+    expect(g, tok, "hermes any_order: zero-param ping accepted", hermes_req, think + json_call("ping", "{}"), true);
+    expect(g, tok, "hermes any_order: zero-param ping rejects extra property", hermes_req,
+           think + json_call("ping", R"({"x": 1})"), false);
+    expect(g, tok, "hermes any_order: strict:false accepts free object", hermes_req,
+           think + json_call("freeform", R"({"z": "any", "a": "not_int"})"), true);
+    expect(g, tok, "hermes any_order: strict:false accepts empty object", hermes_req,
+           think + json_call("freeform", "{}"), true);
+
+    // 3. Gemma 4 (gemma): auto, required, forced.
+    const std::string gthought = "<|channel>thought\nok<channel|>";
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          reply_grammar(kGemma4Syntax, rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""), false);
+      expect(g, tok, "gemma any_order: optional unit before required city", tag,
+             gthought + gemma_call("get_weather", "{unit:<|\"|>celsius<|\"|>,city:<|\"|>Oslo<|\"|>}"), true);
+      expect(g, tok, "gemma any_order: reversed order still rejects bad enum", tag,
+             gthought + gemma_call("get_weather", "{unit:<|\"|>kelvin<|\"|>,city:<|\"|>Oslo<|\"|>}"), false);
+    }
+    const std::string gemma_req = reply_grammar(kGemma4Syntax, rich_tools, rules(Rules::kRequired), false);
+    expect(g, tok, "gemma any_order: later field before earlier optional fields", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{content:<|\"|>Hello<|\"|>,contentType:<|\"|>text<|\"|>,"
+                                 "backgroundColor:<|\"|>#000<|\"|>,textColor:<|\"|>#fff<|\"|>}"),
+           true);
+    expect(g, tok, "gemma any_order: nested object and array-of-objects reversed", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{members:[{displayName:<|\"|>Ada<|\"|>,roles:[<|\"|>owner<|\"|>]}],"
+                                 "body:{content:<|\"|>hi<|\"|>,contentType:<|\"|>html<|\"|>},"
+                                 "color:{backgroundColor:<|\"|>#111<|\"|>,textColor:<|\"|>#eee<|\"|>},"
+                                 "count:3,content:<|\"|>Main<|\"|>}"),
+           true);
+    expect(g, tok, "gemma any_order: nested bad enum rejected", gemma_req,
+           gthought + gemma_call("update_card",
+                                 "{body:{content:<|\"|>hi<|\"|>,contentType:<|\"|>markdown<|\"|>},"
+                                 "content:<|\"|>Main<|\"|>}"),
+           false);
+    expect(g, tok, "gemma any_order: wrong type rejected", gemma_req,
+           gthought + gemma_call("update_card", "{count:<|\"|>five<|\"|>,content:<|\"|>Main<|\"|>}"), false);
+    expect(g, tok, "gemma any_order: unknown top-level property rejected", gemma_req,
+           gthought + gemma_call("update_card", "{bogus:<|\"|>x<|\"|>,content:<|\"|>Main<|\"|>}"), false);
+    expect(g, tok, "gemma any_order: unknown nested property rejected", gemma_req,
+           gthought + gemma_call("update_card", "{color:{borderColor:<|\"|>#f00<|\"|>},content:<|\"|>Main<|\"|>}"),
+           false);
+    expect(g, tok, "gemma any_order: empty args when required>=1 rejected", gemma_req,
+           gthought + gemma_call("update_card", "{}"), false);
+    expect(g, tok, "gemma any_order: zero-param ping accepted", gemma_req, gthought + gemma_call("ping", "{}"), true);
+    expect(g, tok, "gemma any_order: zero-param ping rejects extra property", gemma_req,
+           gthought + gemma_call("ping", "{x:1}"), false);
+    expect(g, tok, "gemma any_order: strict:false accepts free object", gemma_req,
+           gthought + gemma_call("freeform", "{z:<|\"|>any<|\"|>,a:<|\"|>not_int<|\"|>}"), true);
+
+    // 4. Inkling-2 (inkling2_reply_grammar): reversed top-level, nested, and constraints.
+    const std::string ink_think = "<|message_model|><|content_thinking|>ok<|end_message|>";
+    for (const auto choice : {Rules::kAuto, Rules::kRequired, Rules::kForced}) {
+      const std::string tag =
+          inkling2_reply_grammar(rich_tools, rules(choice, choice == Rules::kForced ? "get_weather" : ""));
+      expect(g, tok, "inkling2 any_order: optional unit before required city", tag,
+             ink_think + inkling2_call("get_weather", R"({"unit":"celsius","city":"Oslo"})"), true);
+      expect(g, tok, "inkling2 any_order: reversed order still rejects bad enum", tag,
+             ink_think + inkling2_call("get_weather", R"({"unit":"kelvin","city":"Oslo"})"), false);
+    }
+    const std::string ink_req = inkling2_reply_grammar(rich_tools, rules(Rules::kRequired));
+    expect(g, tok, "inkling2 any_order: nested object and array-of-objects reversed", ink_req,
+           ink_think + inkling2_call(
+                           "update_card",
+                           R"({"members":[{"displayName":"Ada","roles":["owner"]}],"body":{"content":"hi","contentType":"html"},"color":{"backgroundColor":"#111","textColor":"#eee"},"backgroundColor":"#000","textColor":"#fff","count":3,"content":"Main","contentType":"text"})"),
+           true);
+    expect(g, tok, "inkling2 any_order: wrong type rejected", ink_req,
+           ink_think + inkling2_call("update_card", R"({"count":"five","content":"Main"})"), false);
+    expect(g, tok, "inkling2 any_order: unknown property rejected", ink_req,
+           ink_think + inkling2_call("update_card", R"({"bogus":"x","content":"Main"})"), false);
+    expect(g, tok, "inkling2 any_order: empty args when required>=1 rejected", ink_req,
+           ink_think + inkling2_call("update_card", "{}"), false);
+    expect(g, tok, "inkling2 any_order: zero-param ping accepted", ink_req, ink_think + inkling2_call("ping", "{}"),
+           true);
+    expect(g, tok, "inkling2 any_order: strict:false accepts free object", ink_req,
+           ink_think + inkling2_call("freeform", R"({"z":"any","a":"not_int"})"), true);
   }
 
   // Nothing to hold the reply to.

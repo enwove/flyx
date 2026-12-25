@@ -35,7 +35,7 @@ void test_gemm() {
     std::string tag = std::to_string(s.rows) + "x" + std::to_string(s.N) + "x" + std::to_string(s.K);
     gemm_rows(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, 0);
     expect("rows path " + tag, down(dy, want.size()), want, 2e-5);
-    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
     gemm_rows(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, 0);
     expect("rows path accumulate " + tag, down(dy, want.size()), want_acc, 2e-5);
     gemm_mma(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, 0);
@@ -43,12 +43,12 @@ void test_gemm() {
     if (s.K % 32 == 0) {
       gemm_tc(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, TL);
       expect("pipelined tensor-core path (bf16 inputs) " + tag, down(dy, want.size()), want16, 2e-5);
-      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
       gemm_tc(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL);
       const Vec acc0 = down(dy, want.size());
       expect("pipelined accumulate " + tag, acc0, want16_acc, 2e-5);
       for (int c = 1; c < kTcConfigs; ++c) {
-        CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
         gemm_tc(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL, c);
         expect("pipelined configuration " + std::to_string(c) + ": same bits " + tag, down(dy, want.size()), acc0, 0);
       }
@@ -56,7 +56,7 @@ void test_gemm() {
     if (s.rows <= 16 && s.K % 32 == 0) {
       gemm_skinny(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, TL);
       expect("skinny tensor-core path " + tag, down(dy, want.size()), want, 2e-5);
-      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
       gemm_skinny(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL);
       expect("skinny accumulate " + tag, down(dy, want.size()), want_acc, 2e-5);
     }
@@ -173,7 +173,7 @@ namespace {
 std::vector<uint32_t> bits_of(const float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint32_t> b(n);
-  CK(cudaMemcpy(b.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return b;
 }
 // The largest |a - b| of two runs' outputs as float32 (0 where every bit agrees).
@@ -243,8 +243,8 @@ void test_gemm_fp4_tma() {
     for (auto& v : rsv) v = double(float(0.01 + 0.01 * double(rng() % 1000) / 1000.0));
     const Vec x = randv(size_t(16) * s.K), y0 = randv(size_t(16) * s.N);
     uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
-    CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
     float *drs = up(rsv), *dx = up(x), *dy0 = up(y0), *dy = dev<float>(size_t(16) * s.N), *d1 = dev<float>(s.N);
     bf16* dxh = up_bf16(x);  // the rows as gemm_fp4_skinny_cfg splits them (bf16 of their float32 values)
     // The columns checked against float64: the first, the last tile's and some between.
@@ -265,7 +265,7 @@ void test_gemm_fp4_tma() {
     Vec w = ops::dequant_nvfp4(&tq, &ts, &t2), dot(size_t(16) * nc);
     flyx_tensor_view dense{"w", FLYX_DT_F64, 2, {nc, s.K}, w.data(), w.size() * sizeof(double)};
     ops::linear_a16(x.data(), 16, s.K, &dense, nc, dot.data());  // bf16 inputs, as every NVFP4 path takes them
-    auto reset = [&](int rows) { CK(cudaMemcpy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
+    auto reset = [&](int rows) { CK(cuda_copy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
     const std::string tag = std::to_string(s.N) + "x" + std::to_string(s.K);
     // A TMA configuration: a candidate's (cfg its index), or a candidate's in the other schedule where no candidate
     // has that (cfg -1: straight on the kernel alone).
@@ -457,8 +457,8 @@ void test_gemm_fp4_wa() {
     for (auto& v : rsv) v = double(float(0.01 + 0.01 * double(rng() % 1000) / 1000.0));
     const Vec x = randv(size_t(8) * s.K), y0 = randv(size_t(8) * s.N);
     uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
-    CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
     float *drs = up(rsv), *dx = up(x), *dy0 = up(y0), *dy = dev<float>(size_t(8) * s.N), *d1 = dev<float>(s.N);
     // The columns checked against float64: the first, the last tile's and some between (every one of a narrow N).
     std::vector<int> cols;
@@ -478,7 +478,7 @@ void test_gemm_fp4_wa() {
     Vec w = ops::dequant_nvfp4(&tq, &ts, &t2), dot(size_t(8) * nc);
     flyx_tensor_view dense{"w", FLYX_DT_F64, 2, {nc, s.K}, w.data(), w.size() * sizeof(double)};
     ops::linear_a16(x.data(), 8, s.K, &dense, nc, dot.data());  // bf16 inputs, as every NVFP4 path takes them
-    auto reset = [&](int rows) { CK(cudaMemcpy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
+    auto reset = [&](int rows) { CK(cuda_copy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
     const std::string tag = std::to_string(s.N) + "x" + std::to_string(s.K);
     long checked = 0, wrong = 0, taken = 0, alone = 0, alone_wrong = 0;
     double err = 0, diff = 0;
@@ -588,7 +588,7 @@ void test_gemm_fp4_glu() {
   auto bits16 = [](const bf16* p, size_t n) {
     CK(cudaDeviceSynchronize());
     std::vector<uint16_t> b(n);
-    CK(cudaMemcpy(b.data(), p, n * 2, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(b.data(), p, n * 2, cudaMemcpyDeviceToHost));
     return b;
   };
   bool built = false;  // a configuration compiled in this build for some row count
@@ -613,13 +613,13 @@ void test_gemm_fp4_glu() {
     std::vector<uint16_t> xb(x.size());  // the rows' high parts, as split_rows leaves them
     for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf16(x[i]);
     uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
-    CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+    CK(cuda_copy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
     float *drs = up(rsv), *dx = up(x), *dgu = dev<float>(size_t(16) * N);
     bf16 *dout = dev<bf16>(size_t(16) * I), *d1 = dev<bf16>(I);
     auto stage = [&](int rows) {
-      CK(cudaMemcpy(sc.plane(0, rows, K, "test_gemm_fp4_glu"), xb.data(), size_t(rows) * K * 2,
-                    cudaMemcpyHostToDevice));
+      CK(cuda_copy(sc.plane(0, rows, K, "test_gemm_fp4_glu"), xb.data(), size_t(rows) * K * 2,
+                   cudaMemcpyHostToDevice));
     };
     // The outputs checked against float64: the first, the last and some between; their gate and up rows.
     std::vector<int> outs;
@@ -732,8 +732,8 @@ void test_gemm_fp4_glu() {
       Vec rsd(H);
       for (auto& v : rsd) v = double(float(0.01 + 0.01 * double(rng() % 1000) / 1000.0));
       uint8_t *dqd = dev<uint8_t>(qd.size()), *dsd = dev<uint8_t>(sd.size());
-      CK(cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dsd, sd.data(), sd.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dsd, sd.data(), sd.size(), cudaMemcpyHostToDevice));
       float *drsd = up(rsd), *dz1 = dev<float>(size_t(16) * H), *dz2 = dev<float>(size_t(16) * H);
       for (int rows : {1, 8, 16}) {
         gemm_fp4(dx, K, dq, ds, drs, N, K, dgu, N, rows, false, on);
@@ -826,8 +826,8 @@ void test_gemm_round() {
     Vec rsv(s.N);
     for (auto& v : rsv) v = 0.01 + 0.01 * double(rng() % 1000) / 1000.0;
     uint8_t *dq = dev<uint8_t>(Qh.size()), *ds = dev<uint8_t>(Sh.size());
-    CK(cudaMemcpy(dq, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(ds, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dq, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(ds, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
     float* drs = up(rsv);
     static KernelOptions row_opts;
     row_opts.row_gemms = true;
@@ -836,8 +836,8 @@ void test_gemm_round() {
     LRR.round_rows = true;
     LRR.opt = &row_opts;
     auto set_y = [&](int rows) {
-      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.begin() + size_t(rows) * s.N).data(),
-                    size_t(rows) * s.N * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.begin() + size_t(rows) * s.N).data(),
+                   size_t(rows) * s.N * 4, cudaMemcpyHostToDevice));
     };
     // run(rows, accumulate) of the path into dy; one(r, accumulate) of row r alone into d1 (y0's row r first).
     auto same_as_one = [&](const char* what, int rows, auto run, auto one) {
@@ -847,8 +847,8 @@ void test_gemm_round() {
         run(rows, acc);
         const Vec all = down(dy, size_t(rows) * s.N);
         for (int r = 0; r < rows; ++r) {
-          CK(cudaMemcpy(d1, std::vector<float>(y0.begin() + size_t(r) * s.N, y0.begin() + size_t(r + 1) * s.N).data(),
-                        size_t(s.N) * 4, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d1, std::vector<float>(y0.begin() + size_t(r) * s.N, y0.begin() + size_t(r + 1) * s.N).data(),
+                       size_t(s.N) * 4, cudaMemcpyHostToDevice));
           one(r, acc);
           const Vec a = down(d1, s.N);
           same &= std::equal(a.begin(), a.end(), all.begin() + size_t(r) * s.N);
@@ -926,7 +926,7 @@ void test_gemm_glu(int M, int I, int K) {
   Vec x = randv(size_t(M) * K);
   std::vector<uint16_t> xb(x.size());
   for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf16(x[i]);
-  auto stage = [&] { CK(cudaMemcpy(sc.abuf, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice)); };
+  auto stage = [&] { CK(cuda_copy(sc.abuf, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice)); };
   bf16* dw = up_bf16(randv(size_t(N) * K, 0.1));
   bf16* dw2 = up_bf16(randv(size_t(H) * I, 0.1));  // the next GEMM: [H, I]
   std::vector<uint8_t> Qh(size_t(N) * K / 2), Sh(size_t(N) * K / 16);
@@ -935,8 +935,8 @@ void test_gemm_glu(int M, int I, int K) {
   Vec rsv(N);
   for (auto& v : rsv) v = 0.01 + 0.01 * double(rng() % 1000) / 1000.0;
   uint8_t *dq = dev<uint8_t>(Qh.size()), *ds = dev<uint8_t>(Sh.size());
-  CK(cudaMemcpy(dq, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(ds, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dq, Qh.data(), Qh.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(ds, Sh.data(), Sh.size(), cudaMemcpyHostToDevice));
   float* drs = up(rsv);
   float *dy = dev<float>(size_t(M) * N), *dz1 = dev<float>(size_t(M) * H), *dz2 = dev<float>(size_t(M) * H);
   const size_t n = size_t(M) * I;
@@ -976,7 +976,7 @@ void test_gemm_glu(int M, int I, int K) {
     L4.scratch = &s4;
     std::vector<float> xf(x.size());
     for (size_t i = 0; i < x.size(); ++i) xf[i] = float(x[i]);
-    CK(cudaMemcpy(s4.af32, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(s4.af32, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
     quantize_rows_nvfp4(s4.af32, K, M, K, s4.q4, s4.q4_scale, s4.q4_inv, 0);
     gemm_w4a4(s4.q4, s4.q4_scale, s4.q4_inv, dq, ds, drs, N, K, dy, N, M, false, 0);
     swiglu_split(dy, N, I, M, TL);  // into TL's abuf
@@ -1006,15 +1006,15 @@ void test_gemm_glu(int M, int I, int K) {
       Vec rsd(H);
       for (auto& v : rsd) v = 0.01 + 0.01 * double(rng() % 1000) / 1000.0;
       uint8_t *dqd = dev<uint8_t>(Qd.size()), *dsd = dev<uint8_t>(Sd.size());
-      CK(cudaMemcpy(dqd, Qd.data(), Qd.size(), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dsd, Sd.data(), Sd.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dqd, Qd.data(), Qd.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dsd, Sd.data(), Sd.size(), cudaMemcpyHostToDevice));
       float* drsd = up(rsd);
       gemm_glu_staged(dw, nullptr, nullptr, nullptr, I, K, M, L4);
       gemm_on_glu(nullptr, dqd, dsd, drsd, H, I, dz1, H, M, false, L4);
       const Vec glu = down_bf16(s4.glu, n);
       const std::vector<float> glu32(glu.begin(), glu.end());
       float* dg = dev<float>(glu32.size());
-      CK(cudaMemcpy(dg, glu32.data(), glu32.size() * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dg, glu32.data(), glu32.size() * 4, cudaMemcpyHostToDevice));
       gemm_fp4_tc(dg, I, dqd, dsd, drsd, H, I, dz2, H, M, false, L4);
       expect("bf16 gate|up weights, W4A4 down weights: the generic path's bits", down(dz1, size_t(M) * H),
              down(dz2, size_t(M) * H), 0);

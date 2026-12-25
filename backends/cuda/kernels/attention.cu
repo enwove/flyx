@@ -946,16 +946,16 @@ __global__ void k_kv_window(KvRef src, KvRef dst, int nkv, size_t row16, int win
 }  // namespace
 
 namespace {
-__global__ void k_params_at(const DevParams* P, DevParams* P_out, int pos_add) {
+__global__ void k_params_at(const DevParams* P, DevParams* P_out, int pos_add, int pos_sel, bool skip_if_noop) {
   pdl_trigger();
   DevParams p = *P;
-  p.position += pos_add;
+  p.position = skip_if_noop && P->noop ? INT_MIN / 2 : (pos_sel == kPosStart ? P->start : P->position) + pos_add;
   *P_out = p;
 }
 }  // namespace
 
-void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t st) {
-  k_params_at<<<1, 1, 0, st>>>(P, P_out, pos_add);
+void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t st, int pos_sel, bool skip_if_noop) {
+  k_params_at<<<1, 1, 0, st>>>(P, P_out, pos_add, pos_sel, skip_if_noop);
 }
 
 void kv_window(const KvRef& src, const KvRef& dst, int nkv, int hd, int window, const DevParams* P, DevParams* P_out,

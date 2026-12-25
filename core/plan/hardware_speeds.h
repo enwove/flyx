@@ -254,6 +254,15 @@ class HardwareSpeeds final {
   // rates: calibration never changes them.  Empty (no hook, nothing bound yet, cpu_ref) or 0 at a layer: neither a
   // forced nor an automatic choice puts that layer's cold experts on the CPU.
   std::vector<uint32_t> cold_layer_caps;
+  // The rate of a prompt pass's expert GEMM reading cold experts in place (flyx_plan_facts::pass_read_measured), where
+  // the layer's passes do not copy them to the device (no FLYX_COLD_CAP_PASS_GATHER); 0: unmeasured, and such reads
+  // are priced at mapped_read_bytes_per_ms as the copies of a pass that does.
+  double pass_host_read_bytes_per_ms = 0.0;
+  // The rate step `st` reads the expert groups it leaves in host memory in place, where it is not the mapped one: a
+  // layer step of more than FLYX_MAX_ROWS rows whose layer reads them inside its expert GEMM (its cold_layer_caps
+  // known, FLYX_COLD_CAP_PASS_GATHER not among them) reads them at pass_host_read_bytes_per_ms, when that is measured
+  // and below mapped_read_bytes_per_ms.  0: at mapped_read_bytes_per_ms, as every other in-place read.
+  double pass_expert_read_bytes_per_ms(const interfaces::ResourceStep& st) const;
   // A forced choice (the user's) may hand `physical_layer`'s cold experts to the CPU: the CPU can run them there.
   bool cold_cpu_executable(int physical_layer) const;
   // An automatic choice may: the CPU runs them as whole pairs (what cpu_overlap_ms prices), the layer's CPU arithmetic
@@ -433,10 +442,17 @@ using StepWorkEstimateFn = std::function<StepWorkEstimate(int step_index, int ro
 // Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds.
 // Besides step_compute_ms it keeps each step's roofline terms and, where the step's estimate states use_read_bytes,
 // each object's in-place credit (PrefillStepSpeeds::step_parts / hbm_credits), so price_walk_pass can price a
-// candidate's Keep::host_read objects on the link without also reading them from device memory.  Fails on a stated
+// candidate's Keep::host_read objects on the link without also reading them from device memory, and each step's
+// pass_expert_read_bytes_per_ms, the rate its expert groups read in place run at.  Fails on a stated
 // use_read_bytes that does not match the step's uses, credits an activation or other kind, or exceeds its total.
 bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifest, const HardwareSpeeds& speeds,
                                      const StepWorkEstimateFn& work_fn, PrefillStepSpeeds* out,
                                      std::string* err = nullptr);
+
+// The bytes a read at mapped_read_bytes_per_ms moves in the time `walk`'s in-place reads of `manifest` take, each
+// step's expert groups at its pass_expert_read_bytes_per_ms: the reads a prompt pass's speed sample fits that rate
+// from.
+double mapped_equivalent_host_read_bytes(const interfaces::ResourceManifest& manifest, const WalkResult& walk,
+                                         const HardwareSpeeds& speeds);
 
 }  // namespace flyx::plan

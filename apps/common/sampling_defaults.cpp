@@ -215,10 +215,10 @@ std::string SamplingDefaults::log_text() const {
   return describe().dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
-SamplingDefaults sampling_defaults(const json& header, const ChatSamplingOptions& cli, bool adapted) {
+SamplingDefaults sampling_defaults(const json& header, const ChatSamplingOptions& cli) {
   SamplingDefaults out;
   auto file = read_model_sampling(header);
-  if (!adapted) out.profile_model = profile_model(header);
+  out.profile_model = profile_model(header);
   out.thinking_profile = cli.thinking_profile;
   out.warnings = std::move(file.warnings);
   auto resolve = [&](SamplingMode mode, const SamplingFields& recommendation, bool images = false) {

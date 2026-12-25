@@ -1,0 +1,231 @@
+            dims.pop()
+        raw = reader.data[t.data_offset:t.data_offset + t.n_bytes]
+        tensors[t.name] = (decode(raw, int(t.tensor_type), int(t.n_elements)).reshape(dims[::-1]), int(t.tensor_type))
+    return kv, tensors
+
+
+@dataclass(frozen=True)
+class Config:
+    n_embd: int
+    n_vocab: int
+    n_layer: int                       # trunk blocks (the MTP block, if any, is block n_layer)
+    head_count_kv: tuple[int, ...]     # every block's, the MTP's last: 0 GDP, 1 attention
+    ffn_length: tuple[int, ...]        # dense FFN width (0: none)
+    expert_ffn_length: tuple[int, ...]  # expert width (0: no MoE)
+    n_head: int                        # attention query heads
+    head_dim: int                      # attention head dim (K and V)
+    n_expert: int
+    n_expert_used: int
+    expert_weights_scale: float
+    expert_weights_norm: bool
+    latent: int
+    idx_heads: int
+    idx_dim: int
+    idx_top_k: int
+    eps_rms: float
+    eps_ln: float
+    conv_kernel: int
+    ssm_heads: int
+    ssm_dk: int
+    ssm_dv: int
+    bias_on_logits: bool
+    decay_min: float                   # a floor on the GDP log-decay where below 0 (0: none, llama.cpp's rule)
+    n_stream: int
+    n_nextn: int                       # MTP blocks the file describes (0 or 1)
+
+    @property
+    def conv_channels(self) -> int:
+        return self.ssm_heads * (self.ssm_dk + UPDATES * (self.ssm_dk + self.ssm_dv))
+
+    def attention(self, b: int) -> bool:
+        return self.head_count_kv[b] > 0
+
+    def moe(self, b: int) -> bool:
+        return self.expert_ffn_length[b] > 0
+
+    def dense(self, b: int) -> bool:
+        return self.ffn_length[b] > 0
+
+    def kind(self, b: int) -> str:
+        """Block b as the layer pattern writes it: M- M *E ME (and the other mixer and FFN pairs)."""
+        return ("*" if self.attention(b) else "M") + ("E" if self.moe(b) else "-" if self.dense(b) else "")
+
+
+def config_from_kv(kv: dict, tensors: dict | None = None) -> Config:
+    """The model's description from its GGUF keys (llama.cpp's names); refuses what NemoChonk is not."""
+    if kv.get("general.architecture") != ARCH:
+        raise ValueError(f"not a {ARCH} file: general.architecture {kv.get('general.architecture')!r}")
+    missing = object()
+
+    def get(key, default=missing):
+        value = kv.get(f"{ARCH}.{key}", default)
+        if value is missing:
+            raise ValueError(f"{ARCH}.{key} missing")
+        return value
+
+    n_block = int(get("block_count"))
+    n_nextn = int(get("nextn_predict_layers", 0))
+
+    def per_block(key):
+        value = get(key)
+        values = [int(v) for v in value] if isinstance(value, list) else [int(value)] * n_block
+        if len(values) != n_block:
+            raise ValueError(f"{ARCH}.{key}: {len(values)} entries for {n_block} blocks")
+        return tuple(values)
+
+    bias_space = get("router_bias_space")
+    if bias_space not in ("score", "logit"):
+        raise ValueError(f"router bias space {bias_space!r}")
+    heads, inner = int(get("ssm.group_count")), int(get("ssm.inner_size"))
+    if heads <= 0 or int(get("ssm.time_step_rank")) != heads or inner % heads:
+        raise ValueError("GDP heads: ssm.time_step_rank must equal ssm.group_count and divide ssm.inner_size")
+    if int(get("expert_gating_func")) != 2 or int(get("expert_shared_count")) != 1:
+        raise ValueError("NemoChonk routes by sigmoid with one shared expert")
+    if int(get("attention.key_length")) != int(get("attention.value_length")):
+        raise ValueError("attention key and value heads differ in size")
+    n_vocab = int(kv.get(f"{ARCH}.vocab_size", 0))
+    if tensors is not None and "token_embd.weight" in tensors:
+        n_vocab = tensors["token_embd.weight"][0].shape[0]
+    cfg = Config(
+        n_embd=int(get("embedding_length")), n_vocab=n_vocab, n_layer=n_block - n_nextn,
+        head_count_kv=per_block("attention.head_count_kv"), ffn_length=per_block("feed_forward_length"),
+        expert_ffn_length=per_block("expert_feed_forward_length"), n_head=int(get("attention.head_count")),
+        head_dim=int(get("attention.key_length")), n_expert=int(get("expert_count")),
+        n_expert_used=int(get("expert_used_count")), expert_weights_scale=float(get("expert_weights_scale")),
+        expert_weights_norm=bool(get("expert_weights_norm")), latent=int(get("moe_latent_size")),
+        idx_heads=int(get("attention.indexer.head_count")), idx_dim=int(get("attention.indexer.key_length")),
+        idx_top_k=int(get("attention.indexer.top_k")), eps_rms=float(get("attention.layer_norm_rms_epsilon")),
+        eps_ln=float(get("attention.layer_norm_epsilon")), conv_kernel=int(get("ssm.conv_kernel")),
+        ssm_heads=heads, ssm_dk=int(get("ssm.state_size")), ssm_dv=inner // heads,
+        bias_on_logits=bias_space == "logit", decay_min=float(get("ssm.decay_min", 0.0)),
+        n_stream=int(get("hyper_connection.count")), n_nextn=n_nextn)
+    if n_nextn not in (0, 1) or cfg.n_layer <= 0:
+        raise ValueError(f"{n_block} blocks with {n_nextn} MTP blocks")
+    for b in range(n_block):
+        if cfg.head_count_kv[b] not in (0, 1):
+            raise ValueError(f"block {b}: {cfg.head_count_kv[b]} K/V heads (NemoChonk: 0 GDP, 1 attention)")
+        if cfg.dense(b) and cfg.moe(b):
+            raise ValueError(f"block {b}: a dense FFN and experts")
+        if cfg.moe(b) and cfg.expert_ffn_length[b] != cfg.expert_ffn_length[next(i for i in range(n_block)
+                                                                                   if cfg.moe(i))]:
+            raise ValueError("experts of different widths")
+    if n_nextn and (not cfg.attention(cfg.n_layer) or not cfg.moe(cfg.n_layer) or cfg.dense(cfg.n_layer)):
+        raise ValueError("the MTP block must be attention and experts")
+    if not 0 < cfg.n_expert_used <= cfg.n_expert or cfg.idx_top_k <= 0 or cfg.n_stream <= 0:
+        raise ValueError("expert, indexer or stream counts")
+    return cfg
+
+
+def weight_shapes(cfg: Config, *, trunk: bool = True, mtp: bool = True,
+                  mtp_shortcut: bool = True) -> dict[str, tuple[int, ...]]:
+    """Every tensor a model (trunk) and its MTP block hold: name -> row-major shape (the GGUF dims reversed).
+    mtp_shortcut: the MTP block has its own `ffn_pre_exp_norm` (Nano's)."""
+    D, V, S = cfg.n_embd, cfg.n_vocab, cfg.n_stream
+    H, DK, DV = cfg.ssm_heads, cfg.ssm_dk, cfg.ssm_dv
+    shapes = {}
+    if trunk:
+        shapes.update({"token_embd.weight": (V, D), "output.weight": (V, D), "output_norm.weight": (D,),
+                       "hc_head_read.weight": (S,)})
+    blocks = list(range(cfg.n_layer)) if trunk else []
+    if mtp and cfg.n_nextn:
+        blocks.append(cfg.n_layer)
+    for b in blocks:
+        draft, p = b >= cfg.n_layer, f"blk.{b}."
+        shapes[p + "attn_norm.weight"] = (D,)
+        if draft:
+            shapes.update({p + "nextn.eh_proj.weight": (D, 2 * D), p + "nextn.enorm.weight": (D,),
+                           p + "nextn.hnorm.weight": (D,), p + "nextn.shared_head_norm.weight": (D,)})
+        else:
+            shapes.update({p + "hc_attn_read.weight": (S,), p + "hc_attn_write.weight": (S,),
+                           p + "hc_attn_mix.weight": (S, S)})
+        if cfg.attention(b):
+            HQ, DH, HI, DI = cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_dim
+            shapes.update({p + "attn_q.weight": (HQ * DH, D), p + "attn_k.weight": (DH, D),
+                           p + "attn_v.weight": (DH, D), p + "attn_output.weight": (D, HQ * DH),
+                           p + "indexer.q_norm.weight": (D,), p + "indexer.q_norm.bias": (D,),
+                           p + "indexer.attn_q_b.weight": (HI * DI, D), p + "indexer.attn_k.weight": (DI, D),
+                           p + "indexer.k_norm.weight": (DI,), p + "indexer.k_norm.bias": (DI,),
+                           p + "indexer.proj.weight": (HI, D)})
+        else:
+            shapes.update({p + "attn_q.weight": (H * DK, D), p + "attn_k.weight": (UPDATES * H * DK, D),
+                           p + "attn_v.weight": (UPDATES * H * DV, D), p + "attn_gate.weight": (H * DV, D),
+                           p + "attn_output.weight": (D, H * DV), p + "ssm_alpha.weight": (H, D),
+                           p + "ssm_beta.weight": (UPDATES * H, D),
+                           p + "ssm_conv1d.weight": (cfg.conv_channels, cfg.conv_kernel), p + "ssm_a.weight": (H,),
+                           p + "ssm_dt.bias": (H,), p + "ssm_norm.weight": (H * DV,)})
+        if not (cfg.dense(b) or cfg.moe(b)):
+            continue
+        shapes[p + "ffn_norm.weight"] = (D,)
+        if not draft:
+            shapes.update({p + "hc_ffn_read.weight": (S,), p + "hc_ffn_write.weight": (S,),
+                           p + "hc_ffn_mix.weight": (S, S)})
+        if cfg.dense(b):
+            shapes.update({p + "ffn_up.weight": (cfg.ffn_length[b], D), p + "ffn_down.weight": (D, cfg.ffn_length[b])})
+            continue
+        E, L, F = cfg.n_expert, cfg.latent, cfg.expert_ffn_length[b]
+        if not draft:
+            shapes[p + "hc_moe_read.weight"] = (S,)
+        if not draft or mtp_shortcut:
+            shapes[p + "ffn_pre_exp_norm.weight"] = (D,)
+        shapes.update({p + "ffn_gate_inp.weight": (E, D), p + "exp_probs_b.bias": (E,),
+                       p + "ffn_latent_down.weight": (L, D), p + "ffn_up_exps.weight": (E, F, L),
+                       p + "ffn_down_exps.weight": (E, L, F), p + "ffn_routed_norm.weight": (L,),
+                       p + "ffn_latent_up.weight": (D, L), p + "ffn_up_shexp.weight": (F, D),
+                       p + "ffn_down_shexp.weight": (D, F)})
+    return shapes
+
+
+def _rms_norm(x, w, eps):
+    return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * w
+
+
+def _layer_norm(x, w, b, eps):
+    centred = x - np.mean(x, axis=-1, keepdims=True)
+    return centred / np.sqrt(np.mean(centred * centred, axis=-1, keepdims=True) + eps) * w + b
+
+
+def _l2_norm(x):
+    return x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + L2_EPS)
+
+
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def _silu(x):
+    return x * _sigmoid(x)
+
+
+def _softplus(x):
+    return np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0))))
+
+
+def act(s):
+    """The squared ReLU of every FFN here, its input clamped by a tanh: (16 tanh(max(s, 0) / 16))^2."""
+    return np.square(ACT_CLAMP * np.tanh(np.maximum(s, 0.0) / ACT_CLAMP))
+
+
+class State:
+    """One sequence: how many positions it holds, each GDP block's conv window (its last conv_kernel - 1 raw inputs)
+    and state [heads, dv, dk], each attention block's K, V and index keys (a row a position).  The MTP's state is
+    one of these with its block's caches alone."""
+
+    def __init__(self):
+        self.n = 0
+        self.conv: dict[int, np.ndarray] = {}
+        self.ssm: dict[int, np.ndarray] = {}
+        self.cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def clone(self) -> State:
+        other = State()
+        other.n = self.n
+        other.conv = {b: a.copy() for b, a in self.conv.items()}
+        other.ssm = {b: a.copy() for b, a in self.ssm.items()}
+        other.cache = {b: tuple(a.copy() for a in kv) for b, kv in self.cache.items()}
+        return other
+
+    def truncate(self, n: int) -> None:
+        """Keep the first n positions (attention caches alone: a recurrent state cannot go back)."""
+        if self.conv or self.ssm:
+            raise ValueError("a GDP state cannot be rewound")
+        self.n = n

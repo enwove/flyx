@@ -465,9 +465,19 @@ class WeightBlock {
   uint64_t valid_bytes(const ManifestRequest&, const StepContext&) const { return bytes; }
 
   // Expected bytes read when this weight object stays in host memory and is read in place over PCIe (host_read).
+  // A prompt pass's experts are read once a slice of its MoE rows (op_sizing::moe_prefill_slices): each slice's
+  // GEMMs read, or copy to the device, the experts that slice routes to.
   uint64_t read_in_place_bytes(const StepContext& step) const {
     if (kind == ObjectKind::expert_group && n_experts > 0 && top_k > 0) {
-      const double share = op_sizing::expected_expert_touch_share(step.rows, top_k, n_experts);
+      const bool prefill = step.phase == ManifestPhase::prefill;
+      const int slices = op_sizing::moe_prefill_slices(step.rows, prefill, dtype == FLYX_DT_GGML_MXFP4);
+      double share = 0.0;
+      for (int k = 0; k < slices; ++k) {
+        const int rows = slices > 1 ? std::min(op_sizing::kMoePrefillSliceRows,
+                                               step.rows - k * op_sizing::kMoePrefillSliceRows)
+                                    : step.rows;
+        share += op_sizing::expected_expert_touch_share(rows, top_k, n_experts);
+      }
       return uint64_t(std::ceil(double(bytes) * share));
     }
     if (kind == ObjectKind::embed_weights && vocab_rows > 0) {

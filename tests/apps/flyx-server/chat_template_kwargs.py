@@ -199,3 +199,81 @@ def check_template_kwargs(exe, model, root):
         assert status == 200 and math.isclose(body["temperature"], 0.7, rel_tol=1e-6), body
 
     serve(exe, root, env, [model], check_routes, options=["--name", "test model", "--sampling-profile", "thinking_coding", "--top-k", "0", *flags])
+    check_lora_sampling_defaults(exe, original, root / "lora_inherit")
+
+
+def check_lora_sampling_defaults(exe, original, root):
+    """Attaching a runtime PEFT LoRA adapter keeps the base checkpoint's publisher sampling defaults."""
+    root.mkdir()
+    peft_qwen35 = Path(original).parent / "peft_qwen35"
+    assert peft_qwen35.is_dir(), peft_qwen35
+    qwen35_4b = root / "qwen35_4b.flyx"
+    with Reader(original) as reader:
+        assert reader.header["arch"] == "qwen35", reader.header.get("arch")
+        writer = Writer()
+        meta = {k: v for k, v in reader.header.items() if k not in ("lora", "recommended", "tensors", "blobs")}
+        meta["source"] = {"repo": "Qwen/Qwen3.5-4B"}
+        writer.meta = meta
+        for name, rec in reader.header["tensors"].items():
+            writer.add_tensor(name, rec["dtype"], rec["shape"], bytes(reader.raw(rec)))
+        for name in reader.header["blobs"]:
+            writer.add_blob(name, reader.blob(name))
+        writer.write(qwen35_4b)
+
+    def check_profile(sd):
+        assert sd["profile_model"] == "Qwen/Qwen3.5-4B", sd
+        assert sd["thinking"]["temperature"] == {"value": 1.0, "origin": "model_profile"}, sd
+        assert sd["thinking"]["presence_penalty"] == {"value": 1.5, "origin": "model_profile"}, sd
+        assert sd["warnings"] == [], sd
+
+    env = server_env(root, exe)
+
+    def chat_defaults(*extra):
+        r = subprocess.run([exe, "chat", qwen35_4b, "--backend", "cpu_ref", "-n", "1", *extra],
+                           input="\n", capture_output=True, encoding="utf-8", errors="replace",
+                           env=env, check=True, timeout=30)
+        line = next(l for l in r.stderr.splitlines() if l.startswith("sampling_defaults "))
+        return json.loads(line.split(" ", 1)[1])
+
+    chat_plain = chat_defaults()
+    chat_lora = chat_defaults("--lora", str(peft_qwen35))
+    assert chat_lora == chat_plain, (chat_plain, chat_lora)
+    check_profile(chat_lora)
+
+    def check_server(url):
+        client = Client(url, None)
+        status, load_state = client.get("/v1/load")
+        assert status == 200 and load_state["loaded"]["lora"] == str(peft_qwen35), (status, load_state)
+        status, tm = client.get("/v1/telemetry")
+        assert status == 200, (status, tm)
+        startup_lora = tm["sampling_defaults"]
+        check_profile(startup_lora)
+        assert startup_lora == chat_plain, (startup_lora, chat_plain)
+        status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1,
+                                                      "chat_template_kwargs": {"enable_thinking": True}})
+        assert status == 200 and body["temperature"] == 1.0, (status, body)
+
+        st = client.load(str(qwen35_4b), name="qwen35-plain", ctx=128)
+        assert st["state"] == "ready" and st["loaded"]["lora"] is None, st
+        status, tm = client.get("/v1/telemetry")
+        assert status == 200, (status, tm)
+        loaded_plain = tm["sampling_defaults"]
+        check_profile(loaded_plain)
+        assert loaded_plain == startup_lora, (loaded_plain, startup_lora)
+        status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1,
+                                                      "chat_template_kwargs": {"enable_thinking": True}})
+        assert status == 200 and body["temperature"] == 1.0, (status, body)
+
+        st = client.load(str(qwen35_4b), name="qwen35-lora", lora=str(peft_qwen35), ctx=128)
+        assert st["state"] == "ready" and st["loaded"]["lora"] == str(peft_qwen35), st
+        status, tm = client.get("/v1/telemetry")
+        assert status == 200, (status, tm)
+        loaded_lora = tm["sampling_defaults"]
+        check_profile(loaded_lora)
+        assert loaded_lora == loaded_plain, (loaded_lora, loaded_plain)
+        status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1,
+                                                      "chat_template_kwargs": {"enable_thinking": True}})
+        assert status == 200 and body["temperature"] == 1.0, (status, body)
+
+    serve(exe, root, env, [qwen35_4b], check_server,
+          options=["--name", "test model", "--lora", str(peft_qwen35)])

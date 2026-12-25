@@ -11,8 +11,10 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/launchers/vision.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -67,6 +69,50 @@ __global__ void __launch_bounds__(kLnThreads) k_layernorm(const float* x, int ld
     const float norm = (xr[i] - mean) * inv;
     yr[i] = norm * (w ? w[i] : 1.f) + (b ? b[i] : 0.f);
   }
+}
+
+// k_layernorm's operations and sums (the same bits) on rows of n % 4 == 0 up to 512 kLn4Cache values, everything
+// aligned in fours: a thread holds four consecutive values of every 512, asked for together; w and b, which no kernel
+// writes, while the kernel before still runs.
+constexpr int kLn4Cache = 8;
+__global__ void __launch_bounds__(128) k_layernorm4(const float* x, int ldx, const float* __restrict__ w,
+                                                    const float* __restrict__ b, float eps, float* y, int ldy, int n) {
+  constexpr int CACHE = kLn4Cache;
+  const int r = int(blockIdx.x), at = 4 * int(threadIdx.x);
+  auto has = [&](int u) { return at + 512 * u < n; };
+  float4 wv[CACHE], bv[CACHE], xv[CACHE];
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    wv[u] = make_float4(1.f, 1.f, 1.f, 1.f);
+    bv[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (w && has(u)) wv[u] = *reinterpret_cast<const float4*>(w + at + 512 * u);
+    if (b && has(u)) bv[u] = *reinterpret_cast<const float4*>(b + at + 512 * u);
+  }
+  pdl_wait();
+  pdl_trigger();
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u)
+    if (has(u)) xv[u] = *reinterpret_cast<const float4*>(x + size_t(r) * ldx + at + 512 * u);
+  __shared__ float sh0[16], sh1[16];
+  float4 s = make_float4(0.f, 0.f, 0.f, 0.f), q = s;
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u)
+    if (has(u)) s = make_float4(s.x + xv[u].x, s.y + xv[u].y, s.z + xv[u].z, s.w + xv[u].w);
+  const float mean = block512_sum_from128(s.x, s.y, s.z, s.w, sh0) / float(n);
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    xv[u] = make_float4(xv[u].x - mean, xv[u].y - mean, xv[u].z - mean, xv[u].w - mean);
+    if (has(u))
+      q = make_float4(__fmaf_rn(xv[u].x, xv[u].x, q.x), __fmaf_rn(xv[u].y, xv[u].y, q.y),
+                      __fmaf_rn(xv[u].z, xv[u].z, q.z), __fmaf_rn(xv[u].w, xv[u].w, q.w));
+  }
+  const float inv = rsqrtf(block512_sum_from128(q.x, q.y, q.z, q.w, sh1) / float(n) + eps);
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u)
+    if (has(u))
+      *reinterpret_cast<float4*>(y + size_t(r) * ldy + at + 512 * u) = make_float4(
+          __fmaf_rn(xv[u].x * inv, wv[u].x, bv[u].x), __fmaf_rn(xv[u].y * inv, wv[u].y, bv[u].y),
+          __fmaf_rn(xv[u].z * inv, wv[u].z, bv[u].z), __fmaf_rn(xv[u].w * inv, wv[u].w, bv[u].w));
 }
 
 __global__ void k_add_bias(float* y, int ldy, const float* b, int rows, int cols) {
@@ -234,22 +280,26 @@ __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int 
   }
 }
 
-// 2D axial Vision RoPE (ops/rope/ref.h rope_2d_axial): grid (rows), block 256.
+// 2D Vision RoPE (ops/rope/ref.h rope_2d_axial, mode a flyx_vrope_kind): grid (rows), block 256.
 // Caches cos/sin for all half = hd / 2 pairs in shared memory once per row, then rotates all nh Q and K heads.
 __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd,
                                                         double theta, const int32_t* coords_h,
-                                                        const int32_t* coords_w, bool pairwise_wh) {
+                                                        const int32_t* coords_w, int mode) {
   pdl_trigger();
   extern __shared__ float cs[];  // [2 * half]: cos[0..half-1], sin[0..half-1]
   const int r = blockIdx.x;
   const int half = hd / 2;
   const int quarter = half / 2;
   const int ph = coords_h[r], pw = coords_w[r];
+  const bool pairwise = mode == FLYX_VROPE_PAIRWISE_WH || mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED;
   for (int i = threadIdx.x; i < half; i += blockDim.x) {
     const bool second_axis = i >= quarter;
     const int j = second_axis ? i - quarter : i;
-    const int coord = pairwise_wh ? (second_axis ? ph : pw) + 1 : (second_axis ? pw : ph);
-    const double inv = pow(theta, -2.0 * j / double(half));
+    int coord = second_axis ? pw : ph;
+    int exponent = 2 * j;
+    if (mode == FLYX_VROPE_PAIRWISE_WH) coord = (second_axis ? ph : pw) + 1;
+    if (mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED && second_axis) exponent += 1;
+    const double inv = pow(theta, -double(exponent) / double(half));
     float c, s;
     rope_cs_inv(coord, inv, &c, &s);
     cs[i] = c;
@@ -263,8 +313,8 @@ __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int 
     const int i = idx - h * half;
     const float c = cs[i], s = cs[half + i];
     float* q = row + q_off + h * hd;
-    const int a0 = pairwise_wh ? 2 * i : i;
-    const int a1 = pairwise_wh ? a0 + 1 : i + half;
+    const int a0 = pairwise ? 2 * i : i;
+    const int a1 = pairwise ? a0 + 1 : i + half;
     const float q1 = q[a0], q2 = q[a1];
     q[a0] = q1 * c - q2 * s;
     q[a1] = q2 * c + q1 * s;
@@ -426,8 +476,16 @@ __global__ void k_embed_scatter(float* x, bf16* x16, int H, const float* embeds,
 }  // namespace
 
 void layernorm(const float* x, int ldx, const float* w, const float* b, float eps, float* y, int ldy, int rows, int n,
-               cudaStream_t st) {
+               cudaStream_t st, const Launch* L) {
   if (rows <= 0) return;
+  auto fours = [](const void* p) { return norm_aligned(p, 16); };
+  // b without w: k_layernorm adds it to x inv in one rounding
+  if (n % 4 == 0 && n <= 512 * kLn4Cache && ldx % 4 == 0 && ldy % 4 == 0 && fours(x) && fours(w) && fours(b) &&
+      fours(y) && (w || !b)) {
+    launch_dependent_if(L && opts(*L).pdl, k_layernorm4, dim3(rows), dim3(128), 0, -1, st, x, ldx, w, b, eps, y, ldy,
+                        n);
+    return;
+  }
   k_layernorm<<<rows, kLnThreads, 0, st>>>(x, ldx, w, b, eps, y, ldy, n);
 }
 
@@ -485,10 +543,10 @@ void vision_interleave_blocks(const float* x, int n_blocks, int group, int hidde
 }
 
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh) {
+                    const int32_t* coords_w, int rows, cudaStream_t st, int mode) {
   if (rows <= 0 || nh <= 0 || hd <= 0) return;
   const size_t shared = size_t(hd) * sizeof(float);  // 2 * (hd / 2) floats
-  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w, pairwise_wh);
+  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w, mode);
 }
 
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,

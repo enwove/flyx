@@ -40,6 +40,6 @@ struct SamplingDefaults {
   std::string log_text() const;
 };
 
-SamplingDefaults sampling_defaults(const nlohmann::json& header, const ChatSamplingOptions& cli, bool adapted = false);
+SamplingDefaults sampling_defaults(const nlohmann::json& header, const ChatSamplingOptions& cli);
 
 }  // namespace flyx::apps

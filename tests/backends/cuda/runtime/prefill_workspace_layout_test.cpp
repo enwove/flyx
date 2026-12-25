@@ -8,11 +8,12 @@
 //     dead loop_msg[0..3*R*H) reuse, HC norm overlay, QSA index_proj in slot a, PLE slot-a sharing).
 //   * Byte-for-byte identity between core/interfaces/op_sizing.h manifest formulas (generic_workspace_bytes,
 //     generic_workspace_parts, head_op_workspace_bytes, drafter_context_workspace_bytes) and
-//     layout_prefill_workspace() across dense Qwen3/Muse, GDN Qwen3.5, Qwen4Exp HC+QSA+PLE+MoE, Inkling-2 looped
-//     ShortConv+RelAttn+MoE, Gemma 4 hd=512, and gpt-oss MXFP4 MoE shapes across small/medium/wide row counts.
+//     layout_prefill_workspace() across dense Qwen3/Muse, GDN Qwen3.5, NemoChonk's gated delta product (u = 3),
+//     Qwen4Exp HC+QSA+PLE+MoE, Inkling-2 looped ShortConv+RelAttn+MoE, Gemma 4 hd=512, and gpt-oss MXFP4 MoE shapes
+//     across small/medium/wide row counts.
 //   * Byte-for-byte identity between compute_prefill_workspace_minimum() and layout_prefill_workspace() /
-//     layer_max across split attention, load_q8, decode-once crossovers, NVFP4 whole-pass bf16 staging, HC expand /
-//     collapse, and paged/generic drafter contexts.
+//     layer_max across split attention, load_q8, decode-once crossovers, NVFP4 whole-pass bf16 staging, a gated
+//     delta product's fusion=0 token set, HC expand / collapse, and paged/generic drafter contexts.
 #include "backends/cuda/runtime/prefill_workspace_layout.h"
 
 #include <algorithm>
@@ -137,6 +138,8 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.moe_tasks, "moe_tasks");
   check_span(lay.moe_n_tasks, "moe_n_tasks");
   check_span(lay.moe_stage_buf, "moe_stage_buf");
+  check_span(lay.latent_in, "latent_in");
+  check_span(lay.latent_out, "latent_out");
   check_span(lay.cx, "cx");
   check_span(lay.ckv, "ckv");
   check_span(lay.tap_stage, "tap_stage");
@@ -147,6 +150,8 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.ple_embed, "ple_embed");
   check_span(lay.ple_input, "ple_input");
   check_span(lay.hc_norm, "hc_norm");
+  check_span(lay.gdp_pseudo, "gdp_pseudo");
+  check_span(lay.gdp_out, "gdp_out", false);  // right after the pseudo set: 8-byte aligned, as gdn_chunk's out
   return lay;
 }
 
@@ -158,6 +163,9 @@ size_t manifest_prefill_part_floats(int rows, const os::GenericWorkspaceDims& d)
     part = std::max(part, os::attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.qsa_n_heads, d.qsa_head_dim,
                                                        os::detail::kQsaDecodeSplits));
   }
+  if (d.dsa_heads > 0)
+    part = std::max(part, os::attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
+                                                       os::detail::kQsaDecodeSplits));
   if (rows > FLYX_MAX_ROWS && d.has_global_attn && d.n_heads > 0 && d.head_dim > 0) {
     const uint64_t r = uint64_t(rows);
     const uint64_t split_rows_eff = std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r);
@@ -193,14 +201,20 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.ple_input = d.ple_input;
   s.ple_heads = d.ple_embed > 0 ? 1 : 0;
   s.hc_streams = d.hc_streams;
-  s.index_proj = d.index_proj;
+  s.index_proj = os::index_rows(d);
   s.moe_experts = d.moe_experts;
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
+  s.moe_latent = d.moe_latent;
   s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
-  s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv));
+  s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates));
+  if (d.gdn_updates > 1 && d.gdn_nk > 0 && rows > 0) {  // a gated delta product's pseudo set (u rows a token), outputs
+    const int rg = std::max(rows, 2 * os::kGdnChunkSize);
+    s.gdp_pseudo_floats = size_t(os::gdn_prefill_floats(d.gdn_updates * rg, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv));
+    s.gdp_out_floats = size_t(d.gdn_updates) * size_t(rg) * size_t(d.gdn_nv) * size_t(d.gdn_dv);
+  }
   s.dflash_stage_taps = stage_taps;
   s.dflash_target_hidden = stage_taps > 0 ? d.hidden : 0;
   s.rows = rows;
@@ -224,6 +238,15 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_stage.moe_mmq_inputs =
       d.moe_experts > 0 ? std::max(size_t(d.hidden), size_t(d.moe_topk) * size_t(d.moe_inter)) : 0;
   return s;
+}
+
+// A gated delta product's token set at u updates, which a fusion=0 pass spreads into the pseudo-rows (CUDA's
+// GdnBufs::prefill, written out): the chunked prefill's scratch, then a token's u values, q, u keys, u betas and g.
+size_t gdp_token_set_floats(int rows, int nk, int nv, int dk, int dv, int u) {
+  const uint64_t rg = uint64_t(std::max(rows, 2 * os::kGdnChunkSize)), kd = uint64_t(nk) * uint64_t(dk);
+  const uint64_t vd = uint64_t(nv) * uint64_t(dv), c = uint64_t(os::kGdnChunkSize), n = uint64_t(nv), x = uint64_t(u);
+  const uint64_t chunks = (rg + 2 * c - 2) / c;
+  return size_t(chunks * n * (c * c + 2 * c) + rg * (x * vd + kd + x * kd + x * n + n));
 }
 
 // ---- Test 1: Dense Qwen3 / Muse-like models -----------------------------------------------------
@@ -337,6 +360,52 @@ void test_gdn_and_qwen4exp_family() {
       const PrefillWorkspaceLayout lay = verify_layout(spec, "qwen35_gdn[R=" + std::to_string(R) + "]");
       check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
             "qwen35_gdn: exact match with op_sizing::generic_workspace_bytes at R=" + std::to_string(R));
+    }
+  }
+
+  // NemoChonk Nano's gated delta product (3 updates a token): slot a holds the prefill on gdn_chunk's pseudo-rows, a
+  // set at one update of 3 rows a token and those rows' outputs (core's term, op_sizing::gdn_prefill_floats), wider
+  // than the same heads' set at one update; a fusion=0 pass's token set (GdnBufs::prefill at 3 updates) goes first, the
+  // pseudo set after it (prefill_workspace_minimum's extra).
+  {
+    os::GenericWorkspaceDims d{};
+    d.hidden = 3072;
+    d.k_max = 3072;
+    d.proj = 24 * 128 + 3 * (24 * 128 + 24 * 64) + 24 * 64 + 4 * 24;  // [q | 3 k | 3 v | z | 3 b | a]
+    d.act = 3072;
+    d.gdn_o = 24 * 64;
+    d.gdn_nk = d.gdn_nv = 24;
+    d.gdn_dk = 128;
+    d.gdn_dv = 64;
+    d.gdn_updates = 3;
+    d.q8_parts = true;
+    for (int R : {1, 16, 17, 256, 1024, 4096, 8192}) {
+      const std::string tag = "gdp_u3[R=" + std::to_string(R) + "]";
+      const PrefillWorkspaceSpec spec = spec_from_generic_dims(d, R, WorkspaceOpKind::generic);
+      const PrefillWorkspaceLayout lay = verify_layout(spec, tag);
+      check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
+            tag + ": exact match with op_sizing::generic_workspace_bytes");
+      const uint64_t rg = uint64_t(std::max(R, 2 * os::kGdnChunkSize)), vd = 24 * 64;
+      check(spec.gdp_pseudo_floats + spec.gdp_out_floats == spec.gdn_pre_floats && spec.gdp_out_floats == 3 * rg * vd,
+            tag + ": core's term is the pseudo set and its outputs");
+      check(lay.gdp_pseudo.offset == lay.act.offset && lay.gdp_out.offset == lay.gdp_pseudo.end() &&
+                lay.gdp_out.end() == lay.act.offset + spec.gdn_pre_floats * sizeof(float),
+            tag + ": the pseudo set at slot a's start, its outputs right after it");
+      os::GenericWorkspaceDims one = d;
+      one.gdn_updates = 1;
+      const auto one_lay = cuda::layout_prefill_workspace(spec_from_generic_dims(one, R, WorkspaceOpKind::generic));
+      check(spec.gdn_pre_floats > os::gdn_prefill_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv) &&
+                lay.total_bytes > one_lay.total_bytes,
+            tag + ": the pseudo-rows are wider than one update's set");
+      PrefillWorkspaceSpec spread = spec;
+      spread.gdp_token_floats = gdp_token_set_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
+      const PrefillWorkspaceLayout slay = verify_layout(spread, tag + ".fusion0");
+      const size_t tok_bytes = WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float);
+      check(slay.total_bytes == lay.total_bytes + tok_bytes,
+            tag + ": fusion=0 adds the token set, 256-byte aligned, and nothing else");
+      check(slay.gdp_pseudo.offset == slay.act.offset + tok_bytes &&
+                slay.gdp_out.offset == slay.gdp_pseudo.end() && slay.gdp_pseudo.bytes == lay.gdp_pseudo.bytes,
+            tag + ": fusion=0's pseudo set after the token set at slot a's start");
     }
   }
 
@@ -760,9 +829,146 @@ void test_prefill_workspace_minimum_exactness() {
       check(eval(R, FLYX_RES_STEP_HEAD, nv) == 0, "nvfp4_pass_bf16 without HC/load_q8: HEAD == 0");
     }
   }
+
+  // 6. A gated delta product's fusion=0 token set (the models' sizing quotes the fused pass): a layer step names its
+  //    widest carve, the embedding's and the head's steps their HC generic carve, each the fused carve plus the
+  //    token set; a paged drafter's context and a round name none.  Without it (fused), nothing names a floor.
+  {
+    os::GenericWorkspaceDims g{};
+    g.hidden = 3072;
+    g.k_max = 3072;
+    g.proj = 24 * 128 + 3 * (24 * 128 + 24 * 64) + 24 * 64 + 4 * 24;
+    g.act = 3072;
+    g.gdn_o = 24 * 64;
+    g.gdn_nk = g.gdn_nv = 24;
+    g.gdn_dk = 128;
+    g.gdn_dv = 64;
+    g.gdn_updates = 3;
+    g.q8_parts = true;
+    for (int hc : {0, 4}) {
+      g.hc_streams = hc;
+      for (int R : {1, 17, 256, 4096}) {
+        const std::string tag = "gdp token set[hc=" + std::to_string(hc) + ",R=" + std::to_string(R) + "]";
+        PrefillWorkspaceSpec spread = spec_from_generic_dims(g, R, WorkspaceOpKind::generic);
+        spread.gdp_token_floats = gdp_token_set_floats(R, g.gdn_nk, g.gdn_nv, g.gdn_dk, g.gdn_dv, g.gdn_updates);
+        const uint64_t want = verify_layout(spread, tag).total_bytes;
+        const uint64_t fused =
+            cuda::layout_prefill_workspace(spec_from_generic_dims(g, R, WorkspaceOpKind::generic)).total_bytes;
+        const auto carve = [&] { return want; };
+        const auto head1 = [&]() -> uint64_t {
+          return cuda::layout_prefill_workspace(spec_from_generic_dims(g, 1, WorkspaceOpKind::head)).total_bytes;
+        };
+        const auto ctx = [&]() -> uint64_t {
+          return cuda::layout_prefill_workspace(spec_from_generic_dims(g, R, WorkspaceOpKind::drafter_context, 3))
+              .total_bytes;
+        };
+        const auto floor_of = [&](int32_t kind, const PrefillStepFloorPolicy& pol) {
+          return cuda::compute_prefill_workspace_minimum(R, kind, pol, carve, carve, head1, ctx);
+        };
+        PrefillStepFloorPolicy fused_pol{};
+        fused_pol.has_hc_expand_step = fused_pol.has_hc_collapse_step = hc > 0;
+        fused_pol.has_paged_drafter_context = true;
+        check(floor_of(-1, fused_pol) == 0, tag + ": the fused pass names no floor");
+        PrefillStepFloorPolicy tok = fused_pol;
+        tok.gdp_token_set = true;
+        check(want == fused + WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float),
+              tag + ": the carve is the fused carve plus the token set");
+        check(floor_of(FLYX_RES_STEP_LAYER, tok) == want, tag + ": LAYER == the carve with the token set");
+        check(floor_of(FLYX_RES_STEP_EMBED, tok) == (hc ? want : 0), tag + ": EMBED == the HC generic carve, or 0");
+        check(floor_of(FLYX_RES_STEP_HEAD, tok) == (hc ? want : 0), tag + ": HEAD == the HC generic carve, or 0");
+        check(floor_of(FLYX_RES_STEP_DRAFTER_CONTEXT, tok) == 0 && floor_of(FLYX_RES_STEP_DRAFTER_ROUND, tok) == 0,
+              tag + ": a paged drafter's context and a round name 0");
+        check(floor_of(-1, tok) == want, tag + ": kind=-1 == max across step kinds");
+      }
+    }
+  }
 }
 
 }  // namespace
+
+// ---- Test 6: NemoChonk's latent MoE (HC + MTP; latent experts beside an MLP) -----------------------------------
+
+// A latent MoE's latent_in and latent_out: carved beside the kept MoE buffers, outside the overlay, R times
+// the latent floats each, op_sizing's moe_kept to the byte; apart from both branches (the experts' buffers and the
+// slots, which the MLP beside them and the latent tail's GEMM staging run on); none without a latent.
+void test_latent_moe_family() {
+  struct Shape {
+    const char* name;
+    int hidden, experts, top_k, inter, mlp, latent, dsa_heads;  // dsa_heads: its DSA indexer's, of 128-wide keys
+  };
+  for (const Shape sh : {Shape{"nemochonk", 3072, 512, 10, 1856, 4096, 768, 0},
+                         Shape{"nemochonk (DSA)", 3072, 512, 10, 1856, 4096, 768, 32},
+                         Shape{"nano", 256, 16, 4, 128, 192, 64, 4}, Shape{"flash", 256, 24, 6, 160, 224, 96, 8}}) {
+    for (const bool latent : {true, false}) {
+      os::GenericWorkspaceDims d{};
+      d.hidden = sh.hidden;
+      d.k_max = std::max(sh.mlp, sh.hidden);
+      d.proj = std::max(sh.mlp, 2 * 32 * 128);
+      d.act = sh.mlp;
+      d.q = 32 * 128;
+      d.gdn_o = 64 * 64;
+      d.n_heads = 32;
+      d.head_dim = 128;
+      d.gdn_nk = 16;
+      d.gdn_nv = 64;
+      d.gdn_dk = 128;
+      d.gdn_dv = 64;
+      d.q8_parts = true;
+      d.has_global_attn = true;
+      d.hc_streams = 3;
+      d.has_mtp = true;
+      d.moe_experts = sh.experts;
+      d.moe_topk = sh.top_k;
+      d.moe_inter = sh.inter;
+      d.moe_latent = latent ? sh.latent : 0;
+      if (sh.dsa_heads) d.dsa_heads = sh.dsa_heads, d.dsa_dim = 128;
+      os::GenericWorkspaceDims plain = d;
+      plain.moe_latent = 0;
+      for (int R : {1, 3, 16, 17, 256, 4096, 16384}) {
+        const std::string tag = std::string(sh.name) + "[latent=" + std::to_string(d.moe_latent) +
+                                ",R=" + std::to_string(R) + "]";
+        const PrefillWorkspaceLayout lay = verify_layout(spec_from_generic_dims(d, R, WorkspaceOpKind::generic), tag);
+        const uint64_t expected = os::generic_workspace_bytes(R, d, true);
+        check(lay.total_bytes == expected, tag + ": exact byte match with op_sizing::generic_workspace_bytes (" +
+                                               std::to_string(lay.total_bytes) + " vs " + std::to_string(expected) +
+                                               ")");
+        check(lay.moe_overlay_used, tag + ": the MoE overlay");
+        check(lay.index_proj.valid() == (sh.dsa_heads > 0) &&
+                  (!sh.dsa_heads || (lay.index_proj.bytes == size_t(R) * (1 + sh.dsa_heads) * 128 * sizeof(float) &&
+                                     lay.index_proj.offset >= lay.act.offset + size_t(R) * d.act * sizeof(float) &&
+                                     lay.index_proj.end() <= lay.qbuf.offset)),
+              tag + ": a DSA indexer's rows after the activations in slot a, before slot b");
+        const size_t latent_bytes = size_t(R) * size_t(sh.latent) * sizeof(float);
+        const size_t rows_bytes = WorkspaceCursor::align256(latent_bytes);  // what each takes of the workspace
+        const uint64_t without = os::generic_workspace_bytes(R, plain, true);
+        if (!latent) {
+          check(!lay.latent_in.valid() && !lay.latent_out.valid(), tag + ": no latent rows without a latent");
+          continue;
+        }
+        check(lay.latent_in.valid() && lay.latent_out.valid() && lay.latent_in.bytes == latent_bytes &&
+                  lay.latent_out.bytes == latent_bytes,
+              tag + ": latent_in and latent_out of R * latent floats");
+        check(expected == without + 2 * rows_bytes, tag + ": the latent rows add 2 R latent floats, aligned");
+        std::string ov;
+        check(pairwise_disjoint({to_range(lay.scratch, "scratch"), to_range(lay.post_raw, "post_raw"),
+                                 to_range(lay.h, "h"), to_range(lay.moe_idx, "moe_idx"), to_range(lay.moe_w, "moe_w"),
+                                 to_range(lay.latent_in, "latent_in"), to_range(lay.latent_out, "latent_out"),
+                                 to_range(lay.moe_gu, "moe_gu"), to_range(lay.moe_act, "moe_act"),
+                                 to_range(lay.moe_pairs, "moe_pairs"), to_range(lay.moe_tasks, "moe_tasks"),
+                                 to_range(lay.moe_n_tasks, "moe_n_tasks"), to_range(lay.moe_stage_buf, "moe_stage")},
+                                &ov),
+              tag + ": kept + latent rows + MoE Branch A disjoint (" + ov + ")");
+        check(pairwise_disjoint({to_range(lay.scratch, "scratch"), to_range(lay.post_raw, "post_raw"),
+                                 to_range(lay.h, "h"), to_range(lay.moe_idx, "moe_idx"), to_range(lay.moe_w, "moe_w"),
+                                 to_range(lay.latent_in, "latent_in"), to_range(lay.latent_out, "latent_out"),
+                                 to_range(lay.proj, "slot_p"), to_range(lay.act, "slot_a"),
+                                 to_range(lay.qbuf, "slot_b")},
+                                &ov),
+              tag + ": kept + latent rows + Slot Branch B disjoint (" + ov + ")");
+      }
+    }
+  }
+}
 
 int main() {
   test_dense_qwen3_family();
@@ -770,5 +976,6 @@ int main() {
   test_inkling2_looped_family();
   test_gemma4_and_gptoss_family();
   test_prefill_workspace_minimum_exactness();
+  test_latent_moe_family();
   return flyx::test::finish("prefill_workspace_layout_test");
 }

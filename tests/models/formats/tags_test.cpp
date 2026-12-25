@@ -102,6 +102,10 @@ int main() {
          "</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=location>\nOslo\n</parameter>\n"
          "</function>\n</tool_call>",
          "[text Looking both up.][call get_weather {\"location\":\"Rome\"}][call get_weather {\"location\":\"Oslo\"}]");
+  expect("qwen3_coder: reversed parameter order with nested object", xml, false,
+         "<tool_call>\n<function=get_weather>\n<parameter=when>\n{\"to\": \"fri\", \"from\": \"mon\"}\n</parameter>\n"
+         "<parameter=days>\n3\n</parameter>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>",
+         "[call get_weather {\"when\":{\"to\":\"fri\",\"from\":\"mon\"},\"days\":3,\"location\":\"Paris\"}]");
   expect("qwen3_coder: zero-parameter call", xml, false,
          "<tool_call>\n<function=ping>\n</function>\n</tool_call>",
          "[call ping {}]");
@@ -133,6 +137,10 @@ int main() {
          "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"a } \\\"b\\\" 日本語\", "
          "\"when\": {\"nested\": {\"x\": 1}}}}\n</tool_call>",
          "[call get_weather {\"location\":\"a } \\\"b\\\" 日本語\",\"when\":{\"nested\":{\"x\":1}}}]");
+  expect("hermes: reversed argument order with nested object", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
+         "{\"when\": {\"to\": \"fri\", \"from\": \"mon\"}, \"days\": 2, \"location\": \"Paris\"}}\n</tool_call>",
+         "[call get_weather {\"when\":{\"to\":\"fri\",\"from\":\"mon\"},\"days\":2,\"location\":\"Paris\"}]");
   expect("hermes: omitted arguments object", json, false,
          "<tool_call>\n{\"name\": \"ping\"}\n</tool_call>",
          "[call ping {}]");
@@ -286,6 +294,48 @@ int main() {
     check(!gj.is_discarded() && gj.contains("type") && gj["type"] == "structural_tag" &&
               g.find("<|content_invoke_tool_json|>") != std::string::npos,
           "inkling2 reply grammar produces valid structural_tag JSON");
+    // Tool-call json_schema nodes enable any_order so reversed argument keys are accepted;
+    // response_format json_schema answers keep default ordering.
+    {
+      const ojson& call_content = gj["format"]["elements"][1]["tags"][0]["content"];
+      check(call_content.is_object() && call_content.value("type", "") == "json_schema" &&
+                call_content.contains("any_order") && call_content["any_order"] == true,
+            "inkling2 tool-call grammar sets any_order: true");
+      flyx::interfaces::ReplyRules json_rules;
+      json_rules.json = true;
+      json_rules.schema = ojson::parse(R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a","b"]})");
+      const ojson jg = ojson::parse(inkling2_reply_grammar({}, json_rules), nullptr, false);
+      const ojson& ans_content = jg["format"]["elements"][1]["content"];
+      check(!jg.is_discarded() && ans_content.value("type", "") == "json_schema" &&
+                (!ans_content.contains("any_order") || ans_content["any_order"] == false),
+            "inkling2 response_format json_schema keeps default ordering");
+    }
+    // Inkling-2 parser also reads reversed-order arguments cleanly across arbitrary chunk sizes.
+    {
+      const std::string rev_reply =
+          "<|message_model|>get_weather<|content_invoke_tool_json|>"
+          "{\"name\":\"get_weather\",\"args\":{\"days\":3,\"location\":\"Tokyo\"}}<|end_message|>";
+      for (size_t step : {size_t(1), size_t(3), size_t(17), rev_reply.size()}) {
+        auto p = make_inkling2_parser(&kTools);
+        std::string got_name;
+        ojson got_args;
+        int calls = 0;
+        auto consume = [&](const std::vector<OutputEvent>& evs) {
+          for (const auto& e : evs) {
+            if (e.kind == OutputEvent::kToolCall) {
+              ++calls;
+              got_name = e.call.name;
+              got_args = e.call.arguments;
+            }
+          }
+        };
+        for (size_t i = 0; i < rev_reply.size(); i += step)
+          consume(p->feed(std::string_view(rev_reply).substr(i, step)));
+        consume(p->finish());
+        check(calls == 1 && got_name == "get_weather" && got_args["days"] == 3 && got_args["location"] == "Tokyo",
+              "inkling2 parser reversed args step=" + std::to_string(step));
+      }
+    }
 
     // Inkling-2 tool names containing '<' must not leak into kContent or corrupt recipient fallback.
     const std::vector<ojson> lt_tools = {ojson::parse(

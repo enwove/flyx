@@ -294,10 +294,13 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   m.sconv = sc_id;
   m.sconv_offset = 2 * kv_dim + H;
   // Its routed experts' adapter as Tinker packs it: gate and up share their lora_a, down its lora_b.
-  const int64_t r = peft.rank, E = c.n_experts, I = c.inter;
-  m.lora[0] = T.lora(peft, lp + "moe.gate", {r, H}, {E, I, r});
-  m.lora[1] = T.lora(peft, lp + "moe.up", {r, H}, {E, I, r});
-  m.lora[2] = T.lora(peft, lp + "moe.down", {E, r, I}, {H, r});
+  const int64_t E = c.n_experts, I = c.inter;
+  const int64_t rg = peft.for_linear(lp + "moe.gate").rank;
+  const int64_t ru = peft.for_linear(lp + "moe.up").rank;
+  const int64_t rd = peft.for_linear(lp + "moe.down").rank;
+  m.lora[0] = T.lora(peft, lp + "moe.gate", {rg, H}, {E, I, rg});
+  m.lora[1] = T.lora(peft, lp + "moe.up", {ru, H}, {E, I, ru});
+  m.lora[2] = T.lora(peft, lp + "moe.down", {E, rd, I}, {H, rd});
   const int moe_id = T.block(mb);
   return {attn_id, moe_id};
 }
@@ -629,10 +632,25 @@ void Inkling2::ensure_model_tree() const {
       ls.top_k = m.top_k;
       ls.inter = m.inter;
       ls.has_q8_dense = false;
-      ls.lora_rank = common::max_lora_rank(a.lora);
-      ls.moe_lora_rank = common::max_lora_rank(m.lora);
+      namespace as = interfaces::adapter_sizing;
+      const int rq = as::padded_rank(a.lora[FLYX_REL_LIN_Q].rank);
+      const int rg = as::padded_rank(a.lora[FLYX_REL_LIN_GATE].rank);
+      const int rr = as::padded_rank(a.lora[FLYX_REL_LIN_REL].rank);
+      const int rk = as::padded_rank(a.lora[FLYX_REL_LIN_K].rank);
+      const int rv = as::padded_rank(a.lora[FLYX_REL_LIN_V].rank);
+      const int ro = as::padded_rank(a.lora[FLYX_REL_LIN_O].rank);
+      ls.lora_rank = std::max({rq, rg, rr, rk, rv, ro});
+      ls.lora_in_floats = std::max({rq + rg + rr, rk, rv});
+      ls.lora_out_rank = ro;
+      const int mg = as::padded_rank(m.lora[0].rank);
+      const int mu = as::padded_rank(m.lora[1].rank);
+      const int md = as::padded_rank(m.lora[2].rank);
+      ls.moe_lora_rank = std::max({mg, mu, md});
+      ls.moe_lora_in_floats = mg + mu;
+      ls.moe_lora_out_rank = md;
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
-      // them: the padded rank, zeros for the block's unadapted linears (adapter_sizing).  The carve pins their blocks.
+      // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
+      // their blocks.
       ls.attn_dense_bytes += interfaces::adapter_sizing::block_bytes(d, visits_[v].attn);
       ls.moe_dense_bytes += interfaces::adapter_sizing::block_bytes(d, visits_[v].moe);
       if (m.expert_prior && m.n_experts > 0) {
@@ -654,7 +672,7 @@ void Inkling2::ensure_model_tree() const {
     spec.head_tied = layers.tied;
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
-      spec.head_lora_rank = d.blocks[head_].head.lora.rank;
+      spec.head_lora_rank = interfaces::adapter_sizing::padded_rank(d.blocks[head_].head.lora.rank);
       // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);

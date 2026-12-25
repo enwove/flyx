@@ -198,6 +198,7 @@ PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows
   a.seq_ = seq;
   a.pass_rows_ = pass_rows;
   a.active_ = active;
+  a.layer_major_ = layer_major;
   if (!plan_matches(m, pass_rows, sub_rows, layer_major, active, aligned_slices)) return a;
   a.lists_ = active_lists(m, seq);
   a.plan_ = true;
@@ -282,11 +283,17 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
         });
     plan_active_ = true;
   } else if (seq_) {
-    // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live
-    // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
-    // before mapping any unmapped ranges directly (bind_kv.h).
+    // No matching published plan (a prompt pass on the bound decode layout, load calibration's scratch sequence or
+    // an unaligned multi-slice cut): sync live KV/ShortConv pointers to ObjectTable's active backing (shared pool if
+    // pool-resident, fixed VA otherwise) before mapping any unmapped ranges directly (bind_kv.h).
     sync_paged_kv_pointers(m_, seq_);
     direct_kv_ = ensure_direct_kv_mapped(m_, seq_, st_, int64_t(seq_->position) + int64_t(pass_rows_));
+    // Its workspace in the sequence's own memory where it keeps one for passes this wide (bound_pass_rows sized it for
+    // any one pass of as many rows): a prompt pass on the bound decode layout, and as well a calibration pass on the
+    // load's scratch sequence or an unaligned cut of no more rows.  A layer-major pass maps its sub-passes' from the
+    // pool.  bound_passes counts every pass that carved there.
+    own_ws_ = !a.layer_major_ && seq_->own.bound_ws && pass_rows_ <= seq_->own.bound_pass_rows;
+    if (own_ws_) m_->bound_passes.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -489,8 +496,23 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
                              " slice=" + std::to_string(slice) + ")");
     }
   }
+  if (own_ws_) return own_workspace(min_ws_bytes);
   base_ = map_prefill_workspace(m_, min_ws_bytes, st_);
   refresh_ws_base(prev_mapped);
+  return base_;
+}
+
+uint8_t* PagedPassScope::own_workspace(size_t bytes) {
+  // bound_pass_rows sized it for the pass's widest op (prefill_pass_workspace_bytes): a wider one is a sizing fault.
+  if (bytes > seq_->own.bound_ws_bytes)
+    throw std::out_of_range("PagedPassScope: a pass of " + std::to_string(pass_rows_) + " rows asks " +
+                            std::to_string(bytes) + " B of workspace, past the " +
+                            std::to_string(seq_->own.bound_ws_bytes) + " B its sequence keeps for it");
+  // The last pass's carvings are in it: as newly mapped pages, nothing in it is known zero.
+  if (base_ != seq_->own.bound_ws) last_zeroed_sc_ = nullptr;
+  base_ = seq_->own.bound_ws;
+  active_ws_bytes_ = seq_->own.bound_ws_bytes;
+  pass_peak_ws_bytes_ = std::max(pass_peak_ws_bytes_, bytes);
   return base_;
 }
 
@@ -563,6 +585,7 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
     refresh_ws_base(prev_mapped);
     return base_;
   }
+  if (own_ws_) return own_workspace(bytes);
   base_ = map_prefill_workspace(m_, bytes, st_);
   refresh_ws_base(prev_mapped);
   return base_;

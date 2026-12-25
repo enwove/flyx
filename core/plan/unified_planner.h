@@ -13,23 +13,26 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/bound_pass_stage.h"
 #include "core/plan/decode_placement.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -44,7 +47,7 @@ struct LayerResidency2D {
   int resident_experts = 0;
   int total_experts = 0;
   bool cold_on_cpu = false;  // true when cold experts use ObjectLocation::host_compute instead of host_read
-  std::vector<int> resident_expert_ids;  // logical expert IDs resident on GPU (ordered hot -> cold)
+  std::vector<int> resident_expert_ids;  // logical expert IDs resident on GPU (ordered hot -> cold by the solve's heat)
   std::vector<int> host_expert_ids;      // logical expert IDs on host (ordered hot -> cold)
 };
 
@@ -58,6 +61,9 @@ struct WorkBatch {
   // Rows of the widest round any lowered round plan may run (Plans::widest_round_rows; 0: none known, the plan's own
   // round): the rounds a decode plan's pageable expert stage is priced for (core/plan/pageable_stage.h).
   int widest_round_rows = 0;
+  // Rows of the widest prompt pass a sequence's workspace holds on the bound decode layout (flyx_seq_limits'
+  // bound_rows; 0: none): a decode plan's pageable expert stage covers such a pass's routed groups too.
+  int bound_pass_rows = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
@@ -119,15 +125,26 @@ struct ActiveWeightLayout {
     // No host copy is left once resident, so moving it off the device copies it back. The backend's post-publish host
     // tier when it reports one (2 = none); otherwise the plan's release_source_on_move policy.
     bool single_copy = false;
+    bool operator==(const Entry&) const = default;
   };
   uint32_t known_classes_mask = 0;
-  std::unordered_map<uint64_t, Entry> resident;
+  KeyMap<Entry> resident;
+  bool operator==(const ActiveWeightLayout&) const = default;
 };
+
+// Whether two bound layouts state the same facts; unknown (nullptr) equals only unknown.
+inline bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& a,
+                               const std::shared_ptr<const ActiveWeightLayout>& b) {
+  return a == b || (a && b && *a == *b);
+}
 
 // Read-only snapshot of live runtime residency and real memory budgets fed into UnifiedPlanner.
 struct RuntimeStateSnapshot {
   PrefillBudgets budgets;
   uint64_t active_layout_hash = 0;
+  // A prompt's request, phase 1: the layouts of every session the published decode layout serves, which share its
+  // weights (active_layout_hash is the session's own of them, 0 where it is not one); empty otherwise.
+  std::vector<uint64_t> bound_layout_hashes;
   int active_phase = -1;  // 0 = streamed/prefill, 1 = steady/decode, -1 = none
   bool active_kv_indexed = false;  // current active decode KV indexing mode (used for switch hysteresis)
   std::vector<LayerResidency2D> current_layers;
@@ -138,6 +155,9 @@ struct RuntimeStateSnapshot {
   bool allow_layer_by_layer = true;
   bool include_lent_in_arena = true;
   uint64_t held_granule_bytes = 2ull << 20;
+  // The pinned stage ring of the last prompt pass bound (0: none).  Every prompt-pass walk sizes its ring with it
+  // (WalkOptions::stage_ring_floor_bytes), and the plan carries it to its bind (UnifiedPlan::stage_ring_floor_bytes).
+  uint64_t stage_ring_floor_bytes = 0;
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
@@ -154,29 +174,49 @@ struct RuntimeStateSnapshot {
   // With decode_streamed_weights, every dense layer is streamed in decode, resident or not (FLYX_DECODE_STREAM=all: the
   // tests' way to run the streamed rounds on models the device holds whole).
   bool decode_stream_all = false;
+  // Decode rounds may replace a layer's resident experts by the ones they route to (flyx_expert_cache_stats::enabled),
+  // where every expert of the layer is an object of its own with its host copy pinned.  A decode layout then gives such
+  // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
+  // Every other layer is planned as it is without the flag.
+  bool expert_cache = false;
+  // With expert_cache, the layers the backend can give it and the room its options leave each
+  // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
+  // not packed yet).
+  struct ExpertCacheLayer {
+    int layer = -1;                                     // physical
+    int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
+    int fixed_percent = 0;                              // the part of its residents, the hottest, that keeps its place
+    bool operator==(const ExpertCacheLayer&) const = default;
+  };
+  std::vector<ExpertCacheLayer> expert_cache_layers;
+  // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
+  int decode_experts = -1;
   // Concurrent decode sessions the scheduler may batch over a single host_read sweep (1: single-session CLI/bench;
   // >= 2: multi-session server, priced by core/plan/dense_offload.h).
   int decode_sessions = 1;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
-  std::unordered_set<uint64_t> fixed_host_pageable_keys;
+  KeySet fixed_host_pageable_keys;
   // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
-  std::unordered_set<uint64_t> session_resident_keys;
+  KeySet session_resident_keys;
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
-  std::unordered_set<uint64_t> prev_decode_resident_keys;
+  KeySet prev_decode_resident_keys;
   // Optional steady-state decode budgets for decode layout so wide prefill solves decode layout against the exact decode budget.
   std::optional<PrefillBudgets> decode_budgets;
   // Shared weights the backend actually holds on the device right now (ActiveWeightLayout), where move-in pricing
   // reads each object's source (ResidencySolverInput::move_in_source). nullptr = unknown. Immutable and shared, so
   // snapshots copy it for free.
   std::shared_ptr<const ActiveWeightLayout> active_weights;
+  // The decode pool as bound (BoundPool), where a prompt's publish places its arena and moves the slots it displaces;
+  // nullptr: none bound (the planner then lays out the home decode plan's residents afresh).  Shared like active_weights.
+  std::shared_ptr<const BoundPool> decode_pool;
   // The allocator's host-tier facts (HostTierFacts) at the snapshot, owned values, so pricing reads the very sets the
   // bind projects with and no later publish moves them under it: weights another phase reads in place (pinned host
   // copies) and weights another phase moved off the device.  Filled for a prompt's request only (empty on a decode
   // round: never copied per token).
-  std::unordered_set<uint64_t> session_pinned_keys;
-  std::unordered_set<uint64_t> other_phase_off_gpu_keys;
+  KeySet session_pinned_keys;
+  KeySet other_phase_off_gpu_keys;
 };
 
 // Complete output of UnifiedPlanner::plan(): residency, 2D shape, per-object locations, and cost breakdown.
@@ -200,21 +240,28 @@ struct UnifiedPlan {
   bool walk_include_lent = false;
   uint64_t walk_granule_bytes = 0;
   uint64_t walk_carried_prefill_bytes = 0;
+  // A prompt pass's RuntimeStateSnapshot::stage_ring_floor_bytes, which its walks were sized with: its bind walks with
+  // the same (0 for a decode plan).
+  uint64_t stage_ring_floor_bytes = 0;
   // A decode plan's rounds its pageable expert stage covers (walk_result.pageable_stage_bytes): what PlanAllocator
   // prices a walk plan of its own for this plan with (decode_pageable_stage_bytes); none for a prefill plan.
   PageableStageRounds pageable_stage_rounds;
   std::vector<interfaces::ObjectLocation> object_locations;
-  std::unordered_set<uint64_t> resident_keys;
-  std::unordered_set<uint64_t> host_read_keys;
+  KeySet resident_keys;
+  KeySet host_read_keys;
   // Only direct reads require a pinned copy in other phases. A spill cancels an earlier pin.
-  void update_pinned_reads(std::unordered_set<uint64_t>& pinned) const;
-  std::unordered_set<uint64_t> host_compute_keys;
-  std::unordered_set<uint64_t> off_gpu_keys;
+  void update_pinned_reads(KeySet& pinned) const;
+  KeySet host_compute_keys;
+  KeySet off_gpu_keys;
   uint64_t held_peak_bytes = 0;
   // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of the largest streamed dense
   // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
   // does not map; 0 without one.
   uint64_t decode_ring_bytes = 0;
+  // A decode plan's physical layers the solve gave the expert cache, ascending: once the plan is published, the
+  // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they
+  // miss to the device.  None for a prefill plan.
+  std::vector<int> expert_cache_layers;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any
   // comparison and the same in every entry (solver, stay, hand plan, first decode round); move_in_ms = move_in.ms.
@@ -224,6 +271,10 @@ struct UnifiedPlan {
   double exec_ms = 0.0;
   double move_to_decode_ms = 0.0;
   double total_cost_ms = 0.0;
+  // A decode layout's rounds against those of a layout of the experts the heat it was solved for ranks first, layer by
+  // layer (heat_layout_gap): what its own choice costs a round at that heat, which the rent of keeping it for a heat
+  // that moved since (KeptDecodeRent) counts from.
+  double heat_gap_ms = 0.0;
   // Explicit origin, set once at construction and carried by every copy (caches, pass projections): true only for a
   // plan built from PlanRequest::hand_plan_override (all-default rules included), false for every automatic plan
   // (steady decode layout, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner
@@ -265,14 +316,19 @@ using EstimateWorkForStepFn =
 using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const HandPlanShape&)>;
 
 // How many steady decode rounds each one-time move a decode layout solve weighs must pay itself back over (unit: decode
-// rounds of decode layout's width).  Each prices one choice against a per-round saving:
+// rounds of decode layout's width; bound_pass_tokens: decoded tokens).  Each prices one choice against a per-round
+// saving:
 //   expert_swap_rounds: replace an expert group the previous decode layout holds by a hotter host one (its reload
 //     against the cold reads saved each round);
 //   kv_pin_rounds: pin an indexed K/V plane rather than stage it (VMM map/unmap/access of its granules against the
 //     staging saved each round);
 //   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved);
 //   idle_state_rounds: keep an idle conversation's state on the device rather than park it (the round time of the
-//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it).
+//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it);
+//   bound_pass_tokens: keep room in every session for a prompt pass of a width on the bound decode layout (what the
+//     room adds to every decoded token against what such a prompt saves, once a conversation: its first prompt, the
+//     later ones reading the replies back; four replies of 256 tokens, a drafter's round giving more than one.
+//     Engine::priced_bound_pass_rows, no solve reads it).
 // The defaults are the planner's long-standing values.  Any value < 1 is refused (UnifiedPlan::error), never clamped.
 // decode layout and wide plans are cached per policy: one priced under a policy is never served under another.
 struct DecodeLayoutAmortization {
@@ -280,8 +336,10 @@ struct DecodeLayoutAmortization {
   int kv_pin_rounds = 256;
   int kv_switch_rounds = 64;
   int idle_state_rounds = 64;
+  int bound_pass_tokens = 1024;
   bool valid() const {
-    return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1 && idle_state_rounds >= 1;
+    return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1 && idle_state_rounds >= 1 &&
+           bound_pass_tokens >= 1;
   }
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
@@ -323,6 +381,11 @@ struct PlanRequest {
   // Opt in only for an immutable tree and builder for which session_id only stamps object keys.
   // The owner clears planner caches when backend sizes or the model change.
   bool reusable_tree_manifest = false;
+  // What a publish costs past its copies (exec::PublishOverhead): a prompt on its own layout pays two.
+  double publish_overhead_ms = 0.0;
+  // What build_manifest folds into a prompt's manifests beyond the request (the measured share of experts a prompt
+  // pass touches: PromptTouchTable::version): a prompt manifest or plan made at another revision is not reused.
+  uint64_t manifest_revision = 0;
 };
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
@@ -339,6 +402,21 @@ inline constexpr double kLayoutGraphRecaptureMs = 25.0;
 // leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, and the
 // graphs' recapture.  Both carry their manifests.
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds);
+
+// Whether decode layout `a` serves every round at least as well as `b` by where it keeps the weights: each weight `b`
+// keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
+// as `b` does (the cold experts split alike).  The rows each was solved for aside.  Both carry their manifests.
+bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
+
+// Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
+// takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
+// target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
+// stage, key sets and layout hash are the target's; its layers and round prices stay `from`'s, every weight being
+// where `from` put it.  Refused (ok false, error) where a weight is in one manifest and not the other, `from` names a
+// weight in its session's scope, or carries a decode dense ring.  Pure: the caller checks the walk against its budgets.
+UnifiedPlan decode_layout_for_session(const UnifiedPlan& from,
+                                      std::shared_ptr<const interfaces::ResourceManifest> target,
+                                      const interfaces::ManifestRequest& target_req, const RuntimeStateSnapshot& state);
 
 // Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
@@ -357,12 +435,42 @@ struct RebalanceEval {
 
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0);
+    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0,
+    // Physical layers whose rounds bring in the experts they route to (a live expert cache): not priced.
+    const std::vector<int>& cache_layers = {});
 
-uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
+// Decode layout `plan` against the layout of the same expert counts a layer whose experts are those `heat` ranks first,
+// priced on the heat's own shares (evaluate_mid_decode_rebalance): saving_per_round_ms is what a round on `plan` costs
+// more, swap_cost_ms what moving to that layout costs.  The layers `plan` gives the expert cache
+// (UnifiedPlan::expert_cache_layers) are not priced: their rounds bring in the experts they route to.
+RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
+                              const KeySet& pageable_keys, int64_t active_ctx,
+                              const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms);
+
+// A decode layout kept for a heat that moved past the one it was solved for (UnifiedPlanner::keep_decode_layout), and
+// what keeping it costs: each round on it pays rate_ms against the layout of the heat as it now is (heat_layout_gap,
+// past the layout's own heat_gap_ms), and that layout would cost swap_ms to move to.  Rent at an earlier rate is in
+// paid_ms.  A ski rental across prompts: the layout is kept while the rent stays below one move, then the next prompt
+// solves and publishes its own layout and the decode layout of the heat after it.
+struct KeptDecodeRent {
+  uint64_t layout_hash = 0;  // 0: no layout kept
+  double rate_ms = 0.0;
+  double swap_ms = 0.0;
+  double paid_ms = 0.0;
+  uint64_t rounds = 0;  // rounds on it at rate_ms
+  double owed_ms() const { return paid_ms + rate_ms * double(rounds); }
+  bool due() const { return layout_hash != 0 && swap_ms > 0.0 && owed_ms() >= swap_ms; }
+};
+
+// What a prompt pass of `rows` rows saves running on decode layout `d` rather than on a layout of its own, at `req`'s
+// rates, heat and publish overhead (BoundPassStagePrice: every pageable group its own layout streams and its two
+// publishes, against the routed groups staged), and the round graphs its own layout's publish back drops
+// (kLayoutGraphRecaptureMs): nullopt where `d` does not serve such a pass (a weight where the pass would not read it
+// as the rounds do, or a stage too small for its routed groups).
+std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanRequest& req, int rows);
 
 class UnifiedPlanner {
  public:
@@ -380,12 +488,50 @@ class UnifiedPlanner {
 
   // The allocator must still check the complete binding (position, tier inputs, epoch and live budget).
   std::shared_ptr<const UnifiedPlan> active_decode(const PlanRequest& req, uint64_t previous_hash);
+  // A decode round launched on `launched` (active_decode's, its binding taken): where that is the kept layout, the
+  // round pays its rent (KeptDecodeRent::rounds).
+  void count_kept_round(const UnifiedPlan& launched);
+
+  // The decode layout last solved, where it is bound and serves `req` as it is: active (phase 1, its hash and K/V
+  // mode), solved for the decode request of this work's position (a round's rows, the K/V bucket, the session's
+  // geometry, the same session or canonical ones), its walk inside the live budgets.  A prompt's work also needs what
+  // the layout needs as a prompt's home (plan() borrows it) or to run its pass: no hand plan or chosen shapes, weights
+  // in memory, and fewer rows than the first wide kernel width (min_shape_rows, below which plan() keeps the decode
+  // layout) or than the session's passes on the layout take; the heat is asked through the layout's rent
+  // (KeptDecodeRent): a layout kept until its rent reached one move takes no prompt.  Null where it does not serve
+  // `req`.
+  std::shared_ptr<const UnifiedPlan> bound_decode(const PlanRequest& req) const;
+  // bound_decode's layout where a prompt pass of `req` runs on it as it is, nothing solved and nothing moved: every
+  // weight where a pass reads it as the rounds do (on the device or pinned in host memory, none streamed or computed on
+  // the CPU, which the prompt's own layout streams through its arena instead).  Expert groups in pageable memory the
+  // pass stages as the rounds do, the ones its rows route to, where that is priced below the prompt's own layout
+  // (bound_pass_stage.h) and the layout's pageable expert stage holds them.  Null where it does not.
+  std::shared_ptr<const UnifiedPlan> bound_decode_pass(const PlanRequest& req) const;
+  // A prompt of a session the bound decode layout was not walked for (a new session, or one whose own walk another
+  // session's replaced) on that layout too: the layout walked again for the session's own objects with every weight
+  // where it is (decode_layout_for_session), published for it where the session's bound walk is not that one already
+  // (one publish, no weight moved; its objects are its own holds, made with its sequence and counted in its bytes).
+  // Served as bound_decode_pass serves a prompt, with the publish priced on the bound side (bound_pass_stage.h) and the
+  // walk inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
+  std::shared_ptr<const UnifiedPlan> join_bound_decode(const PlanRequest& req);
+  // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
+  // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
+  // inputs move again.  Nothing is solved: its rent for the heat as it is (KeptDecodeRent) is priced, a move costing
+  // `publish_overhead_ms` besides its copies and graphs.
+  void keep_decode_layout(const PlanRequest& req, uint64_t previous_hash, std::shared_ptr<const UnifiedPlan> bound,
+                          double publish_overhead_ms);
+  const KeptDecodeRent& kept_decode_rent() const { return kept_; }
+  // The price of the last pass bound_decode_pass took on a layout with pageable expert groups (bound_pass_stage.h), for
+  // the log; none (0 layers) where its layout had none.
+  const BoundPassStagePrice& last_bound_pass_stage() const { return bound_stage_; }
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
 
   uint64_t decode_layout_cache_hits() const { return decode_layout_cache_hits_; }
   uint64_t decode_layout_cache_misses() const { return decode_layout_cache_misses_; }
+  // Decode layouts answered from the settled one (SettledLayout) rather than solved.
+  uint64_t decode_layout_reuses() const { return decode_layout_reuses_; }
   uint64_t wide_cache_hits() const { return wide_cache_hits_; }
   uint64_t wide_cache_misses() const { return wide_cache_misses_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
@@ -397,11 +543,22 @@ class UnifiedPlanner {
     interfaces::ManifestRequest request;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
     bool canonical_sessions = false;
+    uint64_t revision = 0;  // PlanRequest::manifest_revision it was built at (a prompt manifest's)
   };
   std::array<ManifestAnchor, 5> anchors_;  // exact/indexed decode, one row, width estimate, short pass
   std::shared_ptr<const UnifiedPlan> last_decode_;
+  KeptDecodeRent kept_;
+  mutable BoundPassStagePrice bound_stage_;
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
+  // manifest_for's manifest without keeping it as the slot's anchor: *kept, already an anchor's; *canonical, whether
+  // its sessions name only their own objects.
+  std::shared_ptr<const interfaces::ResourceManifest> session_manifest(const PlanRequest& req,
+                                                                       const interfaces::ManifestRequest& mr,
+                                                                       size_t slot, bool* kept, bool* canonical) const;
+  // bound_decode_pass's checks of a prompt pass on decode layout `d` (the weights it reads, its pageable experts' price
+  // with `publishes` paid first); the price is kept for the log.
+  bool prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const;
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
   // A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
   // shape is unavailable and never replaced by the global budgets; the static state.budgets without one.  Inside
@@ -458,10 +615,14 @@ class UnifiedPlanner {
     bool single_copy_experts = false;
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
+    bool expert_cache = false;
+    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers, every field
+    int decode_experts = -1;
     int decode_sessions = 1;
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)
+    int bound_pass_rows = 0;    // and the passes on the bound layout (WorkBatch::bound_pass_rows)
     int expert_group_size = 8;
     uint64_t expert_heat_version = 0;
     uint64_t prev_decode_resident_hash = 0;
@@ -471,6 +632,34 @@ class UnifiedPlanner {
   struct DecodeLayoutCacheKeyHash {
     size_t operator()(const DecodeLayoutCacheKey& k) const noexcept;
   };
+
+  // A decode layout that holds every weight on the device and would whatever the experts' heat.  Heat and the previous
+  // layout only order what competes for room, a larger budget only leaves more of it free, a session only names its
+  // own objects, and a position in its context bucket only moves what a round costs, so for the same request otherwise
+  // this layout is the solve's answer whatever those are, but for two fields: its layers list their experts by the
+  // heat it was solved with, and its price (exec_ms, total_cost_ms) is the round's at the position that solved it.  A
+  // decode layout's price only predicts its rounds' time (Generation reconciles sampled rounds against it), and one
+  // session's rounds already take the price of the first position of their bucket throughout it (the decode layout
+  // cache).
+  struct SettledLayout {
+    const interfaces::ModuleNode* tree = nullptr;
+    DecodeLayoutCacheKey key;  // settled_key of its request
+    uint64_t device_budget = 0;
+    KeySet session_resident;   // RuntimeStateSnapshot::session_resident_keys and fixed_host_pageable_keys it was
+    KeySet host_pageable;      // solved under
+    std::shared_ptr<const UnifiedPlan> plan;
+    std::vector<int> session_objects;  // the objects of its manifest a session names
+    std::vector<int> native_kv;        // of those, the exact K/V its visits read through a native indexer
+  };
+  // One a request, the last used first: sessions of several lengths, each in its own context bucket, take turns.
+  static constexpr size_t kSettledLayoutCap = 8;
+  std::vector<SettledLayout> settled_;
+  static DecodeLayoutCacheKey settled_key(DecodeLayoutCacheKey key);  // less budget, session, heat and previous layout
+  // The settled layout of this request as `req`'s session names it, or null when none answers it.
+  std::shared_ptr<const UnifiedPlan> settled_layout(const PlanRequest& req, const DecodeLayoutCacheKey& ckey,
+                                                    const interfaces::ManifestRequest& dec_req);
+  void store_settled_layout(SettledLayout settled);
+  void store_decode_layout(const DecodeLayoutCacheKey& ckey, std::shared_ptr<const UnifiedPlan> plan);
 
   // Where a wide request's passes end (WorkBatch::prefill_passes), compared whole: the cuts it holds (cut_count of
   // them; slots past it are not part of the key), the chunk, base and alignment rules, and seq_limits only when the
@@ -497,6 +686,7 @@ class UnifiedPlanner {
   // (ResourceStep::pos_begin), so the exact start and session are part of the key; steady decode keeps decode_layout_cache_.
   struct WideCacheKey {
     int rows = 0;
+    uint64_t stage_ring_floor_bytes = 0;  // RuntimeStateSnapshot's: every pass walk sizes its ring with it
     int64_t pos_begin = 0;
     uint64_t session_id = 0;
     KvGeometryKey kv_geometry;  // the bound session's K/V geometry (canonical, held), as DecodeLayoutCacheKey's
@@ -534,14 +724,23 @@ class UnifiedPlanner {
     // The bound layout the plan's winner and move-in were priced from. Held, so its address cannot be reused by a
     // newer layout while the entry lives (no ABA); a hit needs this layout (the same pointer, or equal content).
     std::shared_ptr<const ActiveWeightLayout> source;
+    // The bound decode pool its moves were priced against (RuntimeStateSnapshot::decode_pool), held the same way.
+    std::shared_ptr<const BoundPool> pool;
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
 
-  std::unordered_map<DecodeLayoutCacheKey, std::shared_ptr<const UnifiedPlan>, DecodeLayoutCacheKeyHash>
-      decode_layout_cache_;
+  struct DecodeLayoutCacheEntry {
+    std::shared_ptr<const UnifiedPlan> plan;
+    uint64_t last_use = 0;  // decode_layout_clock_
+  };
+  // Every session and every version of the experts' heat makes entries: past the cap the least recently used leaves.
+  static constexpr size_t kDecodeLayoutCacheCap = 64;
+  std::unordered_map<DecodeLayoutCacheKey, DecodeLayoutCacheEntry, DecodeLayoutCacheKeyHash> decode_layout_cache_;
+  uint64_t decode_layout_clock_ = 0;
   std::unordered_map<WideCacheKey, WideCacheEntry, WideCacheKeyHash> wide_cache_;
   uint64_t decode_layout_cache_hits_ = 0;
   uint64_t decode_layout_cache_misses_ = 0;
+  uint64_t decode_layout_reuses_ = 0;
   uint64_t wide_cache_hits_ = 0;
   uint64_t wide_cache_misses_ = 0;
   KvGeometryInterner kv_geometries_;  // the cache keys' geometry identities (cleared with the caches)

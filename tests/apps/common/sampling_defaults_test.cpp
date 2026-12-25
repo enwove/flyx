@@ -32,7 +32,35 @@ void identities() {
   check_row(d.get(Mode::Thinking, true), .6f, .95f, 20, 0, "0.8B image with thinking");
   check_row(d.thinking_coding, .6f, .95f, 20, 0, "explicit precise coding");
   check(d.thinking.top_k.origin == Origin::ModelProfile, "profile origin");
-  check(sampling_defaults(h, {}, true).profile_model.empty(), "attached adapter changes model identity");
+  const json peft_companion = json::array({
+      {{"arch", "lora"}, {"kind", "lora"}, {"lora", {{"rank", 8}}}, {"source", {{"lora", "my-adapter"}}}},
+  });
+  json gguf_4b = gguf("qwen35", "Qwen3.5-4B");
+  auto base_gguf = sampling_defaults(gguf_4b, {});
+  json gguf_4b_lora = gguf_4b;
+  gguf_4b_lora["companions"] = peft_companion;
+  auto lora_gguf = sampling_defaults(gguf_4b_lora, {});
+  check(lora_gguf.profile_model == "Qwen/Qwen3.5-4B", "GGUF with runtime PEFT LoRA keeps profile_model");
+  check(lora_gguf.thinking.temperature.origin == Origin::ModelProfile &&
+            lora_gguf.thinking.presence_penalty.origin == Origin::ModelProfile,
+        "GGUF with runtime PEFT LoRA keeps ModelProfile origin");
+  check_row(lora_gguf.thinking, 1.f, .95f, 20, 1.5f, "GGUF with runtime PEFT LoRA thinking defaults");
+  check(lora_gguf.warnings.empty(), "GGUF with runtime PEFT LoRA has no warnings");
+  check(lora_gguf.describe() == base_gguf.describe(),
+        "GGUF with runtime PEFT LoRA matches base sampling_defaults().describe()");
+  json flyx_4b = {{"arch", "qwen35"}, {"source", {{"repo", "Qwen/Qwen3.5-4B"}}}};
+  auto base_flyx = sampling_defaults(flyx_4b, {});
+  json flyx_4b_lora = flyx_4b;
+  flyx_4b_lora["companions"] = peft_companion;
+  auto lora_flyx = sampling_defaults(flyx_4b_lora, {});
+  check(lora_flyx.profile_model == "Qwen/Qwen3.5-4B", ".flyx with runtime PEFT LoRA keeps profile_model");
+  check(lora_flyx.thinking.temperature.origin == Origin::ModelProfile &&
+            lora_flyx.thinking.presence_penalty.origin == Origin::ModelProfile,
+        ".flyx with runtime PEFT LoRA keeps ModelProfile origin");
+  check_row(lora_flyx.thinking, 1.f, .95f, 20, 1.5f, ".flyx with runtime PEFT LoRA thinking defaults");
+  check(lora_flyx.warnings.empty(), ".flyx with runtime PEFT LoRA has no warnings");
+  check(lora_flyx.describe() == base_flyx.describe(),
+        ".flyx with runtime PEFT LoRA matches base sampling_defaults().describe()");
   h["gguf"]["general.name"] = "Domain-Qwen3.5-0.8B";
   check_row(sampling_defaults(h, {}).thinking, .6f, .95f, 20, 0, "a base model URL alone cannot select a profile");
   h = gguf("qwen35", "Qwen3.5-0.8B");
@@ -72,10 +100,10 @@ void precedence() {
   check_row(d.non_thinking, .7f, .8f, 20, 1.5f, "27B non-thinking");
   check(d.thinking.temperature.origin == Origin::ModelProfile, "verified profile wins over flat GGUF");
   h["generation"]["sampling"] = {{"temperature", .3}, {"do_sample", false}, {"top_k", 11}};
-  d = sampling_defaults(h, {}, true);
-  check_row(d.thinking, 0.f, .95f, 11, 0, "adapter inherits HF do_sample and top_k over flat GGUF");
   g["general.finetune"] = "domain";
-  check_row(sampling_defaults(h, {}).non_thinking, 0.f, .95f, 11, 0, "fine-tune inherits its flat metadata");
+  d = sampling_defaults(h, {});
+  check_row(d.thinking, 0.f, .95f, 11, 0, "fine-tune inherits HF do_sample and top_k over flat GGUF (thinking)");
+  check_row(d.non_thinking, 0.f, .95f, 11, 0, "fine-tune inherits HF do_sample and top_k over flat GGUF (non_thinking)");
   g.erase("general.finetune");
   auto& modes = h["recommended"]["sampling"];
   modes["default"] = {{"top_k", 0}, {"frequency_penalty", .5}, {"temperature", .4}};

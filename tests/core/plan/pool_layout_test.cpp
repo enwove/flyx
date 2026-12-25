@@ -838,6 +838,60 @@ void prefill_moves_one_layer_where_an_update_left_the_bottom_short() {
         "the head takes the bottom, L11 moves into L14's slot and L10 to L1 stay (" + std::to_string(n) + " stayed)");
 }
 
+// Weights that all stay: the update returns the slots it was given, whatever the order they are asked for in, and a
+// prefill pass above whose arena every one of them lies keeps the decode layout's slots, with or without all of them.
+void unchanged_objects_keep_their_slots() {
+  ResourceManifest m;
+  std::vector<int> ids;
+  std::mt19937 rng(3);
+  for (int i = 0; i < 300; ++i)
+    ids.push_back(add(m, "e" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, i / 30,
+                      (1 + rng() % 4) * plan::kPoolSlotAlignment, uint32_t(i % 30)));
+  PoolLayoutRequest all;
+  all.objects = ids;
+  all.heat.assign(m.objects.size(), 0.0);
+  for (double& h : all.heat) h = double(rng() % 100);
+  // Two rounds of swaps leave slots out of the watermark's order.
+  PoolLayoutRequest part = all;
+  part.objects.erase(part.objects.begin() + 40, part.objects.begin() + 70);
+  const PoolLayout first = plan::build_pool_layout(m, part);
+  const PoolLayout held = plan::update_pool_layout(m, all, &first, first.end_bytes * 2);
+  check(held.valid && validate_pool_layout(m, held).empty() && held.slots.size() == ids.size(),
+        "the pool that takes thirty more experts is valid");
+
+  const auto equal = [](const PoolLayout& a, const PoolLayout& b) {
+    if (a.end_bytes != b.end_bytes || a.slots.size() != b.slots.size()) return false;
+    for (size_t i = 0; i < a.slots.size(); ++i)
+      if (a.slots[i].object_id != b.slots[i].object_id || a.slots[i].offset != b.slots[i].offset ||
+          a.slots[i].bytes != b.slots[i].bytes)
+        return false;
+    return true;
+  };
+  PoolLayoutRequest again = all;
+  std::shuffle(again.objects.begin(), again.objects.end(), rng);
+  for (double& h : again.heat) h = double(rng() % 100);
+  const PoolLayout same = plan::update_pool_layout(m, again, &held, held.end_bytes);
+  check(same.valid && equal(same, held), "an update for the objects the pool holds returns its slots");
+
+  // Every weight sits above an arena of no bytes; the slots a decode copies twice keep their mark.
+  PoolLayout dual = held;
+  dual.slots[0].dual_copy = true;
+  dual.dual_copy_boundary = dual.slots[0].offset + dual.slots[0].bytes;
+  dual.dual_copy_bytes = dual.slots[0].bytes;
+  const PoolLayout pf = plan::build_prefill_resident_slots(m, again, 0, &dual, held.end_bytes, held.end_bytes);
+  check(pf.valid && equal(pf, held) && pf.slots[0].dual_copy, "a prefill pass that displaces no weight keeps every slot");
+  PoolLayoutRequest fewer = again;
+  fewer.objects.resize(200);
+  const PoolLayout sub = plan::build_prefill_resident_slots(m, fewer, 0, &held, held.end_bytes, held.end_bytes);
+  bool stays = sub.valid && validate_pool_layout(m, sub).empty() && sub.slots.size() == 200;
+  for (const auto& s : sub.slots) {
+    const auto h = std::find_if(held.slots.begin(), held.slots.end(),
+                                [&](const plan::PoolSlotLayout& t) { return t.object_id == s.object_id; });
+    stays = stays && h != held.slots.end() && h->offset == s.offset;
+  }
+  check(stays, "so does one that keeps only some of them");
+}
+
 // The room past the packed bytes: one of each routed layer's largest experts, each at the slot alignment.
 void fragment_room() {
   check(plan::decode_pool_fragment_bytes({}) == 0, "a model without routed layers gets no room past its pool");
@@ -860,6 +914,7 @@ int main() {
   clobbers();
   promotions();
   incremental_update_and_prefill_slots();
+  unchanged_objects_keep_their_slots();
   moe_scale();
   swap_fills_holes_by_size();
   return test::finish("pool_layout_test");

@@ -456,7 +456,7 @@ int cmd_run(const Args& a) {
 
 int cmd_chat(const Args& a) {
   auto e = load(a);
-  auto defaults = apps::sampling_defaults(e->model_file().header(), a.sampling_overrides, !a.engine.lora_file.empty());
+  auto defaults = apps::sampling_defaults(e->model_file().header(), a.sampling_overrides);
   std::fprintf(stderr, "sampling_defaults %s\n", defaults.log_text().c_str());
   auto mode = a.chat_options.enable_thinking ? apps::SamplingMode::Thinking : apps::SamplingMode::NonThinking;
   SamplingParams sampling = defaults.get(mode).params();
@@ -676,6 +676,30 @@ bool last_token_drafted(const flyx_round_result& r) {
   return true;
 }
 
+// What the decode rounds' expert cache did since the model opened (all zero: the backend has none).  Waits for the
+// rounds still running.
+flyx_expert_cache_stats expert_cache_now(const Engine& e) {
+  flyx_expert_cache_stats c{};
+  if (const flyx_backend_api* api = e.api(); !api->expert_cache_stats || api->expert_cache_stats(e.bmodel(), &c) != 0)
+    c = {};
+  return c;
+}
+
+struct ExpertCacheUse {
+  uint64_t plans = 0, on_gpu = 0, copied = 0, in_place = 0;  // a layer's round, then its distinct experts
+  uint64_t experts() const { return on_gpu + copied + in_place; }
+  std::string text() const {
+    char b[160];
+    std::snprintf(b, sizeof(b), "%.2f%% of the routed experts on the GPU, %.2f copied and %.2f read in place a layer's round",
+                  experts() ? 100.0 * double(on_gpu) / double(experts()) : 0.0,
+                  plans ? double(copied) / double(plans) : 0.0, plans ? double(in_place) / double(plans) : 0.0);
+    return b;
+  }
+};
+ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_expert_cache_stats& b) {
+  return {b.rounds - a.rounds, b.pinned + b.hits - a.pinned - a.hits, b.fills - a.fills, b.mapped - a.mapped};
+}
+
 // bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
 // the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
@@ -778,6 +802,7 @@ int cmd_bench_prompts(const Args& a) {
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
   double ms = 0;
+  const flyx_expert_cache_stats cache0 = expert_cache_now(*e);
   const double cpu0 = os::process_usage().cpu_seconds, wall0 = os::now_ms();
   // The totals, then the record (with `error` when a prompt failed: the prompts before it).
   auto finish = [&](const std::string& error) {
@@ -796,6 +821,13 @@ int cmd_bench_prompts(const Args& a) {
                  "(decode), %.0f s in all (%s, widths %s)\n",
                  lines.size(), ended, tok, rounds, per_round, tok_s, wall_ms / 1000.0, e->backend_name().c_str(),
                  widths_str(*e).c_str());
+    const flyx_expert_cache_stats cache = expert_cache_now(*e);
+    if (const ExpertCacheUse use = expert_cache_since(cache0, cache); use.plans) {
+      std::fprintf(a.json && a.json_file.empty() ? stderr : stdout,
+                   "expert cache: %d experts of %d layers, %.0f MiB: %s\n", cache.slots, cache.layers,
+                   double(cache.slot_bytes) / double(1 << 20), use.text().c_str());
+      record["expert_cache"] = {{"slots", cache.slots}, {"layers", cache.layers}, {"bytes", cache.slot_bytes}};
+    }
     std::fflush(stdout);
     if (!a.json) return error.empty() ? 0 : 1;
     // The record with a prompt a line, so that it reads (and diffs) by prompt.
@@ -808,6 +840,7 @@ int cmd_bench_prompts(const Args& a) {
   };
   std::optional<Session> shared;
   if (a.reuse_session) shared.emplace(e.get());
+  flyx_expert_cache_stats cache_seen = cache0;
   for (size_t i = 0; i < prepared.size(); ++i) {
     const PreparedRequest ran = std::move(prepared[i]);  // its grammar's state goes with it once the prompt has run
     const GenerateRequest& gen = ran.gen;
@@ -867,6 +900,10 @@ int cmd_bench_prompts(const Args& a) {
                  u.new_tokens, u.decode_ms,
                  u.decode_ms > 0 ? (u.new_tokens - 1) * 1000.0 / u.decode_ms : 0,
                  u.rounds ? double(u.new_tokens - 1) / u.rounds : 0, finish_reason);
+    const flyx_expert_cache_stats cache = expert_cache_now(*e);
+    const ExpertCacheUse use = expert_cache_since(cache_seen, cache);
+    cache_seen = cache;
+    if (use.plans && a.verbose) std::fprintf(stderr, "          expert cache: %s\n", use.text().c_str());
     tok += u.new_tokens - 1;
     ms += u.decode_ms;
     rounds += u.rounds;
@@ -906,6 +943,8 @@ int cmd_bench_prompts(const Args& a) {
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
                                    {"trace", steps},
+                                   {"expert_cache", {{"plans", use.plans}, {"on_gpu", use.on_gpu},
+                                                     {"copied", use.copied}, {"in_place", use.in_place}}},
                                    {"trace_ms", steps_ms}}
                         .dump());
   }

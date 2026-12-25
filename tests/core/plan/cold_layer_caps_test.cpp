@@ -6,8 +6,10 @@
 //     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
 //     every expert resident, no CPU target even when forced (no workers needed);
+//   * a prompt pass's in-place expert reads priced at the backend's pass rate on the layers whose passes do not copy
+//     their experts, at the mapped rate elsewhere;
 //   * probe_hardware reads the caps before any backend fact (plan_facts), and keeps none where the backend has
-//     bound nothing yet, errs, or reports another layer count on the second read.
+//     bound nothing yet, errs, or reports another layer count on the second read; it takes the pass rate.
 // CPU only, synthetic inputs (no device, no weights); the times are formula outputs, not GPU measurements.
 #include <algorithm>
 #include <cstdint>
@@ -123,6 +125,56 @@ HardwareSpeeds cpu_favoured_speeds() {
   sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}, {512, 160.0e9}, {4096, 200.0e9}};
   sp.cpu_cold_bit_exact_with_gpu = true;
   return sp;
+}
+
+// A prompt pass's experts left in host memory are read at the pass's own rate where the layer's passes do not copy
+// them (no FLYX_COLD_CAP_PASS_GATHER, flyx_plan_facts::pass_read_measured): pass_expert_read_bytes_per_ms states that
+// rate on prompt layer steps of more than FLYX_MAX_ROWS rows alone, and build_step_speeds_from_hardware hands it to the
+// walk's price step by step.  The manifest's bytes stay bytes.
+void test_pass_expert_read_rate() {
+  HardwareSpeeds sp = cpu_favoured_speeds();  // mapped reads at 2 GB/s
+  sp.pass_host_read_bytes_per_ms = 0.5e6;     // a pass reading in place at a quarter of that
+  sp.cold_layer_caps = {kAll | FLYX_COLD_CAP_PASS_GATHER, kAll, 0u};
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = 32;
+  req.context = 4096;
+  const ResourceManifest m = build_manifest(req);
+  auto rate = [](const HardwareSpeeds& speeds, const ResourceManifest& man, int layer) {
+    for (const auto& st : man.steps)
+      if (st.kind == StepKind::layer && st.physical_layer == layer) return speeds.pass_expert_read_bytes_per_ms(st);
+    return -1.0;
+  };
+  check(rate(sp, m, 0) == 0.0, "a layer whose passes copy its experts: its reads priced as copies, at the mapped rate");
+  check(rate(sp, m, 1) == 0.5e6 && rate(sp, m, 2) == 0.5e6,
+        "layers whose passes read their experts in place: at the pass rate");
+  for (const auto& st : m.steps) {
+    if (st.kind != StepKind::layer) check(sp.pass_expert_read_bytes_per_ms(st) == 0.0, "embed and head: mapped rate");
+  }
+  PrefillStepSpeeds steps;
+  std::string err;
+  const bool built = build_step_speeds_from_hardware(m, sp, {}, &steps, &err) &&
+                     steps.pass_expert_read_bytes_per_ms.size() == m.steps.size();
+  check(built, "the walk's speeds state one expert read rate a step: " + err);
+  for (size_t s = 0; built && s < m.steps.size(); ++s) {
+    check(steps.pass_expert_read_bytes_per_ms[s] == sp.pass_expert_read_bytes_per_ms(m.steps[s]),
+          "each step's expert reads at its own rate");
+  }
+  auto mapped = [&](const HardwareSpeeds& speeds, int rows, const char* what) {
+    ManifestRequest r = req;
+    r.rows = rows;
+    check(rate(speeds, build_manifest(r), 1) == 0.0, what);
+  };
+  mapped(sp, FLYX_MAX_ROWS, "a pass of no more rows than a round's: the round kernels, at the mapped rate");
+  HardwareSpeeds unmeasured = sp;
+  unmeasured.pass_host_read_bytes_per_ms = 0.0;
+  mapped(unmeasured, 32, "no measured pass rate: priced as copies");
+  HardwareSpeeds fast = sp;
+  fast.pass_host_read_bytes_per_ms = 4.0e6;
+  mapped(fast, 32, "a pass rate above the mapped one: the mapped rate");
+  HardwareSpeeds no_caps = sp;
+  no_caps.cold_layer_caps.clear();
+  mapped(no_caps, 32, "no caps: nothing known of the layers' passes");
 }
 
 PlanRequest decode_request(const HardwareSpeeds* sp, uint64_t device_bytes, bool force) {
@@ -394,6 +446,7 @@ int mock_cold_layer_caps(flyx_bmodel*, uint32_t* out, uint32_t capacity, uint32_
 int mock_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
   g_mock->order.push_back("plan_facts");
   *out = {};
+  out->pass_read_measured = 3.0e9;
   return 0;
 }
 
@@ -414,6 +467,8 @@ void test_registry_reads_caps_first() {
   mock.caps = {kAll, 0u, FLYX_COLD_CAP_CPU_GATE_UP};
   const auto sp = exec::probe_hardware(req);
   check(sp.cold_layer_caps == mock.caps, "the caps are the backend's, layer by layer");
+  check(sp.pass_host_read_bytes_per_ms == 0.0,
+        "the probe takes no prompt pass's in-place expert read rate: the engine reads it once the experts are bound");
   check(!mock.order.empty() && mock.order.front() == "cold_layer_caps" &&
             std::find(mock.order.begin(), mock.order.end(), "plan_facts") != mock.order.end(),
         "the caps are read before any backend fact or probe");
@@ -455,6 +510,7 @@ void test_registry_reads_caps_first() {
 
 int main() {
   test_speeds_rules();
+  test_pass_expert_read_rate();
   test_routed_split();
   test_split_after_spill();
   test_zero_pin_limit();

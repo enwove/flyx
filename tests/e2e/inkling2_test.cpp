@@ -3458,8 +3458,18 @@ struct TinyAdapter {
   };
   int rank = 8;
   float alpha = 16.f;
+  bool use_rslora = false;
+  std::vector<std::pair<std::string, int>> rank_pattern;
+  std::vector<std::pair<std::string, double>> alpha_pattern;
+  std::map<std::string, std::pair<int, double>> resolved;  // module_key -> (rank, scale); empty => uniform (rank, alpha/rank)
   std::map<std::string, Tensor> t;  // its name in the file -> its shape and values
   const float* at(const std::string& name) const { return t.at(name).v.data(); }
+  bool has(const std::string& name) const { return t.count(name) != 0; }
+  std::pair<int, double> module_rs(const std::string& module_key) const {
+    if (auto it = resolved.find(module_key); it != resolved.end()) return it->second;
+    const double s = use_rslora ? double(alpha) / std::sqrt(double(rank)) : double(alpha) / double(rank);
+    return {rank, s};
+  }
 };
 
 // The relative attention's linears an adapter reaches: as the GGUF names them, as Tinker does, and their [out, in].
@@ -3509,12 +3519,23 @@ TinyAdapter make_adapter(const TinySpec& c, uint32_t seed) {
 // The adapter's directory as PEFT writes one: adapter_config.json and adapter_model.safetensors.
 void write_adapter(const std::filesystem::path& dir, const TinyAdapter& a) {
   std::filesystem::create_directories(dir);
-  std::ofstream(dir / "adapter_config.json") << json{{"peft_type", "LORA"},
-                                                     {"r", a.rank},
-                                                     {"lora_alpha", a.alpha},
-                                                     {"target_modules", "all-linear"},
-                                                     {"base_model_name_or_path", "tiny-inkling2"}}
-                                                    .dump();
+  nlohmann::ordered_json cfg = {{"peft_type", "LORA"},
+                                {"r", a.rank},
+                                {"lora_alpha", a.alpha},
+                                {"use_rslora", a.use_rslora},
+                                {"target_modules", "all-linear"},
+                                {"base_model_name_or_path", "tiny-inkling2"}};
+  if (!a.rank_pattern.empty()) {
+    nlohmann::ordered_json rp = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : a.rank_pattern) rp[k] = v;
+    cfg["rank_pattern"] = std::move(rp);
+  }
+  if (!a.alpha_pattern.empty()) {
+    nlohmann::ordered_json ap = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : a.alpha_pattern) ap[k] = v;
+    cfg["alpha_pattern"] = std::move(ap);
+  }
+  std::ofstream(dir / "adapter_config.json") << cfg.dump();
   json h = json::object();
   size_t at = 0;
   for (const auto& [name, t] : a.t) {
@@ -3529,42 +3550,166 @@ void write_adapter(const std::filesystem::path& dir, const TinyAdapter& a) {
   for (const auto& [name, t] : a.t) f.write(reinterpret_cast<const char*>(t.v.data()), std::streamsize(t.v.size() * 4));
 }
 
-// The adapter merged into the F32 weight `name` of a model written with f32_linears: W += (alpha / r) B A, in double.
+// The adapter merged into the F32 weight `name` of a model written with f32_linears: W += scale B A, in double
+// (per-linear rank and float32 scale matching PEFT's rank_pattern / alpha_pattern / use_rslora).
 void merge_adapter(const TinyAdapter& a, const TinySpec& c, const std::string& name, std::vector<float>* w) {
-  const int r = a.rank, E = c.n_experts, I = c.inter, H = c.H;
-  const double s = double(a.alpha) / r;
+  const int E = c.n_experts, I = c.inter, H = c.H;
   // W [N, K] += s B [N, r] A [r, K]
-  auto add = [&](float* W, int N, int K, const float* B, const float* A) {
+  auto add = [&](float* W, int N, int K, int r, double s, const float* B, const float* A) {
+    if (r <= 0) return;
+    const double sf = double(float(s));  // float32 scale as backends apply it
     for (int n = 0; n < N; ++n)
       for (int k = 0; k < K; ++k) {
         double d = 0;
         for (int j = 0; j < r; ++j) d += double(B[size_t(n) * r + j]) * A[size_t(j) * K + k];
-        W[size_t(n) * K + k] = float(double(W[size_t(n) * K + k]) + s * d);
+        W[size_t(n) * K + k] = float(double(W[size_t(n) * K + k]) + sf * d);
       }
   };
-  if (name == "output.weight")
-    return add(w->data(), c.vocab_padded, H, a.at("language_model.lm_head.lora_B.weight"),
-               a.at("language_model.lm_head.lora_A.weight"));
+  if (name == "output.weight") {
+    const std::string mk = "language_model.lm_head";
+    if (!a.has(mk + ".lora_A.weight")) return;
+    const auto [r, s] = a.module_rs(mk);
+    return add(w->data(), c.vocab_padded, H, r, s, a.at(mk + ".lora_B.weight"), a.at(mk + ".lora_A.weight"));
+  }
   const std::string suffix = ".weight";
   if (name.rfind("blk.", 0) != 0 || name.size() <= suffix.size() || !name.ends_with(suffix)) return;
   const size_t dot = name.find('.', 4);
   const std::string p = "language_model.layers." + name.substr(4, dot - 4) + ".";
   const std::string linear = name.substr(dot + 1, name.size() - dot - 1 - suffix.size());
   for (const AdaptedLinear& l : rel_linears(c))
-    if (linear == l.gguf)
-      return add(w->data(), l.out, l.in, a.at(p + "attn." + l.tinker + ".lora_B.weight"),
-                 a.at(p + "attn." + l.tinker + ".lora_A.weight"));
-  if (linear == "ffn_gate_up_exps")  // [E, 2I, H]: an expert's gate rows, then its up rows
+    if (linear == l.gguf) {
+      const std::string mk = p + "attn." + l.tinker;
+      if (!a.has(mk + ".lora_A.weight")) return;
+      const auto [r, s] = a.module_rs(mk);
+      return add(w->data(), l.out, l.in, r, s, a.at(mk + ".lora_B.weight"), a.at(mk + ".lora_A.weight"));
+    }
+  if (linear == "ffn_gate_up_exps") {  // [E, 2I, H]: an expert's gate rows, then its up rows
+    const std::string mk1 = p + "mlp.experts.w1", mk3 = p + "mlp.experts.w3";
+    const auto [r1, s1] = a.has(mk1 + ".lora_A.weight") ? a.module_rs(mk1) : std::pair{0, 0.0};
+    const auto [r3, s3] = a.has(mk3 + ".lora_A.weight") ? a.module_rs(mk3) : std::pair{0, 0.0};
     for (int e = 0; e < E; ++e) {
       float* W = w->data() + size_t(e) * 2 * I * H;
-      add(W, I, H, a.at(p + "mlp.experts.w1.lora_B.weight") + size_t(e) * I * r, a.at(p + "mlp.experts.w1.lora_A.weight"));
-      add(W + size_t(I) * H, I, H, a.at(p + "mlp.experts.w3.lora_B.weight") + size_t(e) * I * r,
-          a.at(p + "mlp.experts.w3.lora_A.weight"));
+      if (r1 > 0) add(W, I, H, r1, s1, a.at(mk1 + ".lora_B.weight") + size_t(e) * I * r1, a.at(mk1 + ".lora_A.weight"));
+      if (r3 > 0)
+        add(W + size_t(I) * H, I, H, r3, s3, a.at(mk3 + ".lora_B.weight") + size_t(e) * I * r3,
+            a.at(mk3 + ".lora_A.weight"));
     }
-  if (linear == "ffn_down_exps")  // [E, H, I]
+  }
+  if (linear == "ffn_down_exps") {  // [E, H, I]
+    const std::string mk2 = p + "mlp.experts.w2";
+    if (!a.has(mk2 + ".lora_A.weight")) return;
+    const auto [r2, s2] = a.module_rs(mk2);
     for (int e = 0; e < E; ++e)
-      add(w->data() + size_t(e) * H * I, H, I, a.at(p + "mlp.experts.w2.lora_B.weight"),
-          a.at(p + "mlp.experts.w2.lora_A.weight") + size_t(e) * r * I);
+      add(w->data() + size_t(e) * H * I, H, I, r2, s2, a.at(mk2 + ".lora_B.weight"),
+          a.at(mk2 + ".lora_A.weight") + size_t(e) * r2 * I);
+  }
+}
+
+// Variable-rank PEFT adapter exercising rank_pattern, alpha_pattern, use_rslora, r=0 global, rank-0 skipped linears,
+// non-multiples of 8 (3, 5) beside multiples of 8 (8, 16), output-only attention (L0 o-only), output-only MoE (L0
+// down-only), gate-only MoE (L1 w1+w2), up-only MoE (L2 w3-only), heterogeneous MoE (L3 w1=3,w3=16,w2=5), regex and
+// insertion-order precedence (L4/L5), and non-multiple-of-8 head adapter (r=5).
+TinyAdapter make_variable_adapter(const TinySpec& c, uint32_t seed) {
+  std::mt19937 rng(seed);
+  TinyAdapter a;
+  a.rank = 0;
+  a.alpha = 8.f;
+  a.use_rslora = true;
+  // Ordered patterns (exact HF PEFT first-match insertion order):
+  a.rank_pattern = {
+      {"layers.0.attn.wo_ud", 5},       {"layers.0.mlp.experts.w2", 3},
+      {"layers.1.attn.wq_du", 3},       {"layers.1.attn.wv_dv", 8},
+      {"layers.1.attn.wo_ud", 16},      {"layers.1.attn.gate_attn", 5},
+      {"layers.1.mlp.experts.w1", 5},   {"layers.1.mlp.experts.w2", 8},
+      {"layers.2.attn.wq_du", 16},      {"layers.2.attn.wk_dv", 5},
+      {"layers.2.attn.gate_attn", 3},   {"layers.2.attn.wr_du", 8},
+      {"layers.2.mlp.experts.w3", 16},  {"layers.3.attn.wq_du", 8},
+      {"layers.3.attn.wk_dv", 3},       {"layers.3.attn.wv_dv", 5},
+      {"layers.3.attn.wo_ud", 16},      {"layers.3.attn.gate_attn", 8},
+      {"layers.3.attn.wr_du", 3},       {"layers.3.mlp.experts.w1", 3},
+      {"layers.3.mlp.experts.w3", 16},  {"layers.3.mlp.experts.w2", 5},
+      {"layers\\.5\\..*", 0},           // precedes general layers.[45] regex: disables all of layer 5
+      {"layers\\.[45]\\.attn\\.w[qv]_d[uv]", 8},
+      {"layers\\.4\\.mlp\\.experts\\.w[12]", 5},
+      {"lm_head", 5},
+  };
+  a.alpha_pattern = {
+      {"layers.3.attn.gate_attn", 24.0},  // differs from layers.3.attn.wq_du (same rank 8, distinct scale)
+      {"layers.3.mlp.experts.w3", 32.0},
+      {"layers\\.1\\.attn\\..*", 12.0},
+      {"wo_ud", 20.0},
+      {"lm_head", 16.0},
+  };
+  // Explicit per-linear (rank, alpha) matching the patterns above so merge_adapter verifies exact resolution.
+  const std::map<std::string, std::pair<int, double>> want = {
+      {"language_model.layers.0.attn.wo_ud", {5, 20.0}},
+      {"language_model.layers.0.mlp.experts.w2", {3, 8.0}},
+      {"language_model.layers.1.attn.wq_du", {3, 12.0}},
+      {"language_model.layers.1.attn.wv_dv", {8, 12.0}},
+      {"language_model.layers.1.attn.wo_ud", {16, 12.0}},
+      {"language_model.layers.1.attn.gate_attn", {5, 12.0}},
+      {"language_model.layers.1.mlp.experts.w1", {5, 8.0}},
+      {"language_model.layers.1.mlp.experts.w2", {8, 8.0}},
+      {"language_model.layers.2.attn.wq_du", {16, 8.0}},
+      {"language_model.layers.2.attn.wk_dv", {5, 8.0}},
+      {"language_model.layers.2.attn.gate_attn", {3, 8.0}},
+      {"language_model.layers.2.attn.wr_du", {8, 8.0}},
+      {"language_model.layers.2.mlp.experts.w3", {16, 8.0}},
+      {"language_model.layers.3.attn.wq_du", {8, 8.0}},
+      {"language_model.layers.3.attn.wk_dv", {3, 8.0}},
+      {"language_model.layers.3.attn.wv_dv", {5, 8.0}},
+      {"language_model.layers.3.attn.wo_ud", {16, 20.0}},
+      {"language_model.layers.3.attn.gate_attn", {8, 24.0}},
+      {"language_model.layers.3.attn.wr_du", {3, 8.0}},
+      {"language_model.layers.3.mlp.experts.w1", {3, 8.0}},
+      {"language_model.layers.3.mlp.experts.w3", {16, 32.0}},
+      {"language_model.layers.3.mlp.experts.w2", {5, 8.0}},
+      {"language_model.layers.4.attn.wq_du", {8, 8.0}},
+      {"language_model.layers.4.attn.wv_dv", {8, 8.0}},
+      {"language_model.layers.4.mlp.experts.w1", {5, 8.0}},
+      {"language_model.layers.4.mlp.experts.w2", {5, 8.0}},
+      {"language_model.lm_head", {5, 16.0}},
+  };
+  auto add = [&](const std::string& name, std::vector<int64_t> shape, float sd) {
+    size_t n = 1;
+    for (int64_t d : shape) n *= size_t(d);
+    std::vector<float> v(n);
+    for (float& x : v) {
+      const uint32_t u = uint32_t(f32_to_bf16(draw_normal(rng, 0.f, sd))) << 16;
+      std::memcpy(&x, &u, 4);
+    }
+    a.t[name] = {std::move(shape), std::move(v)};
+  };
+  auto emit_if = [&](const std::string& mk, auto&& fn) {
+    auto it = want.find(mk);
+    if (it == want.end() || it->second.first <= 0) return;
+    const int r = it->second.first;
+    const double al = it->second.second;
+    a.resolved[mk] = {r, al / std::sqrt(double(r))};
+    fn(r);
+  };
+  for (int i = 0; i < c.n_phys; ++i) {
+    const std::string p = "language_model.layers." + std::to_string(i) + ".";
+    for (const AdaptedLinear& l : rel_linears(c))
+      emit_if(p + "attn." + l.tinker, [&](int r) {
+        add(p + "attn." + l.tinker + ".lora_A.weight", {r, l.in}, 0.08f);
+        add(p + "attn." + l.tinker + ".lora_B.weight", {l.out, r}, 0.06f);
+      });
+    for (const char* w : {"w1", "w3"})
+      emit_if(p + "mlp.experts." + w, [&](int r) {
+        add(p + "mlp.experts." + w + ".lora_A.weight", {1, r, c.H}, 0.08f);
+        add(p + "mlp.experts." + w + ".lora_B.weight", {c.n_experts, c.inter, r}, 0.06f);
+      });
+    emit_if(p + "mlp.experts.w2", [&](int r) {
+      add(p + "mlp.experts.w2.lora_A.weight", {c.n_experts, r, c.inter}, 0.08f);
+      add(p + "mlp.experts.w2.lora_B.weight", {1, c.H, r}, 0.06f);
+    });
+  }
+  emit_if("language_model.lm_head", [&](int r) {
+    add("language_model.lm_head.lora_A.weight", {r, c.H}, 0.08f);
+    add("language_model.lm_head.lora_B.weight", {c.vocab_padded, r}, 0.06f);
+  });
+  return a;
 }
 
 // The logits of the prompt's last row and of the round after it (the prompt's greedy token its input).
@@ -4152,6 +4297,83 @@ void test_lora_two_stage(const std::filesystem::path& dir, const TinySpec& wide,
         what + ": two-stage DSpark sampled+penalties == plain");
 }
 
+void test_lora_rank_alpha_pattern(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
+                                  const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
+                                  const std::filesystem::path& dspark) {
+  std::printf("Inkling-2 with PEFT rank_pattern/alpha_pattern + use_rslora (%s)\n", backend.c_str());
+  TinySpec spec = base;
+  spec.f32_linears = true;
+  // Blind cpu_ref selection: seed 9129 is the first ascending seed >= 9124 whose float64 cpu_ref 24-step greedy reply
+  // keeps top1-top2 margin >= 2 * kLoraRoom (0.06; measured 0.072570, vs seed 9123's 0.023742 < kLoraRoom).
+  const TinyAdapter adapter = make_variable_adapter(spec, 9129);
+  const auto lora = (dir / "tinker_var_rank_adapter").string();
+  write_adapter(lora, adapter);
+  if (backend != "cuda") {
+    const auto f32 = dir / "tiny_inkling2_f32_vr.gguf", merged_f32 = dir / "tiny_inkling2_f32_vr_merged.gguf";
+    write_tiny_inkling2(f32, spec, false, 1102);
+    spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
+    write_tiny_inkling2(merged_f32, spec, false, 1102);
+    {
+      auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
+      auto merged = load_engine(merged_f32.string(), "cpu_ref");
+      auto plain = load_engine(f32.string(), "cpu_ref");
+      const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
+      check(same_tokens(fresh_gen(*adapted, prompt, 24), want),
+            "cpu_ref --lora (rank_pattern): greedy == merged model");
+      check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
+            "cpu_ref --lora (rank_pattern): sampled+penalties == merged model");
+      const auto logits = prompt_logits(*merged, prompt);
+      const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
+      const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
+      check(off < 1e-4, "cpu_ref --lora (rank_pattern): logits match merged model to " + std::to_string(off));
+      check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
+            "rank_pattern adapter moves logits (by " + std::to_string(moved) + ") and tokens");
+    }
+    {
+      auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+      auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
+                                 {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()},
+                                  .lora = lora});
+      check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
+            "cpu_ref --lora (rank_pattern): DSpark greedy == plain");
+    }
+    return;
+  }
+
+  auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+  double room = 0;
+  const auto want = reply_with_room(*ref, prompt, 24, &room);
+  check(want.size() == 24 && room >= 2 * kLoraRoom,
+        "rank_pattern: float64 cpu_ref reply keeps top1-top2 margin >= 2*kLoraRoom (" + std::to_string(room) + ")");
+  check(want != fresh_gen(*load_engine(bf16_gguf.string(), "cpu_ref"), prompt, 24),
+        "rank_pattern adapter changes bf16 model tokens");
+  auto cu = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .lora = lora});
+  const auto got = fresh_gen(*cu, prompt, 24);
+  const auto got_sampled = fresh_gen(*cu, prompt, 24, true);
+  // Like test_lora_part, CUDA vs float64 cpu_ref checks greedy (reply_with_room >= 2 * kLoraRoom); sampled+penalties
+  // (top_k=20, top_p=0.9, T=0.75) checks bit-identical CUDA paths (fusion=0, graphs=0, DSpark) and merged float64.
+  check(same_tokens(got, want), "cuda --lora (rank_pattern) greedy == float64 cpu_ref");
+  for (const char* opts : {"fusion=0", "graphs=0"}) {
+    auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*e, prompt, 24), got),
+          std::string("cuda --lora (rank_pattern), ") + opts + ": identical tokens");
+    check(same_tokens(fresh_gen(*e, prompt, 24, true), got_sampled),
+          std::string("cuda --lora (rank_pattern), ") + opts + ": identical sampled+penalties tokens");
+  }
+  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
+                    got),
+        "cuda --lora (rank_pattern), prefill_chunk=8: identical tokens");
+  for (const char* opts : {"", "fusion=0"}) {
+    auto drafted = load_engine(bf16_gguf.string(), "cuda",
+                               {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
+                                .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*drafted, prompt, 24), got),
+          std::string("Gate 4: cuda --lora (rank_pattern) DSpark greedy == plain ") + opts);
+    check(same_tokens(fresh_gen(*drafted, prompt, 24, true), got_sampled),
+          std::string("Gate 4: cuda --lora (rank_pattern) DSpark sampled+penalties == plain ") + opts);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4306,6 +4528,7 @@ int main(int argc, char** argv) {
               "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
       }
       test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
+      test_lora_rank_alpha_pattern(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
       if (backend == "cuda") test_lora_rounds(dir, spec, prompt, bf16_gguf, dspark_bf16);
       // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
       // runs it, and the CUDA load refuses it before allocating anything, saying why.
