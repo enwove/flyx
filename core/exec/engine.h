@@ -349,12 +349,12 @@ class Engine {
   void note_decoding(double now_ms, int decoding);
   // The decode layouts decoding moves between, weighed at a session's decode home with no other generation running
   // (Generation::ensure_decode_home) on what was decoded since the engine last weighed them (note_decoded: its tokens
-  // and the rounds that gave them, priced at each layout's prices of those rounds; layout_rate); `request` builds the
-  // planner's request of that decode home (its position, its session's binding, the runtime state), called only where
-  // there is something to weigh; `budget` the tokens that generation may still decode.  Each choice is a rental
-  // (plan::LayoutRental): decoding moves to the other layout once what it lost against it, with what the generation
-  // would lose there (tokens_per_generation within `budget`), reaches what the move costs, the rounds then priced as
-  // that layout's.
+  // and the rounds that gave them, priced at each layout's prices of those rounds or its best round's; layout_rate);
+  // `request` builds the planner's request of that decode home (its position, its session's binding, the runtime
+  // state), called only where there is something to weigh; `budget` the tokens that generation may still decode.  Each
+  // choice is a rental (plan::LayoutRental): decoding moves to the other layout once what it lost against it, with
+  // what the generation would lose there (tokens_per_generation within `budget`), reaches what the move costs, the
+  // rounds then priced as that layout's.
   //  - The sessions every decode layout is solved and priced for (RuntimeStateSnapshot::decode_sessions): one from the
   //    load, a lone user's; the sessions that decoded together since the last weighing (plan::DecodeConcurrency) where
   //    the layout solved for them leads the current one, both priced for that many sessions (price_layout_rounds).
@@ -776,9 +776,9 @@ class Engine {
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
   void install_round_prices(const LayoutRoundPrices& p);
   // The tokens a millisecond a layout of round prices `p` decodes `mix` at (plan::mixed_rate): its rounds at their
-  // prices in `p`, the tokens no round gave at the best of plans_' rounds (plain decoding's one token, a drafter's chain
-  // SpecController::layout_tokens; a tree is rated as none).  `p` priced for `sessions` decoding together: the tokens
-  // of all of them.
+  // prices in `p`, or at the best of plans_' rounds where that is less (plain decoding's one token, a drafter's chain
+  // SpecController::layout_tokens; a tree is rated as none), as are the tokens no round gave.  `p` priced for
+  // `sessions` decoding together: the tokens of all of them.
   double layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
   void refresh_cold_layer_caps();
   void refresh_expert_cache_layers();

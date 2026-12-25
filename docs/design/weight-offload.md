@@ -121,7 +121,9 @@ passage copied accepts many. Each layout is rated by the tokens a millisecond it
 `plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
 round plan: what a round's drafts kept is in the tokens it gave), and the tokens no round gave (a reply's first) at its
 best round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`), as
-the load rates the two before anything is decoded. Before the
+the load rates the two before anything is decoded. The rounds the sessions ran cost a layout no more than its best
+round would take for their tokens: its chooser takes that round, so a chat decoded by plain rounds where the drafter
+reads host memory rates the held layout at its drafted rounds, not at those plain ones. Before the
 load publishes either, each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
 (`UnifiedPlan::expert_cache_layers`); once it publishes one, both are priced again on the layers whose caches went live,
 so what the two differ by is where the drafter's weights are. A summary

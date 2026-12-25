@@ -17,7 +17,9 @@
 //   * each round at the layout's price of it (lookup rounds by width, the others by round plan), the tokens no round
 //     gave at its chain's rate, so a summary copied by lookup rounds and drafts that keep nearly all their drafts, and
 //     a chat whose drafts keep a few, can each lead in another layout;
-//   * every token from a round: the chain prices none;
+//   * a mix's rounds cost a layout no more than its chain's rate would take for their tokens, its chooser taking its
+//     best round: a chat decoded by plain rounds where the drafter's weights are read from host memory leads with them
+//     held, and decoding moves back there; every token from rounds that are the layout's best: the chain prices none;
 //   * prices of sessions decoding together: each session's round its share of the launch;
 //   * rounds and lookup widths past the prices add no time; mixes add, their timed wall time too.
 //   plan::LayoutTimes, what a layout's replies took against its prices:
@@ -156,8 +158,21 @@ void mix_prices_its_rounds_at_each_layout() {
   DecodedMix rounds_only = chat;
   rounds_only.tokens = rounds_only.round_tokens;
   check(mixed_rate(rounds_only, held_chain, held_rounds, held_lookup, 1) ==
-            mixed_rate(rounds_only, 2.0 * held_chain, held_rounds, held_lookup, 1),
-        "every token from a round: the chain prices none");
+            mixed_rate(rounds_only, 0.5 * held_chain, held_rounds, held_lookup, 1),
+        "every token from rounds that are the layout's best: the chain prices none");
+  // The same chats where the drafter's weights are read from host memory, whose chooser drafts none there: 1028 plain
+  // rounds.  At the held layout's price of a plain round (73.2 ms a token against 41.3) the held layout would trail
+  // and decoding would stay; its chooser drafts instead, so those tokens cost it no more than its chain's rate.
+  DecodedMix plain_chat;
+  plain_chat.tokens = 1036.0;
+  plain_chat.round_tokens = 1028.0;
+  plain_chat.rounds = {1028.0, 0.0};
+  const double held_plain = mixed_rate(plain_chat, held_chain, held_rounds, held_lookup, 1);
+  const double read_plain = mixed_rate(plain_chat, read_chain, read_rounds, read_lookup, 1);
+  check(std::abs(held_plain - held_chain) < 1e-12, "rounds the layout's best round beats: their tokens at its chain");
+  check(held_plain > read_plain, "a chat decoded by plain rounds with the drafter in host memory leads with it held");
+  LayoutRental back;
+  check(back.leave(plain_chat.tokens, read_plain, held_plain, 151.4, 112.0), "and decoding moves back there");
   // Two sessions whose rounds share a launch as cheaply as one session's: each one's round is half of the pair's and
   // the chain gives twice the tokens, so the pair decodes the mix twice as fast.
   check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_rounds, held_lookup, 2) - 2.0 * held) < 1e-12,

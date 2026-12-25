@@ -98,26 +98,37 @@ struct DecodedMix {
   }
 };
 
-// What `mix`'s rounds cost at a layout's prices of them (`round_ms` by round plan, `lookup_ms` by lookup width): prices
-// of `sessions` sessions' rounds together (a round of each) price each session's at their share.
-inline double rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms,
-                        const std::vector<double>& lookup_ms, int sessions) {
-  const double share = 1.0 / double(std::max(sessions, 1));
+// What `mix`'s lookup rounds (by lookup width, `lookup_ms`) and its other rounds (by round plan, `round_ms`) cost at a
+// layout's prices of them: prices of `sessions` sessions' rounds together (a round of each) price each session's at
+// their share.
+inline double lookup_rounds_ms(const DecodedMix& mix, const std::vector<double>& lookup_ms, int sessions) {
   double ms = 0.0;
   for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
-    ms += mix.lookup_rounds[k] * lookup_ms[k] * share;
-  for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i] * share;
-  return ms;
+    ms += mix.lookup_rounds[k] * lookup_ms[k];
+  return ms / double(std::max(sessions, 1));
+}
+inline double plan_rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms, int sessions) {
+  double ms = 0.0;
+  for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i];
+  return ms / double(std::max(sessions, 1));
+}
+inline double rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms,
+                        const std::vector<double>& lookup_ms, int sessions) {
+  return lookup_rounds_ms(mix, lookup_ms, sessions) + plan_rounds_ms(mix, round_ms, sessions);
 }
 
-// The tokens a millisecond a layout decodes `mix` at: its rounds at the layout's prices (rounds_ms), the tokens no
-// round gave (a reply's first, its prompt's) at `chain` tokens a millisecond (the layout's best round of a drafter's
-// chain or plain decoding).  No tokens: `chain` alone.
+// The tokens a millisecond a layout decodes `mix` at.  Its lookup rounds and its other rounds each at the layout's
+// prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a drafter's chain or
+// plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds the other layout's
+// chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory) cost this one no
+// more than its best round would.  The tokens no round gave (a reply's first, its prompt's) at `chain`.  No tokens:
+// `chain` alone.
 inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
                          const std::vector<double>& lookup_ms, int sessions) {
   if (!(chain > 0.0)) return 0.0;
   if (mix.tokens <= 0.0) return chain;
-  const double ms = rounds_ms(mix, round_ms, lookup_ms, sessions) +
+  const double ms = std::min(lookup_rounds_ms(mix, lookup_ms, sessions), mix.lookup_tokens / chain) +
+                    std::min(plan_rounds_ms(mix, round_ms, sessions), mix.round_tokens / chain) +
                     std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
