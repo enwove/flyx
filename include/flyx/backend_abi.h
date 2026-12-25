@@ -2244,8 +2244,8 @@ typedef struct flyx_backend_api {
   int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
   /* required (ABI 145). Read back the token logprobs recorded for the completed round whose read() result carried
    * `seq_no` (called immediately after read() when want_logprobs != 0). Copies min(n_tokens, cap) entries into `out`
-   * and returns the count written (0 if that round ran with want_logprobs == 0 or emitted 0 tokens), or negative on
-   * error (invalid args or seq_no no longer in the ring). Never modifies device state or waits past read(). */
+   * and returns the count written (0 if that round ran with want_logprobs == 0, emitted 0 tokens, or `seq_no` is no
+   * longer in the ring), or negative on error (invalid arguments). Never modifies device state or waits past read(). */
   int (*read_logprobs)(flyx_seq* s, uint64_t seq_no, flyx_token_logprob* out, int32_t cap);
   /* required (ABI 145). Score a single `target_id` directly from the sequence's saved prompt-end pre-head hidden
    * vector (matching replay_head's head_h / head_pos == position, including head LoRA, logit_scale, softcap, and

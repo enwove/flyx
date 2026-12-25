@@ -186,6 +186,11 @@ void handle_score(Server* s, const httplib::Request& req, httplib::Response& res
     spec.continuations.reserve(arr.size());
     size_t total_cont_tokens = 0;
     for (const auto& elem : arr) {
+      if (total_cont_tokens >= kMaxScoreTotalTokens) {
+        return send_openai_error(res, 400,
+                                 "continuation_tokens_list total tokens must not exceed " +
+                                     std::to_string(kMaxScoreTotalTokens));
+      }
       std::vector<int32_t> c;
       if (!parse_token_array(elem, "continuation_tokens_list[]", kMaxScoreTotalTokens - total_cont_tokens, &c, &err)) {
         return send_openai_error(res, 400, err);

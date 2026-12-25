@@ -22,6 +22,7 @@ import threading
 
 __all__ = [
     "Engine", "Session", "Usage", "FlyxError",
+    "FLYX_MAX_TOP_LOGPROBS",
     "FLYX_EVENT_TEXT", "FLYX_EVENT_DONE", "FLYX_EVENT_REASONING", "FLYX_EVENT_TOOL_CALL",
     "FLYX_FINISH_STOP", "FLYX_FINISH_LENGTH", "FLYX_FINISH_CANCEL", "FLYX_FINISH_ERROR",
 ]

@@ -237,6 +237,7 @@ def check_kv_nvfp4(model, library):
 
 
 def check_score(model, library):
+    assert "FLYX_MAX_TOP_LOGPROBS" in flyx.__all__ and flyx.FLYX_MAX_TOP_LOGPROBS == 20
     engine = flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent,
                          max_ctx=128, speculative=False)
     session = engine.session()

@@ -2,6 +2,7 @@
 #include "core/exec/request.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #include "core/os/os.h"
@@ -451,6 +452,13 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   if (gen.top_logprobs > 0 && !gen.logprobs) {
     out->invalid = true;
     *err = "top_logprobs requires logprobs=true";
+    return false;
+  }
+  if (!gen.prefill_only && gen.logprobs &&
+      ((std::isfinite(gen.sampling.accept_min_p) && gen.sampling.accept_min_p > 0.f) ||
+       (std::isfinite(gen.sampling.accept_typical) && gen.sampling.accept_typical > 0.f))) {
+    out->invalid = true;
+    *err = "logprobs cannot be combined with accept_min_p or accept_typical";
     return false;
   }
   if (!rq.chat || gen.prefill_only) return true;

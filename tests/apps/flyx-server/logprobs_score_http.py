@@ -125,6 +125,8 @@ def main():
                 ("top_logprobs=UINT64_MAX", dict(chat_base, logprobs=True, top_logprobs=18446744073709551615)),
                 ("top_logprobs=2^63", dict(chat_base, logprobs=True, top_logprobs=9223372036854775808)),
                 ("logprobs string", dict(chat_base, logprobs="yes")),
+                ("logprobs + accept_min_p", dict(chat_base, logprobs=True, accept_min_p=0.2)),
+                ("logprobs + accept_typical", dict(chat_base, logprobs=True, accept_typical=0.2)),
             ]:
                 code, resp = cl.post("/v1/chat/completions", bad)
                 check(code == 400, f"chat/completions 400 ({label})", f"got {code} {resp}")
@@ -178,6 +180,8 @@ def main():
                 ("logprobs=UINT64_MAX", dict(comp_base, logprobs=18446744073709551615)),
                 ("logprobs=2^63", dict(comp_base, logprobs=9223372036854775808)),
                 ("logprobs=true (bool)", dict(comp_base, logprobs=True)),
+                ("logprobs + accept_min_p", dict(comp_base, logprobs=5, accept_min_p=0.2)),
+                ("logprobs + accept_typical", dict(comp_base, logprobs=5, accept_typical=0.2)),
             ]:
                 code, resp = cl.post("/v1/completions", bad)
                 check(code == 400, f"completions 400 ({label})", f"got {code} {resp}")
@@ -309,6 +313,7 @@ def main():
                 ("over-cap continuations (>1024)", {"prompt": "a", "continuations": ["x"] * 1025}),
                 ("over-cap continuation_tokens_list (>1024)", {"prompt_tokens": [1, 2], "continuation_tokens_list": [[1]] * 1025}),
                 ("over-cap total scored tokens (>131072)", {"prompt_tokens": [1, 2], "continuation_tokens_list": [[1] * 257] * 512}),
+                ("exact-cap + extra continuation_tokens_list", {"prompt_tokens": [1, 2], "continuation_tokens_list": [[1] * 131072, [1], [1]]}),
             ]:
                 code, resp = cl.post("/v1/score", bad)
                 check(code == 400, f"POST /v1/score 400 ({label})", f"got {code} {resp}")

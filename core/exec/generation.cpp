@@ -194,6 +194,8 @@ bool Generation::start() {
   g_.frequency_penalty = finite(req_.sampling.frequency_penalty);
   g_.accept_min_p = std::max(0.f, finite(req_.sampling.accept_min_p));
   g_.accept_typical = std::max(0.f, finite(req_.sampling.accept_typical));
+  if (!no_decode && req_.logprobs && (g_.accept_min_p > 0.f || g_.accept_typical > 0.f))
+    return fail("logprobs cannot be combined with accept_min_p or accept_typical", false);
   g_.want_logprobs = (!no_decode && req_.logprobs) ? 1 : 0;
   g_.top_logprobs = (!no_decode && req_.logprobs) ? req_.top_logprobs : 0;
   if (req_.on_logprobs) reply_.set_logprob_sink(req_.on_logprobs);
